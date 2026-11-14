@@ -1,20 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-11-14)
+
+No price, limit or result of a script changed since 0.1.0: the fuel tests of 0.1.0 pass unchanged.
 
 - **Embedding.** `Vm::observe_missing_reads` reports missing string keys from up to sixteen
   application-selected tables, including ordinary indexing and `rawget`. The observer leaves
   tables, metatables, lookup values, errors, collection roots and fuel unchanged. Synthesized
   metatable values are not misses; an observer cannot return a script value or mutate the VM.
-
-
 - **Documentation.** The README is now a one-screen introduction; the technical text moved, unchanged in substance, to
   `docs/guarantees.md` (safety bounds and the determinism contract, with the non-guarantees), `docs/embedding.md`,
   `docs/differences.md` and `docs/development.md`. The determinism contract states what a result depends on: source,
   host calls, limits, random seed and crate version, and not the hash key, platform, addresses, time or threads (the
-  math functions `^`, `exp`, `log` and the trigonometric ones use the platform's routines). New tests pin it:
-  `hash_key_independence` (output, fuel and memory equal under different hash keys, also at fuel and memory cuts, and
-  the pinned `math.random` stream) and `readme_example` (the README's example compiles and is shown verbatim).
+  math functions `^`, `exp`, `log` and the trigonometric ones use the platform's routines). The documentation of
+  `Keys::hash` says the same.
+- **Tests.** New tests pin the contract: `hash_key_independence` (output, fuel and memory equal under different hash
+  keys, also at fuel and memory cuts, and the pinned `math.random` stream), `readme_example` (the README's example
+  compiles and is shown verbatim) and `missing_reads` (the observer changes no result, fuel or iteration order).
 
 ## 0.1.0 (2026-11-13)
 
