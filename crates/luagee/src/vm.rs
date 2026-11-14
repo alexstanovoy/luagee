@@ -277,6 +277,7 @@ pub struct Vm {
     pub(crate) current: ThreadId,
     pub(crate) main: ThreadId,
     pub(crate) globals: TableId,
+    pub(crate) table_reads: Option<crate::table_reads::TableReads>,
     /// Modules `require` has loaded (`package.loaded`).
     pub(crate) loaded: TableId,
     pub(crate) string_meta: Option<TableId>,
@@ -449,6 +450,7 @@ impl Vm {
             current: main,
             main,
             globals,
+            table_reads: None,
             loaded,
             string_meta: None,
             names,
@@ -836,6 +838,7 @@ impl Vm {
     /// `object[key]`, with `__index`.
     pub(crate) fn index(&mut self, object: Value, key: Value) -> Result<Value, LuaError> {
         let mut object = object;
+        let mut watched = None;
         for _ in 0..100 {
             let handler = match object {
                 Value::Table(t) => {
@@ -843,9 +846,15 @@ impl Vm {
                     if value != Value::Nil {
                         return Ok(value);
                     }
+                    if watched.is_none() {
+                        watched = self.missing_namespace(t);
+                    }
                     match self.heap.table(t).metatable {
                         Some(mt) => self.heap.raw_get(mt, Value::String(self.names.index)),
-                        None => return Ok(Value::Nil),
+                        None => {
+                            self.report_missing(watched, key);
+                            return Ok(Value::Nil);
+                        }
                     }
                 }
                 _ => {
@@ -860,9 +869,16 @@ impl Vm {
                 }
             };
             match handler {
-                Value::Nil => return Ok(Value::Nil),
+                Value::Nil => {
+                    self.report_missing(watched, key);
+                    return Ok(Value::Nil);
+                }
                 Value::Function(_) => {
-                    return self.call_metamethod(handler, &[object, key], "__index");
+                    let result = self.call_metamethod(handler, &[object, key], "__index");
+                    if !matches!(result, Ok(value) if value != Value::Nil) {
+                        self.report_missing(watched, key);
+                    }
+                    return result;
                 }
                 _ => object = handler,
             }
@@ -1718,6 +1734,9 @@ impl Vm {
                                 save_pc!(self, pc);
                                 located!(self, self.index(Value::Table(env), key), pc)
                             } else {
+                                if value == Value::Nil {
+                                    self.report_missing(self.missing_namespace(env), key);
+                                }
                                 value
                             };
                         self.stack[base + usize::from(a)] = value;
@@ -1743,6 +1762,9 @@ impl Vm {
                                     save_pc!(self, pc);
                                     located!(self, self.index(object, key), pc)
                                 } else {
+                                    if value == Value::Nil {
+                                        self.report_missing(self.missing_namespace(t), key);
+                                    }
                                     value
                                 }
                             }

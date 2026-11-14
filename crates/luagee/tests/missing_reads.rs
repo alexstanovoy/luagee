@@ -1,0 +1,85 @@
+use luagee::{Keys, Limits, Lua, Value};
+use std::{cell::RefCell, rc::Rc};
+
+fn run(observe: bool) -> (Vec<Value>, u64, Vec<Vec<u8>>) {
+    let limits = Limits::DEFAULT;
+    let mut lua = Lua::new(
+        limits,
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .unwrap();
+    let table = lua.globals();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    if observe {
+        let capture = seen.clone();
+        lua.vm()
+            .observe_missing_reads(
+                &[table],
+                Some(Rc::new(move |_, name| {
+                    capture.borrow_mut().push(name.to_vec())
+                })),
+            )
+            .unwrap();
+    }
+    let script=lua.load("=observation",br#"
+ assert(getmetatable(_G)==nil)
+ local writes={}
+ setmetatable(_G,{__index=function(t,k) if k=='Lazy' then return 42 end end,__newindex=function(t,k,v) writes[k]=v end})
+ assert(getmetatable(_G).__index)
+ Assigned=17;assert(writes.Assigned==17 and rawget(_G,'Assigned')==nil)
+ assert(Lazy==42 and Missing==nil and rawget(_G,'RawMissing')==nil)
+ local count=0;for k,v in pairs(_G) do count=count+1 end
+ local s=0;for i=1,100 do if Miss==nil then s=s+1 end end
+ return s,writes.Assigned,Lazy,count
+ "#).unwrap();
+    lua.begin_tick();
+    let result = lua.call(script, &[]).unwrap();
+    let fuel = limits.fuel_per_tick - lua.tick_fuel_left();
+    let names = seen.borrow().clone();
+    (result, fuel, names)
+}
+#[test]
+fn missing_read_observation_preserves_metatables_results_and_exact_fuel() {
+    let plain = run(false);
+    let observed = run(true);
+    assert_eq!(plain.0, observed.0);
+    assert_eq!(plain.1, observed.1);
+    assert!(plain.2.is_empty());
+    for name in [b"Assigned".as_slice(), b"Missing", b"RawMissing", b"Miss"] {
+        assert!(observed.2.iter().any(|x| x == name));
+    }
+    assert!(!observed.2.iter().any(|x| x == b"Lazy"));
+}
+
+#[test]
+fn missing_read_registration_is_bounded_and_validates_table_ownership() {
+    let keys = Keys {
+        hash: [17, 19],
+        random: 23,
+    };
+    let mut lua = Lua::new(Limits::DEFAULT, keys).unwrap();
+    let other = Lua::new(Limits::DEFAULT, keys).unwrap();
+    let own = lua.globals();
+    assert!(
+        lua.vm()
+            .observe_missing_reads(&[own; 17], Some(Rc::new(|_, _| {})))
+            .is_err()
+    );
+    assert!(
+        lua.vm()
+            .observe_missing_reads(&[other.globals()], Some(Rc::new(|_, _| {})))
+            .is_err()
+    );
+    lua.vm()
+        .observe_missing_reads(&[own], Some(Rc::new(|_, _| {})))
+        .unwrap();
+    lua.vm().observe_missing_reads(&[], None).unwrap();
+    lua.exec(
+        "=removed",
+        b"assert(getmetatable(_G)==nil and Missing==nil)",
+    )
+    .unwrap();
+}

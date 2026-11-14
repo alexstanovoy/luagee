@@ -378,6 +378,9 @@ fn rawget(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table(args, 0)?;
     let key = vm.check_any(args, 1)?;
     let value = vm.heap.raw_get(table, key);
+    if value == Value::Nil {
+        vm.report_missing(vm.missing_namespace(table), key);
+    }
     vm.results(&[value])
 }
 

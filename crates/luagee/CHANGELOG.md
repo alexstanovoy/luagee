@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Embedding.** `Vm::observe_missing_reads` reports missing string keys from up to sixteen
+  application-selected tables, including ordinary indexing and `rawget`. The observer leaves
+  tables, metatables, lookup values, errors, collection roots and fuel unchanged. Synthesized
+  metatable values are not misses; an observer cannot return a script value or mutate the VM.
+
+
 - **Documentation.** The README is now a one-screen introduction; the technical text moved, unchanged in substance, to
   `docs/guarantees.md` (safety bounds and the determinism contract, with the non-guarantees), `docs/embedding.md`,
   `docs/differences.md` and `docs/development.md`. The determinism contract states what a result depends on: source,

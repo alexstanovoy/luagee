@@ -71,6 +71,7 @@ mod parser;
 mod proto;
 mod stdlib;
 mod table;
+mod table_reads;
 mod value;
 mod vm;
 mod work;
@@ -103,3 +104,5 @@ pub use lua::{HostFunction, Keys, Lua};
 pub use module_name::{ModuleName, ModuleNameError};
 pub use value::{FuncId, StrId, TableId, ThreadId, UserdataId, Value};
 pub use vm::{Args, GcStress, LuaError, PrintSink, Thrown, Traceback, Vm};
+
+pub use table_reads::{MAX_OBSERVED_TABLES, MissingReadObserver};
