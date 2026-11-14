@@ -2,12 +2,18 @@
 
 ## 0.1.1 (2026-11-14)
 
-No price, limit or result of a script changed since 0.1.0: the fuel tests of 0.1.0 pass unchanged.
+No price, limit or result of a script changed since 0.1.0: the fuel tests of 0.1.0 pass unchanged, and nothing below
+changes any behaviour of an existing host.
 
 - **Embedding.** `Vm::observe_missing_reads` reports missing string keys from up to sixteen
   application-selected tables, including ordinary indexing and `rawget`. The observer leaves
   tables, metatables, lookup values, errors, collection roots and fuel unchanged. Synthesized
   metatable values are not misses; an observer cannot return a script value or mutate the VM.
+- **Embedding.** `Lua::collect` is documented as the way to end host setup: a host that builds a large heap with host
+  calls collects once before the first script call, so that call is not billed for tracing the host's heap (the
+  collector's threshold starts at a megabyte, and host calls run no instruction at which it could start). The method is
+  not new and its behaviour is unchanged, so hosts that do not call it see no difference; `host_collect` pins that a
+  collected heap costs the first call what an empty heap costs, at any size, and the same on every run.
 - **Documentation.** The README is now a one-screen introduction; the technical text moved, unchanged in substance, to
   `docs/guarantees.md` (safety bounds and the determinism contract, with the non-guarantees), `docs/embedding.md`,
   `docs/differences.md` and `docs/development.md`. The determinism contract states what a result depends on: source,

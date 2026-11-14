@@ -52,6 +52,11 @@ pin them to retain them longer. Release explicit roots on error paths too.
 Allocation alone does not collect;
 calling Lua can. Do not cache unpinned handles across calls or interpreters.
 
+A host that installs a large API or other data with host calls runs no instruction, so the collector never starts
+during setup, and its first threshold is one megabyte. Call `Lua::collect` once when setup is done: it runs outside any
+call's fuel and sets the next threshold from what is alive. Without it the first script call starts a whole collection
+and is billed for tracing the host's heap (`tests/host_collect.rs`).
+
 `Vm::userdata(data, metatable, retained_bytes)` accounts for the payload's inline
 size plus declared owned allocations (such as a vector's capacity), both before
 creation and after collection. The host must bound payload allocations before

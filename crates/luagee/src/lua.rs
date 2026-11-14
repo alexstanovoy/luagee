@@ -333,7 +333,10 @@ impl Lua {
         self.vm.heap.memory
     }
 
-    /// Runs a whole collection now. It fails only when what is alive is over the memory cap.
+    /// Runs a whole collection now, outside any call's fuel, and sets the threshold of the next one from what is alive.
+    /// A host that builds a large heap with host calls (they run no instruction, so the collector gets no point to
+    /// start at) calls it once after its setup: otherwise the first metered call starts the collection and pays for
+    /// tracing the whole heap. It fails only when what is alive is over the memory cap.
     pub fn collect(&mut self) -> Result<(), Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
