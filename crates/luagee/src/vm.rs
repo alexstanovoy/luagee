@@ -3220,10 +3220,19 @@ impl Vm {
 
     /// Releases a dead coroutine's stack and frame `Vec` capacities and refunds their charged bytes.
     fn release_dead_stack(&mut self) {
+        let released = self.stack.capacity() * SLOT_BYTES + self.frames.capacity() * FRAME_BYTES;
         self.stack = Vec::new();
         self.frames = Vec::new();
         self.top = 0;
         self.heap.memory = self.heap.memory.saturating_sub(self.stack_charged);
+        if self.heap.phase == Phase::Sweeping
+            && (self.threads.is_sweep_done()
+                || (self.current.0.index() as usize) < self.threads.swept_cursor())
+        {
+            let from_delta = released.min(self.heap.swept_delta);
+            self.heap.swept_delta -= from_delta;
+            self.gc_kept = self.gc_kept.saturating_sub(released - from_delta);
+        }
         self.stack_charged = 0;
     }
 

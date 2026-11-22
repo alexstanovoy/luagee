@@ -513,3 +513,60 @@ fn dead_coroutine_reclaims_stack_capacity() {
         "dead coroutine retained Vec capacities: before={before}, after={after}"
     );
 }
+
+#[test]
+fn dead_coroutine_during_thread_sweep_refunds_gc_kept_and_swept_delta() {
+    // Keeping >16 idle coroutines alive forces `SweepArena::Threads` to span multiple incremental
+    // steps. Repeatedly creating/running/finishing deep coroutines in low reused thread slots near
+    // the memory cap must not resurrect dead stack bytes in `gc_kept + swept_delta` at `gc_end_sweep`.
+    let cap = 320 * 1024;
+    let limits = Limits::DEFAULT
+        .with_memory(cap)
+        .with_call_depth(200)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let mut lua = new_lua(limits);
+    lua.set_gc_stress(GcStress::Incremental);
+    let script = br#"
+        local function deep(n)
+            local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8
+            if n > 0 then
+                return deep(n - 1) + a - a
+            end
+            coroutine.yield(b + c + d + e + f + g + h)
+            return n
+        end
+        -- Occupy >16 thread slots so `SweepArena::Threads` takes multiple incremental steps,
+        -- and reserve low slots that will be freed and reused.
+        local recycled = {}
+        for i = 1, 6 do
+            recycled[i] = coroutine.create(function() end)
+        end
+        local idle = {}
+        for i = 1, 24 do
+            idle[i] = coroutine.create(function() coroutine.yield() end)
+            assert(coroutine.resume(idle[i]))
+        end
+        -- Hold live payload so total live memory stays near ~70% of cap.
+        local pad = {}
+        local chunk = string.rep("p", 1024)
+        for i = 1, 140 do
+            pad[i] = chunk .. tostring(i)
+        end
+        recycled = nil
+        collectgarbage("collect")
+
+        for round = 1, 40 do
+            local co = coroutine.create(function() return deep(100) end)
+            assert(coroutine.resume(co))
+            -- Yielding in the middle lets `SweepArena::Threads` sweep `co` while it holds ~35 KiB
+            -- of stack/frames, then resuming finishes it before `gc_end_sweep`.
+            assert(coroutine.resume(co))
+        end
+        return #idle + #pad
+    "#;
+    let out = lua
+        .exec("dead_co_sweep", script)
+        .expect("dead coroutine during thread sweep must not resurrect dead stack bytes");
+    assert_eq!(out, vec![Value::Number(164.0)]);
+}
