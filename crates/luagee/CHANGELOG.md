@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 (2026-11-22)
+
+- **GC safety.** Added `Vm::temp_roots` with RAII `RootGuard` to root values held across native-to-Lua re-entry, closing two pure-Lua GC use-after-free panics (`xpcall` native handlers and `table.foreach` keys) as well as protecting `table.sort`, `string.gsub`, `load`, `require` and `module`.
+- **Fuel and memory accounting.** Added `VmBuf` to enforce `string_length` and charge copy fuel incrementally in `string.gsub`; priced `__call` chain stack shifts at `VALUES_PER_FUEL`; counted `Proto::lines` and `Proto::locals` in `Proto::bytes()` and refunded `Proto` charges on compile failure; replaced `gc_memory_at_sweep` with `Heap::swept_delta` and per-slot `SweepArena::Threads` accounting (including `release_dead_stack()` refunds) so incremental sweeps neither double-count nor drop live thread stacks.
+- **Correctness and portability.** Checked `usize::try_from(level)` on 32-bit targets in `getfenv`/`setfenv`/`debug.getinfo`/`debug.traceback`/`native_where`; cleared and reclaimed dead coroutine stacks on error/limit; preserved caller frame and metamethod attribution on `Op::TailCall` failure; wrapped host setup/inspection APIs in `Vm::unmetered` (guarding `FuelGuard::drop` on retired VMs); avoided double `coerce_number` fuel charges on `Op::Arith` metamethods.
+
 ## 0.1.1 (2026-11-14)
 
 No price, limit or result of a script changed since 0.1.0: the fuel tests of 0.1.0 pass unchanged, and nothing below
