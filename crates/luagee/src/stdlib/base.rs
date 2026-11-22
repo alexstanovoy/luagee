@@ -167,7 +167,10 @@ fn function_at_level(vm: &mut Vm, args: Args, level: i64) -> Result<Option<Value
     if level == 0 {
         return Ok(None);
     }
-    match vm.frames.iter().rev().nth(level as usize - 1) {
+    let frame = usize::try_from(level)
+        .ok()
+        .and_then(|level| vm.frames.iter().rev().nth(level - 1));
+    match frame {
         Some(frame) => Ok(Some(Value::Function(frame.function))),
         None => Err(vm.arg_error(args, 0, "invalid level")),
     }
@@ -597,6 +600,10 @@ fn loadstring(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let chunk = vm.arg(args, 0);
     let given = vm.opt_string(args, 1)?;
+    let mut vm = vm.root_guard();
+    if let Some(name) = given {
+        vm.push_root(Value::String(name))?;
+    }
     let mut prepaid = 0;
     // A string is shared, not copied, as `loadstring`'s; a reader's pieces are read into `read`.
     let mut read = Vec::new();
@@ -648,8 +655,8 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         (None, _) => vm.heap.intern(b"=(load)")?,
     };
     let shown = chunk_id(vm.heap.string(name));
-    let compiled = compile(vm, source, name, &shown, prepaid)?;
-    loaded_result(vm, compiled)
+    let compiled = compile(&mut vm, source, name, &shown, prepaid)?;
+    loaded_result(&mut vm, compiled)
 }
 
 /// Reads a module through the host's loader: the module name checked to stay in the script folder.
@@ -734,6 +741,8 @@ fn preloader(vm: &mut Vm, args: Args, name: StrId) -> Result<Option<Value>, LuaE
 
 fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = module_argument(vm, args)?;
+    let mut vm = vm.root_guard();
+    vm.push_root(Value::String(name))?;
     let loaded = vm.heap.raw_get(vm.loaded, Value::String(name));
     if loaded.is_truthy() {
         if loaded == Value::Table(vm.loaded) {
@@ -742,9 +751,14 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
         return vm.results(&[loaded]);
     }
-    let preloaded = preloader(vm, args, name)?;
+    let preloaded = preloader(&mut vm, args, name)?;
     // While a module runs, its entry is a sentinel (the loaded table itself), so a cycle is an error.
-    vm.raw_set_checked(vm.loaded, Value::String(name), Value::Table(vm.loaded))?;
+    let loaded_table = vm.loaded;
+    vm.raw_set_checked(
+        loaded_table,
+        Value::String(name),
+        Value::Table(loaded_table),
+    )?;
     let result = match preloaded {
         Some(loader) => vm.call_meta(loader, &[Value::String(name)]),
         None => {
@@ -755,7 +769,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 .map(|&c| if c == b'.' { b'/' } else { c })
                 .collect();
             let slot = vm.stack.len();
-            run_module(vm, args, &path, Some(Value::String(name))).map(|produced| {
+            run_module(&mut vm, args, &path, Some(Value::String(name))).map(|produced| {
                 let result = if produced > 0 {
                     vm.stack[slot]
                 } else {
@@ -769,20 +783,22 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let result = match result {
         Ok(result) => result,
         Err(e) => {
-            vm.heap.clear_existing(vm.loaded, Value::String(name));
+            let loaded_table = vm.loaded;
+            vm.heap.clear_existing(loaded_table, Value::String(name));
             return Err(e);
         }
     };
-    let current = vm.heap.raw_get(vm.loaded, Value::String(name));
+    let loaded_table = vm.loaded;
+    let current = vm.heap.raw_get(loaded_table, Value::String(name));
     let value = if result != Value::Nil {
         result
-    } else if current != Value::Table(vm.loaded) {
+    } else if current != Value::Table(loaded_table) {
         current
     } else {
         Value::Boolean(true)
     };
-    if let Err(error) = vm.raw_set_checked(vm.loaded, Value::String(name), value) {
-        vm.heap.clear_existing(vm.loaded, Value::String(name));
+    if let Err(error) = vm.raw_set_checked(loaded_table, Value::String(name), value) {
+        vm.heap.clear_existing(loaded_table, Value::String(name));
         return Err(error);
     }
     vm.results(&[value])
@@ -834,6 +850,8 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         let f = frame.function;
         set_env(vm, f, table);
     }
+    let mut vm = vm.root_guard();
+    vm.push_root(Value::Table(table))?;
     for i in 1..args.count {
         let option = vm.stack[args.base + i];
         vm.call_meta(option, &[Value::Table(table)])?;

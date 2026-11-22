@@ -781,7 +781,7 @@ impl Compiler<'_> {
             visited: Cell::new(0),
         };
         self.heap
-            .charge(proto.bytes())
+            .charge_proto(proto.bytes())
             .map_err(|_| ParseError::Limit(Limit::Memory))?;
         self.leave();
         Ok(Rc::new(proto))

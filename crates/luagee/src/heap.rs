@@ -364,6 +364,18 @@ impl<T> Arena<T> {
         self.swept >= self.slots.len()
     }
 
+    /// Whether this arena's sweep has finished (or no collection is running).
+    #[inline]
+    pub(crate) fn is_sweep_done(&self) -> bool {
+        self.swept == usize::MAX
+    }
+
+    /// The current sweep cursor (`usize::MAX` when this arena is already swept or no collection runs).
+    #[inline]
+    pub(crate) fn swept_cursor(&self) -> usize {
+        self.swept
+    }
+
     /// Ends the arena's sweep; returns the counted bytes of the arena's own storage: `empty_slot` for each slot that
     /// holds nothing, and the free list.
     ///
@@ -456,6 +468,8 @@ pub(crate) struct Heap {
     pub(crate) fuel: Fuel,
     /// The object marking is tracing a piece at a time, if any.
     pub(crate) partial: Option<Partial>,
+    /// Bytes charged during `Phase::Sweeping` in already-swept arenas or slots that the sweep will not recount.
+    pub(crate) swept_delta: usize,
 }
 
 /// What is left to trace of an object marking traces a piece at a time, so that no object, however large, is traced
@@ -594,6 +608,7 @@ impl Heap {
                 limit: crate::Limit::FuelPerCall,
             },
             partial: None,
+            swept_delta: 0,
         }
     }
 
@@ -651,6 +666,21 @@ impl Heap {
         Ok(())
     }
 
+    /// Records bytes charged during `Phase::Sweeping` that the sweep has already passed and will not recount.
+    #[inline]
+    pub(crate) fn record_swept_delta(&mut self, bytes: usize) {
+        if self.phase == Phase::Sweeping {
+            self.swept_delta = self.swept_delta.saturating_add(bytes);
+        }
+    }
+
+    /// Counts compiled `Proto` bytes; if a sweep is under way, marking already ended so the sweep will not see them.
+    pub(crate) fn charge_proto(&mut self, bytes: usize) -> Result<(), LuaError> {
+        self.charge(bytes)?;
+        self.record_swept_delta(bytes);
+        Ok(())
+    }
+
     /// The interned string with these bytes, made if needed.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<StrId, LuaError> {
         let hash = self.hasher.bytes(bytes);
@@ -678,6 +708,7 @@ impl Heap {
             .checked_add(bytes.len())
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
+        let before = self.memory;
         self.strings.reserve(
             &mut self.memory,
             ceiling,
@@ -685,6 +716,7 @@ impl Heap {
             STRING_OVERHEAD,
             &mut self.fuel,
         )?;
+        let charged = self.memory - before;
         if grow {
             self.rehash_intern(self.intern.len() * 2);
         }
@@ -692,6 +724,15 @@ impl Heap {
             bytes: bytes.into(),
             hash,
         });
+        if self.phase == Phase::Sweeping {
+            if self.strings.is_sweep_done() {
+                self.swept_delta = self.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.strings.swept_cursor() {
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(STRING_OVERHEAD + bytes.len());
+            }
+        }
         let mask = self.intern.len() - 1;
         let mut slot = home(hash) & mask;
         while self.intern[slot] != 0 {
@@ -823,8 +864,10 @@ impl Heap {
         let bytes =
             Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
+        let before = self.memory;
         self.tables
             .reserve(&mut self.memory, ceiling, bytes, TABLE_SIZE, &mut self.fuel)?;
+        let charged = self.memory - before;
         let table = Table::with_capacity(array, hash);
         // `Vec::with_capacity` reserves exactly what it is asked for: the table holds what was counted.
         debug_assert_eq!(
@@ -832,7 +875,15 @@ impl Heap {
             bytes,
             "a new table holds the storage planned for it"
         );
-        Ok(TableId(self.tables.insert(table)))
+        let id = self.tables.insert(table);
+        if self.phase == Phase::Sweeping {
+            if self.tables.is_sweep_done() {
+                self.swept_delta = self.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.tables.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(bytes);
+            }
+        }
+        Ok(TableId(id))
     }
 
     pub(crate) fn new_function(&mut self, function: Function) -> Result<FuncId, LuaError> {
@@ -841,8 +892,8 @@ impl Heap {
                 Function::Lua { upvalues, .. } => upvalues.len() * HANDLE_BYTES,
                 Function::Native { upvalues, .. } => upvalues.len() * VALUE_BYTES,
             };
-        self.reserve_function(size)?;
-        Ok(self.insert_function(function))
+        let charged = self.reserve_function(size)?;
+        Ok(self.insert_function(function, size, charged))
     }
 
     /// A Lua function of `upvalue_count` upvalues, which `build` makes only once the memory for it is counted and the
@@ -852,27 +903,30 @@ impl Heap {
         upvalue_count: usize,
         build: impl FnOnce() -> Function,
     ) -> Result<FuncId, LuaError> {
-        self.reserve_function(FUNCTION_SIZE + upvalue_count * HANDLE_BYTES)?;
+        let size = FUNCTION_SIZE + upvalue_count * HANDLE_BYTES;
+        let charged = self.reserve_function(size)?;
         let function = build();
         assert!(
             matches!(&function, Function::Lua { upvalues, .. } if upvalues.len() == upvalue_count),
             "the function built has the upvalues it was reserved for"
         );
-        Ok(self.insert_function(function))
+        Ok(self.insert_function(function, size, charged))
     }
 
-    fn reserve_function(&mut self, size: usize) -> Result<(), LuaError> {
+    fn reserve_function(&mut self, size: usize) -> Result<usize, LuaError> {
         let ceiling = self.ceiling();
+        let before = self.memory;
         self.functions.reserve(
             &mut self.memory,
             ceiling,
             size,
             FUNCTION_SIZE,
             &mut self.fuel,
-        )
+        )?;
+        Ok(self.memory - before)
     }
 
-    fn insert_function(&mut self, function: Function) -> FuncId {
+    fn insert_function(&mut self, function: Function, size: usize, charged: usize) -> FuncId {
         // Born marked during a collection, so what it refers to is grayed here: nothing else would trace it.
         if self.phase == Phase::Marking {
             match &function {
@@ -884,11 +938,20 @@ impl Heap {
             }
             self.count_gray();
         }
-        FuncId(self.functions.insert(function))
+        let id = self.functions.insert(function);
+        if self.phase == Phase::Sweeping {
+            if self.functions.is_sweep_done() {
+                self.swept_delta = self.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.functions.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(size);
+            }
+        }
+        FuncId(id)
     }
 
     pub(crate) fn new_cell(&mut self, value: Value) -> Result<CellId, LuaError> {
         let ceiling = self.ceiling();
+        let before = self.memory;
         self.cells.reserve(
             &mut self.memory,
             ceiling,
@@ -896,8 +959,17 @@ impl Heap {
             CELL_SIZE,
             &mut self.fuel,
         )?;
+        let charged = self.memory - before;
         self.barrier(value);
-        Ok(CellId(self.cells.insert(value)))
+        let id = self.cells.insert(value);
+        if self.phase == Phase::Sweeping {
+            if self.cells.is_sweep_done() {
+                self.swept_delta = self.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.cells.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(CELL_SIZE);
+            }
+        }
+        Ok(CellId(id))
     }
 
     pub(crate) fn new_userdata(
@@ -919,6 +991,7 @@ impl Heap {
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
+        let before = self.memory;
         self.userdata.reserve(
             &mut self.memory,
             ceiling,
@@ -926,14 +999,23 @@ impl Heap {
             USERDATA_SIZE,
             &mut self.fuel,
         )?;
+        let charged = self.memory - before;
         if let Some(mt) = metatable {
             self.barrier(Value::Table(mt));
         }
-        Ok(UserdataId(self.userdata.insert(Userdata {
+        let id = self.userdata.insert(Userdata {
             data,
             metatable,
             bytes,
-        })))
+        });
+        if self.phase == Phase::Sweeping {
+            if self.userdata.is_sweep_done() {
+                self.swept_delta = self.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.userdata.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(size);
+            }
+        }
+        Ok(UserdataId(id))
     }
 
     /// The hash of a table key (not nil, not NaN).
@@ -992,7 +1074,10 @@ impl Heap {
         self.barrier(key);
         self.barrier(value);
         let ceiling = self.ceiling();
+        let count_swept =
+            self.phase == Phase::Sweeping && (t.0.index() as usize) < self.tables.swept_cursor();
         let memory = &mut self.memory;
+        let swept_delta = &mut self.swept_delta;
         let fuel = &mut self.fuel;
         let mut budget = |work, bytes| {
             fuel.spend(work)?;
@@ -1001,6 +1086,9 @@ impl Heap {
                 return Err(LuaError::Limit(crate::Limit::Memory));
             }
             *memory = total;
+            if count_swept {
+                *swept_delta = swept_delta.saturating_add(bytes);
+            }
             Ok(())
         };
         self.tables.get_mut(t.0).set(

@@ -286,6 +286,8 @@ fn charge_piece(vm: &mut Vm, so_far: usize, length: usize) -> Result<(), LuaErro
 fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table(args, 0)?;
     let f = vm.arg(args, 1);
+    let mut vm = vm.root_guard();
+    let key_slot = vm.push_root(Value::Nil)?;
     let mut key = Value::Nil;
     loop {
         let hash = vm.heap.key_hash(key);
@@ -299,6 +301,8 @@ fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         };
         vm.charge_fuel(skipped as u64)?;
         let Some((k, v)) = found else { return Ok(0) };
+        // Keep `k` rooted across the callback so deleting `t[k]` and collecting cannot sweep it.
+        vm.set_root(key_slot, k);
         let result = vm.call_meta(f, &[k, v])?;
         if result != Value::Nil {
             return vm.results(&[result]);
@@ -339,46 +343,52 @@ fn sort(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(vm.arg_type_error(args, 1, "function"));
     }
     let n = length(vm, t);
-    // The pivot is kept on the stack while comparators run, so the collector sees it.
-    let pivot_slot = vm.stack.len();
-    vm.push(Value::Nil)?;
+    // The pivot is kept rooted while comparators run, so the collector sees it.
+    let mut vm = vm.root_guard();
+    let pivot_slot = vm.push_root(Value::Nil)?;
     let mut ranges = vec![(1i64, n)];
     while let Some((mut low, mut high)) = ranges.pop() {
         while low < high {
-            let (a, b) = (get(vm, t, low), get(vm, t, high));
-            if less(vm, comparator, b, a)? {
-                swap(vm, t, low, high)?;
+            let (a, b) = (get(&vm, t, low), get(&vm, t, high));
+            if less(&mut vm, comparator, b, a)? {
+                swap(&mut vm, t, low, high)?;
             }
             if high - low == 1 {
                 break;
             }
             let middle = (low + high) / 2;
-            let (a, b) = (get(vm, t, middle), get(vm, t, low));
-            if less(vm, comparator, a, b)? {
-                swap(vm, t, middle, low)?;
+            let (a, b) = (get(&vm, t, middle), get(&vm, t, low));
+            if less(&mut vm, comparator, a, b)? {
+                swap(&mut vm, t, middle, low)?;
             } else {
-                let (a, b) = (get(vm, t, high), get(vm, t, middle));
-                if less(vm, comparator, a, b)? {
-                    swap(vm, t, middle, high)?;
+                let (a, b) = (get(&vm, t, high), get(&vm, t, middle));
+                if less(&mut vm, comparator, a, b)? {
+                    swap(&mut vm, t, middle, high)?;
                 }
             }
             if high - low == 2 {
                 break;
             }
-            let pivot = get(vm, t, middle);
-            vm.stack[pivot_slot] = pivot;
-            swap(vm, t, middle, high - 1)?;
+            let pivot = get(&vm, t, middle);
+            vm.set_root(pivot_slot, pivot);
+            swap(&mut vm, t, middle, high - 1)?;
             let (mut i, mut j) = (low, high - 1);
             loop {
                 i += 1;
-                while less(vm, comparator, get(vm, t, i), pivot)? {
+                while {
+                    let v = get(&vm, t, i);
+                    less(&mut vm, comparator, v, pivot)?
+                } {
                     if i >= high {
                         return Err(vm.error("invalid order function for sorting"));
                     }
                     i += 1;
                 }
                 j -= 1;
-                while less(vm, comparator, pivot, get(vm, t, j))? {
+                while {
+                    let v = get(&vm, t, j);
+                    less(&mut vm, comparator, pivot, v)?
+                } {
                     if j <= low {
                         return Err(vm.error("invalid order function for sorting"));
                     }
@@ -387,9 +397,9 @@ fn sort(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 if j < i {
                     break;
                 }
-                swap(vm, t, i, j)?;
+                swap(&mut vm, t, i, j)?;
             }
-            swap(vm, t, high - 1, i)?;
+            swap(&mut vm, t, high - 1, i)?;
             // Sort the smaller part next, the larger one later, so the pending ranges stay few.
             if i - low < high - i {
                 ranges.push((i + 1, high));
@@ -400,7 +410,6 @@ fn sort(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
     }
-    vm.stack.truncate(pivot_slot);
     Ok(0)
 }
 

@@ -284,6 +284,8 @@ pub struct Vm {
     pub(crate) names: Names,
     /// Values the host keeps across calls.
     pub(crate) pinned: Vec<Value>,
+    /// Temporary GC roots held across re-entrant native calls via [`RootGuard`].
+    pub(crate) temp_roots: Vec<Value>,
     pub(crate) limits: Limits,
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
@@ -300,8 +302,6 @@ pub struct Vm {
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far.
     gc_kept: usize,
-    /// Memory as counted when the sweep began.
-    gc_memory_at_sweep: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
     /// A test mode that collects far more often than needed, to find a root or a barrier missing.
@@ -326,6 +326,57 @@ impl Drop for UnwindScope<'_> {
             self.vm.retired = true;
             self.vm.heap.fuel.left = 0;
         }
+    }
+}
+
+/// RAII guard that keeps temporary `Value`s rooted in `Vm::temp_roots` across re-entrant Lua calls and drops them
+/// automatically on return, error, or unwind.
+pub(crate) struct RootGuard<'a> {
+    vm: &'a mut Vm,
+    saved: usize,
+}
+
+impl RootGuard<'_> {
+    /// Roots `value` for the lifetime of this guard and returns its slot index for [`set_root`](Self::set_root).
+    pub(crate) fn push_root(&mut self, value: Value) -> Result<usize, LuaError> {
+        if self.vm.temp_roots.len() == self.vm.temp_roots.capacity() {
+            let growth = self.vm.temp_roots.capacity().max(4);
+            self.vm.heap.charge(
+                growth
+                    .checked_mul(SLOT_BYTES)
+                    .ok_or(LuaError::Limit(Limit::Memory))?,
+            )?;
+            self.vm.temp_roots.reserve_exact(growth);
+        }
+        self.vm.heap.barrier(value);
+        let slot = self.vm.temp_roots.len();
+        self.vm.temp_roots.push(value);
+        Ok(slot)
+    }
+
+    /// Replaces a previously pushed temporary root slot, maintaining the GC write barrier.
+    pub(crate) fn set_root(&mut self, slot: usize, value: Value) {
+        self.vm.heap.barrier(value);
+        self.vm.temp_roots[slot] = value;
+    }
+}
+
+impl Drop for RootGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.temp_roots.truncate(self.saved);
+    }
+}
+
+impl std::ops::Deref for RootGuard<'_> {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        self.vm
+    }
+}
+
+impl std::ops::DerefMut for RootGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Vm {
+        self.vm
     }
 }
 
@@ -400,6 +451,28 @@ macro_rules! located {
 }
 
 impl Vm {
+    /// Starts an RAII scope for temporary GC roots held across re-entrant native calls.
+    pub(crate) fn root_guard(&mut self) -> RootGuard<'_> {
+        let saved = self.temp_roots.len();
+        RootGuard { vm: self, saved }
+    }
+
+    /// Runs a trusted host operation outside script fuel accounting, restoring the fuel counter on return or unwind.
+    pub(crate) fn unmetered<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        struct FuelGuard<'a> {
+            vm: &'a mut Vm,
+            fuel: u64,
+        }
+        impl Drop for FuelGuard<'_> {
+            fn drop(&mut self) {
+                self.vm.heap.fuel.left = self.fuel;
+            }
+        }
+        let fuel = std::mem::replace(&mut self.heap.fuel.left, u64::MAX);
+        let guard = FuelGuard { vm: self, fuel };
+        f(guard.vm)
+    }
+
     /// Allocation never collects: host temporaries stay valid until explicit reentry/collection.
     pub(crate) fn allocate_table(
         &mut self,
@@ -455,6 +528,7 @@ impl Vm {
             string_meta: None,
             names,
             pinned: Vec::new(),
+            temp_roots: Vec::new(),
             limits,
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,
@@ -468,7 +542,6 @@ impl Vm {
             gc_requested: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
-            gc_memory_at_sweep: 0,
             gc_protos: 0,
             gc_stress: GcStress::Off,
             stack_charged: 0,
@@ -612,14 +685,17 @@ impl Vm {
     pub(crate) fn native_where(&self, level: i64) -> Vec<u8> {
         let level = match self.call_site {
             CallSite::Call { .. } | CallSite::Meta { .. } => level,
-            CallSite::Tail if level > 0 => level + 1,
+            CallSite::Tail if level > 0 => level.saturating_add(1),
             CallSite::Tail => level,
-            CallSite::Native | CallSite::None => level - 1,
+            CallSite::Native | CallSite::None => level.saturating_sub(1),
         };
         if level <= 0 {
             return Vec::new();
         }
-        self.where_(level as usize)
+        match usize::try_from(level) {
+            Ok(level) => self.where_(level),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.
@@ -658,7 +734,7 @@ impl Vm {
         let gone = usize::from(self.call_site == CallSite::Tail);
         let shown: Vec<usize> = (0..self.frames.len())
             .rev()
-            .skip(level.saturating_sub(1) + gone)
+            .skip(level.saturating_sub(1).saturating_add(gone))
             .collect();
         let mut text = Vec::new();
         for (i, &k) in shown.iter().enumerate() {
@@ -1298,6 +1374,7 @@ impl Vm {
             if handler == Value::Nil {
                 return Err(self.call_error(value));
             }
+            self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / 64))?;
             self.stack.insert(slot, handler);
             let len = self.stack.len();
             self.set_stack(len)?;
@@ -1549,17 +1626,21 @@ impl Vm {
         if self.retired {
             return Err(self.error(crate::error::RETIRED_MESSAGE));
         }
-        let result = f(self);
-        if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
+        let mut vm = self.root_guard();
+        if handler != Value::Nil {
+            vm.push_root(handler)?;
+        }
+        let result = f(&mut vm);
+        if vm.retired {
+            return Err(vm.error(crate::error::RETIRED_MESSAGE));
         }
         match result {
             Ok(value) => Ok(Ok(value)),
             Err(LuaError::Runtime(thrown)) => {
-                let value = self.handle(handler, thrown.value);
-                self.frames.truncate(depth);
-                self.native_depth = native_depth;
-                self.stack.truncate(stack);
+                let value = vm.handle(handler, thrown.value);
+                vm.frames.truncate(depth);
+                vm.native_depth = native_depth;
+                vm.stack.truncate(stack);
                 value.map(Err)
             }
             Err(limit) => Err(limit),
@@ -1618,28 +1699,34 @@ impl Vm {
         } else {
             Value::Nil
         };
+        // Keep `handler` rooted across `callable`, `push_frame`, and `call_native` so GC cannot sweep it.
+        let mut vm = self.root_guard();
+        if handler != Value::Nil {
+            vm.push_root(handler)?;
+        }
         let count = count + 1 - needed;
         let (function, count) =
-            match self.protect_with(handler, |vm| vm.callable(slot + 1, count - 1))? {
+            match vm.protect_with(handler, |vm| vm.callable(slot + 1, count - 1))? {
                 Ok(called) => called,
                 Err(value) => {
-                    self.finish_protected(slot, value, want)?;
+                    vm.finish_protected(slot, value, want)?;
                     return Ok(Protected::Done);
                 }
             };
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
-        if matches!(self.heap.functions.get(function.0), Function::Lua { .. }) {
-            self.push_frame(function, slot + 1, count, inner_want, false)?;
-            self.frames.last_mut().expect("the protected frame").catch =
+        if matches!(vm.heap.functions.get(function.0), Function::Lua { .. }) {
+            vm.push_frame(function, slot + 1, count, inner_want, false)?;
+            vm.frames.last_mut().expect("the protected frame").catch =
                 Some(Catch { handler, want });
             return Ok(Protected::Frame);
         }
-        match self.protect_with(handler, |vm| {
+        match vm.protect_with(handler, |vm| {
             vm.call_native(function, slot + 1, count, CallSite::Native)
         })? {
-            Ok(_) if self.yielding => {
-                self.yielding = false;
-                let thread = self.threads.get_mut(self.current.0);
+            Ok(_) if vm.yielding => {
+                vm.yielding = false;
+                let current = vm.current;
+                let thread = vm.threads.get_mut(current.0);
                 thread.pending = Some(Pending {
                     values: slot + 1,
                     slot,
@@ -1649,10 +1736,10 @@ impl Vm {
                 return Ok(Protected::Yielded);
             }
             Ok(produced) => {
-                self.stack[slot] = Value::Boolean(true);
-                self.place_results(slot, produced + 1, slot, want)?;
+                vm.stack[slot] = Value::Boolean(true);
+                vm.place_results(slot, produced + 1, slot, want)?;
             }
-            Err(value) => self.finish_protected(slot, value, want)?,
+            Err(value) => vm.finish_protected(slot, value, want)?,
         }
         Ok(Protected::Done)
     }
@@ -1976,16 +2063,19 @@ impl Vm {
                         let (frame_slot, want, boundary) = (frame.slot, frame.want, frame.boundary);
                         if matches!(self.heap.functions.get(function.0), Function::Lua { .. }) {
                             // Reuse this frame's place: the callee and its arguments move down to its slot, and it
-                            // catches errors when this frame did (a pcall's function tail-calling).
+                            // catches errors and keeps metamethod attribution when this frame did.
                             self.stack.copy_within(slot..slot + 1 + count, frame_slot);
                             self.stack.truncate(frame_slot + 1 + count);
-                            let catch = self.frames.pop().expect("a running frame").catch;
-                            located!(
-                                self,
-                                self.push_frame(function, frame_slot, count, want, boundary),
-                                pc
-                            );
-                            self.frames.last_mut().expect("the frame just pushed").catch = catch;
+                            let caller = self.frames.pop().expect("a running frame");
+                            if let Err(error) =
+                                self.push_frame(function, frame_slot, count, want, boundary)
+                            {
+                                self.frames.push(caller);
+                                return Err(self.locate(error, Some(pc)));
+                            }
+                            let pushed = self.frames.last_mut().expect("the frame just pushed");
+                            pushed.catch = caller.catch;
+                            pushed.metamethod = caller.metamethod;
                             continue 'frame;
                         }
                         if let Some(xpcall) = self.protected_kind(function) {
@@ -2538,6 +2628,7 @@ impl Vm {
         ];
         let roots = self.stack.len()
             + self.pinned.len()
+            + self.temp_roots.len()
             + 2 * self.frames.len()
             + fixed.len()
             + registry.len();
@@ -2548,6 +2639,7 @@ impl Vm {
             |value: &&Value| !matches!(value, Value::Nil | Value::Boolean(_) | Value::Number(_));
         gray.extend(self.stack.iter().filter(objects));
         gray.extend(self.pinned.iter().filter(objects));
+        gray.extend(self.temp_roots.iter().filter(objects));
         Self::push_frames(&self.frames, gray);
         gray.extend(registry.into_iter().flatten());
         gray.extend(fixed);
@@ -2739,7 +2831,7 @@ impl Vm {
         self.heap.phase = Phase::Sweeping;
         self.gc_arena = SweepArena::Strings;
         self.gc_kept = 0;
-        self.gc_memory_at_sweep = self.heap.memory;
+        self.heap.swept_delta = 0;
         Ok(())
     }
 
@@ -2850,6 +2942,7 @@ impl Vm {
                 self.threads.end_sweep(THREAD_BYTES)
                     + self.heap.gray.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
+                    + self.temp_roots.capacity() * SLOT_BYTES
                     + self.stack.capacity() * SLOT_BYTES
                     + self.frames.capacity() * FRAME_BYTES
             }
@@ -2859,12 +2952,12 @@ impl Vm {
         true
     }
 
-    /// The end of the sweep: memory is what was kept, plus what was charged since the sweep began (an object made
-    /// in an arena the sweep had yet to reach is counted twice, which errs on the safe side until the next count).
+    /// The end of the sweep: memory is what was kept, plus only what was charged in already-swept arenas/slots
+    /// (avoiding double-counting objects that the sweep itself visited and counted in `gc_kept`).
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
-        let charged_since = self.heap.memory - self.gc_memory_at_sweep;
-        let live = self.gc_kept + self.gc_protos + charged_since;
+        let live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
         self.heap.memory = live;
+        self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
         self.gc_threshold = self.next_threshold(live);
         if live > self.heap.cap {
@@ -2974,6 +3067,7 @@ impl Vm {
 
     pub(crate) fn new_thread(&mut self, function: Value) -> Result<ThreadId, LuaError> {
         let ceiling = self.heap.ceiling();
+        let before = self.heap.memory;
         self.threads.reserve(
             &mut self.heap.memory,
             ceiling,
@@ -2981,10 +3075,19 @@ impl Vm {
             THREAD_BYTES,
             &mut self.heap.fuel,
         )?;
+        let charged = self.heap.memory - before;
         let mut thread = ThreadState::new();
         thread.stack.push(function);
         self.heap.barrier(function);
-        Ok(ThreadId(self.threads.insert(thread)))
+        let id = self.threads.insert(thread);
+        if self.heap.phase == Phase::Sweeping {
+            if self.threads.is_sweep_done() {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(charged);
+            } else if (id.index() as usize) < self.threads.swept_cursor() {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(THREAD_BYTES);
+            }
+        }
+        Ok(ThreadId(id))
     }
 
     /// Makes `to` the running thread, storing the current one's stack.
@@ -3064,14 +3167,19 @@ impl Vm {
                 let values = self.stack[..self.top.min(self.stack.len())].to_vec();
                 self.stack.clear();
                 self.frames.clear();
+                self.top = 0;
                 (Ok(values), ThreadStatus::Dead)
             }
             Err(LuaError::Runtime(thrown)) => {
+                self.stack.clear();
                 self.frames.clear();
+                self.top = 0;
                 (Err(thrown.value), ThreadStatus::Dead)
             }
             Err(limit @ LuaError::Limit(_)) => {
+                self.stack.clear();
                 self.frames.clear();
+                self.top = 0;
                 self.threads.get_mut(co.0).status = ThreadStatus::Dead;
                 self.switch(from);
                 self.threads.get_mut(from.0).status = ThreadStatus::Running;

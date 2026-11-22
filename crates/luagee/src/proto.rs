@@ -238,16 +238,25 @@ pub(crate) struct Proto {
 const PROTO_OVERHEAD: usize = 240;
 /// What an upvalue's name takes beyond its bytes: the box's pointer and length in the proto's list.
 const NAME_OVERHEAD: usize = 16;
+/// What a `LocalInfo` entry takes beyond its name's bytes.
+const LOCAL_OVERHEAD: usize = 40;
 const _: () =
     assert!(std::mem::size_of::<Proto>() + 2 * std::mem::size_of::<usize>() <= PROTO_OVERHEAD);
+const _: () = assert!(std::mem::size_of::<LocalInfo>() <= LOCAL_OVERHEAD);
 
 impl Proto {
-    /// The bytes this function's code and constants are counted as.
+    /// The bytes this function's code, debug metadata, and constants are counted as.
     pub(crate) fn bytes(&self) -> usize {
         PROTO_OVERHEAD
             + self.code.len() * 16
+            + self.lines.len() * 4
             + self.constants.len() * crate::value::VALUE_BYTES
             + self.captures.len() * 2
+            + self
+                .locals
+                .iter()
+                .map(|local| local.name.len() + LOCAL_OVERHEAD)
+                .sum::<usize>()
             + self
                 .upvalue_names
                 .iter()

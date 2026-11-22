@@ -381,6 +381,52 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results(&[step])
 }
 
+/// Byte buffer that enforces `vm.limits.string_length` and charges copy fuel (1 fuel per 16 bytes)
+/// BEFORE extending storage, so an aborted call cannot copy unbounded bytes for free.
+struct VmBuf {
+    bytes: Vec<u8>,
+    uncharged: usize,
+}
+
+impl VmBuf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            uncharged: 0,
+        }
+    }
+
+    fn charge(&mut self, vm: &mut Vm, added: usize) -> Result<(), LuaError> {
+        let total = self.bytes.len().saturating_add(added);
+        if total > vm.limits.string_length {
+            return Err(vm.string_overflow());
+        }
+        let acc = self.uncharged.saturating_add(added);
+        let fuel = (acc / 16) as u64;
+        if fuel > 0 {
+            vm.charge_fuel(fuel)?;
+        }
+        self.uncharged = acc % 16;
+        Ok(())
+    }
+
+    fn push(&mut self, vm: &mut Vm, byte: u8) -> Result<(), LuaError> {
+        self.charge(vm, 1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    fn extend(&mut self, vm: &mut Vm, slice: &[u8]) -> Result<(), LuaError> {
+        self.charge(vm, slice.len())?;
+        self.bytes.extend_from_slice(slice);
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, source) = bytes_of(vm, args, 0)?;
     let (_, pattern) = bytes_of(vm, args, 1)?;
@@ -396,48 +442,46 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let anchored = pattern.first() == Some(&b'^');
     let p = usize::from(anchored);
-    let mut out = Vec::new();
+    let mut out = VmBuf::new();
     let mut s = 0;
     let mut count = 0i64;
-    // The replacement value stays on the stack while Lua code runs, so the collector sees it.
+    // Keep `replacement` rooted while callbacks run (even when coerced from a number).
+    let mut vm = vm.root_guard();
+    vm.push_root(replacement)?;
     while count < max {
-        let mut m = matcher(vm, &source, &pattern);
+        let mut m = matcher(&vm, &source, &pattern);
         let outcome = m.run(s, p);
         vm.heap.fuel.left = m.fuel;
         let captures = m.captures.clone();
         let end = match outcome {
-            Err(e) => return Err(pattern_error(vm, e)),
+            Err(e) => return Err(pattern_error(&mut vm, e)),
             Ok(end) => end,
         };
         if let Some(end) = end {
             count += 1;
-            add_value(vm, &mut out, &source, &captures, s, end, replacement)?;
+            add_value(&mut vm, &mut out, &source, &captures, s, end, replacement)?;
         }
         match end {
             Some(end) if end > s => s = end,
             _ if s < source.len() => {
-                out.push(source[s]);
+                out.push(&mut vm, source[s])?;
                 s += 1;
             }
             _ => break,
-        }
-        if out.len() > vm.limits.string_length {
-            return Err(vm.string_overflow());
         }
         vm.charge_fuel(1)?;
         if anchored {
             break;
         }
     }
-    out.extend_from_slice(&source[s.min(source.len())..]);
-    charge_copy(vm, out.len())?;
-    let result = vm.new_string(&out)?;
+    out.extend(&mut vm, &source[s.min(source.len())..])?;
+    let result = vm.new_string(out.as_slice())?;
     vm.results(&[result, Value::Number(count as f64)])
 }
 
 fn add_value(
     vm: &mut Vm,
-    out: &mut Vec<u8>,
+    out: &mut VmBuf,
     source: &[u8],
     captures: &[Capture],
     start: usize,
@@ -452,7 +496,7 @@ fn add_value(
                 let c = r[i];
                 i += 1;
                 if c != b'%' {
-                    out.push(c);
+                    out.push(vm, c)?;
                     continue;
                 }
                 // A `%` that ends the replacement stands for the NUL that ends C's string, as in LuaJIT.
@@ -465,9 +509,9 @@ fn add_value(
                     } else {
                         capture_value(vm, source, captures, index - 1, start, end)?
                     };
-                    append(vm, out, value)?;
+                    append_buf(vm, out, value)?;
                 } else {
-                    out.push(d);
+                    out.push(vm, d)?;
                 }
             }
             return Ok(());
@@ -490,8 +534,8 @@ fn add_value(
         }
     };
     match value {
-        Value::Nil | Value::Boolean(false) => out.extend_from_slice(&source[start..end]),
-        Value::String(_) | Value::Number(_) => append(vm, out, value)?,
+        Value::Nil | Value::Boolean(false) => out.extend(vm, &source[start..end])?,
+        Value::String(_) | Value::Number(_) => append_buf(vm, out, value)?,
         other => {
             return Err(vm.error(format!(
                 "invalid replacement value (a {})",
@@ -502,13 +546,13 @@ fn add_value(
     Ok(())
 }
 
-fn append(vm: &mut Vm, out: &mut Vec<u8>, value: Value) -> Result<(), LuaError> {
+fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: Value) -> Result<(), LuaError> {
     match value {
         Value::String(s) => {
             let piece = vm.heap.string_rc(s);
-            append_bytes(vm, out, &piece)
+            out.extend(vm, &piece)
         }
-        Value::Number(n) => append_bytes(vm, out, number::format(n).as_bytes()),
+        Value::Number(n) => out.extend(vm, number::format(n).as_bytes()),
         _ => Ok(()),
     }
 }

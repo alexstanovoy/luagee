@@ -23,7 +23,12 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     text.extend_from_slice(b"stack traceback:");
     let level = vm.opt_integer(args, 1, 1)?;
-    let frames = vm.traceback_text(usize::try_from(level).unwrap_or(0));
+    let level = if level < 0 {
+        0
+    } else {
+        usize::try_from(level).unwrap_or(usize::MAX)
+    };
+    let frames = vm.traceback_text(level);
     text.extend_from_slice(&frames);
     vm.push_string(&text)
 }
@@ -37,13 +42,16 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 return vm.results(&[Value::Nil]);
             }
             // Level 0 is getinfo itself, a native; level 1 the function that called it.
-            match vm.frames.iter().rev().nth((level as usize).wrapping_sub(1)) {
-                Some(frame) if level > 0 => {
-                    let line = frame.proto.lines.get(frame.pc.saturating_sub(1)).copied();
-                    (Some(frame.function), line)
-                }
-                _ if level == 0 => (None, None),
-                _ => return vm.results(&[Value::Nil]),
+            if level == 0 {
+                (None, None)
+            } else if let Some(frame) = usize::try_from(level)
+                .ok()
+                .and_then(|level| vm.frames.iter().rev().nth(level - 1))
+            {
+                let line = frame.proto.lines.get(frame.pc.saturating_sub(1)).copied();
+                (Some(frame.function), line)
+            } else {
+                return vm.results(&[Value::Nil]);
             }
         }
     };
