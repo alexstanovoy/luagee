@@ -465,7 +465,9 @@ impl Vm {
         }
         impl Drop for FuelGuard<'_> {
             fn drop(&mut self) {
-                self.vm.heap.fuel.left = self.fuel;
+                if !self.vm.retired {
+                    self.vm.heap.fuel.left = self.fuel;
+                }
             }
         }
         let fuel = std::mem::replace(&mut self.heap.fuel.left, u64::MAX);
@@ -811,7 +813,14 @@ impl Vm {
     fn charge_stack(&mut self) -> Result<(), LuaError> {
         let bytes = self.stack.capacity() * SLOT_BYTES + self.frames.capacity() * FRAME_BYTES;
         if bytes > self.stack_charged {
-            self.heap.charge(bytes - self.stack_charged)?;
+            let delta = bytes - self.stack_charged;
+            self.heap.charge(delta)?;
+            if self.heap.phase == Phase::Sweeping
+                && (self.threads.is_sweep_done()
+                    || (self.current.0.index() as usize) < self.threads.swept_cursor())
+            {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
+            }
             self.stack_charged = bytes;
         }
         Ok(())
@@ -1374,7 +1383,7 @@ impl Vm {
             if handler == Value::Nil {
                 return Err(self.call_error(value));
             }
-            self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / 64))?;
+            self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / VALUES_PER_FUEL as u64))?;
             self.stack.insert(slot, handler);
             let len = self.stack.len();
             self.set_stack(len)?;
@@ -1910,16 +1919,22 @@ impl Vm {
                             }
                             _ => {
                                 save_pc!(self, pc);
-                                let result = self.arith(op, x, y);
-                                let culprit = match self.coerce_number(x) {
-                                    Ok(Some(_)) => c,
-                                    Ok(None) => b,
-                                    Err(limit) => return Err(limit),
-                                };
-                                let result = match culprit.0 {
-                                    r if r < Rk::CONSTANT => result
-                                        .map_err(|e| self.name_error(e, &proto, pc - 1, r as u8)),
-                                    _ => result,
+                                let result = match self.arith(op, x, y) {
+                                    Ok(value) => Ok(value),
+                                    Err(error @ LuaError::Runtime(_)) => {
+                                        let culprit = match self.coerce_number(x) {
+                                            Ok(Some(_)) => c,
+                                            Ok(None) => b,
+                                            Err(limit) => return Err(limit),
+                                        };
+                                        match culprit.0 {
+                                            r if r < Rk::CONSTANT => {
+                                                Err(self.name_error(error, &proto, pc - 1, r as u8))
+                                            }
+                                            _ => Err(error),
+                                        }
+                                    }
+                                    Err(limit) => Err(limit),
                                 };
                                 located!(self, result, pc)
                             }
@@ -2880,7 +2895,23 @@ impl Vm {
                     heap.userdata
                         .sweep(step, |u| crate::heap::USERDATA_SIZE + u.bytes, |_, _| ())
                 }
-                SweepArena::Threads => self.threads.sweep(step, ThreadState::bytes, |_, _| ()),
+                SweepArena::Threads => {
+                    let current = self.current.0.index() as usize;
+                    let running_bytes = THREAD_BYTES
+                        + self.stack.capacity() * SLOT_BYTES
+                        + self.frames.capacity() * FRAME_BYTES;
+                    self.threads.sweep_indexed(
+                        step,
+                        |index, thread| {
+                            if index == current {
+                                running_bytes
+                            } else {
+                                thread.bytes()
+                            }
+                        },
+                        |_, _| (),
+                    )
+                }
                 SweepArena::Done => (0, 0),
             };
             debug_assert_eq!(slots, step, "a paid step walks every slot it paid for");
@@ -2937,14 +2968,12 @@ impl Vm {
             SweepArena::Userdata if heap.userdata.is_swept() => {
                 heap.userdata.end_sweep(crate::heap::USERDATA_SIZE)
             }
-            // The running coroutine's stack is out of its slot: counted with the arena, as the others are.
+            // Each thread's stack and frames (including the running thread's) were counted when its slot was swept.
             SweepArena::Threads if self.threads.is_swept() => {
                 self.threads.end_sweep(THREAD_BYTES)
                     + self.heap.gray.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
-                    + self.stack.capacity() * SLOT_BYTES
-                    + self.frames.capacity() * FRAME_BYTES
             }
             _ => return false,
         };
@@ -3082,7 +3111,10 @@ impl Vm {
         let id = self.threads.insert(thread);
         if self.heap.phase == Phase::Sweeping {
             if self.threads.is_sweep_done() {
-                self.heap.swept_delta = self.heap.swept_delta.saturating_add(charged);
+                self.heap.swept_delta = self
+                    .heap
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(THREAD_BYTES));
             } else if (id.index() as usize) < self.threads.swept_cursor() {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(THREAD_BYTES);
             }
@@ -3165,21 +3197,15 @@ impl Vm {
             }
             Ok(Exec::Returned) => {
                 let values = self.stack[..self.top.min(self.stack.len())].to_vec();
-                self.stack.clear();
-                self.frames.clear();
-                self.top = 0;
+                self.release_dead_stack();
                 (Ok(values), ThreadStatus::Dead)
             }
             Err(LuaError::Runtime(thrown)) => {
-                self.stack.clear();
-                self.frames.clear();
-                self.top = 0;
+                self.release_dead_stack();
                 (Err(thrown.value), ThreadStatus::Dead)
             }
             Err(limit @ LuaError::Limit(_)) => {
-                self.stack.clear();
-                self.frames.clear();
-                self.top = 0;
+                self.release_dead_stack();
                 self.threads.get_mut(co.0).status = ThreadStatus::Dead;
                 self.switch(from);
                 self.threads.get_mut(from.0).status = ThreadStatus::Running;
@@ -3190,6 +3216,15 @@ impl Vm {
         self.switch(from);
         self.threads.get_mut(from.0).status = ThreadStatus::Running;
         Ok(results)
+    }
+
+    /// Releases a dead coroutine's stack and frame `Vec` capacities and refunds their charged bytes.
+    fn release_dead_stack(&mut self) {
+        self.stack = Vec::new();
+        self.frames = Vec::new();
+        self.top = 0;
+        self.heap.memory = self.heap.memory.saturating_sub(self.stack_charged);
+        self.stack_charged = 0;
     }
 
     /// Runs the coroutine just switched to. Its loop nests in the native that resumes it (`coroutine.resume`, a

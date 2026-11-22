@@ -172,10 +172,10 @@ fn callable_call_chain_charges_fuel_proportionally_to_stack_slice() {
     let one_hop = measure(1);
     let fifty_hops = measure(50);
     let delta = fifty_hops.saturating_sub(one_hop);
-    // 49 extra __call hops shifting >= 640 values each must pay >= 49 * (1 + 640 / 64) = 539 fuel.
+    // 49 extra __call hops shifting >= 640 values each at VALUES_PER_FUEL (8) must pay >= 49 * (1 + 640 / 8) = 3969 fuel.
     assert!(
-        delta >= 500,
-        "expected >= 500 extra fuel for 49 __call hops over 640 args, got {delta} (1={one_hop}, 50={fifty_hops})"
+        delta >= 3900,
+        "expected >= 3900 extra fuel for 49 __call hops over 640 args, got {delta} (1={one_hop}, 50={fifty_hops})"
     );
 }
 
@@ -324,4 +324,192 @@ fn tailcall_preserves_metamethod_and_caller_frame_on_error() {
     "#;
     lua.exec("tailcall_mm", script)
         .expect("tail-called metamethod preserves attribution");
+}
+
+#[test]
+fn coroutine_ping_pong_during_thread_sweep_accounts_accurately() {
+    // HIGH-1: Switching coroutines during `SweepArena::Threads` must neither double-count (false
+    // Limit::Memory) nor undercount (escaping Limits::memory).
+    let cap = 320 * 1024;
+    let limits = Limits::DEFAULT
+        .with_memory(cap)
+        .with_call_depth(200)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let mut lua = new_lua(limits);
+    lua.set_gc_stress(GcStress::Incremental);
+    let script = br#"
+        local function worker(depth)
+            local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8
+            if depth > 0 then
+                return worker(depth - 1)
+            end
+            for i = 1, 80 do
+                coroutine.yield(a + b + c + d + e + f + g + h + i)
+            end
+        end
+        -- Create enough coroutines that `SweepArena::Threads` spans multiple incremental steps.
+        local cos = {}
+        for i = 1, 24 do
+            cos[i] = coroutine.create(function() worker(20) end)
+        end
+        for round = 1, 80 do
+            for i = 1, #cos do
+                local ok = coroutine.resume(cos[i])
+                assert(ok)
+            end
+        end
+        return #cos
+    "#;
+    let out = lua
+        .exec("co_sweep", script)
+        .expect("coroutine ping-pong during incremental sweep must not hit false Limit::Memory");
+    assert_eq!(out, vec![Value::Number(24.0)]);
+
+    // Undercount check: live memory reported after incremental sweep must match a full collection
+    // (within small stack/frame variance from the call boundary).
+    let after_exec = lua.memory();
+    lua.collect().expect("full collect");
+    let after_full = lua.memory();
+    assert!(
+        after_exec + 32 * 1024 >= after_full,
+        "incremental sweep undercounted coroutine stacks: after_exec={after_exec}, after_full={after_full}"
+    );
+}
+
+#[test]
+fn swept_arena_refill_does_not_overcount_slot_size() {
+    // MEDIUM-2: Refilling already-counted empty slots in an earlier swept arena (e.g. Tables)
+    // while later arenas are sweeping must not overcount SLOT_SIZE into `swept_delta`.
+    let cap = 512 * 1024;
+    let limits = Limits::DEFAULT
+        .with_memory(cap)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let mut lua = new_lua(limits);
+    lua.set_gc_stress(GcStress::Incremental);
+    let script = br#"
+        -- Create closures+cells so `SweepArena::Cells` runs after `Tables` finishes sweeping,
+        -- and create/drop tables so `Tables` has hundreds of already-counted free slots.
+        local cells = {}
+        for i = 1, 800 do
+            local x = i
+            cells[i] = function() return x end
+        end
+        local keep = {}
+        for i = 1, 1200 do
+            keep[i] = {}
+        end
+        for i = 1, 1200, 2 do
+            keep[i] = nil
+        end
+        collectgarbage("collect")
+        -- Churn table allocations in free slots across many incremental sweep cycles.
+        for round = 1, 60 do
+            for i = 1, 1200, 2 do
+                keep[i] = {}
+            end
+            for i = 1, 1200, 2 do
+                keep[i] = nil
+            end
+        end
+        return #cells
+    "#;
+    let out = lua
+        .exec("refill_slots", script)
+        .expect("refilling already-counted empty slots must not trigger spurious Limit::Memory");
+    assert_eq!(out, vec![Value::Number(800.0)]);
+}
+
+#[test]
+fn compile_failure_does_not_leak_proto_memory() {
+    // MEDIUM-3: Failed compilations that already compiled inner functions must refund their
+    // charged `Proto` bytes from `heap.memory` and never add them to `swept_delta`.
+    let mut lua = new_lua(Limits::DEFAULT);
+    // 20 inner functions with long local names (~5 KiB of Proto bytes), followed by a compile error
+    // (`break` outside loop).
+    let mut src = String::new();
+    let long_var = "v".repeat(200);
+    for i in 0..20 {
+        src.push_str(&format!(
+            "local function f{i}() local {long_var}{i} = {i} return {long_var}{i} end\n"
+        ));
+    }
+    src.push_str("break\n");
+
+    lua.collect().expect("initial collect");
+    let before = lua.memory();
+    for _ in 0..80 {
+        let err = lua
+            .load("bad", src.as_bytes())
+            .expect_err("break outside loop must fail to compile");
+        assert!(matches!(err, Error::Syntax { .. }), "unexpected: {err:?}");
+    }
+    let after = lua.memory();
+    let leaked = after.saturating_sub(before);
+    // Without refunding `charged_protos`, 80 failed loads leak > 400 KiB of phantom memory.
+    assert!(
+        leaked < 32 * 1024,
+        "failed compilations leaked {leaked} bytes into heap.memory (before={before}, after={after})"
+    );
+}
+
+#[test]
+fn arith_metamethod_does_not_double_charge_string_coercion() {
+    // LOW-5: `Op::Arith` must not coerce `x` a second time when `self.arith` succeeded.
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(1_000_000)
+        .with_fuel_per_tick(1_000_000);
+    let mut lua = new_lua(limits);
+    lua.exec(
+        "setup",
+        br#"
+        s = string.rep(" ", 16000) .. "1"
+        t = setmetatable({}, { __add = function() return 42 end })
+        "#,
+    )
+    .expect("setup");
+
+    let run = lua.load("run", b"return s + t").expect("load");
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let out = lua.call(run, &[]).expect("call");
+    let spent = before - lua.tick_fuel_left();
+    assert_eq!(out, vec![Value::Number(42.0)]);
+    // Coercing a 16,001-byte string costs 1000 fuel once; double-coercing it costs >= 2000 fuel.
+    assert!(
+        spent < 1500,
+        "Op::Arith double-coerced left operand on success: spent={spent} fuel"
+    );
+}
+
+#[test]
+fn dead_coroutine_reclaims_stack_capacity() {
+    // LOW-6: A dead coroutine must drop its stack and frame Vec capacities and refund `heap.memory`.
+    let mut lua = new_lua(Limits::DEFAULT);
+    lua.exec(
+        "setup",
+        br#"
+        local function deep(n)
+            local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8
+            if n > 0 then
+                return deep(n - 1) + a - a
+            end
+            return b + c + d + e + f + g + h
+        end
+        dead_co = coroutine.create(function() return deep(120) end)
+        "#,
+    )
+    .expect("setup");
+    lua.collect().expect("baseline collect");
+    let before = lua.memory();
+
+    lua.exec("run", b"assert(coroutine.resume(dead_co))")
+        .expect("resume");
+    let after = lua.memory();
+    // 120 frames (~23 KiB) + stack (~15 KiB) would remain retained if Vec capacities weren't dropped.
+    assert!(
+        after < before + 8 * 1024,
+        "dead coroutine retained Vec capacities: before={before}, after={after}"
+    );
 }

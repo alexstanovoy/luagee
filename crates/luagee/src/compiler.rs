@@ -32,7 +32,7 @@ const FIELDS_PER_FLUSH: u32 = 50;
 /// nested x upvalues), not by the size of the source, so it is paid for as it is done.
 pub(super) const CAPTURE_FUEL: u64 = 4;
 
-/// Compiles a chunk: a vararg function of no parameters.
+/// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
 pub(crate) fn compile(
     block: &Block,
     chunk: Rc<str>,
@@ -40,7 +40,7 @@ pub(crate) fn compile(
     heap: &mut Heap,
     max_depth: u32,
     max_upvalues: u8,
-) -> Compile<Rc<Proto>> {
+) -> Compile<(Rc<Proto>, usize)> {
     let mut resolver = Resolver {
         functions: Vec::new(),
         scope: ScopeIndex::new(),
@@ -60,8 +60,15 @@ pub(crate) fn compile(
         depth: 0,
         max_depth,
         max_upvalues: usize::from(max_upvalues),
+        charged_protos: 0,
     };
-    compiler.function_proto(&[], true, block, 0, 0)
+    match compiler.function_proto(&[], true, block, 0, 0) {
+        Ok(proto) => Ok((proto, compiler.charged_protos)),
+        Err(error) => {
+            compiler.heap.memory = compiler.heap.memory.saturating_sub(compiler.charged_protos);
+            Err(error)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -446,6 +453,8 @@ struct Compiler<'h> {
     max_depth: u32,
     /// `Limits::function_upvalues`: a function's captures may not outgrow it, so an upvalue's index fits its `u8`.
     max_upvalues: usize,
+    /// Total `Proto` bytes charged against `heap.memory` during this compilation, refunded on failure.
+    charged_protos: usize,
 }
 
 /// The names of a function's upvalues, by index.
@@ -780,9 +789,11 @@ impl Compiler<'_> {
             line,
             visited: Cell::new(0),
         };
+        let bytes = proto.bytes();
         self.heap
-            .charge_proto(proto.bytes())
+            .charge(bytes)
             .map_err(|_| ParseError::Limit(Limit::Memory))?;
+        self.charged_protos = self.charged_protos.saturating_add(bytes);
         self.leave();
         Ok(Rc::new(proto))
     }

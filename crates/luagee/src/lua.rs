@@ -76,7 +76,7 @@ pub(crate) fn compile_chunk(
         Err(ParseError::Syntax(e)) => return Ok(Err(format!("{chunk}:{}: {}", e.line, e.message))),
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
-    let proto = match crate::compiler::compile(
+    let (proto, charged_protos) = match crate::compiler::compile(
         &block,
         chunk.into(),
         name,
@@ -84,7 +84,7 @@ pub(crate) fn compile_chunk(
         vm.limits.syntax_depth,
         vm.limits.function_upvalues,
     ) {
-        Ok(proto) => proto,
+        Ok(compiled) => compiled,
         Err(ParseError::Syntax(e)) => return Ok(Err(format!("{chunk}:{}: {}", e.line, e.message))),
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
@@ -93,7 +93,15 @@ pub(crate) fn compile_chunk(
         upvalues: Rc::from(Vec::new()),
         env: vm.globals,
     };
-    Ok(Ok(Value::Function(vm.heap.new_function(function)?)))
+    let id = match vm.heap.new_function(function) {
+        Ok(id) => id,
+        Err(error) => {
+            vm.heap.memory = vm.heap.memory.saturating_sub(charged_protos);
+            return Err(error);
+        }
+    };
+    vm.heap.record_swept_delta(charged_protos);
+    Ok(Ok(Value::Function(id)))
 }
 
 impl Lua {

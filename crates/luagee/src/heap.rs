@@ -322,6 +322,16 @@ impl<T> Arena<T> {
         &mut self,
         budget: usize,
         size: impl Fn(&T) -> usize,
+        freed: impl FnMut(u32, T),
+    ) -> (usize, usize) {
+        self.sweep_indexed(budget, |_, object| size(object), freed)
+    }
+
+    /// As [`sweep`](Self::sweep), passing each kept slot's arena index to `size`.
+    pub(crate) fn sweep_indexed(
+        &mut self,
+        budget: usize,
+        size: impl Fn(usize, &T) -> usize,
         mut freed: impl FnMut(u32, T),
     ) -> (usize, usize) {
         let start = self.swept;
@@ -334,7 +344,7 @@ impl<T> Arena<T> {
         for i in start..end {
             let slot = &mut self.slots[i];
             if std::mem::replace(&mut slot.marked, false) {
-                kept += slot.object.as_ref().map_or(0, &size);
+                kept += slot.object.as_ref().map_or(0, |object| size(i, object));
             } else if let Some(object) = slot.object.take() {
                 self.objects -= 1;
                 // Retire exhausted generations; a stale handle must never become valid again.
@@ -674,13 +684,6 @@ impl Heap {
         }
     }
 
-    /// Counts compiled `Proto` bytes; if a sweep is under way, marking already ended so the sweep will not see them.
-    pub(crate) fn charge_proto(&mut self, bytes: usize) -> Result<(), LuaError> {
-        self.charge(bytes)?;
-        self.record_swept_delta(bytes);
-        Ok(())
-    }
-
     /// The interned string with these bytes, made if needed.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<StrId, LuaError> {
         let hash = self.hasher.bytes(bytes);
@@ -726,7 +729,9 @@ impl Heap {
         });
         if self.phase == Phase::Sweeping {
             if self.strings.is_sweep_done() {
-                self.swept_delta = self.swept_delta.saturating_add(charged);
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(STRING_OVERHEAD));
             } else if (id.index() as usize) < self.strings.swept_cursor() {
                 self.swept_delta = self
                     .swept_delta
@@ -878,7 +883,9 @@ impl Heap {
         let id = self.tables.insert(table);
         if self.phase == Phase::Sweeping {
             if self.tables.is_sweep_done() {
-                self.swept_delta = self.swept_delta.saturating_add(charged);
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(TABLE_SIZE));
             } else if (id.index() as usize) < self.tables.swept_cursor() {
                 self.swept_delta = self.swept_delta.saturating_add(bytes);
             }
@@ -941,7 +948,9 @@ impl Heap {
         let id = self.functions.insert(function);
         if self.phase == Phase::Sweeping {
             if self.functions.is_sweep_done() {
-                self.swept_delta = self.swept_delta.saturating_add(charged);
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(FUNCTION_SIZE));
             } else if (id.index() as usize) < self.functions.swept_cursor() {
                 self.swept_delta = self.swept_delta.saturating_add(size);
             }
@@ -964,7 +973,9 @@ impl Heap {
         let id = self.cells.insert(value);
         if self.phase == Phase::Sweeping {
             if self.cells.is_sweep_done() {
-                self.swept_delta = self.swept_delta.saturating_add(charged);
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(CELL_SIZE));
             } else if (id.index() as usize) < self.cells.swept_cursor() {
                 self.swept_delta = self.swept_delta.saturating_add(CELL_SIZE);
             }
@@ -1010,7 +1021,9 @@ impl Heap {
         });
         if self.phase == Phase::Sweeping {
             if self.userdata.is_sweep_done() {
-                self.swept_delta = self.swept_delta.saturating_add(charged);
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(USERDATA_SIZE));
             } else if (id.index() as usize) < self.userdata.swept_cursor() {
                 self.swept_delta = self.swept_delta.saturating_add(size);
             }
