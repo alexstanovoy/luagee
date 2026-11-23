@@ -10,10 +10,18 @@ use std::rc::Rc;
 
 #[allow(
     clippy::duplicate_mod,
+    reason = "the wasm runner also includes the shared fuzz oracle"
+)]
+#[path = "fuzz_oracle.rs"]
+mod fuzz_oracle;
+#[allow(
+    clippy::duplicate_mod,
     reason = "the wasm runner also includes the external embedding test module"
 )]
 #[path = "host_api.rs"]
 mod host_api;
+
+pub use fuzz_oracle::FUZZ_LIMITS;
 
 use luagee::{Error, GcStress, Limit, Limits, Loader, Lua};
 
@@ -141,20 +149,6 @@ impl Kind {
     }
 }
 
-/// Small limits, so each input ends fast: those the fuzz targets run their inputs under.
-pub const FUZZ_LIMITS: Limits = Limits::DEFAULT
-    .with_fuel_per_call(200_000)
-    .with_fuel_per_tick(400_000)
-    .with_memory(8 << 20)
-    .with_string_length(1 << 20)
-    .with_call_depth(400)
-    .with_syntax_depth(100)
-    .with_pattern_depth(100)
-    .with_function_upvalues(60)
-    .with_module_size(1 << 16)
-    .with_scripts_size(1 << 18)
-    .with_module_count(32);
-
 struct Interpreter {
     lua: Lua,
     printed: Rc<RefCell<Vec<u8>>>,
@@ -179,55 +173,17 @@ fn interpreter(limits: Limits, stress: GcStress, loader: impl Loader + 'static) 
     Interpreter { lua, printed }
 }
 
-/// What the fuzz target checks of a run, but for the real memory it held (which needs the host's allocator): any
-/// outcome of the input is fine; the interpreter's count of its memory stays near the cap; and the interpreter still
-/// runs a function after it (a collection the script left may take a few ticks' fuel, and what the script left alive
-/// may fill the cap, which is the cap working), and still collects.
+/// What the fuzz target checks of a run, but for the real memory it held (which needs the host's allocator).
 pub fn survives(lua: &mut Lua, input: &[u8], repetitions: usize) -> Result<(), String> {
-    // Loaded first: the input may use up the source limits, which last the interpreter's life.
-    let after = lua
-        .load(
-            "after",
-            b"local t = {} for i = 1, 10 do t[i] = i end return #t",
-        )
-        .map_err(|e| format!("the probe does not compile: {e}"))?;
-    lua.pin(after).expect("root fits");
-    for attempt in 0..repetitions {
-        if attempt > 0 {
-            lua.begin_tick();
+    fuzz_oracle::survives_with(lua, |lua| {
+        for attempt in 0..repetitions {
+            if attempt > 0 {
+                lua.begin_tick();
+            }
+            let _ = lua.exec("fuzz", input);
         }
-        let _ = lua.exec("fuzz", input);
-    }
-    let ceiling = FUZZ_LIMITS.memory + FUZZ_LIMITS.memory / 4;
-    if lua.memory() > ceiling {
-        return Err(format!(
-            "counted {} bytes, past the ceiling {ceiling}",
-            lua.memory()
-        ));
-    }
-    let mut ran = Err(Error::Limit(Limit::FuelPerCall));
-    for _ in 0..10 {
-        lua.begin_tick();
-        ran = lua.call(after, &[]);
-        if !matches!(
-            ran,
-            Err(Error::Limit(Limit::FuelPerCall | Limit::FuelPerTick))
-        ) {
-            break;
-        }
-    }
-    match ran {
-        Ok(values) if values.len() == 1 => {}
-        Err(Error::Limit(Limit::Memory)) => {}
-        other => return Err(format!("the interpreter broke: {other:?}")),
-    }
-    match lua.collect() {
-        Ok(()) if lua.memory() > FUZZ_LIMITS.memory => {
-            Err(format!("a collection left {} bytes", lua.memory()))
-        }
-        Ok(()) | Err(Error::Limit(Limit::Memory)) => Ok(()),
-        Err(error) => Err(format!("a collection failed: {error:?}")),
-    }
+        Ok(())
+    })
 }
 
 fn first_difference(printed: &[u8], expected: &[u8]) -> usize {

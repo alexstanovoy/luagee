@@ -116,6 +116,18 @@ pub fn pow(a: f64, b: f64) -> f64 {
     math::pow(a, b)
 }
 
+/// LuaJIT's 32-bit signed integer conversion: out-of-range and non-finite values become `i32::MIN`
+/// (x86-64's "integer indefinite").
+#[must_use]
+#[inline]
+pub(crate) fn to_int32_indefinite(n: f64) -> i32 {
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&n) {
+        n as i32
+    } else {
+        i32::MIN
+    }
+}
+
 /// The integer a double stands for, when it is one and fits: table keys, string positions, counts.
 #[must_use]
 #[inline]

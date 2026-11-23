@@ -1,0 +1,985 @@
+//! The interpreter: the dispatch loop, calls, metamethods, errors, coroutines and the collector.
+//!
+//! Lua calls are frames on the interpreter's own stack, never Rust recursion. A native function (a library
+//! function or a metamethod run from inside an instruction) that calls back into Lua nests the loop once, and that
+//! nesting is bounded; a coroutine cannot yield across it, as in Lua 5.1.
+
+mod call;
+mod coroutine;
+mod gc;
+mod interp;
+#[cfg(test)]
+mod tests;
+
+use std::rc::Rc;
+
+use crate::Limit;
+use crate::Limits;
+use crate::heap::{Arena, Heap, Phase};
+use crate::number;
+use crate::proto::Proto;
+use crate::value::{CellId, FuncId, StrId, TableId, ThreadId, VALUE_BYTES, Value};
+
+#[cfg(test)]
+use gc::TRACE_PIECE;
+use gc::{GC_STEP, MIN_THRESHOLD, SweepArena};
+
+/// How deeply native functions may nest Lua calls ("C stack overflow" past it), as Lua 5.1's C calls do.
+/// Mixed nesting, parsing and pattern matching are checked on a 1 MiB native stack, and under wasmtime with a
+/// 448 KiB engine stack and a 512 KiB module stack (`tests/hostile/deepest_native_nesting_*.lua`). Frame sizes
+/// depend on the toolchain and engine instrumentation; embedders must budget their own callback frames too.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 200;
+/// How many frames a traceback keeps.
+const TRACEBACK_FRAMES: usize = 16;
+/// The slots of a coroutine's stack, counted as this many bytes each.
+const SLOT_BYTES: usize = VALUE_BYTES;
+/// The bytes a frame is counted as.
+const FRAME_BYTES: usize = 192;
+/// The bytes a coroutine is counted as, beyond its stack.
+pub(crate) const THREAD_BYTES: usize = 256;
+const _: () = assert!(crate::heap::slot_size::<ThreadState>() <= THREAD_BYTES);
+const _: () = assert!(std::mem::size_of::<Frame>() <= FRAME_BYTES);
+
+/// The fuel an allocation costs beyond its instruction (a string, table or closure: made, counted, collected later).
+pub(crate) const ALLOCATION_FUEL: u64 = 4;
+/// The values copied for one unit of fuel, where one instruction moves many (calls, returns, `...`, constructors).
+pub(crate) const VALUES_PER_FUEL: usize = 8;
+/// The objects the collector traces or sweeps for one unit of fuel.
+pub(crate) const GC_OBJECTS_PER_FUEL: usize = 4;
+
+/// Why a call ended early, inside the interpreter: what host functions return to raise an error.
+#[derive(Clone, Debug)]
+#[must_use]
+pub enum LuaError {
+    /// A Lua error, catchable by `pcall`. Boxed: every `Result` the interpreter returns carries an error's size, and
+    /// the dispatch loop, which native calls back into Lua nest, holds dozens of them; a small error keeps that
+    /// nesting cheap on a small native stack (wasm's).
+    Runtime(Box<Thrown>),
+    /// A limit was crossed: nothing in the script can catch it.
+    Limit(Limit),
+}
+
+/// A Lua error on its way to the `pcall` that catches it, or to the host.
+#[derive(Clone, Debug)]
+pub struct Thrown {
+    /// The error value.
+    pub value: Value,
+    /// Where the Lua calls stood when it was raised.
+    pub traceback: Traceback,
+    /// Whether the error position is already in the message (or must not be added).
+    pub located: bool,
+}
+
+impl LuaError {
+    /// A Lua error with this value.
+    pub fn runtime(value: Value, traceback: Traceback, located: bool) -> LuaError {
+        LuaError::Runtime(Box::new(Thrown {
+            value,
+            traceback,
+            located,
+        }))
+    }
+}
+
+// The error stays two words, so that a `Result<Value, LuaError>` stays three.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LuaError>() <= 16);
+
+/// Where the Lua calls running at an error stood, innermost first: kept as functions and instruction indexes, and
+/// turned into text only when the error reaches the host (most errors are caught and never shown).
+#[derive(Clone, Debug, Default)]
+pub struct Traceback(Vec<(Rc<Proto>, usize)>);
+
+impl Traceback {
+    /// `chunk:line` per frame, innermost first.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(proto, pc)| Vm::position(proto, *pc))
+            .collect()
+    }
+}
+
+/// A native function's arguments: `count` values on the stack from `base`.
+#[derive(Clone, Copy, Debug)]
+pub struct Args {
+    pub(crate) owner: u64,
+    pub(crate) serial: u64,
+    pub(crate) base: usize,
+    pub(crate) count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Frame {
+    pub(crate) function: FuncId,
+    pub(crate) proto: Rc<Proto>,
+    pub(crate) upvalues: Rc<[CellId]>,
+    pub(crate) pc: usize,
+    pub(crate) base: usize,
+    /// Where the function sat: its results go there.
+    pub(crate) slot: usize,
+    /// The results the caller wants, -1 for all.
+    pub(crate) want: i32,
+    pub(crate) varargs: (usize, usize),
+    /// Whether returning from this frame ends the loop that runs it (a call from Rust).
+    pub(crate) boundary: bool,
+    /// Set when this frame is the function a `pcall` or `xpcall` runs: errors below it stop here.
+    pub(crate) catch: Option<Catch>,
+    /// Set when an instruction of the frame below set this function off as a metamethod handler: though entered
+    /// from Rust (a boundary), it is called from Lua code, which is where its errors at level 2 point.
+    pub(crate) metamethod: Option<&'static str>,
+}
+
+/// A `pcall` or `xpcall` waiting on its function's frame: its handler (nil for `pcall`) and the results its caller
+/// wants. The `pcall` itself sat in the slot just below the frame's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Catch {
+    pub(crate) handler: Value,
+    pub(crate) want: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadStatus {
+    Fresh,
+    Suspended,
+    Running,
+    Normal,
+    Dead,
+}
+
+#[derive(Debug)]
+pub(crate) struct ThreadState {
+    pub(crate) stack: Vec<Value>,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) top: usize,
+    pub(crate) status: ThreadStatus,
+    /// Where a suspended coroutine's yield left its values and where the values a resume passes in go.
+    pub(crate) pending: Option<Pending>,
+    /// The native nesting when this coroutine was last resumed.
+    pub(crate) depth: u32,
+    /// The bytes of this coroutine's stack already counted against the memory cap (while it runs, `Vm::stack_charged`
+    /// holds them).
+    pub(crate) charged: usize,
+}
+
+impl ThreadState {
+    /// The counted bytes of a coroutine out of its slot's storage: its stack and frames.
+    fn bytes(&self) -> usize {
+        THREAD_BYTES + self.stack.capacity() * SLOT_BYTES + self.frames.capacity() * FRAME_BYTES
+    }
+
+    fn new() -> ThreadState {
+        ThreadState {
+            stack: Vec::new(),
+            frames: Vec::new(),
+            top: 0,
+            status: ThreadStatus::Fresh,
+            pending: None,
+            depth: 0,
+            charged: 0,
+        }
+    }
+}
+
+/// A yield waiting for its resume.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pending {
+    /// Where the yielded values start.
+    pub(crate) values: usize,
+    /// Where the resume's values go, as the yield call's (or the `pcall` around it) results.
+    pub(crate) slot: usize,
+    pub(crate) want: i32,
+    /// Whether the yield ran inside `pcall(coroutine.yield, ...)`: the resume's values then follow a `true`.
+    pub(crate) protected: bool,
+}
+
+/// What a `pcall` called from Lua did.
+pub(crate) enum Protected {
+    /// Pushed its function's frame.
+    Frame,
+    /// Ran a native function and left its results.
+    Done,
+    /// Ran `coroutine.yield`: the coroutine suspends.
+    Yielded,
+}
+
+/// How the running native was called: what its argument errors name it, and where its errors say it was called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallSite {
+    /// No native runs: Lua code runs its instructions.
+    None,
+    /// By a call instruction of the running Lua function, of the function in this register.
+    Call { register: u8 },
+    /// By a tail call of the running Lua function. As in LuaJIT, the function that made the call is gone: the native
+    /// reports from that function's caller.
+    Tail,
+    /// As the handler of a metamethod an instruction of the running Lua function set off.
+    Meta { event: &'static str },
+    /// By another native.
+    Native,
+}
+
+impl CallSite {
+    /// Whether Lua code called the native (so its errors have a position).
+    pub(crate) fn is_from_lua(self) -> bool {
+        matches!(
+            self,
+            CallSite::Call { .. } | CallSite::Tail | CallSite::Meta { .. }
+        )
+    }
+}
+
+/// The collector's test modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcStress {
+    /// Collect when memory says so.
+    Off,
+    /// A whole collection at every one of the collector's points.
+    Full,
+    /// Always an incremental collection under way, a few values traced or slots swept per point: the most interleaving that still lets a collection end.
+    Incremental,
+}
+
+impl GcStress {
+    fn step(self) -> usize {
+        if self == GcStress::Incremental {
+            8
+        } else {
+            GC_STEP
+        }
+    }
+}
+
+/// How the loop stopped.
+pub(crate) enum Exec {
+    Returned,
+    Yielded,
+}
+
+/// The metamethod names, interned once.
+pub(crate) struct Names {
+    pub(crate) index: StrId,
+    pub(crate) newindex: StrId,
+    pub(crate) call: StrId,
+    pub(crate) add: StrId,
+    pub(crate) sub: StrId,
+    pub(crate) mul: StrId,
+    pub(crate) div: StrId,
+    pub(crate) modulo: StrId,
+    pub(crate) pow: StrId,
+    pub(crate) unm: StrId,
+    pub(crate) concat: StrId,
+    pub(crate) len: StrId,
+    pub(crate) eq: StrId,
+    pub(crate) lt: StrId,
+    pub(crate) le: StrId,
+    pub(crate) tostring: StrId,
+    pub(crate) metatable: StrId,
+    pub(crate) name: StrId,
+}
+
+/// The host's sink for `print`.
+pub type PrintSink = Box<dyn FnMut(&[u8])>;
+
+/// The interpreter's state; host functions get it to read their arguments and push their results.
+pub struct Vm {
+    pub(crate) owner: u64,
+    pub(crate) retired: bool,
+    pub(crate) heap: Heap,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) frames: Vec<Frame>,
+    /// The end of the values an open call or `...` left.
+    pub(crate) top: usize,
+    pub(crate) threads: Arena<ThreadState>,
+    pub(crate) current: ThreadId,
+    pub(crate) main: ThreadId,
+    pub(crate) globals: TableId,
+    pub(crate) table_reads: Option<crate::table_reads::TableReads>,
+    /// Modules `require` has loaded (`package.loaded`).
+    pub(crate) loaded: TableId,
+    pub(crate) string_meta: Option<TableId>,
+    pub(crate) names: Names,
+    /// Values the host keeps across calls.
+    pub(crate) pinned: Vec<Value>,
+    /// Temporary GC roots held across re-entrant native calls via [`RootGuard`].
+    pub(crate) temp_roots: Vec<Value>,
+    pub(crate) limits: Limits,
+    pub(crate) tick_fuel: u64,
+    pub(crate) native_depth: u32,
+    pub(crate) host_depth: u32,
+    pub(crate) active_serial: u64,
+    next_serial: u64,
+    /// How the running native was called.
+    pub(crate) call_site: CallSite,
+    pub(crate) yielding: bool,
+    pub(crate) gc_threshold: usize,
+    pub(crate) gc_epoch: u64,
+    pub(crate) gc_requested: bool,
+    /// The arena the sweep is in.
+    gc_arena: SweepArena,
+    /// The counted bytes the sweep kept so far.
+    gc_kept: usize,
+    /// The bytes of compiled code the current collection found alive.
+    pub(crate) gc_protos: usize,
+    /// A test mode that collects far more often than needed, to find a root or a barrier missing.
+    pub(crate) gc_stress: GcStress,
+    pub(crate) stack_charged: usize,
+    pub(crate) scripts_loaded: usize,
+    pub(crate) modules_loaded: u32,
+    pub(crate) random: crate::stdlib::Random,
+    pub(crate) print: Option<PrintSink>,
+    pub(crate) loader: Option<Box<dyn crate::Loader>>,
+}
+
+/// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
+struct UnwindScope<'a> {
+    vm: &'a mut Vm,
+    completed: bool,
+}
+
+impl Drop for UnwindScope<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.vm.retired = true;
+            self.vm.heap.fuel.left = 0;
+        }
+    }
+}
+
+/// RAII guard that keeps temporary `Value`s rooted in `Vm::temp_roots` across re-entrant Lua calls and drops them
+/// automatically on return, error, or unwind.
+pub(crate) struct RootGuard<'a> {
+    vm: &'a mut Vm,
+    saved: usize,
+}
+
+impl RootGuard<'_> {
+    /// Roots `value` for the lifetime of this guard and returns its slot index for [`set_root`](Self::set_root).
+    pub(crate) fn push_root(&mut self, value: Value) -> Result<usize, LuaError> {
+        if self.vm.temp_roots.len() == self.vm.temp_roots.capacity() {
+            let growth = self.vm.temp_roots.capacity().max(4);
+            self.vm.heap.charge(
+                growth
+                    .checked_mul(SLOT_BYTES)
+                    .ok_or(LuaError::Limit(Limit::Memory))?,
+            )?;
+            self.vm.temp_roots.reserve_exact(growth);
+        }
+        self.vm.heap.barrier(value);
+        let slot = self.vm.temp_roots.len();
+        self.vm.temp_roots.push(value);
+        Ok(slot)
+    }
+
+    /// Replaces a previously pushed temporary root slot, maintaining the GC write barrier.
+    pub(crate) fn set_root(&mut self, slot: usize, value: Value) {
+        self.vm.heap.barrier(value);
+        self.vm.temp_roots[slot] = value;
+    }
+}
+
+impl Drop for RootGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.temp_roots.truncate(self.saved);
+    }
+}
+
+impl std::ops::Deref for RootGuard<'_> {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        self.vm
+    }
+}
+
+impl std::ops::DerefMut for RootGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Vm {
+        self.vm
+    }
+}
+
+/// Byte buffer that enforces `vm.limits.string_length` and charges copy fuel (1 fuel per 16 bytes)
+/// BEFORE extending storage, so an aborted call cannot copy unbounded bytes for free.
+pub(crate) struct VmBuf {
+    bytes: Vec<u8>,
+    uncharged: usize,
+}
+
+impl VmBuf {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            uncharged: 0,
+        }
+    }
+
+    fn charge(&mut self, vm: &mut Vm, added: usize) -> Result<(), LuaError> {
+        let total = self
+            .bytes
+            .len()
+            .checked_add(added)
+            .ok_or_else(|| vm.string_overflow())?;
+        if total > vm.limits.string_length {
+            return Err(vm.string_overflow());
+        }
+        if total > (isize::MAX as usize).min(vm.heap.ceiling()) {
+            return Err(LuaError::Limit(Limit::Memory));
+        }
+        let acc = self.uncharged.saturating_add(added);
+        let fuel = (acc / 16) as u64;
+        if fuel > 0 {
+            vm.charge_fuel(fuel)?;
+        }
+        self.uncharged = acc % 16;
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, vm: &mut Vm, byte: u8) -> Result<(), LuaError> {
+        self.charge(vm, 1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    pub(crate) fn extend(&mut self, vm: &mut Vm, slice: &[u8]) -> Result<(), LuaError> {
+        self.charge(vm, slice.len())?;
+        self.bytes.extend_from_slice(slice);
+        Ok(())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Vm {
+    /// Starts an RAII scope for temporary GC roots held across re-entrant native calls.
+    pub(crate) fn root_guard(&mut self) -> RootGuard<'_> {
+        let saved = self.temp_roots.len();
+        RootGuard { vm: self, saved }
+    }
+
+    /// Runs a trusted host operation outside script fuel accounting, restoring the fuel counter on return or unwind.
+    pub(crate) fn unmetered<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        struct FuelGuard<'a> {
+            vm: &'a mut Vm,
+            fuel: u64,
+        }
+        impl Drop for FuelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.vm.retired {
+                    self.vm.heap.fuel.left = self.fuel;
+                }
+            }
+        }
+        let fuel = std::mem::replace(&mut self.heap.fuel.left, u64::MAX);
+        let guard = FuelGuard { vm: self, fuel };
+        f(guard.vm)
+    }
+
+    /// Allocation never collects: host temporaries stay valid until explicit reentry/collection.
+    pub(crate) fn allocate_table(
+        &mut self,
+        array: usize,
+        hash: usize,
+    ) -> Result<TableId, LuaError> {
+        self.heap.new_table(array, hash)
+    }
+
+    pub(crate) fn new(limits: Limits, keys: crate::Keys, owner: u64) -> Result<Vm, LuaError> {
+        assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
+        let mut heap = Heap::new(limits.memory, keys.hash, owner);
+        let mut intern = |s: &str| heap.intern(s.as_bytes());
+        let names = Names {
+            index: intern("__index")?,
+            newindex: intern("__newindex")?,
+            call: intern("__call")?,
+            add: intern("__add")?,
+            sub: intern("__sub")?,
+            mul: intern("__mul")?,
+            div: intern("__div")?,
+            modulo: intern("__mod")?,
+            pow: intern("__pow")?,
+            unm: intern("__unm")?,
+            concat: intern("__concat")?,
+            len: intern("__len")?,
+            eq: intern("__eq")?,
+            lt: intern("__lt")?,
+            le: intern("__le")?,
+            tostring: intern("__tostring")?,
+            metatable: intern("__metatable")?,
+            name: intern("__name")?,
+        };
+        let globals = heap.new_table(0, 64)?;
+        let loaded = heap.new_table(0, 16)?;
+        let mut threads = Arena::new(owner);
+        let main = ThreadId(threads.insert(ThreadState::new()));
+        threads.get_mut(main.0).status = ThreadStatus::Running;
+        heap.fuel.left = limits.fuel_per_call;
+        Ok(Vm {
+            owner,
+            retired: false,
+            heap,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            top: 0,
+            threads,
+            current: main,
+            main,
+            globals,
+            table_reads: None,
+            loaded,
+            string_meta: None,
+            names,
+            pinned: Vec::new(),
+            temp_roots: Vec::new(),
+            limits,
+            tick_fuel: limits.fuel_per_tick,
+            native_depth: 0,
+            host_depth: 0,
+            active_serial: 0,
+            next_serial: 0,
+            call_site: CallSite::None,
+            yielding: false,
+            gc_threshold: MIN_THRESHOLD,
+            gc_epoch: 0,
+            gc_requested: false,
+            gc_arena: SweepArena::Strings,
+            gc_kept: 0,
+            gc_protos: 0,
+            gc_stress: GcStress::Off,
+            stack_charged: 0,
+            scripts_loaded: 0,
+            modules_loaded: 0,
+            random: crate::stdlib::Random::new(keys.random),
+            print: None,
+            loader: None,
+        })
+    }
+
+    // --- errors ----------------------------------------------------------------------------------------------
+
+    /// A runtime error with a message; the position of the running Lua code is added where it is raised.
+    pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
+        match self.heap.intern(message.as_ref()) {
+            Ok(s) => LuaError::runtime(Value::String(s), Traceback::default(), false),
+            Err(e) => e,
+        }
+    }
+
+    /// Lua's error for a string longer than the longest a script may build.
+    pub(crate) fn string_overflow(&mut self) -> LuaError {
+        self.error("string length overflow")
+    }
+
+    /// Spends fuel for work a native does (bytes copied, pattern steps).
+    #[inline]
+    pub fn charge_fuel(&mut self, amount: u64) -> Result<(), LuaError> {
+        if self.retired {
+            return Err(self.error(crate::error::RETIRED_MESSAGE));
+        }
+        self.heap.fuel.spend(amount)
+    }
+
+    pub(crate) fn unwind_scope<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        let mut scope = UnwindScope {
+            vm: self,
+            completed: false,
+        };
+        let result = run(&mut *scope.vm);
+        scope.completed = true;
+        if scope.vm.retired {
+            Err(scope.vm.error(crate::error::RETIRED_MESSAGE))
+        } else {
+            result
+        }
+    }
+
+    /// `chunk:line` of a frame's current instruction.
+    fn position(proto: &Proto, pc: usize) -> String {
+        let line = proto.lines.get(pc).copied().unwrap_or(proto.line);
+        format!("{}:{}", proto.chunk, line)
+    }
+
+    /// Adds the position (of the running frame at `pc`, else its saved pc) and a traceback to an error not located yet.
+    pub(crate) fn locate(&mut self, error: LuaError, pc: Option<usize>) -> LuaError {
+        let position = self
+            .frames
+            .last()
+            .map(|frame| Self::position(&frame.proto, pc.unwrap_or(frame.pc).saturating_sub(1)));
+        self.locate_at(error, position, pc)
+    }
+
+    /// Locates an error a tail-called native raised: at its caller's caller, whose call made the frame now gone; with
+    /// no position when a native made that call.
+    fn locate_tail(&mut self, error: LuaError) -> LuaError {
+        if self.retired {
+            return error;
+        }
+        let frame = self.frames.last().expect("a running frame");
+        let lua_caller = (!frame.boundary || frame.metamethod.is_some()) && frame.catch.is_none();
+        if !lua_caller || self.frames.len() < 2 {
+            return self.locate_nowhere(error);
+        }
+        let caller = &self.frames[self.frames.len() - 2];
+        let position = Self::position(&caller.proto, caller.pc.saturating_sub(1));
+        self.locate_at(error, Some(position), None)
+    }
+
+    fn locate_at(
+        &mut self,
+        error: LuaError,
+        position: Option<String>,
+        pc: Option<usize>,
+    ) -> LuaError {
+        if self.retired {
+            return error;
+        }
+        let value = match &error {
+            LuaError::Runtime(thrown) if !thrown.located => thrown.value,
+            _ => return error,
+        };
+        let mut traceback = self.traceback();
+        if let (Some(pc), Some((_, at))) = (pc, traceback.0.first_mut()) {
+            *at = pc.saturating_sub(1);
+        }
+        let value = match (value, position) {
+            (Value::String(s), Some(position)) => match self.prefixed(position, s) {
+                Ok(s) => Value::String(s),
+                Err(e) => return e,
+            },
+            (value, _) => value,
+        };
+        LuaError::runtime(value, traceback, true)
+    }
+
+    /// An error message with its position in front, as a new string: copying and hashing the message (a script's
+    /// string, of any length) is paid first, at sixteen bytes a fuel each.
+    fn prefixed(&mut self, position: String, message: StrId) -> Result<StrId, LuaError> {
+        let length = self.heap.string(message).len();
+        self.charge_fuel(2 * (length / 16) as u64)?;
+        crate::work::visit(crate::work::Work::Bytes, 2 * length);
+        let mut text = position.into_bytes();
+        text.extend_from_slice(b": ");
+        text.extend_from_slice(self.heap.string(message));
+        self.heap.intern(&text)
+    }
+
+    /// Prepends the caller position at `level` to a string or number error value (Lua 5.1's `error` / `coroutine.wrap`).
+    pub(crate) fn prefix_error_value(
+        &mut self,
+        value: Value,
+        level: i64,
+    ) -> Result<Value, LuaError> {
+        if level <= 0 || !matches!(value, Value::String(_) | Value::Number(_)) {
+            return Ok(value);
+        }
+        let position = self.native_where(level);
+        match value {
+            Value::String(_) if position.is_empty() => Ok(value),
+            Value::String(s) => {
+                let length = self.heap.string(s).len();
+                self.charge_fuel(length as u64 / 16)?;
+                crate::work::visit(crate::work::Work::Bytes, length);
+                let mut text = position;
+                text.extend_from_slice(self.heap.string(s));
+                self.new_string(&text)
+            }
+            Value::Number(n) => {
+                let mut text = position;
+                text.extend_from_slice(number::format(n).as_bytes());
+                self.new_string(&text)
+            }
+            _ => unreachable!("a string or a number"),
+        }
+    }
+
+    /// Marks an error as located without adding a position (raised by a native that no Lua code called directly).
+    pub(crate) fn locate_nowhere(&mut self, error: LuaError) -> LuaError {
+        if self.retired {
+            return error;
+        }
+        match error {
+            LuaError::Runtime(thrown) => LuaError::runtime(thrown.value, self.traceback(), true),
+            other => other,
+        }
+    }
+
+    /// The `chunk:line: ` prefix of the function `level` calls up from the running native (1: its caller), or nothing
+    /// when that is a native or there is none. A tail-called native's caller is its caller's caller: the calling
+    /// frame is gone.
+    pub(crate) fn native_where(&self, level: i64) -> Vec<u8> {
+        let level = match self.call_site {
+            CallSite::Call { .. } | CallSite::Meta { .. } => level,
+            CallSite::Tail if level > 0 => level.saturating_add(1),
+            CallSite::Tail => level,
+            CallSite::Native | CallSite::None => level.saturating_sub(1),
+        };
+        if level <= 0 {
+            return Vec::new();
+        }
+        match usize::try_from(level) {
+            Ok(level) => self.where_(level),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.
+    pub(crate) fn where_(&self, level: usize) -> Vec<u8> {
+        if level == 0 {
+            return Vec::new();
+        }
+        let mut frames = self.frames.iter().rev();
+        let mut frame = frames.next();
+        for _ in 1..level {
+            // A frame a native called (a boundary, or a pcall's function) has a native one level up: no position.
+            match frame {
+                Some(f) if (!f.boundary || f.metamethod.is_some()) && f.catch.is_none() => {
+                    frame = frames.next()
+                }
+                _ => return Vec::new(),
+            }
+        }
+        match frame {
+            Some(frame) => format!(
+                "{}: ",
+                Self::position(&frame.proto, frame.pc.saturating_sub(1))
+            )
+            .into_bytes(),
+            None => Vec::new(),
+        }
+    }
+
+    /// `debug.traceback`'s lines for the Lua frames from `level` (1 is the innermost), as LuaJIT's `luaL_traceback`
+    /// writes them: `chunk:line: in function 'name'` (the name its caller's call gives it), `in main chunk`, or
+    /// `in function <chunk:line>`; when there are more than 22, the first 12, `...` and the last 10. A frame that
+    /// tail-called the running native is gone, as in LuaJIT.
+    pub(crate) fn traceback_text(&mut self, level: usize) -> Vec<u8> {
+        const FIRST: usize = 12;
+        const LAST: usize = 10;
+        let gone = usize::from(self.call_site == CallSite::Tail);
+        let shown: Vec<usize> = (0..self.frames.len())
+            .rev()
+            .skip(level.saturating_sub(1).saturating_add(gone))
+            .collect();
+        let mut text = Vec::new();
+        for (i, &k) in shown.iter().enumerate() {
+            if shown.len() > FIRST + LAST && i >= FIRST && i < shown.len() - LAST {
+                if i == FIRST {
+                    text.extend_from_slice(b"\n\t...");
+                }
+                continue;
+            }
+            let frame = &self.frames[k];
+            let proto = frame.proto.clone();
+            let at = Self::position(&proto, frame.pc.saturating_sub(1));
+            text.extend_from_slice(format!("\n\t{at}: ").as_bytes());
+            match self.frame_name(k) {
+                Some(name) => {
+                    text.extend_from_slice(b"in function '");
+                    text.extend_from_slice(&name);
+                    text.push(b'\'');
+                }
+                None if proto.line == 0 => text.extend_from_slice(b"in main chunk"),
+                None => text.extend_from_slice(
+                    format!("in function <{}:{}>", proto.chunk, proto.line).as_bytes(),
+                ),
+            }
+        }
+        text
+    }
+
+    /// The name the call that runs frame `k` gives its function, when a Lua call does.
+    fn frame_name(&mut self, k: usize) -> Option<Vec<u8>> {
+        let frame = &self.frames[k];
+        if frame.boundary || frame.catch.is_some() {
+            return None;
+        }
+        let caller = &self.frames[k.checked_sub(1)?];
+        let call = caller.pc.checked_sub(1)?;
+        let crate::proto::Op::Call { func, .. } = caller.proto.code[call] else {
+            return None;
+        };
+        if caller.base + usize::from(func) != frame.slot {
+            return None;
+        }
+        let proto = caller.proto.clone();
+        self.describe_register(&proto, call, func)
+            .map(|(_, name)| name)
+    }
+
+    pub(crate) fn traceback(&self) -> Traceback {
+        Traceback(
+            self.frames
+                .iter()
+                .rev()
+                .take(TRACEBACK_FRAMES)
+                .map(|f| (f.proto.clone(), f.pc.saturating_sub(1)))
+                .collect(),
+        )
+    }
+
+    // --- the stack -------------------------------------------------------------------------------------------
+
+    /// Makes the stack exactly `len` long (new slots nil), charging capacity growth before reserving.
+    #[inline]
+    pub(crate) fn set_stack(&mut self, len: usize) -> Result<(), LuaError> {
+        if len <= self.stack.len() {
+            self.stack.truncate(len);
+            return Ok(());
+        }
+        self.reserve_stack(len)?;
+        self.stack.resize(len, Value::Nil);
+        Ok(())
+    }
+
+    /// Charges and reserves stack capacity for at least `len` slots before growing `self.stack`.
+    #[inline]
+    pub(crate) fn reserve_stack(&mut self, len: usize) -> Result<(), LuaError> {
+        if len > self.stack.capacity() {
+            let new_cap = len.max(self.stack.capacity().saturating_mul(2)).max(4);
+            let bytes = new_cap
+                .checked_mul(SLOT_BYTES)
+                .and_then(|s| s.checked_add(self.frames.capacity().saturating_mul(FRAME_BYTES)))
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            self.charge_stack_to(bytes)?;
+            self.stack.reserve_exact(new_cap - self.stack.len());
+        }
+        Ok(())
+    }
+
+    /// Charges and reserves frame capacity for one more frame before pushing onto `self.frames`.
+    #[inline]
+    pub(super) fn reserve_frame(&mut self) -> Result<(), LuaError> {
+        if self.frames.len() == self.frames.capacity() {
+            let new_cap = self.frames.capacity().saturating_mul(2).max(4);
+            let bytes = self
+                .stack
+                .capacity()
+                .saturating_mul(SLOT_BYTES)
+                .checked_add(
+                    new_cap
+                        .checked_mul(FRAME_BYTES)
+                        .ok_or(LuaError::Limit(Limit::Memory))?,
+                )
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            self.charge_stack_to(bytes)?;
+            self.frames.reserve_exact(new_cap - self.frames.len());
+        }
+        Ok(())
+    }
+
+    /// Charges the running coroutine's stack and frames up to `bytes` before growing storage.
+    #[inline]
+    fn charge_stack_to(&mut self, bytes: usize) -> Result<(), LuaError> {
+        if bytes > self.stack_charged {
+            let delta = bytes - self.stack_charged;
+            self.heap.charge(delta)?;
+            if self.heap.phase == Phase::Sweeping
+                && (self.threads.is_sweep_done()
+                    || (self.current.0.index() as usize) < self.threads.swept_cursor())
+            {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
+            }
+            self.stack_charged = bytes;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, value: Value) -> Result<(), LuaError> {
+        let len = self.stack.len();
+        self.set_stack(len + 1)?;
+        self.stack[len] = value;
+        Ok(())
+    }
+
+    /// A zero-based argument, or nil when absent. `args` is valid only during the callback that received it.
+    #[inline]
+    pub fn arg(&self, args: Args, i: usize) -> Value {
+        if self.args_are_live(args) && i < args.count {
+            self.stack
+                .get(args.base.saturating_add(i))
+                .copied()
+                .unwrap_or(Value::Nil)
+        } else {
+            Value::Nil
+        }
+    }
+
+    // --- objects ---------------------------------------------------------------------------------------------
+
+    pub(crate) fn metatable(&self, value: Value) -> Option<TableId> {
+        match value {
+            Value::Table(t) => self.heap.table(t).metatable,
+            Value::Userdata(u) => self.heap.userdata.get(u.0).metatable,
+            Value::String(_) => self.string_meta,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn metamethod(&self, value: Value, name: StrId) -> Value {
+        match self.metatable(value) {
+            Some(mt) => self.heap.raw_get(mt, Value::String(name)),
+            None => Value::Nil,
+        }
+    }
+
+    /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
+    pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+        if bytes.len() > self.limits.string_length {
+            return Err(self.string_overflow());
+        }
+        // Making a string (hashing, interning, collecting it later) costs more than an instruction.
+        self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
+        crate::work::visit(crate::work::Work::Bytes, bytes.len());
+        Ok(Value::String(self.heap.intern(bytes)?))
+    }
+
+    /// A number as a string (for concatenation and `tostring`).
+    pub(crate) fn number_string(&mut self, n: f64) -> Result<StrId, LuaError> {
+        self.heap.intern(number::format(n).as_bytes())
+    }
+
+    /// A value as a number, converting numeric strings, as arithmetic does.
+    #[inline]
+    pub(crate) fn coerce_number(&mut self, value: Value) -> Result<Option<f64>, LuaError> {
+        Ok(match value {
+            Value::Number(n) => Some(n),
+            Value::String(s) => {
+                // Reading a numeric string is work in its length: paid before it is read.
+                let length = self.heap.string(s).len();
+                self.charge_fuel(1 + length as u64 / 16)?;
+                crate::work::visit(crate::work::Work::Bytes, length);
+                number::parse(self.heap.string(s))
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn raw_set_checked(
+        &mut self,
+        t: TableId,
+        key: Value,
+        value: Value,
+    ) -> Result<(), LuaError> {
+        match key {
+            Value::Nil => Err(self.error("table index is nil")),
+            Value::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
+            _ => {
+                self.charge_fuel(1)?;
+                self.heap.raw_set_budgeted(t, key, value)
+            }
+        }
+    }
+
+    /// What a type error calls a value: its type name.
+    fn type_of(value: Value) -> &'static str {
+        value.type_name()
+    }
+}

@@ -154,7 +154,7 @@ A host's own calls follow the same rule ([fuel_audit.md](fuel_audit.md), "Host b
 instructions; a native function pays 1 for the call, so calling a native that does no paid work costs 2 and an empty
 Lua function (its return) costs 2 as well. `Vm::call` adds the results' `1 + results / 8`.
 
-Unchanged, and pinned (`tests/table_fuel.rs`, `tests/fuel_prices.rs`): dense writes 4147, length appends 6147, fill
+Unchanged, and verified (`src/work/tests.rs`, `tests/fuel_prices.rs`): dense writes, length appends, fill
 and clear 7151, a numeric `for` 1006, `next` and `table.foreach` over empty slots (1 a slot), callbacks written in Lua,
 numeric coercion, a refused bytecode chunk. (A reader's pieces still prepay the quarter fuel a byte of the compile
 price; its tokens are paid as the lexer reads them, as for any source.) The

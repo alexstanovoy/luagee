@@ -3,7 +3,7 @@
 
 use crate::table::NextError;
 use crate::value::{TableId, Value};
-use crate::vm::{Args, LuaError, Vm};
+use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     let library = vm.library(
@@ -226,11 +226,7 @@ fn move_control(vm: &mut Vm, args: Args, argument: usize) -> Result<f64, LuaErro
 }
 
 fn move_key(index: f64) -> i64 {
-    if (-2_147_483_648.0..2_147_483_648.0).contains(&index) {
-        i64::from(index as i32)
-    } else {
-        i64::from(i32::MIN)
-    }
+    i64::from(crate::number::to_int32_indefinite(index))
 }
 
 fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -245,20 +241,15 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         Value::Nil => length(vm, t),
         _ => vm.check_integer(args, 3)?,
     };
-    let mut out = Vec::new();
+    let mut out = VmBuf::new();
     for i in first..=last {
-        // Each piece is paid and its length checked before it is copied.
+        vm.charge_fuel(1)?;
         match get(vm, t, i) {
             Value::String(s) => {
                 let piece = vm.heap.string_rc(s);
-                charge_piece(vm, out.len(), piece.len() + separator.len())?;
-                out.extend_from_slice(&piece);
+                out.extend(vm, &piece)?;
             }
-            Value::Number(n) => {
-                let piece = crate::number::format(n);
-                charge_piece(vm, out.len(), piece.len() + separator.len())?;
-                out.extend_from_slice(piece.as_bytes());
-            }
+            Value::Number(n) => out.extend(vm, crate::number::format(n).as_bytes())?,
             other => {
                 let message = format!(
                     "invalid value ({}) at index {i} in table for 'concat'",
@@ -268,19 +259,10 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
         if i < last {
-            out.extend_from_slice(&separator);
+            out.extend(vm, &separator)?;
         }
     }
-    vm.push_string(&out)
-}
-
-/// Pays for a piece of `length` bytes about to be appended to an output of `so_far`, and checks the result's length.
-fn charge_piece(vm: &mut Vm, so_far: usize, length: usize) -> Result<(), LuaError> {
-    vm.charge_fuel(1 + length as u64 / 16)?;
-    if so_far + length > vm.limits.string_length {
-        return Err(vm.string_overflow());
-    }
-    Ok(())
+    vm.push_string(out.as_slice())
 }
 
 fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

@@ -8,7 +8,7 @@ use super::pattern::{Capture, Matcher, PatternError, is_plain};
 use crate::heap::Function;
 use crate::number;
 use crate::value::{StrId, Value};
-use crate::vm::{Args, LuaError, Vm};
+use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     let string = vm.library(
@@ -115,15 +115,17 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if total > vm.limits.string_length as u128 {
         return Err(vm.string_overflow());
     }
-    charge_copy(vm, total as usize)?;
-    let mut out = Vec::with_capacity(total as usize);
+    if total > (isize::MAX as u128).min(vm.heap.ceiling() as u128) {
+        return Err(LuaError::Limit(crate::Limit::Memory));
+    }
+    let mut out = VmBuf::new();
     for i in 0..count {
         if i > 0 {
-            out.extend_from_slice(&separator);
+            out.extend(vm, &separator)?;
         }
-        out.extend_from_slice(&s);
+        out.extend(vm, &s)?;
     }
-    vm.push_string(&out)
+    vm.push_string(out.as_slice())
 }
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -381,52 +383,6 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results(&[step])
 }
 
-/// Byte buffer that enforces `vm.limits.string_length` and charges copy fuel (1 fuel per 16 bytes)
-/// BEFORE extending storage, so an aborted call cannot copy unbounded bytes for free.
-struct VmBuf {
-    bytes: Vec<u8>,
-    uncharged: usize,
-}
-
-impl VmBuf {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            uncharged: 0,
-        }
-    }
-
-    fn charge(&mut self, vm: &mut Vm, added: usize) -> Result<(), LuaError> {
-        let total = self.bytes.len().saturating_add(added);
-        if total > vm.limits.string_length {
-            return Err(vm.string_overflow());
-        }
-        let acc = self.uncharged.saturating_add(added);
-        let fuel = (acc / 16) as u64;
-        if fuel > 0 {
-            vm.charge_fuel(fuel)?;
-        }
-        self.uncharged = acc % 16;
-        Ok(())
-    }
-
-    fn push(&mut self, vm: &mut Vm, byte: u8) -> Result<(), LuaError> {
-        self.charge(vm, 1)?;
-        self.bytes.push(byte);
-        Ok(())
-    }
-
-    fn extend(&mut self, vm: &mut Vm, slice: &[u8]) -> Result<(), LuaError> {
-        self.charge(vm, slice.len())?;
-        self.bytes.extend_from_slice(slice);
-        Ok(())
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, source) = bytes_of(vm, args, 0)?;
     let (_, pattern) = bytes_of(vm, args, 1)?;
@@ -557,16 +513,6 @@ fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: Value) -> Result<(), LuaError
     }
 }
 
-/// Appends to an output after paying for the bytes and checking the result's length: no work before the check.
-fn append_bytes(vm: &mut Vm, out: &mut Vec<u8>, piece: &[u8]) -> Result<(), LuaError> {
-    vm.charge_fuel(piece.len() as u64 / 16)?;
-    if out.len() + piece.len() > vm.limits.string_length {
-        return Err(vm.string_overflow());
-    }
-    out.extend_from_slice(piece);
-    Ok(())
-}
-
 // --- format --------------------------------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -583,18 +529,18 @@ struct Spec {
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, template) = bytes_of(vm, args, 0)?;
     vm.charge_fuel(template.len() as u64 / 16)?;
-    let mut out = Vec::new();
+    let mut out = VmBuf::new();
     let mut argument = 1;
     let mut i = 0;
     while i < template.len() {
         let c = template[i];
         i += 1;
         if c != b'%' {
-            out.push(c);
+            out.push(vm, c)?;
             continue;
         }
         if template.get(i) == Some(&b'%') {
-            out.push(b'%');
+            out.push(vm, b'%')?;
             i += 1;
             continue;
         }
@@ -654,17 +600,11 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 format_unsigned(number::to_uint64(n), conversion, &spec)
             }
             b'c' => {
-                let n = vm.check_number(args, argument)?;
-                // LuaJIT converts through a 32-bit integer (x86-64's "integer indefinite" when out of range).
-                let n = if (-2_147_483_648.0..2_147_483_648.0).contains(&n) {
-                    n as i32
-                } else {
-                    i32::MIN
-                };
+                let n = number::to_int32_indefinite(vm.check_number(args, argument)?);
                 let mut text = vec![n as u8];
                 pad_bytes(&spec, &mut text);
                 argument += 1;
-                append_bytes(vm, &mut out, &text)?;
+                out.extend(vm, &text)?;
                 continue;
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
@@ -685,25 +625,22 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             b's' => {
                 let value = vm.check_any(args, argument)?;
                 let shown = format_value(vm, value)?;
-                let mut text = match shown {
-                    Value::String(s) => {
-                        let piece = vm.heap.string_rc(s);
-                        let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
-                        vm.charge_fuel(kept as u64 / 16)?;
-                        if out.len() + kept > vm.limits.string_length {
-                            return Err(vm.string_overflow());
-                        }
-                        piece[..kept].to_vec()
-                    }
-                    Value::Number(n) => number::format(n).into_bytes(),
+                let piece: Rc<[u8]> = match shown {
+                    Value::String(s) => vm.heap.string_rc(s),
+                    Value::Number(n) => number::format(n).into_bytes().into(),
                     _ => return Err(vm.arg_type_error(args, argument, "string")),
                 };
-                if let Some(precision) = spec.precision {
-                    text.truncate(precision);
+                let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
+                let pad_len = spec.width.saturating_sub(kept);
+                let spaces = [b' '; 99];
+                if !spec.left && pad_len > 0 {
+                    out.extend(vm, &spaces[..pad_len])?;
                 }
-                pad_bytes(&spec, &mut text);
+                out.extend(vm, &piece[..kept])?;
+                if spec.left && pad_len > 0 {
+                    out.extend(vm, &spaces[..pad_len])?;
+                }
                 argument += 1;
-                append_bytes(vm, &mut out, &text)?;
                 continue;
             }
             other => {
@@ -713,9 +650,9 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         };
         argument += 1;
-        append_bytes(vm, &mut out, text.as_bytes())?;
+        out.extend(vm, text.as_bytes())?;
     }
-    vm.push_string(&out)
+    vm.push_string(out.as_slice())
 }
 
 /// LuaJIT formats strings directly; other values get one `__tostring` call then default rendering.
@@ -764,18 +701,21 @@ fn sign_of(negative: bool, spec: &Spec) -> String {
     }
 }
 
-fn format_integer(n: i64, spec: &Spec) -> String {
-    let mut digits = n.unsigned_abs().to_string();
+fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
     if let Some(precision) = spec.precision {
-        if precision == 0 && n == 0 {
+        if precision == 0 && zero {
             digits.clear();
         }
         while digits.len() < precision {
             digits.insert(0, '0');
         }
     }
-    let numeric = spec.precision.is_none();
-    pad(spec, sign_of(n < 0, spec), digits, numeric)
+}
+
+fn format_integer(n: i64, spec: &Spec) -> String {
+    let mut digits = n.unsigned_abs().to_string();
+    apply_int_precision(&mut digits, n == 0, spec);
+    pad(spec, sign_of(n < 0, spec), digits, spec.precision.is_none())
 }
 
 fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> String {
@@ -784,14 +724,7 @@ fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> String {
         b'x' => format!("{n:x}"),
         _ => format!("{n:X}"),
     };
-    if let Some(precision) = spec.precision {
-        if precision == 0 && n == 0 {
-            digits.clear();
-        }
-        while digits.len() < precision {
-            digits.insert(0, '0');
-        }
-    }
+    apply_int_precision(&mut digits, n == 0, spec);
     let prefix = match conversion {
         b'o' if spec.alternate && !digits.starts_with('0') => "0",
         b'x' if spec.alternate && n != 0 => "0x",
@@ -942,29 +875,20 @@ fn strip_zeros(text: &str) -> String {
     format!("{mantissa}{exponent}")
 }
 
-/// `%q`: quote LuaJIT's string rendering, including non-strings, after checking the full escaped size.
-fn quote(vm: &mut Vm, value: Value, out: &mut Vec<u8>) -> Result<(), LuaError> {
+/// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.
+fn quote(vm: &mut Vm, value: Value, out: &mut VmBuf) -> Result<(), LuaError> {
     let shown = format_value(vm, value)?;
     let Value::String(id) = shown else {
         return Err(vm.error("string expected"));
     };
     let bytes = vm.heap.string_rc(id);
     vm.charge_fuel(1 + bytes.len() as u64 / 16)?;
-    let mut length = 2usize;
-    for (i, &byte) in bytes.iter().enumerate() {
-        length = length.saturating_add(quoted_byte(byte, bytes.get(i + 1)).1);
-    }
-    if out.len().saturating_add(length) > vm.limits.string_length {
-        return Err(vm.string_overflow());
-    }
-    vm.charge_fuel(1 + length as u64 / 16)?;
-    out.push(b'"');
+    out.push(vm, b'"')?;
     for (i, &byte) in bytes.iter().enumerate() {
         let (escaped, length) = quoted_byte(byte, bytes.get(i + 1));
-        out.extend_from_slice(&escaped[..length]);
+        out.extend(vm, &escaped[..length])?;
     }
-    out.push(b'"');
-    Ok(())
+    out.push(vm, b'"')
 }
 
 fn quoted_byte(byte: u8, next: Option<&u8>) -> ([u8; 4], usize) {

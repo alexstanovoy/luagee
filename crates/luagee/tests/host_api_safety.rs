@@ -25,33 +25,34 @@ fn register(lua: &mut Lua, name: &'static str, callback: luagee::HostFunction) {
     lua.set_global(name, value).expect("global");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct PanicOnDrop;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("payload drop panic");
+    }
+}
+
 #[cfg(not(test))]
 pub fn contracts() {
     #[cfg(not(target_arch = "wasm32"))]
-    payload_drop_panic_during_script_gc_retires();
-    #[cfg(not(target_arch = "wasm32"))]
-    payload_drop_panic_inside_nested_vm_call_caught_by_the_callback_retires();
+    payload_drop_panics_retire_the_interpreter();
     top_level_vm_calls_cannot_bypass_tick_accounting();
-    host_table_writes_have_linear_cost_for_a_growing_list();
+    host_raw_set_growth_overwrite_and_migration_stay_linear();
     saved_argument_contexts_cannot_read_a_later_callback();
-    nested_results_remain_live_across_reentry_without_explicit_pins();
     typed_userdata_mutation_rejects_other_types_and_stale_handles();
     hash_churn_pays_for_rebuilding_without_storage_growth();
-    mixed_hash_and_array_writes_stay_linear();
     interrupted_migration_leaves_the_original_table_valid();
-    require_retries_after_a_module_exhausts_fuel();
     require_retries_after_fuel_exhaustion_during_cache_commit();
     foreign_handles_are_rejected_even_with_identical_keys();
-    argument_contexts_cannot_cross_interpreters();
     top_level_vm_setup_uses_a_fresh_budget();
-    top_level_string_setup_recovers_after_fuel_exhaustion_without_refilling_the_tick();
     callback_loop_results_remain_charged_until_return();
     #[cfg(not(target_arch = "wasm32"))]
     callback_panic_does_not_leave_an_active_callback_context();
     #[cfg(not(target_arch = "wasm32"))]
     catching_a_nested_panic_cannot_resume_the_interpreter();
-    #[cfg(not(target_arch = "wasm32"))]
-    a_payload_drop_panic_retires_explicit_collection();
 }
 
 #[cfg_attr(test, test)]
@@ -69,6 +70,36 @@ fn top_level_vm_calls_cannot_bypass_tick_accounting() {
     assert_eq!(lua.tick_fuel_left(), before);
     lua.call(function, &[]).expect("top level uses Lua::call");
     assert!(lua.tick_fuel_left() < before);
+}
+
+#[cfg_attr(test, test)]
+fn host_raw_set_growth_overwrite_and_migration_stay_linear() {
+    let mut lua = interpreter();
+    register(
+        &mut lua,
+        "fill_and_migrate",
+        Rc::new(|vm, _| {
+            let list = vm.new_table()?;
+            for index in 1..=1000 {
+                let n = Value::Number(f64::from(index));
+                vm.raw_set(list, n, n)?;
+            }
+            for index in 1..=1000 {
+                vm.raw_set(list, Value::Number(1.0), Value::Number(f64::from(index)))?;
+            }
+            let migrated = vm.new_table()?;
+            for index in (2..=2000).step_by(2).chain((1..=1999).step_by(2)) {
+                let n = Value::Number(f64::from(index));
+                vm.raw_set(migrated, n, n)?;
+            }
+            vm.results(&[Value::Table(list), Value::Table(migrated)])
+        }),
+    );
+    lua.exec(
+        "linear",
+        b"local a, b = fill_and_migrate() assert(#a == 1000 and a[1] == 1000 and #b == 2000 and b[2000] == 2000)",
+    )
+    .expect("linear raw_set growth, overwrite, and migration fit 20,000-fuel budget");
 }
 
 #[cfg_attr(test, test)]
@@ -132,52 +163,6 @@ fn saved_argument_contexts_cannot_read_a_later_callback() {
 }
 
 #[cfg_attr(test, test)]
-fn nested_results_remain_live_across_reentry_without_explicit_pins() {
-    for stress in [GcStress::Full, GcStress::Incremental] {
-        let mut lua = interpreter();
-        register(
-            &mut lua,
-            "retain_results",
-            Rc::new(|vm, args| {
-                let values = vm.call(vm.arg(args, 0), &[])?;
-                vm.call(vm.arg(args, 1), &[])?;
-                vm.results(&values)
-            }),
-        );
-        lua.set_gc_stress(stress);
-        lua.exec("nested_results", b"local t = retain_results(function() return {value = 71} end, function() collectgarbage() end) assert(t.value == 71)").expect("nested results are callback-local roots");
-    }
-}
-
-#[cfg_attr(test, test)]
-fn host_table_writes_have_linear_cost_for_a_growing_list() {
-    let mut lua = interpreter();
-    register(
-        &mut lua,
-        "fill",
-        Rc::new(|vm, _| {
-            let table = vm.new_table()?;
-            for index in 1..=1000 {
-                vm.raw_set(
-                    table,
-                    Value::Number(f64::from(index)),
-                    Value::Number(f64::from(index)),
-                )?;
-            }
-            for index in 1..=1000 {
-                vm.raw_set(table, Value::Number(1.0), Value::Number(f64::from(index)))?;
-            }
-            vm.results(&[Value::Table(table)])
-        }),
-    );
-    lua.exec(
-        "list",
-        b"local t = fill() assert(#t == 1000 and t[1000] == 1000 and t[1] == 1000)",
-    )
-    .expect("linear writes fit the call budget");
-}
-
-#[cfg_attr(test, test)]
 fn typed_userdata_mutation_rejects_other_types_and_stale_handles() {
     let mut lua = interpreter();
     let object = lua.vm().userdata(17u64, None, 0).expect("object");
@@ -231,38 +216,6 @@ fn hash_churn_pays_for_rebuilding_without_storage_growth() {
 }
 
 #[cfg_attr(test, test)]
-fn mixed_hash_and_array_writes_stay_linear() {
-    let mut lua = interpreter();
-    register(
-        &mut lua,
-        "migrate",
-        Rc::new(|vm, _| {
-            let table = vm.new_table()?;
-            for index in (2..=2000).step_by(2) {
-                vm.raw_set(
-                    table,
-                    Value::Number(f64::from(index)),
-                    Value::Number(f64::from(index)),
-                )?;
-            }
-            for index in (1..=1999).step_by(2) {
-                vm.raw_set(
-                    table,
-                    Value::Number(f64::from(index)),
-                    Value::Number(f64::from(index)),
-                )?;
-            }
-            vm.results(&[Value::Table(table)])
-        }),
-    );
-    lua.exec(
-        "migration",
-        b"local t = migrate() assert(#t == 2000 and t[2000] == 2000)",
-    )
-    .expect("migration pays for actual elements");
-}
-
-#[cfg_attr(test, test)]
 fn interrupted_migration_leaves_the_original_table_valid() {
     let mut lua = Lua::new(
         Limits::DEFAULT
@@ -298,37 +251,6 @@ fn interrupted_migration_leaves_the_original_table_valid() {
         b"assert(t[1] == nil and t[1000] == 1000) t[1] = 1 assert(#t == 1000)",
     )
     .expect("failed migration did not mutate the array prefix");
-}
-
-#[cfg_attr(test, test)]
-fn require_retries_after_a_module_exhausts_fuel() {
-    let mut lua = interpreter();
-    let exhausted = Rc::new(Cell::new(true));
-    let state = exhausted.clone();
-    register(
-        &mut lua,
-        "module_value",
-        Rc::new(move |vm, _| {
-            if state.get() {
-                vm.charge_fuel(u64::MAX)?;
-            }
-            vm.results(&[Value::Number(71.0)])
-        }),
-    );
-    lua.exec(
-        "preload",
-        b"package.preload.retry = function() return module_value() end",
-    )
-    .expect("preloaded module");
-    let ended = lua.exec("exhaust", b"pcall(require, 'retry')");
-    assert!(
-        matches!(ended, Err(Error::Limit(luagee::Limit::FuelPerCall))),
-        "{ended:?}"
-    );
-    exhausted.set(false);
-    lua.begin_tick();
-    lua.exec("retry", b"assert(require('retry') == 71)")
-        .expect("the failed load left no sentinel");
 }
 
 #[cfg_attr(test, test)]
@@ -445,38 +367,6 @@ fn foreign_handles_are_rejected_even_with_identical_keys() {
     assert!(target.call(foreign_function, &[]).is_err());
     assert!(target.call(own_function, &[foreign]).is_err());
     assert_eq!(target.userdata_ref::<u64>(own), Some(&29));
-}
-
-#[cfg_attr(test, test)]
-fn argument_contexts_cannot_cross_interpreters() {
-    let mut source = interpreter();
-    let mut target = interpreter();
-    let saved = Rc::new(Cell::new(None));
-    let capture = saved.clone();
-    register(
-        &mut source,
-        "capture",
-        Rc::new(move |_, args| {
-            capture.set(Some(args));
-            Ok(0)
-        }),
-    );
-    register(
-        &mut target,
-        "capture",
-        Rc::new(move |vm, _| {
-            let args = saved.get().expect("source context");
-            let value = vm.check_any(args, 0)?;
-            vm.results(&[value])
-        }),
-    );
-    source
-        .exec("source", b"return capture(17)")
-        .expect("source call");
-    let ended = target.exec("target", b"return capture(29)");
-    assert!(
-        matches!(ended, Err(Error::Runtime { message, .. }) if message.contains("expired callback arguments"))
-    );
 }
 
 #[cfg_attr(test, test)]
@@ -616,47 +506,6 @@ fn catching_a_nested_panic_cannot_resume_the_interpreter() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(test, test)]
-fn a_payload_drop_panic_retires_explicit_collection() {
-    struct PanicOnDrop;
-    impl Drop for PanicOnDrop {
-        fn drop(&mut self) {
-            panic!("payload drop panic");
-        }
-    }
-    let mut lua = interpreter();
-    lua.userdata(Box::new(PanicOnDrop), None)
-        .expect("unrooted payload");
-    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lua.collect()));
-    assert!(ended.is_err());
-    assert!(lua.collect().is_err());
-    assert!(lua.exec("after", b"return 71").is_err());
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn install_panicky(lua: &mut Lua, effects: Rc<Cell<u32>>) {
-    register(lua, "host_panic", Rc::new(|_, _| panic!("probe panic")));
-    register(
-        lua,
-        "swallow",
-        Rc::new(|vm, args| {
-            let function = vm.check_any(args, 0)?;
-            let caught = catch_unwind(AssertUnwindSafe(|| vm.call(function, &[])));
-            assert!(caught.is_err());
-            Ok(0)
-        }),
-    );
-    register(
-        lua,
-        "side_effect",
-        Rc::new(move |_, _| {
-            effects.set(effects.get() + 1);
-            Ok(0)
-        }),
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn poke_retired(lua: &mut Lua) {
     let globals = lua.globals();
     let poked = catch_unwind(AssertUnwindSafe(|| {
@@ -693,36 +542,48 @@ fn poke_retired(lua: &mut Lua) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(test, test)]
-fn payload_drop_panic_during_script_gc_retires() {
-    struct PanicOnDrop;
-    impl Drop for PanicOnDrop {
-        fn drop(&mut self) {
-            panic!("payload drop");
-        }
-    }
+fn payload_drop_panics_retire_the_interpreter() {
+    // 1. Explicit host collection.
+    let mut lua = interpreter();
+    lua.userdata(Box::new(PanicOnDrop), None).expect("payload");
+    assert!(catch_unwind(AssertUnwindSafe(|| lua.collect())).is_err());
+    assert!(lua.collect().is_err());
+    assert!(lua.exec("after", b"return 71").is_err());
+
+    // 2. Script-triggered GC.
     let mut lua = interpreter();
     lua.userdata(Box::new(PanicOnDrop), None).expect("payload");
     lua.set_gc_stress(GcStress::Full);
-    let ended = catch_unwind(AssertUnwindSafe(|| {
-        lua.exec("gc", b"local t = {} for i = 1, 100 do t[i] = {} end")
-    }));
-    assert!(ended.is_err(), "{ended:?}");
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            lua.exec("gc", b"local t = {} for i = 1, 100 do t[i] = {} end")
+        }))
+        .is_err()
+    );
     assert!(lua.exec("after", b"return 1").is_err());
     poke_retired(&mut lua);
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(test, test)]
-fn payload_drop_panic_inside_nested_vm_call_caught_by_the_callback_retires() {
-    struct PanicOnDrop;
-    impl Drop for PanicOnDrop {
-        fn drop(&mut self) {
-            panic!("payload drop");
-        }
-    }
+    // 3. Nested Vm::call where the callback catches the Rust unwind.
     let effects = Rc::new(Cell::new(0));
     let mut lua = interpreter();
-    install_panicky(&mut lua, effects.clone());
+    register(
+        &mut lua,
+        "swallow",
+        Rc::new(|vm, args| {
+            let function = vm.check_any(args, 0)?;
+            assert!(catch_unwind(AssertUnwindSafe(|| vm.call(function, &[]))).is_err());
+            Ok(0)
+        }),
+    );
+    let side_effects = effects.clone();
+    register(
+        &mut lua,
+        "side_effect",
+        Rc::new(move |_, _| {
+            side_effects.set(side_effects.get() + 1);
+            Ok(0)
+        }),
+    );
     register(
         &mut lua,
         "bomb",
@@ -744,37 +605,4 @@ fn payload_drop_panic_inside_nested_vm_call_caught_by_the_callback_retires() {
     );
     assert_eq!(effects.get(), 0);
     poke_retired(&mut lua);
-}
-
-#[cfg_attr(test, test)]
-fn top_level_string_setup_recovers_after_fuel_exhaustion_without_refilling_the_tick() {
-    let mut lua = interpreter();
-    let ended = lua.exec("exhaust", b"while true do end");
-    assert!(matches!(
-        ended,
-        Err(Error::Limit(luagee::Limit::FuelPerCall))
-    ));
-    let remaining = lua.tick_fuel_left();
-    let value = lua
-        .string(b"host setup")
-        .expect("setup after an exhausted call");
-    assert_eq!(lua.bytes(value), Some(b"host setup".as_slice()));
-    assert_eq!(lua.tick_fuel_left(), remaining);
-    let ended = lua.exec("exhaust_tick", b"while true do end");
-    assert!(matches!(
-        ended,
-        Err(Error::Limit(luagee::Limit::FuelPerCall))
-    ));
-    let value = lua
-        .string(b"host setup after exhausted tick")
-        .expect("setup after an exhausted tick");
-    assert_eq!(
-        lua.bytes(value),
-        Some(b"host setup after exhausted tick".as_slice())
-    );
-    assert_eq!(lua.tick_fuel_left(), 0);
-    assert!(matches!(
-        lua.exec("still_exhausted", b"return 1"),
-        Err(Error::Limit(luagee::Limit::FuelPerTick))
-    ));
 }

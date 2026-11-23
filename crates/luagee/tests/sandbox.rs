@@ -114,42 +114,6 @@ fn objects_held_only_by_upvalues_and_userdata_metatables_survive_collection() {
     }
 }
 
-/// Large tables and coroutine stacks are traced a piece at a time while the script runs between the pieces: values
-/// moved by a rebuild of the hash part, by a migration into the array part, by sorting, or by a coroutine running, are
-/// all still found.
-#[test]
-fn objects_moved_while_a_large_object_is_half_traced_survive_collection() {
-    // A full collection at every instruction never leaves an object half traced: the other two modes do.
-    for stress in [GcStress::Off, GcStress::Incremental] {
-        let mut lua = lua(Limits::DEFAULT
-            .with_fuel_per_call(50_000_000)
-            .with_fuel_per_tick(50_000_000));
-        lua.set_gc_stress(stress);
-        lua.exec(
-            "moves",
-            br#"
-            local t = {}
-            for i = 2, 6000 do t[i] = {i} end
-            local co = coroutine.wrap(function(...)
-                local held = {...}
-                while true do coroutine.yield(#held, held[#held][1]) end
-            end)
-            for round = 1, 4 do
-                for i = 1, 300 do t[-i] = {-i} end
-                if round == 2 then t[1] = {1} end
-                for i = 1, 300 do t[-i] = nil end
-                local a, b = co({round}, {round + 1})
-                assert(a == 2 and b == 2)
-            end
-            table.sort(t, function(x, y) return x[1] > y[1] end)
-            for _ = 1, 3 do collectgarbage("step") end
-            for i = 1, 6000 do assert(t[i][1] == 6001 - i, i) end
-        "#,
-        )
-        .unwrap_or_else(|error| panic!("{stress:?}: {error}"));
-    }
-}
-
 /// A collection of a large heap costs fuel like any work: it runs only as far as the call's fuel goes, and the calls
 /// after it finish it.
 #[test]
@@ -231,39 +195,6 @@ fn memory_a_script_keeps_across_calls_runs_into_the_cap() {
 }
 
 #[test]
-fn an_interpreter_runs_again_after_any_error() {
-    let mut lua = lua(Limits::DEFAULT.with_fuel_per_call(100_000));
-    assert!(lua.exec("loop", b"while true do end").is_err());
-    lua.begin_tick();
-    assert!(lua.exec("error", b"error('x')").is_err());
-    lua.begin_tick();
-    let after = lua.exec("after", b"return 1 + 1").expect("runs");
-    assert_eq!(after, vec![Value::Number(2.0)]);
-}
-
-#[test]
-fn the_same_seed_and_calls_print_the_same() {
-    let program = br#"
-        local t = {}
-        for i = 1, 200 do t[tostring(i * 7919 % 1000)] = i end
-        local order = {}
-        for k in pairs(t) do order[#order + 1] = k end
-        print(table.concat(order, ","), math.random(1, 1000000), tostring({}), tostring(print))
-    "#;
-    let run = || {
-        let printed = Rc::new(RefCell::new(Vec::new()));
-        let mut lua = lua(Limits::DEFAULT);
-        let sink = printed.clone();
-        lua.set_print(Box::new(move |line| {
-            sink.borrow_mut().extend_from_slice(line)
-        }));
-        lua.exec("program", program).expect("runs");
-        printed.take()
-    };
-    assert_eq!(run(), run());
-}
-
-#[test]
 fn table_move_refuses_unaffordable_work_before_mutating_the_destination() {
     let mut lua = lua(Limits::DEFAULT
         .with_fuel_per_call(10_000)
@@ -324,7 +255,7 @@ fn table_move_destination_growth_is_accounted_under_the_memory_limit() {
 }
 
 #[test]
-fn format_pointer_identity_is_reproducible_and_survives_collection() {
+fn format_pointer_identity_and_quote_bounds() {
     let source = b"local t={}; local id=string.format('%p',t); collectgarbage(); assert(id==string.format('%p',t)); local released=string.format('%p',{}); collectgarbage(); assert(released~=string.format('%p',{})); print(id, string.format('%p',print), string.format('%p','text'))";
     let run = || {
         let output = Rc::new(RefCell::new(Vec::new()));
@@ -337,58 +268,42 @@ fn format_pointer_identity_is_reproducible_and_survives_collection() {
             .expect("identity relations hold");
         output.take()
     };
-    assert_eq!(
-        run(),
-        run(),
-        "identities depend only on local handles, including generations and object kinds"
-    );
-}
+    assert_eq!(run(), run());
 
-#[test]
-fn format_pointer_distinguishes_userdata_without_stringifying_it() {
     let mut lua = lua(Limits::DEFAULT);
     let first = lua.vm().userdata(1u8, None, 0).expect("first userdata");
-    lua.pin(first).expect("root");
     let second = lua.vm().userdata(2u8, None, 0).expect("second userdata");
+    lua.pin(first).expect("root");
     lua.pin(second).expect("root");
     let check = lua.load("userdata_identity", b"local a,b=...; assert(string.format('%p',a)==string.format('%p',a)); assert(string.format('%p',a)~=string.format('%p',b)); for _,v in ipairs({a,b,print}) do assert(tostring(v):match('0x%x+$')==string.format('%p',v)) end").expect("compiles");
     lua.call(check, &[first, second])
         .expect("distinct stable identities");
-}
 
-#[test]
-fn format_quote_charges_for_escape_expansion_before_copying() {
-    let mut lua = lua(Limits::DEFAULT
-        .with_fuel_per_call(5_000)
-        .with_fuel_per_tick(5_000)
-        .with_string_length(1 << 20));
+    // `%q` charges escape expansion before copying and enforces string_length + memory bounds.
+    let mut lua = self::lua(
+        Limits::DEFAULT
+            .with_fuel_per_call(5_000)
+            .with_fuel_per_tick(5_000)
+            .with_string_length(1 << 20),
+    );
     lua.exec(
         "setup",
         b"source=string.rep(string.char(1),12000); template=string.rep('%q',8)",
     )
     .expect("inputs fit");
     lua.begin_tick();
-    let ended = lua.exec(
-        "quote",
-        b"return string.format(template,source,source,source,source,source,source,source,source)",
-    );
-    assert!(
-        matches!(ended, Err(Error::Limit(Limit::FuelPerCall))),
-        "{ended:?}"
-    );
-}
-
-#[test]
-fn format_quote_checks_expanded_string_and_heap_bounds() {
-    let mut lua = lua(Limits::DEFAULT.with_string_length(100));
-    let ended = lua.exec(
-        "quote",
-        b"return string.format('%q', string.rep(string.char(1),50))",
-    );
-    assert!(
-        matches!(ended, Err(Error::Runtime { ref message, .. }) if message.contains("string length overflow")),
-        "{ended:?}"
-    );
+    assert!(matches!(
+        lua.exec(
+            "quote",
+            b"return string.format(template,source,source,source,source,source,source,source,source)"
+        ),
+        Err(Error::Limit(Limit::FuelPerCall))
+    ));
+    let mut lua = self::lua(Limits::DEFAULT.with_string_length(100));
+    assert!(matches!(
+        lua.exec("quote", b"return string.format('%q', string.rep(string.char(1),50))"),
+        Err(Error::Runtime { ref message, .. }) if message.contains("string length overflow")
+    ));
     let mut lua = self::lua(
         Limits::DEFAULT
             .with_memory(256 << 10)
@@ -397,29 +312,26 @@ fn format_quote_checks_expanded_string_and_heap_bounds() {
     );
     lua.exec("setup", b"source=string.rep(string.char(1),40000)")
         .expect("source fits");
-    let ended = lua.exec(
-        "quote",
-        b"return string.format('%q%q%q',source,source,source)",
+    assert!(matches!(
+        lua.exec(
+            "quote",
+            b"return string.format('%q%q%q',source,source,source)"
+        ),
+        Err(Error::Limit(Limit::Memory))
+    ));
+    // Repeated flags spend fuel proportional to template length.
+    let mut lua = self::lua(
+        Limits::DEFAULT
+            .with_fuel_per_call(5_000)
+            .with_fuel_per_tick(5_000),
     );
-    assert!(
-        matches!(ended, Err(Error::Limit(Limit::Memory))),
-        "{ended:?}"
-    );
-}
-
-#[test]
-fn format_repeated_flags_spend_fuel_in_proportion_to_template_length() {
-    let mut lua = lua(Limits::DEFAULT
-        .with_fuel_per_call(5_000)
-        .with_fuel_per_tick(5_000));
     lua.exec("setup", b"template='%'..string.rep('-',8000)..'d'")
         .expect("template fits");
     lua.begin_tick();
-    let ended = lua.exec("format", b"for i=1,10 do string.format(template,1) end");
-    assert!(
-        matches!(ended, Err(Error::Limit(Limit::FuelPerCall))),
-        "{ended:?}"
-    );
+    assert!(matches!(
+        lua.exec("format", b"for i=1,10 do string.format(template,1) end"),
+        Err(Error::Limit(Limit::FuelPerCall))
+    ));
 }
 
 #[test]

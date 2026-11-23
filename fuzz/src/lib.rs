@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 
 pub mod generate;
+#[path = "../../crates/luagee/tests/support/fuzz_oracle.rs"]
+mod fuzz_oracle;
 #[path = "../../crates/luagee/tests/support/host_api.rs"]
 mod host_api;
 
@@ -11,10 +13,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use luagee::{Error, Keys, Limit, Limits, Lua, Value};
+use luagee::{Error, Keys, Limits, Lua, Value};
 
 /// Small bounds, so each input ends fast.
-pub const LIMITS: Limits = Limits::DEFAULT.with_fuel_per_call(200_000).with_fuel_per_tick(400_000).with_memory(8 << 20).with_string_length(1 << 20).with_call_depth(400).with_syntax_depth(100).with_pattern_depth(100).with_function_upvalues(60).with_module_size(1 << 16).with_scripts_size(1 << 18).with_module_count(32);
+pub const LIMITS: Limits = fuzz_oracle::FUZZ_LIMITS;
 
 /// [`LIMITS`] with the most upvalues a function may have: what the targets that only look for crashes and broken
 /// bounds run under, so the widest upvalue index and the largest closures are fuzzed too. The targets that compare
@@ -176,61 +178,22 @@ pub fn check_host(source: &[u8]) {
 }
 
 fn check_interpreter(mut lua: Lua, source: &[u8], repetitions: usize) {
-    // Loaded first: the input may use up the source limits, which last the interpreter's life.
-    let after = lua
-        .load(
-            "after",
-            b"local t = {} for i = 1, 10 do t[i] = i end return #t",
-        )
-        .expect("compiles");
-    lua.pin(after).expect("root fits");
-    let (_, peak) = peak_while(|| {
-        for attempt in 0..repetitions {
-            if attempt > 0 {
-                lua.begin_tick();
+    fuzz_oracle::survives_with(&mut lua, |lua| {
+        let (_, peak) = peak_while(|| {
+            for attempt in 0..repetitions {
+                if attempt > 0 {
+                    lua.begin_tick();
+                }
+                let _ = lua.exec("fuzz", source);
             }
-            let _ = lua.exec("fuzz", source);
+        });
+        if peak > REAL_MEMORY_BOUND {
+            return Err(format!(
+                "really held {peak} bytes at the peak, counting {} at the end",
+                lua.memory()
+            ));
         }
-    });
-    let ceiling = LIMITS.memory + LIMITS.memory / 4;
-    assert!(
-        lua.memory() <= ceiling,
-        "counted {} bytes, past the ceiling {ceiling}",
-        lua.memory()
-    );
-    assert!(
-        peak <= REAL_MEMORY_BOUND,
-        "really held {peak} bytes at the peak, counting {} at the end",
-        lua.memory()
-    );
-    let mut ran = Err(Error::Limit(Limit::FuelPerCall));
-    for _ in 0..10 {
-        lua.begin_tick();
-        ran = lua.call(after, &[]);
-        if !matches!(
-            ran,
-            Err(Error::Limit(Limit::FuelPerCall | Limit::FuelPerTick))
-        ) {
-            break;
-        }
-    }
-    match ran {
-        Ok(values) => assert_eq!(
-            values.len(),
-            1,
-            "the function after the script returned {values:?}"
-        ),
-        // What the script left alive may fill the cap: then nothing more fits, which is the cap working.
-        Err(Error::Limit(Limit::Memory)) => {}
-        Err(error) => panic!("the interpreter broke: {error:?}"),
-    }
-    match lua.collect() {
-        Ok(()) => assert!(
-            lua.memory() <= LIMITS.memory,
-            "a collection left {} bytes",
-            lua.memory()
-        ),
-        Err(Error::Limit(Limit::Memory)) => {}
-        Err(error) => panic!("a collection failed: {error:?}"),
-    }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
 }

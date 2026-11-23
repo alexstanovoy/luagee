@@ -109,6 +109,8 @@ fn callbacks_keep_roots_across_nested_collection() {
             host.forget()
             collectgarbage()
             assert(host.recall() == nil)
+            local r = host.retain_results(function() return {value = 71} end, function() collectgarbage() end)
+            assert(r.value == 71)
         "#,
         )
         .expect("rooted handles survive");

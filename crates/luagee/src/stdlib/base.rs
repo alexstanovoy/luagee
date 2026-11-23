@@ -3,7 +3,7 @@
 use crate::heap::Function;
 use crate::table::NextError;
 use crate::value::{StrId, TableId, Value};
-use crate::vm::{Args, LuaError, Vm};
+use crate::vm::{Args, LuaError, Vm, VmBuf};
 use crate::{Limit, ModuleName};
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
@@ -129,33 +129,7 @@ fn gcinfo(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
 fn error(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let value = vm.arg(args, 0);
     let level = vm.opt_integer(args, 1, 1)?;
-    // A number is a message too: raised as its text, with the position (Lua 5.1's `lua_isstring`). Level 1 is the
-    // function that called `error`.
-    let value = match value {
-        Value::String(_) | Value::Number(_) if level > 0 => {
-            let position = vm.native_where(level);
-            match value {
-                Value::String(_) if position.is_empty() => value,
-                _ => {
-                    let mut text = position;
-                    match value {
-                        Value::String(s) => {
-                            let length = vm.heap.string(s).len();
-                            vm.charge_fuel(length as u64 / 16)?;
-                            crate::work::visit(crate::work::Work::Bytes, length);
-                            text.extend_from_slice(vm.heap.string(s));
-                        }
-                        Value::Number(n) => {
-                            text.extend_from_slice(crate::number::format(n).as_bytes())
-                        }
-                        _ => unreachable!("a string or a number"),
-                    }
-                    vm.new_string(&text)?
-                }
-            }
-        }
-        _ => value,
-    };
+    let value = vm.prefix_error_value(value, level)?;
     Err(LuaError::runtime(value, vm.traceback(), true))
 }
 
@@ -302,71 +276,61 @@ fn pairs(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results(&[next_value, Value::Table(table), Value::Nil])
 }
 
-/// Calls the function at `slot` protected, with a message handler (nil for none) run where an error happens:
-/// Ok(results) or Err(the handled error); limits pass through.
-pub(crate) fn protected_call(
-    vm: &mut Vm,
-    slot: usize,
-    count: usize,
-    handler: Value,
-) -> Result<Result<usize, Value>, LuaError> {
-    let called = vm.protect_with(handler, |vm| vm.call_value(slot, count))?;
-    if called.is_err() {
-        vm.stack.truncate(slot);
+fn protected_native(vm: &mut Vm, args: Args, xpcall: bool) -> Result<usize, LuaError> {
+    let (slot, count, handler) = if xpcall {
+        let handler = vm.check_any(args, 1)?;
+        let slot = args.base + args.count;
+        vm.push(vm.arg(args, 0))?;
+        for i in 2..args.count {
+            vm.push(vm.arg(args, i))?;
+        }
+        (slot, args.count.saturating_sub(2), handler)
+    } else {
+        vm.check_any(args, 0)?;
+        (args.base, args.count - 1, Value::Nil)
+    };
+    match vm.protect_with(handler, |vm| vm.call_value(slot, count))? {
+        Ok(n) => {
+            vm.reserve_stack(vm.stack.len() + 1)?;
+            vm.stack.insert(slot, Value::Boolean(true));
+            Ok(n + 1)
+        }
+        Err(value) => {
+            vm.stack.truncate(slot);
+            vm.results(&[Value::Boolean(false), value])
+        }
     }
-    Ok(called)
 }
 
 fn pcall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    vm.check_any(args, 0)?;
-    let slot = args.base;
-    match protected_call(vm, slot, args.count - 1, Value::Nil)? {
-        Ok(n) => {
-            vm.stack.insert(slot, Value::Boolean(true));
-            Ok(n + 1)
-        }
-        Err(value) => vm.results(&[Value::Boolean(false), value]),
-    }
+    protected_native(vm, args, false)
 }
 
 fn xpcall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let handler = vm.check_any(args, 1)?;
-    let slot = args.base + args.count;
-    vm.push(vm.arg(args, 0))?;
-    for i in 2..args.count {
-        vm.push(vm.arg(args, i))?;
-    }
-    match protected_call(vm, slot, args.count.saturating_sub(2), handler)? {
-        Ok(n) => {
-            vm.stack.insert(slot, Value::Boolean(true));
-            Ok(n + 1)
-        }
-        Err(handled) => vm.results(&[Value::Boolean(false), handled]),
-    }
+    protected_native(vm, args, true)
 }
 
 fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let mut line = Vec::new();
+    let mut line = VmBuf::new();
     for i in 0..args.count {
         if i > 0 {
-            line.push(b'\t');
+            line.push(vm, b'\t')?;
         }
         let shown = vm.display_value(vm.stack[args.base + i])?;
-        let piece: std::rc::Rc<[u8]> = match shown {
-            Value::String(s) => vm.heap.string_rc(s),
-            Value::Number(n) => crate::number::format(n).as_bytes().into(),
+        vm.charge_fuel(1)?;
+        match shown {
+            Value::String(s) => {
+                let piece = vm.heap.string_rc(s);
+                line.extend(vm, &piece)?;
+            }
+            Value::Number(n) => line.extend(vm, crate::number::format(n).as_bytes())?,
             _ => return Err(vm.error("'tostring' must return a string to 'print'")),
-        };
-        // Paid and checked before the copy.
-        vm.charge_fuel(1 + piece.len() as u64 / 16)?;
-        if line.len() + piece.len() > vm.limits.string_length {
-            return Err(vm.string_overflow());
         }
-        line.extend_from_slice(&piece);
     }
-    line.push(b'\n');
+    let mut bytes = line.into_vec();
+    bytes.push(b'\n');
     if let Some(sink) = vm.print.as_mut() {
-        sink(&line);
+        sink(&bytes);
     }
     Ok(0)
 }
@@ -402,13 +366,9 @@ fn select(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     {
         return vm.results(&[Value::Number(rest as f64)]);
     }
-    let n = vm.check_number(args, 0)?;
-    // LuaJIT's selector is a signed 32-bit integer; nonfinite and out-of-range values become integer indefinite.
-    let n = if (-2_147_483_648.0..2_147_483_648.0).contains(&n) {
-        i64::from(n as i32)
-    } else {
-        i64::from(i32::MIN)
-    };
+    let n = i64::from(crate::number::to_int32_indefinite(
+        vm.check_number(args, 0)?,
+    ));
     let first = if n < 0 { rest + n } else { n - 1 };
     if n == 0 || first < 0 {
         return Err(vm.arg_error(args, 0, "index out of range"));
@@ -526,14 +486,15 @@ pub(crate) fn compile(
     if source.len() > vm.limits.module_size {
         return Err(LuaError::Limit(Limit::ModuleSize));
     }
-    vm.scripts_loaded += source.len();
-    if vm.scripts_loaded > vm.limits.scripts_size {
+    let scripts_loaded = vm.scripts_loaded.saturating_add(source.len());
+    if scripts_loaded > vm.limits.scripts_size {
         return Err(LuaError::Limit(Limit::ScriptsSize));
     }
-    vm.modules_loaded += 1;
-    if vm.modules_loaded > vm.limits.module_count {
+    if vm.modules_loaded >= vm.limits.module_count {
         return Err(LuaError::Limit(Limit::ModuleCount));
     }
+    vm.scripts_loaded = scripts_loaded;
+    vm.modules_loaded += 1;
     vm.charge_fuel((source.len() as u64 / 4).saturating_sub(prepaid))?;
     crate::lua::compile_chunk(vm, source, name, chunk)
 }
@@ -604,7 +565,8 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if let Some(name) = given {
         vm.push_root(Value::String(name))?;
     }
-    let mut prepaid = 0;
+    let mut prepaid = 0u64;
+    let mut uncharged = 0usize;
     // A string is shared, not copied, as `loadstring`'s; a reader's pieces are read into `read`.
     let mut read = Vec::new();
     let shared = match chunk {
@@ -624,15 +586,19 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                         if bytes.is_empty() {
                             break;
                         }
-                        if source.len() + bytes.len() > vm.limits.module_size {
+                        if source.len().saturating_add(bytes.len()) > vm.limits.module_size {
                             return Err(LuaError::Limit(Limit::ModuleSize));
                         }
                         // A piece is paid at the compile price before it is copied: a reader that then fails has
                         // paid for what it read, and the compile charges only the rest.
-                        let price = bytes.len() as u64 / 4;
+                        let acc = uncharged.saturating_add(bytes.len());
+                        let price = (acc / 4) as u64;
                         crate::work::visit(crate::work::Work::Bytes, bytes.len());
-                        vm.charge_fuel(price)?;
-                        prepaid += price;
+                        if price > 0 {
+                            vm.charge_fuel(price)?;
+                            prepaid = prepaid.saturating_add(price);
+                        }
+                        uncharged = acc % 4;
                         source.extend_from_slice(vm.heap.string(s));
                     }
                     _ => {

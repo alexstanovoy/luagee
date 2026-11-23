@@ -61,22 +61,7 @@ fn wrap_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 #[inline(never)]
 fn wrap_error(vm: &mut Vm, error: Value) -> Result<usize, LuaError> {
     // A string (or number) error gets the position of the wrapper's caller in front, as Lua 5.1's does.
-    let position = vm.native_where(1);
-    let value = match error {
-        Value::String(_) if position.is_empty() => error,
-        Value::String(s) => {
-            vm.charge_fuel(vm.heap.string(s).len() as u64 / 16)?;
-            let mut text = position;
-            text.extend_from_slice(vm.heap.string(s));
-            vm.new_string(&text)?
-        }
-        Value::Number(n) => {
-            let mut text = position;
-            text.extend_from_slice(crate::number::format(n).as_bytes());
-            vm.new_string(&text)?
-        }
-        _ => error,
-    };
+    let value = vm.prefix_error_value(error, 1)?;
     Err(LuaError::runtime(value, vm.traceback(), true))
 }
 

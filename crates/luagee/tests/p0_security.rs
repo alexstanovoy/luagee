@@ -269,21 +269,81 @@ fn dead_coroutine_clears_stack_on_error() {
 fn host_api_methods_succeed_after_fuel_exhaustion() {
     let limits = Limits::DEFAULT
         .with_fuel_per_call(20)
-        .with_fuel_per_tick(20);
+        .with_fuel_per_tick(40);
     let mut lua = new_lua(limits);
     let err = lua
         .exec("exhaust", b"while true do end")
         .expect_err("must exhaust fuel");
     assert!(matches!(err, Error::Limit(Limit::FuelPerCall)));
+    let remaining = lua.tick_fuel_left();
 
-    // After fuel exhaustion, host setup/inspection methods must still succeed without begin_tick().
+    // After fuel exhaustion, host setup/inspection methods must succeed without refilling tick fuel.
     assert_eq!(lua.global("nonexistent_key").expect("global"), Value::Nil);
+    let s = lua.string(b"host setup").expect("string");
+    assert_eq!(lua.bytes(s), Some(b"host setup".as_slice()));
     let f = lua
         .function("host_fn", Rc::new(|_, _| Ok(0)))
         .expect("function");
     assert!(matches!(f, Value::Function(_)));
     let u = lua.userdata(Box::new(42u32), None).expect("userdata");
     assert!(matches!(u, Value::Userdata(_)));
+    assert_eq!(lua.tick_fuel_left(), remaining);
+
+    // Exhaust the remaining tick fuel too; host setup still works and script execution stays exhausted.
+    assert!(matches!(
+        lua.exec("exhaust_tick", b"while true do end"),
+        Err(Error::Limit(Limit::FuelPerCall))
+    ));
+    assert_eq!(lua.tick_fuel_left(), 0);
+    let s2 = lua.string(b"after tick").expect("string after tick");
+    assert_eq!(lua.bytes(s2), Some(b"after tick".as_slice()));
+    assert!(matches!(
+        lua.exec("still_exhausted", b"return 1"),
+        Err(Error::Limit(Limit::FuelPerTick))
+    ));
+}
+
+#[test]
+fn suspended_coroutine_resume_limit_leaves_coroutine_dead_and_clean() {
+    // Resume with 400 unpacked args under tight fuel so `prepare_coroutine` hits `Limit::FuelPerCall` after taking `pending`.
+    let mut hit_dead = false;
+    for fuel in 405..=460 {
+        let mut lua = new_lua(
+            Limits::DEFAULT
+                .with_fuel_per_call(fuel)
+                .with_fuel_per_tick(fuel),
+        );
+        let t = lua.vm().new_table().expect("table");
+        for i in 1..=400 {
+            lua.vm()
+                .raw_set(t, Value::Number(f64::from(i)), Value::Number(f64::from(i)))
+                .expect("set");
+        }
+        lua.set_global("t", Value::Table(t)).expect("global");
+        lua.exec(
+            "setup",
+            b"co = coroutine.create(function() coroutine.yield(1) return 2 end); assert(coroutine.resume(co))",
+        )
+        .expect("yields");
+        let f = lua
+            .load("resume_fail", b"return coroutine.resume(co, unpack(t))")
+            .expect("load");
+        lua.begin_tick();
+        if matches!(lua.call(f, &[]), Err(Error::Limit(Limit::FuelPerCall))) {
+            lua.begin_tick();
+            let out = lua
+                .exec("status", b"return coroutine.status(co)")
+                .expect("status");
+            if lua.bytes(out[0]) == Some(b"dead".as_slice()) {
+                hit_dead = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        hit_dead,
+        "expected fuel limit inside prepare_coroutine to leave coroutine dead"
+    );
 }
 
 #[test]
@@ -569,4 +629,88 @@ fn dead_coroutine_during_thread_sweep_refunds_gc_kept_and_swept_delta() {
         .exec("dead_co_sweep", script)
         .expect("dead coroutine during thread sweep must not resurrect dead stack bytes");
     assert_eq!(out, vec![Value::Number(164.0)]);
+}
+
+#[test]
+fn string_rep_huge_count_under_max_string_length_returns_limit_without_panic() {
+    let mut lua = new_lua(Limits::DEFAULT.with_string_length(usize::MAX));
+    let err = lua
+        .exec("rep_huge", b"return string.rep('xx', 5000000000000000000)")
+        .expect_err("huge string.rep must hit a limit without panicking");
+    assert!(matches!(err, Error::Limit(_)), "unexpected error: {err:?}");
+}
+
+#[test]
+fn coroutine_stack_growth_limit_during_sweep_keeps_memory_exact() {
+    let cap = 256 * 1024;
+    let limits = Limits::DEFAULT
+        .with_memory(cap)
+        .with_call_depth(500)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let mut lua = new_lua(limits);
+    lua.set_gc_stress(GcStress::Incremental);
+    // Keep >16 idle coroutines alive so `SweepArena::Threads` spans incremental steps, then launch
+    // a deep coroutine that hits `Limit::Memory` on stack/frame growth during sweep.
+    lua.exec(
+        "setup",
+        br#"
+        idle = {}
+        for i = 1, 24 do
+            idle[i] = coroutine.create(function() coroutine.yield() end)
+            assert(coroutine.resume(idle[i]))
+        end
+        pad = {}
+        local chunk = string.rep("a", 1024)
+        for i = 1, 140 do
+            pad[i] = chunk .. tostring(i)
+        end
+        function deep(n)
+            local a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16 = 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+            if n > 0 then return deep(n - 1) + a1 - a1 end
+            return a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16
+        end
+        "#,
+    )
+    .expect("setup");
+
+    let ended = lua.exec(
+        "oom_co",
+        b"local co = coroutine.create(function() return deep(400) end); return coroutine.resume(co)",
+    );
+    assert!(
+        matches!(ended, Err(Error::Limit(Limit::Memory))),
+        "expected Limit::Memory on deep coroutine stack growth, got {ended:?}"
+    );
+    // Subsequent collection and execution must succeed with accurate memory accounting.
+    lua.begin_tick();
+    let before_collect = lua.memory();
+    lua.collect().expect("collect after failed coroutine");
+    let after_collect = lua.memory();
+    assert!(
+        before_collect + 16 * 1024 >= after_collect,
+        "release_dead_stack undercounted memory during sweep: before={before_collect}, after={after_collect}"
+    );
+}
+
+#[test]
+fn debug_traceback_charges_fuel_for_large_message_copies() {
+    let limits = Limits::DEFAULT
+        .with_string_length(200_000)
+        .with_fuel_per_call(20_000)
+        .with_fuel_per_tick(20_000);
+    let mut lua = new_lua(limits);
+    let big = lua.string(&vec![b'x'; 200_000]).expect("big string");
+    lua.set_global("big", big).expect("set_global");
+    lua.begin_tick();
+    // Each call copies 200 KB into VmBuf before hitting string_length overflow on "\nstack traceback:",
+    // which must pay 200_000 / 16 = 12_500 fuel and exhaust the 20_000 budget by the second iteration.
+    let ended = lua.exec(
+        "tb_loop",
+        b"for i = 1, 50 do pcall(debug.traceback, big) end",
+    );
+    assert!(
+        matches!(ended, Err(Error::Limit(Limit::FuelPerCall))),
+        "expected Limit::FuelPerCall for repeated large debug.traceback copies, got {ended:?}"
+    );
 }

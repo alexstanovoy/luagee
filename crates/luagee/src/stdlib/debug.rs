@@ -3,7 +3,7 @@
 
 use crate::heap::Function;
 use crate::value::Value;
-use crate::vm::{Args, LuaError, Vm};
+use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     vm.library("debug", &[("getinfo", getinfo), ("traceback", traceback)])?;
@@ -11,17 +11,20 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
 }
 
 fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let message = vm.arg(args, 0);
-    let mut text = match message {
-        Value::String(s) => vm.heap.string(s).to_vec(),
-        Value::Number(n) => crate::number::format(n).into_bytes(),
-        Value::Nil => Vec::new(),
+    let mut text = VmBuf::new();
+    match vm.arg(args, 0) {
+        Value::String(s) => {
+            let piece = vm.heap.string_rc(s);
+            text.extend(vm, &piece)?;
+        }
+        Value::Number(n) => text.extend(vm, crate::number::format(n).as_bytes())?,
+        Value::Nil => {}
         other => return vm.results(&[other]),
-    };
-    if !text.is_empty() {
-        text.push(b'\n');
     }
-    text.extend_from_slice(b"stack traceback:");
+    if !text.as_slice().is_empty() {
+        text.push(vm, b'\n')?;
+    }
+    text.extend(vm, b"stack traceback:")?;
     let level = vm.opt_integer(args, 1, 1)?;
     let level = if level < 0 {
         0
@@ -29,8 +32,8 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         usize::try_from(level).unwrap_or(usize::MAX)
     };
     let frames = vm.traceback_text(level);
-    text.extend_from_slice(&frames);
-    vm.push_string(&text)
+    text.extend(vm, &frames)?;
+    vm.push_string(text.as_slice())
 }
 
 fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
