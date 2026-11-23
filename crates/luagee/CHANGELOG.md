@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3 (2026-11-23)
+
+- **Hardened memory & fuel accounting.** Charged `VmBuf` capacity growth (fixing `string.rep` and `debug.traceback` unbounded allocation paths), routed `debug.traceback` and `string.format` `%s` through bounded/streamed paths, charged coroutine stack capacity before resize/push with exact `stack_charged` refunds in `release_dead_stack`, and guarded `base::load` byte-counter arithmetic against overflow.
+- **Internal architecture & tests.** Split VM subsystems cleanly and consolidated integration test harnesses (`-213` net LOC) with zero public API changes.
+
 ## 0.1.2 (2026-11-22)
 
 - **GC safety.** Added `Vm::temp_roots` with RAII `RootGuard` to root values held across native-to-Lua re-entry, closing two pure-Lua GC use-after-free panics (`xpcall` native handlers and `table.foreach` keys) as well as protecting `table.sort`, `string.gsub`, `load`, `require` and `module`.
