@@ -116,6 +116,16 @@ pub fn pow(a: f64, b: f64) -> f64 {
     math::pow(a, b)
 }
 
+/// `a ^ b` under the chosen [`MathMode`](crate::MathMode).
+#[must_use]
+#[inline]
+pub fn pow_with(mode: crate::MathMode, a: f64, b: f64) -> f64 {
+    match mode {
+        crate::MathMode::Native => math::pow(a, b),
+        crate::MathMode::Deterministic => det::pow(a, b),
+    }
+}
+
 /// LuaJIT's 32-bit signed integer conversion: out-of-range and non-finite values become `i32::MIN`
 /// (x86-64's "integer indefinite").
 #[must_use]
@@ -537,6 +547,8 @@ pub mod math {
         (bits >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 }
+
+pub(crate) mod det;
 
 #[cfg(test)]
 mod tests;

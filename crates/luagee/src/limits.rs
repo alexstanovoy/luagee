@@ -1,5 +1,18 @@
 //! The bounds on what a script may take.
 
+/// How transcendental math functions (`^`, `math.pow`, `exp`, `log`, `log10`, trigonometric and hyperbolic functions)
+/// are evaluated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MathMode {
+    /// Uses the platform's IEEE 754 math routines (default, fastest).
+    #[default]
+    Native,
+    /// Uses pure-Rust portable IEEE 754 algorithms so transcendental results are bit-identical across platforms
+    /// (including `wasm32`).
+    Deterministic,
+}
+
 /// The bounds on what a script may take. Running out of fuel or memory, or loading too much source, ends the call
 /// with [`Error::Limit`](crate::Error::Limit), which no `pcall` catches; the other bounds raise Lua's own errors,
 /// which scripts may catch (every retry pays fuel).
@@ -60,6 +73,8 @@ pub struct Limits {
     pub scripts_size: usize,
     /// The modules one interpreter may load.
     pub module_count: u32,
+    /// How transcendental math functions are evaluated ([`MathMode::Native`] by default).
+    pub math_mode: MathMode,
 }
 
 impl Limits {
@@ -139,6 +154,13 @@ impl Limits {
         self.module_count = module_count;
         self
     }
+
+    /// These limits with [`math_mode`](Limits::math_mode) set.
+    #[must_use]
+    pub const fn with_math_mode(mut self, math_mode: MathMode) -> Limits {
+        self.math_mode = math_mode;
+        self
+    }
 }
 
 impl Limits {
@@ -184,6 +206,7 @@ impl Limits {
         module_size: 1 << 20,
         scripts_size: 32 << 20,
         module_count: 2048,
+        math_mode: MathMode::Native,
     };
 }
 

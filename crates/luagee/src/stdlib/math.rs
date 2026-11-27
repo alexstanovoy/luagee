@@ -1,42 +1,121 @@
-//! The math library: every function through `number::math`, the numeric rule's one table; `random` from the
-//! host-seeded stream.
+//! The math library: every function through `number::math` (or `number::det` under [`MathMode::Deterministic`]),
+//! the numeric rule's one table; `random` from the host-seeded stream.
 
-use crate::number::{self, math};
+use crate::MathMode;
+use crate::number::{self, det, math};
 use crate::value::Value;
 use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+    let deterministic = vm.limits.math_mode == MathMode::Deterministic;
     let table = vm.library(
         "math",
         &[
             ("abs", |vm, a| unary(vm, a, math::abs)),
-            ("acos", |vm, a| unary(vm, a, math::acos)),
-            ("asin", |vm, a| unary(vm, a, math::asin)),
-            ("atan", |vm, a| unary(vm, a, math::atan)),
-            ("atan2", atan2),
+            (
+                "acos",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::acos)
+                } else {
+                    |vm, a| unary(vm, a, math::acos)
+                },
+            ),
+            (
+                "asin",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::asin)
+                } else {
+                    |vm, a| unary(vm, a, math::asin)
+                },
+            ),
+            (
+                "atan",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::atan)
+                } else {
+                    |vm, a| unary(vm, a, math::atan)
+                },
+            ),
+            ("atan2", if deterministic { atan2_det } else { atan2 }),
             ("ceil", |vm, a| unary(vm, a, math::ceil)),
-            ("cos", |vm, a| unary(vm, a, math::cos)),
-            ("cosh", |vm, a| unary(vm, a, math::cosh)),
+            (
+                "cos",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::cos)
+                } else {
+                    |vm, a| unary(vm, a, math::cos)
+                },
+            ),
+            (
+                "cosh",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::cosh)
+                } else {
+                    |vm, a| unary(vm, a, math::cosh)
+                },
+            ),
             ("deg", |vm, a| unary(vm, a, math::deg)),
-            ("exp", |vm, a| unary(vm, a, math::exp)),
+            (
+                "exp",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::exp)
+                } else {
+                    |vm, a| unary(vm, a, math::exp)
+                },
+            ),
             ("floor", |vm, a| unary(vm, a, math::floor)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
-            ("log", log),
-            ("log10", |vm, a| unary(vm, a, math::log10)),
+            ("log", if deterministic { log_det } else { log }),
+            (
+                "log10",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::log10)
+                } else {
+                    |vm, a| unary(vm, a, math::log10)
+                },
+            ),
             ("max", max),
             ("min", min),
             ("modf", modf),
-            ("pow", pow),
+            ("pow", if deterministic { pow_det } else { pow }),
             ("rad", |vm, a| unary(vm, a, math::rad)),
             ("random", random),
             ("randomseed", randomseed),
-            ("sin", |vm, a| unary(vm, a, math::sin)),
-            ("sinh", |vm, a| unary(vm, a, math::sinh)),
+            (
+                "sin",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::sin)
+                } else {
+                    |vm, a| unary(vm, a, math::sin)
+                },
+            ),
+            (
+                "sinh",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::sinh)
+                } else {
+                    |vm, a| unary(vm, a, math::sinh)
+                },
+            ),
             ("sqrt", |vm, a| unary(vm, a, math::sqrt)),
-            ("tan", |vm, a| unary(vm, a, math::tan)),
-            ("tanh", |vm, a| unary(vm, a, math::tanh)),
+            (
+                "tan",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::tan)
+                } else {
+                    |vm, a| unary(vm, a, math::tan)
+                },
+            ),
+            (
+                "tanh",
+                if deterministic {
+                    |vm, a| unary(vm, a, det::tanh)
+                } else {
+                    |vm, a| unary(vm, a, math::tanh)
+                },
+            ),
         ],
     )?;
     vm.set_field(table, "pi", Value::Number(std::f64::consts::PI))?;
@@ -55,6 +134,12 @@ fn atan2(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results(&[Value::Number(math::atan2(y, x))])
 }
 
+fn atan2_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let y = vm.check_number(args, 0)?;
+    let x = vm.check_number(args, 1)?;
+    vm.results(&[Value::Number(det::atan2(y, x))])
+}
+
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
@@ -67,13 +152,27 @@ fn pow(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results(&[Value::Number(number::pow(a, b))])
 }
 
+fn pow_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let a = vm.check_number(args, 0)?;
+    let b = vm.check_number(args, 1)?;
+    vm.results(&[Value::Number(det::pow(a, b))])
+}
+
 fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    log_with(vm, args, math::ln)
+}
+
+fn log_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    log_with(vm, args, det::ln)
+}
+
+fn log_with(vm: &mut Vm, args: Args, ln: fn(f64) -> f64) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
     let value = match vm.arg(args, 1) {
-        Value::Nil => math::ln(x),
+        Value::Nil => ln(x),
         _ => {
             let base = vm.check_number(args, 1)?;
-            number::div(math::ln(x), math::ln(base))
+            number::div(ln(x), ln(base))
         }
     };
     vm.results(&[Value::Number(value)])

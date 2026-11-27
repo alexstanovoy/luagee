@@ -151,21 +151,21 @@ impl Vm {
     }
 
     #[inline]
-    fn arith_numbers(op: ArithOp, a: f64, b: f64) -> f64 {
+    fn arith_numbers(&self, op: ArithOp, a: f64, b: f64) -> f64 {
         match op {
             ArithOp::Add => number::add(a, b),
             ArithOp::Sub => number::sub(a, b),
             ArithOp::Mul => number::mul(a, b),
             ArithOp::Div => number::div(a, b),
             ArithOp::Mod => number::modulo(a, b),
-            ArithOp::Pow => number::pow(a, b),
+            ArithOp::Pow => number::pow_with(self.limits.math_mode, a, b),
         }
     }
 
     #[inline(never)]
     pub(crate) fn arith(&mut self, op: ArithOp, a: Value, b: Value) -> Result<Value, LuaError> {
         if let (Some(x), Some(y)) = (self.coerce_number(a)?, self.coerce_number(b)?) {
-            return Ok(Value::Number(Self::arith_numbers(op, x, y)));
+            return Ok(Value::Number(self.arith_numbers(op, x, y)));
         }
         let event = self.arith_event(op);
         let mut handler = self.metamethod(a, event);
@@ -529,7 +529,7 @@ impl Vm {
                         let y = self.rk(&proto, base, c);
                         let value = match (x, y) {
                             (Value::Number(x), Value::Number(y)) => {
-                                Value::Number(Self::arith_numbers(op, x, y))
+                                Value::Number(self.arith_numbers(op, x, y))
                             }
                             _ => {
                                 save_pc!(self, pc);
