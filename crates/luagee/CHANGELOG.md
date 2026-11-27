@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4 (2026-11-27)
+
+- **Table hot-path performance.** Replaced the full-capacity scan in `Table::next` with bounded range scans over live array and hash slices (`1.72×` faster sparse `next`/`pairs` traversal with identical traversal order and fuel accounting), specialized SipHash-2-4 for fixed-size 8-byte integer and pointer table keys (`1.11×` faster sparse ID lookups), and reused the cached string hash directly in `Table::get_str` (`1.05×` faster string-keyed field reads) with zero public API, fuel, memory, or determinism changes.
+
 ## 0.1.3 (2026-11-23)
 
 - **Hardened memory & fuel accounting.** Charged `VmBuf` capacity growth (fixing `string.rep` and `debug.traceback` unbounded allocation paths), routed `debug.traceback` and `string.format` `%s` through bounded/streamed paths, charged coroutine stack capacity before resize/push with exact `stack_charged` refunds in `release_dead_stack`, and guarded `base::load` byte-counter arithmetic against overflow.
