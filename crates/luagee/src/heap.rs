@@ -1063,6 +1063,7 @@ impl Heap {
                 }
                 table.get(key, self.hasher.number(n))
             }
+            Value::String(s) => table.get(key, self.strings.get(s.0).hash),
             Value::Nil => Value::Nil,
             _ => table.get(key, self.key_hash(key)),
         }
