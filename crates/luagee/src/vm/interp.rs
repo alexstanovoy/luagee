@@ -392,7 +392,7 @@ impl Vm {
                 let piece = self.heap.string_rc(s);
                 buf.extend(self, &piece)
             }
-            SlotVal::Number(n) => buf.extend(self, number::format(n).as_bytes()),
+            SlotVal::Number(n) => buf.extend_number(self, n),
             _ => unreachable!("only strings and numbers are appended"),
         }
     }

@@ -660,10 +660,10 @@ impl Compiler<'_> {
     }
 
     fn string_constant(&mut self, bytes: &[u8]) -> Compile<u32> {
-        let s = self
-            .heap
-            .intern(bytes)
-            .map_err(|_| ParseError::Limit(Limit::Memory))?;
+        let s = self.heap.intern(bytes).map_err(|error| match error {
+            LuaError::Limit(limit) => ParseError::Limit(limit),
+            LuaError::Runtime(_) => unreachable!("interning only fails at a limit"),
+        })?;
         self.constant(SlotVal::String(s))
     }
 
@@ -946,43 +946,46 @@ impl Compiler<'_> {
         if gotos.is_empty() {
             return Ok(());
         }
-        match self.f().blocks.last_mut() {
-            Some(parent) => {
-                let mut backward = Vec::new();
-                for (name, list) in gotos {
-                    // A label the parent already has is the one these gotos jump back to: the parent can have no
-                    // other of that name.
-                    if let Some(&pc) = parent.labels.get(&name) {
-                        backward.extend(list.into_iter().map(|goto| (goto.jump, pc)));
-                        continue;
-                    }
-                    let moved = list.into_iter().map(|goto| PendingGoto {
-                        active: goto.active.min(block.active),
-                        ..goto
-                    });
-                    parent.gotos.entry(name).or_default().extend(moved);
-                }
-                for (jump, pc) in backward {
-                    self.patch(jump, pc);
-                }
-                Ok(())
-            }
-            None => {
-                // The first unresolved goto in the source is the one reported.
-                let (name, goto) = gotos
-                    .iter()
-                    .flat_map(|(name, list)| list.iter().map(move |goto| (name, goto)))
-                    .min_by_key(|(_, goto)| goto.jump)
-                    .expect("a pending goto");
-                Err(self.syntax(
-                    goto.line,
-                    format!("undefined label '{}'", crate::shown(name)),
-                ))
-            }
+        if !self.f().blocks.is_empty() {
+            return self.propagate_gotos(gotos, block.active);
         }
+        // The first unresolved goto in the source is the one reported.
+        let (name, goto) = gotos
+            .iter()
+            .flat_map(|(name, list)| list.iter().map(move |goto| (name, goto)))
+            .min_by_key(|(_, goto)| goto.jump)
+            .expect("a pending goto");
+        Err(self.syntax(
+            goto.line,
+            format!("undefined label '{}'", crate::shown(name)),
+        ))
     }
 
-    // --- statements ------------------------------------------------------------------------------------------
+    fn propagate_gotos(
+        &mut self,
+        gotos: BTreeMap<Name, Vec<PendingGoto>>,
+        active: usize,
+    ) -> Compile<()> {
+        for (name, list) in gotos {
+            // A jump can cross many blocks. Its token pays for recording it, so each transfer pays separately.
+            let price = list.len() + name.len() / 8;
+            self.pay(price as u64)?;
+            work::visit(Work::Steps, price);
+            let parent = self.f().blocks.last_mut().expect("an enclosing block");
+            if let Some(&pc) = parent.labels.get(&name) {
+                for goto in list {
+                    self.patch(goto.jump, pc);
+                }
+                continue;
+            }
+            let moved = list.into_iter().map(|goto| PendingGoto {
+                active: goto.active.min(active),
+                ..goto
+            });
+            parent.gotos.entry(name).or_default().extend(moved);
+        }
+        Ok(())
+    }
 
     fn statement(&mut self, statement: &Statement, at_end: bool) -> Compile<()> {
         match statement {

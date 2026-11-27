@@ -122,14 +122,20 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if total > (isize::MAX as u128).min(vm.heap.ceiling() as u128) {
         return Err(LuaError::Limit(crate::Limit::Memory));
     }
-    let mut out = VmBuf::new();
-    for i in 0..count {
-        if i > 0 {
-            out.extend(vm, &separator)?;
-        }
-        out.extend(vm, &s)?;
+    let total = total as usize;
+    charge_copy(vm, total)?;
+    crate::work::visit(crate::work::Work::Bytes, total);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&s);
+    if count > 1 {
+        out.extend_from_slice(&separator);
     }
-    vm.push_string(out.as_slice())
+    // The prefix is a whole repetition until the last (possibly partial) copy.
+    while out.len() < total {
+        let length = out.len().min(total - out.len());
+        out.extend_from_within(..length);
+    }
+    vm.push_string(&out)
 }
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -156,6 +162,7 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    vm.charge_fuel(args.count as u64 / 4)?;
     let mut out = Vec::with_capacity(args.count);
     for i in 0..args.count {
         let c = vm.check_integer(args, i)?;
@@ -172,6 +179,9 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn search(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
     }
     let mut failure = vec![0usize; needle.len()];
     let mut k = 0;
@@ -451,6 +461,7 @@ fn add_value(
     let value = match replacement {
         SlotVal::String(r) => {
             let r = vm.heap.string_rc(r);
+            vm.charge_fuel(r.len() as u64 / 4)?;
             let mut i = 0;
             while i < r.len() {
                 let c = r[i];
@@ -512,7 +523,7 @@ fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: SlotVal) -> Result<(), LuaErr
             let piece = vm.heap.string_rc(s);
             out.extend(vm, &piece)
         }
-        SlotVal::Number(n) => out.extend(vm, number::format(n).as_bytes()),
+        SlotVal::Number(n) => out.extend_number(vm, n),
         _ => Ok(()),
     }
 }
@@ -535,146 +546,157 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.charge_fuel(template.len() as u64 / 16)?;
     let mut out = VmBuf::new();
     let mut argument = 1;
-    let mut i = 0;
-    while i < template.len() {
-        let c = template[i];
-        i += 1;
-        if c != b'%' {
-            out.push(vm, c)?;
-            continue;
-        }
-        if template.get(i) == Some(&b'%') {
+    let mut rest = &template[..];
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        let (literal, item) = rest.split_at(at);
+        out.extend(vm, literal)?;
+        if item.get(1) == Some(&b'%') {
             out.push(vm, b'%')?;
-            i += 1;
+            rest = &item[2..];
             continue;
         }
-        let start = i;
-        let mut spec = Spec::default();
-        while let Some(&flag) = template.get(i).filter(|f| b"-+ #0".contains(f)) {
-            match flag {
-                b'-' => spec.left = true,
-                b'+' => spec.plus = true,
-                b' ' => spec.space = true,
-                b'#' => spec.alternate = true,
-                _ => spec.zero = true,
-            }
-            i += 1;
-        }
-        let digits = |i: &mut usize| {
-            let from = *i;
-            while *i - from < 2 && template.get(*i).is_some_and(u8::is_ascii_digit) {
-                *i += 1;
-            }
-            (from, *i)
+        let (spec, tail) = parse_spec(&item[1..]);
+        let Some((&conversion, after)) = tail.split_first() else {
+            return Err(invalid_format(vm, item));
         };
-        let (from, to) = digits(&mut i);
-        spec.width = std::str::from_utf8(&template[from..to])
-            .ok()
-            .and_then(|d| d.parse().ok())
-            .unwrap_or(0);
-        if template.get(i) == Some(&b'.') {
-            i += 1;
-            let (from, to) = digits(&mut i);
-            spec.precision = Some(
-                std::str::from_utf8(&template[from..to])
-                    .ok()
-                    .and_then(|d| d.parse().ok())
-                    .unwrap_or(0),
-            );
+        if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
+            return Err(invalid_format(vm, &item[..item.len() - after.len()]));
         }
-        let Some(&conversion) = template.get(i) else {
-            let shown = crate::shown(&template[start - 1..i]);
-            return Err(vm.error(format!("invalid option '{shown}' to 'format'")));
-        };
-        i += 1;
-        if b"diuoxXceEfFgGaAqsp".contains(&conversion) && argument >= args.count {
+        if argument >= args.count {
             return Err(vm.arg_error(args, argument, "value expected"));
         }
-        let text = match conversion {
-            b'd' | b'i' => {
-                let n = vm.check_number(args, argument)?;
-                format_integer(number::to_int64(n), &spec)
-            }
-            b'u' => {
-                let n = vm.check_number(args, argument)?;
-                pad(&spec, String::new(), number::to_uint64(n).to_string(), true)
-            }
-            b'o' | b'x' | b'X' => {
-                let n = vm.check_number(args, argument)?;
-                format_unsigned(number::to_uint64(n), conversion, &spec)
-            }
-            b'c' => {
-                let n = number::to_int32_indefinite(vm.check_number(args, argument)?);
-                let mut text = vec![n as u8];
-                pad_bytes(&spec, &mut text);
-                argument += 1;
-                out.extend(vm, &text)?;
-                continue;
-            }
-            b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
-                let n = vm.check_number(args, argument)?;
-                format_float(n, conversion, &spec)
-            }
-            b'a' | b'A' => {
-                let n = vm.check_number(args, argument)?;
-                format_hex_float(n, conversion == b'A', &spec)
-            }
-            b'p' => vm.check_any_slot(args, argument)?.pointer_identity(),
-            b'q' => {
-                let value = vm.check_any_slot(args, argument)?;
-                quote(vm, value, &mut out)?;
-                argument += 1;
-                continue;
-            }
-            b's' => {
-                let value = vm.check_any_slot(args, argument)?;
-                let shown = format_value(vm, value)?;
-                let piece: Rc<[u8]> = match shown {
-                    SlotVal::String(s) => vm.heap.string_rc(s),
-                    SlotVal::Number(n) => number::format(n).into_bytes().into(),
-                    _ => return Err(vm.arg_type_error(args, argument, "string")),
-                };
-                let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
-                let pad_len = spec.width.saturating_sub(kept);
-                let spaces = [b' '; 99];
-                if !spec.left && pad_len > 0 {
-                    out.extend(vm, &spaces[..pad_len])?;
-                }
-                out.extend(vm, &piece[..kept])?;
-                if spec.left && pad_len > 0 {
-                    out.extend(vm, &spaces[..pad_len])?;
-                }
-                argument += 1;
-                continue;
-            }
-            other => {
-                let shown = crate::shown(&template[start - 1..i]);
-                let _ = other;
-                return Err(vm.error(format!("invalid option '{shown}' to 'format'")));
-            }
-        };
+        format_item(vm, args, &mut out, argument, conversion, &spec)?;
         argument += 1;
-        out.extend(vm, text.as_bytes())?;
+        rest = after;
     }
+    out.extend(vm, rest)?;
     vm.push_string(out.as_slice())
+}
+
+fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {
+    let shown = crate::shown(item);
+    vm.error(format!("invalid option '{shown}' to 'format'"))
+}
+
+fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
+    let mut spec = Spec::default();
+    while let Some((&flag, tail)) = text.split_first() {
+        match flag {
+            b'-' => spec.left = true,
+            b'+' => spec.plus = true,
+            b' ' => spec.space = true,
+            b'#' => spec.alternate = true,
+            b'0' => spec.zero = true,
+            _ => break,
+        }
+        text = tail;
+    }
+    (spec.width, text) = format_digits(text);
+    if let Some(tail) = text.strip_prefix(b".") {
+        let (precision, tail) = format_digits(tail);
+        spec.precision = Some(precision);
+        text = tail;
+    }
+    (spec, text)
+}
+
+fn format_digits(mut text: &[u8]) -> (usize, &[u8]) {
+    let mut number = 0;
+    for _ in 0..2 {
+        let Some((&digit @ b'0'..=b'9', tail)) = text.split_first() else {
+            break;
+        };
+        number = 10 * number + usize::from(digit - b'0');
+        text = tail;
+    }
+    (number, text)
+}
+
+fn format_item(
+    vm: &mut Vm,
+    args: Args,
+    out: &mut VmBuf,
+    argument: usize,
+    conversion: u8,
+    spec: &Spec,
+) -> Result<(), LuaError> {
+    let value = vm.arg_slot(args, argument);
+    match conversion {
+        b'q' => return quote(vm, value, out),
+        b's' => return format_string(vm, out, value, spec),
+        b'p' => {
+            vm.charge_fuel(4)?;
+            return out.extend(vm, value.pointer_identity().as_bytes());
+        }
+        _ => {}
+    }
+    let n = vm.check_number(args, argument)?;
+    let decimals = spec.precision.unwrap_or(6);
+    let rendering = spec.width.max(spec.precision.unwrap_or(0)) as u64 / 8;
+    let conversion_fuel = match conversion.to_ascii_lowercase() {
+        b'f' if n.is_finite() => 5 + number::fixed_format_fuel(n, decimals),
+        b'e' if n.is_finite() => 8 + number::decimal_format_fuel(n, decimals),
+        b'g' if n.is_finite() => 10 + number::decimal_format_fuel(n, decimals),
+        b'a' => 7,
+        _ => 4,
+    };
+    // The rendered text may be short even when correctly rounding the value is expensive.
+    vm.charge_fuel(conversion_fuel + rendering)?;
+    crate::work::visit(
+        crate::work::Work::Steps,
+        (conversion_fuel + rendering) as usize,
+    );
+    let text = match conversion {
+        b'd' | b'i' => format_integer(number::to_int64(n), spec),
+        b'u' => pad(spec, String::new(), number::to_uint64(n).to_string(), true),
+        b'o' | b'x' | b'X' => format_unsigned(number::to_uint64(n), conversion, spec),
+        b'c' => {
+            let bytes = [number::to_int32_indefinite(n) as u8];
+            return format_string_bytes(vm, out, &bytes, spec);
+        }
+        b'a' | b'A' => format_hex_float(n, conversion == b'A', spec),
+        _ => format_float(n, conversion, spec),
+    };
+    out.extend(vm, text.as_bytes())
+}
+
+fn format_string(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    value: SlotVal,
+    spec: &Spec,
+) -> Result<(), LuaError> {
+    vm.charge_fuel(1)?;
+    let SlotVal::String(s) = format_value(vm, value)? else {
+        unreachable!("default rendering returns a string");
+    };
+    let piece = vm.heap.string_rc(s);
+    let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
+    format_string_bytes(vm, out, &piece[..kept], spec)
+}
+
+fn format_string_bytes(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    bytes: &[u8],
+    spec: &Spec,
+) -> Result<(), LuaError> {
+    let spaces = [b' '; 99];
+    let padding = &spaces[..spec.width.saturating_sub(bytes.len())];
+    if !spec.left {
+        out.extend(vm, padding)?;
+    }
+    out.extend(vm, bytes)?;
+    if spec.left {
+        out.extend(vm, padding)?;
+    }
+    Ok(())
 }
 
 /// LuaJIT formats strings directly; other values get one `__tostring` call then default rendering.
 fn format_value(vm: &mut Vm, value: SlotVal) -> Result<SlotVal, LuaError> {
     let shown = vm.display_value(value)?;
     vm.display_raw_value(shown)
-}
-
-fn pad_bytes(spec: &Spec, text: &mut Vec<u8>) {
-    if text.len() >= spec.width {
-        return;
-    }
-    let fill = vec![b' '; spec.width - text.len()];
-    if spec.left {
-        text.extend_from_slice(&fill);
-    } else {
-        text.splice(0..0, fill);
-    }
 }
 
 /// Pads `sign` + `digits` to the width: zeros after the sign when asked (and `numeric`), else spaces.
@@ -710,8 +732,9 @@ fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
         if precision == 0 && zero {
             digits.clear();
         }
-        while digits.len() < precision {
-            digits.insert(0, '0');
+        let padding = precision.saturating_sub(digits.len());
+        if padding != 0 {
+            *digits = "0".repeat(padding) + digits;
         }
     }
 }
@@ -770,15 +793,17 @@ fn format_float(n: f64, conversion: u8, spec: &Spec) -> String {
             }
             text
         }
-        b'e' => exponent_form(magnitude, precision, spec.alternate),
+        b'e' => {
+            let scientific = format!("{magnitude:.precision$e}");
+            let (mantissa, exponent) = split_exponent(&scientific);
+            exponent_form(mantissa, exponent, spec.alternate)
+        }
         _ => {
             let precision = precision.max(1);
             let scientific = format!("{magnitude:.prec$e}", prec = precision - 1);
-            let exponent: i32 = scientific
-                .split_once('e')
-                .map_or(0, |(_, e)| e.parse().unwrap_or(0));
+            let (mantissa, exponent) = split_exponent(&scientific);
             let mut text = if exponent < -4 || exponent >= precision as i32 {
-                exponent_form(magnitude, precision - 1, spec.alternate)
+                exponent_form(mantissa, exponent, spec.alternate)
             } else {
                 let decimals = (precision as i32 - 1 - exponent) as usize;
                 format!("{magnitude:.decimals$}")
@@ -851,12 +876,17 @@ fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> String {
     pad(spec, sign + prefix, body, true)
 }
 
-fn exponent_form(magnitude: f64, precision: usize, alternate: bool) -> String {
-    let scientific = format!("{magnitude:.precision$e}");
+fn split_exponent(scientific: &str) -> (&str, i32) {
     let (mantissa, exponent) = scientific
         .split_once('e')
         .expect("Rust's exponent form has an 'e'");
-    let exponent: i32 = exponent.parse().expect("Rust's exponent is an integer");
+    (
+        mantissa,
+        exponent.parse().expect("Rust's exponent is an integer"),
+    )
+}
+
+fn exponent_form(mantissa: &str, exponent: i32, alternate: bool) -> String {
     let mut mantissa = mantissa.to_owned();
     if alternate && !mantissa.contains('.') {
         mantissa.push('.');
@@ -886,7 +916,7 @@ fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
         return Err(vm.error("string expected"));
     };
     let bytes = vm.heap.string_rc(id);
-    vm.charge_fuel(1 + bytes.len() as u64 / 16)?;
+    vm.charge_fuel(3 + bytes.len() as u64 / 4)?;
     out.push(vm, b'"')?;
     for (i, &byte) in bytes.iter().enumerate() {
         let (escaped, length) = quoted_byte(byte, bytes.get(i + 1));

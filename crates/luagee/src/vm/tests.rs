@@ -28,9 +28,8 @@ fn half_traced(count: usize) -> Lua {
     let vm = lua.vm();
     vm.gc_start().expect("marking starts");
     for _ in 0..1_000_000 {
-        if let Some(Partial::Table { entries, .. }) = vm.heap.partial
-            && entries < count / 2
-            && entries > count / 4
+        if matches!(vm.heap.partial, Some(Partial::Table { entries, .. })
+            if entries < count / 2 && entries > count / 4)
         {
             return lua;
         }
@@ -377,18 +376,19 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
     let vm = lua.vm();
     let mut gap = None;
     for _ in 0..1_000_000 {
-        if let Some(Partial::Table {
-            id,
-            array: Some(from),
-            ..
-        }) = vm.heap.partial
-            && id == u
-            && from < 15_000
-        {
-            gap = Some(20_000 - from);
-            break;
+        match vm.heap.partial {
+            Some(Partial::Table {
+                id,
+                array: Some(from),
+                ..
+            }) if id == u && from < 15_000 => {
+                gap = Some(20_000 - from);
+                break;
+            }
+            _ => {
+                vm.trace_gray(16).expect("traces");
+            }
         }
-        vm.trace_gray(16).expect("traces");
     }
     let gap = gap.expect("the array part is half traced");
     vm.heap.tables.get_mut(u).shift_array(gap);

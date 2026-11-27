@@ -143,6 +143,7 @@ fn atan2_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
+    vm.charge_fuel(number::fmod_fuel(a, b))?;
     vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
 }
 
@@ -201,6 +202,7 @@ fn ldexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn max(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    vm.charge_fuel(args.count as u64 / 4)?;
     let mut best = vm.check_number(args, 0)?;
     for i in 1..args.count {
         let x = vm.check_number(args, i)?;
@@ -212,6 +214,7 @@ fn max(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn min(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    vm.charge_fuel(args.count as u64 / 4)?;
     let mut best = vm.check_number(args, 0)?;
     for i in 1..args.count {
         let x = vm.check_number(args, i)?;

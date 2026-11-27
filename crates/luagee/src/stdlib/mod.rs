@@ -323,7 +323,8 @@ impl Vm {
             if let Some(bytes) = crate::number::format_int_bytes(n, &mut buf) {
                 return self.new_string_slot(bytes);
             }
-            return self.new_string_slot(crate::number::format(n).as_bytes());
+            let text = self.format_number(n)?;
+            return self.new_string_slot(text.as_bytes());
         }
         let text = match value {
             SlotVal::Nil => b"nil".to_vec(),

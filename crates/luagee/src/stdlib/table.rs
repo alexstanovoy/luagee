@@ -250,7 +250,7 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let piece = vm.heap.string_rc(s);
                 out.extend(vm, &piece)?;
             }
-            SlotVal::Number(n) => out.extend(vm, crate::number::format(n).as_bytes())?,
+            SlotVal::Number(n) => out.extend_number(vm, n)?,
             other => {
                 let message = format!(
                     "invalid value ({}) at index {i} in table for 'concat'",

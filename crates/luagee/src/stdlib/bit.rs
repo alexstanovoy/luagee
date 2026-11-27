@@ -57,6 +57,7 @@ fn bswap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn fold(vm: &mut Vm, args: Args, op: fn(i32, i32) -> i32) -> Result<usize, LuaError> {
+    vm.charge_fuel(args.count as u64 / 4)?;
     let mut x = bits(vm, args, 0)?;
     for i in 1..args.count {
         let y = bits(vm, args, i)?;
@@ -84,10 +85,17 @@ fn tohex(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     // LuaJIT gives up to 254 digits, the value zero-extended past its 8.
     let digits = digits.min(254) as usize;
+    if digits == 0 {
+        return vm.push_string(b"");
+    }
+    vm.charge_fuel((digits / 8) as u64)?;
+    let masked = x & u32::MAX
+        .checked_shr(32usize.saturating_sub(digits * 4) as u32)
+        .unwrap_or(0);
     let text = if upper {
-        format!("{x:0254X}")
+        format!("{masked:0digits$X}")
     } else {
-        format!("{x:0254x}")
+        format!("{masked:0digits$x}")
     };
-    vm.push_string(&text.as_bytes()[254 - digits..])
+    vm.push_string(text.as_bytes())
 }

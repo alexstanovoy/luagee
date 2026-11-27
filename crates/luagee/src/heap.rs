@@ -780,7 +780,12 @@ impl Heap {
         }
         let grow = (self.interned + 1) * 2 > self.intern.len();
         let index_growth = if grow {
-            self.intern.len() * INTERN_ENTRY
+            // Growth can be the first operation of a call. Fund the rebuild with this call's fuel.
+            let slots = self.intern.len();
+            let price = slots / 8;
+            self.fuel.spend(price as u64)?;
+            crate::work::visit(crate::work::Work::Steps, price);
+            slots * INTERN_ENTRY
         } else {
             0
         };

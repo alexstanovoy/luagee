@@ -208,6 +208,20 @@ const PROGRAMS: &[(&str, &str)] = &[
         "##,
     ),
     (
+        "priced decimal rendering and native callbacks",
+        r##"
+        print(string.format("%.99g/%.99e", 1e300, 4.9e-324))
+        print(string.format("%99.99f", 1e300))
+        print(string.format("%q", string.rep("word\n", 64)))
+        print(tostring(4.9e-324), math.fmod(1e300, 1e-300))
+        local t = require("table.new")(0, 32)
+        for i = 1, 32 do t[i] = i end
+        local total = 0
+        table.foreachi(t, function(_, value) total = total + value end)
+        print(total)
+        "##,
+    ),
+    (
         "random draws feed table keys",
         r##"
         local t = {}

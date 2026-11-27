@@ -94,6 +94,36 @@ fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
 }
 
 #[test]
+fn string_index_growth_requires_fuel_before_mutation() {
+    for hash in [[0, 0], [1, 2], [u64::MAX; 2]] {
+        let mut heap = Heap::new(1 << 20, hash, 1);
+        heap.fuel.left = 1_000;
+        let capacity = heap.intern.len();
+        let initial: Vec<_> = (0..capacity / 2)
+            .map(|i| heap.intern(&i.to_le_bytes()).expect("the index has room"))
+            .collect();
+        let memory = heap.memory;
+        let price = (capacity / 8) as u64;
+        heap.fuel.left = price - 1;
+        assert!(matches!(
+            heap.intern(b"new string"),
+            Err(crate::LuaError::Limit(Limit::FuelPerCall))
+        ));
+        assert_eq!(heap.fuel.left, 0);
+        assert_eq!(heap.memory, memory);
+        assert_eq!(heap.intern.len(), capacity);
+        assert_eq!(heap.interned, initial.len());
+        heap.fuel.left = price;
+        heap.intern(b"new string").expect("exact rebuild fuel");
+        assert_eq!(heap.fuel.left, 0);
+        assert_eq!(heap.intern.len(), capacity * 2);
+        for (i, id) in initial.into_iter().enumerate() {
+            assert_eq!(heap.intern(&i.to_le_bytes()).expect("interned string"), id);
+        }
+    }
+}
+
+#[test]
 fn table_arena_refuses_before_work_when_no_new_slot_fits() {
     let mut heap = four_slot_heap(TABLE_SIZE * 38 / 5);
     let before = heap.memory;

@@ -19,6 +19,8 @@ Two kinds of evidence back the rows:
 "Constant" means the work does not depend on anything a script sizes (or on a bound fixed by `Limits`), so there is
 nothing to grow.
 
+The tables below through **Known limits** record earlier work. The release table at the end covers 0.1.4 and the current pricing.
+
 ## Rows that were wrong, and are fixed
 
 | Operation | Bound on the work | Paid before | ns per fuel before | after | Test |
@@ -146,6 +148,198 @@ nothing to grow.
   choose colliding keys, and every index is kept at most half full, so probe runs are short in expectation; the
   measurements of hash writes stay within a factor of three of array writes at 262144 keys.
 - Some work is bounded by a limit rather than paid in proportion: `#t` (64 probes), `__index` chains (100 links),
-  `string.format` widths (99), the frames of one coroutine (`call_depth`).
+  `string.format` widths (99, with additional conversion fuel below), the frames of one coroutine (`call_depth`).
 - Times per fuel differ between operations by about an order of magnitude (from under 1 to some 35 ns): the prices
   are proportional, not equal.
+
+## Release measurements with a 250,000-fuel call limit
+
+The release probe covers 149 named cases across all registered standard-library functions, iterator returns, and
+representative compiler and VM paths. Run `cargo run --locked --release -p luagee --example fuel_price` or add
+`-- --ordinary` for the common-input subset used for the before and after comparison.
+
+AMD Ryzen 9 9950X3D, Linux x86-64, rustc 1.99.1, CPU 12. Each sample times 128 finite host calls after state setup.
+Fuel is obtained from the interpreter's tick balance. Each workload uses the median of five fresh-state samples after
+a warm-up. For a row with multiple inputs, the table gives the highest median observed. The float grid covers 15
+binary exponents, seven precisions and two widths per decimal conversion. The time column multiplies ns/fuel by
+250,000. The projection includes host-call overhead.
+
+The highest sampled ratio was 69.41 ns/fuel, or 17.35 ms per 250,000 fuel, for `table.new`.
+A call that immediately returns uses 25.99 ns/fuel. The sampled high-precision fields cost
+20.68 ns/fuel for `%g`, 23.05 for `%e`, and 14.62 for `%f`. Host wall time varies with scheduling,
+allocator state, collection work and platform math. Operand shapes, compiler states and VM states are sampled.
+
+A trusted-host calibration timed one string-index rebuild per prepared state. Median times for 8,192, 65,536,
+262,144, 524,288 and 1,048,576 old slots were 0.04, 0.32, 1.33, 2.93 and 6.77 ms on the same CPU, at 35.9 to
+51.7 ns/fuel. The largest rebuild took a median of 17.36 ms during a concurrent verification run.
+
+### Pricing changes since 0.1.4
+
+| Work | Charge or change | Evidence |
+|---|---|---|
+| Decimal `string.format` | Prepay the field, precision above 6 and large binary exponents. Fixed notation also pays for large integer exponents. Scientific `%g` uses its already rounded digits. | `high_precision_decimal_conversions_require_fuel_before_rendering` |
+| Implicit number formatting | Default decimal price before formatting in strings, errors, printing, concatenation and replacements. Small integers and non-finite values take the cheap path. | `implicit_decimal_formatting_and_remainder_prepay_exponent_work` |
+| Integer and hex fields, pointers, strings and replacements | Numeric fields pay before rendering. Integer padding makes one prefix. Quoting and literal replacement inspection prepay one fuel per four input bytes. `bit.tohex` renders the requested digits. | `rendering_padding_escaping_and_traceback_frames_are_prepaid` |
+| `string.rep` | Prepay the output copy and build it by doubling the existing prefix. | Work counter for repeated output |
+| Lua callbacks through native functions or metamethods | Four fuel before crossing the synchronous native boundary. Host boundary call prices follow the existing contract. | Work counter for Lua callbacks in `table.foreachi` |
+| `math.fmod`, variadic bit folds, `math.min` / `max`, `string.char` | Prepay large exponent gaps or one fuel per four arguments. | `implicit_decimal_formatting_and_remainder_prepay_exponent_work`, `native_argument_loops_require_fuel` |
+| `debug.traceback` | Index only the visible frames. Prepay each frame and check name scan fuel before emitting it. | `rendering_padding_escaping_and_traceback_frames_are_prepaid`, LuaJIT conformance |
+| String index and hash table allocation | Prepay string-index growth at eight old slots per fuel before allocating the new index. Prepay table hash hints before reserving. | `string_index_growth_requires_fuel_before_mutation`, `hash_capacity_reservation_requires_fuel` |
+| Compiler jumps across block boundaries | Prepay pending jumps on each transfer to an enclosing block. Preserve the fuel limit from string interning. | Work counter for jumps leaving blocks |
+
+Regression tests exercise exact and short budgets. The decimal work counter records zero work when prepayment fails.
+The hash-key suite checks outputs, errors, fuel and memory under six keys.
+
+### Ranked results
+
+| Operation or workload | Base ordinary ns/fuel | Patched ordinary ns/fuel | Patched sampled max ns/fuel | Projected ms/250k fuel | Fuel/call at sampled max |
+|---|---:|---:|---:|---:|---:|
+| `table.new` | 106.08 | 53.11 | 69.41 | 17.35 | 9.00 |
+| `error` | 56.25 | 51.94 | 58.47 | 14.62 | 5.00 |
+| `coroutine.wrap` | 40.95 | 43.65 | 46.77 | 11.69 | 5.00 |
+| `pairs` | 41.52 | 38.55 | 42.72 | 10.68 | 4.00 |
+| `string.format.g` | 74.18 | 38.10 | 41.98 | 10.49 | 19.00 |
+| `string.format.e` | 61.26 | 34.14 | 37.17 | 9.29 | 17.00 |
+| `coroutine.create` | 40.81 | 35.15 | 37.02 | 9.26 | 5.00 |
+| `gcinfo` | 32.98 | 34.93 | 36.81 | 9.20 | 3.00 |
+| `math.cos` | 38.09 | 34.72 | 36.65 | 9.16 | 5.00 |
+| `string.format.f` | 45.41 | 31.97 | 36.27 | 9.07 | 20.00 |
+| `compiler.constants` | 36.69 | 35.86 | 35.69 | 8.92 | 3543.09 |
+| `math.tan` | 39.79 | 33.70 | 35.41 | 8.85 | 5.00 |
+| `coroutine.wrap.iterator` | 33.25 | 33.52 | 35.27 | 8.82 | 18.00 |
+| `math.sin` | 37.45 | 33.67 | 35.10 | 8.77 | 5.00 |
+| `getmetatable` | 33.17 | 33.60 | 35.07 | 8.77 | 4.00 |
+| `dofile` | 33.84 | 32.81 | 34.44 | 8.61 | 33.00 |
+| `tonumber.base` | 33.67 | 32.91 | 34.33 | 8.58 | 5.00 |
+| `coroutine.yield` | 30.47 | 32.16 | 33.25 | 8.31 | 16.00 |
+| `string.gmatch` | 29.34 | 31.13 | 33.11 | 8.28 | 6.00 |
+| `getfenv` | 29.74 | 31.02 | 31.92 | 7.98 | 4.00 |
+| `tonumber` | 28.32 | 29.24 | 31.78 | 7.94 | 5.00 |
+| `next` | 28.27 | 26.64 | 31.56 | 7.89 | 5.00 |
+| `collectgarbage.count` | 30.92 | 28.20 | 31.50 | 7.88 | 4.00 |
+| `loadstring` | 29.66 | 27.67 | 31.48 | 7.87 | 30.00 |
+| `coroutine.isyieldable` | 33.03 | 29.20 | 31.43 | 7.86 | 4.00 |
+| `coroutine.running` | 27.30 | 29.70 | 30.88 | 7.72 | 4.00 |
+| `math.frexp` | 33.72 | 31.06 | 30.68 | 7.67 | 5.00 |
+| `load` | 30.27 | 30.62 | 30.59 | 7.65 | 30.00 |
+| `coroutine.resume` | 26.47 | 28.54 | 30.29 | 7.57 | 20.00 |
+| `math.log10` | 30.34 | 27.75 | 29.74 | 7.43 | 5.00 |
+| `math.tanh` | 32.52 | 29.74 | 29.60 | 7.40 | 5.00 |
+| `table.foreachi` | 136.96 | 11.65 | 29.49 | 7.37 | 1290.00 |
+| `math.rad` | 30.24 | 26.88 | 29.34 | 7.33 | 5.00 |
+| `math.ldexp` | 30.85 | 28.23 | 29.16 | 7.29 | 6.00 |
+| `math.asin` | 31.15 | 28.37 | 28.63 | 7.16 | 5.00 |
+| `math.modf` | 29.27 | 28.18 | 28.63 | 7.16 | 5.00 |
+| `require.cached` | 26.28 | 26.12 | 28.36 | 7.09 | 5.10 |
+| `math.acos` | 30.95 | 28.11 | 28.16 | 7.04 | 5.00 |
+| `math.atan` | 30.39 | 27.43 | 28.16 | 7.04 | 5.00 |
+| `table.foreach` | 83.61 | 13.53 | 27.96 | 6.99 | 1547.00 |
+| `math.sqrt` | 29.54 | 25.12 | 27.91 | 6.98 | 5.00 |
+| `assert` | 27.13 | 23.30 | 27.84 | 6.96 | 6.00 |
+| `pcall.error` | 26.53 | 31.45 | 27.82 | 6.96 | 7.00 |
+| `math.cosh` | 29.95 | 26.43 | 27.80 | 6.95 | 5.00 |
+| `math.exp` | 30.23 | 26.88 | 27.74 | 6.93 | 5.00 |
+| `math.sinh` | 29.93 | 26.08 | 27.54 | 6.88 | 5.00 |
+| `math.floor` | 28.63 | 26.24 | 27.49 | 6.87 | 5.00 |
+| `debug.getinfo` | 24.23 | 26.20 | 27.45 | 6.86 | 19.00 |
+| `math.deg` | 27.30 | 25.14 | 27.00 | 6.75 | 5.00 |
+| `compiler.expressions` | — | — | 26.83 | 6.71 | 7053.39 |
+| `math.abs` | 28.62 | 25.59 | 26.60 | 6.65 | 5.00 |
+| `math.ceil` | 29.24 | 25.28 | 26.55 | 6.64 | 5.00 |
+| `math.atan2` | 28.69 | 23.82 | 26.50 | 6.62 | 6.00 |
+| `rawget` | 26.13 | 26.33 | 26.38 | 6.59 | 5.00 |
+| `table.maxn` | 24.61 | 26.18 | 26.35 | 6.59 | 5.00 |
+| `bit.tobit` | 28.08 | 24.17 | 26.19 | 6.55 | 5.00 |
+| `string.len` | 23.28 | 26.16 | 26.02 | 6.50 | 5.00 |
+| `vm.return` | 28.49 | 31.35 | 25.99 | 6.50 | 2.00 |
+| `bit.bnot` | 28.74 | 25.36 | 25.86 | 6.46 | 5.00 |
+| `bit.rol` | 25.55 | 24.32 | 25.58 | 6.39 | 6.00 |
+| `table.getn` | 23.56 | 36.94 | 25.48 | 6.37 | 5.00 |
+| `rawequal` | 25.34 | 26.07 | 25.45 | 6.36 | 5.00 |
+| `bit.bswap` | 28.46 | 26.02 | 25.25 | 6.31 | 5.00 |
+| `ipairs.iterator` | 30.09 | 24.83 | 24.86 | 6.21 | 5.00 |
+| `string.format.a` | 41.34 | 25.21 | 24.71 | 6.18 | 16.00 |
+| `math.log` | 27.42 | 24.61 | 24.71 | 6.18 | 6.00 |
+| `math.pow` | 26.75 | 24.77 | 24.36 | 6.09 | 6.00 |
+| `math.random` | 24.89 | 21.89 | 24.00 | 6.00 | 6.00 |
+| `bit.ror` | 25.54 | 21.70 | 23.13 | 5.78 | 6.00 |
+| `bit.arshift` | 25.24 | 23.17 | 23.08 | 5.77 | 6.00 |
+| `string.format.e.precision99` | — | — | 23.05 | 5.76 | 265.00 |
+| `table.concat` | 21.21 | 22.22 | 22.89 | 5.72 | 380.00 |
+| `bit.rshift` | 25.54 | 21.98 | 22.88 | 5.72 | 6.00 |
+| `bit.lshift` | 25.69 | 23.98 | 22.73 | 5.68 | 6.00 |
+| `compiler.statements` | 23.77 | 24.53 | 22.72 | 5.68 | 16397.31 |
+| `math.randomseed` | 25.13 | 22.14 | 22.64 | 5.66 | 5.00 |
+| `string.format.p` | 33.62 | 24.79 | 22.63 | 5.66 | 15.00 |
+| `xpcall` | 25.02 | 19.03 | 22.59 | 5.65 | 27.00 |
+| `load.reader` | 25.16 | 21.43 | 22.02 | 5.50 | 52.00 |
+| `bit.tohex` | 104.62 | 20.73 | 21.52 | 5.38 | 10.00 |
+| `select` | 20.90 | 20.34 | 21.33 | 5.33 | 8.00 |
+| `rawset` | 18.00 | 18.75 | 21.30 | 5.32 | 8.00 |
+| `type` | 17.42 | 17.65 | 20.97 | 5.24 | 8.00 |
+| `string.format.g.precision99` | — | — | 20.68 | 5.17 | 257.00 |
+| `tostring.integer` | 19.40 | 18.45 | 20.59 | 5.15 | 8.00 |
+| `string.format.q` | 78.14 | 37.78 | 20.39 | 5.10 | 1677.00 |
+| `string.format.x` | 26.58 | 21.31 | 20.03 | 5.01 | 13.00 |
+| `tostring` | 62.08 | 17.99 | 20.02 | 5.00 | 24.00 |
+| `string.gmatch.iterator` | 15.33 | 18.26 | 19.76 | 4.94 | 20.00 |
+| `vm.selfmethod` | 19.08 | 17.41 | 19.56 | 4.89 | 15.00 |
+| `module` | 25.82 | 16.08 | 18.88 | 4.72 | 17.08 |
+| `string.format.o` | 26.57 | 21.39 | 18.78 | 4.69 | 13.00 |
+| `vm.call.metamethod` | 19.21 | 19.21 | 18.63 | 4.66 | 14.00 |
+| `package.seeall` | 19.64 | 16.75 | 18.52 | 4.63 | 12.00 |
+| `vm.index` | 19.62 | 19.57 | 18.32 | 4.58 | 12.00 |
+| `select.count` | 18.04 | 17.50 | 18.11 | 4.53 | 7.00 |
+| `require.preload` | 24.05 | 17.74 | 17.84 | 4.46 | 23.00 |
+| `coroutine.status` | 15.21 | 15.87 | 17.79 | 4.45 | 9.00 |
+| `pcall` | 17.79 | 15.28 | 17.68 | 4.42 | 10.00 |
+| `string.format.i` | 23.13 | 18.80 | 17.66 | 4.42 | 13.00 |
+| `string.gsub` | 18.74 | 15.50 | 17.53 | 4.38 | 6637.00 |
+| `print` | 16.27 | 15.05 | 17.46 | 4.37 | 12.00 |
+| `vm.getglobal.setglobal` | 16.67 | 17.29 | 17.38 | 4.34 | 6.00 |
+| `vm.newindex` | 18.41 | 18.57 | 17.05 | 4.26 | 6.02 |
+| `ipairs` | 15.99 | 16.67 | 16.66 | 4.17 | 12.00 |
+| `collectgarbage.step` | 17.04 | 14.92 | 16.53 | 4.13 | 160.00 |
+| `string.format.d` | 22.46 | 17.94 | 16.43 | 4.11 | 13.00 |
+| `string.format.u` | 21.86 | 17.27 | 15.37 | 3.84 | 13.00 |
+| `string.format.s` | 1.72 | 1.77 | 15.08 | 3.77 | 23.00 |
+| `vm.foreachloop` | 12.44 | 14.73 | 14.84 | 3.71 | 44.00 |
+| `compiler.gotos` | — | — | 14.64 | 3.66 | 2392.00 |
+| `string.format.f.precision99` | — | — | 14.62 | 3.65 | 1222.00 |
+| `compiler.labels` | 14.97 | 14.61 | 14.51 | 3.63 | 102.00 |
+| `setfenv` | 13.87 | 14.42 | 14.38 | 3.60 | 14.00 |
+| `vm.call.tailcall.return` | 14.00 | 14.13 | 13.97 | 3.49 | 16.00 |
+| `math.min` | 16.32 | 12.60 | 13.91 | 3.48 | 14.00 |
+| `string.format.c` | 19.06 | 15.83 | 13.68 | 3.42 | 13.00 |
+| `bit.bxor` | 16.71 | 13.39 | 13.31 | 3.33 | 14.00 |
+| `string.find.pattern` | 12.50 | 13.91 | 13.04 | 3.26 | 24.00 |
+| `math.max` | 16.34 | 12.86 | 12.93 | 3.23 | 14.00 |
+| `vm.arith.neg.not.len.concat` | 11.13 | 11.13 | 12.89 | 3.22 | 23.00 |
+| `bit.bor` | 16.52 | 13.62 | 12.86 | 3.21 | 14.00 |
+| `compiler.upvalues` | 13.39 | 14.01 | 12.81 | 3.20 | 386.00 |
+| `bit.band` | 16.55 | 12.93 | 12.53 | 3.13 | 14.00 |
+| `debug.traceback` | 20.00 | 11.88 | 12.50 | 3.12 | 444.00 |
+| `string.char` | 12.38 | 12.62 | 12.30 | 3.07 | 18.00 |
+| `vm.newcell.getcell.setcell.getupvalue.setupvalue.closure` | 11.22 | 13.58 | 12.10 | 3.02 | 19.00 |
+| `setmetatable` | 12.27 | 14.25 | 12.02 | 3.00 | 13.00 |
+| `string.find.plain` | 0.85 | 0.96 | 11.72 | 2.93 | 216.00 |
+| `table.clear` | 6.08 | 8.84 | 11.45 | 2.86 | 22.00 |
+| `vm.compare.test.jump` | 10.70 | 11.10 | 11.15 | 2.79 | 9.00 |
+| `string.match` | 11.55 | 11.34 | 11.14 | 2.79 | 24.00 |
+| `vm.move.loadk.loadbool.loadnil` | 9.49 | 10.29 | 10.44 | 2.61 | 9.00 |
+| `vm.vararg` | 10.40 | 11.23 | 10.38 | 2.60 | 19.00 |
+| `math.fmod` | 25.46 | 9.40 | 9.94 | 2.48 | 15.00 |
+| `table.sort` | 15.92 | 9.12 | 9.28 | 2.32 | 273.00 |
+| `vm.newtable.setlist.gettable.settable` | 9.07 | 8.56 | 9.26 | 2.31 | 23.00 |
+| `table.move` | 5.88 | 6.14 | 6.15 | 1.54 | 519.00 |
+| `unpack` | 6.18 | 5.28 | 5.60 | 1.40 | 292.00 |
+| `string.byte` | 4.47 | 5.08 | 4.96 | 1.24 | 295.00 |
+| `vm.forprep.forloop` | 5.00 | 4.91 | 4.86 | 1.21 | 519.00 |
+| `table.insert` | 4.59 | 4.30 | 4.84 | 1.21 | 525.26 |
+| `table.remove` | 4.79 | 4.32 | 4.62 | 1.16 | 524.00 |
+| `compiler.lexer` | 2.79 | 3.03 | 2.96 | 0.74 | 990.00 |
+| `string.reverse` | 1.62 | 1.59 | 1.65 | 0.41 | 425.00 |
+| `string.lower` | 1.57 | 1.61 | 1.65 | 0.41 | 425.00 |
+| `string.rep` | 65.63 | 1.63 | 1.61 | 0.40 | 521.00 |
+| `string.upper` | 1.53 | 1.52 | 1.58 | 0.40 | 425.00 |
+| `string.sub` | 1.51 | 1.50 | 1.58 | 0.39 | 425.00 |

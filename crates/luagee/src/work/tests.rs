@@ -99,6 +99,8 @@ const ROWS: &[Row] = &[
     ("table.foreach, native callback", HASH, "return table.foreach(t,coroutine.running)", "t[-n] == n"),
     ("table.foreachi, native callback", ARRAY, "return table.foreachi(t,coroutine.running)", "#t == n"),
     ("table.sort, native comparator", ARRAY, "table.sort(t,rawequal)", "#t == n"),
+    ("string.rep, bytes of repeated output", "", "return string.rep('x', n, '.')", "true"),
+    ("table.foreachi, Lua callback", ARRAY, "return table.foreachi(t, function() end)", "#t == n"),
     ("string.gsub, native replacement", TEXT, "return string.gsub(s,'.',type)", "#s == n"),
     ("assert, long message, Lua caller", TEXT, "return pcall(function() assert(false, s) end)", "#s == n"),
     ("error, long message, located", TEXT, "return pcall(function() error(s) end)", "#s == n"),
@@ -120,6 +122,7 @@ const ROWS: &[Row] = &[
     ("load, reads under 60 upvalues", UPVALUES_THEN_READS, "return load(src)", "#src > n"),
     ("load, reads under 40 nested functions of 150 locals", NESTED_LOCALS_THEN_READS, "return load(src)", "#src > n"),
     ("closures of 56 upvalues", CLOSURES_OF_56_UPVALUES, "make()", "true"),
+    ("load, jumps leaving blocks", "local src='do do do '..string.rep('goto done ',n)..'end end end ::done:: return true'", "return load(src)", "#src > n"),
     ("load, a block of labels", LABELS, "return load(src)", "#src > n"),
     ("a write moving hash keys into the array", "local t={} for i=2,n+1 do t[i]=i end", "t[1]=1", "t[1] == nil and t[n+1] == n+1"),
 ];
@@ -223,6 +226,23 @@ fn violations(row: &Row, n: usize) -> Vec<String> {
 }
 
 #[test]
+fn unpaid_high_precision_fields_do_no_rendering_work() {
+    for operation in [
+        "return string.format('%.99g', 1e300)",
+        "return string.format('%.99e', 4.9e-324)",
+        "return string.format('%.99f', 1e300)",
+    ] {
+        let row = ("decimal formatting", "", operation, "true");
+        let ample = run(&row, 1, 250_000);
+        assert!(ample.outcome.is_ok());
+        assert!(ample.units > 200);
+        let short = run(&row, 1, 96);
+        assert!(refused(&short));
+        assert_eq!(short.units, 0, "{operation}");
+    }
+}
+
+#[test]
 fn script_sized_work_is_paid_in_proportion_and_before_it_is_done() {
     let failures: Vec<String> = ROWS
         .iter()
@@ -267,6 +287,14 @@ fn an_error_message_exported_to_the_host_is_paid_before_it_is_converted() {
         );
         assert!(short.work <= full.fuel + SLACK, "n={n}");
     }
+}
+
+#[test]
+fn a_numeric_error_exported_to_the_host_requires_decimal_formatting_fuel() {
+    let row: Row = ("numeric error to the host", "", "error(1e300, 0)", "true");
+    let full = run(&row, 1, AMPLE);
+    assert!(matches!(full.outcome, Err(Error::Runtime { message, .. }) if message == "1e+300"));
+    assert!(refused(&run(&row, 1, full.fuel - 1)));
 }
 
 /// A set that never closes is malformed when the fuel pays for scanning it to the end, and ends the call by fuel when

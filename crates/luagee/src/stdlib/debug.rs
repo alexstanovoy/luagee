@@ -17,7 +17,7 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let piece = vm.heap.string_rc(s);
             text.extend(vm, &piece)?;
         }
-        SlotVal::Number(n) => text.extend(vm, crate::number::format(n).as_bytes())?,
+        SlotVal::Number(n) => text.extend_number(vm, n)?,
         SlotVal::Nil => {}
         other => return vm.results_slots(&[other]),
     }
@@ -31,8 +31,7 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     } else {
         usize::try_from(level).unwrap_or(usize::MAX)
     };
-    let frames = vm.traceback_text(level);
-    text.extend(vm, &frames)?;
+    vm.traceback_text(level, &mut text)?;
     vm.push_string(text.as_slice())
 }
 

@@ -415,7 +415,7 @@ impl Table {
             .min(self.slots());
         let split = self.array.len();
         let array = &self.array[start.min(split)..end.min(split)];
-        if let Some(offset) = array.iter().position(|value| !value.is_nil()) {
+        if let Some(offset) = first_live_slot(array) {
             crate::work::visit(crate::work::Work::Steps, offset);
             let key = SlotVal::Number((start + offset + 1) as f64);
             return Ok((Some((key, array[offset])), offset));
@@ -508,4 +508,29 @@ impl Table {
         }
         Some((most, visited))
     }
+}
+
+/// The slice is already bounded by the available scan fuel. Skip four empty slots at a time.
+#[inline]
+fn first_live_slot(array: &[SlotVal]) -> Option<usize> {
+    let (first, rest) = array.split_first()?;
+    if !first.is_nil() {
+        return Some(0);
+    }
+    let mut chunks = rest.chunks_exact(4);
+    let mut base = 1;
+    for chunk in chunks.by_ref() {
+        if !(chunk[0].is_nil() & chunk[1].is_nil() & chunk[2].is_nil() & chunk[3].is_nil()) {
+            return chunk
+                .iter()
+                .position(|value| !value.is_nil())
+                .map(|offset| base + offset);
+        }
+        base += 4;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|value| !value.is_nil())
+        .map(|offset| base + offset)
 }

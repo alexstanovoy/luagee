@@ -1,2 +1,3 @@
 -- expect: limit module_size
-return load(function() return "x" end)
+-- Return enough bytes per callback to reach the source cap before the fuel cap.
+return load(function() return "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" end)

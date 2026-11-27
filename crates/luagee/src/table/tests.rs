@@ -115,6 +115,32 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
 }
 
 #[test]
+fn next_finds_the_first_live_array_slot_at_each_scan_boundary() {
+    let mut table = Table {
+        array: vec![SlotVal::Nil; 12],
+        ..Table::default()
+    };
+    let hash = || panic!("an array scan needs no hash");
+    for index in 0..table.array.len() {
+        table.array.fill(SlotVal::Nil);
+        table.array[index] = SlotVal::Boolean(false);
+        for limit in [index, table.array.len()] {
+            assert!(matches!(
+                table.next(SlotVal::Nil, hash, limit),
+                Ok((Some((SlotVal::Number(key), SlotVal::Boolean(false))), skipped))
+                    if key == (index + 1) as f64 && skipped == index
+            ));
+        }
+        if index > 0 {
+            assert!(matches!(
+                table.next(SlotVal::Nil, hash, index - 1),
+                Err(super::NextError::Unaffordable)
+            ));
+        }
+    }
+}
+
+#[test]
 fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() {
     let mut table = Table::default();
     let hasher = KeyHasher::new([1, 2]);

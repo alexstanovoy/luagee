@@ -220,15 +220,20 @@ impl Lua {
         } else {
             result.map_err(|error| {
                 let error = vm.locate(error, None);
-                // The message goes to the host as text: converting a script's string of any length is paid first.
+                // Exporting a script's error can copy a string or convert a number before returning to the host.
                 if let LuaError::Runtime(thrown) = &error {
-                    if let Value::String(message) = thrown.value {
-                        let length = vm.heap.string(message.0.to_local()).len();
-                        if let Err(limit) = vm.charge_fuel(length as u64 / 16) {
-                            return to_error(&mut Some(vm), limit);
+                    let (price, bytes) = match thrown.value {
+                        Value::String(message) => {
+                            let length = vm.heap.string(message.0.to_local()).len();
+                            (length as u64 / 16, length)
                         }
-                        crate::work::visit(crate::work::Work::Bytes, length);
+                        Value::Number(n) => (crate::number::default_format_fuel(n), 0),
+                        _ => (0, 0),
+                    };
+                    if let Err(limit) = vm.charge_fuel(price) {
+                        return to_error(&mut Some(vm), limit);
                     }
+                    crate::work::visit(crate::work::Work::Bytes, bytes);
                 }
                 to_error(&mut Some(vm), error)
             })

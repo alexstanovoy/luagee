@@ -41,6 +41,9 @@ impl Vm {
         args: &[SlotVal],
         site: CallSite,
     ) -> Result<SlotVal, LuaError> {
+        // A synchronous callback crosses a native boundary as well as running its own code.
+        self.charge_fuel(4)?;
+        crate::work::visit(crate::work::Work::Steps, 4);
         let slot = self.stack.len();
         self.push(function)?;
         for &arg in args {

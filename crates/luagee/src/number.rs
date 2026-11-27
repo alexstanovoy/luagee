@@ -29,10 +29,7 @@ pub fn format(number: f64) -> String {
         return if number > 0.0 { "inf" } else { "-inf" }.to_owned();
     }
     // Integers below 10^14 print as themselves: the common case, without float formatting.
-    if number.trunc() == number
-        && number.abs() < 1e14
-        && !(number == 0.0 && number.is_sign_negative())
-    {
+    if formats_as_integer(number) {
         return (number as i64).to_string();
     }
     // The decimal exponent after rounding to 14 digits decides the form, as it does in C.
@@ -52,6 +49,54 @@ pub fn format(number: f64) -> String {
             exponent.unsigned_abs()
         )
     }
+}
+
+fn formats_as_integer(n: f64) -> bool {
+    n.trunc() == n && n.abs() < 1e14 && !(n == 0.0 && n.is_sign_negative())
+}
+
+/// Fuel for the default `%.14g` rendering used by Lua's implicit numeric conversions.
+pub(crate) fn default_format_fuel(n: f64) -> u64 {
+    if formats_as_integer(n) || !n.is_finite() {
+        0
+    } else {
+        8 + decimal_format_fuel(n, 14)
+    }
+}
+
+/// Additional fuel for decimal digit generation outside the small-exponent, short-precision range.
+pub(crate) fn decimal_format_fuel(n: f64, precision: usize) -> u64 {
+    u64::from(
+        binary_exponent(n)
+            .unsigned_abs()
+            .saturating_sub(32)
+            .div_ceil(8),
+    ) + precision.saturating_sub(6) as u64
+}
+
+/// Fixed notation also generates the integer digits that scientific notation skips.
+pub(crate) fn fixed_format_fuel(n: f64, precision: usize) -> u64 {
+    let integer = binary_exponent(n).saturating_sub(64).max(0) as u64;
+    decimal_format_fuel(n, precision) + integer
+}
+
+/// The exponent of the leading binary digit, including subnormal values. Zero has no digit work.
+fn binary_exponent(n: f64) -> i32 {
+    let bits = n.to_bits() & !(1 << 63);
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    match (biased, bits) {
+        (0, 0) => 0,
+        (0, _) => 63 - bits.leading_zeros() as i32 - 1074,
+        _ => biased - 1023,
+    }
+}
+
+/// Some platform remainder implementations reduce the dividend in steps across the exponent gap.
+pub(crate) fn fmod_fuel(a: f64, b: f64) -> u64 {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
+        return 0;
+    }
+    ((binary_exponent(a) - binary_exponent(b) - 32).max(0) as u64).div_ceil(8)
 }
 
 fn without_trailing_zeros(mut digits: String) -> String {

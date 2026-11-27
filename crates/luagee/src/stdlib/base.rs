@@ -81,7 +81,7 @@ fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             });
         }
         // A number message is raised as its text, with a position, as LuaJIT does.
-        SlotVal::Number(n) => crate::number::format(n).into_bytes(),
+        SlotVal::Number(n) => vm.format_number(n)?.into_bytes(),
         SlotVal::Nil if args.count < 2 => b"assertion failed!".to_vec(),
         // Any other message is raised as it is, as LuaJIT does.
         other => {
@@ -336,7 +336,7 @@ fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let piece = vm.heap.string_rc(s);
                 line.extend(vm, &piece)?;
             }
-            SlotVal::Number(n) => line.extend(vm, crate::number::format(n).as_bytes())?,
+            SlotVal::Number(n) => line.extend_number(vm, n)?,
             _ => return Err(vm.error("'tostring' must return a string to 'print'")),
         }
     }

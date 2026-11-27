@@ -443,6 +443,15 @@ impl VmBuf {
         Ok(())
     }
 
+    pub(crate) fn extend_number(&mut self, vm: &mut Vm, number: f64) -> Result<(), LuaError> {
+        let mut buffer = [0; 24];
+        if let Some(bytes) = number::format_int_bytes(number, &mut buffer) {
+            return self.extend(vm, bytes);
+        }
+        let text = vm.format_number(number)?;
+        self.extend(vm, text.as_bytes())
+    }
+
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes
     }
@@ -498,6 +507,9 @@ impl Vm {
         array: usize,
         hash: usize,
     ) -> Result<LocalHandle, LuaError> {
+        if hash >= VALUES_PER_FUEL {
+            self.charge_fuel((hash / VALUES_PER_FUEL) as u64)?;
+        }
         self.heap.new_table(array, hash)
     }
 
@@ -735,7 +747,7 @@ impl Vm {
             }
             SlotVal::Number(n) => {
                 let mut text = position;
-                text.extend_from_slice(number::format(n).as_bytes());
+                text.extend_from_slice(self.format_number(n)?.as_bytes());
                 self.new_string_slot(&text)
             }
             _ => unreachable!("a string or a number"),
@@ -802,39 +814,57 @@ impl Vm {
     /// writes them: `chunk:line: in function 'name'` (the name its caller's call gives it), `in main chunk`, or
     /// `in function <chunk:line>`; when there are more than 22, the first 12, `...` and the last 10. A frame that
     /// tail-called the running native is gone, as in LuaJIT.
-    pub(crate) fn traceback_text(&mut self, level: usize) -> Vec<u8> {
+    pub(crate) fn traceback_text(
+        &mut self,
+        level: usize,
+        text: &mut VmBuf,
+    ) -> Result<(), LuaError> {
         const FIRST: usize = 12;
         const LAST: usize = 10;
         let gone = usize::from(self.call_site == CallSite::Tail);
-        let shown: Vec<usize> = (0..self.frames.len())
-            .rev()
-            .skip(level.saturating_sub(1).saturating_add(gone))
-            .collect();
-        let mut text = Vec::new();
-        for (i, &k) in shown.iter().enumerate() {
-            if shown.len() > FIRST + LAST && i >= FIRST && i < shown.len() - LAST {
-                if i == FIRST {
-                    text.extend_from_slice(b"\n\t...");
-                }
-                continue;
+        let count = self
+            .frames
+            .len()
+            .saturating_sub(level.saturating_sub(1).saturating_add(gone));
+        let frames = (0..count).rev();
+        if count <= FIRST + LAST {
+            for k in frames {
+                self.traceback_frame(k, text)?;
             }
-            let frame = self.frames[k];
-            let proto = self.frame_proto(frame.function).clone();
-            let at = Self::position(&proto, frame.pc.saturating_sub(1));
-            text.extend_from_slice(format!("\n\t{at}: ").as_bytes());
-            match self.frame_name(k) {
-                Some(name) => {
-                    text.extend_from_slice(b"in function '");
-                    text.extend_from_slice(&name);
-                    text.push(b'\'');
-                }
-                None if proto.line == 0 => text.extend_from_slice(b"in main chunk"),
-                None => text.extend_from_slice(
-                    format!("in function <{}:{}>", proto.chunk, proto.line).as_bytes(),
-                ),
+        } else {
+            for k in frames.take(FIRST) {
+                self.traceback_frame(k, text)?;
+            }
+            text.extend(self, b"\n\t...")?;
+            for k in (0..LAST).rev() {
+                self.traceback_frame(k, text)?;
             }
         }
-        text
+        Ok(())
+    }
+
+    fn traceback_frame(&mut self, k: usize, text: &mut VmBuf) -> Result<(), LuaError> {
+        self.charge_fuel(8)?;
+        crate::work::visit(crate::work::Work::Steps, 8);
+        let frame = self.frames[k];
+        let proto = self.frame_proto(frame.function).clone();
+        let at = Self::position(&proto, frame.pc.saturating_sub(1));
+        text.extend(self, format!("\n\t{at}: ").as_bytes())?;
+        let name = self.frame_name(k);
+        // Name lookup stops at exhaustion and returns no name.
+        self.charge_fuel(1)?;
+        match name {
+            Some(name) => {
+                text.extend(self, b"in function '")?;
+                text.extend(self, &name)?;
+                text.push(self, b'\'')
+            }
+            None if proto.line == 0 => text.extend(self, b"in main chunk"),
+            None => text.extend(
+                self,
+                format!("in function <{}:{}>", proto.chunk, proto.line).as_bytes(),
+            ),
+        }
     }
 
     /// The name the call that runs frame `k` gives its function, when a Lua call does.
@@ -1003,7 +1033,16 @@ impl Vm {
         if let Some(bytes) = number::format_int_bytes(n, &mut buf) {
             return self.heap.intern(bytes);
         }
-        self.heap.intern(number::format(n).as_bytes())
+        let text = self.format_number(n)?;
+        self.heap.intern(text.as_bytes())
+    }
+
+    /// Render a number only after paying for decimal digit generation.
+    pub(crate) fn format_number(&mut self, n: f64) -> Result<String, LuaError> {
+        let price = number::default_format_fuel(n);
+        self.charge_fuel(price)?;
+        crate::work::visit(crate::work::Work::Steps, price as usize);
+        Ok(number::format(n))
     }
 
     /// A value as a number, converting numeric strings, as arithmetic does.

@@ -151,3 +151,86 @@ fn loading_ordinary_code_costs_the_prices_the_readme_gives() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The fixtures prepare a single call. A limit is checked at the same boundary as an ordinary Lua callback.
+fn check_precharge(source: &str, fuel: u64) {
+    use luagee::{Error, Limit};
+    for hash in [[0, 0], [1, 2], [u64::MAX; 2]] {
+        for (budget, refused) in [(fuel, true), (250_000, false)] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT
+                    .with_fuel_per_call(budget)
+                    .with_fuel_per_tick(budget),
+                Keys { hash, random: 0 },
+            )
+            .expect("state");
+            let function = lua.load("priced", source.as_bytes()).expect("a fixture");
+            let result = lua.call(function, &[]);
+            if refused {
+                assert!(
+                    matches!(result, Err(Error::Limit(Limit::FuelPerCall))),
+                    "expected a fuel limit at {budget} for {source}: {result:?}"
+                );
+                assert_eq!(lua.tick_fuel_left(), 0);
+            } else {
+                let values = result.unwrap_or_else(|error| panic!("{source}: {error}"));
+                if source.starts_with("return pcall(") {
+                    assert_eq!(values.first(), Some(&Value::Boolean(true)), "{source}");
+                    assert!(lua.bytes(values[1]).is_some(), "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn high_precision_decimal_conversions_require_fuel_before_rendering() {
+    for (conversion, value) in [
+        ("%.99g", "1e300"),
+        ("%.99e", "4.9e-324"),
+        ("%99.99F", "1e300"),
+        ("%99.99G", "4.9e-324"),
+    ] {
+        check_precharge(
+            &format!("return pcall(string.format, '{conversion}', {value})"),
+            96,
+        );
+    }
+}
+
+#[test]
+fn implicit_decimal_formatting_and_remainder_prepay_exponent_work() {
+    check_precharge("return tostring(1e300)", 64);
+    check_precharge("return '' .. 1e300", 64);
+    check_precharge("return math.fmod(1e300, 1e-300)", 64);
+}
+
+#[test]
+fn rendering_padding_escaping_and_traceback_frames_are_prepaid() {
+    for conversion in ["%99.99d", "%99.99x", "%99.99a"] {
+        check_precharge(&format!("return string.format('{conversion}', 1)"), 30);
+    }
+    check_precharge("return bit.tohex(1, 254)", 40);
+    let text = "x".repeat(256);
+    check_precharge(&format!("return string.format('%q', '{text}')"), 64);
+    check_precharge(&format!("return string.gsub('a', 'a', '{text}')"), 64);
+    check_precharge(
+        "local function f() return debug.traceback() end; local t = f(); return t",
+        10,
+    );
+}
+
+#[test]
+fn hash_capacity_reservation_requires_fuel() {
+    check_precharge("return require('table.new')(0, 4096)", 100);
+}
+
+#[test]
+fn native_argument_loops_require_fuel() {
+    let numbers = ["65"; 64].join(",");
+    for function in ["bit.band", "bit.bor", "bit.bxor", "math.max", "math.min"] {
+        // Compiling the argument list is host setup; its load instructions cost one fuel each.
+        check_precharge(&format!("return {function}({numbers})"), 75);
+    }
+    check_precharge(&format!("return string.char({numbers})"), 85);
+}
