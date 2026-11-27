@@ -52,8 +52,10 @@ impl KeyHasher {
         }
     }
 
-    /// The hash of a byte string.
-    pub(crate) fn bytes(&self, data: &[u8]) -> u64 {
+    /// Hashes a byte string. Keep separate compiled paths for slices and fixed-size keys.
+    #[inline(never)]
+    pub(crate) fn bytes(&self, data: impl AsRef<[u8]>) -> u64 {
+        let data = data.as_ref();
         let mut v0 = self.k0 ^ 0x736f_6d65_7073_6575;
         let mut v1 = self.k1 ^ 0x646f_7261_6e64_6f6d;
         let mut v2 = self.k0 ^ 0x6c79_6765_6e65_7261;
@@ -83,7 +85,7 @@ impl KeyHasher {
         let mut data = [0u8; 9];
         data[0] = tag;
         data[1..].copy_from_slice(&word.to_le_bytes());
-        self.bytes(&data)
+        self.bytes(data)
     }
 
     /// The hash of a number key; 0 and -0 hash alike.
