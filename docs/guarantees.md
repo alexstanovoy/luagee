@@ -12,7 +12,8 @@ A call's observable result is a function of these, and of nothing else:
   of the host's own calls into the interpreter (`Lua::exec`, `call`, `load`, `begin_tick`, `collect`, `pin`);
 - the **`Limits`** the interpreter was made with;
 - the **random seed** (`Keys::random`), including every `math.randomseed` the script does;
-- the **version of this crate** (and, for the math functions listed in "Numbers" below, the platform).
+- the **version of this crate** (and, under the default `MathMode::Native`, the platform's math library for the
+  transcendentals listed in "Numbers" below; under `MathMode::Deterministic`, results are bit-exact across platforms).
 
 "Observable result" means the returned values, what `print` receives, error messages and tracebacks, `tostring` and
 `%p` identities, table iteration order, `collectgarbage("count")`, and the cost: fuel spent, memory counted
@@ -30,7 +31,9 @@ It does **not** depend on:
   depends on how many keys it has, never on where they hash;
 - the **platform**: word size and byte order do not enter (sizes are fixed constants, checked at compile time); the
   same corpora run natively and under `wasm32-wasip1` in the project's gate (`tools/gate.sh`, step `wasm-corpus`).
-  The one exception is the math functions named in "Numbers" below;
+  Under `MathMode::Native` (the default), the transcendental functions named in "Numbers" below use the platform's
+  math library; under `Limits::with_math_mode(MathMode::Deterministic)`, they are pure safe Rust and bit-identical
+  across platforms (verified native x86-64 vs `wasm32-wasip1`);
 - **addresses**: `tostring` and `%p` print a kind and an arena slot with its generation, never a host address
   (`tests/pointer_process.rs` compares fresh processes); table iteration does not follow hash order or addresses;
 - **time and threads**: the library reads no clock and starts no thread (`tools/wasm_audit.sh` checks that it uses no
@@ -61,7 +64,9 @@ in how long the index walks take. Fixing it is safe only where scripts cannot le
   Different Rust compiler versions are not tested against each other.
 - **Different `Limits`.** Limits are inputs: another limit gives another stopping point, and nothing is promised about how
   the costs of two runs under different limits relate.
-- **Bit-identical math functions across platforms.** See "Numbers" below.
+- **Bit-identical transcendental math under `MathMode::Native`.** Under the default `MathMode::Native`, `^` and the
+  transcendental `math.*` functions call the platform's math library for speed. Enable
+  `Limits::with_math_mode(MathMode::Deterministic)` when cross-platform bit-exactness is required (see "Numbers" below).
 - **The length of a table with holes**, beyond being a border (see [differences.md](differences.md)), though it is the same one every time.
 
 ## The sandbox
@@ -104,11 +109,24 @@ line how it must end, and the tests check that it does.
 
 Lua's numbers are IEEE-754 doubles. Floating-point arithmetic happens in the `number` module only: one IEEE
 operation per Lua operation, rounded to nearest with ties to even and never fused; numbers are printed and read in
-Rust, never through C's `printf` or `strtod`. The exceptions are the functions that IEEE 754 does not define exactly
-(`^`, `math.pow`, `exp`, `log`, `log10`, the trigonometric and hyperbolic functions, `atan2`): they all go through one
-table in `number::math`, which calls the Rust standard library, hence the platform's math routines. Tables iterate in the
-order their keys first arrived (`src/table.rs`), `tostring` of a table or function prints an id (below), the collector
-runs at points the interpreter's own accounting decides, and `math.random` draws from a stream the host seeds.
+Rust, never through C's `printf` or `strtod`.
+
+For the transcendental functions that IEEE 754 does not require to be identically rounded across libm implementations
+(`^`, `math.pow`, `exp`, `log`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`),
+`Limits::math_mode` selects one of two modes at runtime:
+
+- **`MathMode::Native` (default)**: dispatches directly to the Rust standard library's `f64` routines (hence the
+  platform's math library) with zero runtime overhead on the default path. Best when scripts run on homogeneous hosts
+  or maximum throughput matters more than cross-platform ULP identity.
+- **`MathMode::Deterministic` (opt-in via `Limits::DEFAULT.with_math_mode(MathMode::Deterministic)`)**: dispatches to
+  pure safe Rust implementations with zero external dependencies (FDLIBM-grade polynomial kernels with exact 128-bit
+  Payne-Hanek argument reduction for trigonometric functions, and canonical quiet NaN `0x7ff8_0000_0000_0000`
+  normalization). Produces bit-for-bit identical `f64::to_bits()` outputs across native targets and `wasm32`, tested
+  across normals, subnormals, negatives, large angles up to `1e300`, powers, infinities, signed zeros and NaNs.
+
+Tables iterate in the order their keys first arrived (`src/table.rs`), `tostring` of a table or function prints an id
+(below), the collector runs at points the interpreter's own accounting decides, and `math.random` draws from a stream
+the host seeds.
 
 Numeric-for loops preserve LuaJIT's signed-zero direction for real steps. A NaN step always uses the Lua 5.1
 nonpositive comparison (`limit <= index`), independent of its sign or payload. This intentionally differs from
