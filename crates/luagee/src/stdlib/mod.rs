@@ -11,7 +11,7 @@ mod string;
 mod table;
 
 use crate::heap::{Function, NativeFn};
-use crate::value::{StrId, TableId, Value};
+use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
 use crate::vm::{Args, LuaError, Vm};
 
 pub(crate) use base::compile as compile_source;
@@ -73,20 +73,20 @@ impl Vm {
         &mut self,
         name: &'static str,
         f: Native,
-        upvalues: Vec<Value>,
-    ) -> Result<Value, LuaError> {
+        upvalues: Vec<SlotVal>,
+    ) -> Result<SlotVal, LuaError> {
         let function = Function::Native {
             function: NativeFn::Builtin(f),
             upvalues: upvalues.into(),
             name,
         };
-        Ok(Value::Function(self.heap.new_function(function)?))
+        Ok(SlotVal::Function(self.heap.new_function(function)?))
     }
 
     /// Sets `table[name]` to a native function.
     pub(crate) fn register(
         &mut self,
-        table: TableId,
+        table: LocalHandle,
         name: &'static str,
         f: Native,
     ) -> Result<(), LuaError> {
@@ -96,16 +96,21 @@ impl Vm {
 
     pub(crate) fn set_field(
         &mut self,
-        table: TableId,
+        table: LocalHandle,
         name: &str,
-        value: Value,
+        value: SlotVal,
     ) -> Result<(), LuaError> {
-        let key = Value::String(self.heap.intern(name.as_bytes())?);
-        self.raw_set_checked(table, key, value)
+        let key = SlotVal::String(self.heap.intern(name.as_bytes())?);
+        self.raw_set_checked(table, key, value)?;
+        Ok(())
     }
 
-    pub(crate) fn get_field(&mut self, table: TableId, name: &str) -> Result<Value, LuaError> {
-        let key = Value::String(self.heap.intern(name.as_bytes())?);
+    pub(crate) fn get_field(
+        &mut self,
+        table: LocalHandle,
+        name: &str,
+    ) -> Result<SlotVal, LuaError> {
+        let key = SlotVal::String(self.heap.intern(name.as_bytes())?);
         Ok(self.heap.raw_get(table, key))
     }
 
@@ -114,13 +119,13 @@ impl Vm {
         &mut self,
         name: &str,
         functions: &[(&'static str, Native)],
-    ) -> Result<TableId, LuaError> {
+    ) -> Result<LocalHandle, LuaError> {
         let table = self.allocate_table(0, functions.len())?;
         for &(field, f) in functions {
             self.register(table, field, f)?;
         }
-        self.set_field(self.globals, name, Value::Table(table))?;
-        self.set_field(self.loaded, name, Value::Table(table))?;
+        self.set_field(self.globals, name, SlotVal::Table(table))?;
+        self.set_field(self.loaded, name, SlotVal::Table(table))?;
         Ok(table)
     }
 
@@ -157,7 +162,7 @@ impl Vm {
 
     fn type_name_of_arg(&self, args: Args, i: usize) -> &'static str {
         if self.args_are_live(args) && i < args.count {
-            self.arg(args, i).type_name()
+            self.arg_slot(args, i).type_name()
         } else {
             "no value"
         }
@@ -168,19 +173,25 @@ impl Vm {
         self.arg_error(args, i, &format!("{expected} expected, got {got}"))
     }
 
-    /// A required argument, including an explicit nil; missing arguments raise a positioned Lua error.
-    pub fn check_any(&mut self, args: Args, i: usize) -> Result<Value, LuaError> {
+    /// A required argument as an internal [`SlotVal`].
+    pub(crate) fn check_any_slot(&mut self, args: Args, i: usize) -> Result<SlotVal, LuaError> {
         self.check_args(args)?;
         if i >= args.count {
             return Err(self.arg_error(args, i, "value expected"));
         }
-        Ok(self.arg(args, i))
+        Ok(self.arg_slot(args, i))
+    }
+
+    /// A required argument, including an explicit nil; missing arguments raise a positioned Lua error.
+    pub fn check_any(&mut self, args: Args, i: usize) -> Result<Value, LuaError> {
+        let slot = self.check_any_slot(args, i)?;
+        Ok(self.to_value(slot))
     }
 
     /// A required number, accepting numeric strings as Lua does; NaN and infinity are numbers too.
     pub fn check_number(&mut self, args: Args, i: usize) -> Result<f64, LuaError> {
         self.check_args(args)?;
-        match self.coerce_number(self.arg(args, i))? {
+        match self.coerce_number(self.arg_slot(args, i))? {
             Some(n) => Ok(n),
             None => Err(self.arg_type_error(args, i, "number")),
         }
@@ -194,49 +205,75 @@ impl Vm {
     /// An integer argument, or the default for missing/nil; indexes are zero-based.
     pub fn opt_integer(&mut self, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
         self.check_args(args)?;
-        match self.arg(args, i) {
-            Value::Nil => Ok(default),
+        match self.arg_slot(args, i) {
+            SlotVal::Nil => Ok(default),
             _ => self.check_integer(args, i),
         }
     }
 
-    /// A string argument; a number becomes its string, as Lua's libraries convert it.
-    pub fn check_string(&mut self, args: Args, i: usize) -> Result<StrId, LuaError> {
+    pub(crate) fn check_string_local(
+        &mut self,
+        args: Args,
+        i: usize,
+    ) -> Result<LocalHandle, LuaError> {
         self.check_args(args)?;
-        match self.arg(args, i) {
-            Value::String(s) => Ok(s),
-            Value::Number(n) => {
+        match self.arg_slot(args, i) {
+            SlotVal::String(s) => Ok(s),
+            SlotVal::Number(n) => {
                 let s = self.number_string(n)?;
-                self.stack[args.base + i] = Value::String(s);
+                self.stack[args.base + i] = SlotVal::String(s);
                 Ok(s)
             }
             _ => Err(self.arg_type_error(args, i, "string")),
         }
     }
 
+    /// A string argument; a number becomes its string, as Lua's libraries convert it.
+    pub fn check_string(&mut self, args: Args, i: usize) -> Result<StrId, LuaError> {
+        let s = self.check_string_local(args, i)?;
+        Ok(self.to_str_id(s))
+    }
+
+    pub(crate) fn opt_string_local(
+        &mut self,
+        args: Args,
+        i: usize,
+    ) -> Result<Option<LocalHandle>, LuaError> {
+        self.check_args(args)?;
+        match self.arg_slot(args, i) {
+            SlotVal::Nil => Ok(None),
+            _ => self.check_string_local(args, i).map(Some),
+        }
+    }
+
     /// A string argument (coercing numbers), or None for missing/nil.
     pub fn opt_string(&mut self, args: Args, i: usize) -> Result<Option<StrId>, LuaError> {
+        Ok(self.opt_string_local(args, i)?.map(|s| self.to_str_id(s)))
+    }
+
+    pub(crate) fn check_table_local(
+        &mut self,
+        args: Args,
+        i: usize,
+    ) -> Result<LocalHandle, LuaError> {
         self.check_args(args)?;
-        match self.arg(args, i) {
-            Value::Nil => Ok(None),
-            _ => self.check_string(args, i).map(Some),
+        match self.arg_slot(args, i) {
+            SlotVal::Table(t) => Ok(t),
+            _ => Err(self.arg_type_error(args, i, "table")),
         }
     }
 
     /// A required table argument; a value of any other type raises a positioned Lua error.
     pub fn check_table(&mut self, args: Args, i: usize) -> Result<TableId, LuaError> {
-        self.check_args(args)?;
-        match self.arg(args, i) {
-            Value::Table(t) => Ok(t),
-            _ => Err(self.arg_type_error(args, i, "table")),
-        }
+        let t = self.check_table_local(args, i)?;
+        Ok(self.to_table_id(t))
     }
 
-    /// Pushes results and returns their count.
-    pub fn results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
-        self.charge_fuel((values.len() / crate::vm::VALUES_PER_FUEL) as u64)?;
-        for &value in values {
-            self.validate(value)?;
+    /// Pushes internal [`SlotVal`] results and returns their count.
+    #[inline]
+    pub(crate) fn results_slots(&mut self, values: &[SlotVal]) -> Result<usize, LuaError> {
+        if values.len() >= crate::vm::VALUES_PER_FUEL {
+            self.charge_fuel((values.len() / crate::vm::VALUES_PER_FUEL) as u64)?;
         }
         for &value in values {
             self.push(value)?;
@@ -244,34 +281,58 @@ impl Vm {
         Ok(values.len())
     }
 
+    /// Pushes results and returns their count.
+    #[inline]
+    pub fn results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
+        if values.len() >= crate::vm::VALUES_PER_FUEL {
+            self.charge_fuel((values.len() / crate::vm::VALUES_PER_FUEL) as u64)?;
+        }
+        for &value in values {
+            self.validate(value)?;
+        }
+        let len = self.stack.len();
+        self.set_stack(len + values.len())?;
+        for (i, &value) in values.iter().enumerate() {
+            self.stack[len + i] = SlotVal::from_validated(value);
+        }
+        Ok(values.len())
+    }
+
     pub(crate) fn push_string(&mut self, bytes: &[u8]) -> Result<usize, LuaError> {
-        let value = self.new_string(bytes)?;
-        self.results(&[value])
+        let value = self.new_string_slot(bytes)?;
+        self.results_slots(&[value])
     }
 
     /// `tostring`: what `__tostring` returns (whatever it is, as LuaJIT's `tostring` gives it), else the value's text
     /// (tables and functions by a stable id, never an address).
-    pub(crate) fn display_value(&mut self, value: Value) -> Result<Value, LuaError> {
-        if matches!(value, Value::String(_)) {
+    pub(crate) fn display_value(&mut self, value: SlotVal) -> Result<SlotVal, LuaError> {
+        if matches!(value, SlotVal::String(_)) {
             return Ok(value);
         }
         let handler = self.metamethod(value, self.names.tostring);
-        if handler != Value::Nil {
+        if !handler.is_nil() {
             return self.call_meta(handler, &[value]);
         }
         self.display_raw_value(value)
     }
 
     /// Default rendering without invoking a handler again when `__tostring` returns a non-string.
-    pub(crate) fn display_raw_value(&mut self, value: Value) -> Result<Value, LuaError> {
+    pub(crate) fn display_raw_value(&mut self, value: SlotVal) -> Result<SlotVal, LuaError> {
+        if let SlotVal::Number(n) = value {
+            let mut buf = [0u8; 24];
+            if let Some(bytes) = crate::number::format_int_bytes(n, &mut buf) {
+                return self.new_string_slot(bytes);
+            }
+            return self.new_string_slot(crate::number::format(n).as_bytes());
+        }
         let text = match value {
-            Value::Nil => b"nil".to_vec(),
-            Value::Boolean(true) => b"true".to_vec(),
-            Value::Boolean(false) => b"false".to_vec(),
-            Value::Number(n) => crate::number::format(n).into_bytes(),
-            Value::String(_) => return Ok(value),
-            Value::Table(_) => format!("table: {}", value.pointer_identity()).into_bytes(),
-            Value::Function(f) => match self.heap.functions.get(f.0) {
+            SlotVal::Nil => b"nil".to_vec(),
+            SlotVal::Boolean(true) => b"true".to_vec(),
+            SlotVal::Boolean(false) => b"false".to_vec(),
+            SlotVal::Number(_) => unreachable!("handled above"),
+            SlotVal::String(_) => return Ok(value),
+            SlotVal::Table(_) => format!("table: {}", value.pointer_identity()).into_bytes(),
+            SlotVal::Function(f) => match self.heap.functions.get(f) {
                 Function::Native { .. } => {
                     format!("function: builtin: {}", value.pointer_identity()).into_bytes()
                 }
@@ -279,10 +340,10 @@ impl Vm {
                     format!("function: {}", value.pointer_identity()).into_bytes()
                 }
             },
-            Value::Userdata(_) => format!("userdata: {}", value.pointer_identity()).into_bytes(),
-            Value::Thread(_) => format!("thread: {}", value.pointer_identity()).into_bytes(),
-            Value::Cell(_) => unreachable!("scripts never hold a cell"),
+            SlotVal::Userdata(_) => format!("userdata: {}", value.pointer_identity()).into_bytes(),
+            SlotVal::Thread(_) => format!("thread: {}", value.pointer_identity()).into_bytes(),
+            SlotVal::Cell(_) => unreachable!("scripts never hold a cell"),
         };
-        self.new_string(&text)
+        self.new_string_slot(&text)
     }
 }

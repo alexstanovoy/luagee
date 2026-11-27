@@ -12,11 +12,9 @@ use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
 use crate::proto::Proto;
 use crate::table::Table;
-use crate::value::{HANDLE_BYTES, VALUE_BYTES, Value};
+use crate::value::{LOCAL_HANDLE_BYTES, SLOT_BYTES, SlotVal};
 
-use super::{
-    FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, SLOT_BYTES, THREAD_BYTES, Vm,
-};
+use super::{FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm};
 
 /// The arena a sweep is in, in the order the sweep walks them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +55,8 @@ pub(super) const MIN_THRESHOLD: usize = 1 << 20;
 fn function_bytes(function: &Function) -> usize {
     crate::heap::FUNCTION_SIZE
         + match function {
-            Function::Lua { upvalues, .. } => upvalues.len() * HANDLE_BYTES,
-            Function::Native { upvalues, .. } => upvalues.len() * VALUE_BYTES,
+            Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
+            Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
         }
 }
 
@@ -66,13 +64,14 @@ impl Vm {
     /// `collectgarbage("collect")`: a whole collection at the next instruction.
     pub(crate) fn request_collection(&mut self) {
         self.gc_requested = true;
+        self.gc_threshold = 0;
     }
 
     /// The collector's point between two instructions: a step of the collection under way, else the start of one
     /// when memory reached the threshold. A requested collection, a stress mode or memory past the cap run whole
     /// collections now. Fails when, after a collection, what is alive is still over the cap.
     #[inline]
-    pub(super) fn gc_point(&mut self) -> Result<(), LuaError> {
+    pub(crate) fn gc_point(&mut self) -> Result<(), LuaError> {
         if self.gc_requested || self.gc_stress == GcStress::Full {
             return self.collect();
         }
@@ -158,13 +157,13 @@ impl Vm {
             names.metatable,
             names.name,
         ]
-        .map(Value::String);
+        .map(SlotVal::String);
         let registry = [
-            Some(Value::Table(self.globals)),
-            Some(Value::Table(self.loaded)),
-            self.string_meta.map(Value::Table),
-            Some(Value::Thread(self.main)),
-            Some(Value::Thread(self.current)),
+            Some(SlotVal::Table(self.globals)),
+            Some(SlotVal::Table(self.loaded)),
+            self.string_meta.map(SlotVal::Table),
+            Some(SlotVal::Thread(self.main)),
+            Some(SlotVal::Thread(self.current)),
         ];
         let roots = self.stack.len()
             + self.pinned.len()
@@ -175,8 +174,7 @@ impl Vm {
         self.charge_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
         crate::work::visit(crate::work::Work::Collector, roots);
         let gray = &mut self.heap.gray;
-        let objects =
-            |value: &&Value| !matches!(value, Value::Nil | Value::Boolean(_) | Value::Number(_));
+        let objects = |value: &&SlotVal| value.is_gc_object();
         gray.extend(self.stack.iter().filter(objects));
         gray.extend(self.pinned.iter().filter(objects));
         gray.extend(self.temp_roots.iter().filter(objects));
@@ -190,7 +188,7 @@ impl Vm {
     /// What a list of frames holds beyond its stack: the functions running, and the handlers of `xpcall`s waiting.
     fn push_frames(frames: &[Frame], gray: &mut crate::heap::Gray) {
         for frame in frames {
-            gray.push(Value::Function(frame.function));
+            gray.push(SlotVal::Function(frame.function));
             if let Some(catch) = frame.catch {
                 gray.push(catch.handler);
             }
@@ -201,6 +199,7 @@ impl Vm {
         assert_eq!(self.heap.phase, Phase::Idle, "one collection at a time");
         self.gc_epoch += 1;
         self.gc_protos = 0;
+        self.gc_threshold = 0;
         self.heap.gray.clear();
         assert!(
             self.heap.partial.is_none(),
@@ -265,16 +264,16 @@ impl Vm {
     }
 
     /// Whether tracing `value` would be no work: it refers to nothing, or it is marked already.
-    fn is_traced(&self, value: Value) -> bool {
+    fn is_traced(&self, value: SlotVal) -> bool {
         let heap = &self.heap;
         match value {
-            Value::Nil | Value::Boolean(_) | Value::Number(_) => true,
-            Value::String(s) => heap.strings.is_marked(s.0),
-            Value::Table(t) => heap.tables.is_marked(t.0),
-            Value::Function(f) => heap.functions.is_marked(f.0),
-            Value::Cell(c) => heap.cells.is_marked(c.0),
-            Value::Userdata(u) => heap.userdata.is_marked(u.0),
-            Value::Thread(t) => self.threads.is_marked(t.0),
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => true,
+            SlotVal::String(s) => heap.strings.is_marked(s),
+            SlotVal::Table(t) => heap.tables.is_marked(t),
+            SlotVal::Function(f) => heap.functions.is_marked(f),
+            SlotVal::Cell(c) => heap.cells.is_marked(c),
+            SlotVal::Userdata(u) => heap.userdata.is_marked(u),
+            SlotVal::Thread(t) => self.threads.is_marked(t),
         }
     }
 
@@ -288,23 +287,23 @@ impl Vm {
             partial: left,
             ..
         } = &mut self.heap;
-        let mut reached = |value: Value| match value {
-            Value::Nil | Value::Boolean(_) | Value::Number(_) => {}
-            Value::String(s) => {
-                strings.mark(s.0);
+        let mut reached = |value: SlotVal| match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => {}
+            SlotVal::String(s) => {
+                strings.mark(s);
             }
             object => gray.push(object),
         };
         let work = match partial {
             Partial::Table { id, entries, array } => {
-                let table = tables.get(id.0);
+                let table = tables.get(id);
                 let entries = entries.min(table.entry_count());
                 if array.is_none() && entries > 0 {
                     let from = entries.saturating_sub(room);
                     for index in (from..entries).rev() {
                         // A removed key is never looked at again: its key need not stay alive.
                         let (key, value) = table.entry(index);
-                        if value != Value::Nil {
+                        if !value.is_nil() {
                             reached(key);
                             reached(value);
                         }
@@ -332,7 +331,7 @@ impl Vm {
                 }
             }
             Partial::Thread { id, stack } => {
-                let thread = self.threads.get(id.0);
+                let thread = self.threads.get(id);
                 let end = stack.min(thread.stack.len());
                 let from = end.saturating_sub(room);
                 thread.stack[from..end]
@@ -421,7 +420,7 @@ impl Vm {
                         .sweep(step, |u| crate::heap::USERDATA_SIZE + u.bytes, |_, _| ())
                 }
                 SweepArena::Threads => {
-                    let current = self.current.0.index() as usize;
+                    let current = self.current.index() as usize;
                     let running_bytes = THREAD_BYTES
                         + self.stack.capacity() * SLOT_BYTES
                         + self.frames.capacity() * FRAME_BYTES;
@@ -551,7 +550,11 @@ impl Vm {
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
         self.gc_shrink = false;
-        self.gc_threshold = self.next_threshold(live);
+        self.gc_threshold = if self.gc_requested {
+            0
+        } else {
+            self.next_threshold(live)
+        };
         if live > self.heap.cap {
             return Err(LuaError::Limit(Limit::Memory));
         }
@@ -559,17 +562,17 @@ impl Vm {
     }
 
     /// Marks one value and grays what it refers to; returns the work it was (0 for a value already marked).
-    pub(super) fn trace(&mut self, value: Value) -> usize {
+    pub(super) fn trace(&mut self, value: SlotVal) -> usize {
         let heap = &mut self.heap;
         match value {
-            Value::String(s) => usize::from(heap.strings.mark(s.0)),
-            Value::Table(t) => {
-                if !heap.tables.mark(t.0) {
+            SlotVal::String(s) => usize::from(heap.strings.mark(s)),
+            SlotVal::Table(t) => {
+                if !heap.tables.mark(t) {
                     return 0;
                 }
-                let table = heap.tables.get(t.0);
+                let table = heap.tables.get(t);
                 if let Some(mt) = table.metatable {
-                    heap.gray.push(Value::Table(mt));
+                    heap.gray.push(SlotVal::Table(mt));
                 }
                 self.heap.partial = Some(Partial::Table {
                     id: t,
@@ -578,19 +581,19 @@ impl Vm {
                 });
                 1
             }
-            Value::Function(f) => {
-                if !heap.functions.mark(f.0) {
+            SlotVal::Function(f) => {
+                if !heap.functions.mark(f) {
                     return 0;
                 }
-                match heap.functions.get(f.0) {
+                match heap.functions.get(f) {
                     Function::Lua {
                         proto,
                         upvalues,
                         env,
                     } => {
                         let (proto, cells, env) = (proto.clone(), upvalues.clone(), *env);
-                        heap.gray.extend(cells.iter().map(|c| Value::Cell(*c)));
-                        heap.gray.push(Value::Table(env));
+                        heap.gray.extend(cells.iter().map(|c| SlotVal::Cell(*c)));
+                        heap.gray.push(SlotVal::Table(env));
                         1 + cells.len() + self.trace_proto(proto)
                     }
                     Function::Native { upvalues, .. } => {
@@ -601,31 +604,31 @@ impl Vm {
                     }
                 }
             }
-            Value::Cell(c) => {
-                if !heap.cells.mark(c.0) {
+            SlotVal::Cell(c) => {
+                if !heap.cells.mark(c) {
                     return 0;
                 }
-                let inner = *heap.cells.get(c.0);
+                let inner = *heap.cells.get(c);
                 heap.gray.push(inner);
                 1
             }
-            Value::Userdata(u) => {
-                if !heap.userdata.mark(u.0) {
+            SlotVal::Userdata(u) => {
+                if !heap.userdata.mark(u) {
                     return 0;
                 }
-                if let Some(mt) = heap.userdata.get(u.0).metatable {
-                    heap.gray.push(Value::Table(mt));
+                if let Some(mt) = heap.userdata.get(u).metatable {
+                    heap.gray.push(SlotVal::Table(mt));
                 }
                 1
             }
-            Value::Thread(t) => {
-                if !self.threads.mark(t.0) {
+            SlotVal::Thread(t) => {
+                if !self.threads.mark(t) {
                     return 0;
                 }
                 // Frames are bounded by the call depth; the stack, as large as the frames' registers, goes in pieces.
                 // The coroutine that resumed this one needs no edge: the call that resumed it holds this coroutine
                 // (or the function `wrap` made) in its own stack, which is a root or reached in turn from main's.
-                let thread = self.threads.get(t.0);
+                let thread = self.threads.get(t);
                 Self::push_frames(&thread.frames, &mut self.heap.gray);
                 self.heap.partial = Some(Partial::Thread {
                     id: t,
@@ -633,7 +636,7 @@ impl Vm {
                 });
                 1 + thread.frames.len()
             }
-            Value::Nil | Value::Boolean(_) | Value::Number(_) => 0,
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => 0,
         }
     }
 
@@ -648,7 +651,7 @@ impl Vm {
             }
             self.gc_protos += proto.bytes();
             self.heap.gray.extend_from_slice(&proto.constants);
-            self.heap.gray.push(Value::String(proto.source));
+            self.heap.gray.push(SlotVal::String(proto.source));
             protos.extend(proto.protos.iter().cloned());
             work += 1 + proto.constants.len();
         }

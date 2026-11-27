@@ -62,11 +62,47 @@ fn without_trailing_zeros(mut digits: String) -> String {
     digits
 }
 
+/// Formats integers in `(-1e14, 1e14)` (excluding `-0.0`) into a stack buffer with no heap allocation.
+#[inline]
+pub(crate) fn format_int_bytes(number: f64, buf: &mut [u8; 24]) -> Option<&[u8]> {
+    if number.abs() < 1e14 && !(number == 0.0 && number.is_sign_negative()) {
+        let integer = number as i64;
+        if (integer as f64) == number {
+            if integer == 0 {
+                buf[23] = b'0';
+                return Some(&buf[23..]);
+            }
+            let neg = integer < 0;
+            let mut n = integer.unsigned_abs();
+            let mut pos = 24;
+            while n > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+            if neg {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            return Some(&buf[pos..]);
+        }
+    }
+    None
+}
+
 /// Lua 5.1's `%`: `a - floor(a / b) * b`, so the result takes the divisor's sign. A zero or infinite divisor, or an
 /// infinite or NaN dividend, gives NaN.
 #[must_use]
+#[inline(always)]
 pub fn modulo(dividend: f64, divisor: f64) -> f64 {
-    dividend - (dividend / divisor).floor() * divisor
+    let quotient = dividend / divisor;
+    // Fast bit-exact floor for positive quotients in `(0, 2^52)` (avoids libc `floor` call on baseline x86-64).
+    let floored = if quotient > 0.0 && quotient < 4_503_599_627_370_496.0 {
+        (quotient as i64) as f64
+    } else {
+        quotient.floor()
+    };
+    dividend - floored * divisor
 }
 
 /// 2^63: the doubles from -2^63 up to here are the ones that convert to `i64`.
@@ -76,35 +112,35 @@ const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
 
 /// `a + b`.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn add(a: f64, b: f64) -> f64 {
     a + b
 }
 
 /// `a - b`.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn sub(a: f64, b: f64) -> f64 {
     a - b
 }
 
 /// `a * b`.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn mul(a: f64, b: f64) -> f64 {
     a * b
 }
 
 /// `a / b`.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn div(a: f64, b: f64) -> f64 {
     a / b
 }
 
 /// `-a`.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn neg(a: f64) -> f64 {
     -a
 }
@@ -151,10 +187,23 @@ pub fn to_integer(number: f64) -> Option<i64> {
     }
 }
 
+/// Fast zero-based array index when `number` is an exact positive integer fitting in `1..=u32::MAX`.
+#[must_use]
+#[inline(always)]
+pub(crate) fn to_array_index(number: f64) -> Option<usize> {
+    let index = number as u32;
+    if index >= 1 && f64::from(index) == number {
+        Some(index as usize - 1)
+    } else {
+        None
+    }
+}
+
 /// Real steps follow LuaJIT's sign-bit direction, including +0 versus -0.
 /// NaN always takes Lua 5.1's nonpositive branch (`limit <= index`): its sign and payload stay unobservable,
 /// even where LuaJIT's sign-bit implementation makes unequal-bound NaN loops platform-dependent.
 #[must_use]
+#[inline(always)]
 pub fn for_in_range(index: f64, limit: f64, step: f64) -> bool {
     if !step.is_nan() && step.is_sign_positive() {
         index <= limit

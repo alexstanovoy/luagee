@@ -14,8 +14,8 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statem
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
 use crate::parser::ParseError;
-use crate::proto::{ArithOp, Capture, CompareOp, LocalInfo, Op, Proto, Rk};
-use crate::value::{Handle, StrId, Value};
+use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::LuaError;
 use crate::work::{self, Work};
 
@@ -36,7 +36,7 @@ pub(super) const CAPTURE_FUEL: u64 = 4;
 pub(crate) fn compile(
     block: &Block,
     chunk: Rc<str>,
-    source: StrId,
+    source: LocalHandle,
     heap: &mut Heap,
     max_depth: u32,
     max_upvalues: u8,
@@ -396,9 +396,10 @@ struct BlockState {
 struct FunctionState {
     code: Vec<Op>,
     lines: Vec<u32>,
-    constants: Vec<Value>,
+    constants: Vec<SlotVal>,
+    cache_count: usize,
     numbers: BTreeMap<u64, u32>,
-    strings: BTreeMap<Handle, u32>,
+    strings: BTreeMap<LocalHandle, u32>,
     nil: Option<u32>,
     booleans: [Option<u32>; 2],
     protos: Vec<Rc<Proto>>,
@@ -448,7 +449,7 @@ struct Compiler<'h> {
     captured: Vec<bool>,
     declared: usize,
     chunk: Rc<str>,
-    source: StrId,
+    source: LocalHandle,
     depth: u32,
     max_depth: u32,
     /// `Limits::function_upvalues`: a function's captures may not outgrow it, so an upvalue's index fits its `u8`.
@@ -520,6 +521,68 @@ impl Compiler<'_> {
         f.code.len() - 1
     }
 
+    fn alloc_cache(&mut self) -> Option<u16> {
+        let f = self.f();
+        let slot = u16::try_from(f.cache_count).ok()?;
+        f.cache_count += 1;
+        Some(slot)
+    }
+
+    fn emit_get_global(&mut self, a: u8, k: u32) {
+        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+            self.emit(Op::GetGlobal { a, k: k16, cache });
+        } else {
+            self.emit(Op::GetGlobalLong { a, k });
+        }
+    }
+
+    fn emit_set_global(&mut self, b: u8, k: u32) {
+        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+            self.emit(Op::SetGlobal { b, k: k16, cache });
+        } else {
+            self.emit(Op::SetGlobalLong { b, k });
+        }
+    }
+
+    fn string_key_index(&mut self, key: Rk) -> Option<u16> {
+        if key.0 < Rk::CONSTANT {
+            return None;
+        }
+        let idx = usize::from(key.0 - Rk::CONSTANT);
+        if matches!(self.f().constants.get(idx), Some(SlotVal::String(_))) {
+            u16::try_from(idx).ok()
+        } else {
+            None
+        }
+    }
+
+    fn emit_get_table(&mut self, a: u8, table: u8, key: Rk) {
+        if let Some(k) = self.string_key_index(key) {
+            if let Some(cache) = self.alloc_cache() {
+                self.emit(Op::GetField { a, table, k, cache });
+                return;
+            }
+        }
+        self.emit(Op::GetTable { a, table, key });
+    }
+
+    fn emit_set_table(&mut self, table: u8, key: Rk, value: Rk) {
+        if value.0 < Rk::CONSTANT {
+            if let Some(k) = self.string_key_index(key) {
+                if let Some(cache) = self.alloc_cache() {
+                    self.emit(Op::SetField {
+                        table,
+                        value: value.0 as u8,
+                        k,
+                        cache,
+                    });
+                    return;
+                }
+            }
+        }
+        self.emit(Op::SetTable { table, key, value });
+    }
+
     fn pc(&mut self) -> usize {
         self.f().code.len()
     }
@@ -568,13 +631,13 @@ impl Compiler<'_> {
         self.f().free = free;
     }
 
-    fn constant(&mut self, value: Value) -> Compile<u32> {
+    fn constant(&mut self, value: SlotVal) -> Compile<u32> {
         let f = self.f();
         let existing = match value {
-            Value::Number(n) => f.numbers.get(&n.to_bits()).copied(),
-            Value::String(s) => f.strings.get(&s.0).copied(),
-            Value::Nil => f.nil,
-            Value::Boolean(b) => f.booleans[usize::from(b)],
+            SlotVal::Number(n) => f.numbers.get(&n.to_bits()).copied(),
+            SlotVal::String(s) => f.strings.get(&s).copied(),
+            SlotVal::Nil => f.nil,
+            SlotVal::Boolean(b) => f.booleans[usize::from(b)],
             _ => unreachable!("a constant is a number, string, boolean or nil"),
         };
         if let Some(k) = existing {
@@ -583,14 +646,14 @@ impl Compiler<'_> {
         let k = u32::try_from(f.constants.len()).map_err(|_| ParseError::Limit(Limit::Memory))?;
         f.constants.push(value);
         match value {
-            Value::Number(n) => {
+            SlotVal::Number(n) => {
                 f.numbers.insert(n.to_bits(), k);
             }
-            Value::String(s) => {
-                f.strings.insert(s.0, k);
+            SlotVal::String(s) => {
+                f.strings.insert(s, k);
             }
-            Value::Nil => f.nil = Some(k),
-            Value::Boolean(b) => f.booleans[usize::from(b)] = Some(k),
+            SlotVal::Nil => f.nil = Some(k),
+            SlotVal::Boolean(b) => f.booleans[usize::from(b)] = Some(k),
             _ => {}
         }
         Ok(k)
@@ -601,23 +664,23 @@ impl Compiler<'_> {
             .heap
             .intern(bytes)
             .map_err(|_| ParseError::Limit(Limit::Memory))?;
-        self.constant(Value::String(s))
+        self.constant(SlotVal::String(s))
     }
 
     /// The constant an expression folds to, if it is one.
-    fn constant_of(&mut self, e: &Expr) -> Compile<Option<Value>> {
+    fn constant_of(&mut self, e: &Expr) -> Compile<Option<SlotVal>> {
         Ok(Some(match &e.kind {
-            ExprKind::Nil => Value::Nil,
-            ExprKind::True => Value::Boolean(true),
-            ExprKind::False => Value::Boolean(false),
-            ExprKind::Number(n) => Value::Number(*n),
-            ExprKind::String(s) => Value::String(
+            ExprKind::Nil => SlotVal::Nil,
+            ExprKind::True => SlotVal::Boolean(true),
+            ExprKind::False => SlotVal::Boolean(false),
+            ExprKind::Number(n) => SlotVal::Number(*n),
+            ExprKind::String(s) => SlotVal::String(
                 self.heap
                     .intern(s)
                     .map_err(|_| ParseError::Limit(Limit::Memory))?,
             ),
             ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
-                ExprKind::Number(n) => Value::Number(crate::number::neg(n)),
+                ExprKind::Number(n) => SlotVal::Number(crate::number::neg(n)),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -741,6 +804,7 @@ impl Compiler<'_> {
             code: Vec::new(),
             lines: Vec::new(),
             constants: Vec::new(),
+            cache_count: 0,
             numbers: BTreeMap::new(),
             strings: BTreeMap::new(),
             nil: None,
@@ -777,6 +841,7 @@ impl Compiler<'_> {
             code: f.code,
             lines: f.lines,
             constants: f.constants,
+            caches: vec![Cell::new(0); f.cache_count].into_boxed_slice(),
             protos: f.protos,
             captures: f.captures,
             locals: f.infos,
@@ -1135,7 +1200,7 @@ impl Compiler<'_> {
         match step {
             Some(step) => self.expr_to_reg(step, r)?,
             None => {
-                let k = self.constant(Value::Number(1.0))?;
+                let k = self.constant(SlotVal::Number(1.0))?;
                 self.emit(Op::LoadK { a: r, k });
             }
         }
@@ -1227,14 +1292,14 @@ impl Compiler<'_> {
                     }
                     Var::Global(k) => {
                         let v = self.expr_to_any(value)?;
-                        self.emit(Op::SetGlobal { b: v, k });
+                        self.emit_set_global(v, k);
                     }
                 },
                 ExprKind::Index(table, key) => {
                     let table = self.expr_to_any(table)?;
                     let key = self.expr_to_rk(key)?;
                     let value = self.expr_to_rk(value)?;
-                    self.emit(Op::SetTable { table, key, value });
+                    self.emit_set_table(table, key, value);
                 }
                 _ => unreachable!("the parser only builds names and indexes as targets"),
             }
@@ -1260,11 +1325,7 @@ impl Compiler<'_> {
             let source = first + i as u8;
             match (var, key) {
                 (Var::Local(table, _), Some(key)) => {
-                    self.emit(Op::SetTable {
-                        table,
-                        key,
-                        value: Rk(u16::from(source)),
-                    });
+                    self.emit_set_table(table, key, Rk(u16::from(source)));
                 }
                 (Var::Local(register, false), None) => {
                     self.emit(Op::Move {
@@ -1282,7 +1343,7 @@ impl Compiler<'_> {
                     self.emit(Op::SetUpvalue { upvalue, b: source });
                 }
                 (Var::Global(k), _) => {
-                    self.emit(Op::SetGlobal { b: source, k });
+                    self.emit_set_global(source, k);
                 }
             }
         }
@@ -1383,8 +1444,17 @@ impl Compiler<'_> {
                 self.set_free(base);
                 let a = self.alloc(2)?;
                 let k = self.string_constant(name)?;
-                let key = self.rk_constant(k)?;
-                self.emit(Op::SelfMethod { a, object, key });
+                if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+                    self.emit(Op::SelfField {
+                        a,
+                        object,
+                        k: k16,
+                        cache,
+                    });
+                } else {
+                    let key = self.rk_constant(k)?;
+                    self.emit(Op::SelfMethod { a, object, key });
+                }
                 self.set_free(base + 2);
                 args
             }
@@ -1511,10 +1581,10 @@ impl Compiler<'_> {
         self.f().line = e.line;
         if let Some(value) = self.constant_of(e)? {
             match value {
-                Value::Nil => {
+                SlotVal::Nil => {
                     self.emit(Op::LoadNil { a: reg, count: 0 });
                 }
-                Value::Boolean(b) => {
+                SlotVal::Boolean(b) => {
                     self.emit(Op::LoadBool {
                         a: reg,
                         value: b,
@@ -1567,14 +1637,14 @@ impl Compiler<'_> {
                     self.emit(Op::GetUpvalue { a: reg, upvalue });
                 }
                 Var::Global(k) => {
-                    self.emit(Op::GetGlobal { a: reg, k });
+                    self.emit_get_global(reg, k);
                 }
             },
             ExprKind::Index(table, key) => {
                 let table = self.expr_to_any(table)?;
                 let key = self.expr_to_rk(key)?;
                 self.f().line = e.line;
-                self.emit(Op::GetTable { a: reg, table, key });
+                self.emit_get_table(reg, table, key);
             }
             ExprKind::Paren(inner) => self.expr_to_reg(inner, reg)?,
             ExprKind::Unary(op, inner) => {
@@ -1641,11 +1711,37 @@ impl Compiler<'_> {
             } else {
                 temp.expect("a temporary for a chain")
             };
-            self.emit(Op::Arith {
-                op,
-                a,
-                b: accumulator,
-                c,
+            self.emit(match op {
+                ArithOp::Add => Op::Add {
+                    a,
+                    b: accumulator,
+                    c,
+                },
+                ArithOp::Sub => Op::Sub {
+                    a,
+                    b: accumulator,
+                    c,
+                },
+                ArithOp::Mul => Op::Mul {
+                    a,
+                    b: accumulator,
+                    c,
+                },
+                ArithOp::Div => Op::Div {
+                    a,
+                    b: accumulator,
+                    c,
+                },
+                ArithOp::Mod => Op::Mod {
+                    a,
+                    b: accumulator,
+                    c,
+                },
+                ArithOp::Pow => Op::Pow {
+                    a,
+                    b: accumulator,
+                    c,
+                },
             });
             accumulator = Rk(u16::from(a));
             let keep = temp.map_or(saved, |t| u32::from(t) + 1);
@@ -1769,23 +1865,23 @@ impl Compiler<'_> {
                 left,
                 right,
             ) => {
-                let (compare, swap, negate) = match op {
-                    BinOp::Eq => (CompareOp::Eq, false, false),
-                    BinOp::Ne => (CompareOp::Eq, false, true),
-                    BinOp::Lt => (CompareOp::Lt, false, false),
-                    BinOp::Le => (CompareOp::Le, false, false),
-                    BinOp::Gt => (CompareOp::Lt, true, false),
-                    _ => (CompareOp::Le, true, false),
+                let (kind, swap, negate) = match op {
+                    BinOp::Eq => (0u8, false, false),
+                    BinOp::Ne => (0, false, true),
+                    BinOp::Lt => (1, false, false),
+                    BinOp::Le => (2, false, false),
+                    BinOp::Gt => (1, true, false),
+                    _ => (2, true, false),
                 };
                 let b = self.expr_to_rk(left)?;
                 let c = self.expr_to_rk(right)?;
                 let (b, c) = if swap { (c, b) } else { (b, c) };
                 self.f().line = e.line;
-                self.emit(Op::Compare {
-                    op: compare,
-                    b,
-                    c,
-                    expect: when != negate,
+                let expect = when != negate;
+                self.emit(match kind {
+                    0 => Op::Eq { b, c, expect },
+                    1 => Op::Lt { b, c, expect },
+                    _ => Op::Le { b, c, expect },
                 });
                 vec![self.jump()]
             }
@@ -1856,11 +1952,7 @@ impl Compiler<'_> {
                     let saved = self.free();
                     let key = self.expr_to_rk(key)?;
                     let value = self.expr_to_rk(value)?;
-                    self.emit(Op::SetTable {
-                        table: reg,
-                        key,
-                        value,
-                    });
+                    self.emit_set_table(reg, key, value);
                     self.set_free(saved);
                 }
             }

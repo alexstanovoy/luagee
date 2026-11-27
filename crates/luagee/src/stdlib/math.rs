@@ -3,7 +3,7 @@
 
 use crate::MathMode;
 use crate::number::{self, det, math};
-use crate::value::Value;
+use crate::value::SlotVal;
 use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
@@ -118,44 +118,44 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
             ),
         ],
     )?;
-    vm.set_field(table, "pi", Value::Number(std::f64::consts::PI))?;
-    vm.set_field(table, "huge", Value::Number(f64::INFINITY))?;
+    vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;
+    vm.set_field(table, "huge", SlotVal::Number(f64::INFINITY))?;
     Ok(())
 }
 
 fn unary(vm: &mut Vm, args: Args, f: fn(f64) -> f64) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
-    vm.results(&[Value::Number(f(x))])
+    vm.results_slots(&[SlotVal::Number(f(x))])
 }
 
 fn atan2(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let y = vm.check_number(args, 0)?;
     let x = vm.check_number(args, 1)?;
-    vm.results(&[Value::Number(math::atan2(y, x))])
+    vm.results_slots(&[SlotVal::Number(math::atan2(y, x))])
 }
 
 fn atan2_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let y = vm.check_number(args, 0)?;
     let x = vm.check_number(args, 1)?;
-    vm.results(&[Value::Number(det::atan2(y, x))])
+    vm.results_slots(&[SlotVal::Number(det::atan2(y, x))])
 }
 
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.results(&[Value::Number(math::fmod(a, b))])
+    vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
 }
 
 fn pow(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.results(&[Value::Number(number::pow(a, b))])
+    vm.results_slots(&[SlotVal::Number(number::pow(a, b))])
 }
 
 fn pow_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.results(&[Value::Number(det::pow(a, b))])
+    vm.results_slots(&[SlotVal::Number(det::pow(a, b))])
 }
 
 fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -168,33 +168,36 @@ fn log_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn log_with(vm: &mut Vm, args: Args, ln: fn(f64) -> f64) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
-    let value = match vm.arg(args, 1) {
-        Value::Nil => ln(x),
+    let value = match vm.arg_slot(args, 1) {
+        SlotVal::Nil => ln(x),
         _ => {
             let base = vm.check_number(args, 1)?;
             number::div(ln(x), ln(base))
         }
     };
-    vm.results(&[Value::Number(value)])
+    vm.results_slots(&[SlotVal::Number(value)])
 }
 
 fn modf(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
     let (integer, fraction) = math::modf(x);
-    vm.results(&[Value::Number(integer), Value::Number(fraction)])
+    vm.results_slots(&[SlotVal::Number(integer), SlotVal::Number(fraction)])
 }
 
 fn frexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
     let (mantissa, exponent) = math::frexp(x);
-    vm.results(&[Value::Number(mantissa), Value::Number(f64::from(exponent))])
+    vm.results_slots(&[
+        SlotVal::Number(mantissa),
+        SlotVal::Number(f64::from(exponent)),
+    ])
 }
 
 fn ldexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let m = vm.check_number(args, 0)?;
     let e = vm.check_integer(args, 1)?;
     let e = i32::try_from(e.clamp(-100_000, 100_000)).expect("clamped into i32");
-    vm.results(&[Value::Number(math::ldexp(m, e))])
+    vm.results_slots(&[SlotVal::Number(math::ldexp(m, e))])
 }
 
 fn max(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -205,7 +208,7 @@ fn max(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             best = x;
         }
     }
-    vm.results(&[Value::Number(best)])
+    vm.results_slots(&[SlotVal::Number(best)])
 }
 
 fn min(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -216,7 +219,7 @@ fn min(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             best = x;
         }
     }
-    vm.results(&[Value::Number(best)])
+    vm.results_slots(&[SlotVal::Number(best)])
 }
 
 fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -239,7 +242,7 @@ fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
         _ => return Err(vm.error("wrong number of arguments")),
     };
-    vm.results(&[Value::Number(value)])
+    vm.results_slots(&[SlotVal::Number(value)])
 }
 
 fn randomseed(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

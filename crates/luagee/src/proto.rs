@@ -1,9 +1,9 @@
-//! Compiled functions: register bytecode, constants and line numbers.
+//! Compiled functions: compact 8-byte register bytecode, 16-byte constants, inline field caches, and line numbers.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::value::{StrId, Value};
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
 /// A register or a constant operand: below 256 a register, from 256 the constant `index - 256`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,14 +24,7 @@ pub(crate) enum ArithOp {
     Pow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CompareOp {
-    Eq,
-    Lt,
-    Le,
-}
-
-/// One instruction. `a` is the destination register unless said otherwise.
+/// One compact 8-byte instruction. `a` is the destination register unless said otherwise.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op {
     Move {
@@ -75,13 +68,25 @@ pub(crate) enum Op {
         upvalue: u8,
         b: u8,
     },
-    /// `R[a] = env[K[k]]`.
+    /// `R[a] = env[K[k]]` with polymorphic slot hint `cache`.
     GetGlobal {
+        a: u8,
+        k: u16,
+        cache: u16,
+    },
+    /// Fallback `GetGlobal` when `k` or `cache` exceeds `u16::MAX`.
+    GetGlobalLong {
         a: u8,
         k: u32,
     },
-    /// `env[K[k]] = R[b]`.
+    /// `env[K[k]] = R[b]` with polymorphic slot hint `cache`.
     SetGlobal {
+        b: u8,
+        k: u16,
+        cache: u16,
+    },
+    /// Fallback `SetGlobal` when `k` or `cache` exceeds `u16::MAX`.
+    SetGlobalLong {
         b: u8,
         k: u32,
     },
@@ -90,10 +95,24 @@ pub(crate) enum Op {
         table: u8,
         key: Rk,
     },
+    /// `R[a] = R[table][K[k]]` where `K[k]` is a string constant, with polymorphic slot hint `cache`.
+    GetField {
+        a: u8,
+        table: u8,
+        k: u16,
+        cache: u16,
+    },
     SetTable {
         table: u8,
         key: Rk,
         value: Rk,
+    },
+    /// `R[table][K[k]] = R[value]` where `K[k]` is a string constant, with polymorphic slot hint `cache`.
+    SetField {
+        table: u8,
+        value: u8,
+        k: u16,
+        cache: u16,
     },
     NewTable {
         a: u8,
@@ -106,8 +125,39 @@ pub(crate) enum Op {
         object: u8,
         key: Rk,
     },
-    Arith {
-        op: ArithOp,
+    /// `R[a + 1] = R[object]; R[a] = R[object][K[k]]` where `K[k]` is a string constant, with slot hint `cache`.
+    SelfField {
+        a: u8,
+        object: u8,
+        k: u16,
+        cache: u16,
+    },
+    Add {
+        a: u8,
+        b: Rk,
+        c: Rk,
+    },
+    Sub {
+        a: u8,
+        b: Rk,
+        c: Rk,
+    },
+    Mul {
+        a: u8,
+        b: Rk,
+        c: Rk,
+    },
+    Div {
+        a: u8,
+        b: Rk,
+        c: Rk,
+    },
+    Mod {
+        a: u8,
+        b: Rk,
+        c: Rk,
+    },
+    Pow {
         a: u8,
         b: Rk,
         c: Rk,
@@ -133,9 +183,20 @@ pub(crate) enum Op {
     Jump {
         offset: i32,
     },
-    /// The next instruction (a jump) runs exactly when `(b op c) == expect`.
-    Compare {
-        op: CompareOp,
+    /// The next instruction (a jump) runs exactly when `(b == c) == expect`.
+    Eq {
+        b: Rk,
+        c: Rk,
+        expect: bool,
+    },
+    /// The next instruction (a jump) runs exactly when `(b < c) == expect`.
+    Lt {
+        b: Rk,
+        c: Rk,
+        expect: bool,
+    },
+    /// The next instruction (a jump) runs exactly when `(b <= c) == expect`.
+    Le {
         b: Rk,
         c: Rk,
         expect: bool,
@@ -192,6 +253,9 @@ pub(crate) enum Op {
     },
 }
 
+const OP_BYTES: usize = 8;
+const _: () = assert!(std::mem::size_of::<Op>() == OP_BYTES);
+
 /// Where a new closure finds an upvalue: a cell in the creating function's register, or the creating function's own
 /// upvalue.
 #[derive(Clone, Copy, Debug)]
@@ -216,7 +280,9 @@ pub(crate) struct Proto {
     pub(crate) code: Vec<Op>,
     pub(crate) lines: Vec<u32>,
     /// Numbers, strings, booleans and nil.
-    pub(crate) constants: Vec<Value>,
+    pub(crate) constants: Vec<SlotVal>,
+    /// Per-site polymorphic table-entry slot hints for `GetGlobal`/`SetGlobal`/`GetField`/`SetField`/`SelfField`.
+    pub(crate) caches: Box<[Cell<u32>]>,
     pub(crate) protos: Vec<Rc<Proto>>,
     pub(crate) captures: Vec<Capture>,
     pub(crate) locals: Vec<LocalInfo>,
@@ -228,14 +294,14 @@ pub(crate) struct Proto {
     pub(crate) chunk: Rc<str>,
     /// The chunk's name as it was given (`@file`, `=name`, or the source itself): `debug.getinfo`'s `source`. The
     /// collector keeps it with the function.
-    pub(crate) source: StrId,
+    pub(crate) source: LocalHandle,
     pub(crate) line: u32,
     /// The collector's mark: the collection that last visited this function's constants.
     pub(crate) visited: Cell<u64>,
 }
 
 // Fixed across targets; includes the native Rust header and Rc's strong/weak counters.
-const PROTO_OVERHEAD: usize = 240;
+const PROTO_OVERHEAD: usize = 256;
 /// What an upvalue's name takes beyond its bytes: the box's pointer and length in the proto's list.
 const NAME_OVERHEAD: usize = 16;
 /// What a `LocalInfo` entry takes beyond its name's bytes.
@@ -245,12 +311,13 @@ const _: () =
 const _: () = assert!(std::mem::size_of::<LocalInfo>() <= LOCAL_OVERHEAD);
 
 impl Proto {
-    /// The bytes this function's code, debug metadata, and constants are counted as.
+    /// The bytes this function's code, debug metadata, caches, and constants are counted as.
     pub(crate) fn bytes(&self) -> usize {
         PROTO_OVERHEAD
-            + self.code.len() * 16
+            + self.code.len() * OP_BYTES
             + self.lines.len() * 4
-            + self.constants.len() * crate::value::VALUE_BYTES
+            + self.caches.len() * 4
+            + self.constants.len() * SLOT_BYTES
             + self.captures.len() * 2
             + self
                 .locals

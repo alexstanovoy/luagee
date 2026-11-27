@@ -4,35 +4,39 @@
 //! insertion order. Assigning `nil` leaves the entry in place (so `next` keeps working while a loop clears fields);
 //! the entries are compacted when the hash part grows.
 
+use std::cell::Cell;
+
 use crate::heap::KeyHasher;
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 use crate::{Limit, LuaError};
 
 pub(crate) type WriteBudget<'a> = dyn FnMut(u64, usize) -> Result<(), LuaError> + 'a;
-use crate::value::{TableId, VALUE_BYTES, Value};
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug)]
-struct Entry {
-    key: Value,
-    value: Value,
-    hash: u64,
+pub(crate) struct Entry {
+    pub(crate) key: SlotVal,
+    pub(crate) value: SlotVal,
+    pub(crate) hash: u64,
 }
 
-const ENTRY_BYTES: usize = 56;
+pub(crate) const ENTRY_BYTES: usize = 40;
 const _: () = assert!(std::mem::size_of::<Entry>() == ENTRY_BYTES);
 
 /// A table.
 #[derive(Debug, Default)]
 pub(crate) struct Table {
     /// The values of the keys 1..=len; a `nil` inside is a hole.
-    array: Vec<Value>,
+    array: Vec<SlotVal>,
     /// The other keys, in the order they arrived; a `nil` value is a removed key that keeps its place.
     entries: Vec<Entry>,
     /// Open addressing over `entries`: 0 is empty, else the entry's index + 1. A power of two, or empty.
     index: Vec<u32>,
-    pub(crate) metatable: Option<TableId>,
+    pub(crate) metatable: Option<LocalHandle>,
+    /// Hint for `next`/`pairs` cursor position in `entries` (purely a lookup speedup; never observable).
+    next_hint: Cell<u32>,
 }
 
 /// Why `next` found no entry to return.
@@ -55,6 +59,7 @@ impl Table {
             entries: Vec::with_capacity(entries),
             index: vec![0; index],
             metatable: None,
+            next_hint: Cell::new(0),
         }
     }
 
@@ -62,7 +67,7 @@ impl Table {
     pub(crate) fn planned_bytes(array: usize, hash: usize) -> Option<usize> {
         let (entries, index) = Self::hash_capacity(hash)?;
         crate::heap::TABLE_SIZE
-            .checked_add(array.checked_mul(VALUE_BYTES)?)?
+            .checked_add(array.checked_mul(SLOT_BYTES)?)?
             .checked_add(entries.checked_mul(ENTRY_BYTES)?)?
             .checked_add(index.checked_mul(4)?)
     }
@@ -80,20 +85,37 @@ impl Table {
     /// The bytes this table holds, as the interpreter counts them.
     pub(crate) fn bytes(&self) -> usize {
         crate::heap::TABLE_SIZE
-            + self.array.capacity() * VALUE_BYTES
+            + self.array.capacity() * SLOT_BYTES
             + self.entries.capacity() * ENTRY_BYTES
             + self.index.capacity() * 4
     }
 
-    fn array_slot(&self, key: Value) -> Option<usize> {
-        let Value::Number(n) = key else { return None };
-        let i = crate::number::to_integer(n)?;
-        (1..=self.array.len() as i64 + 1)
-            .contains(&i)
-            .then(|| i as usize - 1)
+    #[inline(always)]
+    pub(crate) fn entries_get(&self, slot: usize) -> Option<&Entry> {
+        self.entries.get(slot)
     }
 
-    fn find(&self, key: Value, hash: u64) -> Option<usize> {
+    #[inline(always)]
+    pub(crate) fn entries_get_mut(&mut self, slot: usize) -> Option<&mut Entry> {
+        self.entries.get_mut(slot)
+    }
+
+    #[inline(always)]
+    pub(crate) fn array_mut(&mut self) -> &mut [SlotVal] {
+        &mut self.array
+    }
+
+    #[inline]
+    fn array_slot(&self, key: SlotVal) -> Option<usize> {
+        let SlotVal::Number(n) = key else {
+            return None;
+        };
+        let i = crate::number::to_array_index(n)?;
+        (i <= self.array.len()).then_some(i)
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, key: SlotVal, hash: u64) -> Option<usize> {
         if self.index.is_empty() {
             return None;
         }
@@ -104,9 +126,10 @@ impl Table {
             if entry == 0 {
                 return None;
             }
-            let found = &self.entries[entry as usize - 1];
+            let idx = entry as usize - 1;
+            let found = &self.entries[idx];
             if found.hash == hash && found.key == key {
-                return Some(entry as usize - 1);
+                return Some(idx);
             }
             slot = (slot + 1) & mask;
         }
@@ -114,83 +137,95 @@ impl Table {
 
     /// The value at `key` (whose hash is `hash`), without metamethods.
     #[inline]
-    pub(crate) fn get(&self, key: Value, hash: u64) -> Value {
+    pub(crate) fn get(&self, key: SlotVal, hash: u64) -> SlotVal {
         if let Some(i) = self.array_slot(key) {
             if i < self.array.len() {
                 return self.array[i];
             }
         }
         self.find(key, hash)
-            .map_or(Value::Nil, |e| self.entries[e].value)
+            .map_or(SlotVal::Nil, |e| self.entries[e].value)
+    }
+
+    /// Fast lookup for a string key (never in the array part), returning `(value, entry_slot)`.
+    #[inline]
+    pub(crate) fn get_string_with_slot(&self, key: SlotVal, hash: u64) -> (SlotVal, Option<usize>) {
+        match self.find(key, hash) {
+            Some(e) => (self.entries[e].value, Some(e)),
+            None => (SlotVal::Nil, None),
+        }
     }
 
     /// The value at the integer key `i`, without metamethods.
     #[inline]
-    pub(crate) fn get_int(&self, i: i64, hasher: &KeyHasher) -> Value {
+    pub(crate) fn get_int(&self, i: i64, hasher: &KeyHasher) -> SlotVal {
         if i >= 1 && (i as u64) <= self.array.len() as u64 {
             return self.array[i as usize - 1];
         }
-        let key = Value::Number(i as f64);
+        let key = SlotVal::Number(i as f64);
         self.find(key, hasher.number(i as f64))
-            .map_or(Value::Nil, |e| self.entries[e].value)
+            .map_or(SlotVal::Nil, |e| self.entries[e].value)
     }
 
     /// Writes a value, funding copying, migration, rehashing and allocation before structural changes.
+    /// Returns `Some(slot)` when written into `entries[slot]`.
     pub(crate) fn set(
         &mut self,
-        key: Value,
+        key: SlotVal,
         hash: impl FnOnce() -> u64,
-        value: Value,
+        value: SlotVal,
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
-    ) -> Result<(), LuaError> {
+    ) -> Result<Option<usize>, LuaError> {
         if let Some(i) = self.array_slot(key) {
             if i < self.array.len() {
                 self.array[i] = value;
-                return Ok(());
+                return Ok(None);
             }
-            if value == Value::Nil {
+            if value == SlotVal::Nil {
                 debug_assert!(
                     self.find(key, hash())
-                        .is_none_or(|entry| self.entries[entry].value == Value::Nil),
+                        .is_none_or(|entry| self.entries[entry].value == SlotVal::Nil),
                     "the next array key has no live hash entry"
                 );
-                return Ok(());
+                return Ok(None);
             }
-            return self.append(value, hasher, budget);
+            self.append(value, hasher, budget)?;
+            return Ok(None);
         }
         let hash = hash();
         if let Some(e) = self.find(key, hash) {
             self.entries[e].value = value;
-            return Ok(());
+            return Ok(Some(e));
         }
-        if value == Value::Nil {
-            return Ok(());
+        if value == SlotVal::Nil {
+            return Ok(None);
         }
         if self.entries.len().saturating_add(1).saturating_mul(2) > self.index.len() {
             self.rehash(budget)?;
         }
         self.reserve_entry(budget)?;
-        let key = if key == Value::Number(0.0) {
-            Value::Number(0.0)
+        let key = if key == SlotVal::Number(0.0) {
+            SlotVal::Number(0.0)
         } else {
             key
         };
+        let slot = self.entries.len();
         self.entries.push(Entry { key, value, hash });
-        self.place(self.entries.len() - 1);
-        Ok(())
+        self.place(slot);
+        Ok(Some(slot))
     }
 
     /// Rollback of an existing entry cannot allocate, migrate or rebuild, and must work with exhausted fuel.
-    pub(crate) fn clear_existing(&mut self, key: Value, hash: u64) {
+    pub(crate) fn clear_existing(&mut self, key: SlotVal, hash: u64) {
         if let Some(index) = self.array_slot(key) {
             if index < self.array.len() {
-                self.array[index] = Value::Nil;
+                self.array[index] = SlotVal::Nil;
                 return;
             }
         }
         if let Some(index) = self.find(key, hash) {
-            self.entries[index].value = Value::Nil;
+            self.entries[index].value = SlotVal::Nil;
         }
     }
 
@@ -225,7 +260,7 @@ impl Table {
             .ok_or(LuaError::Limit(Limit::Memory))?;
         let capacity = doubled.max(rounded).max(4);
         let bytes = (capacity - self.array.capacity())
-            .checked_mul(VALUE_BYTES)
+            .checked_mul(SLOT_BYTES)
             .ok_or(LuaError::Limit(Limit::Memory))?;
         budget(1 + self.array.len() as u64 / 8, bytes)?;
         self.array.reserve_exact(capacity - self.array.len());
@@ -251,8 +286,8 @@ impl Table {
                 .and_then(|n| n.checked_add(count))
                 .ok_or(LuaError::Limit(Limit::Memory))?;
             crate::work::visit(crate::work::Work::Steps, 1);
-            match self.find(Value::Number(next as f64), hasher.number(next as f64)) {
-                Some(e) if self.entries[e].value != Value::Nil => {}
+            match self.find(SlotVal::Number(next as f64), hasher.number(next as f64)) {
+                Some(e) if self.entries[e].value != SlotVal::Nil => {}
                 _ => return Ok(count),
             }
         }
@@ -261,7 +296,7 @@ impl Table {
 
     fn append(
         &mut self,
-        value: Value,
+        value: SlotVal,
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
     ) -> Result<(), LuaError> {
@@ -280,10 +315,10 @@ impl Table {
             crate::work::visit(crate::work::Work::Steps, 1);
             let next = (self.array.len() + 1) as f64;
             let entry = self
-                .find(Value::Number(next), hasher.number(next))
+                .find(SlotVal::Number(next), hasher.number(next))
                 .expect("a planned live migration");
             self.array.push(self.entries[entry].value);
-            self.entries[entry].value = Value::Nil;
+            self.entries[entry].value = SlotVal::Nil;
         }
         Ok(())
     }
@@ -293,7 +328,7 @@ impl Table {
         let live = self
             .entries
             .iter()
-            .filter(|e| e.value != Value::Nil)
+            .filter(|e| e.value != SlotVal::Nil)
             .count();
         let size = live
             .checked_add(1)
@@ -315,7 +350,7 @@ impl Table {
         if growth > 0 {
             self.index.reserve_exact(size - self.index.len());
         }
-        self.entries.retain(|e| e.value != Value::Nil);
+        self.entries.retain(|e| e.value != SlotVal::Nil);
         self.index.clear();
         self.index.resize(size, 0);
         for e in 0..self.entries.len() {
@@ -336,13 +371,13 @@ impl Table {
     /// The length operator: a border (a non-nil `t[n]` with a nil `t[n + 1]`, or 0), found the same way every time.
     pub(crate) fn border(&self) -> usize {
         let n = self.array.len();
-        if n == 0 || self.array[n - 1] != Value::Nil {
+        if n == 0 || self.array[n - 1] != SlotVal::Nil {
             return n;
         }
         let (mut low, mut high) = (0, n);
         while high - low > 1 {
             let middle = (low + high) / 2;
-            if self.array[middle - 1] == Value::Nil {
+            if self.array[middle - 1] == SlotVal::Nil {
                 high = middle;
             } else {
                 low = middle;
@@ -355,16 +390,20 @@ impl Table {
     /// work the caller pays for), stepping over no more than `limit`.
     pub(crate) fn next(
         &self,
-        key: Value,
-        hash: u64,
+        key: SlotVal,
+        hash: impl FnOnce() -> u64,
         limit: usize,
-    ) -> Result<(Option<(Value, Value)>, usize), NextError> {
+    ) -> Result<(Option<(SlotVal, SlotVal)>, usize), NextError> {
         let start = match key {
-            Value::Nil => 0,
+            SlotVal::Nil => 0,
             _ => match self.array_slot(key) {
                 Some(i) if i < self.array.len() => i + 1,
                 _ => {
-                    let entry = self.find(key, hash).ok_or(NextError::InvalidKey)?;
+                    let hint = self.next_hint.get() as usize;
+                    let entry = match self.entries.get(hint) {
+                        Some(e) if e.key == key => hint,
+                        _ => self.find(key, hash()).ok_or(NextError::InvalidKey)?,
+                    };
                     self.array.len() + entry + 1
                 }
             },
@@ -376,18 +415,18 @@ impl Table {
             .min(self.slots());
         let split = self.array.len();
         let array = &self.array[start.min(split)..end.min(split)];
-        if let Some(offset) = array.iter().position(|value| !matches!(value, Value::Nil)) {
+        if let Some(offset) = array.iter().position(|value| !value.is_nil()) {
             crate::work::visit(crate::work::Work::Steps, offset);
-            let key = Value::Number((start + offset + 1) as f64);
+            let key = SlotVal::Number((start + offset + 1) as f64);
             return Ok((Some((key, array[offset])), offset));
         }
-        let entries = &self.entries[start.saturating_sub(split)..end.saturating_sub(split)];
-        if let Some(offset) = entries
-            .iter()
-            .position(|entry| !matches!(entry.value, Value::Nil))
-        {
+        let entry_start = start.saturating_sub(split);
+        let entries = &self.entries[entry_start..end.saturating_sub(split)];
+        if let Some(offset) = entries.iter().position(|entry| !entry.value.is_nil()) {
             let skipped = array.len() + offset;
             crate::work::visit(crate::work::Work::Steps, skipped);
+            let entry_idx = entry_start + offset;
+            self.next_hint.set(entry_idx as u32);
             let entry = &entries[offset];
             return Ok((Some((entry.key, entry.value)), skipped));
         }
@@ -402,9 +441,9 @@ impl Table {
     /// Removes every key, keeping the storage (`table.clear`): as assigning nil to each, so a `next` loop over the
     /// table goes on.
     pub(crate) fn clear(&mut self) {
-        self.array.fill(Value::Nil);
+        self.array.fill(SlotVal::Nil);
         for entry in &mut self.entries {
-            entry.value = Value::Nil;
+            entry.value = SlotVal::Nil;
         }
     }
 
@@ -414,7 +453,7 @@ impl Table {
     }
 
     /// The array part's values, for `unpack`, `concat` and the collector.
-    pub(crate) fn array(&self) -> &[Value] {
+    pub(crate) fn array(&self) -> &[SlotVal] {
         &self.array
     }
 
@@ -423,7 +462,7 @@ impl Table {
     #[cfg(test)]
     pub(crate) fn shift_array(&mut self, gap: usize) {
         self.array
-            .splice(0..0, std::iter::repeat_n(Value::Nil, gap));
+            .splice(0..0, std::iter::repeat_n(SlotVal::Nil, gap));
     }
 
     /// How many hash entries the table holds, removed ones too: the collector's walk over them.
@@ -432,7 +471,7 @@ impl Table {
     }
 
     /// A hash entry's key and value (nil for a removed key), for the collector.
-    pub(crate) fn entry(&self, index: usize) -> (Value, Value) {
+    pub(crate) fn entry(&self, index: usize) -> (SlotVal, SlotVal) {
         let entry = &self.entries[index];
         (entry.key, entry.value)
     }
@@ -448,7 +487,7 @@ impl Table {
             }
             visited += 1;
             crate::work::visit(crate::work::Work::Slots, 1);
-            if *value != Value::Nil {
+            if !value.is_nil() {
                 most = (i + 1) as f64;
                 break;
             }
@@ -459,8 +498,8 @@ impl Table {
             }
             visited += 1;
             crate::work::visit(crate::work::Work::Slots, 1);
-            if e.value != Value::Nil {
-                if let Value::Number(n) = e.key {
+            if !e.value.is_nil() {
+                if let SlotVal::Number(n) = e.key {
                     if n > most {
                         most = n;
                     }

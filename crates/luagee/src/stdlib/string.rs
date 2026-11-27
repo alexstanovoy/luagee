@@ -7,7 +7,7 @@ use super::base::MAX_RESULTS;
 use super::pattern::{Capture, Matcher, PatternError, is_plain};
 use crate::heap::Function;
 use crate::number;
-use crate::value::{StrId, Value};
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
@@ -30,7 +30,11 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ],
     )?;
     let meta = vm.allocate_table(0, 1)?;
-    vm.raw_set_checked(meta, Value::String(vm.names.index), Value::Table(string))?;
+    vm.raw_set_checked(
+        meta,
+        SlotVal::String(vm.names.index),
+        SlotVal::Table(string),
+    )?;
     vm.string_meta = Some(meta);
     Ok(())
 }
@@ -44,8 +48,8 @@ fn position(i: i64, length: usize) -> i64 {
     }
 }
 
-fn bytes_of(vm: &mut Vm, args: Args, i: usize) -> Result<(StrId, Rc<[u8]>), LuaError> {
-    let s = vm.check_string(args, i)?;
+fn bytes_of(vm: &mut Vm, args: Args, i: usize) -> Result<(LocalHandle, Rc<[u8]>), LuaError> {
+    let s = vm.check_string_local(args, i)?;
     Ok((s, vm.heap.string_rc(s)))
 }
 
@@ -62,9 +66,9 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if args.count == 0 {
         return Err(vm.arg_error(args, 0, "string expected, got nil"));
     }
-    let s = vm.check_string(args, 0)?;
+    let s = vm.check_string_local(args, 0)?;
     let length = vm.heap.string(s).len();
-    vm.results(&[Value::Number(length as f64)])
+    vm.results_slots(&[SlotVal::Number(length as f64)])
 }
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -103,7 +107,7 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, s) = bytes_of(vm, args, 0)?;
     let count = vm.check_integer(args, 1)?;
     // Shared, not copied: a count below 2 never uses the separator.
-    let separator: Rc<[u8]> = match vm.opt_string(args, 2)? {
+    let separator: Rc<[u8]> = match vm.opt_string_local(args, 2)? {
         Some(sep) => vm.heap.string_rc(sep),
         None => Rc::from(&[][..]),
     };
@@ -131,8 +135,8 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, s) = bytes_of(vm, args, 0)?;
     let first = position(vm.opt_integer(args, 1, 1)?, s.len());
-    let end = match vm.arg(args, 2) {
-        Value::Nil => first,
+    let end = match vm.arg_slot(args, 2) {
+        SlotVal::Nil => first,
         _ => position(vm.check_integer(args, 2)?, s.len()),
     }
     .min(s.len() as i64);
@@ -146,7 +150,7 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     vm.charge_fuel(count as u64)?;
     for &b in &s[start as usize - 1..end as usize] {
-        vm.push(Value::Number(f64::from(b)))?;
+        vm.push(SlotVal::Number(f64::from(b)))?;
     }
     Ok(count)
 }
@@ -209,16 +213,16 @@ fn capture_value(
     i: usize,
     start: usize,
     end: usize,
-) -> Result<Value, LuaError> {
+) -> Result<SlotVal, LuaError> {
     if i >= captures.len() {
         if i == 0 {
-            return vm.new_string(&source[start..end]);
+            return vm.new_string_slot(&source[start..end]);
         }
         return Err(vm.error("invalid capture index"));
     }
     match captures[i] {
-        Capture::Span(s, l) => vm.new_string(&source[s..s + l]),
-        Capture::Position(p) => Ok(Value::Number((p + 1) as f64)),
+        Capture::Span(s, l) => vm.new_string_slot(&source[s..s + l]),
+        Capture::Position(p) => Ok(SlotVal::Number((p + 1) as f64)),
         Capture::Unfinished(_) => Err(vm.error("unfinished capture")),
     }
 }
@@ -259,7 +263,7 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
     // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
     let init = (position(vm.opt_integer(args, 2, 1)?, source.len()).max(1) - 1)
         .min(source.len() as i64) as usize;
-    let plain = vm.arg(args, 3).is_truthy();
+    let plain = vm.arg_slot(args, 3).is_truthy();
     if find && !plain {
         // Whether the pattern is plain is a scan of it: paid first.
         vm.charge_fuel(pattern.len() as u64 / 16)?;
@@ -268,11 +272,11 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
         vm.charge_fuel((source.len().saturating_sub(init) + pattern.len()) as u64 / 16)?;
         let found = search(&source[init..], &pattern);
         return match found {
-            Some(at) => vm.results(&[
-                Value::Number((init + at + 1) as f64),
-                Value::Number((init + at + pattern.len()) as f64),
+            Some(at) => vm.results_slots(&[
+                SlotVal::Number((init + at + 1) as f64),
+                SlotVal::Number((init + at + pattern.len()) as f64),
             ]),
-            None => vm.results(&[Value::Nil]),
+            None => vm.results_slots(&[SlotVal::Nil]),
         };
     }
     let anchored = pattern.first() == Some(&b'^');
@@ -295,14 +299,14 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
     let check = m.check_captures();
     match outcome {
         Err(e) => Err(pattern_error(vm, e)),
-        Ok(None) => vm.results(&[Value::Nil]),
+        Ok(None) => vm.results_slots(&[SlotVal::Nil]),
         Ok(Some((start, end))) => {
             if let Err(e) = check {
                 return Err(pattern_error(vm, e));
             }
             if find {
-                vm.push(Value::Number((start + 1) as f64))?;
-                vm.push(Value::Number(end as f64))?;
+                vm.push(SlotVal::Number((start + 1) as f64))?;
+                vm.push(SlotVal::Number(end as f64))?;
                 Ok(2 + push_captures(vm, &source, &captures, start, end, false)?)
             } else {
                 push_captures(vm, &source, &captures, start, end, true)
@@ -320,13 +324,13 @@ fn match_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let Value::String(source) = vm.native_upvalue(args, 0) else {
+    let SlotVal::String(source) = vm.native_upvalue(args, 0) else {
         unreachable!("gmatch keeps its string")
     };
-    let Value::String(pattern) = vm.native_upvalue(args, 1) else {
+    let SlotVal::String(pattern) = vm.native_upvalue(args, 1) else {
         unreachable!("gmatch keeps its pattern")
     };
-    let Value::Number(at) = vm.native_upvalue(args, 2) else {
+    let SlotVal::Number(at) = vm.native_upvalue(args, 2) else {
         unreachable!("gmatch keeps its position")
     };
     let source = vm.heap.string_rc(source);
@@ -348,20 +352,20 @@ fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     match outcome {
         Err(e) => Err(pattern_error(vm, e)),
         Ok(None) => {
-            set_upvalue(vm, args, 2, Value::Number((source.len() + 1) as f64));
+            set_upvalue(vm, args, 2, SlotVal::Number((source.len() + 1) as f64));
             Ok(0)
         }
         Ok(Some((start, end))) => {
             let next = if end == start { end + 1 } else { end };
-            set_upvalue(vm, args, 2, Value::Number(next as f64));
+            set_upvalue(vm, args, 2, SlotVal::Number(next as f64));
             push_captures(vm, &source, &captures, start, end, true)
         }
     }
 }
 
-fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: Value) {
-    if let Value::Function(f) = vm.stack[args.base - 1] {
-        if let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f.0) {
+fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: SlotVal) {
+    if let SlotVal::Function(f) = vm.stack[args.base - 1] {
+        if let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f) {
             upvalues[i] = value;
             vm.heap.barrier(value);
         }
@@ -369,31 +373,31 @@ fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: Value) {
 }
 
 fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let source = vm.check_string(args, 0)?;
-    let pattern = vm.check_string(args, 1)?;
+    let source = vm.check_string_local(args, 0)?;
+    let pattern = vm.check_string_local(args, 1)?;
     let step = vm.native(
         "gmatch_aux",
         gmatch_step,
         vec![
-            Value::String(source),
-            Value::String(pattern),
-            Value::Number(0.0),
+            SlotVal::String(source),
+            SlotVal::String(pattern),
+            SlotVal::Number(0.0),
         ],
     )?;
-    vm.results(&[step])
+    vm.results_slots(&[step])
 }
 
 fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, source) = bytes_of(vm, args, 0)?;
     let (_, pattern) = bytes_of(vm, args, 1)?;
-    let replacement = vm.arg(args, 2);
+    let replacement = vm.arg_slot(args, 2);
     let replacement = match replacement {
-        Value::Number(_) => Value::String(vm.check_string(args, 2)?),
-        Value::String(_) | Value::Table(_) | Value::Function(_) => replacement,
+        SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
+        SlotVal::String(_) | SlotVal::Table(_) | SlotVal::Function(_) => replacement,
         _ => return Err(vm.arg_error(args, 2, "string/function/table expected")),
     };
-    let max = match vm.arg(args, 3) {
-        Value::Nil => i64::MAX,
+    let max = match vm.arg_slot(args, 3) {
+        SlotVal::Nil => i64::MAX,
         _ => vm.check_integer(args, 3)?,
     };
     let anchored = pattern.first() == Some(&b'^');
@@ -431,8 +435,8 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
     }
     out.extend(&mut vm, &source[s.min(source.len())..])?;
-    let result = vm.new_string(out.as_slice())?;
-    vm.results(&[result, Value::Number(count as f64)])
+    let result = vm.new_string_slot(out.as_slice())?;
+    vm.results_slots(&[result, SlotVal::Number(count as f64)])
 }
 
 fn add_value(
@@ -442,10 +446,10 @@ fn add_value(
     captures: &[Capture],
     start: usize,
     end: usize,
-    replacement: Value,
+    replacement: SlotVal,
 ) -> Result<(), LuaError> {
     let value = match replacement {
-        Value::String(r) => {
+        SlotVal::String(r) => {
             let r = vm.heap.string_rc(r);
             let mut i = 0;
             while i < r.len() {
@@ -461,7 +465,7 @@ fn add_value(
                 if d.is_ascii_digit() {
                     let index = usize::from(d - b'0');
                     let value = if index == 0 {
-                        vm.new_string(&source[start..end])?
+                        vm.new_string_slot(&source[start..end])?
                     } else {
                         capture_value(vm, source, captures, index - 1, start, end)?
                     };
@@ -472,9 +476,9 @@ fn add_value(
             }
             return Ok(());
         }
-        Value::Table(t) => {
+        SlotVal::Table(t) => {
             let key = capture_value(vm, source, captures, 0, start, end)?;
-            vm.index(Value::Table(t), key)?
+            vm.index(SlotVal::Table(t), key)?
         }
         _ => {
             let count = if captures.is_empty() {
@@ -490,8 +494,8 @@ fn add_value(
         }
     };
     match value {
-        Value::Nil | Value::Boolean(false) => out.extend(vm, &source[start..end])?,
-        Value::String(_) | Value::Number(_) => append_buf(vm, out, value)?,
+        SlotVal::Nil | SlotVal::Boolean(false) => out.extend(vm, &source[start..end])?,
+        SlotVal::String(_) | SlotVal::Number(_) => append_buf(vm, out, value)?,
         other => {
             return Err(vm.error(format!(
                 "invalid replacement value (a {})",
@@ -502,13 +506,13 @@ fn add_value(
     Ok(())
 }
 
-fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: Value) -> Result<(), LuaError> {
+fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: SlotVal) -> Result<(), LuaError> {
     match value {
-        Value::String(s) => {
+        SlotVal::String(s) => {
             let piece = vm.heap.string_rc(s);
             out.extend(vm, &piece)
         }
-        Value::Number(n) => out.extend(vm, number::format(n).as_bytes()),
+        SlotVal::Number(n) => out.extend(vm, number::format(n).as_bytes()),
         _ => Ok(()),
     }
 }
@@ -615,19 +619,19 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let n = vm.check_number(args, argument)?;
                 format_hex_float(n, conversion == b'A', &spec)
             }
-            b'p' => vm.check_any(args, argument)?.pointer_identity(),
+            b'p' => vm.check_any_slot(args, argument)?.pointer_identity(),
             b'q' => {
-                let value = vm.check_any(args, argument)?;
+                let value = vm.check_any_slot(args, argument)?;
                 quote(vm, value, &mut out)?;
                 argument += 1;
                 continue;
             }
             b's' => {
-                let value = vm.check_any(args, argument)?;
+                let value = vm.check_any_slot(args, argument)?;
                 let shown = format_value(vm, value)?;
                 let piece: Rc<[u8]> = match shown {
-                    Value::String(s) => vm.heap.string_rc(s),
-                    Value::Number(n) => number::format(n).into_bytes().into(),
+                    SlotVal::String(s) => vm.heap.string_rc(s),
+                    SlotVal::Number(n) => number::format(n).into_bytes().into(),
                     _ => return Err(vm.arg_type_error(args, argument, "string")),
                 };
                 let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
@@ -656,7 +660,7 @@ fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 /// LuaJIT formats strings directly; other values get one `__tostring` call then default rendering.
-fn format_value(vm: &mut Vm, value: Value) -> Result<Value, LuaError> {
+fn format_value(vm: &mut Vm, value: SlotVal) -> Result<SlotVal, LuaError> {
     let shown = vm.display_value(value)?;
     vm.display_raw_value(shown)
 }
@@ -876,9 +880,9 @@ fn strip_zeros(text: &str) -> String {
 }
 
 /// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.
-fn quote(vm: &mut Vm, value: Value, out: &mut VmBuf) -> Result<(), LuaError> {
+fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     let shown = format_value(vm, value)?;
-    let Value::String(id) = shown else {
+    let SlotVal::String(id) = shown else {
         return Err(vm.error("string expected"));
     };
     let bytes = vm.heap.string_rc(id);

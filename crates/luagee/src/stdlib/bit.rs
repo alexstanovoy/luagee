@@ -1,7 +1,7 @@
 //! LuaJIT's `bit` library: 32-bit operations on the doubles' integer values.
 
 use crate::number::to_bit;
-use crate::value::Value;
+use crate::value::SlotVal;
 use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
@@ -38,7 +38,7 @@ fn bits(vm: &mut Vm, args: Args, i: usize) -> Result<i32, LuaError> {
 }
 
 fn result(vm: &mut Vm, x: i32) -> Result<usize, LuaError> {
-    vm.results(&[Value::Number(f64::from(x))])
+    vm.results_slots(&[SlotVal::Number(f64::from(x))])
 }
 
 fn tobit(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -73,8 +73,8 @@ fn shift(vm: &mut Vm, args: Args, op: fn(i32, u32) -> i32) -> Result<usize, LuaE
 
 fn tohex(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = bits(vm, args, 0)? as u32;
-    let n = match vm.arg(args, 1) {
-        Value::Nil => 8,
+    let n = match vm.arg_slot(args, 1) {
+        SlotVal::Nil => 8,
         _ => bits(vm, args, 1)?,
     };
     let (upper, digits) = if n < 0 {

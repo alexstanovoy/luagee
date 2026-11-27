@@ -1,8 +1,49 @@
 //! What a Lua value is: a number, a boolean, nil, or a handle to an object on the interpreter's heap.
+//!
+//! Public host handles ([`Value`], [`StrId`], [`TableId`], ...) carry an `owner: u64` identity so cross-interpreter
+//! handles are rejected at the API boundary. Inside the VM, registers, constants, cells and table slots use the
+//! compact 16-byte [`SlotVal`] and 8-byte [`LocalHandle`] without redundant owner tags.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
+
+/// Internal 8-byte object handle (generation in high 32 bits, arena slot index in low 32 bits).
+/// Generations start at 1, so the packed `u64` is always nonzero and `Option<LocalHandle>` is 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct LocalHandle(pub(crate) NonZeroU64);
+
+impl LocalHandle {
+    #[inline(always)]
+    pub(crate) fn new(generation: u32, index: u32) -> Self {
+        let packed = (u64::from(generation) << 32) | u64::from(index);
+        Self(NonZeroU64::new(packed).expect("generation is nonzero"))
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw(self) -> u64 {
+        self.0.get()
+    }
+
+    #[inline(always)]
+    pub(crate) fn index(self) -> u32 {
+        self.0.get() as u32
+    }
+
+    #[inline(always)]
+    pub(crate) fn generation(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_owner(self, owner: u64) -> Handle {
+        Handle {
+            local: self.0.get(),
+            owner,
+        }
+    }
+}
 
 /// Interpreter ownership is host-only metadata; scripts hash and display only local slot indexes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -12,14 +53,24 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
+    #[inline(always)]
     pub(crate) fn index(self) -> u32 {
         self.local as u32
     }
+
+    #[inline(always)]
     pub(crate) fn generation(self) -> u32 {
         (self.local >> 32) as u32
     }
+
+    #[inline(always)]
+    pub(crate) fn to_local(self) -> LocalHandle {
+        LocalHandle(NonZeroU64::new(self.local).expect("validated handle has nonzero generation"))
+    }
 }
 
+pub(crate) const LOCAL_HANDLE_BYTES: usize = 8;
+pub(crate) const SLOT_BYTES: usize = 16;
 pub(crate) const HANDLE_BYTES: usize = 16;
 pub(crate) const VALUE_BYTES: usize = 24;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -38,6 +89,102 @@ fn owner_from(counter: &AtomicU64) -> Result<u64, Error> {
             message: "interpreter identity space exhausted".to_owned(),
             traceback: Vec::new(),
         })
+}
+
+/// Compact 16-byte internal VM value used in registers, stacks, constants, cells, and table slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C, u64)]
+pub(crate) enum SlotVal {
+    #[default]
+    Nil,
+    Boolean(bool),
+    Number(f64),
+    String(LocalHandle),
+    Table(LocalHandle),
+    Function(LocalHandle),
+    Userdata(LocalHandle),
+    Thread(LocalHandle),
+    Cell(LocalHandle),
+}
+
+impl SlotVal {
+    #[inline(always)]
+    pub(crate) fn is_nil(self) -> bool {
+        matches!(self, SlotVal::Nil)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_truthy(self) -> bool {
+        !matches!(self, SlotVal::Nil | SlotVal::Boolean(false))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_gc_object(self) -> bool {
+        !matches!(
+            self,
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_)
+        )
+    }
+
+    #[inline]
+    pub(crate) fn type_name(self) -> &'static str {
+        match self {
+            SlotVal::Nil => "nil",
+            SlotVal::Boolean(_) => "boolean",
+            SlotVal::Number(_) => "number",
+            SlotVal::String(_) => "string",
+            SlotVal::Table(_) => "table",
+            SlotVal::Function(_) => "function",
+            SlotVal::Userdata(_) => "userdata",
+            SlotVal::Thread(_) => "thread",
+            SlotVal::Cell(_) => "cell",
+        }
+    }
+
+    pub(crate) fn pointer_identity(self) -> String {
+        let (tag, handle) = match self {
+            SlotVal::String(id) => (1, id),
+            SlotVal::Table(id) => (2, id),
+            SlotVal::Function(id) => (3, id),
+            SlotVal::Userdata(id) => (4, id),
+            SlotVal::Thread(id) => (5, id),
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::Cell(_) => {
+                return "NULL".to_owned();
+            }
+        };
+        format!("0x{tag:x}{:016x}", handle.raw())
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_value(self, owner: u64) -> Value {
+        match self {
+            SlotVal::Nil => Value::Nil,
+            SlotVal::Boolean(b) => Value::Boolean(b),
+            SlotVal::Number(n) => Value::Number(n),
+            SlotVal::String(id) => Value::String(StrId(id.with_owner(owner))),
+            SlotVal::Table(id) => Value::Table(TableId(id.with_owner(owner))),
+            SlotVal::Function(id) => Value::Function(FuncId(id.with_owner(owner))),
+            SlotVal::Userdata(id) => Value::Userdata(UserdataId(id.with_owner(owner))),
+            SlotVal::Thread(id) => Value::Thread(ThreadId(id.with_owner(owner))),
+            SlotVal::Cell(id) => Value::Cell(CellId(id.with_owner(owner))),
+        }
+    }
+
+    /// Converts a host [`Value`] whose handles were already validated for this interpreter.
+    #[inline(always)]
+    pub(crate) fn from_validated(value: Value) -> SlotVal {
+        match value {
+            Value::Nil => SlotVal::Nil,
+            Value::Boolean(b) => SlotVal::Boolean(b),
+            Value::Number(n) => SlotVal::Number(n),
+            Value::String(id) => SlotVal::String(id.0.to_local()),
+            Value::Table(id) => SlotVal::Table(id.0.to_local()),
+            Value::Function(id) => SlotVal::Function(id.0.to_local()),
+            Value::Userdata(id) => SlotVal::Userdata(id.0.to_local()),
+            Value::Thread(id) => SlotVal::Thread(id.0.to_local()),
+            Value::Cell(id) => SlotVal::Cell(id.0.to_local()),
+        }
+    }
 }
 
 /// A string on the heap. Strings are interned: two strings are equal exactly when their handles are.
@@ -93,21 +240,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// A type-tagged local handle, including its generation, shared by `%p` and default object rendering.
-    pub(crate) fn pointer_identity(self) -> String {
-        let (tag, handle) = match self {
-            Value::String(id) => (1, id.0),
-            Value::Table(id) => (2, id.0),
-            Value::Function(id) => (3, id.0),
-            Value::Userdata(id) => (4, id.0),
-            Value::Thread(id) => (5, id.0),
-            Value::Nil | Value::Boolean(_) | Value::Number(_) => return "NULL".to_owned(),
-            // Captured cells exist only in internal registers, never as Lua objects.
-            Value::Cell(_) => return "NULL".to_owned(),
-        };
-        format!("0x{tag:x}{:016x}", handle.local)
-    }
-
     /// Lua's truth: everything but `nil` and `false`.
     #[must_use]
     #[inline]
@@ -132,6 +264,9 @@ impl Value {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<LocalHandle>() == LOCAL_HANDLE_BYTES);
+const _: () = assert!(std::mem::size_of::<Option<LocalHandle>>() == LOCAL_HANDLE_BYTES);
+const _: () = assert!(std::mem::size_of::<SlotVal>() == SLOT_BYTES);
 const _: () = assert!(std::mem::size_of::<Handle>() == HANDLE_BYTES);
 const _: () = assert!(std::mem::size_of::<Value>() <= VALUE_BYTES);
 

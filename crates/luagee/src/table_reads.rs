@@ -1,4 +1,5 @@
 //! Optional host diagnostics that do not participate in script execution.
+use crate::value::{LocalHandle, SlotVal};
 use crate::{LuaError, TableId, Value, Vm};
 use std::rc::Rc;
 
@@ -8,7 +9,7 @@ use std::rc::Rc;
 pub type MissingReadObserver = Rc<dyn Fn(TableId, &[u8])>;
 pub const MAX_OBSERVED_TABLES: usize = 16;
 pub(crate) struct TableReads {
-    tables: Vec<TableId>,
+    tables: Vec<LocalHandle>,
     observer: MissingReadObserver,
 }
 impl Vm {
@@ -29,22 +30,24 @@ impl Vm {
             self.validate(Value::Table(table))?;
         }
         self.table_reads = observer.map(|observer| TableReads {
-            tables: tables.to_vec(),
+            tables: tables.iter().map(|t| t.0.to_local()).collect(),
             observer,
         });
         Ok(())
     }
-    pub(crate) fn missing_namespace(&self, table: TableId) -> Option<TableId> {
+    #[inline]
+    pub(crate) fn missing_namespace(&self, table: LocalHandle) -> Option<LocalHandle> {
         self.table_reads
             .as_ref()
             .filter(|reads| reads.tables.contains(&table))
             .map(|_| table)
     }
-    pub(crate) fn report_missing(&self, table: Option<TableId>, key: Value) {
+    #[inline]
+    pub(crate) fn report_missing(&self, table: Option<LocalHandle>, key: SlotVal) {
         if let (Some(table), Some(reads)) = (table, &self.table_reads) {
             if reads.tables.contains(&table) {
-                if let Some(name) = self.bytes(key) {
-                    (reads.observer)(table, name);
+                if let SlotVal::String(s) = key {
+                    (reads.observer)(self.to_table_id(table), self.heap.string(s));
                 }
             }
         }

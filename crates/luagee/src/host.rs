@@ -1,5 +1,6 @@
 //! Operations for embedding callbacks. Allocation never runs script code or collects; reentry through `call` can.
 
+use crate::value::SlotVal;
 use crate::{Args, Limit, LuaError, TableId, Value, Vm};
 
 impl Args {
@@ -36,7 +37,8 @@ impl Vm {
     /// An empty table. Pin it before calling back into Lua if Lua cannot otherwise reach it.
     pub fn new_table(&mut self) -> Result<TableId, LuaError> {
         self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
-        self.allocate_table(0, 0)
+        let id = self.allocate_table(0, 0)?;
+        Ok(self.to_table_id(id))
     }
 
     /// A table lookup without metamethods. Collected handles raise Lua errors; handles belong to this interpreter.
@@ -44,7 +46,10 @@ impl Vm {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         self.validate(key)?;
-        Ok(self.heap.raw_get(table, key))
+        let slot = self
+            .heap
+            .raw_get(table.0.to_local(), SlotVal::from_validated(key));
+        Ok(self.to_value(slot))
     }
 
     /// A table write without metamethods, behind the collector's barrier. Nil and NaN keys raise Lua errors.
@@ -53,7 +58,12 @@ impl Vm {
         self.validate(Value::Table(table))?;
         self.validate(key)?;
         self.validate(value)?;
-        self.raw_set_checked(table, key, value)
+        self.raw_set_checked(
+            table.0.to_local(),
+            SlotVal::from_validated(key),
+            SlotVal::from_validated(value),
+        )?;
+        Ok(())
     }
 
     /// Sets a table's metatable behind the collector's barrier. The host can replace a protected metatable.
@@ -65,10 +75,14 @@ impl Vm {
     ) -> Result<(), LuaError> {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
-        if let Some(meta) = metatable {
-            self.validate(Value::Table(meta))?;
-        }
-        self.heap.set_metatable(table, metatable);
+        let meta_local = match metatable {
+            Some(meta) => {
+                self.validate(Value::Table(meta))?;
+                Some(meta.0.to_local())
+            }
+            None => None,
+        };
+        self.heap.set_metatable(table.0.to_local(), meta_local);
         Ok(())
     }
 
@@ -83,17 +97,20 @@ impl Vm {
         retained_bytes: usize,
     ) -> Result<Value, LuaError> {
         self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
-        if let Some(meta) = metatable {
-            self.validate(Value::Table(meta))?;
-        }
+        let meta_local = match metatable {
+            Some(meta) => {
+                self.validate(Value::Table(meta))?;
+                Some(meta.0.to_local())
+            }
+            None => None,
+        };
         let bytes = std::mem::size_of::<T>()
             .checked_add(retained_bytes)
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        Ok(Value::Userdata(self.heap.new_userdata_charged(
-            Box::new(data),
-            metatable,
-            bytes,
-        )?))
+        let id = self
+            .heap
+            .new_userdata_charged(Box::new(data), meta_local, bytes)?;
+        Ok(self.to_value(SlotVal::Userdata(id)))
     }
 
     /// Reads an opaque object by its Rust type, independent of any script-visible metatable.
@@ -133,21 +150,25 @@ impl Vm {
             self.charge_fuel(1 + self.pinned.len() as u64 / 8)?;
             self.heap.charge(
                 growth
-                    .checked_mul(crate::value::VALUE_BYTES)
+                    .checked_mul(crate::value::SLOT_BYTES)
                     .ok_or(LuaError::Limit(Limit::Memory))?,
             )?;
             self.pinned.reserve_exact(growth);
         }
-        self.heap.barrier(value);
-        self.pinned.push(value);
+        let slot = SlotVal::from_validated(value);
+        self.heap.barrier(slot);
+        self.pinned.push(slot);
         Ok(())
     }
 
     /// Releases one matching root; false if absent. The scan pays fuel, but cleanup still happens if fuel ran out.
     pub fn unpin(&mut self, value: Value) -> Result<bool, LuaError> {
         let charged = self.charge_fuel(1 + self.pinned.len() as u64 / 8);
-        let found = self.pinned.iter().rposition(|v| {
-            *v == value || matches!((*v, value), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+        let owner = self.owner;
+        let found = self.pinned.iter().rposition(|&v| {
+            let v = v.to_value(owner);
+            v == value
+                || matches!((v, value), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
         });
         if let Some(index) = found {
             self.pinned.swap_remove(index);
@@ -180,13 +201,17 @@ impl Vm {
             for &value in args {
                 self.validate(value)?;
             }
-            self.push(function)?;
+            self.push(SlotVal::from_validated(function))?;
             for &value in args {
-                self.push(value)?;
+                self.push(SlotVal::from_validated(value))?;
             }
             let count = self.call_value(slot, args.len())?;
             self.charge_fuel(1 + count as u64 / 8)?;
-            Ok(self.stack[slot..slot + count].to_vec())
+            let owner = self.owner;
+            Ok(self.stack[slot..slot + count]
+                .iter()
+                .map(|&v| v.to_value(owner))
+                .collect())
         })();
         let result = result.map_err(|error| self.locate(error, None));
         self.frames.truncate(depth);
@@ -195,7 +220,7 @@ impl Vm {
             self.stack.truncate(slot);
         }
         if let Err(LuaError::Runtime(thrown)) = &result {
-            self.push(thrown.value)?;
+            self.push(SlotVal::from_validated(thrown.value))?;
         }
         // Successful results stay on the stack as temporary roots until call_native returns.
         result

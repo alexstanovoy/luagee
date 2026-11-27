@@ -1,7 +1,7 @@
 //! Call dispatch, native calls, protected calls (`pcall`/`xpcall`), and error unwinding.
 
 use crate::heap::{Function, NativeFn};
-use crate::value::{FuncId, Value};
+use crate::value::{LocalHandle, SlotVal};
 
 use super::{
     Args, CallSite, Catch, Exec, Frame, LuaError, MAX_NATIVE_DEPTH, Pending, Protected, Thrown,
@@ -10,7 +10,11 @@ use super::{
 
 impl Vm {
     /// Calls a metamethod (or any function) from inside an instruction with these arguments; its first result.
-    pub(crate) fn call_meta(&mut self, function: Value, args: &[Value]) -> Result<Value, LuaError> {
+    pub(crate) fn call_meta(
+        &mut self,
+        function: SlotVal,
+        args: &[SlotVal],
+    ) -> Result<SlotVal, LuaError> {
         self.call_as(function, args, CallSite::Native)
     }
 
@@ -18,10 +22,10 @@ impl Vm {
     /// an instruction set it off, as LuaJIT names it.
     pub(super) fn call_metamethod(
         &mut self,
-        handler: Value,
-        args: &[Value],
+        handler: SlotVal,
+        args: &[SlotVal],
         event: &'static str,
-    ) -> Result<Value, LuaError> {
+    ) -> Result<SlotVal, LuaError> {
         // Set off by a native (`tostring`, `table.concat`), it is a call from that native.
         let site = if self.call_site == CallSite::None {
             CallSite::Meta { event }
@@ -33,10 +37,10 @@ impl Vm {
 
     fn call_as(
         &mut self,
-        function: Value,
-        args: &[Value],
+        function: SlotVal,
+        args: &[SlotVal],
         site: CallSite,
-    ) -> Result<Value, LuaError> {
+    ) -> Result<SlotVal, LuaError> {
         let slot = self.stack.len();
         self.push(function)?;
         for &arg in args {
@@ -46,7 +50,7 @@ impl Vm {
         let result = if count > 0 {
             self.stack[slot]
         } else {
-            Value::Nil
+            SlotVal::Nil
         };
         self.stack.truncate(slot);
         Ok(result)
@@ -70,7 +74,7 @@ impl Vm {
         }
         self.stack.truncate(slot + 1 + count);
         let (function, count) = self.callable(slot, count)?;
-        match self.heap.functions.get(function.0) {
+        match self.heap.functions.get(function) {
             Function::Native { .. } => {
                 // A native calling a native pays as a call instruction would: the callee may do no paid work at all,
                 // so a native looping over callbacks (`table.foreachi(t, type)`) would otherwise run for free.
@@ -126,14 +130,14 @@ impl Vm {
         &mut self,
         slot: usize,
         count: usize,
-    ) -> Result<(FuncId, usize), LuaError> {
+    ) -> Result<(LocalHandle, usize), LuaError> {
         for count in (count..).take(100) {
             let value = self.stack[slot];
-            if let Value::Function(f) = value {
+            if let SlotVal::Function(f) = value {
                 return Ok((f, count));
             }
             let handler = self.metamethod(value, self.names.call);
-            if handler == Value::Nil {
+            if handler.is_nil() {
                 return Err(self.call_error(value));
             }
             self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / VALUES_PER_FUEL as u64))?;
@@ -143,25 +147,29 @@ impl Vm {
         Err(self.error("loop in __call"))
     }
 
-    fn call_error(&mut self, value: Value) -> LuaError {
+    fn call_error(&mut self, value: SlotVal) -> LuaError {
         self.error(format!("attempt to call a {} value", Self::type_of(value)))
     }
 
     /// Calls a native function at `slot` with `count` arguments; moves its results to `slot`.
     pub(super) fn call_native(
         &mut self,
-        function: FuncId,
+        function: LocalHandle,
         slot: usize,
         count: usize,
         site: CallSite,
     ) -> Result<usize, LuaError> {
         let Function::Native {
             function: native, ..
-        } = self.heap.functions.get(function.0)
+        } = self.heap.functions.get(function)
         else {
             unreachable!("a native")
         };
-        let native = native.clone();
+        let (builtin, host) = match native {
+            NativeFn::Builtin(f) => (Some(*f), None),
+            NativeFn::Host(f) => (None, Some(f.clone())),
+        };
+        let is_host = host.is_some();
         let serial = self
             .next_serial
             .checked_add(1)
@@ -171,7 +179,7 @@ impl Vm {
         self.enter_native()?;
         let previous_serial = std::mem::replace(&mut self.active_serial, serial);
         let previous_host_depth = self.host_depth;
-        if matches!(native, NativeFn::Host(_)) {
+        if is_host {
             self.host_depth += 1;
         }
         let caller = std::mem::replace(&mut self.call_site, site);
@@ -183,12 +191,15 @@ impl Vm {
             count,
         };
         let result_start = self.stack.len();
-        let result = self.unwind_scope(|vm| match &native {
-            NativeFn::Builtin(f) => f(vm, args),
-            NativeFn::Host(f) => f(vm, args),
+        let result = self.unwind_scope(|vm| {
+            if let Some(f) = builtin {
+                f(vm, args)
+            } else {
+                host.as_ref().expect("host callback")(vm, args)
+            }
         });
         let result = match result {
-            Err(LuaError::Runtime(thrown)) if matches!(native, NativeFn::Host(_)) => self
+            Err(LuaError::Runtime(thrown)) if is_host => self
                 .validate(thrown.value)
                 .and(Err(LuaError::Runtime(thrown))),
             other => other,
@@ -198,9 +209,7 @@ impl Vm {
         self.active_serial = previous_serial;
         self.host_depth = previous_host_depth;
         let results = result?;
-        if matches!(native, NativeFn::Host(_))
-            && results > self.stack.len().saturating_sub(result_start)
-        {
+        if is_host && results > self.stack.len().saturating_sub(result_start) {
             return Err(self.error("invalid host result count"));
         }
         let start = self.stack.len() - results;
@@ -211,20 +220,21 @@ impl Vm {
     }
 
     /// The upvalues (cells) and closure data for the native being called: its own upvalues.
-    pub(crate) fn native_upvalue(&self, args: Args, i: usize) -> Value {
-        let Value::Function(f) = self.stack[args.base - 1] else {
-            return Value::Nil;
+    pub(crate) fn native_upvalue(&self, args: Args, i: usize) -> SlotVal {
+        let SlotVal::Function(f) = self.stack[args.base - 1] else {
+            return SlotVal::Nil;
         };
-        match self.heap.functions.get(f.0) {
-            Function::Native { upvalues, .. } => upvalues.get(i).copied().unwrap_or(Value::Nil),
-            Function::Lua { .. } => Value::Nil,
+        match self.heap.functions.get(f) {
+            Function::Native { upvalues, .. } => upvalues.get(i).copied().unwrap_or(SlotVal::Nil),
+            Function::Lua { .. } => SlotVal::Nil,
         }
     }
 
     /// Pushes a frame for a Lua function at `slot` called with `count` arguments.
+    #[inline]
     pub(crate) fn push_frame(
         &mut self,
-        function: FuncId,
+        function: LocalHandle,
         slot: usize,
         count: usize,
         want: i32,
@@ -233,40 +243,50 @@ impl Vm {
         if self.frames.len() >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));
         }
-        let Function::Lua {
-            proto, upvalues, ..
-        } = self.heap.functions.get(function.0)
-        else {
+        let Function::Lua { proto, .. } = self.heap.functions.get(function) else {
             unreachable!("a Lua function")
         };
-        let (proto, upvalues) = (proto.clone(), upvalues.clone());
         let params = usize::from(proto.params);
+        let registers = proto.registers;
+        let vararg = proto.vararg;
         let given = count.min(params);
         let first = slot + 1;
-        let (base, varargs) = if proto.vararg {
+        let (base, varargs) = if !vararg {
+            let needed = first + usize::from(registers);
+            let filled = first + given;
+            if needed <= self.stack.len() {
+                if filled < needed {
+                    self.stack[filled..needed].fill(SlotVal::Nil);
+                }
+                self.stack.truncate(needed);
+            } else {
+                self.stack.truncate(filled);
+                self.set_stack(needed)?;
+            }
+            (first, (0, 0))
+        } else {
             let base = first + count;
             self.set_stack(base + given)?;
             for i in 0..given {
                 self.stack[base + i] = self.stack[first + i];
             }
+            self.stack.truncate(base + given);
+            self.set_stack(base + usize::from(registers))?;
             (
                 base,
                 (first + params.min(count), count.saturating_sub(params)),
             )
-        } else {
-            (first, (0, 0))
         };
-        self.stack.truncate(base + given);
-        self.set_stack(base + usize::from(proto.registers))?;
-        self.reserve_frame()?;
+        if self.frames.len() == self.frames.capacity() {
+            self.reserve_frame()?;
+        }
         self.frames.push(Frame {
             function,
-            proto,
-            upvalues,
             pc: 0,
             base,
             slot,
             want,
+            registers,
             varargs,
             boundary,
             catch: None,
@@ -275,8 +295,8 @@ impl Vm {
         Ok(())
     }
 
-    /// Puts `count` results from `from` at `slot` as a caller wanting `want` expects them, and returns where the
-    /// caller's stack must end at least.
+    /// Puts `count` results from `from` at `slot` as a caller wanting `want` expects them.
+    #[inline]
     pub(super) fn place_results(
         &mut self,
         from: usize,
@@ -285,7 +305,9 @@ impl Vm {
         want: i32,
     ) -> Result<(), LuaError> {
         // Moving many values is work one instruction must not get for free.
-        self.charge_fuel((count / VALUES_PER_FUEL) as u64)?;
+        if count >= VALUES_PER_FUEL {
+            self.charge_fuel((count / VALUES_PER_FUEL) as u64)?;
+        }
         if from != slot {
             self.stack.copy_within(from..from + count, slot);
         }
@@ -304,9 +326,6 @@ impl Vm {
     /// Runs Lua frames until the boundary frame that started this loop (the frame at `boundary`, the innermost) returns
     /// or the coroutine yields; an error stops at the innermost `pcall` this loop runs.
     pub(crate) fn execute(&mut self, boundary: usize) -> Result<Exec, LuaError> {
-        // This loop runs the frames from its boundary up. A native's failed call leaves its frames above them (none
-        // of which catches), for the handler of the frame that catches to see; that frame drops them. The caller
-        // knows the boundary: finding it would walk every frame of a deep coroutine at each resume.
         assert!(
             self.frames[boundary].boundary,
             "execution starts at a boundary frame"
@@ -343,7 +362,7 @@ impl Vm {
         };
         let frame = &self.frames[boundary + at];
         let (slot, catch) = (frame.slot, frame.catch.expect("a catching frame"));
-        let value = self.handle(catch.handler, thrown.value)?;
+        let value = self.handle(catch.handler, SlotVal::from_validated(thrown.value))?;
         self.frames.truncate(boundary + at);
         self.stack.truncate(slot);
         self.finish_protected(slot - 1, value, catch.want)
@@ -352,16 +371,18 @@ impl Vm {
     /// What a failed protected call returns besides `false`: the error, or what the `xpcall` handler made of it. The
     /// handler runs where the error happened, the failed call's frames still there (so `debug.traceback` shows them),
     /// as in LuaJIT; an error in the handler is "error in error handling".
-    pub(crate) fn handle(&mut self, handler: Value, error: Value) -> Result<Value, LuaError> {
+    pub(crate) fn handle(&mut self, handler: SlotVal, error: SlotVal) -> Result<SlotVal, LuaError> {
         if self.retired {
             return Err(self.error(crate::error::RETIRED_MESSAGE));
         }
-        if handler == Value::Nil {
+        if handler.is_nil() {
             return Ok(error);
         }
         match self.protect(|vm| vm.call_meta(handler, &[error])) {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(_)) => Ok(Value::String(self.heap.intern(b"error in error handling")?)),
+            Ok(Err(_)) => Ok(SlotVal::String(
+                self.heap.intern(b"error in error handling")?,
+            )),
             Err(limit) => Err(limit),
         }
     }
@@ -370,17 +391,17 @@ impl Vm {
     pub(crate) fn protect<T>(
         &mut self,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
-    ) -> Result<Result<T, Value>, LuaError> {
-        self.protect_with(Value::Nil, f)
+    ) -> Result<Result<T, SlotVal>, LuaError> {
+        self.protect_with(SlotVal::Nil, f)
     }
 
     /// [`protect`](Self::protect) with a message handler, which runs on the error before the failed call's frames
     /// are dropped.
     pub(crate) fn protect_with<T>(
         &mut self,
-        handler: Value,
+        handler: SlotVal,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
-    ) -> Result<Result<T, Value>, LuaError> {
+    ) -> Result<Result<T, SlotVal>, LuaError> {
         let depth = self.frames.len();
         let native_depth = self.native_depth;
         let stack = self.stack.len();
@@ -388,7 +409,7 @@ impl Vm {
             return Err(self.error(crate::error::RETIRED_MESSAGE));
         }
         let mut vm = self.root_guard();
-        if handler != Value::Nil {
+        if !handler.is_nil() {
             vm.push_root(handler)?;
         }
         let result = f(&mut vm);
@@ -398,7 +419,7 @@ impl Vm {
         match result {
             Ok(value) => Ok(Ok(value)),
             Err(LuaError::Runtime(thrown)) => {
-                let value = vm.handle(handler, thrown.value);
+                let value = vm.handle(handler, SlotVal::from_validated(thrown.value));
                 vm.frames.truncate(depth);
                 vm.native_depth = native_depth;
                 vm.stack.truncate(stack);
@@ -409,13 +430,13 @@ impl Vm {
     }
 
     /// Puts `false, value` where the protected call sat, as its caller wants, and gives the caller its registers back.
-    fn finish_protected(&mut self, slot: usize, value: Value, want: i32) -> Result<(), LuaError> {
+    fn finish_protected(&mut self, slot: usize, value: SlotVal, want: i32) -> Result<(), LuaError> {
         self.stack.truncate(slot);
-        self.push(Value::Boolean(false))?;
+        self.push(SlotVal::Boolean(false))?;
         self.push(value)?;
         self.place_results(slot, 2, slot, want)?;
         if let Some(caller) = self.frames.last() {
-            let top = caller.base + usize::from(caller.proto.registers);
+            let top = caller.base + usize::from(caller.registers);
             if self.stack.len() < top {
                 self.set_stack(top)?;
             }
@@ -424,8 +445,8 @@ impl Vm {
     }
 
     /// Whether a native is `pcall` (Some(false)) or `xpcall` (Some(true)).
-    pub(super) fn protected_kind(&self, function: FuncId) -> Option<bool> {
-        match self.heap.functions.get(function.0) {
+    pub(super) fn protected_kind(&self, function: LocalHandle) -> Option<bool> {
+        match self.heap.functions.get(function) {
             Function::Native {
                 function: NativeFn::Builtin(_),
                 name: "pcall",
@@ -458,11 +479,11 @@ impl Vm {
         let handler = if xpcall {
             self.stack.remove(slot + 2)
         } else {
-            Value::Nil
+            SlotVal::Nil
         };
         // Keep `handler` rooted across `callable`, `push_frame`, and `call_native` so GC cannot sweep it.
         let mut vm = self.root_guard();
-        if handler != Value::Nil {
+        if !handler.is_nil() {
             vm.push_root(handler)?;
         }
         let count = count + 1 - needed;
@@ -475,7 +496,7 @@ impl Vm {
                 }
             };
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
-        if matches!(vm.heap.functions.get(function.0), Function::Lua { .. }) {
+        if matches!(vm.heap.functions.get(function), Function::Lua { .. }) {
             vm.push_frame(function, slot + 1, count, inner_want, false)?;
             vm.frames.last_mut().expect("the protected frame").catch =
                 Some(Catch { handler, want });
@@ -487,7 +508,7 @@ impl Vm {
             Ok(_) if vm.yielding => {
                 vm.yielding = false;
                 let current = vm.current;
-                let thread = vm.threads.get_mut(current.0);
+                let thread = vm.threads.get_mut(current);
                 thread.pending = Some(Pending {
                     values: slot + 1,
                     slot,
@@ -497,7 +518,7 @@ impl Vm {
                 return Ok(Protected::Yielded);
             }
             Ok(produced) => {
-                vm.stack[slot] = Value::Boolean(true);
+                vm.stack[slot] = SlotVal::Boolean(true);
                 vm.place_results(slot, produced + 1, slot, want)?;
             }
             Err(value) => vm.finish_protected(slot, value, want)?,

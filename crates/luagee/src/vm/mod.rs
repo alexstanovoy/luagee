@@ -18,7 +18,7 @@ use crate::Limits;
 use crate::heap::{Arena, Heap, Phase};
 use crate::number;
 use crate::proto::Proto;
-use crate::value::{CellId, FuncId, StrId, TableId, ThreadId, VALUE_BYTES, Value};
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
 
 #[cfg(test)]
 use gc::TRACE_PIECE;
@@ -31,10 +31,8 @@ use gc::{GC_STEP, MIN_THRESHOLD, SweepArena};
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 200;
 /// How many frames a traceback keeps.
 const TRACEBACK_FRAMES: usize = 16;
-/// The slots of a coroutine's stack, counted as this many bytes each.
-const SLOT_BYTES: usize = VALUE_BYTES;
 /// The bytes a frame is counted as.
-const FRAME_BYTES: usize = 192;
+const FRAME_BYTES: usize = 112;
 /// The bytes a coroutine is counted as, beyond its stack.
 pub(crate) const THREAD_BYTES: usize = 256;
 const _: () = assert!(crate::heap::slot_size::<ThreadState>() <= THREAD_BYTES);
@@ -109,17 +107,16 @@ pub struct Args {
     pub(crate) count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
-    pub(crate) function: FuncId,
-    pub(crate) proto: Rc<Proto>,
-    pub(crate) upvalues: Rc<[CellId]>,
+    pub(crate) function: LocalHandle,
     pub(crate) pc: usize,
     pub(crate) base: usize,
     /// Where the function sat: its results go there.
     pub(crate) slot: usize,
     /// The results the caller wants, -1 for all.
     pub(crate) want: i32,
+    pub(crate) registers: u8,
     pub(crate) varargs: (usize, usize),
     /// Whether returning from this frame ends the loop that runs it (a call from Rust).
     pub(crate) boundary: bool,
@@ -134,7 +131,7 @@ pub(crate) struct Frame {
 /// wants. The `pcall` itself sat in the slot just below the frame's.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Catch {
-    pub(crate) handler: Value,
+    pub(crate) handler: SlotVal,
     pub(crate) want: i32,
 }
 
@@ -149,7 +146,7 @@ pub(crate) enum ThreadStatus {
 
 #[derive(Debug)]
 pub(crate) struct ThreadState {
-    pub(crate) stack: Vec<Value>,
+    pub(crate) stack: Vec<SlotVal>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) top: usize,
     pub(crate) status: ThreadStatus,
@@ -258,24 +255,24 @@ pub(crate) enum Exec {
 
 /// The metamethod names, interned once.
 pub(crate) struct Names {
-    pub(crate) index: StrId,
-    pub(crate) newindex: StrId,
-    pub(crate) call: StrId,
-    pub(crate) add: StrId,
-    pub(crate) sub: StrId,
-    pub(crate) mul: StrId,
-    pub(crate) div: StrId,
-    pub(crate) modulo: StrId,
-    pub(crate) pow: StrId,
-    pub(crate) unm: StrId,
-    pub(crate) concat: StrId,
-    pub(crate) len: StrId,
-    pub(crate) eq: StrId,
-    pub(crate) lt: StrId,
-    pub(crate) le: StrId,
-    pub(crate) tostring: StrId,
-    pub(crate) metatable: StrId,
-    pub(crate) name: StrId,
+    pub(crate) index: LocalHandle,
+    pub(crate) newindex: LocalHandle,
+    pub(crate) call: LocalHandle,
+    pub(crate) add: LocalHandle,
+    pub(crate) sub: LocalHandle,
+    pub(crate) mul: LocalHandle,
+    pub(crate) div: LocalHandle,
+    pub(crate) modulo: LocalHandle,
+    pub(crate) pow: LocalHandle,
+    pub(crate) unm: LocalHandle,
+    pub(crate) concat: LocalHandle,
+    pub(crate) len: LocalHandle,
+    pub(crate) eq: LocalHandle,
+    pub(crate) lt: LocalHandle,
+    pub(crate) le: LocalHandle,
+    pub(crate) tostring: LocalHandle,
+    pub(crate) metatable: LocalHandle,
+    pub(crate) name: LocalHandle,
 }
 
 /// The host's sink for `print`.
@@ -286,23 +283,23 @@ pub struct Vm {
     pub(crate) owner: u64,
     pub(crate) retired: bool,
     pub(crate) heap: Heap,
-    pub(crate) stack: Vec<Value>,
+    pub(crate) stack: Vec<SlotVal>,
     pub(crate) frames: Vec<Frame>,
     /// The end of the values an open call or `...` left.
     pub(crate) top: usize,
     pub(crate) threads: Arena<ThreadState>,
-    pub(crate) current: ThreadId,
-    pub(crate) main: ThreadId,
-    pub(crate) globals: TableId,
+    pub(crate) current: LocalHandle,
+    pub(crate) main: LocalHandle,
+    pub(crate) globals: LocalHandle,
     pub(crate) table_reads: Option<crate::table_reads::TableReads>,
     /// Modules `require` has loaded (`package.loaded`).
-    pub(crate) loaded: TableId,
-    pub(crate) string_meta: Option<TableId>,
+    pub(crate) loaded: LocalHandle,
+    pub(crate) string_meta: Option<LocalHandle>,
     pub(crate) names: Names,
     /// Values the host keeps across calls.
-    pub(crate) pinned: Vec<Value>,
+    pub(crate) pinned: Vec<SlotVal>,
     /// Temporary GC roots held across re-entrant native calls via [`RootGuard`].
-    pub(crate) temp_roots: Vec<Value>,
+    pub(crate) temp_roots: Vec<SlotVal>,
     pub(crate) limits: Limits,
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
@@ -356,7 +353,7 @@ pub(crate) struct RootGuard<'a> {
 
 impl RootGuard<'_> {
     /// Roots `value` for the lifetime of this guard and returns its slot index for [`set_root`](Self::set_root).
-    pub(crate) fn push_root(&mut self, value: Value) -> Result<usize, LuaError> {
+    pub(crate) fn push_root(&mut self, value: SlotVal) -> Result<usize, LuaError> {
         if self.vm.temp_roots.len() == self.vm.temp_roots.capacity() {
             let growth = self.vm.temp_roots.capacity().max(4);
             self.vm.heap.charge(
@@ -373,7 +370,7 @@ impl RootGuard<'_> {
     }
 
     /// Replaces a previously pushed temporary root slot, maintaining the GC write barrier.
-    pub(crate) fn set_root(&mut self, slot: usize, value: Value) {
+    pub(crate) fn set_root(&mut self, slot: usize, value: SlotVal) {
         self.vm.heap.barrier(value);
         self.vm.temp_roots[slot] = value;
     }
@@ -480,12 +477,27 @@ impl Vm {
         f(guard.vm)
     }
 
+    #[inline(always)]
+    pub(crate) fn to_value(&self, slot: SlotVal) -> Value {
+        slot.to_value(self.owner)
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_table_id(&self, id: LocalHandle) -> TableId {
+        TableId(id.with_owner(self.owner))
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_str_id(&self, id: LocalHandle) -> StrId {
+        StrId(id.with_owner(self.owner))
+    }
+
     /// Allocation never collects: host temporaries stay valid until explicit reentry/collection.
     pub(crate) fn allocate_table(
         &mut self,
         array: usize,
         hash: usize,
-    ) -> Result<TableId, LuaError> {
+    ) -> Result<LocalHandle, LuaError> {
         self.heap.new_table(array, hash)
     }
 
@@ -516,8 +528,8 @@ impl Vm {
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let mut threads = Arena::new(owner);
-        let main = ThreadId(threads.insert(ThreadState::new()));
-        threads.get_mut(main.0).status = ThreadStatus::Running;
+        let main = threads.insert(ThreadState::new());
+        threads.get_mut(main).status = ThreadStatus::Running;
         heap.fuel.left = limits.fuel_per_call;
         Ok(Vm {
             owner,
@@ -544,7 +556,7 @@ impl Vm {
             next_serial: 0,
             call_site: CallSite::None,
             yielding: false,
-            gc_threshold: MIN_THRESHOLD,
+            gc_threshold: MIN_THRESHOLD.min(limits.memory),
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
@@ -566,7 +578,11 @@ impl Vm {
     /// A runtime error with a message; the position of the running Lua code is added where it is raised.
     pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
         match self.heap.intern(message.as_ref()) {
-            Ok(s) => LuaError::runtime(Value::String(s), Traceback::default(), false),
+            Ok(s) => LuaError::runtime(
+                self.to_value(SlotVal::String(s)),
+                Traceback::default(),
+                false,
+            ),
             Err(e) => e,
         }
     }
@@ -608,12 +624,30 @@ impl Vm {
         format!("{}:{}", proto.chunk, line)
     }
 
+    #[inline(always)]
+    pub(crate) fn frame_proto(&self, function: LocalHandle) -> &Rc<Proto> {
+        match self.heap.functions.get(function) {
+            crate::heap::Function::Lua { proto, .. } => proto,
+            crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_upvalues(&self, function: LocalHandle) -> &Rc<[LocalHandle]> {
+        match self.heap.functions.get(function) {
+            crate::heap::Function::Lua { upvalues, .. } => upvalues,
+            crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
+        }
+    }
+
     /// Adds the position (of the running frame at `pc`, else its saved pc) and a traceback to an error not located yet.
     pub(crate) fn locate(&mut self, error: LuaError, pc: Option<usize>) -> LuaError {
-        let position = self
-            .frames
-            .last()
-            .map(|frame| Self::position(&frame.proto, pc.unwrap_or(frame.pc).saturating_sub(1)));
+        let position = self.frames.last().map(|&frame| {
+            Self::position(
+                self.frame_proto(frame.function),
+                pc.unwrap_or(frame.pc).saturating_sub(1),
+            )
+        });
         self.locate_at(error, position, pc)
     }
 
@@ -628,8 +662,11 @@ impl Vm {
         if !lua_caller || self.frames.len() < 2 {
             return self.locate_nowhere(error);
         }
-        let caller = &self.frames[self.frames.len() - 2];
-        let position = Self::position(&caller.proto, caller.pc.saturating_sub(1));
+        let caller = self.frames[self.frames.len() - 2];
+        let position = Self::position(
+            self.frame_proto(caller.function),
+            caller.pc.saturating_sub(1),
+        );
         self.locate_at(error, Some(position), None)
     }
 
@@ -651,8 +688,8 @@ impl Vm {
             *at = pc.saturating_sub(1);
         }
         let value = match (value, position) {
-            (Value::String(s), Some(position)) => match self.prefixed(position, s) {
-                Ok(s) => Value::String(s),
+            (Value::String(s), Some(position)) => match self.prefixed(position, s.0.to_local()) {
+                Ok(s) => self.to_value(SlotVal::String(s)),
                 Err(e) => return e,
             },
             (value, _) => value,
@@ -662,7 +699,11 @@ impl Vm {
 
     /// An error message with its position in front, as a new string: copying and hashing the message (a script's
     /// string, of any length) is paid first, at sixteen bytes a fuel each.
-    fn prefixed(&mut self, position: String, message: StrId) -> Result<StrId, LuaError> {
+    fn prefixed(
+        &mut self,
+        position: String,
+        message: LocalHandle,
+    ) -> Result<LocalHandle, LuaError> {
         let length = self.heap.string(message).len();
         self.charge_fuel(2 * (length / 16) as u64)?;
         crate::work::visit(crate::work::Work::Bytes, 2 * length);
@@ -675,27 +716,27 @@ impl Vm {
     /// Prepends the caller position at `level` to a string or number error value (Lua 5.1's `error` / `coroutine.wrap`).
     pub(crate) fn prefix_error_value(
         &mut self,
-        value: Value,
+        value: SlotVal,
         level: i64,
-    ) -> Result<Value, LuaError> {
-        if level <= 0 || !matches!(value, Value::String(_) | Value::Number(_)) {
+    ) -> Result<SlotVal, LuaError> {
+        if level <= 0 || !matches!(value, SlotVal::String(_) | SlotVal::Number(_)) {
             return Ok(value);
         }
         let position = self.native_where(level);
         match value {
-            Value::String(_) if position.is_empty() => Ok(value),
-            Value::String(s) => {
+            SlotVal::String(_) if position.is_empty() => Ok(value),
+            SlotVal::String(s) => {
                 let length = self.heap.string(s).len();
                 self.charge_fuel(length as u64 / 16)?;
                 crate::work::visit(crate::work::Work::Bytes, length);
                 let mut text = position;
                 text.extend_from_slice(self.heap.string(s));
-                self.new_string(&text)
+                self.new_string_slot(&text)
             }
-            Value::Number(n) => {
+            SlotVal::Number(n) => {
                 let mut text = position;
                 text.extend_from_slice(number::format(n).as_bytes());
-                self.new_string(&text)
+                self.new_string_slot(&text)
             }
             _ => unreachable!("a string or a number"),
         }
@@ -750,7 +791,7 @@ impl Vm {
         match frame {
             Some(frame) => format!(
                 "{}: ",
-                Self::position(&frame.proto, frame.pc.saturating_sub(1))
+                Self::position(self.frame_proto(frame.function), frame.pc.saturating_sub(1))
             )
             .into_bytes(),
             None => Vec::new(),
@@ -777,8 +818,8 @@ impl Vm {
                 }
                 continue;
             }
-            let frame = &self.frames[k];
-            let proto = frame.proto.clone();
+            let frame = self.frames[k];
+            let proto = self.frame_proto(frame.function).clone();
             let at = Self::position(&proto, frame.pc.saturating_sub(1));
             text.extend_from_slice(format!("\n\t{at}: ").as_bytes());
             match self.frame_name(k) {
@@ -798,19 +839,19 @@ impl Vm {
 
     /// The name the call that runs frame `k` gives its function, when a Lua call does.
     fn frame_name(&mut self, k: usize) -> Option<Vec<u8>> {
-        let frame = &self.frames[k];
+        let frame = self.frames[k];
         if frame.boundary || frame.catch.is_some() {
             return None;
         }
-        let caller = &self.frames[k.checked_sub(1)?];
+        let caller = self.frames[k.checked_sub(1)?];
         let call = caller.pc.checked_sub(1)?;
-        let crate::proto::Op::Call { func, .. } = caller.proto.code[call] else {
+        let proto = self.frame_proto(caller.function).clone();
+        let crate::proto::Op::Call { func, .. } = proto.code[call] else {
             return None;
         };
         if caller.base + usize::from(func) != frame.slot {
             return None;
         }
-        let proto = caller.proto.clone();
         self.describe_register(&proto, call, func)
             .map(|(_, name)| name)
     }
@@ -821,7 +862,7 @@ impl Vm {
                 .iter()
                 .rev()
                 .take(TRACEBACK_FRAMES)
-                .map(|f| (f.proto.clone(), f.pc.saturating_sub(1)))
+                .map(|f| (self.frame_proto(f.function).clone(), f.pc.saturating_sub(1)))
                 .collect(),
         )
     }
@@ -836,7 +877,7 @@ impl Vm {
             return Ok(());
         }
         self.reserve_stack(len)?;
-        self.stack.resize(len, Value::Nil);
+        self.stack.resize(len, SlotVal::Nil);
         Ok(())
     }
 
@@ -884,7 +925,7 @@ impl Vm {
             self.heap.charge(delta)?;
             if self.heap.phase == Phase::Sweeping
                 && (self.threads.is_sweep_done()
-                    || (self.current.0.index() as usize) < self.threads.swept_cursor())
+                    || (self.current.index() as usize) < self.threads.swept_cursor())
             {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
             }
@@ -893,67 +934,84 @@ impl Vm {
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, value: Value) -> Result<(), LuaError> {
+    #[inline]
+    pub(crate) fn push(&mut self, value: SlotVal) -> Result<(), LuaError> {
         let len = self.stack.len();
         self.set_stack(len + 1)?;
         self.stack[len] = value;
         Ok(())
     }
 
-    /// A zero-based argument, or nil when absent. `args` is valid only during the callback that received it.
+    /// A zero-based argument as an internal [`SlotVal`].
     #[inline]
-    pub fn arg(&self, args: Args, i: usize) -> Value {
+    pub(crate) fn arg_slot(&self, args: Args, i: usize) -> SlotVal {
         if self.args_are_live(args) && i < args.count {
             self.stack
                 .get(args.base.saturating_add(i))
                 .copied()
-                .unwrap_or(Value::Nil)
+                .unwrap_or(SlotVal::Nil)
         } else {
-            Value::Nil
+            SlotVal::Nil
         }
+    }
+
+    /// A zero-based argument, or nil when absent. `args` is valid only during the callback that received it.
+    #[inline]
+    pub fn arg(&self, args: Args, i: usize) -> Value {
+        self.to_value(self.arg_slot(args, i))
     }
 
     // --- objects ---------------------------------------------------------------------------------------------
 
-    pub(crate) fn metatable(&self, value: Value) -> Option<TableId> {
+    pub(crate) fn metatable(&self, value: SlotVal) -> Option<LocalHandle> {
         match value {
-            Value::Table(t) => self.heap.table(t).metatable,
-            Value::Userdata(u) => self.heap.userdata.get(u.0).metatable,
-            Value::String(_) => self.string_meta,
+            SlotVal::Table(t) => self.heap.table(t).metatable,
+            SlotVal::Userdata(u) => self.heap.userdata.get(u).metatable,
+            SlotVal::String(_) => self.string_meta,
             _ => None,
         }
     }
 
     #[inline]
-    pub(crate) fn metamethod(&self, value: Value, name: StrId) -> Value {
+    pub(crate) fn metamethod(&self, value: SlotVal, name: LocalHandle) -> SlotVal {
         match self.metatable(value) {
-            Some(mt) => self.heap.raw_get(mt, Value::String(name)),
-            None => Value::Nil,
+            Some(mt) => self.heap.raw_get(mt, SlotVal::String(name)),
+            None => SlotVal::Nil,
         }
     }
 
-    /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
-    pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+    /// Interns bytes under the string-length, fuel and memory bounds, returning an internal [`SlotVal`].
+    pub(crate) fn new_string_slot(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
         if bytes.len() > self.limits.string_length {
             return Err(self.string_overflow());
         }
         // Making a string (hashing, interning, collecting it later) costs more than an instruction.
         self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
         crate::work::visit(crate::work::Work::Bytes, bytes.len());
-        Ok(Value::String(self.heap.intern(bytes)?))
+        Ok(SlotVal::String(self.heap.intern(bytes)?))
+    }
+
+    /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
+    pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+        let slot = self.new_string_slot(bytes)?;
+        Ok(self.to_value(slot))
     }
 
     /// A number as a string (for concatenation and `tostring`).
-    pub(crate) fn number_string(&mut self, n: f64) -> Result<StrId, LuaError> {
+    pub(crate) fn number_string(&mut self, n: f64) -> Result<LocalHandle, LuaError> {
+        let mut buf = [0u8; 24];
+        if let Some(bytes) = number::format_int_bytes(n, &mut buf) {
+            return self.heap.intern(bytes);
+        }
         self.heap.intern(number::format(n).as_bytes())
     }
 
     /// A value as a number, converting numeric strings, as arithmetic does.
     #[inline]
-    pub(crate) fn coerce_number(&mut self, value: Value) -> Result<Option<f64>, LuaError> {
+    pub(crate) fn coerce_number(&mut self, value: SlotVal) -> Result<Option<f64>, LuaError> {
         Ok(match value {
-            Value::Number(n) => Some(n),
-            Value::String(s) => {
+            SlotVal::Number(n) => Some(n),
+            SlotVal::String(s) => {
                 // Reading a numeric string is work in its length: paid before it is read.
                 let length = self.heap.string(s).len();
                 self.charge_fuel(1 + length as u64 / 16)?;
@@ -966,13 +1024,13 @@ impl Vm {
 
     pub(crate) fn raw_set_checked(
         &mut self,
-        t: TableId,
-        key: Value,
-        value: Value,
-    ) -> Result<(), LuaError> {
+        t: LocalHandle,
+        key: SlotVal,
+        value: SlotVal,
+    ) -> Result<Option<usize>, LuaError> {
         match key {
-            Value::Nil => Err(self.error("table index is nil")),
-            Value::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
+            SlotVal::Nil => Err(self.error("table index is nil")),
+            SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
             _ => {
                 self.charge_fuel(1)?;
                 self.heap.raw_set_budgeted(t, key, value)
@@ -981,7 +1039,7 @@ impl Vm {
     }
 
     /// What a type error calls a value: its type name.
-    fn type_of(value: Value) -> &'static str {
+    fn type_of(value: SlotVal) -> &'static str {
         value.type_name()
     }
 }

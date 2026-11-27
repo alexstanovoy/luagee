@@ -10,9 +10,7 @@ use std::rc::Rc;
 use crate::fuel::Fuel;
 use crate::proto::Proto;
 use crate::table::Table;
-use crate::value::{
-    CellId, FuncId, HANDLE_BYTES, Handle, StrId, TableId, ThreadId, UserdataId, VALUE_BYTES, Value,
-};
+use crate::value::{Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
 #[cfg(test)]
@@ -82,11 +80,26 @@ impl KeyHasher {
         v0 ^ v1 ^ v2 ^ v3
     }
 
-    fn word(&self, tag: u8, word: u64) -> u64 {
-        let mut data = [0u8; 9];
-        data[0] = tag;
-        data[1..].copy_from_slice(&word.to_le_bytes());
-        self.bytes(data)
+    /// Exact SipHash-1-3 of the 9-byte tagged word `[tag, word_le[0..8]]`, inlined without loops.
+    #[inline]
+    pub(crate) fn word(&self, tag: u8, word: u64) -> u64 {
+        let mut v0 = self.k0 ^ 0x736f_6d65_7073_6575;
+        let mut v1 = self.k1 ^ 0x646f_7261_6e64_6f6d;
+        let mut v2 = self.k0 ^ 0x6c79_6765_6e65_7261;
+        let mut v3 = self.k1 ^ 0x7465_6462_7974_6573;
+        let m0 = u64::from(tag) | (word << 8);
+        v3 ^= m0;
+        sip_round!(v0, v1, v2, v3);
+        v0 ^= m0;
+        let last = (9u64 << 56) | (word >> 56);
+        v3 ^= last;
+        sip_round!(v0, v1, v2, v3);
+        v0 ^= last;
+        v2 ^= 0xff;
+        sip_round!(v0, v1, v2, v3);
+        sip_round!(v0, v1, v2, v3);
+        sip_round!(v0, v1, v2, v3);
+        v0 ^ v1 ^ v2 ^ v3
     }
 
     /// The hash of a number key; 0 and -0 hash alike.
@@ -153,7 +166,7 @@ impl<T> Arena<T> {
     }
 
     /// Stores an object.
-    pub(crate) fn insert(&mut self, object: T) -> Handle {
+    pub(crate) fn insert(&mut self, object: T) -> LocalHandle {
         self.objects += 1;
         let i = match self.free.pop() {
             Some(i) => i as usize,
@@ -173,10 +186,7 @@ impl<T> Arena<T> {
             generation,
         };
         let index = u32::try_from(i).expect("an arena holds fewer than 2^32 objects");
-        Handle {
-            local: u64::from(generation) << 32 | u64::from(index),
-            owner: self.owner,
-        }
+        LocalHandle::new(generation, index)
     }
 
     /// The slots the next `insert` adds to the arena's storage when nothing caps it (it doubles when full).
@@ -219,7 +229,7 @@ impl<T> Arena<T> {
                 .len()
                 .checked_mul(slot)
                 .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            fuel.spend(1 + (copied / (VALUE_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)?;
+            fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)?;
         }
         // `room` covers both: the sum stays within the ceiling.
         *memory += object + growth * slot;
@@ -240,12 +250,10 @@ impl<T> Arena<T> {
     }
 
     /// A live handle at a trusted slot index (the intern index is maintained with the arena).
-    pub(crate) fn id_at(&self, index: u32) -> Handle {
+    #[inline]
+    pub(crate) fn id_at(&self, index: u32) -> LocalHandle {
         let slot = &self.slots[index as usize];
-        Handle {
-            local: u64::from(slot.generation) << 32 | u64::from(index),
-            owner: self.owner,
-        }
+        LocalHandle::new(slot.generation, index)
     }
 
     pub(crate) fn try_get(&self, id: Handle) -> Option<&T> {
@@ -262,18 +270,22 @@ impl<T> Arena<T> {
         slot.object.as_mut()
     }
 
-    #[inline]
-    pub(crate) fn get(&self, id: Handle) -> &T {
-        self.try_get(id).expect("a live internal handle")
+    #[inline(always)]
+    pub(crate) fn get(&self, id: LocalHandle) -> &T {
+        let slot = &self.slots[id.index() as usize];
+        debug_assert_eq!(slot.generation, id.generation(), "a live internal handle");
+        slot.object.as_ref().expect("a live internal handle")
     }
 
-    #[inline]
-    pub(crate) fn get_mut(&mut self, id: Handle) -> &mut T {
-        self.try_get_mut(id).expect("a live internal handle")
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, id: LocalHandle) -> &mut T {
+        let slot = &mut self.slots[id.index() as usize];
+        debug_assert_eq!(slot.generation, id.generation(), "a live internal handle");
+        slot.object.as_mut().expect("a live internal handle")
     }
 
     /// Whether an internal live handle is marked.
-    pub(crate) fn is_marked(&self, id: Handle) -> bool {
+    pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
         let slot = &self.slots[id.index() as usize];
         assert_eq!(
             slot.generation,
@@ -284,7 +296,7 @@ impl<T> Arena<T> {
     }
 
     /// Unmarks an internal live handle while marking, so that it is traced again (its caller grays it).
-    pub(crate) fn unmark(&mut self, id: Handle) {
+    pub(crate) fn unmark(&mut self, id: LocalHandle) {
         let slot = &mut self.slots[id.index() as usize];
         assert_eq!(
             slot.generation,
@@ -295,11 +307,7 @@ impl<T> Arena<T> {
     }
 
     /// Marks an internal live handle; true when it was not marked yet.
-    pub(crate) fn mark(&mut self, id: Handle) -> bool {
-        assert_eq!(
-            self.owner, id.owner,
-            "an internal mark belongs to this arena"
-        );
+    pub(crate) fn mark(&mut self, id: LocalHandle) -> bool {
         let slot = &mut self.slots[id.index() as usize];
         assert_eq!(
             slot.generation,
@@ -310,7 +318,7 @@ impl<T> Arena<T> {
     }
 
     /// Revives an interned string without changing its generation.
-    pub(crate) fn keep(&mut self, id: Handle) {
+    pub(crate) fn keep(&mut self, id: LocalHandle) {
         let index = id.index() as usize;
         if index >= self.swept {
             self.slots[index].marked = true;
@@ -501,12 +509,12 @@ impl std::fmt::Debug for NativeFn {
 pub(crate) enum Function {
     Lua {
         proto: Rc<Proto>,
-        upvalues: Rc<[CellId]>,
-        env: TableId,
+        upvalues: Rc<[LocalHandle]>,
+        env: LocalHandle,
     },
     Native {
         function: NativeFn,
-        upvalues: Box<[Value]>,
+        upvalues: Box<[SlotVal]>,
         name: &'static str,
     },
 }
@@ -515,7 +523,7 @@ pub(crate) enum Function {
 pub(crate) struct Userdata {
     pub(crate) bytes: usize,
     pub(crate) data: Box<dyn Any>,
-    pub(crate) metatable: Option<TableId>,
+    pub(crate) metatable: Option<LocalHandle>,
 }
 
 impl std::fmt::Debug for Userdata {
@@ -534,7 +542,7 @@ pub(crate) struct Heap {
     pub(crate) tables: Arena<Table>,
     pub(crate) functions: Arena<Function>,
     pub(crate) userdata: Arena<Userdata>,
-    pub(crate) cells: Arena<Value>,
+    pub(crate) cells: Arena<SlotVal>,
     pub(crate) hasher: KeyHasher,
     /// The bytes held, as counted.
     pub(crate) memory: usize,
@@ -561,19 +569,19 @@ pub(crate) enum Partial {
     /// array values below `array`. The array's length is read when the entries are done, so that a value moved from
     /// an entry into the array (on growing it) while the entries were traced is still found there.
     Table {
-        id: TableId,
+        id: LocalHandle,
         entries: usize,
         array: Option<usize>,
     },
     /// A suspended coroutine: its stack values below `stack`. A coroutine that runs is traced again when it stops.
-    Thread { id: ThreadId, stack: usize },
+    Thread { id: LocalHandle, stack: usize },
 }
 
 /// The collector's worklist. Its storage is memory like any other: what it grows by is counted (`Heap::count_gray`)
 /// as soon as the operation that grew it is done, and with the rest of the heap at the end of a collection.
 #[derive(Debug, Default)]
 pub(crate) struct Gray {
-    values: Vec<Value>,
+    values: Vec<SlotVal>,
     /// The bytes the storage grew by and the heap has not counted yet.
     grown: usize,
 }
@@ -585,16 +593,16 @@ impl Gray {
             self.values.reserve(more);
             self.grown = self
                 .grown
-                .saturating_add((self.values.capacity() - before).saturating_mul(VALUE_BYTES));
+                .saturating_add((self.values.capacity() - before).saturating_mul(SLOT_BYTES));
         }
     }
 
-    pub(crate) fn push(&mut self, value: Value) {
+    pub(crate) fn push(&mut self, value: SlotVal) {
         self.make_room(1);
         self.values.push(value);
     }
 
-    pub(crate) fn extend<V: std::borrow::Borrow<Value>>(
+    pub(crate) fn extend<V: std::borrow::Borrow<SlotVal>>(
         &mut self,
         values: impl IntoIterator<Item = V>,
     ) {
@@ -603,16 +611,16 @@ impl Gray {
         }
     }
 
-    pub(crate) fn extend_from_slice(&mut self, values: &[Value]) {
+    pub(crate) fn extend_from_slice(&mut self, values: &[SlotVal]) {
         self.make_room(values.len());
         self.values.extend_from_slice(values);
     }
 
-    pub(crate) fn last(&self) -> Option<&Value> {
+    pub(crate) fn last(&self) -> Option<&SlotVal> {
         self.values.last()
     }
 
-    pub(crate) fn pop(&mut self) -> Option<Value> {
+    pub(crate) fn pop(&mut self) -> Option<SlotVal> {
         self.values.pop()
     }
 
@@ -628,7 +636,7 @@ impl Gray {
 
     /// The counted bytes of the storage.
     pub(crate) fn bytes(&self) -> usize {
-        self.values.capacity() * VALUE_BYTES
+        self.values.capacity() * SLOT_BYTES
     }
 }
 
@@ -649,13 +657,13 @@ pub(crate) const INTERN_ENTRY: usize = 8;
 /// The counted size of a string object beyond its bytes.
 pub(crate) const STRING_OVERHEAD: usize = 32;
 /// The counted size of a function object.
-pub(crate) const FUNCTION_SIZE: usize = 80;
+pub(crate) const FUNCTION_SIZE: usize = 72;
 /// The counted size of a cell.
-pub(crate) const CELL_SIZE: usize = 32;
+pub(crate) const CELL_SIZE: usize = 24;
 /// The counted size of a userdata object (its host data is the host's).
-pub(crate) const USERDATA_SIZE: usize = 56;
+pub(crate) const USERDATA_SIZE: usize = 48;
 /// The counted size of a table object beyond its parts.
-pub(crate) const TABLE_SIZE: usize = 104;
+pub(crate) const TABLE_SIZE: usize = 96;
 
 // An object's counted size covers its arena slot on 64-bit targets, the largest, so an empty slot counts as much as
 // the object it held.
@@ -663,7 +671,7 @@ pub(crate) const TABLE_SIZE: usize = 104;
 const _: () = {
     assert!(std::mem::size_of::<Slot<LuaString>>() <= STRING_OVERHEAD);
     assert!(std::mem::size_of::<Slot<Function>>() <= FUNCTION_SIZE);
-    assert!(std::mem::size_of::<Slot<Value>>() <= CELL_SIZE);
+    assert!(std::mem::size_of::<Slot<SlotVal>>() <= CELL_SIZE);
     assert!(std::mem::size_of::<Slot<Userdata>>() <= USERDATA_SIZE);
     assert!(std::mem::size_of::<Slot<Table>>() <= TABLE_SIZE);
 };
@@ -703,7 +711,7 @@ impl Heap {
     /// values moved past the cursor are still traced. Any code that shifts an array part this way must call it; no
     /// code does yet (an array part only grows at its end), so only the tests use it.
     #[cfg(test)]
-    pub(crate) fn array_shifted(&mut self, t: TableId, gap: usize) {
+    pub(crate) fn array_shifted(&mut self, t: LocalHandle, gap: usize) {
         if let Some(Partial::Table {
             id,
             array: Some(from),
@@ -718,11 +726,9 @@ impl Heap {
 
     /// The write barrier: while marking, a value stored into an object is grayed, so that the object, if already
     /// traced, does not hide it from the collection.
-    #[inline]
-    pub(crate) fn barrier(&mut self, value: Value) {
-        if self.phase == Phase::Marking
-            && !matches!(value, Value::Nil | Value::Boolean(_) | Value::Number(_))
-        {
+    #[inline(always)]
+    pub(crate) fn barrier(&mut self, value: SlotVal) {
+        if value.is_gc_object() && self.phase == Phase::Marking {
             self.gray.push(value);
             self.count_gray();
         }
@@ -756,7 +762,7 @@ impl Heap {
     }
 
     /// The interned string with these bytes, made if needed.
-    pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<StrId, LuaError> {
+    pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<LocalHandle, LuaError> {
         let hash = self.hasher.bytes(bytes);
         let mask = self.intern.len() - 1;
         let mut slot = home(hash) & mask;
@@ -767,7 +773,7 @@ impl Heap {
                 let s = self.strings.get(id);
                 if s.hash == hash && *s.bytes == *bytes {
                     self.strings.keep(id);
-                    return Ok(StrId(id));
+                    return Ok(id);
                 }
             }
             slot = (slot + 1) & mask;
@@ -816,7 +822,7 @@ impl Heap {
         }
         self.intern[slot] = (hash & 0xffff_ffff) << 32 | u64::from(id.index() + 1);
         self.interned += 1;
-        Ok(StrId(id))
+        Ok(id)
     }
 
     /// Moves the string index to `size` entries (a power of two, more than twice the strings), from its own entries.
@@ -905,38 +911,38 @@ impl Heap {
         (self.interned * 4).next_power_of_two().max(1024)
     }
 
-    #[inline]
-    pub(crate) fn string(&self, id: StrId) -> &[u8] {
-        &self.strings.get(id.0).bytes
+    #[inline(always)]
+    pub(crate) fn string(&self, id: LocalHandle) -> &[u8] {
+        &self.strings.get(id).bytes
     }
 
     /// A string's bytes, shared.
-    pub(crate) fn string_rc(&self, id: StrId) -> Rc<[u8]> {
-        self.strings.get(id.0).bytes.clone()
+    pub(crate) fn string_rc(&self, id: LocalHandle) -> Rc<[u8]> {
+        self.strings.get(id).bytes.clone()
     }
 
-    #[inline]
-    pub(crate) fn table(&self, id: TableId) -> &Table {
-        self.tables.get(id.0)
+    #[inline(always)]
+    pub(crate) fn table(&self, id: LocalHandle) -> &Table {
+        self.tables.get(id)
     }
 
     /// Sets a table's metatable (behind the barrier).
-    pub(crate) fn set_metatable(&mut self, id: TableId, metatable: Option<TableId>) {
+    pub(crate) fn set_metatable(&mut self, id: LocalHandle, metatable: Option<LocalHandle>) {
         if let Some(mt) = metatable {
-            self.barrier(Value::Table(mt));
+            self.barrier(SlotVal::Table(mt));
         }
-        self.tables.get_mut(id.0).metatable = metatable;
+        self.tables.get_mut(id).metatable = metatable;
     }
 
     /// Sets a cell's value (behind the barrier).
     #[inline]
-    pub(crate) fn set_cell(&mut self, cell: CellId, value: Value) {
+    pub(crate) fn set_cell(&mut self, cell: LocalHandle, value: SlotVal) {
         self.barrier(value);
-        *self.cells.get_mut(cell.0) = value;
+        *self.cells.get_mut(cell) = value;
     }
 
     /// A new table with room for `array` array items and `hash` other keys, counted before its storage exists.
-    pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<TableId, LuaError> {
+    pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
         let bytes =
             Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
@@ -961,14 +967,14 @@ impl Heap {
                 self.swept_delta = self.swept_delta.saturating_add(bytes);
             }
         }
-        Ok(TableId(id))
+        Ok(id)
     }
 
-    pub(crate) fn new_function(&mut self, function: Function) -> Result<FuncId, LuaError> {
+    pub(crate) fn new_function(&mut self, function: Function) -> Result<LocalHandle, LuaError> {
         let size = FUNCTION_SIZE
             + match &function {
-                Function::Lua { upvalues, .. } => upvalues.len() * HANDLE_BYTES,
-                Function::Native { upvalues, .. } => upvalues.len() * VALUE_BYTES,
+                Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
+                Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
             };
         let charged = self.reserve_function(size)?;
         Ok(self.insert_function(function, size, charged))
@@ -980,8 +986,8 @@ impl Heap {
         &mut self,
         upvalue_count: usize,
         build: impl FnOnce() -> Function,
-    ) -> Result<FuncId, LuaError> {
-        let size = FUNCTION_SIZE + upvalue_count * HANDLE_BYTES;
+    ) -> Result<LocalHandle, LuaError> {
+        let size = FUNCTION_SIZE + upvalue_count * LOCAL_HANDLE_BYTES;
         let charged = self.reserve_function(size)?;
         let function = build();
         assert!(
@@ -1004,13 +1010,13 @@ impl Heap {
         Ok(self.memory - before)
     }
 
-    fn insert_function(&mut self, function: Function, size: usize, charged: usize) -> FuncId {
+    fn insert_function(&mut self, function: Function, size: usize, charged: usize) -> LocalHandle {
         // Born marked during a collection, so what it refers to is grayed here: nothing else would trace it.
         if self.phase == Phase::Marking {
             match &function {
                 Function::Lua { upvalues, env, .. } => {
-                    self.gray.extend(upvalues.iter().map(|c| Value::Cell(*c)));
-                    self.gray.push(Value::Table(*env));
+                    self.gray.extend(upvalues.iter().map(|c| SlotVal::Cell(*c)));
+                    self.gray.push(SlotVal::Table(*env));
                 }
                 Function::Native { upvalues, .. } => self.gray.extend_from_slice(upvalues),
             }
@@ -1026,10 +1032,10 @@ impl Heap {
                 self.swept_delta = self.swept_delta.saturating_add(size);
             }
         }
-        FuncId(id)
+        id
     }
 
-    pub(crate) fn new_cell(&mut self, value: Value) -> Result<CellId, LuaError> {
+    pub(crate) fn new_cell(&mut self, value: SlotVal) -> Result<LocalHandle, LuaError> {
         let ceiling = self.ceiling();
         let before = self.memory;
         self.cells.reserve(
@@ -1051,14 +1057,14 @@ impl Heap {
                 self.swept_delta = self.swept_delta.saturating_add(CELL_SIZE);
             }
         }
-        Ok(CellId(id))
+        Ok(id)
     }
 
     pub(crate) fn new_userdata(
         &mut self,
         data: Box<dyn Any>,
-        metatable: Option<TableId>,
-    ) -> Result<UserdataId, LuaError> {
+        metatable: Option<LocalHandle>,
+    ) -> Result<LocalHandle, LuaError> {
         let bytes = std::mem::size_of_val(data.as_ref());
         self.new_userdata_charged(data, metatable, bytes)
     }
@@ -1066,9 +1072,9 @@ impl Heap {
     pub(crate) fn new_userdata_charged(
         &mut self,
         data: Box<dyn Any>,
-        metatable: Option<TableId>,
+        metatable: Option<LocalHandle>,
         bytes: usize,
-    ) -> Result<UserdataId, LuaError> {
+    ) -> Result<LocalHandle, LuaError> {
         let size = bytes
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
@@ -1083,7 +1089,7 @@ impl Heap {
         )?;
         let charged = self.memory - before;
         if let Some(mt) = metatable {
-            self.barrier(Value::Table(mt));
+            self.barrier(SlotVal::Table(mt));
         }
         let id = self.userdata.insert(Userdata {
             data,
@@ -1099,60 +1105,64 @@ impl Heap {
                 self.swept_delta = self.swept_delta.saturating_add(size);
             }
         }
-        Ok(UserdataId(id))
+        Ok(id)
     }
 
     /// The hash of a table key (not nil, not NaN).
     #[inline]
-    pub(crate) fn key_hash(&self, key: Value) -> u64 {
+    pub(crate) fn key_hash(&self, key: SlotVal) -> u64 {
         match key {
-            Value::String(s) => self.strings.get(s.0).hash,
-            Value::Number(n) => self.hasher.number(n),
-            Value::Boolean(b) => self.hasher_word(2, u64::from(b)),
-            Value::Table(t) => self.hasher_word(3, u64::from(t.0.index())),
-            Value::Function(f) => self.hasher_word(4, u64::from(f.0.index())),
-            Value::Userdata(u) => self.hasher_word(5, u64::from(u.0.index())),
-            Value::Thread(t) => self.hasher_word(6, u64::from(t.0.index())),
-            Value::Nil | Value::Cell(_) => 0,
+            SlotVal::String(s) => self.strings.get(s).hash,
+            SlotVal::Number(n) => self.hasher.number(n),
+            SlotVal::Boolean(b) => self.hasher_word(2, u64::from(b)),
+            SlotVal::Table(t) => self.hasher_word(3, u64::from(t.index())),
+            SlotVal::Function(f) => self.hasher_word(4, u64::from(f.index())),
+            SlotVal::Userdata(u) => self.hasher_word(5, u64::from(u.index())),
+            SlotVal::Thread(t) => self.hasher_word(6, u64::from(t.index())),
+            SlotVal::Nil | SlotVal::Cell(_) => 0,
         }
     }
 
+    #[inline(always)]
     fn hasher_word(&self, tag: u8, word: u64) -> u64 {
         self.hasher.word(tag, word)
     }
 
     /// `t[key]` without metamethods.
     #[inline]
-    pub(crate) fn raw_get(&self, t: TableId, key: Value) -> Value {
-        let table = self.tables.get(t.0);
+    pub(crate) fn raw_get(&self, t: LocalHandle, key: SlotVal) -> SlotVal {
+        let table = self.tables.get(t);
         match key {
-            Value::Number(n) => {
-                if let Some(i) = crate::number::to_integer(n) {
-                    return table.get_int(i, &self.hasher);
+            SlotVal::Number(n) => {
+                if let Some(idx) = crate::number::to_array_index(n) {
+                    if let Some(&value) = table.array().get(idx) {
+                        return value;
+                    }
                 }
                 table.get(key, self.hasher.number(n))
             }
-            Value::String(s) => table.get(key, self.strings.get(s.0).hash),
-            Value::Nil => Value::Nil,
+            SlotVal::String(s) => table.get_string_with_slot(key, self.strings.get(s).hash).0,
+            SlotVal::Nil => SlotVal::Nil,
             _ => table.get(key, self.key_hash(key)),
         }
     }
 
     /// Clears only an existing entry for failed-operation cleanup, with no allocation or structural changes.
-    pub(crate) fn clear_existing(&mut self, table: TableId, key: Value) {
+    pub(crate) fn clear_existing(&mut self, table: LocalHandle, key: SlotVal) {
         let hash = self.key_hash(key);
-        self.tables.get_mut(table.0).clear_existing(key, hash);
+        self.tables.get_mut(table).clear_existing(key, hash);
     }
 
     /// Writes through one budgeted mutation path: all storage is charged before reserving it.
+    /// Returns `Some(slot)` when written into `entries[slot]`.
     pub(crate) fn raw_set_budgeted(
         &mut self,
-        t: TableId,
-        key: Value,
-        value: Value,
-    ) -> Result<(), LuaError> {
+        t: LocalHandle,
+        key: SlotVal,
+        value: SlotVal,
+    ) -> Result<Option<usize>, LuaError> {
         let hash = match key {
-            Value::Number(number) => WriteHash::Number(number),
+            SlotVal::Number(number) => WriteHash::Number(number),
             _ => WriteHash::Ready(self.key_hash(key)),
         };
         let hasher = self.hasher;
@@ -1160,7 +1170,7 @@ impl Heap {
         self.barrier(value);
         let ceiling = self.ceiling();
         let count_swept =
-            self.phase == Phase::Sweeping && (t.0.index() as usize) < self.tables.swept_cursor();
+            self.phase == Phase::Sweeping && (t.index() as usize) < self.tables.swept_cursor();
         let memory = &mut self.memory;
         let swept_delta = &mut self.swept_delta;
         let fuel = &mut self.fuel;
@@ -1176,7 +1186,7 @@ impl Heap {
             }
             Ok(())
         };
-        self.tables.get_mut(t.0).set(
+        self.tables.get_mut(t).set(
             key,
             || match hash {
                 WriteHash::Number(number) => hasher.number(number),

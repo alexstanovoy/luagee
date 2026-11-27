@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::heap::{Function, NativeFn};
 use crate::parser::ParseError;
-use crate::value::{StrId, TableId, Value};
+use crate::value::{LocalHandle, SlotVal, TableId, Value};
 use crate::vm::{LuaError, PrintSink, Thrown, Vm};
 use crate::{Error, Limit, Limits};
 
@@ -61,9 +61,9 @@ impl Drop for CallScope<'_> {
 pub(crate) fn compile_chunk(
     vm: &mut Vm,
     source: &[u8],
-    name: StrId,
+    name: LocalHandle,
     chunk: &str,
-) -> Result<Result<Value, String>, LuaError> {
+) -> Result<Result<SlotVal, String>, LuaError> {
     let budget = vm.heap.cap.saturating_sub(vm.heap.memory);
     let block = match crate::parser::parse(
         source,
@@ -101,7 +101,7 @@ pub(crate) fn compile_chunk(
         }
     };
     vm.heap.record_swept_delta(charged_protos);
-    Ok(Ok(Value::Function(id)))
+    Ok(Ok(SlotVal::Function(id)))
 }
 
 impl Lua {
@@ -164,11 +164,13 @@ impl Lua {
             other => other,
         };
         let compiled = compiled.map_err(|e| to_error(&mut Some(vm), e))?;
-        compiled.map_err(|message: String| Error::Syntax {
-            chunk: chunk.to_owned(),
-            line: line_of(&message),
-            message,
-        })
+        compiled
+            .map(|slot| vm.to_value(slot))
+            .map_err(|message: String| Error::Syntax {
+                chunk: chunk.to_owned(),
+                line: line_of(&message),
+                message,
+            })
     }
 
     /// Calls a function with arguments under the call's and the tick's fuel; its results.
@@ -196,12 +198,19 @@ impl Lua {
             for &value in args {
                 vm.validate(value)?;
             }
-            vm.push(function)?;
+            vm.push(SlotVal::from_validated(function))?;
             for &arg in args {
-                vm.push(arg)?;
+                vm.push(SlotVal::from_validated(arg))?;
             }
             let count = vm.call_value(slot, args.len())?;
-            Ok(vm.stack[slot..slot + count].to_vec())
+            if vm.heap.memory > vm.heap.cap {
+                vm.gc_point()?;
+            }
+            let owner = vm.owner;
+            Ok(vm.stack[slot..slot + count]
+                .iter()
+                .map(|&v| v.to_value(owner))
+                .collect())
         })();
         let result = if vm.retired {
             Err(Error::Runtime {
@@ -214,7 +223,7 @@ impl Lua {
                 // The message goes to the host as text: converting a script's string of any length is paid first.
                 if let LuaError::Runtime(thrown) = &error {
                     if let Value::String(message) = thrown.value {
-                        let length = vm.heap.string(message).len();
+                        let length = vm.heap.string(message.0.to_local()).len();
                         if let Err(limit) = vm.charge_fuel(length as u64 / 16) {
                             return to_error(&mut Some(vm), limit);
                         }
@@ -269,14 +278,14 @@ impl Lua {
     /// The globals table.
     #[must_use]
     pub fn globals(&self) -> TableId {
-        self.vm.globals
+        self.vm.to_table_id(self.vm.globals)
     }
 
     /// `globals[name]`, without metamethods.
     pub fn global(&mut self, name: &str) -> Result<Value, Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.get_field(vm.globals, name))
+        vm.unmetered(|vm| vm.get_field(vm.globals, name).map(|v| vm.to_value(v)))
             .map_err(|e| to_error(&mut Some(vm), e))
     }
 
@@ -286,7 +295,7 @@ impl Lua {
         let vm = &mut self.vm;
         vm.unmetered(|vm| {
             vm.validate(value)
-                .and_then(|()| vm.set_field(vm.globals, name, value))
+                .and_then(|()| vm.set_field(vm.globals, name, SlotVal::from_validated(value)))
         })
         .map_err(|e| to_error(&mut Some(vm), e))
     }
@@ -303,7 +312,7 @@ impl Lua {
         let id = vm
             .unmetered(|vm| vm.heap.new_function(function))
             .map_err(|e| to_error(&mut Some(vm), e))?;
-        Ok(Value::Function(id))
+        Ok(vm.to_value(SlotVal::Function(id)))
     }
 
     /// A userdata value carrying host data, with a metatable (its methods and operators) or none.
@@ -316,13 +325,17 @@ impl Lua {
         let vm = &mut self.vm;
         let id = vm
             .unmetered(|vm| {
-                if let Some(meta) = metatable {
-                    vm.validate(Value::Table(meta))?;
-                }
-                vm.heap.new_userdata(data, metatable)
+                let meta_local = match metatable {
+                    Some(meta) => {
+                        vm.validate(Value::Table(meta))?;
+                        Some(meta.0.to_local())
+                    }
+                    None => None,
+                };
+                vm.heap.new_userdata(data, meta_local)
             })
             .map_err(|e| to_error(&mut Some(vm), e))?;
-        Ok(Value::Userdata(id))
+        Ok(vm.to_value(SlotVal::Userdata(id)))
     }
 
     /// The host data of a userdata value, if it is one of type `T`.
@@ -405,7 +418,7 @@ fn to_error(vm: &mut Option<&mut Vm>, error: LuaError) -> Error {
                 value, traceback, ..
             } = *thrown;
             let message = match (vm, value) {
-                (Some(vm), Value::String(s)) => text(vm, s),
+                (Some(vm), Value::String(s)) => text(vm, s.0.to_local()),
                 (Some(vm), Value::Number(n)) => {
                     let _ = vm;
                     crate::number::format(n)
@@ -421,6 +434,6 @@ fn to_error(vm: &mut Option<&mut Vm>, error: LuaError) -> Error {
     }
 }
 
-fn text(vm: &Vm, s: StrId) -> String {
+fn text(vm: &Vm, s: LocalHandle) -> String {
     String::from_utf8_lossy(vm.heap.string(s)).into_owned()
 }

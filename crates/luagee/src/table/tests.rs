@@ -12,6 +12,7 @@ pub(super) fn note_storage_construction() {
 use super::Table;
 use crate::Value;
 use crate::heap::KeyHasher;
+use crate::value::SlotVal;
 
 #[test]
 fn dense_array_writes_do_not_evaluate_the_hash() {
@@ -21,20 +22,20 @@ fn dense_array_writes_do_not_evaluate_the_hash() {
     for (key, value) in [(1.0, 10.0), (2.0, 20.0), (1.0, 30.0)] {
         table
             .set(
-                Value::Number(key),
+                SlotVal::Number(key),
                 || {
                     hashes.set(hashes.get() + 1);
                     hasher.number(key)
                 },
-                Value::Number(value),
+                SlotVal::Number(value),
                 &hasher,
                 &mut |_, _| Ok(()),
             )
             .expect("array write");
     }
     assert_eq!(hashes.get(), 0, "array storage never needs a key hash");
-    assert_eq!(table.get_int(1, &hasher), Value::Number(30.0));
-    assert_eq!(table.get_int(2, &hasher), Value::Number(20.0));
+    assert_eq!(table.get_int(1, &hasher), SlotVal::Number(30.0));
+    assert_eq!(table.get_int(2, &hasher), SlotVal::Number(20.0));
 }
 
 #[test]
@@ -45,12 +46,12 @@ fn sparse_numeric_writes_hash_once_and_still_migrate() {
     for key in [3.0, 2.0, 1.0] {
         table
             .set(
-                Value::Number(key),
+                SlotVal::Number(key),
                 || {
                     hashes.set(hashes.get() + 1);
                     hasher.number(key)
                 },
-                Value::Number(key * 10.0),
+                SlotVal::Number(key * 10.0),
                 &hasher,
                 &mut |_, _| Ok(()),
             )
@@ -60,9 +61,9 @@ fn sparse_numeric_writes_hash_once_and_still_migrate() {
     assert_eq!(
         table.array(),
         &[
-            Value::Number(10.0),
-            Value::Number(20.0),
-            Value::Number(30.0)
+            SlotVal::Number(10.0),
+            SlotVal::Number(20.0),
+            SlotVal::Number(30.0)
         ]
     );
 }
@@ -74,9 +75,9 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
     for key in [4.0, 3.0, 1.0] {
         table
             .set(
-                Value::Number(key),
+                SlotVal::Number(key),
                 || hasher.number(key),
-                Value::Number(key),
+                SlotVal::Number(key),
                 &hasher,
                 &mut |_, _| Ok(()),
             )
@@ -84,20 +85,20 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
     }
     table
         .set(
-            Value::Number(2.0),
+            SlotVal::Number(2.0),
             || hasher.number(2.0),
-            Value::Nil,
+            SlotVal::Nil,
             &hasher,
             &mut |_, _| Ok(()),
         )
         .expect("nil gap write");
-    assert_eq!(table.get_int(2, &hasher), Value::Nil);
-    assert_eq!(table.get_int(3, &hasher), Value::Number(3.0));
+    assert_eq!(table.get_int(2, &hasher), SlotVal::Nil);
+    assert_eq!(table.get_int(3, &hasher), SlotVal::Number(3.0));
     table
         .set(
-            Value::Number(2.0),
+            SlotVal::Number(2.0),
             || hasher.number(2.0),
-            Value::Number(2.0),
+            SlotVal::Number(2.0),
             &hasher,
             &mut |_, _| Ok(()),
         )
@@ -105,10 +106,10 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
     assert_eq!(
         table.array(),
         &[
-            Value::Number(1.0),
-            Value::Number(2.0),
-            Value::Number(3.0),
-            Value::Number(4.0)
+            SlotVal::Number(1.0),
+            SlotVal::Number(2.0),
+            SlotVal::Number(3.0),
+            SlotVal::Number(4.0)
         ]
     );
 }
@@ -118,16 +119,16 @@ fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() 
     let mut table = Table::default();
     let hasher = KeyHasher::new([1, 2]);
     for (key, value) in [
-        (1.0, Value::Boolean(true)),
-        (2.0, Value::Boolean(true)),
-        (-1.0, Value::Boolean(true)),
-        (-2.0, Value::Boolean(true)),
-        (2.0, Value::Nil),
-        (-1.0, Value::Nil),
+        (1.0, SlotVal::Boolean(true)),
+        (2.0, SlotVal::Boolean(true)),
+        (-1.0, SlotVal::Boolean(true)),
+        (-2.0, SlotVal::Boolean(true)),
+        (2.0, SlotVal::Nil),
+        (-1.0, SlotVal::Nil),
     ] {
         table
             .set(
-                Value::Number(key),
+                SlotVal::Number(key),
                 || hasher.number(key),
                 value,
                 &hasher,
@@ -135,15 +136,14 @@ fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() 
             )
             .expect("write");
     }
-    let key = Value::Number(1.0);
-    let hash = hasher.number(1.0);
+    let key = SlotVal::Number(1.0);
     assert!(matches!(
-        table.next(key, hash, 1),
+        table.next(key, || hasher.number(1.0), 1),
         Err(super::NextError::Unaffordable)
     ));
     assert!(matches!(
-        table.next(key, hash, 2),
-        Ok((Some((Value::Number(-2.0), Value::Boolean(true))), 2))
+        table.next(key, || hasher.number(1.0), 2),
+        Ok((Some((SlotVal::Number(-2.0), SlotVal::Boolean(true))), 2))
     ));
 }
 
@@ -154,26 +154,27 @@ fn nil_gap_write_detects_a_broken_storage_invariant() {
     let hasher = KeyHasher::new([1, 2]);
     let mut table = Table::default();
     table.entries.push(super::Entry {
-        key: Value::Number(1.0),
-        value: Value::Number(7.0),
+        key: SlotVal::Number(1.0),
+        value: SlotVal::Number(7.0),
         hash: hasher.number(1.0),
     });
     table.index = vec![0; 4];
     table.place(0);
     let _ = table.set(
-        Value::Number(1.0),
+        SlotVal::Number(1.0),
         || hasher.number(1.0),
-        Value::Nil,
+        SlotVal::Nil,
         &hasher,
         &mut |_, _| Ok(()),
     );
 }
 
-/// `table.new` hints reserve up to some 360 KB: refused by the memory cap before any of it is allocated, the hash
-/// part's index included (a 4096-key hint: 229 KB of entries and 32 KB of index, refused with 245 KB of room).
+/// `table.new` hints reserve storage counted before allocation: a 4096-key hint (~196 KB of entries and index)
+/// is refused when less room remains under the memory cap.
 #[test]
 fn table_new_is_refused_by_the_memory_cap_before_allocating_its_storage() {
-    for (array, room) in [(4096.0, 100_000), (0.0, 245_000)] {
+    let planned_hash = Table::planned_bytes(0, 4096).expect("planned hash");
+    for (array, room) in [(4096.0, 100_000), (0.0, planned_hash - 16_000)] {
         table_new_is_refused_before_allocating(array, room);
     }
 }

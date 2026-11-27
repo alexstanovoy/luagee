@@ -21,7 +21,7 @@ fn four_slot_heap(cap: usize) -> Heap {
 #[test]
 fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
     let price =
-        1 + (4 * TABLE_SIZE / (crate::value::VALUE_BYTES * crate::vm::VALUES_PER_FUEL)) as u64;
+        1 + (4 * TABLE_SIZE / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64;
     for initial in [price - 1, price] {
         let mut heap = four_slot_heap(9 * TABLE_SIZE);
         let before = heap.memory;
@@ -55,7 +55,7 @@ fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
 #[test]
 fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
     let price = 1
-        + (4 * super::STRING_OVERHEAD / (crate::value::VALUE_BYTES * crate::vm::VALUES_PER_FUEL))
+        + (4 * super::STRING_OVERHEAD / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL))
             as u64;
     for initial in [price - 1, price] {
         let mut heap = Heap::new(1 << 20, [1, 2], 1);
@@ -279,7 +279,7 @@ fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
     arena.end_sweep(0);
     let replacement = arena.insert(41);
     assert_ne!(last.index(), replacement.index());
-    assert!(arena.try_get(last).is_none());
+    assert!(arena.try_get(last.with_owner(0)).is_none());
 }
 
 #[test]
@@ -302,7 +302,24 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
         let fresh = arena.insert(i);
         assert!(fresh.generation() > victim.generation());
     }
-    assert!(arena.try_get(victim).is_none());
+    assert!(arena.try_get(victim.with_owner(1)).is_none());
+}
+
+#[test]
+fn inline_word_siphash_matches_generic_byte_siphash() {
+    let hasher = super::KeyHasher::new([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
+    for (tag, word) in [
+        (1u8, 0u64),
+        (1, 1.0_f64.to_bits()),
+        (1, (-42.5_f64).to_bits()),
+        (2, 1),
+        (3, u64::MAX),
+    ] {
+        let mut buf = [0u8; 9];
+        buf[0] = tag;
+        buf[1..].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(hasher.word(tag, word), hasher.bytes(buf));
+    }
 }
 
 #[test]

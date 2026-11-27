@@ -2,8 +2,8 @@
 //! stopped by fuel anywhere and resumed by the next call.
 
 use super::Phase;
-use crate::heap::Function;
-use crate::heap::Partial;
+use crate::heap::{Function, Partial};
+use crate::value::SlotVal;
 use crate::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 
 /// A table of `{i}` tables at keys 2..=count in its hash part, rooted by a global; marking started and run until the
@@ -105,7 +105,7 @@ fn a_coroutine_traced_before_it_runs_is_traced_again_when_it_stops() {
     lua.collect().expect("collects");
     let vm = lua.vm();
     vm.gc_start().expect("marking starts");
-    vm.trace(co);
+    vm.trace(SlotVal::from_validated(co));
     while let Some(Partial::Thread { .. }) = vm.heap.partial {
         vm.trace_gray(1).expect("traces the coroutine");
     }
@@ -275,11 +275,11 @@ fn a_store_into_a_traced_cell_keeps_the_value_stored() {
     let Value::Function(id) = f else {
         panic!("a function")
     };
-    let Function::Lua { upvalues, .. } = vm.heap.functions.get(id.0) else {
+    let Function::Lua { upvalues, .. } = vm.heap.functions.get(id.0.to_local()) else {
         panic!("a Lua function")
     };
-    let cell = Value::Cell(upvalues[0]);
-    vm.trace(f);
+    let cell = SlotVal::Cell(upvalues[0]);
+    vm.trace(SlotVal::from_validated(f));
     vm.trace(cell);
     moved_then_checked(lua, "f(t[1]) t[1] = nil", "assert(f()[1] == 1)");
 }
@@ -337,7 +337,8 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
             vm.trace_gray(16).expect("ends the object half traced");
         }
         // Traced already or not: tracing it again in pieces is what is tested.
-        vm.heap.tables.mark(id.0);
+        let id = id.0.to_local();
+        vm.heap.tables.mark(id);
         vm.heap.partial = Some(Partial::Table { id, entries, array });
         vm.trace_gray(AMPLE as usize).expect("traces");
         assert!(vm.heap.partial.is_none(), "the pieces ended");
@@ -372,6 +373,7 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
     let Value::Table(u) = lua.exec("u", b"return u").expect("u")[0] else {
         panic!("a table")
     };
+    let u = u.0.to_local();
     let vm = lua.vm();
     let mut gap = None;
     for _ in 0..1_000_000 {
@@ -389,7 +391,7 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
         vm.trace_gray(16).expect("traces");
     }
     let gap = gap.expect("the array part is half traced");
-    vm.heap.tables.get_mut(u.0).shift_array(gap);
+    vm.heap.tables.get_mut(u).shift_array(gap);
     vm.heap.array_shifted(u, gap);
     lua.collect().expect("collects");
     let check = format!("for i = 1, 20000 do assert(u[i + {gap}][1] == i, i) end");
