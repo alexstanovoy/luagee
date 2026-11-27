@@ -113,6 +113,40 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
     );
 }
 
+#[test]
+fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() {
+    let mut table = Table::default();
+    let hasher = KeyHasher::new([1, 2]);
+    for (key, value) in [
+        (1.0, Value::Boolean(true)),
+        (2.0, Value::Boolean(true)),
+        (-1.0, Value::Boolean(true)),
+        (-2.0, Value::Boolean(true)),
+        (2.0, Value::Nil),
+        (-1.0, Value::Nil),
+    ] {
+        table
+            .set(
+                Value::Number(key),
+                || hasher.number(key),
+                value,
+                &hasher,
+                &mut |_, _| Ok(()),
+            )
+            .expect("write");
+    }
+    let key = Value::Number(1.0);
+    let hash = hasher.number(1.0);
+    assert!(matches!(
+        table.next(key, hash, 1),
+        Err(super::NextError::Unaffordable)
+    ));
+    assert!(matches!(
+        table.next(key, hash, 2),
+        Ok((Some((Value::Number(-2.0), Value::Boolean(true))), 2))
+    ));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the next array key has no live hash entry")]

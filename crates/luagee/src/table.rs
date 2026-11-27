@@ -357,7 +357,7 @@ impl Table {
         hash: u64,
         limit: usize,
     ) -> Result<(Option<(Value, Value)>, usize), NextError> {
-        let mut at = match key {
+        let start = match key {
             Value::Nil => 0,
             _ => match self.array_slot(key) {
                 Some(i) if i < self.array.len() => i + 1,
@@ -367,26 +367,34 @@ impl Table {
                 }
             },
         };
-        let start = at;
-        let slots = self.array.len() + self.entries.len();
-        while at < slots {
-            let found = if at < self.array.len() {
-                let value = self.array[at];
-                (value != Value::Nil).then(|| (Value::Number((at + 1) as f64), value))
-            } else {
-                let entry = &self.entries[at - self.array.len()];
-                (entry.value != Value::Nil).then_some((entry.key, entry.value))
-            };
-            if found.is_some() {
-                return Ok((found, at - start));
-            }
-            if at - start == limit {
-                return Err(NextError::Unaffordable);
-            }
-            crate::work::visit(crate::work::Work::Steps, 1);
-            at += 1;
+        // The next live slot costs nothing, so look one slot past the affordable holes.
+        let end = start
+            .saturating_add(limit)
+            .saturating_add(1)
+            .min(self.slots());
+        let split = self.array.len();
+        let array = &self.array[start.min(split)..end.min(split)];
+        if let Some(offset) = array.iter().position(|value| !matches!(value, Value::Nil)) {
+            crate::work::visit(crate::work::Work::Steps, offset);
+            let key = Value::Number((start + offset + 1) as f64);
+            return Ok((Some((key, array[offset])), offset));
         }
-        Ok((None, at - start))
+        let entries = &self.entries[start.saturating_sub(split)..end.saturating_sub(split)];
+        if let Some(offset) = entries
+            .iter()
+            .position(|entry| !matches!(entry.value, Value::Nil))
+        {
+            let skipped = array.len() + offset;
+            crate::work::visit(crate::work::Work::Steps, skipped);
+            let entry = &entries[offset];
+            return Ok((Some((entry.key, entry.value)), skipped));
+        }
+        let skipped = end - start;
+        crate::work::visit(crate::work::Work::Steps, skipped.min(limit));
+        if skipped > limit {
+            return Err(NextError::Unaffordable);
+        }
+        Ok((None, skipped))
     }
 
     /// Removes every key, keeping the storage (`table.clear`): as assigning nil to each, so a `next` loop over the
