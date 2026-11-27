@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.5 (2026-11-27)
+
+- **Deterministic math.** Opt in with `Limits::with_math_mode(MathMode::Deterministic)` for reproducible
+  binary64 transcendental results. Native platform math remains the default.
+- **Compatibility.** The minimum supported Rust version is 1.85.
+- **OOM recovery.** Collection reclaims unused arena storage and preserves handle generations.
+- **VM performance.** Use 16-byte `SlotVal` registers, 8-byte `Op` instructions, and polymorphic inline caches
+  for field and global accesses.
+- **Fuel pricing.** Prepay rendering, native callbacks, bulk library operations, traceback frames, storage growth,
+  and compiler goto transfers. Hosts that tune call or tick budgets may see different exhaustion points.
+
 ## 0.1.4 (2026-11-27)
 
 - **Table hot-path performance.** Replaced the full-capacity scan in `Table::next` with bounded range scans over live array and hash slices (`1.72×` faster sparse `next`/`pairs` traversal with identical traversal order and fuel accounting), specialized SipHash-2-4 for fixed-size 8-byte integer and pointer table keys (`1.11×` faster sparse ID lookups), and reused the cached string hash directly in `Table::get_str` (`1.05×` faster string-keyed field reads) with zero public API, fuel, memory, or determinism changes.
