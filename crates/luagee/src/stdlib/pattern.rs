@@ -290,8 +290,10 @@ impl<'a> Matcher<'a> {
             let matched = self.item_matches(current, p, end)?;
             match self.pattern.get(end) {
                 Some(b'?') => {
-                    if matched && let Some(result) = self.do_match(s + 1, end + 1)? {
-                        return Ok(Some(result));
+                    if matched {
+                        if let Some(result) = self.do_match(s + 1, end + 1)? {
+                            return Ok(Some(result));
+                        }
                     }
                     p = end + 1;
                 }

@@ -60,9 +60,10 @@ impl KeyHasher {
         let mut v1 = self.k1 ^ 0x646f_7261_6e64_6f6d;
         let mut v2 = self.k0 ^ 0x6c79_6765_6e65_7261;
         let mut v3 = self.k1 ^ 0x7465_6462_7974_6573;
-        let (chunks, remainder) = data.as_chunks::<8>();
+        let chunks = data.chunks_exact(8);
+        let remainder = chunks.remainder();
         for chunk in chunks {
-            let m = u64::from_le_bytes(*chunk);
+            let m = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
             v3 ^= m;
             sip_round!(v0, v1, v2, v3);
             v0 ^= m;
@@ -125,6 +126,8 @@ pub(crate) struct Arena<T> {
     free: Vec<u32>,
     /// The objects held.
     objects: usize,
+    /// Highest generation seen in any truncated tail slot; newly pushed slots start above it.
+    min_generation: u32,
     /// How far a collection's sweep got: an object made below it is born unmarked, at or above it (all of the arena
     /// while marking, or before the sweep reaches the arena) born marked, so that the sweep spares it. `usize::MAX`
     /// when no collection runs.
@@ -144,6 +147,7 @@ impl<T> Arena<T> {
             slots: Vec::new(),
             free: Vec::new(),
             objects: 0,
+            min_generation: 0,
             swept: usize::MAX,
         }
     }
@@ -157,7 +161,7 @@ impl<T> Arena<T> {
                 self.slots.push(Slot {
                     object: None,
                     marked: false,
-                    generation: 0,
+                    generation: self.min_generation,
                 });
                 self.slots.len() - 1
             }
@@ -386,6 +390,70 @@ impl<T> Arena<T> {
     #[inline]
     pub(crate) fn swept_cursor(&self) -> usize {
         self.swept
+    }
+
+    /// Trailing prefix length keeping all live slots and any retired (u32::MAX generation) slots.
+    fn live_tail(&self) -> usize {
+        let mut len = self.slots.len();
+        while len > 0 {
+            let slot = &self.slots[len - 1];
+            if slot.object.is_some() || slot.generation == u32::MAX {
+                break;
+            }
+            len -= 1;
+        }
+        len
+    }
+
+    /// Whether shrinking can reclaim oversized arena capacity, and the work required.
+    pub(crate) fn shrinkable(&self) -> Option<usize> {
+        let len_cap = self.slots.len().next_power_of_two().max(4);
+        let tail_reclaimable = self
+            .slots
+            .last()
+            .is_none_or(|s| s.object.is_none() && s.generation < u32::MAX);
+        let slots_over = self.slots.capacity() > 64
+            && self.objects.saturating_mul(4) <= self.slots.capacity()
+            && (tail_reclaimable || self.slots.capacity() > len_cap.saturating_mul(2));
+        let free_over =
+            self.free.capacity() > 64 && self.free.len().saturating_mul(4) <= self.free.capacity();
+        if slots_over || free_over {
+            Some(self.slots.len().saturating_add(self.free.len()).max(1))
+        } else {
+            None
+        }
+    }
+
+    /// Reclaims trailing empty slots and oversized free-list capacity, preserving handle generation safety.
+    pub(crate) fn shrink(&mut self) {
+        let tail = self.live_tail();
+        let target_slots = if tail == 0 {
+            0
+        } else {
+            tail.next_power_of_two().max(4)
+        };
+        if self.slots.capacity() > target_slots.saturating_mul(2) && self.slots.capacity() > 64 {
+            for slot in &self.slots[tail..] {
+                if slot.generation > self.min_generation {
+                    self.min_generation = slot.generation;
+                }
+            }
+            self.slots.truncate(tail);
+            let mut compact = Vec::with_capacity(target_slots);
+            compact.append(&mut self.slots);
+            self.slots = compact;
+            self.free.retain(|&index| (index as usize) < tail);
+        }
+        let target_free = if self.free.is_empty() {
+            0
+        } else {
+            self.free.len().next_power_of_two().max(4)
+        };
+        if self.free.capacity() > target_free.saturating_mul(2) && self.free.capacity() > 64 {
+            let mut compact = Vec::with_capacity(target_free);
+            compact.extend_from_slice(&self.free);
+            self.free = compact;
+        }
     }
 
     /// Ends the arena's sweep; returns the counted bytes of the arena's own storage: `empty_slot` for each slot that
@@ -641,9 +709,10 @@ impl Heap {
             array: Some(from),
             ..
         }) = &mut self.partial
-            && *id == t
         {
-            *from = from.saturating_add(gap);
+            if *id == t {
+                *from = from.saturating_add(gap);
+            }
         }
     }
 

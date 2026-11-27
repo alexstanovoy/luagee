@@ -182,10 +182,10 @@ impl Resolver {
     fn reference(&mut self, name: &Name) {
         let current = self.functions.len() - 1;
         work::visit(Work::Names, 1);
-        if let Some(&(function, id)) = self.scope.innermost(name)
-            && function != current
-        {
-            self.captured[id] = true;
+        if let Some(&(function, id)) = self.scope.innermost(name) {
+            if function != current {
+                self.captured[id] = true;
+            }
         }
     }
 
@@ -1302,14 +1302,14 @@ impl Compiler<'_> {
                 });
                 return Ok(());
             }
-            if let ExprKind::Name(name) = &single.kind
-                && let Var::Local(register, false) = self.resolve(name)?
-            {
-                self.emit(Op::Return {
-                    first: register,
-                    count: 2,
-                });
-                return Ok(());
+            if let ExprKind::Name(name) = &single.kind {
+                if let Var::Local(register, false) = self.resolve(name)? {
+                    self.emit(Op::Return {
+                        first: register,
+                        count: 2,
+                    });
+                    return Ok(());
+                }
             }
         }
         let base = self.alloc(0)?;
@@ -1461,10 +1461,10 @@ impl Compiler<'_> {
 
     /// A register holding `e`'s value: a plain local's own register, or a new one.
     fn expr_to_any(&mut self, e: &Expr) -> Compile<u8> {
-        if let ExprKind::Name(name) = &e.kind
-            && let Var::Local(register, false) = self.resolve(name)?
-        {
-            return Ok(register);
+        if let ExprKind::Name(name) = &e.kind {
+            if let Var::Local(register, false) = self.resolve(name)? {
+                return Ok(register);
+            }
         }
         self.expr_to_next(e)
     }

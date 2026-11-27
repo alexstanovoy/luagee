@@ -84,6 +84,7 @@ impl Vm {
         }
         // Past the cap, finish now rather than let allocation outrun the collection.
         if self.heap.memory > self.heap.cap {
+            self.gc_shrink = true;
             return self.gc_complete();
         }
         self.gc_advance(self.gc_stress.step())
@@ -93,7 +94,9 @@ impl Vm {
     /// `collectgarbage("collect")`).
     pub(crate) fn collect(&mut self) -> Result<(), LuaError> {
         self.gc_requested = false;
+        self.gc_shrink = true;
         self.gc_complete()?;
+        self.gc_shrink = true;
         self.gc_start()?;
         self.gc_complete()
     }
@@ -460,9 +463,45 @@ impl Vm {
         *done += units;
     }
 
+    fn shrink_swept_arena(&mut self, walked: &mut usize) {
+        if !self.gc_shrink {
+            return;
+        }
+        let work = match self.gc_arena {
+            SweepArena::Strings if self.heap.strings.is_swept() => self.heap.strings.shrinkable(),
+            SweepArena::Tables if self.heap.tables.is_swept() => self.heap.tables.shrinkable(),
+            SweepArena::Functions if self.heap.functions.is_swept() => {
+                self.heap.functions.shrinkable()
+            }
+            SweepArena::Cells if self.heap.cells.is_swept() => self.heap.cells.shrinkable(),
+            SweepArena::Userdata if self.heap.userdata.is_swept() => {
+                self.heap.userdata.shrinkable()
+            }
+            SweepArena::Threads if self.threads.is_swept() => self.threads.shrinkable(),
+            _ => None,
+        };
+        let Some(work) = work else {
+            return;
+        };
+        if work > self.payable_work(*walked) {
+            return;
+        }
+        self.pay_work(walked, work);
+        crate::work::visit(crate::work::Work::Collector, work);
+        match self.gc_arena {
+            SweepArena::Strings => self.heap.strings.shrink(),
+            SweepArena::Tables => self.heap.tables.shrink(),
+            SweepArena::Functions => self.heap.functions.shrink(),
+            SweepArena::Cells => self.heap.cells.shrink(),
+            SweepArena::Userdata => self.heap.userdata.shrink(),
+            SweepArena::Threads => self.threads.shrink(),
+            SweepArena::Done => {}
+        }
+    }
+
     /// When the arena being swept is done: counts its storage (and what goes with it), ends its sweep and returns
-    /// true; false while it has slots left. Shrinking the string index walks it: done, paid before as part of the run
-    /// `walked` counts, when the fuel left pays for it, else left for another collection.
+    /// true; false while it has slots left. Shrinking the string index or arena walks it: done, paid before as part of
+    /// the run `walked` counts, when the fuel left pays for it, else left for another collection.
     fn gc_arena_swept(&mut self, walked: &mut usize) -> bool {
         if self.gc_arena == SweepArena::Strings && self.heap.strings.is_swept() {
             let size = self.heap.intern_size();
@@ -472,6 +511,7 @@ impl Vm {
                 self.heap.shrink_intern();
             }
         }
+        self.shrink_swept_arena(walked);
         let heap = &mut self.heap;
         let storage = match self.gc_arena {
             SweepArena::Strings if heap.strings.is_swept() => {
@@ -510,6 +550,7 @@ impl Vm {
         self.heap.memory = live;
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
+        self.gc_shrink = false;
         self.gc_threshold = self.next_threshold(live);
         if live > self.heap.cap {
             return Err(LuaError::Limit(Limit::Memory));

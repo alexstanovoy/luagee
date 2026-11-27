@@ -360,11 +360,11 @@ fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: Value) {
-    if let Value::Function(f) = vm.stack[args.base - 1]
-        && let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f.0)
-    {
-        upvalues[i] = value;
-        vm.heap.barrier(value);
+    if let Value::Function(f) = vm.stack[args.base - 1] {
+        if let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f.0) {
+            upvalues[i] = value;
+            vm.heap.barrier(value);
+        }
     }
 }
 

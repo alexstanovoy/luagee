@@ -28,9 +28,10 @@ pub(crate) fn next_owner() -> Result<u64, Error> {
     owner_from(&NEXT_OWNER)
 }
 
+#[allow(deprecated, reason = "MSRV 1.85 predates try_update (1.95)")]
 fn owner_from(counter: &AtomicU64) -> Result<u64, Error> {
     counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
             owner.checked_add(1)
         })
         .map_err(|_| Error::Runtime {

@@ -183,11 +183,11 @@ impl<'a> Lexer<'a> {
                 b' ' | b'\t' | 0x0b | 0x0c => self.at += 1,
                 b'-' if self.peek_at(1) == b'-' => {
                     self.at += 2;
-                    if self.peek() == b'['
-                        && let Some(level) = self.long_bracket_level()
-                    {
-                        self.long_string(level, false)?;
-                        continue;
+                    if self.peek() == b'[' {
+                        if let Some(level) = self.long_bracket_level() {
+                            self.long_string(level, false)?;
+                            continue;
+                        }
                     }
                     while !self.at_end() && self.peek() != b'\n' && self.peek() != b'\r' {
                         self.at += 1;

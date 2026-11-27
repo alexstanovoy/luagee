@@ -115,10 +115,10 @@ impl Table {
     /// The value at `key` (whose hash is `hash`), without metamethods.
     #[inline]
     pub(crate) fn get(&self, key: Value, hash: u64) -> Value {
-        if let Some(i) = self.array_slot(key)
-            && i < self.array.len()
-        {
-            return self.array[i];
+        if let Some(i) = self.array_slot(key) {
+            if i < self.array.len() {
+                return self.array[i];
+            }
         }
         self.find(key, hash)
             .map_or(Value::Nil, |e| self.entries[e].value)
@@ -183,11 +183,13 @@ impl Table {
 
     /// Rollback of an existing entry cannot allocate, migrate or rebuild, and must work with exhausted fuel.
     pub(crate) fn clear_existing(&mut self, key: Value, hash: u64) {
-        if let Some(index) = self.array_slot(key)
-            && index < self.array.len()
-        {
-            self.array[index] = Value::Nil;
-        } else if let Some(index) = self.find(key, hash) {
+        if let Some(index) = self.array_slot(key) {
+            if index < self.array.len() {
+                self.array[index] = Value::Nil;
+                return;
+            }
+        }
+        if let Some(index) = self.find(key, hash) {
             self.entries[index].value = Value::Nil;
         }
     }
@@ -457,11 +459,12 @@ impl Table {
             }
             visited += 1;
             crate::work::visit(crate::work::Work::Slots, 1);
-            if e.value != Value::Nil
-                && let Value::Number(n) = e.key
-                && n > most
-            {
-                most = n;
+            if e.value != Value::Nil {
+                if let Value::Number(n) = e.key {
+                    if n > most {
+                        most = n;
+                    }
+                }
             }
         }
         Some((most, visited))

@@ -315,6 +315,7 @@ pub struct Vm {
     pub(crate) gc_threshold: usize,
     pub(crate) gc_epoch: u64,
     pub(crate) gc_requested: bool,
+    pub(crate) gc_shrink: bool,
     /// The arena the sweep is in.
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far.
@@ -546,6 +547,7 @@ impl Vm {
             gc_threshold: MIN_THRESHOLD,
             gc_epoch: 0,
             gc_requested: false,
+            gc_shrink: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,

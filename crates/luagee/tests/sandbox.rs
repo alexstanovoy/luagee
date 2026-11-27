@@ -367,3 +367,38 @@ fn native_error_names_charge_fuel_for_the_bytes_they_render() {
         "{ended:?}"
     );
 }
+
+#[test]
+fn table_bomb_oom_reclaims_arena_memory_and_recovers_cleanly() {
+    let limits = Limits::DEFAULT
+        .with_memory(16 << 20)
+        .with_fuel_per_call(100_000_000)
+        .with_fuel_per_tick(100_000_000);
+    let mut lua = lua(limits);
+    lua.collect().expect("baseline collect");
+    let baseline = lua.memory();
+
+    let bomb =
+        b"local t = {} local i = 1 while true do t[i] = {i, i + 1, i + 2, i + 3} i = i + 1 end";
+    let ended = lua.exec("bomb", bomb);
+    assert!(
+        matches!(ended, Err(Error::Limit(Limit::Memory))),
+        "expected memory limit, got {ended:?}"
+    );
+
+    // Immediate reuse without manual collect must succeed by reclaiming dead garbage on load.
+    lua.begin_tick();
+    assert_eq!(
+        lua.exec("probe", b"return 1 + 1")
+            .expect("interpreter stays usable immediately after OOM"),
+        vec![Value::Number(2.0)]
+    );
+
+    // Explicit collect must return accounted memory near baseline (not stuck holding empty arena slots).
+    lua.collect().expect("collect after OOM");
+    let recovered = lua.memory();
+    assert!(
+        recovered < baseline + (256 << 10),
+        "arena retained OOM storage: baseline={baseline}, recovered={recovered}"
+    );
+}

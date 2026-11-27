@@ -148,11 +148,21 @@ impl Lua {
         let vm = &mut self.vm;
         // The host's own loading is not a script's work: it spends no script fuel (the source limits still hold).
         // As a file is in Lua, the chunk's source is "@" and its name.
-        let compiled = vm.unmetered(|vm| {
+        let (saved_scripts, saved_modules) = (vm.scripts_loaded, vm.modules_loaded);
+        let attempt = |vm: &mut Vm| {
             vm.heap
                 .intern(format!("@{chunk}").as_bytes())
                 .and_then(|name| crate::stdlib::compile_source(vm, source, name, chunk, 0))
-        });
+        };
+        let compiled = match vm.unmetered(attempt) {
+            Err(LuaError::Limit(Limit::Memory)) => {
+                vm.scripts_loaded = saved_scripts;
+                vm.modules_loaded = saved_modules;
+                vm.unmetered(|vm| vm.unwind_scope(|vm| vm.collect()))
+                    .and_then(|()| vm.unmetered(attempt))
+            }
+            other => other,
+        };
         let compiled = compiled.map_err(|e| to_error(&mut Some(vm), e))?;
         compiled.map_err(|message: String| Error::Syntax {
             chunk: chunk.to_owned(),
@@ -202,14 +212,14 @@ impl Lua {
             result.map_err(|error| {
                 let error = vm.locate(error, None);
                 // The message goes to the host as text: converting a script's string of any length is paid first.
-                if let LuaError::Runtime(thrown) = &error
-                    && let Value::String(message) = thrown.value
-                {
-                    let length = vm.heap.string(message).len();
-                    if let Err(limit) = vm.charge_fuel(length as u64 / 16) {
-                        return to_error(&mut Some(vm), limit);
+                if let LuaError::Runtime(thrown) = &error {
+                    if let Value::String(message) = thrown.value {
+                        let length = vm.heap.string(message).len();
+                        if let Err(limit) = vm.charge_fuel(length as u64 / 16) {
+                            return to_error(&mut Some(vm), limit);
+                        }
+                        crate::work::visit(crate::work::Work::Bytes, length);
                     }
-                    crate::work::visit(crate::work::Work::Bytes, length);
                 }
                 to_error(&mut Some(vm), error)
             })

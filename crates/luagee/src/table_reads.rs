@@ -41,12 +41,12 @@ impl Vm {
             .map(|_| table)
     }
     pub(crate) fn report_missing(&self, table: Option<TableId>, key: Value) {
-        if let Some(table) = table
-            && let Some(reads) = &self.table_reads
-            && reads.tables.contains(&table)
-            && let Some(name) = self.bytes(key)
-        {
-            (reads.observer)(table, name);
+        if let (Some(table), Some(reads)) = (table, &self.table_reads) {
+            if reads.tables.contains(&table) {
+                if let Some(name) = self.bytes(key) {
+                    (reads.observer)(table, name);
+                }
+            }
         }
     }
 }

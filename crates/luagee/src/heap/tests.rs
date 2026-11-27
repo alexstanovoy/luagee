@@ -283,6 +283,29 @@ fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
 }
 
 #[test]
+fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
+    let mut arena = Arena::new(1);
+    let mut handles = Vec::new();
+    for i in 0..512 {
+        handles.push(arena.insert(i));
+    }
+    let victim = handles[300];
+    arena.begin_collection();
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    assert!(arena.shrinkable().is_some());
+    arena.shrink();
+    arena.end_sweep(0);
+    assert_eq!(arena.slots.len(), 0);
+    assert_eq!(arena.slots.capacity(), 0);
+    assert_eq!(arena.free.capacity(), 0);
+    for i in 0..512 {
+        let fresh = arena.insert(i);
+        assert!(fresh.generation() > victim.generation());
+    }
+    assert!(arena.try_get(victim).is_none());
+}
+
+#[test]
 fn vm_hash_storage_writes_keep_the_numeric_hash_counter_connected() {
     let mut lua = crate::Lua::new(
         crate::Limits::DEFAULT,
