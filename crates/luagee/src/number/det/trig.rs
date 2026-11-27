@@ -21,7 +21,7 @@ const PIO4: f64 = f64::from_bits(0x3fe9_21fb_5444_2d18);
 const PIO4LO: f64 = f64::from_bits(0x3c81_a626_3314_5c07);
 
 const T: [f64; 13] = [
-    f64::from_bits(0x3fd5_5555_5555_555c),
+    f64::from_bits(0x3fd5_5555_5555_5563),
     f64::from_bits(0x3fc1_1111_1110_fe7a),
     f64::from_bits(0x3fab_a1ba_1bb3_41fe),
     f64::from_bits(0x3f96_64f4_8406_d637),
@@ -69,7 +69,7 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
         }
         return if odd { -1.0 / x } else { x };
     }
-    let mut hx = hi_word(x);
+    let hx = hi_word(x);
     let mut flip = false;
     if ix >= 0x3fe5_9428 {
         // |x| >= 0.67434: reflect around pi/4.
@@ -105,7 +105,6 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
     let a = -1.0 / w;
     let t = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
     let s = 1.0 + t * z;
-    let _ = &mut hx;
     t + a * (s + t * v)
 }
 

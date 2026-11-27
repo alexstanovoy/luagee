@@ -6,76 +6,40 @@ use crate::number::{self, det, math};
 use crate::value::SlotVal;
 use crate::vm::{Args, LuaError, Vm};
 
+macro_rules! unary_mode {
+    ($deterministic:expr, $function:ident) => {
+        (
+            stringify!($function),
+            if $deterministic {
+                |vm, args| unary(vm, args, det::$function)
+            } else {
+                |vm, args| unary(vm, args, math::$function)
+            },
+        )
+    };
+}
+
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     let deterministic = vm.limits.math_mode == MathMode::Deterministic;
     let table = vm.library(
         "math",
         &[
             ("abs", |vm, a| unary(vm, a, math::abs)),
-            (
-                "acos",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::acos)
-                } else {
-                    |vm, a| unary(vm, a, math::acos)
-                },
-            ),
-            (
-                "asin",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::asin)
-                } else {
-                    |vm, a| unary(vm, a, math::asin)
-                },
-            ),
-            (
-                "atan",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::atan)
-                } else {
-                    |vm, a| unary(vm, a, math::atan)
-                },
-            ),
+            unary_mode!(deterministic, acos),
+            unary_mode!(deterministic, asin),
+            unary_mode!(deterministic, atan),
             ("atan2", if deterministic { atan2_det } else { atan2 }),
             ("ceil", |vm, a| unary(vm, a, math::ceil)),
-            (
-                "cos",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::cos)
-                } else {
-                    |vm, a| unary(vm, a, math::cos)
-                },
-            ),
-            (
-                "cosh",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::cosh)
-                } else {
-                    |vm, a| unary(vm, a, math::cosh)
-                },
-            ),
+            unary_mode!(deterministic, cos),
+            unary_mode!(deterministic, cosh),
             ("deg", |vm, a| unary(vm, a, math::deg)),
-            (
-                "exp",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::exp)
-                } else {
-                    |vm, a| unary(vm, a, math::exp)
-                },
-            ),
+            unary_mode!(deterministic, exp),
             ("floor", |vm, a| unary(vm, a, math::floor)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
             ("log", if deterministic { log_det } else { log }),
-            (
-                "log10",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::log10)
-                } else {
-                    |vm, a| unary(vm, a, math::log10)
-                },
-            ),
+            unary_mode!(deterministic, log10),
             ("max", max),
             ("min", min),
             ("modf", modf),
@@ -83,39 +47,11 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
             ("rad", |vm, a| unary(vm, a, math::rad)),
             ("random", random),
             ("randomseed", randomseed),
-            (
-                "sin",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::sin)
-                } else {
-                    |vm, a| unary(vm, a, math::sin)
-                },
-            ),
-            (
-                "sinh",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::sinh)
-                } else {
-                    |vm, a| unary(vm, a, math::sinh)
-                },
-            ),
+            unary_mode!(deterministic, sin),
+            unary_mode!(deterministic, sinh),
             ("sqrt", |vm, a| unary(vm, a, math::sqrt)),
-            (
-                "tan",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::tan)
-                } else {
-                    |vm, a| unary(vm, a, math::tan)
-                },
-            ),
-            (
-                "tanh",
-                if deterministic {
-                    |vm, a| unary(vm, a, det::tanh)
-                } else {
-                    |vm, a| unary(vm, a, math::tanh)
-                },
-            ),
+            unary_mode!(deterministic, tan),
+            unary_mode!(deterministic, tanh),
         ],
     )?;
     vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;

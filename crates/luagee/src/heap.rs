@@ -126,10 +126,8 @@ struct Slot<T> {
     generation: u32,
 }
 
-/// The size of an arena slot holding a `T` on this target.
-pub(crate) const fn slot_size<T>() -> usize {
-    std::mem::size_of::<Slot<T>>()
-}
+const _: () =
+    assert!(std::mem::size_of::<Slot<crate::vm::ThreadState>>() <= crate::vm::THREAD_BYTES);
 
 /// Objects of one kind, addressed by index.
 #[derive(Debug)]
@@ -204,7 +202,7 @@ impl<T> Arena<T> {
     /// Growth doubles the arena, but at most up to the `ceiling` on `memory`: an arena full of garbage near the cap
     /// then still takes objects until the next collection point reclaims it, rather than failing for want of a
     /// doubling. A capped growth gives up geometric amortisation (the next one may come soon), so the relocation it
-    /// may cause is paid first: `1 + slots * slot / (VALUE_BYTES * VALUES_PER_FUEL)`. When even one slot does not
+    /// may cause is paid first: `1 + slots * slot / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not
     /// fit, or the fuel does not pay, nothing is allocated, counted or spent beyond the fuel.
     pub(crate) fn reserve(
         &mut self,
@@ -273,14 +271,14 @@ impl<T> Arena<T> {
     #[inline(always)]
     pub(crate) fn get(&self, id: LocalHandle) -> &T {
         let slot = &self.slots[id.index() as usize];
-        debug_assert_eq!(slot.generation, id.generation(), "a live internal handle");
+        assert_eq!(slot.generation, id.generation(), "a live internal handle");
         slot.object.as_ref().expect("a live internal handle")
     }
 
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, id: LocalHandle) -> &mut T {
         let slot = &mut self.slots[id.index() as usize];
-        debug_assert_eq!(slot.generation, id.generation(), "a live internal handle");
+        assert_eq!(slot.generation, id.generation(), "a live internal handle");
         slot.object.as_mut().expect("a live internal handle")
     }
 
@@ -413,52 +411,55 @@ impl<T> Arena<T> {
         len
     }
 
-    /// Whether shrinking can reclaim oversized arena capacity, and the work required.
+    /// The work required to reclaim oversized arena capacity, known without scanning.
     pub(crate) fn shrinkable(&self) -> Option<usize> {
-        let len_cap = self.slots.len().next_power_of_two().max(4);
-        let tail_reclaimable = self
-            .slots
-            .last()
-            .is_none_or(|s| s.object.is_none() && s.generation < u32::MAX);
-        let slots_over = self.slots.capacity() > 64
-            && self.objects.saturating_mul(4) <= self.slots.capacity()
-            && (tail_reclaimable || self.slots.capacity() > len_cap.saturating_mul(2));
-        let free_over =
-            self.free.capacity() > 64 && self.free.len().saturating_mul(4) <= self.free.capacity();
-        if slots_over || free_over {
+        if self.slots_reclaimable() {
             Some(self.slots.len().saturating_add(self.free.len()).max(1))
+        } else if self.free_reclaimable() {
+            Some(self.free.len().max(1))
         } else {
             None
         }
     }
 
+    fn slots_reclaimable(&self) -> bool {
+        let capacity = self.slots.capacity();
+        capacity > 64
+            && self.objects.saturating_mul(4) <= capacity
+            && (self
+                .slots
+                .last()
+                .is_some_and(|slot| slot.object.is_none() && slot.generation < u32::MAX)
+                || capacity > compact_capacity(self.slots.len()).saturating_mul(2))
+    }
+
+    fn free_reclaimable(&self) -> bool {
+        let capacity = self.free.capacity();
+        capacity > 64 && self.free.len().saturating_mul(4) <= capacity
+    }
+
     /// Reclaims trailing empty slots and oversized free-list capacity, preserving handle generation safety.
     pub(crate) fn shrink(&mut self) {
-        let tail = self.live_tail();
-        let target_slots = if tail == 0 {
-            0
-        } else {
-            tail.next_power_of_two().max(4)
-        };
-        if self.slots.capacity() > target_slots.saturating_mul(2) && self.slots.capacity() > 64 {
+        if self.slots_reclaimable() {
+            let tail = self.live_tail();
+            let rounded = compact_capacity(tail);
+            // A short empty tail can still release capacity if rounding would keep the old allocation.
+            let target = if rounded < self.slots.capacity() {
+                rounded
+            } else {
+                tail
+            };
             for slot in &self.slots[tail..] {
-                if slot.generation > self.min_generation {
-                    self.min_generation = slot.generation;
-                }
+                self.min_generation = self.min_generation.max(slot.generation);
             }
             self.slots.truncate(tail);
-            let mut compact = Vec::with_capacity(target_slots);
+            let mut compact = Vec::with_capacity(target);
             compact.append(&mut self.slots);
             self.slots = compact;
             self.free.retain(|&index| (index as usize) < tail);
         }
-        let target_free = if self.free.is_empty() {
-            0
-        } else {
-            self.free.len().next_power_of_two().max(4)
-        };
-        if self.free.capacity() > target_free.saturating_mul(2) && self.free.capacity() > 64 {
-            let mut compact = Vec::with_capacity(target_free);
+        if self.free_reclaimable() {
+            let mut compact = Vec::with_capacity(compact_capacity(self.free.len()));
             compact.extend_from_slice(&self.free);
             self.free = compact;
         }
@@ -471,6 +472,14 @@ impl<T> Arena<T> {
     pub(crate) fn end_sweep(&mut self, empty_slot: usize) -> usize {
         self.swept = usize::MAX;
         (self.slots.capacity() - self.objects) * empty_slot + self.free.capacity() * 4
+    }
+}
+
+fn compact_capacity(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two().max(4)
     }
 }
 
@@ -825,7 +834,7 @@ impl Heap {
         while self.intern[slot] != 0 {
             slot = (slot + 1) & mask;
         }
-        self.intern[slot] = (hash & 0xffff_ffff) << 32 | u64::from(id.index() + 1);
+        self.intern[slot] = ((hash & 0xffff_ffff) << 32) | u64::from(id.index() + 1);
         self.interned += 1;
         Ok(id)
     }
@@ -856,7 +865,7 @@ impl Heap {
     /// stops early at it).
     fn unintern(intern: &mut [u64], interned: &mut usize, id: u32, hash: u64) {
         let mask = intern.len() - 1;
-        let target = (hash & 0xffff_ffff) << 32 | u64::from(id + 1);
+        let target = ((hash & 0xffff_ffff) << 32) | u64::from(id + 1);
         let mut hole = home(hash) & mask;
         while intern[hole] != target {
             assert_ne!(intern[hole], 0, "a freed string was in the index");

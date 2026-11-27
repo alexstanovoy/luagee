@@ -30,10 +30,11 @@ fn readme_shows_the_tested_example_verbatim() {
         let stop = text[start..].find(end).expect("end marker") + start;
         text[start..stop].to_owned()
     };
-    let tested: String = marked(THIS_FILE, "// README-BEGIN\n", "    // README-END")
-        .lines()
-        .map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line)))
-        .collect();
+    let mut tested = String::new();
+    for line in marked(THIS_FILE, "// README-BEGIN\n", "    // README-END").lines() {
+        tested.push_str(line.strip_prefix("    ").unwrap_or(line));
+        tested.push('\n');
+    }
     let shown = marked(
         README,
         "```rust\nuse luagee::{Error, Keys, Limits, Lua};\n\n",

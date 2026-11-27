@@ -257,46 +257,203 @@ fn deterministic_pow_and_atan2_match_ieee754_across_edge_cases() {
     }
 }
 
+struct MathSamples(u64);
+
+impl MathSamples {
+    fn bits(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.bits() >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
+    }
+
+    fn signed(&mut self) -> f64 {
+        2.0 * self.unit() - 1.0
+    }
+}
+
+#[test]
+fn deterministic_trigonometry_stays_within_ulp_bounds_across_magnitudes() {
+    use super::det;
+    let mut samples = MathSamples(0x1a2b_3c4d_5e6f_7788);
+    let half_pi = std::f64::consts::FRAC_PI_2.to_bits();
+    for _ in 0..2048 {
+        let pole = f64::from_bits(half_pi + samples.bits() % 32769 - 16384);
+        let large = f64::from_bits(samples.bits() % f64::MAX.to_bits());
+        for x in [
+            samples.signed() * 4.0,
+            samples.signed() * 1e-8,
+            pole,
+            -pole,
+            large,
+            -large,
+        ] {
+            let input = format!("{x:e}");
+            assert_close("sin", &input, det::sin(x), x.sin(), 1);
+            assert_close("cos", &input, det::cos(x), x.cos(), 1);
+            assert_close("tan", &input, det::tan(x), x.tan(), 1);
+            assert_close("atan", &input, det::atan(x), x.atan(), 2);
+        }
+        let x = samples.signed();
+        let input = format!("{x:e}");
+        assert_close("asin", &input, det::asin(x), x.asin(), 2);
+        assert_close("acos", &input, det::acos(x), x.acos(), 2);
+        let y = samples.signed();
+        assert_close(
+            "atan2",
+            &format!("{y:e}, {x:e}"),
+            det::atan2(y, x),
+            y.atan2(x),
+            2,
+        );
+    }
+}
+
+#[test]
+fn deterministic_exponentials_and_logs_stay_within_ulp_bounds_across_magnitudes() {
+    use super::det;
+    let mut samples = MathSamples(0x519d_a932_b5a8_a947);
+    for _ in 0..2048 {
+        let subnormal = f64::from_bits(1 + samples.bits() % ((1_u64 << 52) - 1));
+        let magnitude = f64::from_bits(1 + samples.bits() % f64::MAX.to_bits());
+        for x in [subnormal, magnitude, 1.0 + samples.signed() * 1e-8] {
+            let input = format!("{x:e}");
+            assert_close("log", &input, det::ln(x), x.ln(), 1);
+            assert_close("log10", &input, det::log10(x), x.log10(), 2);
+        }
+        for (base, exponent) in [
+            (subnormal, samples.signed()),
+            (magnitude, samples.signed()),
+            (0.5 + 1.5 * samples.unit(), samples.signed() * 1000.0),
+        ] {
+            assert_close(
+                "pow",
+                &format!("{base:e}, {exponent:e}"),
+                det::pow(base, exponent),
+                base.powf(exponent),
+                1,
+            );
+        }
+        let x = samples.unit() * 1455.0 - 745.0;
+        assert_close("exp", &format!("{x:e}"), det::exp(x), x.exp(), 1);
+        for x in [
+            samples.signed(),
+            samples.signed() * 22.0,
+            samples.signed() * 710.0,
+        ] {
+            let input = format!("{x:e}");
+            assert_close("sinh", &input, det::sinh(x), x.sinh(), 2);
+            assert_close("cosh", &input, det::cosh(x), x.cosh(), 2);
+            assert_close("tanh", &input, det::tanh(x), x.tanh(), 2);
+        }
+    }
+}
+
+#[test]
+fn deterministic_subnormal_powers_preserve_the_rescaled_significand() {
+    for (base, expected) in [
+        (1e-310, 0x465f_8def_8808_b04a),
+        (5e-324, 0x46a5_1cb4_53b9_5385),
+    ] {
+        assert_close(
+            "pow",
+            &format!("{base:e}, -0.1"),
+            super::det::pow(base, -0.1),
+            f64::from_bits(expected),
+            1,
+        );
+    }
+}
+
+#[test]
+fn deterministic_tangent_and_hyperbolic_functions_match_trusted_values() {
+    // Rounded high-precision references for the exact binary64 inputs.
+    for (name, x, got, expected, max_ulp) in [
+        (
+            "tan",
+            0.62747,
+            super::det::tan(0.62747),
+            0x3fe7_3538_f594_c60e,
+            1,
+        ),
+        (
+            "tan",
+            1.19576580558639e156,
+            super::det::tan(1.19576580558639e156),
+            0xbffb_c991_bee0_10a5,
+            1,
+        ),
+        (
+            "sinh",
+            0.346808,
+            super::det::sinh(0.346808),
+            0x3fd6_a4b1_4457_d569,
+            2,
+        ),
+        (
+            "tanh",
+            0.184278,
+            super::det::tanh(0.184278),
+            0x3fc7_52fc_5600_dcfd,
+            2,
+        ),
+    ] {
+        assert_close(
+            name,
+            &format!("{x:e}"),
+            got,
+            f64::from_bits(expected),
+            max_ulp,
+        );
+    }
+}
+
+const DETERMINISTIC_MATH_SCRIPT: &[u8] = b"
+    local vals = {
+        math.sin(1.23456789),
+        math.cos(1e20),
+        math.tan(-0.75),
+        math.asin(0.6),
+        math.acos(-0.6),
+        math.atan(2.5),
+        math.atan2(-3.0, 4.0),
+        math.sinh(1.5),
+        math.cosh(-1.5),
+        math.tanh(0.8),
+        math.exp(2.3),
+        math.log(12.34),
+        math.log10(1000.0),
+        2.5 ^ 3.7,
+        math.pow(-2.0, 3.0),
+        math.log(-1.0),
+        1e-310 ^ -0.1,
+        math.pow(5e-324, -0.1),
+        math.tan(0.62747),
+        math.tan(1.3),
+        math.sinh(0.34873),
+        math.tanh(0.4),
+        math.tan(math.pi / 2),
+        math.sin(1e300),
+        math.cos(1e300),
+        math.tan(1e300),
+    math.tan(1.19576580558639e156),
+    }
+    return unpack(vals)
+";
+
 #[test]
 fn lua_deterministic_math_mode_produces_exact_pinned_bits() {
-    let script = b"
-        local vals = {
-            math.sin(1.23456789),
-            math.cos(1e20),
-            math.tan(-0.75),
-            math.asin(0.6),
-            math.acos(-0.6),
-            math.atan(2.5),
-            math.atan2(-3.0, 4.0),
-            math.sinh(1.5),
-            math.cosh(-1.5),
-            math.tanh(0.8),
-            math.exp(2.3),
-            math.log(12.34),
-            math.log10(1000.0),
-            2.5 ^ 3.7,
-            math.pow(-2.0, 3.0),
-            math.log(-1.0),
-        }
-        return unpack(vals)
-    ";
     let limits = crate::Limits::DEFAULT.with_math_mode(crate::MathMode::Deterministic);
     let keys = crate::Keys {
         hash: [11, 22],
         random: 33,
     };
-    let mut lua = crate::Lua::new(limits, keys).expect("lua");
-    let out = lua.exec("det_math", script).expect("exec");
-    assert_eq!(out.len(), 16);
-    let bits: Vec<u64> = out
-        .iter()
-        .map(|v| match *v {
-            crate::Value::Number(n) => n.to_bits(),
-            other => panic!("expected number, got {other:?}"),
-        })
-        .collect();
-    // Golden IEEE-754 bit patterns verified identical across x86_64 and wasm32-wasip1.
-    const EXPECTED: [u64; 16] = [
+    // These same bits are checked under Wasmtime by tools/wasm.sh.
+    const EXPECTED: [u64; 27] = [
         0x3fee_354b_7e84_3329, // sin(1.23456789)
         0x3fe8_7272_0fc6_0d3d, // cos(1e20)
         0xbfed_cfa3_6110_eeec, // tan(-0.75)
@@ -313,17 +470,30 @@ fn lua_deterministic_math_mode_produces_exact_pinned_bits() {
         0x403d_ac93_f32d_18dd, // 2.5 ^ 3.7
         0xc020_0000_0000_0000, // math.pow(-2.0, 3.0) == -8.0
         0x7ff8_0000_0000_0000, // math.log(-1.0) == canonical NaN
+        0x465f_8def_8808_b04a, // 1e-310 ^ -0.1
+        0x46a5_1cb4_53b9_5384, // math.pow(5e-324, -0.1)
+        0x3fe7_3538_f594_c60e, // tan(0.62747)
+        0x400c_d11b_1696_e97e, // tan(1.3)
+        0x3fd6_c61b_2492_9c86, // sinh(0.34873)
+        0x3fd8_5115_73c2_42d6, // tanh(0.4)
+        0x434d_0296_7c31_cdb5, // tan(pi / 2)
+        0xbfea_2c16_b010_e385, // sin(1e300)
+        0xbfe2_6990_22ad_c4c1, // cos(1e300)
+        0x3ff6_be41_1f37_ac77, // tan(1e300)
+        0xbffb_c991_bee0_10a5, // tan(1.19576580558639e156)
     ];
-    assert_eq!(bits, EXPECTED);
-    // Re-running in a second interpreter produces bit-identical results.
-    let mut lua2 = crate::Lua::new(limits, keys).expect("lua2");
-    let out2 = lua2.exec("det_math", script).expect("exec2");
-    let bits2: Vec<u64> = out2
-        .iter()
-        .map(|v| match *v {
-            crate::Value::Number(n) => n.to_bits(),
-            other => panic!("expected number, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(bits, bits2);
+    for _ in 0..2 {
+        let mut lua = crate::Lua::new(limits, keys).expect("lua");
+        let out = lua
+            .exec("det_math", DETERMINISTIC_MATH_SCRIPT)
+            .expect("exec");
+        let bits: Vec<u64> = out
+            .iter()
+            .map(|v| match *v {
+                crate::Value::Number(n) => n.to_bits(),
+                other => panic!("expected number, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(bits, EXPECTED);
+    }
 }

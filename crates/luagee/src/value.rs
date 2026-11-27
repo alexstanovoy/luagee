@@ -71,8 +71,6 @@ impl Handle {
 
 pub(crate) const LOCAL_HANDLE_BYTES: usize = 8;
 pub(crate) const SLOT_BYTES: usize = 16;
-pub(crate) const HANDLE_BYTES: usize = 16;
-pub(crate) const VALUE_BYTES: usize = 24;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_owner() -> Result<u64, Error> {
@@ -267,8 +265,8 @@ impl Value {
 const _: () = assert!(std::mem::size_of::<LocalHandle>() == LOCAL_HANDLE_BYTES);
 const _: () = assert!(std::mem::size_of::<Option<LocalHandle>>() == LOCAL_HANDLE_BYTES);
 const _: () = assert!(std::mem::size_of::<SlotVal>() == SLOT_BYTES);
-const _: () = assert!(std::mem::size_of::<Handle>() == HANDLE_BYTES);
-const _: () = assert!(std::mem::size_of::<Value>() <= VALUE_BYTES);
+const _: () = assert!(std::mem::size_of::<Handle>() == 16);
+const _: () = assert!(std::mem::size_of::<Value>() <= 24);
 
 #[cfg(test)]
 mod tests {

@@ -6,8 +6,8 @@
 //! an add, and nothing here calls `mul_add`); numbers are printed and read in Rust, never through C's `printf` or
 //! `strtod`; and every NaN prints the same, so no NaN's sign or payload can be observed.
 //!
-//! The functions beyond the basic operations (`math.sin`, `math.exp`, `math.pow`, ...) will live here too, behind one
-//! table: the standard library's today, the pure-Rust `libm` crate once runs must match across platforms.
+//! Transcendentals use platform libm by default ([`crate::MathMode::Native`]). [`crate::MathMode::Deterministic`]
+//! selects safe Rust kernels with reproducible results on IEEE 754 binary64 targets.
 //!
 //! Reading numbers ([`parse`]: `tonumber`, string coercion and the lexer) follows LuaJIT's scanner.
 #![allow(
@@ -380,7 +380,7 @@ fn parse_binary(text: &[u8]) -> Option<f64> {
     let mut sticky = false;
     for &c in significant {
         if mantissa >> 120 == 0 {
-            mantissa = mantissa << 1 | u128::from(c - b'0');
+            mantissa = (mantissa << 1) | u128::from(c - b'0');
         } else {
             exponent += 1;
             sticky |= c == b'1';
@@ -407,7 +407,7 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
         };
         digits += 1;
         if mantissa >> 116 == 0 {
-            mantissa = mantissa << 4 | u128::from(value);
+            mantissa = (mantissa << 4) | u128::from(value);
             if fraction {
                 exponent -= 4;
             }
@@ -494,8 +494,7 @@ fn power_of_two(exponent: i64) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
-/// The math library's functions beyond the basic operations: the platform's today, the pure-Rust `libm` crate once
-/// script runs must match across platforms, by changing this module alone.
+/// Numeric primitives and the platform's transcendental functions used by [`crate::MathMode::Native`].
 pub mod math {
     /// `a ^ b`.
     #[must_use]

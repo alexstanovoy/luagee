@@ -336,6 +336,49 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
 }
 
 #[test]
+fn shrinking_an_arena_releases_even_a_short_empty_tail() {
+    let mut arena = Arena::new(1);
+    arena.slots.reserve_exact(128);
+    let handles: Vec<_> = (0..128).map(|value| arena.insert(value)).collect();
+    let last_live = handles[126];
+    arena.begin_collection();
+    arena.mark(last_live);
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    assert!(arena.shrinkable().is_some());
+    arena.shrink();
+    arena.end_sweep(0);
+    assert_eq!(arena.slots.capacity(), 127);
+    assert_eq!(*arena.get(last_live), 126);
+    assert!(arena.shrinkable().is_none());
+}
+
+fn reused_arena_slot() -> (Arena<i32>, super::LocalHandle) {
+    let mut arena = Arena::new(1);
+    let stale = arena.insert(5);
+    arena.begin_collection();
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.end_sweep(0);
+    let live = arena.insert(7);
+    assert_eq!(stale.index(), live.index());
+    assert_ne!(stale.generation(), live.generation());
+    (arena, stale)
+}
+
+#[test]
+#[should_panic(expected = "a live internal handle")]
+fn stale_internal_handle_cannot_read_a_reused_arena_slot() {
+    let (arena, stale) = reused_arena_slot();
+    arena.get(stale);
+}
+
+#[test]
+#[should_panic(expected = "a live internal handle")]
+fn stale_internal_handle_cannot_write_a_reused_arena_slot() {
+    let (mut arena, stale) = reused_arena_slot();
+    arena.get_mut(stale);
+}
+
+#[test]
 fn inline_word_siphash_matches_generic_byte_siphash() {
     let hasher = super::KeyHasher::new([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
     for (tag, word) in [

@@ -4,7 +4,8 @@
 #   tools/wasm.sh corpus   build examples/corpus.rs for wasm32-wasip1 and run it under wasmtime on the conformance and
 #                          hostile corpora, the borrowed suites (tests/suites.rs) and every fuzz/corpus/* folder (each
 #                          input run as a script), on one thread and less stack than wasm's defaults: what the merge
-#                          gate runs
+#                          gate runs, including deterministic math's pinned binary64 results
+#   tools/wasm.sh deterministic  run just the deterministic math pinned-bits test under wasmtime
 #   tools/wasm.sh size     the size of a minimal host embedding luagee (release, then wasm-opt -Oz)
 #   tools/wasm.sh bench    tools/bench kernels, native against wasmtime, interleaved, median of 5
 #
@@ -57,7 +58,17 @@ need_target() {
     rustup target list --installed | grep -qx "$target" || rustup target add "$target"
 }
 
+pinned_math() {
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="$1 run" \
+        cargo test --locked --profile test-release -p luagee --no-default-features --lib --target "$target" \
+        number::tests::lua_deterministic_math_mode_produces_exact_pinned_bits -- --exact --test-threads=1
+}
+
 case "${1:-}" in
+deterministic)
+    need_target
+    pinned_math "$(wasmtime)"
+    ;;
 corpus)
     need_target
     runtime=$(wasmtime)
@@ -65,7 +76,7 @@ corpus)
     # Wider values and unwind metadata left the former 384 KiB engine gate under 8 KiB above the measured
     # deepest-coroutine threshold. The extra 64 KiB accommodates toolchain layout variation while retaining
     # a 64 KiB margin below the default engine budget. Keep timeout instrumentation in focused reproductions.
-    cargo rustc --profile test-release -p luagee --example corpus --target "$target" -- \
+    cargo rustc --locked --profile test-release -p luagee --example corpus --target "$target" -- \
         -C link-arg=-zstack-size=$((512 << 10))
     runner=${CARGO_TARGET_DIR:-target}/$target/test-release/examples/corpus.wasm
     # The folders are the guest's only files; the suites get a top-level one of their own, as the folder loader
@@ -78,6 +89,7 @@ corpus)
     run hostile /repo/crates/luagee/tests/hostile
     run suites
     run host-api
+    pinned_math "$runtime"
     fuzzed=0
     for corpus in fuzz/corpus/*/; do
         if [ -d "$corpus" ]; then

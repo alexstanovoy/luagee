@@ -35,7 +35,6 @@ const TRACEBACK_FRAMES: usize = 16;
 const FRAME_BYTES: usize = 112;
 /// The bytes a coroutine is counted as, beyond its stack.
 pub(crate) const THREAD_BYTES: usize = 256;
-const _: () = assert!(crate::heap::slot_size::<ThreadState>() <= THREAD_BYTES);
 const _: () = assert!(std::mem::size_of::<Frame>() <= FRAME_BYTES);
 
 /// The fuel an allocation costs beyond its instruction (a string, table or closure: made, counted, collected later).
@@ -273,6 +272,32 @@ pub(crate) struct Names {
     pub(crate) tostring: LocalHandle,
     pub(crate) metatable: LocalHandle,
     pub(crate) name: LocalHandle,
+}
+
+impl Names {
+    fn new(heap: &mut Heap) -> Result<Self, LuaError> {
+        let mut intern = |s: &str| heap.intern(s.as_bytes());
+        Ok(Self {
+            index: intern("__index")?,
+            newindex: intern("__newindex")?,
+            call: intern("__call")?,
+            add: intern("__add")?,
+            sub: intern("__sub")?,
+            mul: intern("__mul")?,
+            div: intern("__div")?,
+            modulo: intern("__mod")?,
+            pow: intern("__pow")?,
+            unm: intern("__unm")?,
+            concat: intern("__concat")?,
+            len: intern("__len")?,
+            eq: intern("__eq")?,
+            lt: intern("__lt")?,
+            le: intern("__le")?,
+            tostring: intern("__tostring")?,
+            metatable: intern("__metatable")?,
+            name: intern("__name")?,
+        })
+    }
 }
 
 /// The host's sink for `print`.
@@ -516,27 +541,7 @@ impl Vm {
     pub(crate) fn new(limits: Limits, keys: crate::Keys, owner: u64) -> Result<Vm, LuaError> {
         assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
         let mut heap = Heap::new(limits.memory, keys.hash, owner);
-        let mut intern = |s: &str| heap.intern(s.as_bytes());
-        let names = Names {
-            index: intern("__index")?,
-            newindex: intern("__newindex")?,
-            call: intern("__call")?,
-            add: intern("__add")?,
-            sub: intern("__sub")?,
-            mul: intern("__mul")?,
-            div: intern("__div")?,
-            modulo: intern("__mod")?,
-            pow: intern("__pow")?,
-            unm: intern("__unm")?,
-            concat: intern("__concat")?,
-            len: intern("__len")?,
-            eq: intern("__eq")?,
-            lt: intern("__lt")?,
-            le: intern("__le")?,
-            tostring: intern("__tostring")?,
-            metatable: intern("__metatable")?,
-            name: intern("__name")?,
-        };
+        let names = Names::new(&mut heap)?;
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let mut threads = Arena::new(owner);

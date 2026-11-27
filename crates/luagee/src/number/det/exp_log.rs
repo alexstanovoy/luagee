@@ -1,6 +1,6 @@
 //! Portable `exp`, `expm1`, `ln`, `log10`, `sinh`, `cosh`, and `tanh` (FDLIBM algorithms).
 
-use super::{CANON_NAN, hi_word, lo_word, scalbn, with_hi_word};
+use super::{CANON_NAN, hi_word, scalbn, with_hi_word};
 
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
@@ -44,22 +44,11 @@ pub(crate) fn exp(x: f64) -> f64 {
     if x < UNDERFLOW_THRESHOLD {
         return 0.0;
     }
-    let hx = hi_word(x);
-    let ix = hx & 0x7fff_ffff;
+    let ix = hi_word(x) & 0x7fff_ffff;
     if ix < 0x3e30_0000 {
         return 1.0 + x;
     }
-    let (k, hi, lo) = if ix > 0x3fd6_2e42 {
-        let k = if ix < 0x3ff0_a2b2 {
-            if (hx >> 31) != 0 { -1 } else { 1 }
-        } else {
-            (INV_LN2 * x + if (hx >> 31) != 0 { -0.5 } else { 0.5 }) as i32
-        };
-        let fk = f64::from(k);
-        (k, x - fk * LN2_HI, fk * LN2_LO)
-    } else {
-        (0, x, 0.0)
-    };
+    let (k, hi, lo) = reduce_ln2(x, ix);
     let r = hi - lo;
     let t = r * r;
     let c = r - t * (EXP_P1 + t * (EXP_P2 + t * (EXP_P3 + t * (EXP_P4 + t * EXP_P5))));
@@ -71,6 +60,25 @@ pub(crate) fn exp(x: f64) -> f64 {
     if k == 0 { y } else { scalbn(y, k) }
 }
 
+/// Returns `x = k*ln(2) + hi - lo`, retaining the rounding correction in `lo`.
+fn reduce_ln2(x: f64, ix: u32) -> (i32, f64, f64) {
+    if ix <= 0x3fd6_2e42 {
+        return (0, x, 0.0);
+    }
+    let negative = x.is_sign_negative();
+    let k = if ix < 0x3ff0_a2b2 {
+        if negative { -1 } else { 1 }
+    } else {
+        (INV_LN2 * x + if negative { -0.5 } else { 0.5 }) as i32
+    };
+    let scale = f64::from(k);
+    (k, x - scale * LN2_HI, scale * LN2_LO)
+}
+
+// Adapted from FDLIBM s_expm1.c (https://netlib.org/fdlibm/s_expm1.c).
+// Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+// Permission to use, copy, modify, and distribute this software is freely
+// granted, provided that this notice is preserved.
 pub(super) fn expm1(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
@@ -78,23 +86,35 @@ pub(super) fn expm1(x: f64) -> f64 {
     if x > OVERFLOW_THRESHOLD {
         return f64::INFINITY;
     }
-    if x < -56.0 * LN2_HI {
-        return -1.0;
-    }
     let ix = hi_word(x) & 0x7fff_ffff;
-    if ix >= 0x3fd6_2e42 {
-        // |x| >= 0.5 * ln(2): delegate to exp(x) - 1 cleanly.
-        return exp(x) - 1.0;
+    if x.is_sign_negative() && ix >= 0x4043_687a {
+        return -1.0;
     }
     if ix < 0x3c90_0000 {
         return x;
     }
-    let hfx = 0.5 * x;
-    let hxs = x * hfx;
-    let r1 = 1.0 + hxs * (Q1 + hxs * (Q2 + hxs * (Q3 + hxs * (Q4 + hxs * Q5))));
-    let t = 3.0 - r1 * hfx;
-    let e = hxs * ((r1 - t) / (6.0 - x * t));
-    x - (x * e - hxs)
+
+    let (k, hi, lo) = reduce_ln2(x, ix);
+    let r = hi - lo;
+    let half = 0.5 * r;
+    let square = r * half;
+    let poly = 1.0 + square * (Q1 + square * (Q2 + square * (Q3 + square * (Q4 + square * Q5))));
+    let t = 3.0 - poly * half;
+    let error = square * ((poly - t) / (6.0 - r * t));
+    if k == 0 {
+        return r - (r * error - square);
+    }
+
+    let correction = (hi - r) - lo;
+    let error = (r * (error - correction) - correction) - square;
+    match k {
+        -1 => 0.5 * (r - error) - 0.5,
+        1 if r < -0.25 => 2.0 * ((r + 0.5) - error),
+        1 => 1.0 + 2.0 * (r - error),
+        ..=-2 | 57.. => scalbn(1.0 - (error - r), k) - 1.0,
+        2..=19 => scalbn((1.0 - scalbn(1.0, -k)) - (error - r), k),
+        _ => scalbn(1.0 + (r - (error + scalbn(1.0, -k))), k),
+    }
 }
 
 /// Core `ln` decomposition for finite positive `x`, returning `(k, hfsq, f, r)`.
@@ -224,7 +244,6 @@ pub(crate) fn cosh(x: f64) -> f64 {
         let w = exp(0.5 * ax);
         return (0.5 * w) * w;
     }
-    let _ = lo_word(x);
     f64::INFINITY
 }
 

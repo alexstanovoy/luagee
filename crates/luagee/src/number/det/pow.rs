@@ -1,8 +1,6 @@
 //! Portable `pow(x, y)` using FDLIBM extended-precision `log2`/`exp2` and IEEE-754 special cases.
 
-use super::{
-    CANON_NAN, fast_two_sum, from_words, hi_word, lo_word, scalbn, with_hi_word, with_lo_word,
-};
+use super::{CANON_NAN, fast_two_sum, from_words, hi_word, lo_word, scalbn, with_lo_word};
 
 const BP: [f64; 2] = [1.0, 1.5];
 const DP_H: [f64; 2] = [0.0, f64::from_bits(0x3fe2_b803_4000_0000)];
@@ -28,9 +26,6 @@ const OV_T: f64 = f64::from_bits(0x3c97_1547_652b_82fe);
 const CP: f64 = f64::from_bits(0x3fee_c709_dc3a_03fd); // 2/(3*ln2)
 const CP_H: f64 = f64::from_bits(0x3fee_c709_0000_0000);
 const CP_L: f64 = f64::from_bits(0x3e9b_8740_7fae_93f8); // cp - cp_h
-const IVLN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
-const IVLN2_H: f64 = f64::from_bits(0x3ff7_1547_6000_0000);
-const IVLN2_L: f64 = f64::from_bits(0x3e54_ae0b_f85d_df44);
 const TWO53: f64 = f64::from_bits(0x4340_0000_0000_0000);
 
 /// Classifies `y` when finite: `0` not integer, `1` odd integer, `2` even integer.
@@ -112,7 +107,6 @@ fn pow_special(x: f64, y: f64) -> Option<f64> {
 /// Extended-precision `log2(|x|)` returning `(p_h, p_l)` with `p_h + p_l ≈ log2(|x|)` to ~64 bits.
 fn log2_hilo(ax: f64) -> (f64, f64) {
     let mut hx = hi_word(ax) as i32;
-    let lx = lo_word(ax);
     let mut n = 0i32;
     let mut ax = ax;
     if hx < 0x0010_0000 {
@@ -120,6 +114,7 @@ fn log2_hilo(ax: f64) -> (f64, f64) {
         n -= 53;
         hx = hi_word(ax) as i32;
     }
+    let lx = lo_word(ax);
     n += (hx >> 20) - 1023;
     let j = hx & 0x000f_ffff;
     let mut ix = j | 0x3ff0_0000;
@@ -166,7 +161,7 @@ fn log2_hilo(ax: f64) -> (f64, f64) {
 
 /// Computes `2^(p_h + p_l)` with exact overflow/underflow handling.
 fn exp2_hilo(p_h: f64, p_l: f64) -> f64 {
-    let mut z = p_h + p_l;
+    let z = p_h + p_l;
     let j = hi_word(z) as i32;
     let i = lo_word(z);
     if j >= 0x4090_0000 {
@@ -182,30 +177,24 @@ fn exp2_hilo(p_h: f64, p_l: f64) -> f64 {
         return 0.0;
     }
     let ix = j & 0x7fff_ffff;
-    let n = if ix > 0x3fe0_0000 {
-        let mut n = j + (0x0010_0000 >> ((ix >> 20) - 1022).min(20));
+    if ix > 0x3fe0_0000 {
+        let n = j + (0x0010_0000 >> ((ix >> 20) - 1022).min(20));
         let k = ((n & 0x7fff_ffff) >> 20) - 1023;
         let t = from_words((n & !(0x000f_ffff >> k)) as u32, 0);
         let n_int = ((n & 0x000f_ffff) | 0x0010_0000) >> (20 - k);
-        n = if j < 0 { -n_int } else { n_int };
-        let (s, e) = fast_two_sum(p_h - t, p_l);
-        z = s;
-        let t_rem = e;
+        let n = if j < 0 { -n_int } else { n_int };
+        let (z, t_rem) = fast_two_sum(p_h - t, p_l);
         let t_ln = z * LG2_H + (z * LG2_L + t_rem * LG2);
         let r = t_ln * t_ln;
         let c = t_ln - r * (P1 + r * (P2 + r * (P3 + r * (P4 + r * P5))));
         let y = 1.0 - ((t_ln * c) / (c - 2.0) - t_ln);
         return scalbn(y, n);
-    } else {
-        0
-    };
+    }
     let t = p_l * LG2 + p_h * LG2_L;
     let z = p_h * LG2_H + t;
     let r = z * z;
     let c = z - r * (P1 + r * (P2 + r * (P3 + r * (P4 + r * P5))));
-    let y = 1.0 - ((z * c) / (c - 2.0) - z);
-    let _ = (n, IVLN2, IVLN2_H, IVLN2_L, with_hi_word);
-    y
+    1.0 - ((z * c) / (c - 2.0) - z)
 }
 
 pub(crate) fn pow(x: f64, y: f64) -> f64 {

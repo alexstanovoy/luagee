@@ -175,7 +175,7 @@ fn describe(token: &Token) -> String {
     }
 }
 
-impl<'a> Parser<'a, '_> {
+impl Parser<'_, '_> {
     fn advance(&mut self) -> Parse<()> {
         self.last_line = self.line;
         match self.ahead.take() {

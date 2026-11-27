@@ -39,13 +39,12 @@
 //!
 //! # Determinism
 //!
-//! A call's results, errors, fuel spent and memory counted are a function of the source, the host's calls, the
-//! [`Limits`], the [`Keys::random`] seed and the crate version; not of the hash key ([`Keys::hash`]), the platform,
-//! addresses, time or threads. A table's iteration order follows its history, never an address or a hash;
-//! `tostring` of a table or function prints an id; collection runs at points the interpreter's own accounting decides;
-//! numbers follow the numeric rule of [`number`], and `math.random` draws from a stream the host seeds. The exception
-//! is the math functions IEEE 754 does not define exactly (`^`, `exp`, `log`, trigonometry), which use the platform's
-//! routines. The full contract and its non-guarantees are in `docs/guarantees.md` in the repository.
+//! A call's results, errors, fuel spent and memory counted depend on the source, host calls, [`Limits`],
+//! [`Keys::random`] seed and crate version. Table iteration follows insertion history, [`Keys::hash`] seeds
+//! lookups, and addresses, clocks and threads are outside the script. Transcendental math is reproducible
+//! bit-for-bit across IEEE 754 binary64 targets under [`MathMode::Deterministic`]. The default
+//! [`MathMode::Native`] uses platform libm. The contract, including host-visible NaN payloads, is in
+//! `docs/guarantees.md` in the repository.
 //!
 //! # Use
 //!

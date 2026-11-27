@@ -1,6 +1,6 @@
 //! Argument reduction modulo `pi/2` (FDLIBM Cody-Waite + exact `u128` Payne-Hanek for large angles).
 
-use super::{hi_word, lo_word, scalbn};
+use super::{fast_two_sum, hi_word, lo_word, scalbn};
 
 const INV_PIO2: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883); // 2/pi
 const PIO2_1: f64 = f64::from_bits(0x3ff9_21fb_5440_0000);
@@ -191,10 +191,17 @@ fn frac_to_pio2(frac: u128, negate: bool) -> (f64, f64) {
     let f_hi = scalbn(hi53 as f64, scale);
     let f_lo = scalbn(lo53 as f64, scale - 53);
 
-    // Split `f_hi` and `PIO2_HI` via `PIO2_1 + PIO2_1T` for full double-double product.
-    let a = f_hi * PIO2_HI;
-    let b = f_hi * PIO2_LO + f_lo * PIO2_HI;
-    let y0 = a + b;
-    let y1 = (a - y0) + b;
+    // Recover the leading product's rounding error using the 26- and 27-bit factors.
+    const HIGH_MASK: u64 = !((1 << 27) - 1);
+    const PIO2_HIGH: f64 = f64::from_bits(PIO2_HI.to_bits() & HIGH_MASK);
+    const PIO2_LOW: f64 = PIO2_HI - PIO2_HIGH;
+    let fraction_high = f64::from_bits(f_hi.to_bits() & HIGH_MASK);
+    let fraction_low = f_hi - fraction_high;
+    let product = f_hi * PIO2_HI;
+    let error = ((fraction_high * PIO2_HIGH - product) + fraction_high * PIO2_LOW)
+        + fraction_low * PIO2_HIGH
+        + fraction_low * PIO2_LOW;
+    let low = (f_hi * PIO2_LO + f_lo * PIO2_HI) + error;
+    let (y0, y1) = fast_two_sum(product, low);
     if negate { (-y0, -y1) } else { (y0, y1) }
 }

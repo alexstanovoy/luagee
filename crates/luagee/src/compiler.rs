@@ -418,6 +418,32 @@ struct FunctionState {
     vararg: bool,
 }
 
+impl FunctionState {
+    fn new(vararg: bool, line: u32) -> Self {
+        Self {
+            code: Vec::new(),
+            lines: Vec::new(),
+            constants: Vec::new(),
+            cache_count: 0,
+            numbers: BTreeMap::new(),
+            strings: BTreeMap::new(),
+            nil: None,
+            booleans: [None; 2],
+            protos: Vec::new(),
+            captures: Vec::new(),
+            upvalue_indices: BTreeMap::new(),
+            locals: Vec::new(),
+            infos: Vec::new(),
+            blocks: Vec::new(),
+            free: 0,
+            registers: 2,
+            line,
+            defined: line,
+            vararg,
+        }
+    }
+}
+
 enum Var {
     Local(u8, bool),
     Upvalue(u8),
@@ -800,27 +826,7 @@ impl Compiler<'_> {
         end_line: u32,
     ) -> Compile<Rc<Proto>> {
         self.enter()?;
-        self.functions.push(FunctionState {
-            code: Vec::new(),
-            lines: Vec::new(),
-            constants: Vec::new(),
-            cache_count: 0,
-            numbers: BTreeMap::new(),
-            strings: BTreeMap::new(),
-            nil: None,
-            booleans: [None; 2],
-            protos: Vec::new(),
-            captures: Vec::new(),
-            upvalue_indices: BTreeMap::new(),
-            locals: Vec::new(),
-            infos: Vec::new(),
-            blocks: Vec::new(),
-            free: 0,
-            registers: 2,
-            line,
-            defined: line,
-            vararg,
-        });
+        self.functions.push(FunctionState::new(vararg, line));
         if params.len() > MAX_LOCALS {
             return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
         }
