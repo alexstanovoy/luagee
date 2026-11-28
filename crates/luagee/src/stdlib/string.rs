@@ -175,14 +175,20 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.push_string(&out)
 }
 
-/// Where `needle` first occurs in `haystack`: Knuth-Morris-Pratt, linear in both, whatever the bytes.
-fn search(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// Where `needle` first occurs in `haystack`: Knuth-Morris-Pratt, linear in both, whatever the bytes,
+/// charging its failure table (8 logical bytes per needle byte) against the VM memory ceiling first.
+fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, LuaError> {
     if needle.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
     if needle.len() > haystack.len() {
-        return None;
+        return Ok(None);
     }
+    let scratch = needle
+        .len()
+        .checked_mul(8)
+        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    let _guard = vm.heap.reserve_transient(scratch)?;
     let mut failure = vec![0usize; needle.len()];
     let mut k = 0;
     for i in 1..needle.len() {
@@ -202,11 +208,11 @@ fn search(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         if c == needle[matched] {
             matched += 1;
             if matched == needle.len() {
-                return Some(i + 1 - needle.len());
+                return Ok(Some(i + 1 - needle.len()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // --- patterns ------------------------------------------------------------------------------------------------
@@ -280,7 +286,7 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
     }
     if find && (plain || is_plain(&pattern)) {
         vm.charge_fuel((source.len().saturating_sub(init) + pattern.len()) as u64 / 16)?;
-        let found = search(&source[init..], &pattern);
+        let found = search(vm, &source[init..], &pattern)?;
         return match found {
             Some(at) => vm.results_slots(&[
                 SlotVal::Number((init + at + 1) as f64),
@@ -412,41 +418,42 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let anchored = pattern.first() == Some(&b'^');
     let p = usize::from(anchored);
-    let mut out = VmBuf::new();
-    let mut s = 0;
-    let mut count = 0i64;
     // Keep `replacement` rooted while callbacks run (even when coerced from a number).
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
-    while count < max {
-        let mut m = matcher(&vm, &source, &pattern);
-        let outcome = m.run(s, p);
-        vm.heap.fuel.left = m.fuel;
-        let captures = m.captures.clone();
-        let end = match outcome {
-            Err(e) => return Err(pattern_error(&mut vm, e)),
-            Ok(end) => end,
-        };
-        if let Some(end) = end {
-            count += 1;
-            add_value(&mut vm, &mut out, &source, &captures, s, end, replacement)?;
-        }
-        match end {
-            Some(end) if end > s => s = end,
-            _ if s < source.len() => {
-                out.push(&mut vm, source[s])?;
-                s += 1;
+    vm.with_buf(|vm, out| {
+        let mut s = 0;
+        let mut count = 0i64;
+        while count < max {
+            let mut m = matcher(vm, &source, &pattern);
+            let outcome = m.run(s, p);
+            vm.heap.fuel.left = m.fuel;
+            let captures = m.captures.clone();
+            let end = match outcome {
+                Err(e) => return Err(pattern_error(vm, e)),
+                Ok(end) => end,
+            };
+            if let Some(end) = end {
+                count += 1;
+                add_value(vm, out, &source, &captures, s, end, replacement)?;
             }
-            _ => break,
+            match end {
+                Some(end) if end > s => s = end,
+                _ if s < source.len() => {
+                    out.push(vm, source[s])?;
+                    s += 1;
+                }
+                _ => break,
+            }
+            vm.charge_fuel(1)?;
+            if anchored {
+                break;
+            }
         }
-        vm.charge_fuel(1)?;
-        if anchored {
-            break;
-        }
-    }
-    out.extend(&mut vm, &source[s.min(source.len())..])?;
-    let result = vm.new_string_slot(out.as_slice())?;
-    vm.results_slots(&[result, SlotVal::Number(count as f64)])
+        out.extend(vm, &source[s.min(source.len())..])?;
+        let result = vm.new_string_slot(out.as_slice())?;
+        vm.results_slots(&[result, SlotVal::Number(count as f64)])
+    })
 }
 
 fn add_value(
@@ -544,33 +551,34 @@ struct Spec {
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (_, template) = bytes_of(vm, args, 0)?;
     vm.charge_fuel(template.len() as u64 / 16)?;
-    let mut out = VmBuf::new();
-    let mut argument = 1;
-    let mut rest = &template[..];
-    while let Some(at) = rest.iter().position(|&c| c == b'%') {
-        let (literal, item) = rest.split_at(at);
-        out.extend(vm, literal)?;
-        if item.get(1) == Some(&b'%') {
-            out.push(vm, b'%')?;
-            rest = &item[2..];
-            continue;
+    vm.with_buf(|vm, out| {
+        let mut argument = 1;
+        let mut rest = &template[..];
+        while let Some(at) = rest.iter().position(|&c| c == b'%') {
+            let (literal, item) = rest.split_at(at);
+            out.extend(vm, literal)?;
+            if item.get(1) == Some(&b'%') {
+                out.push(vm, b'%')?;
+                rest = &item[2..];
+                continue;
+            }
+            let (spec, tail) = parse_spec(&item[1..]);
+            let Some((&conversion, after)) = tail.split_first() else {
+                return Err(invalid_format(vm, item));
+            };
+            if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
+                return Err(invalid_format(vm, &item[..item.len() - after.len()]));
+            }
+            if argument >= args.count {
+                return Err(vm.arg_error(args, argument, "value expected"));
+            }
+            format_item(vm, args, out, argument, conversion, &spec)?;
+            argument += 1;
+            rest = after;
         }
-        let (spec, tail) = parse_spec(&item[1..]);
-        let Some((&conversion, after)) = tail.split_first() else {
-            return Err(invalid_format(vm, item));
-        };
-        if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
-            return Err(invalid_format(vm, &item[..item.len() - after.len()]));
-        }
-        if argument >= args.count {
-            return Err(vm.arg_error(args, argument, "value expected"));
-        }
-        format_item(vm, args, &mut out, argument, conversion, &spec)?;
-        argument += 1;
-        rest = after;
-    }
-    out.extend(vm, rest)?;
-    vm.push_string(out.as_slice())
+        out.extend(vm, rest)?;
+        vm.push_string(out.as_slice())
+    })
 }
 
 fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {

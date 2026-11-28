@@ -420,18 +420,20 @@ impl std::ops::DerefMut for RootGuard<'_> {
     }
 }
 
-/// Byte buffer that enforces `vm.limits.string_length` and charges copy fuel (1 fuel per 16 bytes)
-/// BEFORE extending storage, so an aborted call cannot copy unbounded bytes for free.
+/// Byte buffer that enforces `vm.limits.string_length`, charges copy fuel (1 fuel per 16 bytes),
+/// and reserves transient bytes against the VM memory ceiling BEFORE extending storage.
 pub(crate) struct VmBuf {
     bytes: Vec<u8>,
     uncharged: usize,
+    reserved: usize,
 }
 
 impl VmBuf {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             bytes: Vec::new(),
             uncharged: 0,
+            reserved: 0,
         }
     }
 
@@ -444,9 +446,11 @@ impl VmBuf {
         if total > vm.limits.string_length {
             return Err(vm.string_overflow());
         }
-        if total > (isize::MAX as usize).min(vm.heap.ceiling()) {
+        if total > isize::MAX as usize {
             return Err(LuaError::Limit(Limit::Memory));
         }
+        vm.heap.add_transient(added)?;
+        self.reserved = self.reserved.saturating_add(added);
         let acc = self.uncharged.saturating_add(added);
         let fuel = (acc / 16) as u64;
         if fuel > 0 {
@@ -481,12 +485,23 @@ impl VmBuf {
         &self.bytes
     }
 
-    pub(crate) fn into_vec(self) -> Vec<u8> {
-        self.bytes
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
     }
 }
 
 impl Vm {
+    /// Runs `f` with a transient [`VmBuf`], releasing its memory reservation on return or error.
+    pub(crate) fn with_buf<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm, &mut VmBuf) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        let mut buf = VmBuf::new();
+        let result = f(self, &mut buf);
+        self.heap.release_transient(buf.reserved);
+        result
+    }
+
     /// Starts an RAII scope for temporary GC roots held across re-entrant native calls.
     pub(crate) fn root_guard(&mut self) -> RootGuard<'_> {
         let saved = self.temp_roots.len();

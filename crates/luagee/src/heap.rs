@@ -102,13 +102,19 @@ impl KeyHasher {
         v0 ^ v1 ^ v2 ^ v3
     }
 
-    /// The hash of a number key; 0 and -0 hash alike.
+    /// The hash of a number key; 0 and -0 hash alike, and all NaN bit patterns canonicalize.
     #[inline]
     pub(crate) fn number(&self, n: f64) -> u64 {
         #[cfg(test)]
         tests::note_numeric_hash();
-        let n = if n == 0.0 { 0.0 } else { n };
-        self.word(1, n.to_bits())
+        let bits = if n == 0.0 {
+            0.0_f64.to_bits()
+        } else if n.is_nan() {
+            crate::number::det::CANON_NAN.to_bits()
+        } else {
+            n.to_bits()
+        };
+        self.word(1, bits)
     }
 }
 
@@ -555,6 +561,8 @@ pub(crate) struct Heap {
     pub(crate) hasher: KeyHasher,
     /// The bytes held, as counted.
     pub(crate) memory: usize,
+    /// Transient scratch bytes reserved by active native operations, deducted from `ceiling()`.
+    pub(crate) transient: usize,
     /// The cap on `memory`.
     pub(crate) cap: usize,
     /// Where the collector is.
@@ -567,6 +575,18 @@ pub(crate) struct Heap {
     pub(crate) partial: Option<Partial>,
     /// Bytes charged during `Phase::Sweeping` in already-swept arenas or slots that the sweep will not recount.
     pub(crate) swept_delta: usize,
+}
+
+/// RAII guard that refunds a transient scratch reservation on drop.
+pub(crate) struct TransientGuard<'a> {
+    heap: &'a mut Heap,
+    bytes: usize,
+}
+
+impl Drop for TransientGuard<'_> {
+    fn drop(&mut self) {
+        self.heap.release_transient(self.bytes);
+    }
 }
 
 /// What is left to trace of an object marking traces a piece at a time, so that no object, however large, is traced
@@ -697,6 +717,7 @@ impl Heap {
             cells: Arena::new(owner),
             hasher: KeyHasher::new(hash_key),
             memory: 0,
+            transient: 0,
             cap,
             phase: Phase::Idle,
             gray: Gray::default(),
@@ -709,10 +730,40 @@ impl Heap {
         }
     }
 
-    /// The hard ceiling: past the cap by a quarter, so that a native function's allocations between two of the
-    /// collector's points (where the cap itself is checked, after collecting) cannot fail just short of reclaiming.
+    /// The hard ceiling: past the cap by a quarter, minus any active transient scratch reservations,
+    /// so native scratch and nested allocations share one memory ceiling.
     pub(crate) fn ceiling(&self) -> usize {
-        self.cap.saturating_add(self.cap / 4)
+        self.cap
+            .saturating_add(self.cap / 4)
+            .saturating_sub(self.transient)
+    }
+
+    /// Reserves `bytes` of transient scratch against the VM memory ceiling before allocation.
+    #[inline]
+    pub(crate) fn add_transient(&mut self, bytes: usize) -> Result<(), LuaError> {
+        let room = self.ceiling().checked_sub(self.memory);
+        if room.is_none_or(|room| bytes > room) {
+            return Err(LuaError::Limit(crate::Limit::Memory));
+        }
+        self.transient += bytes;
+        Ok(())
+    }
+
+    /// Releases `bytes` previously reserved with [`Self::add_transient`].
+    #[inline]
+    pub(crate) fn release_transient(&mut self, bytes: usize) {
+        debug_assert!(self.transient >= bytes, "transient reservation underflow");
+        self.transient = self.transient.saturating_sub(bytes);
+    }
+
+    /// Reserves `bytes` of transient scratch for the lifetime of the returned guard.
+    #[inline]
+    pub(crate) fn reserve_transient(
+        &mut self,
+        bytes: usize,
+    ) -> Result<TransientGuard<'_>, LuaError> {
+        self.add_transient(bytes)?;
+        Ok(TransientGuard { heap: self, bytes })
     }
 
     /// Every value of table `t`'s array part moved up `gap` slots without being written (a prepend that shifts the

@@ -497,3 +497,43 @@ fn lua_deterministic_math_mode_produces_exact_pinned_bits() {
         assert_eq!(bits, EXPECTED);
     }
 }
+
+#[test]
+fn deterministic_randomseed_canonicalizes_nan_bit_patterns() {
+    let limits = crate::Limits::DEFAULT.with_math_mode(crate::MathMode::Deterministic);
+    let keys = crate::Keys {
+        hash: [11, 22],
+        random: 33,
+    };
+    let mut lua = crate::Lua::new(limits, keys).expect("lua");
+    let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+    let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    let payload_nan = f64::from_bits(0x7ff8_0000_1234_5678);
+    lua.set_global("pos_nan", crate::Value::Number(pos_nan))
+        .expect("set pos_nan");
+    lua.set_global("neg_nan", crate::Value::Number(neg_nan))
+        .expect("set neg_nan");
+    lua.set_global("payload_nan", crate::Value::Number(payload_nan))
+        .expect("set payload_nan");
+
+    let run = |lua: &mut crate::Lua, expr: &str| {
+        let script =
+            format!("local z = 0.0; math.randomseed({expr}); return math.random(), math.random()");
+        lua.exec("nan_seed", script.as_bytes()).expect("exec")
+    };
+    let a = run(&mut lua, "pos_nan");
+    let b = run(&mut lua, "neg_nan");
+    let c = run(&mut lua, "payload_nan");
+    let d = run(&mut lua, "0.0 / z");
+    let e = run(&mut lua, "math.log(-1.0)");
+    assert_eq!(
+        a, b,
+        "positive and negative quiet NaNs must seed identically"
+    );
+    assert_eq!(a, c, "NaN payloads must seed identically");
+    assert_eq!(a, d, "0.0/0.0 must seed identically to canonical NaN");
+    assert_eq!(
+        a, e,
+        "math.log(-1.0) must seed identically to canonical NaN"
+    );
+}

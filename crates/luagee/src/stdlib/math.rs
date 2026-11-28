@@ -186,6 +186,11 @@ fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn randomseed(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let seed = vm.check_number(args, 0)?;
-    vm.random.seed(seed.to_bits());
+    let bits = if vm.limits.math_mode == MathMode::Deterministic && seed.is_nan() {
+        det::CANON_NAN.to_bits()
+    } else {
+        seed.to_bits()
+    };
+    vm.random.seed(bits);
     Ok(0)
 }

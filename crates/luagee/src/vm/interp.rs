@@ -355,12 +355,13 @@ impl Vm {
                 while start > first && stringy(self.stack[start - 1]) {
                     start -= 1;
                 }
-                let mut buf = VmBuf::new();
-                for j in start..i {
-                    self.append_stringy(&mut buf, self.stack[j])?;
-                }
-                self.append_stringy(&mut buf, accumulated)?;
-                accumulated = self.new_string_slot(buf.as_slice())?;
+                accumulated = self.with_buf(|vm, buf| {
+                    for j in start..i {
+                        vm.append_stringy(buf, vm.stack[j])?;
+                    }
+                    vm.append_stringy(buf, accumulated)?;
+                    vm.new_string_slot(buf.as_slice())
+                })?;
                 i = start;
             } else {
                 let mut handler = self.metamethod(left, self.names.concat);

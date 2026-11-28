@@ -3,7 +3,7 @@
 use crate::heap::Function;
 use crate::table::NextError;
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::{Args, LuaError, Vm, VmBuf};
+use crate::vm::{Args, LuaError, Vm};
 use crate::{Limit, ModuleName};
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
@@ -324,28 +324,29 @@ fn xpcall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let mut line = VmBuf::new();
-    for i in 0..args.count {
-        if i > 0 {
-            line.push(vm, b'\t')?;
-        }
-        let shown = vm.display_value(vm.stack[args.base + i])?;
-        vm.charge_fuel(1)?;
-        match shown {
-            SlotVal::String(s) => {
-                let piece = vm.heap.string_rc(s);
-                line.extend(vm, &piece)?;
+    vm.with_buf(|vm, line| {
+        for i in 0..args.count {
+            if i > 0 {
+                line.push(vm, b'\t')?;
             }
-            SlotVal::Number(n) => line.extend_number(vm, n)?,
-            _ => return Err(vm.error("'tostring' must return a string to 'print'")),
+            let shown = vm.display_value(vm.stack[args.base + i])?;
+            vm.charge_fuel(1)?;
+            match shown {
+                SlotVal::String(s) => {
+                    let piece = vm.heap.string_rc(s);
+                    line.extend(vm, &piece)?;
+                }
+                SlotVal::Number(n) => line.extend_number(vm, n)?,
+                _ => return Err(vm.error("'tostring' must return a string to 'print'")),
+            }
         }
-    }
-    let mut bytes = line.into_vec();
-    bytes.push(b'\n');
-    if let Some(sink) = vm.print.as_mut() {
-        sink(&bytes);
-    }
-    Ok(0)
+        let mut bytes = line.take_bytes();
+        bytes.push(b'\n');
+        if let Some(sink) = vm.print.as_mut() {
+            sink(&bytes);
+        }
+        Ok(0)
+    })
 }
 
 fn rawequal(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

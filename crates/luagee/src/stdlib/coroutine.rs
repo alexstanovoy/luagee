@@ -1,7 +1,7 @@
 //! Coroutines: they cannot yield across a native call (`pcall`, a metamethod, `table.sort`'s comparator), as in Lua
 //! 5.1.
 
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, ThreadStatus, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
@@ -29,12 +29,28 @@ fn create(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Thread(thread)])
 }
 
+fn resume_transfer(
+    vm: &mut Vm,
+    co: LocalHandle,
+    args: Args,
+    first: usize,
+) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
+    let count = args.count.saturating_sub(first);
+    let bytes = count
+        .checked_mul(SLOT_BYTES)
+        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    vm.heap.add_transient(bytes)?;
+    let values: Vec<SlotVal> = (first..args.count).map(|i| vm.arg_slot(args, i)).collect();
+    let result = vm.resume(co, values);
+    vm.heap.release_transient(bytes);
+    result
+}
+
 fn resume(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
         return Err(vm.arg_error(args, 0, "coroutine expected"));
     };
-    let values: Vec<SlotVal> = (1..args.count).map(|i| vm.arg_slot(args, i)).collect();
-    match vm.resume(co, values)? {
+    match resume_transfer(vm, co, args, 1)? {
         Ok(results) => {
             vm.push(SlotVal::Boolean(true))?;
             for value in &results {
@@ -50,8 +66,7 @@ fn wrap_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Thread(co) = vm.native_upvalue(args, 0) else {
         unreachable!("wrap keeps its coroutine")
     };
-    let values: Vec<SlotVal> = (0..args.count).map(|i| vm.arg_slot(args, i)).collect();
-    match vm.resume(co, values)? {
+    match resume_transfer(vm, co, args, 0)? {
         Ok(results) => vm.results_slots(&results),
         Err(error) => wrap_error(vm, error),
     }

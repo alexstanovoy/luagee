@@ -3,7 +3,7 @@
 
 use crate::heap::Function;
 use crate::value::SlotVal;
-use crate::vm::{Args, LuaError, Vm, VmBuf};
+use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     vm.library("debug", &[("getinfo", getinfo), ("traceback", traceback)])?;
@@ -11,28 +11,29 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
 }
 
 fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let mut text = VmBuf::new();
-    match vm.arg_slot(args, 0) {
-        SlotVal::String(s) => {
-            let piece = vm.heap.string_rc(s);
-            text.extend(vm, &piece)?;
+    vm.with_buf(|vm, text| {
+        match vm.arg_slot(args, 0) {
+            SlotVal::String(s) => {
+                let piece = vm.heap.string_rc(s);
+                text.extend(vm, &piece)?;
+            }
+            SlotVal::Number(n) => text.extend_number(vm, n)?,
+            SlotVal::Nil => {}
+            other => return vm.results_slots(&[other]),
         }
-        SlotVal::Number(n) => text.extend_number(vm, n)?,
-        SlotVal::Nil => {}
-        other => return vm.results_slots(&[other]),
-    }
-    if !text.as_slice().is_empty() {
-        text.push(vm, b'\n')?;
-    }
-    text.extend(vm, b"stack traceback:")?;
-    let level = vm.opt_integer(args, 1, 1)?;
-    let level = if level < 0 {
-        0
-    } else {
-        usize::try_from(level).unwrap_or(usize::MAX)
-    };
-    vm.traceback_text(level, &mut text)?;
-    vm.push_string(text.as_slice())
+        if !text.as_slice().is_empty() {
+            text.push(vm, b'\n')?;
+        }
+        text.extend(vm, b"stack traceback:")?;
+        let level = vm.opt_integer(args, 1, 1)?;
+        let level = if level < 0 {
+            0
+        } else {
+            usize::try_from(level).unwrap_or(usize::MAX)
+        };
+        vm.traceback_text(level, text)?;
+        vm.push_string(text.as_slice())
+    })
 }
 
 fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

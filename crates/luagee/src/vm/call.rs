@@ -490,25 +490,20 @@ impl Vm {
             vm.push_root(handler)?;
         }
         let count = count + 1 - needed;
-        let (function, count) =
-            match vm.protect_with(handler, |vm| vm.callable(slot + 1, count - 1))? {
-                Ok(called) => called,
-                Err(value) => {
-                    vm.finish_protected(slot, value, want)?;
-                    return Ok(Protected::Done);
-                }
-            };
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
-        if matches!(vm.heap.functions.get(function), Function::Lua { .. }) {
-            vm.push_frame(function, slot + 1, count, inner_want, false)?;
-            vm.frames.last_mut().expect("the protected frame").catch =
-                Some(Catch { handler, want });
-            return Ok(Protected::Frame);
-        }
         match vm.protect_with(handler, |vm| {
+            let (function, count) = vm.callable(slot + 1, count - 1)?;
+            if matches!(vm.heap.functions.get(function), Function::Lua { .. }) {
+                vm.push_frame(function, slot + 1, count, inner_want, false)?;
+                vm.frames.last_mut().expect("the protected frame").catch =
+                    Some(Catch { handler, want });
+                return Ok(None);
+            }
             vm.call_native(function, slot + 1, count, CallSite::Native)
+                .map(Some)
         })? {
-            Ok(_) if vm.yielding => {
+            Ok(None) => return Ok(Protected::Frame),
+            Ok(Some(_)) if vm.yielding => {
                 vm.yielding = false;
                 let current = vm.current;
                 let thread = vm.threads.get_mut(current);
@@ -520,7 +515,7 @@ impl Vm {
                 });
                 return Ok(Protected::Yielded);
             }
-            Ok(produced) => {
+            Ok(Some(produced)) => {
                 vm.stack[slot] = SlotVal::Boolean(true);
                 vm.place_results(slot, produced + 1, slot, want)?;
             }

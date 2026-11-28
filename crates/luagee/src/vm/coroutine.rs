@@ -1,7 +1,7 @@
 //! Coroutine lifecycle: creation, thread state switching, resume/yield, and dead stack reclamation.
 
 use crate::heap::{Function, Phase};
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
 use super::{CallSite, Exec, LuaError, THREAD_BYTES, ThreadState, ThreadStatus, Vm};
 
@@ -103,13 +103,33 @@ impl Vm {
                     .get(co)
                     .pending
                     .expect("a yield leaves its values");
+                let count = self.stack.len().saturating_sub(pending.values);
+                let bytes = count.checked_mul(SLOT_BYTES);
+                if bytes.is_none_or(|b| self.heap.add_transient(b).is_err()) {
+                    self.release_dead_stack();
+                    self.threads.get_mut(co).status = ThreadStatus::Dead;
+                    self.switch(from);
+                    self.threads.get_mut(from).status = ThreadStatus::Running;
+                    return Err(LuaError::Limit(crate::Limit::Memory));
+                }
                 let values = self.stack[pending.values..].to_vec();
                 self.stack.truncate(pending.values);
+                self.heap.release_transient(bytes.expect("checked"));
                 (Ok(values), ThreadStatus::Suspended)
             }
             Ok(Exec::Returned) => {
-                let values = self.stack[..self.top.min(self.stack.len())].to_vec();
+                let end = self.top.min(self.stack.len());
+                let bytes = end.checked_mul(SLOT_BYTES);
+                if bytes.is_none_or(|b| self.heap.add_transient(b).is_err()) {
+                    self.release_dead_stack();
+                    self.threads.get_mut(co).status = ThreadStatus::Dead;
+                    self.switch(from);
+                    self.threads.get_mut(from).status = ThreadStatus::Running;
+                    return Err(LuaError::Limit(crate::Limit::Memory));
+                }
+                let values = self.stack[..end].to_vec();
                 self.release_dead_stack();
+                self.heap.release_transient(bytes.expect("checked"));
                 (Ok(values), ThreadStatus::Dead)
             }
             Err(LuaError::Runtime(thrown)) => {

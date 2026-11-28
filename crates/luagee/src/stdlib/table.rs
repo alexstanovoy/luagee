@@ -3,7 +3,7 @@
 
 use crate::table::NextError;
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::{Args, LuaError, Vm, VmBuf};
+use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     let library = vm.library(
@@ -242,28 +242,29 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         SlotVal::Nil => length(vm, t),
         _ => vm.check_integer(args, 3)?,
     };
-    let mut out = VmBuf::new();
-    for i in first..=last {
-        vm.charge_fuel(1)?;
-        match get(vm, t, i) {
-            SlotVal::String(s) => {
-                let piece = vm.heap.string_rc(s);
-                out.extend(vm, &piece)?;
+    vm.with_buf(|vm, out| {
+        for i in first..=last {
+            vm.charge_fuel(1)?;
+            match get(vm, t, i) {
+                SlotVal::String(s) => {
+                    let piece = vm.heap.string_rc(s);
+                    out.extend(vm, &piece)?;
+                }
+                SlotVal::Number(n) => out.extend_number(vm, n)?,
+                other => {
+                    let message = format!(
+                        "invalid value ({}) at index {i} in table for 'concat'",
+                        other.type_name()
+                    );
+                    return Err(vm.error(message));
+                }
             }
-            SlotVal::Number(n) => out.extend_number(vm, n)?,
-            other => {
-                let message = format!(
-                    "invalid value ({}) at index {i} in table for 'concat'",
-                    other.type_name()
-                );
-                return Err(vm.error(message));
+            if i < last {
+                out.extend(vm, &separator)?;
             }
         }
-        if i < last {
-            out.extend(vm, &separator)?;
-        }
-    }
-    vm.push_string(out.as_slice())
+        vm.push_string(out.as_slice())
+    })
 }
 
 fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

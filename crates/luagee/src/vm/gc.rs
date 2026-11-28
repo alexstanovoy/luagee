@@ -555,7 +555,10 @@ impl Vm {
         } else {
             self.next_threshold(live)
         };
-        if live > self.heap.cap {
+        if live > self.heap.cap
+            || live.saturating_add(self.heap.transient)
+                > self.heap.cap.saturating_add(self.heap.cap / 4)
+        {
             return Err(LuaError::Limit(Limit::Memory));
         }
         Ok(())
