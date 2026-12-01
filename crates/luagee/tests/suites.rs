@@ -1,10 +1,11 @@
 //! Other implementations' test suites, end to end through the public API, under the sandbox's limits.
 //!
 //! `suites/` holds them as their authors published them (each folder's `PROVENANCE.md` names the source, the commit
-//! and the checksums; the license sits next to it): the PUC-Rio Lua 5.1 tests, LuaJIT's test-cleanup tree, and the
-//! Luau conformance scripts that are Lua 5.1. A Lua 5.1 or Luau file passes when it runs to its end as the suite's
-//! own driver expects (Luau's return "OK"); a LuaJIT file holds cases (`do --- name`), each run as LuaJIT's
-//! `test.lua` runs them.
+//! and the checksums; the license sits next to it): the PUC-Rio Lua 5.1 tests, LuaJIT's test-cleanup tree, the Luau
+//! conformance scripts that are Lua 5.1, and Valkey's `tests/unit/scripting.tcl`. A Lua 5.1 or Luau file passes when
+//! it runs to its end as the suite's own driver expects (Luau's return "OK"); a LuaJIT file holds cases
+//! (`do --- name`), each run as LuaJIT's `test.lua` runs them; Valkey's `scripting.tcl` runs through a pure-Rust
+//! deterministic mock Valkey host (`tests/support/valkey/`).
 //!
 //! `suites/skips.txt` lists everything that does not run as written, each with its reason; nothing else is left out:
 //! - `skip TARGET -- REASON`: the rest runs without the target, and the target itself must still fail (a lifted
@@ -16,13 +17,16 @@
 //! `SUITE/FILE#CASE`. An entry that matches nothing fails the test as well.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use luagee::{Error, FolderLoader, Keys, Limits, Lua, Value};
+
+#[path = "support/valkey/mod.rs"]
+mod valkey;
 
 /// The Rust stack an interpreter runs on, as a host should give it.
 const STACK: usize = 16 << 20;
@@ -868,4 +872,94 @@ pub fn luajit() {
         }
     }
     tally.report(LUAJIT, "cases", &skips);
+}
+
+const VALKEY: &str = "valkey-scripting";
+
+#[test]
+fn the_valkey_scripting_tests_pass() {
+    valkey_scripting();
+}
+
+/// Valkey's `tests/unit/scripting.tcl` run through a pure-Rust deterministic mock host on `luagee`.
+pub fn valkey_scripting() {
+    let skips = Skips::of(VALKEY);
+    let mut tally = Tally::default();
+    let source = std::fs::read_to_string(suites().join(VALKEY).join("scripting.tcl"))
+        .expect("valkey scripting.tcl");
+
+    struct Observer<'a> {
+        skips: &'a Skips,
+        tally: &'a mut Tally,
+        seen_skip_lines: BTreeSet<usize>,
+        passed_names: BTreeSet<String>,
+        failed_names: BTreeSet<String>,
+        total_passed_runs: usize,
+    }
+
+    impl valkey::tcl::TestObserver for Observer<'_> {
+        fn decide(&mut self, name: &str) -> valkey::tcl::TestAction {
+            if let Some(entry) = self
+                .skips
+                .find("scripting.tcl", &Part::Case(name.to_owned()))
+            {
+                if self.seen_skip_lines.insert(entry.line) {
+                    self.tally.skip(entry);
+                }
+                match entry.kind {
+                    Kind::Omit => valkey::tcl::TestAction::Omit,
+                    Kind::Skip => valkey::tcl::TestAction::Skip(entry.line),
+                }
+            } else {
+                valkey::tcl::TestAction::Run
+            }
+        }
+
+        fn record_pass(&mut self, name: &str, _mode: &str) {
+            self.total_passed_runs += 1;
+            self.passed_names.insert(name.to_owned());
+        }
+
+        fn record_fail(&mut self, name: &str, mode: &str, error: &str) {
+            self.failed_names.insert(name.to_owned());
+            self.tally
+                .problems
+                .push(format!("{VALKEY}/scripting.tcl#{name} [{mode}]: {error}"));
+        }
+
+        fn record_skip_pass(&mut self, name: &str, line: usize, mode: &str) {
+            self.tally.problems.push(format!(
+                "skips.txt:{line}: {VALKEY}/scripting.tcl#{name} [{mode}] passes now"
+            ));
+        }
+    }
+
+    let began = Instant::now();
+    valkey::verify_host_contracts();
+    let mut observer = Observer {
+        skips: &skips,
+        tally: &mut tally,
+        seen_skip_lines: BTreeSet::new(),
+        passed_names: BTreeSet::new(),
+        failed_names: BTreeSet::new(),
+        total_passed_runs: 0,
+    };
+    if let Err(err) = valkey::tcl::run_scripting_tcl(&source, &mut observer) {
+        observer
+            .tally
+            .problems
+            .push(format!("{VALKEY}/scripting.tcl: TCL runner error: {err}"));
+    }
+    let elapsed = began.elapsed();
+    let unique_passed = observer
+        .passed_names
+        .difference(&observer.failed_names)
+        .count();
+    let total_runs = observer.total_passed_runs;
+    tally.passed = unique_passed;
+    println!(
+        "  {VALKEY}/scripting.tcl: {unique_passed} unique cases ({total_runs} mode runs) passed ({:.2} s)",
+        elapsed.as_secs_f32()
+    );
+    tally.report(VALKEY, "cases", &skips);
 }

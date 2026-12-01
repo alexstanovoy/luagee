@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         suites::puc_rio();
         suites::luau();
         suites::luajit();
+        suites::valkey_scripting();
         return ExitCode::SUCCESS;
     }
     if std::env::args().nth(1).as_deref() == Some("host-api") {

@@ -149,3 +149,58 @@ omit luau-conformance/move.luau:156-160 -- luau: huge-range overflow errors diff
 omit luau-conformance/move.luau:162-165 -- luau: huge-range overflow errors differ from LuaJIT raw-key loops and fuel bounds
 skip luau-conformance/move.luau:161-161 -- luau: LuaJIT converts raw destination keys instead of rejecting wraparound
 skip luau-conformance/move.luau:167-167 -- luau: table.freeze is unavailable
+
+# valkey-scripting: Valkey 9.2.1 tests/unit/scripting.tcl run through a pure-Rust deterministic mock host on luagee.
+# Server-only infrastructure tests (replication, interactive network debugger, concurrent socket BUSY/SCRIPT KILL,
+# >1 GiB large-memory allocations, C allocator/maxmemory-scripts accounting, real wall-clock sleep) are omitted.
+omit valkey-scripting/scripting.tcl#Measures elapsed time os.clock() -- clock: spins until real wall-clock os.clock() advances by 1 second (luagee has no host clock)
+omit valkey-scripting/scripting.tcl#SPOP: We can call scripts rewriting client->argv from Lua -- repl: inspects Valkey server replication stream
+omit valkey-scripting/scripting.tcl#MGET: mget shouldn't be propagated in Lua -- repl: inspects Valkey server replication stream
+omit valkey-scripting/scripting.tcl#EXPIRE: We can call scripts rewriting client->argv from Lua -- repl: inspects Valkey server replication stream
+omit valkey-scripting/scripting.tcl#INCRBYFLOAT: We can call scripts expanding client->argv from Lua -- repl: inspects Valkey server replication stream
+omit valkey-scripting/scripting.tcl#EVAL - JSON string encoding a string larger than 2GB -- bound: Valkey large-memory test allocating >2 GiB string (past luagee's 4 MiB string_length bound)
+omit valkey-scripting/scripting.tcl#EVAL - server.error_reply with a string larger than 2GB -- bound: Valkey large-memory test allocating 2 GiB string (past luagee's 4 MiB string_length bound)
+omit valkey-scripting/scripting.tcl#EVAL - Test long escape sequences for strings -- bound: Valkey large-memory test allocating 1 GiB separator string (past luagee's 4 MiB string_length bound)
+omit valkey-scripting/scripting.tcl#EVAL - Lua can parse string with too many new lines -- bound: Valkey large-memory test allocating 2 GiB newline chunk (past luagee's 4 MiB string_length bound)
+omit valkey-scripting/scripting.tcl#Timed out read-only scripts can be killed by SCRIPT KILL -- server: requires concurrent client connections and wall-clock BUSY/SCRIPT KILL hook (fuel limit verified directly)
+omit valkey-scripting/scripting.tcl#Timed out read-only scripts can be killed by SCRIPT KILL even when use pcall -- server: requires concurrent client connections and wall-clock BUSY/SCRIPT KILL hook (uncatchable fuel limit verified directly)
+omit valkey-scripting/scripting.tcl#Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines -- server: requires concurrent client connections and wall-clock BUSY/SCRIPT KILL hook
+omit valkey-scripting/scripting.tcl#Timed out scripts are detected even when each coroutine runs briefly -- server: requires concurrent client connections and wall-clock BUSY polling
+omit valkey-scripting/scripting.tcl#Timed out script does not cause a false dead client -- server: tests pipelined raw TCP client state across BUSY/SCRIPT KILL
+omit valkey-scripting/scripting.tcl#Timed out scripts and unblocked command -- server: tests concurrent blocked clients, AOF, and CLIENT LIST abort handshake
+omit valkey-scripting/scripting.tcl#Timed out scripts that modified data can't be killed by SCRIPT KILL -- server: tests concurrent BUSY/UNKILLABLE state across connections
+omit valkey-scripting/scripting.tcl#SHUTDOWN NOSAVE can kill a timed out script anyway -- server: kills server process and asserts TCP connection refused
+omit valkey-scripting/scripting.tcl#Before the replica connects we issue two EVAL commands -- repl: setup step for multi-server master-replica replication stanza
+omit valkey-scripting/scripting.tcl#Connect a replica to the master instance -- repl: connects a second Valkey server instance via SLAVEOF
+omit valkey-scripting/scripting.tcl#Now use EVALSHA against the master, with both SHAs -- repl: verifies EVALSHA replication to a replica instance
+omit valkey-scripting/scripting.tcl#'x' should be '4' for EVALSHA being replicated by effects -- repl: asserts replicated key value on replica instance
+omit valkey-scripting/scripting.tcl#Replication of script multiple pushes to list with BLPOP -- repl: tests concurrent BRPOP client and master-replica list sync
+omit valkey-scripting/scripting.tcl#EVALSHA replication when first call is readonly -- repl: asserts EVALSHA effect replication to replica instance
+omit valkey-scripting/scripting.tcl#Lua scripts using SELECT are replicated correctly -- repl: compares DEBUG DIGEST across master and replica instances
+omit valkey-scripting/scripting.tcl#Test selective replication of certain commands from Lua -- repl: verifies replica state and DEBUG LOADAOF reload
+omit valkey-scripting/scripting.tcl#Using side effects is not a problem with command replication -- repl: compares replicated TIME key across master and replica instances
+omit valkey-scripting/scripting.tcl#Test scripting debug smoke -- debug: tests Valkey interactive network script debugger protocol
+omit valkey-scripting/scripting.tcl#Forked scripting debug session does not suspend save points -- debug: tests forked debugger process and background RDB saves
+omit valkey-scripting/scripting.tcl#Test scripting debug protocol parsing -- debug: tests Valkey interactive debugger raw protocol parser
+omit valkey-scripting/scripting.tcl#Test scripting debug lua stack overflow -- debug: tests Valkey interactive debugger raw socket command dispatch
+omit valkey-scripting/scripting.tcl#Test scripting debug lua server invocations -- debug: tests Valkey interactive debugger server command over socket
+omit valkey-scripting/scripting.tcl#Test scripting debug session survives SCRIPT FLUSH ASYNC that recreates the Lua state -- debug: tests interactive debugger socket session across SCRIPT FLUSH ASYNC
+omit valkey-scripting/scripting.tcl#Test scripting debug print does not use-after-free the logged value -- debug: tests interactive debugger print command over socket
+omit valkey-scripting/scripting.tcl#Test scripting debug command larger than one read -- debug: tests interactive debugger 1024-byte TCP read buffering
+omit valkey-scripting/scripting.tcl#Test scripting debug input buffer is cleared after max client buffer error -- debug: tests interactive debugger TCP client buffer limit handling
+omit valkey-scripting/scripting.tcl#Test scripting debug with an empty script -- debug: tests interactive debugger step session over socket
+omit valkey-scripting/scripting.tcl#Lua scripts memory for LRU script SHA copies -- server: measures C server allocator bytes (used_memory_scripts_eval and arch_bits listNode sizes)
+omit valkey-scripting/scripting.tcl#maxmemory-scripts does not change the EVAL script count limit -- server: tests C server maxmemory-scripts config interaction
+omit valkey-scripting/scripting.tcl#maxmemory-scripts will trigger eviction during large EVAL scripts -- server: tests C server maxmemory-scripts byte-budget eviction
+omit valkey-scripting/scripting.tcl#maxmemory-scripts set in runtime will trigger eviction -- server: tests background active script eviction triggered by CONFIG SET maxmemory-scripts
+omit valkey-scripting/scripting.tcl#maxmemory-scripts only evicts EVAL scripts -- server: tests C server maxmemory-scripts byte-budget eviction distinction
+omit valkey-scripting/scripting.tcl#The combination of maxmemory-scripts and maxmemory -- server: tests percentage maxmemory-scripts against C server maxmemory
+omit valkey-scripting/scripting.tcl#SCRIPT LOAD returns OOM after evicting keys -- server: tests C server allkeys-random key eviction and mem_not_counted_for_evict accounting
+omit valkey-scripting/scripting.tcl#no-writes shebang flag on replica -- repl: tests REPLICAOF read-only replica and MULTI/EXEC transaction rejection
+omit valkey-scripting/scripting.tcl#not enough good replicas -- repl: tests min-replicas-to-write NOREPLICAS server policy
+omit valkey-scripting/scripting.tcl#not enough good replicas state change during long script -- repl: tests live replica disconnect during long-running script
+omit valkey-scripting/scripting.tcl#allow-stale shebang flag -- repl: tests replica-serve-stale-data MASTERDOWN server state
+omit valkey-scripting/scripting.tcl#LUA test trim string as expected -- server: tests C jemalloc argv buffer trimming via MEMORY USAGE
+skip valkey-scripting/scripting.tcl#lua bit.tohex bug -- luajit: LuaJIT 2.1 bit.tohex clamps width to 254 zero-extended digits whereas Valkey's Lua BitOp 1.0.2 clamps to 8
+skip valkey-scripting/scripting.tcl#Binary code loading failed -- dump: luagee omits string.dump, so string.dump(...) errors with "attempt to call field 'dump' (a nil value)" before loadstring rejects bytecode
+skip valkey-scripting/scripting.tcl#EVAL does not leak in the Lua stack -- gc: luagee's Lua::memory() counts retained arena storage kept for reuse (stays strictly flat at ~119 KiB for eval and ~142 KiB for fcall across 10k calls with zero leak, above Valkey's 100 KiB C-allocator threshold)
