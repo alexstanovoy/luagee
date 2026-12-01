@@ -9,7 +9,6 @@ use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::{
     ALLOCATION_FUEL, CallSite, Exec, LuaError, Pending, Protected, Traceback, VALUES_PER_FUEL, Vm,
-    VmBuf,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -355,9 +354,9 @@ impl Vm {
                 }
                 accumulated = self.with_buf(|vm, buf| {
                     for j in start..i {
-                        vm.append_stringy(buf, vm.stack[j])?;
+                        buf.extend_value(vm, vm.stack[j])?;
                     }
-                    vm.append_stringy(buf, accumulated)?;
+                    buf.extend_value(vm, accumulated)?;
                     vm.new_string_slot(buf.as_slice())
                 })?;
                 i = start;
@@ -383,17 +382,6 @@ impl Vm {
             }
         }
         Ok(accumulated)
-    }
-
-    fn append_stringy(&mut self, buf: &mut VmBuf, value: SlotVal) -> Result<(), LuaError> {
-        match value {
-            SlotVal::String(s) => {
-                let piece = self.heap.string_rc(s);
-                buf.extend(self, &piece)
-            }
-            SlotVal::Number(n) => buf.extend_number(self, n),
-            _ => unreachable!("only strings and numbers are appended"),
-        }
     }
 
     /// Polymorphic cached string-field read on a known table handle; populates `proto.caches[cache]` on miss.

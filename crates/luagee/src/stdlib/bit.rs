@@ -8,9 +8,9 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     vm.library(
         "bit",
         &[
-            ("tobit", tobit),
+            ("tobit", |vm, a| unary(vm, a, |x| x)),
             ("tohex", tohex),
-            ("bnot", bnot),
+            ("bnot", |vm, a| unary(vm, a, |x| !x)),
             ("band", |vm, a| fold(vm, a, |x, y| x & y)),
             ("bor", |vm, a| fold(vm, a, |x, y| x | y)),
             ("bxor", |vm, a| fold(vm, a, |x, y| x ^ y)),
@@ -27,7 +27,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
             ("ror", |vm, a| {
                 shift(vm, a, |x, n| (x as u32).rotate_right(n) as i32)
             }),
-            ("bswap", bswap),
+            ("bswap", |vm, a| unary(vm, a, i32::swap_bytes)),
         ],
     )?;
     Ok(())
@@ -41,19 +41,9 @@ fn result(vm: &mut Vm, x: i32) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Number(f64::from(x))])
 }
 
-fn tobit(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+fn unary(vm: &mut Vm, args: Args, op: fn(i32) -> i32) -> Result<usize, LuaError> {
     let x = bits(vm, args, 0)?;
-    result(vm, x)
-}
-
-fn bnot(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let x = bits(vm, args, 0)?;
-    result(vm, !x)
-}
-
-fn bswap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let x = bits(vm, args, 0)?;
-    result(vm, x.swap_bytes())
+    result(vm, op(x))
 }
 
 fn fold(vm: &mut Vm, args: Args, op: fn(i32, i32) -> i32) -> Result<usize, LuaError> {

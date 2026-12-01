@@ -1,13 +1,11 @@
 //! The string library, with LuaJIT's extensions (`rep`'s separator, 64-bit `%d` and `%x`), every copy paid in fuel
 //! and bounded by the longest string a script may build. No `string.dump`.
 
-use std::rc::Rc;
-
 use super::base::MAX_RESULTS;
-use super::pattern::{Capture, Matcher, PatternError, is_plain};
+use super::pattern::{Capture, Matcher, is_plain};
 use crate::heap::Function;
 use crate::number;
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::SlotVal;
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
@@ -48,11 +46,6 @@ fn position(i: i64, length: usize) -> i64 {
     }
 }
 
-fn bytes_of(vm: &mut Vm, args: Args, i: usize) -> Result<(LocalHandle, Rc<[u8]>), LuaError> {
-    let s = vm.check_string_local(args, i)?;
-    Ok((s, vm.heap.string_rc(s)))
-}
-
 /// Charges the fuel for copying `length` bytes and checks the result's length.
 fn charge_copy(vm: &mut Vm, length: usize) -> Result<(), LuaError> {
     if length > vm.limits.string_length {
@@ -72,7 +65,7 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     let start = position(vm.check_integer(args, 1)?, s.len()).max(1);
     let end = position(vm.opt_integer(args, 2, -1)?, s.len()).min(s.len() as i64);
     if start > end {
@@ -84,19 +77,19 @@ fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn upper(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     charge_copy(vm, s.len())?;
     vm.push_string(&s.to_ascii_uppercase())
 }
 
 fn lower(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     charge_copy(vm, s.len())?;
     vm.push_string(&s.to_ascii_lowercase())
 }
 
 fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     charge_copy(vm, s.len())?;
     let mut reversed = s.to_vec();
     reversed.reverse();
@@ -104,13 +97,11 @@ fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     let count = vm.check_integer(args, 1)?;
     // Shared, not copied: a count below 2 never uses the separator.
-    let separator: Rc<[u8]> = match vm.opt_string_local(args, 2)? {
-        Some(sep) => vm.heap.string_rc(sep),
-        None => Rc::from(&[][..]),
-    };
+    let separator = vm.opt_string_rc(args, 2)?;
+    let separator = separator.as_deref().unwrap_or(b"");
     if count <= 0 || (s.is_empty() && separator.is_empty()) {
         return vm.push_string(b"");
     }
@@ -128,7 +119,7 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&s);
     if count > 1 {
-        out.extend_from_slice(&separator);
+        out.extend_from_slice(separator);
     }
     // The prefix is a whole repetition until the last (possibly partial) copy.
     while out.len() < total {
@@ -139,7 +130,7 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, s) = bytes_of(vm, args, 0)?;
+    let s = vm.check_string_rc(args, 0)?;
     let first = position(vm.opt_integer(args, 1, 1)?, s.len());
     let end = match vm.arg_slot(args, 2) {
         SlotVal::Nil => first,
@@ -217,10 +208,6 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
 
 // --- patterns ------------------------------------------------------------------------------------------------
 
-fn pattern_error(vm: &mut Vm, error: PatternError) -> LuaError {
-    error.into_lua(vm)
-}
-
 /// The value of capture `i` (or the whole match when the pattern has none).
 fn capture_value(
     vm: &mut Vm,
@@ -273,9 +260,41 @@ fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
     )
 }
 
+fn find_match(
+    vm: &mut Vm,
+    source: &[u8],
+    pattern: &[u8],
+    init: usize,
+    anchored: bool,
+    check_captures: bool,
+) -> Result<Option<(usize, usize, Vec<Capture>)>, LuaError> {
+    let p = usize::from(anchored);
+    let mut m = matcher(vm, source, pattern);
+    let mut s = init;
+    let outcome = loop {
+        if s > source.len() {
+            break Ok(None);
+        }
+        match m.run(s, p) {
+            Ok(Some(end)) => break Ok(Some((s, end))),
+            Ok(None) if anchored => break Ok(None),
+            Ok(None) => s += 1,
+            Err(e) => break Err(e),
+        }
+    };
+    vm.heap.fuel.left = m.fuel;
+    let Some((start, end)) = outcome.map_err(|e| e.into_lua(vm))? else {
+        return Ok(None);
+    };
+    if check_captures {
+        m.check_captures().map_err(|e| e.into_lua(vm))?;
+    }
+    Ok(Some((start, end, m.captures)))
+}
+
 fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
-    let (_, source) = bytes_of(vm, args, 0)?;
-    let (_, pattern) = bytes_of(vm, args, 1)?;
+    let source = vm.check_string_rc(args, 0)?;
+    let pattern = vm.check_string_rc(args, 1)?;
     // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
     let init = (position(vm.opt_integer(args, 2, 1)?, source.len()).max(1) - 1)
         .min(source.len() as i64) as usize;
@@ -296,38 +315,16 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
         };
     }
     let anchored = pattern.first() == Some(&b'^');
-    let p = usize::from(anchored);
-    let mut m = matcher(vm, &source, &pattern);
-    let mut s = init;
-    let outcome = loop {
-        match m.run(s, p) {
-            Ok(Some(end)) => break Ok(Some((s, end))),
-            Ok(None) => {}
-            Err(e) => break Err(e),
-        }
-        s += 1;
-        if anchored || s > source.len() {
-            break Ok(None);
-        }
+    let Some((start, end, captures)) = find_match(vm, &source, &pattern, init, anchored, true)?
+    else {
+        return vm.results_slots(&[SlotVal::Nil]);
     };
-    vm.heap.fuel.left = m.fuel;
-    let captures = m.captures.clone();
-    let check = m.check_captures();
-    match outcome {
-        Err(e) => Err(pattern_error(vm, e)),
-        Ok(None) => vm.results_slots(&[SlotVal::Nil]),
-        Ok(Some((start, end))) => {
-            if let Err(e) = check {
-                return Err(pattern_error(vm, e));
-            }
-            if find {
-                vm.push(SlotVal::Number((start + 1) as f64))?;
-                vm.push(SlotVal::Number(end as f64))?;
-                Ok(2 + push_captures(vm, &source, &captures, start, end, false)?)
-            } else {
-                push_captures(vm, &source, &captures, start, end, true)
-            }
-        }
+    if find {
+        vm.push(SlotVal::Number((start + 1) as f64))?;
+        vm.push(SlotVal::Number(end as f64))?;
+        Ok(2 + push_captures(vm, &source, &captures, start, end, false)?)
+    } else {
+        push_captures(vm, &source, &captures, start, end, true)
     }
 }
 
@@ -351,32 +348,15 @@ fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let source = vm.heap.string_rc(source);
     let pattern = vm.heap.string_rc(pattern);
-    let mut s = at as usize;
-    let mut m = matcher(vm, &source, &pattern);
-    let outcome = loop {
-        if s > source.len() {
-            break Ok(None);
-        }
-        match m.run(s, 0) {
-            Ok(Some(end)) => break Ok(Some((s, end))),
-            Ok(None) => s += 1,
-            Err(e) => break Err(e),
-        }
+    let Some((start, end, captures)) =
+        find_match(vm, &source, &pattern, at as usize, false, false)?
+    else {
+        set_upvalue(vm, args, 2, SlotVal::Number((source.len() + 1) as f64));
+        return Ok(0);
     };
-    vm.heap.fuel.left = m.fuel;
-    let captures = m.captures.clone();
-    match outcome {
-        Err(e) => Err(pattern_error(vm, e)),
-        Ok(None) => {
-            set_upvalue(vm, args, 2, SlotVal::Number((source.len() + 1) as f64));
-            Ok(0)
-        }
-        Ok(Some((start, end))) => {
-            let next = if end == start { end + 1 } else { end };
-            set_upvalue(vm, args, 2, SlotVal::Number(next as f64));
-            push_captures(vm, &source, &captures, start, end, true)
-        }
-    }
+    let next = if end == start { end + 1 } else { end };
+    set_upvalue(vm, args, 2, SlotVal::Number(next as f64));
+    push_captures(vm, &source, &captures, start, end, true)
 }
 
 fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: SlotVal) {
@@ -404,8 +384,8 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, source) = bytes_of(vm, args, 0)?;
-    let (_, pattern) = bytes_of(vm, args, 1)?;
+    let source = vm.check_string_rc(args, 0)?;
+    let pattern = vm.check_string_rc(args, 1)?;
     let replacement = vm.arg_slot(args, 2);
     let replacement = match replacement {
         SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
@@ -422,20 +402,17 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
+        let mut m = matcher(vm, &source, &pattern);
         let mut s = 0;
         let mut count = 0i64;
         while count < max {
-            let mut m = matcher(vm, &source, &pattern);
+            m.fuel = vm.heap.fuel.left;
             let outcome = m.run(s, p);
             vm.heap.fuel.left = m.fuel;
-            let captures = m.captures.clone();
-            let end = match outcome {
-                Err(e) => return Err(pattern_error(vm, e)),
-                Ok(end) => end,
-            };
+            let end = outcome.map_err(|e| e.into_lua(vm))?;
             if let Some(end) = end {
                 count += 1;
-                add_value(vm, out, &source, &captures, s, end, replacement)?;
+                add_value(vm, out, &source, &m.captures, s, end, replacement)?;
             }
             match end {
                 Some(end) if end > s => s = end,
@@ -482,12 +459,12 @@ fn add_value(
                 i += 1;
                 if d.is_ascii_digit() {
                     let index = usize::from(d - b'0');
-                    let value = if index == 0 {
-                        vm.new_string_slot(&source[start..end])?
+                    if index == 0 {
+                        out.extend(vm, &source[start..end])?;
                     } else {
-                        capture_value(vm, source, captures, index - 1, start, end)?
-                    };
-                    append_buf(vm, out, value)?;
+                        let value = capture_value(vm, source, captures, index - 1, start, end)?;
+                        out.extend_value(vm, value)?;
+                    }
                 } else {
                     out.push(vm, d)?;
                 }
@@ -513,7 +490,9 @@ fn add_value(
     };
     match value {
         SlotVal::Nil | SlotVal::Boolean(false) => out.extend(vm, &source[start..end])?,
-        SlotVal::String(_) | SlotVal::Number(_) => append_buf(vm, out, value)?,
+        SlotVal::String(_) | SlotVal::Number(_) => {
+            out.extend_value(vm, value)?;
+        }
         other => {
             return Err(vm.error(format!(
                 "invalid replacement value (a {})",
@@ -522,17 +501,6 @@ fn add_value(
         }
     }
     Ok(())
-}
-
-fn append_buf(vm: &mut Vm, out: &mut VmBuf, value: SlotVal) -> Result<(), LuaError> {
-    match value {
-        SlotVal::String(s) => {
-            let piece = vm.heap.string_rc(s);
-            out.extend(vm, &piece)
-        }
-        SlotVal::Number(n) => out.extend_number(vm, n),
-        _ => Ok(()),
-    }
 }
 
 // --- format --------------------------------------------------------------------------------------------------
@@ -549,7 +517,7 @@ struct Spec {
 }
 
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (_, template) = bytes_of(vm, args, 0)?;
+    let template = vm.check_string_rc(args, 0)?;
     vm.charge_fuel(template.len() as u64 / 16)?;
     vm.with_buf(|vm, out| {
         let mut argument = 1;
@@ -654,18 +622,22 @@ fn format_item(
         crate::work::Work::Steps,
         (conversion_fuel + rendering) as usize,
     );
-    let text = match conversion {
-        b'd' | b'i' => format_integer(number::to_int64(n), spec),
-        b'u' => pad(spec, String::new(), number::to_uint64(n).to_string(), true),
-        b'o' | b'x' | b'X' => format_unsigned(number::to_uint64(n), conversion, spec),
-        b'c' => {
-            let bytes = [number::to_int32_indefinite(n) as u8];
-            return format_string_bytes(vm, out, &bytes, spec);
+    match conversion {
+        b'd' | b'i' => format_integer(vm, out, number::to_int64(n), spec),
+        b'u' | b'o' | b'x' | b'X' => {
+            format_unsigned(vm, out, number::to_uint64(n), conversion, spec)
         }
-        b'a' | b'A' => format_hex_float(n, conversion == b'A', spec),
-        _ => format_float(n, conversion, spec),
-    };
-    out.extend(vm, text.as_bytes())
+        b'c' => write_padded(
+            vm,
+            out,
+            spec,
+            b"",
+            &[number::to_int32_indefinite(n) as u8],
+            false,
+        ),
+        b'a' | b'A' => format_hex_float(vm, out, n, conversion == b'A', spec),
+        _ => format_float(vm, out, n, conversion, spec),
+    }
 }
 
 fn format_string(
@@ -680,25 +652,7 @@ fn format_string(
     };
     let piece = vm.heap.string_rc(s);
     let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
-    format_string_bytes(vm, out, &piece[..kept], spec)
-}
-
-fn format_string_bytes(
-    vm: &mut Vm,
-    out: &mut VmBuf,
-    bytes: &[u8],
-    spec: &Spec,
-) -> Result<(), LuaError> {
-    let spaces = [b' '; 99];
-    let padding = &spaces[..spec.width.saturating_sub(bytes.len())];
-    if !spec.left {
-        out.extend(vm, padding)?;
-    }
-    out.extend(vm, bytes)?;
-    if spec.left {
-        out.extend(vm, padding)?;
-    }
-    Ok(())
+    write_padded(vm, out, spec, b"", &piece[..kept], false)
 }
 
 /// LuaJIT formats strings directly; other values get one `__tostring` call then default rendering.
@@ -707,31 +661,37 @@ fn format_value(vm: &mut Vm, value: SlotVal) -> Result<SlotVal, LuaError> {
     vm.display_raw_value(shown)
 }
 
-/// Pads `sign` + `digits` to the width: zeros after the sign when asked (and `numeric`), else spaces.
-fn pad(spec: &Spec, sign: String, digits: String, numeric: bool) -> String {
-    let length = sign.len() + digits.len();
-    if length >= spec.width {
-        return sign + &digits;
-    }
-    let fill = spec.width - length;
-    if spec.left {
-        sign + &digits + &" ".repeat(fill)
+/// Writes `prefix` + `body` padded to `spec.width` into `out` with a single length/memory/fuel check.
+fn write_padded(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    spec: &Spec,
+    prefix: &[u8],
+    body: &[u8],
+    numeric: bool,
+) -> Result<(), LuaError> {
+    let fill = spec.width.saturating_sub(prefix.len() + body.len());
+    let spaces = [b' '; 99];
+    let zeros = [b'0'; 99];
+    let parts: [&[u8]; 3] = if spec.left {
+        [prefix, body, &spaces[..fill]]
     } else if spec.zero && numeric {
-        sign + &"0".repeat(fill) + &digits
+        [prefix, &zeros[..fill], body]
     } else {
-        " ".repeat(fill) + &sign + &digits
-    }
+        [&spaces[..fill], prefix, body]
+    };
+    out.extend_parts(vm, &parts)
 }
 
-fn sign_of(negative: bool, spec: &Spec) -> String {
+fn sign_of(negative: bool, spec: &Spec) -> &'static str {
     if negative {
-        "-".into()
+        "-"
     } else if spec.plus {
-        "+".into()
+        "+"
     } else if spec.space {
-        " ".into()
+        " "
     } else {
-        String::new()
+        ""
     }
 }
 
@@ -747,94 +707,98 @@ fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
     }
 }
 
-fn format_integer(n: i64, spec: &Spec) -> String {
+fn format_integer(vm: &mut Vm, out: &mut VmBuf, n: i64, spec: &Spec) -> Result<(), LuaError> {
     let mut digits = n.unsigned_abs().to_string();
     apply_int_precision(&mut digits, n == 0, spec);
-    pad(spec, sign_of(n < 0, spec), digits, spec.precision.is_none())
+    write_padded(
+        vm,
+        out,
+        spec,
+        sign_of(n < 0, spec).as_bytes(),
+        digits.as_bytes(),
+        spec.precision.is_none(),
+    )
 }
 
-fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> String {
+fn format_unsigned(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    n: u64,
+    conversion: u8,
+    spec: &Spec,
+) -> Result<(), LuaError> {
     let mut digits = match conversion {
+        b'u' => n.to_string(),
         b'o' => format!("{n:o}"),
         b'x' => format!("{n:x}"),
         _ => format!("{n:X}"),
     };
     apply_int_precision(&mut digits, n == 0, spec);
-    let prefix = match conversion {
-        b'o' if spec.alternate && !digits.starts_with('0') => "0",
-        b'x' if spec.alternate && n != 0 => "0x",
-        b'X' if spec.alternate && n != 0 => "0X",
-        _ => "",
+    let prefix: &[u8] = match conversion {
+        b'o' if spec.alternate && !digits.starts_with('0') => b"0",
+        b'x' if spec.alternate && n != 0 => b"0x",
+        b'X' if spec.alternate && n != 0 => b"0X",
+        _ => b"",
     };
-    pad(spec, prefix.into(), digits, spec.precision.is_none())
+    write_padded(
+        vm,
+        out,
+        spec,
+        prefix,
+        digits.as_bytes(),
+        spec.precision.is_none(),
+    )
 }
 
 /// C's `%e`, `%f` and `%g` on a double: Rust's correctly rounded digits, laid out as C does.
-fn format_float(n: f64, conversion: u8, spec: &Spec) -> String {
+fn format_float(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    n: f64,
+    conversion: u8,
+    spec: &Spec,
+) -> Result<(), LuaError> {
     let upper = conversion.is_ascii_uppercase();
-    let negative = n.is_sign_negative() && !n.is_nan();
     let sign = if n.is_nan() {
-        if spec.space {
-            " ".into()
-        } else {
-            String::new()
-        }
+        if spec.space { " " } else { "" }
     } else {
-        sign_of(negative, spec)
+        sign_of(n.is_sign_negative(), spec)
     };
-    let magnitude = n.abs();
     if !n.is_finite() {
-        let text = if n.is_nan() { "nan" } else { "inf" };
-        let text = if upper {
-            text.to_uppercase()
-        } else {
-            text.to_owned()
+        let text = match (n.is_nan(), upper) {
+            (true, true) => "NAN",
+            (true, false) => "nan",
+            (false, true) => "INF",
+            (false, false) => "inf",
         };
-        return pad(spec, sign, text, false);
+        return write_padded(vm, out, spec, sign.as_bytes(), text.as_bytes(), false);
     }
     let precision = spec.precision.unwrap_or(6);
-    let body = match conversion.to_ascii_lowercase() {
-        b'f' => {
-            let mut text = format!("{magnitude:.precision$}");
-            if spec.alternate && precision == 0 {
-                text.push('.');
-            }
-            text
-        }
-        b'e' => {
-            let scientific = format!("{magnitude:.precision$e}");
-            let (mantissa, exponent) = split_exponent(&scientific);
-            exponent_form(mantissa, exponent, spec.alternate)
-        }
-        _ => {
-            let precision = precision.max(1);
-            let scientific = format!("{magnitude:.prec$e}", prec = precision - 1);
-            let (mantissa, exponent) = split_exponent(&scientific);
-            let mut text = if exponent < -4 || exponent >= precision as i32 {
-                exponent_form(mantissa, exponent, spec.alternate)
-            } else {
-                let decimals = (precision as i32 - 1 - exponent) as usize;
-                format!("{magnitude:.decimals$}")
-            };
-            if !spec.alternate {
-                text = strip_zeros(&text);
-            } else if !text.contains('.') {
-                text.push('.');
-            }
-            text
-        }
-    };
-    let body = if upper { body.to_uppercase() } else { body };
-    pad(spec, sign, body, true)
+    let mut body = number::format_float_body(
+        n.abs(),
+        conversion.to_ascii_lowercase(),
+        precision,
+        spec.alternate,
+    );
+    if upper {
+        body.make_ascii_uppercase();
+    }
+    write_padded(vm, out, spec, sign.as_bytes(), body.as_bytes(), true)
 }
 
 /// `%a`, as LuaJIT writes it, from the bits alone: a subnormal normalized to a leading 1, the 13 hex digits of the
 /// mantissa without trailing zeros (or rounded half up to the precision, a carry making the leading digit 2), and the
 /// binary exponent in decimal.
-fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> String {
+fn format_hex_float(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    n: f64,
+    upper: bool,
+    spec: &Spec,
+) -> Result<(), LuaError> {
     const FRACTION: u64 = (1 << 52) - 1;
     if !n.is_finite() {
-        return format_float(n, if upper { b'E' } else { b'e' }, spec);
+        return format_float(vm, out, n, if upper { b'E' } else { b'e' }, spec);
     }
     let bits = n.to_bits();
     let sign = sign_of(bits >> 63 == 1, spec);
@@ -872,49 +836,18 @@ fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> String {
         "."
     };
     let exponent_sign = if exponent < 0 { '-' } else { '+' };
-    let body = format!(
+    let mut body = format!(
         "{lead}{point}{digits}p{exponent_sign}{}",
         exponent.unsigned_abs()
     );
-    let (prefix, body) = if upper {
-        ("0X", body.to_uppercase())
-    } else {
-        ("0x", body)
-    };
-    pad(spec, sign + prefix, body, true)
-}
-
-fn split_exponent(scientific: &str) -> (&str, i32) {
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("Rust's exponent form has an 'e'");
-    (
-        mantissa,
-        exponent.parse().expect("Rust's exponent is an integer"),
-    )
-}
-
-fn exponent_form(mantissa: &str, exponent: i32, alternate: bool) -> String {
-    let mut mantissa = mantissa.to_owned();
-    if alternate && !mantissa.contains('.') {
-        mantissa.push('.');
+    let mut prefix = [0u8; 3];
+    let n_sign = sign.len();
+    prefix[..n_sign].copy_from_slice(sign.as_bytes());
+    prefix[n_sign..n_sign + 2].copy_from_slice(if upper { b"0X" } else { b"0x" });
+    if upper {
+        body.make_ascii_uppercase();
     }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
-}
-
-/// Drops trailing fraction zeros (and the point) from `%g`'s output, keeping any exponent.
-fn strip_zeros(text: &str) -> String {
-    let (mantissa, exponent) = match text.find('e') {
-        Some(e) => (&text[..e], &text[e..]),
-        None => (text, ""),
-    };
-    let mantissa = if mantissa.contains('.') {
-        mantissa.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        mantissa
-    };
-    format!("{mantissa}{exponent}")
+    write_padded(vm, out, spec, &prefix[..n_sign + 2], body.as_bytes(), true)
 }
 
 /// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.

@@ -1,6 +1,8 @@
 //! Portable `pow(x, y)` using FDLIBM extended-precision `log2`/`exp2` and IEEE-754 special cases.
 
-use super::{CANON_NAN, fast_two_sum, from_words, hi_word, lo_word, scalbn, with_lo_word};
+use super::{
+    CANON_NAN, TWO_53, exp_poly, fast_two_sum, from_words, hi_word, lo_word, scalbn, with_lo_word,
+};
 
 const BP: [f64; 2] = [1.0, 1.5];
 const DP_H: [f64; 2] = [0.0, f64::from_bits(0x3fe2_b803_4000_0000)];
@@ -13,12 +15,6 @@ const L4: f64 = f64::from_bits(0x3fd1_7460_a91d_4101);
 const L5: f64 = f64::from_bits(0x3fcd_864a_93c9_db65);
 const L6: f64 = f64::from_bits(0x3fca_7e28_4a45_4eef);
 
-const P1: f64 = f64::from_bits(0x3fc5_5555_5555_553e);
-const P2: f64 = f64::from_bits(0xbf66_c16c_16be_bd93);
-const P3: f64 = f64::from_bits(0x3f11_566a_af25_de2c);
-const P4: f64 = f64::from_bits(0xbebb_bd41_c5d2_6bf1);
-const P5: f64 = f64::from_bits(0x3e66_3769_72be_a4d0);
-
 const LG2: f64 = f64::from_bits(0x3fe6_2e42_fefa_39ef);
 const LG2_H: f64 = f64::from_bits(0x3fe6_2e43_0000_0000);
 const LG2_L: f64 = f64::from_bits(0xbe20_5c61_0ca8_6c39);
@@ -26,7 +22,6 @@ const OV_T: f64 = f64::from_bits(0x3c97_1547_652b_82fe);
 const CP: f64 = f64::from_bits(0x3fee_c709_dc3a_03fd); // 2/(3*ln2)
 const CP_H: f64 = f64::from_bits(0x3fee_c709_0000_0000);
 const CP_L: f64 = f64::from_bits(0x3e9b_8740_7fae_93f8); // cp - cp_h
-const TWO53: f64 = f64::from_bits(0x4340_0000_0000_0000);
 
 /// Classifies `y` when finite: `0` not integer, `1` odd integer, `2` even integer.
 fn classify_int(y: f64) -> u8 {
@@ -110,7 +105,7 @@ fn log2_hilo(ax: f64) -> (f64, f64) {
     let mut n = 0i32;
     let mut ax = ax;
     if hx < 0x0010_0000 {
-        ax *= TWO53;
+        ax *= TWO_53;
         n -= 53;
         hx = hi_word(ax) as i32;
     }
@@ -185,15 +180,13 @@ fn exp2_hilo(p_h: f64, p_l: f64) -> f64 {
         let n = if j < 0 { -n_int } else { n_int };
         let (z, t_rem) = fast_two_sum(p_h - t, p_l);
         let t_ln = z * LG2_H + (z * LG2_L + t_rem * LG2);
-        let r = t_ln * t_ln;
-        let c = t_ln - r * (P1 + r * (P2 + r * (P3 + r * (P4 + r * P5))));
+        let c = t_ln - exp_poly(t_ln * t_ln);
         let y = 1.0 - ((t_ln * c) / (c - 2.0) - t_ln);
         return scalbn(y, n);
     }
     let t = p_l * LG2 + p_h * LG2_L;
     let z = p_h * LG2_H + t;
-    let r = z * z;
-    let c = z - r * (P1 + r * (P2 + r * (P3 + r * (P4 + r * P5))));
+    let c = z - exp_poly(z * z);
     1.0 - ((z * c) / (c - 2.0) - z)
 }
 

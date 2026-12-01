@@ -32,23 +32,70 @@ pub fn format(number: f64) -> String {
     if formats_as_integer(number) {
         return (number as i64).to_string();
     }
-    // The decimal exponent after rounding to 14 digits decides the form, as it does in C.
-    let scientific = format!("{number:.13e}");
+    format_float_body(number, b'g', 14, false)
+}
+
+/// Formats finite `value` as C `%e`, `%f`, or `%g` (lowercase `kind`), without sign or width padding.
+pub(crate) fn format_float_body(value: f64, kind: u8, precision: usize, alternate: bool) -> String {
+    match kind {
+        b'f' => {
+            let mut text = format!("{value:.precision$}");
+            if alternate && precision == 0 {
+                text.push('.');
+            }
+            text
+        }
+        b'e' => {
+            let scientific = format!("{value:.precision$e}");
+            let (mantissa, exponent) = split_exponent(&scientific);
+            exponent_form(mantissa, exponent, alternate)
+        }
+        _ => {
+            let precision = precision.max(1);
+            let scientific = format!("{value:.prec$e}", prec = precision - 1);
+            let (mantissa, exponent) = split_exponent(&scientific);
+            if exponent < -4 || exponent >= precision as i32 {
+                let mantissa = if !alternate && mantissa.contains('.') {
+                    mantissa.trim_end_matches('0').trim_end_matches('.')
+                } else {
+                    mantissa
+                };
+                exponent_form(mantissa, exponent, alternate)
+            } else {
+                let decimals = (precision as i32 - 1 - exponent) as usize;
+                let mut text = format!("{value:.decimals$}");
+                if !alternate {
+                    if text.contains('.') {
+                        let kept = text.trim_end_matches('0').trim_end_matches('.').len();
+                        text.truncate(kept);
+                    }
+                } else if !text.contains('.') {
+                    text.push('.');
+                }
+                text
+            }
+        }
+    }
+}
+
+fn split_exponent(scientific: &str) -> (&str, i32) {
     let (mantissa, exponent) = scientific
         .split_once('e')
         .expect("Rust's exponent form has an 'e'");
-    let exponent: i32 = exponent.parse().expect("Rust's exponent is an integer");
-    if (-4..14).contains(&exponent) {
-        let decimals = usize::try_from(13 - exponent).expect("the exponent is below 14");
-        without_trailing_zeros(format!("{number:.decimals$}"))
+    (
+        mantissa,
+        exponent.parse().expect("Rust's exponent is an integer"),
+    )
+}
+
+fn exponent_form(mantissa: &str, exponent: i32, alternate: bool) -> String {
+    let dot = if alternate && !mantissa.contains('.') {
+        "."
     } else {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!(
-            "{}e{sign}{:02}",
-            without_trailing_zeros(mantissa.to_owned()),
-            exponent.unsigned_abs()
-        )
-    }
+        ""
+    };
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}{dot}e{sign}{:02}", exponent.unsigned_abs())
 }
 
 fn formats_as_integer(n: f64) -> bool {
@@ -97,14 +144,6 @@ pub(crate) fn fmod_fuel(a: f64, b: f64) -> u64 {
         return 0;
     }
     ((binary_exponent(a) - binary_exponent(b) - 32).max(0) as u64).div_ceil(8)
-}
-
-fn without_trailing_zeros(mut digits: String) -> String {
-    if digits.contains('.') {
-        let kept = digits.trim_end_matches('0').trim_end_matches('.').len();
-        digits.truncate(kept);
-    }
-    digits
 }
 
 /// Formats integers in `(-1e14, 1e14)` (excluding `-0.0`) into a stack buffer with no heap allocation.
@@ -628,11 +667,7 @@ pub mod math {
     /// `math.ldexp`: `m * 2^e`.
     #[must_use]
     pub fn ldexp(m: f64, e: i32) -> f64 {
-        let e = e.clamp(-2200, 2200);
-        let first = e.clamp(-1000, 1000);
-        let second = (e - first).clamp(-1000, 1000);
-        let third = e - first - second;
-        m * 2f64.powi(first) * 2f64.powi(second) * 2f64.powi(third)
+        super::det::scalbn(m, e)
     }
     /// A double in [0, 1) from 53 random bits.
     #[must_use]

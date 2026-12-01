@@ -19,7 +19,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ("getfenv", getfenv),
         ("getmetatable", getmetatable),
         ("load", load),
-        ("loadstring", loadstring),
+        ("loadstring", load),
         ("module", module),
         ("next", next),
         ("pairs", pairs),
@@ -62,32 +62,26 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
 fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let value = vm.check_any_slot(args, 0)?;
     if value.is_truthy() {
-        let values: Vec<SlotVal> = (0..args.count).map(|i| vm.arg_slot(args, i)).collect();
-        return vm.results_slots(&values);
+        return vm.return_top(args.count);
     }
-    let message = match vm.arg_slot(args, 1) {
+    let error = match vm.arg_slot(args, 1) {
         // A string is raised as it is (its position added where a Lua caller locates it): no copy.
-        SlotVal::String(s) => {
-            let error = LuaError::runtime(
-                vm.to_value(SlotVal::String(s)),
-                crate::vm::Traceback::default(),
-                false,
-            );
-            return Err(if vm.call_site.is_from_lua() {
-                error
-            } else {
-                vm.locate_nowhere(error)
-            });
-        }
+        SlotVal::String(s) => LuaError::runtime(
+            vm.to_value(SlotVal::String(s)),
+            crate::vm::Traceback::default(),
+            false,
+        ),
         // A number message is raised as its text, with a position, as LuaJIT does.
-        SlotVal::Number(n) => vm.format_number(n)?.into_bytes(),
-        SlotVal::Nil if args.count < 2 => b"assertion failed!".to_vec(),
+        SlotVal::Number(n) => {
+            let text = vm.format_number(n)?;
+            vm.error(text.into_bytes())
+        }
+        SlotVal::Nil if args.count < 2 => vm.error("assertion failed!"),
         // Any other message is raised as it is, as LuaJIT does.
         other => {
             return Err(LuaError::runtime(vm.to_value(other), vm.traceback(), true));
         }
     };
-    let error = vm.error(message);
     Err(if vm.call_site.is_from_lua() {
         error
     } else {
@@ -97,11 +91,9 @@ fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // Shared, not copied: an invalid option can be a string of any length.
-    let option: std::rc::Rc<[u8]> = match vm.opt_string_local(args, 0)? {
-        Some(s) => vm.heap.string_rc(s),
-        None => std::rc::Rc::from(&b"collect"[..]),
-    };
-    match &option[..] {
+    let option = vm.opt_string_rc(args, 0)?;
+    let option = option.as_deref().unwrap_or(b"collect");
+    match option {
         b"collect" => {
             vm.request_collection();
             vm.results_slots(&[SlotVal::Number(0.0)])
@@ -118,7 +110,7 @@ fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         b"stop" | b"restart" => vm.results_slots(&[SlotVal::Number(0.0)]),
         b"setpause" | b"setstepmul" => vm.results_slots(&[SlotVal::Number(200.0)]),
         _ => {
-            let message = format!("invalid option '{}'", crate::shown(&option));
+            let message = format!("invalid option '{}'", crate::shown(option));
             Err(vm.arg_error(args, 0, &message))
         }
     }
@@ -144,10 +136,7 @@ fn function_at_level(vm: &mut Vm, args: Args, level: i64) -> Result<Option<SlotV
     if level == 0 {
         return Ok(None);
     }
-    let frame = usize::try_from(level)
-        .ok()
-        .and_then(|level| vm.frames.iter().rev().nth(level - 1));
-    match frame {
+    match vm.frame_at_level(level) {
         Some(frame) => Ok(Some(SlotVal::Function(frame.function))),
         None => Err(vm.arg_error(args, 0, "invalid level")),
     }
@@ -305,13 +294,8 @@ fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
             let shown = vm.display_value(vm.stack[args.base + i])?;
             vm.charge_fuel(1)?;
-            match shown {
-                SlotVal::String(s) => {
-                    let piece = vm.heap.string_rc(s);
-                    line.extend(vm, &piece)?;
-                }
-                SlotVal::Number(n) => line.extend_number(vm, n)?,
-                _ => return Err(vm.error("'tostring' must return a string to 'print'")),
+            if !line.extend_value(vm, shown)? {
+                return Err(vm.error("'tostring' must return a string to 'print'"));
             }
         }
         let mut bytes = line.take_bytes();
@@ -361,10 +345,7 @@ fn select(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if n == 0 || first < 0 {
         return Err(vm.arg_error(args, 0, "index out of range"));
     }
-    let values: Vec<SlotVal> = (first.min(rest) as usize..rest as usize)
-        .map(|i| vm.stack[args.base + 1 + i])
-        .collect();
-    vm.results_slots(&values)
+    vm.return_top(rest as usize - first.min(rest) as usize)
 }
 
 fn tonumber(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -495,16 +476,15 @@ pub(crate) fn compile(
 pub(crate) fn chunk_id(name: &[u8]) -> String {
     const ID_SIZE: usize = 60;
     // C's strings end at the first NUL.
-    let c_string = |bytes: &[u8]| -> String {
-        let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).into_owned()
-    };
+    fn c_string(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(crate::c_string_prefix(bytes))
+    }
     match name.first() {
-        Some(b'=') => c_string(&name[1..name.len().min(ID_SIZE)]),
+        Some(b'=') => c_string(&name[1..name.len().min(ID_SIZE)]).into_owned(),
         Some(b'@') if name.len() > ID_SIZE => {
             format!("...{}", c_string(&name[name.len() - (ID_SIZE - 4)..]))
         }
-        Some(b'@') => c_string(&name[1..]),
+        Some(b'@') => c_string(&name[1..]).into_owned(),
         _ => {
             // Up to the first control character, and shorter still when that is not the end.
             let len = name
@@ -534,24 +514,6 @@ fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, (u32, String)>) -> Resul
     }
 }
 
-fn loadstring(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    // LuaJIT's loadstring is its load: anything but a string is asked to be a reader function.
-    if !matches!(
-        vm.arg_slot(args, 0),
-        SlotVal::String(_) | SlotVal::Number(_)
-    ) {
-        return load(vm, args);
-    }
-    let text = vm.check_string_local(args, 0)?;
-    // Without a name, the chunk is named by its source, as in Lua.
-    let name = vm.opt_string_local(args, 1)?.unwrap_or(text);
-    let chunk = chunk_id(vm.heap.string(name));
-    // Shared, not copied: a refused chunk (bytecode, too long) costs nothing in its length.
-    let source = vm.heap.string_rc(text);
-    let compiled = compile(vm, &source, name, &chunk, 0)?;
-    loaded_result(vm, compiled)
-}
-
 fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let chunk = vm.arg_slot(args, 0);
     let given = vm.opt_string_local(args, 1)?;
@@ -561,10 +523,13 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     let mut prepaid = 0u64;
     let mut uncharged = 0usize;
-    // A string is shared, not copied, as `loadstring`'s; a reader's pieces are read into `read`.
+    // A string is shared, not copied; a reader's pieces are read into `read`.
     let mut read = Vec::new();
-    let shared = match chunk {
-        SlotVal::String(s) => Some(vm.heap.string_rc(s)),
+    let (shared, source_name) = match chunk {
+        SlotVal::String(_) | SlotVal::Number(_) => {
+            let text = vm.check_string_local(args, 0)?;
+            (Some(vm.heap.string_rc(text)), Some(text))
+        }
         SlotVal::Function(_) => {
             let source = &mut read;
             loop {
@@ -603,16 +568,15 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     }
                 }
             }
-            None
+            (None, None)
         }
         _ => return Err(vm.arg_type_error(args, 0, "function")),
     };
     let source = shared.as_deref().unwrap_or(&read);
     // Without a name, a string chunk is named by its source, as in Lua, and a reader's chunk is "=(load)".
-    let name = match (given, chunk) {
-        (Some(name), _) => name,
-        (None, SlotVal::String(text)) => text,
-        (None, _) => vm.heap.intern(b"=(load)")?,
+    let name = match (given, source_name) {
+        (Some(name), _) | (None, Some(name)) => name,
+        (None, None) => vm.heap.intern(b"=(load)")?,
     };
     let shown = chunk_id(vm.heap.string(name));
     let compiled = compile(&mut vm, source, name, &shown, prepaid)?;
@@ -620,13 +584,12 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 /// Reads a module through the host's loader: the module name checked to stay in the script folder.
-fn read_module(vm: &mut Vm, args: Args, name: &[u8]) -> Result<Vec<u8>, LuaError> {
+fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
     let text = crate::shown(name);
     let module: ModuleName = match text.parse() {
         Ok(module) => module,
         Err(e) => return Err(vm.error(format!("bad module name '{text}': {e}"))),
     };
-    let _ = args;
     let source = match vm.loader.as_mut() {
         Some(loader) => loader.load(&module),
         None => None,
@@ -634,13 +597,8 @@ fn read_module(vm: &mut Vm, args: Args, name: &[u8]) -> Result<Vec<u8>, LuaError
     source.ok_or_else(|| vm.error(format!("module '{text}' not found")))
 }
 
-fn run_module(
-    vm: &mut Vm,
-    args: Args,
-    name: &[u8],
-    arg: Option<SlotVal>,
-) -> Result<usize, LuaError> {
-    let source = read_module(vm, args, name)?;
+fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, LuaError> {
+    let source = read_module(vm, name)?;
     let chunk = format!("@{}", crate::shown(name));
     let source_name = vm.heap.intern(chunk.as_bytes())?;
     let function = match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
@@ -661,8 +619,7 @@ fn run_module(
         }
         None => 0,
     };
-    let produced = vm.call_value(slot, count)?;
-    Ok(produced)
+    vm.call_value(slot, count)
 }
 
 /// A module name argument, refused at once when it is too long to be one (so no work scales with a huge string).
@@ -682,12 +639,11 @@ fn module_argument(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
 
 fn dofile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = module_argument(vm, args)?;
-    let name = vm.heap.string(name).to_vec();
+    let name = vm.heap.string_rc(name);
     let slot = vm.stack.len();
-    let produced = run_module(vm, args, &name, None)?;
-    let values = vm.stack[slot..slot + produced].to_vec();
-    vm.stack.truncate(slot);
-    vm.results_slots(&values)
+    let produced = run_module(vm, &name, None)?;
+    vm.stack.truncate(slot + produced);
+    vm.return_top(produced)
 }
 
 /// The loader `package.preload` has for a module, the first place Lua's require looks.
@@ -734,7 +690,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 .map(|&c| if c == b'.' { b'/' } else { c })
                 .collect();
             let slot = vm.stack.len();
-            run_module(&mut vm, args, &path, Some(SlotVal::String(name))).map(|produced| {
+            run_module(&mut vm, &path, Some(SlotVal::String(name))).map(|produced| {
                 let result = if produced > 0 {
                     vm.stack[slot]
                 } else {

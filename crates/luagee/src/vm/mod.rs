@@ -508,6 +508,19 @@ impl VmBuf {
         Ok(())
     }
 
+    /// Checks `string_length`, reserves memory, and charges fuel once for all `parts` before appending them.
+    pub(crate) fn extend_parts(&mut self, vm: &mut Vm, parts: &[&[u8]]) -> Result<(), LuaError> {
+        let added = parts
+            .iter()
+            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+            .ok_or_else(|| vm.string_overflow())?;
+        self.charge(vm, added)?;
+        for part in parts {
+            self.bytes.extend_from_slice(part);
+        }
+        Ok(())
+    }
+
     pub(crate) fn extend_number(&mut self, vm: &mut Vm, number: f64) -> Result<(), LuaError> {
         let mut buffer = [0; 24];
         if let Some(bytes) = number::format_int_bytes(number, &mut buffer) {
@@ -515,6 +528,22 @@ impl VmBuf {
         }
         let text = vm.format_number(number)?;
         self.extend(vm, text.as_bytes())
+    }
+
+    /// Appends a string or number value; returns `Ok(false)` for any other value.
+    pub(crate) fn extend_value(&mut self, vm: &mut Vm, value: SlotVal) -> Result<bool, LuaError> {
+        match value {
+            SlotVal::String(s) => {
+                let piece = vm.heap.string_rc(s);
+                self.extend(vm, &piece)?;
+                Ok(true)
+            }
+            SlotVal::Number(n) => {
+                self.extend_number(vm, n)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -843,6 +872,15 @@ impl Vm {
             Ok(level) => self.where_(level),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The active Lua frame at 1-based call-stack `level` (1 is the innermost Lua caller), if any.
+    pub(crate) fn frame_at_level(&self, level: i64) -> Option<Frame> {
+        usize::try_from(level)
+            .ok()
+            .and_then(|level| level.checked_sub(1))
+            .and_then(|index| self.frames.iter().rev().nth(index))
+            .copied()
     }
 
     /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.

@@ -12,14 +12,9 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
 
 fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.with_buf(|vm, text| {
-        match vm.arg_slot(args, 0) {
-            SlotVal::String(s) => {
-                let piece = vm.heap.string_rc(s);
-                text.extend(vm, &piece)?;
-            }
-            SlotVal::Number(n) => text.extend_number(vm, n)?,
-            SlotVal::Nil => {}
-            other => return vm.results_slots(&[other]),
+        let first = vm.arg_slot(args, 0);
+        if !first.is_nil() && !text.extend_value(vm, first)? {
+            return vm.results_slots(&[first]);
         }
         if !text.as_slice().is_empty() {
             text.push(vm, b'\n')?;
@@ -47,10 +42,7 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             // Level 0 is getinfo itself, a native; level 1 the function that called it.
             if level == 0 {
                 (None, None)
-            } else if let Some(&frame) = usize::try_from(level)
-                .ok()
-                .and_then(|level| vm.frames.iter().rev().nth(level - 1))
-            {
+            } else if let Some(frame) = vm.frame_at_level(level) {
                 let line = vm
                     .frame_proto(frame.function)
                     .lines
@@ -66,14 +58,14 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (source, short, what, defined) = match function.map(|f| vm.heap.functions.get(f)) {
         Some(Function::Lua { proto, .. }) => (
             SlotVal::String(proto.source),
-            proto.chunk.to_string(),
+            Some(proto.chunk.clone()),
             if proto.line == 0 { "main" } else { "Lua" },
             f64::from(proto.line),
         ),
-        _ => (vm.new_string_slot(b"=[C]")?, "[C]".to_owned(), "C", -1.0),
+        _ => (vm.new_string_slot(b"=[C]")?, None, "C", -1.0),
     };
     vm.set_field(info, "source", source)?;
-    let short = vm.new_string_slot(short.as_bytes())?;
+    let short = vm.new_string_slot(short.as_deref().unwrap_or("[C]").as_bytes())?;
     vm.set_field(info, "short_src", short)?;
     let what = vm.new_string_slot(what.as_bytes())?;
     vm.set_field(info, "what", what)?;

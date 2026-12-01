@@ -6,15 +6,24 @@ use crate::number::{self, det, math};
 use crate::value::SlotVal;
 use crate::vm::{Args, LuaError, Vm};
 
-macro_rules! unary_mode {
-    ($deterministic:expr, $function:ident) => {
+macro_rules! mode_fn {
+    ($deterministic:expr, $name:expr, $wrap:ident, $det:path, $native:path) => {
         (
-            stringify!($function),
+            $name,
             if $deterministic {
-                |vm, args| unary(vm, args, det::$function)
+                |vm, args| $wrap(vm, args, $det)
             } else {
-                |vm, args| unary(vm, args, math::$function)
+                |vm, args| $wrap(vm, args, $native)
             },
+        )
+    };
+    ($deterministic:expr, $function:ident) => {
+        mode_fn!(
+            $deterministic,
+            stringify!($function),
+            unary,
+            det::$function,
+            math::$function
         )
     };
 }
@@ -25,33 +34,33 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         "math",
         &[
             ("abs", |vm, a| unary(vm, a, math::abs)),
-            unary_mode!(deterministic, acos),
-            unary_mode!(deterministic, asin),
-            unary_mode!(deterministic, atan),
-            ("atan2", if deterministic { atan2_det } else { atan2 }),
+            mode_fn!(deterministic, acos),
+            mode_fn!(deterministic, asin),
+            mode_fn!(deterministic, atan),
+            mode_fn!(deterministic, "atan2", binary, det::atan2, math::atan2),
             ("ceil", |vm, a| unary(vm, a, math::ceil)),
-            unary_mode!(deterministic, cos),
-            unary_mode!(deterministic, cosh),
+            mode_fn!(deterministic, cos),
+            mode_fn!(deterministic, cosh),
             ("deg", |vm, a| unary(vm, a, math::deg)),
-            unary_mode!(deterministic, exp),
+            mode_fn!(deterministic, exp),
             ("floor", |vm, a| unary(vm, a, math::floor)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
-            ("log", if deterministic { log_det } else { log }),
-            unary_mode!(deterministic, log10),
-            ("max", max),
-            ("min", min),
+            mode_fn!(deterministic, "log", log_with, det::ln, math::ln),
+            mode_fn!(deterministic, log10),
+            ("max", |vm, a| extremum(vm, a, |x, best| x > best)),
+            ("min", |vm, a| extremum(vm, a, |x, best| x < best)),
             ("modf", modf),
-            ("pow", if deterministic { pow_det } else { pow }),
+            mode_fn!(deterministic, "pow", binary, det::pow, number::pow),
             ("rad", |vm, a| unary(vm, a, math::rad)),
             ("random", random),
             ("randomseed", randomseed),
-            unary_mode!(deterministic, sin),
-            unary_mode!(deterministic, sinh),
+            mode_fn!(deterministic, sin),
+            mode_fn!(deterministic, sinh),
             ("sqrt", |vm, a| unary(vm, a, math::sqrt)),
-            unary_mode!(deterministic, tan),
-            unary_mode!(deterministic, tanh),
+            mode_fn!(deterministic, tan),
+            mode_fn!(deterministic, tanh),
         ],
     )?;
     vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;
@@ -64,16 +73,10 @@ fn unary(vm: &mut Vm, args: Args, f: fn(f64) -> f64) -> Result<usize, LuaError> 
     vm.results_slots(&[SlotVal::Number(f(x))])
 }
 
-fn atan2(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let y = vm.check_number(args, 0)?;
-    let x = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(math::atan2(y, x))])
-}
-
-fn atan2_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let y = vm.check_number(args, 0)?;
-    let x = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(det::atan2(y, x))])
+fn binary(vm: &mut Vm, args: Args, f: fn(f64, f64) -> f64) -> Result<usize, LuaError> {
+    let a = vm.check_number(args, 0)?;
+    let b = vm.check_number(args, 1)?;
+    vm.results_slots(&[SlotVal::Number(f(a, b))])
 }
 
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -81,26 +84,6 @@ fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let b = vm.check_number(args, 1)?;
     vm.charge_fuel(number::fmod_fuel(a, b))?;
     vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
-}
-
-fn pow(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let a = vm.check_number(args, 0)?;
-    let b = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(number::pow(a, b))])
-}
-
-fn pow_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let a = vm.check_number(args, 0)?;
-    let b = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(det::pow(a, b))])
-}
-
-fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    log_with(vm, args, math::ln)
-}
-
-fn log_det(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    log_with(vm, args, det::ln)
 }
 
 fn log_with(vm: &mut Vm, args: Args, ln: fn(f64) -> f64) -> Result<usize, LuaError> {
@@ -137,24 +120,12 @@ fn ldexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Number(math::ldexp(m, e))])
 }
 
-fn max(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+fn extremum(vm: &mut Vm, args: Args, better: fn(f64, f64) -> bool) -> Result<usize, LuaError> {
     vm.charge_fuel(args.count as u64 / 4)?;
     let mut best = vm.check_number(args, 0)?;
     for i in 1..args.count {
         let x = vm.check_number(args, i)?;
-        if x > best {
-            best = x;
-        }
-    }
-    vm.results_slots(&[SlotVal::Number(best)])
-}
-
-fn min(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    vm.charge_fuel(args.count as u64 / 4)?;
-    let mut best = vm.check_number(args, 0)?;
-    for i in 1..args.count {
-        let x = vm.check_number(args, i)?;
-        if x < best {
+        if better(x, best) {
             best = x;
         }
     }

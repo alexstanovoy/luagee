@@ -10,6 +10,8 @@ mod pattern;
 mod string;
 mod table;
 
+use std::rc::Rc;
+
 use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
 use crate::vm::{Args, LuaError, Vm};
@@ -234,6 +236,11 @@ impl Vm {
         Ok(self.to_str_id(s))
     }
 
+    pub(crate) fn check_string_rc(&mut self, args: Args, i: usize) -> Result<Rc<[u8]>, LuaError> {
+        let s = self.check_string_local(args, i)?;
+        Ok(self.heap.string_rc(s))
+    }
+
     pub(crate) fn opt_string_local(
         &mut self,
         args: Args,
@@ -244,6 +251,16 @@ impl Vm {
             SlotVal::Nil => Ok(None),
             _ => self.check_string_local(args, i).map(Some),
         }
+    }
+
+    pub(crate) fn opt_string_rc(
+        &mut self,
+        args: Args,
+        i: usize,
+    ) -> Result<Option<Rc<[u8]>>, LuaError> {
+        Ok(self
+            .opt_string_local(args, i)?
+            .map(|s| self.heap.string_rc(s)))
     }
 
     /// A string argument (coercing numbers), or None for missing/nil.
@@ -267,6 +284,16 @@ impl Vm {
     pub fn check_table(&mut self, args: Args, i: usize) -> Result<TableId, LuaError> {
         let t = self.check_table_local(args, i)?;
         Ok(self.to_table_id(t))
+    }
+
+    /// Returns the top `count` stack slots as native results without copying into a temporary `Vec`.
+    #[inline]
+    pub(crate) fn return_top(&mut self, count: usize) -> Result<usize, LuaError> {
+        debug_assert!(self.stack.len() >= count);
+        if count >= crate::vm::VALUES_PER_FUEL {
+            self.charge_fuel((count / crate::vm::VALUES_PER_FUEL) as u64)?;
+        }
+        Ok(count)
     }
 
     /// Pushes internal [`SlotVal`] results and returns their count.
@@ -326,25 +353,32 @@ impl Vm {
             let text = self.format_number(n)?;
             return self.new_string_slot(text.as_bytes());
         }
-        let text = match value {
-            SlotVal::Nil => b"nil".to_vec(),
-            SlotVal::Boolean(true) => b"true".to_vec(),
-            SlotVal::Boolean(false) => b"false".to_vec(),
+        match value {
+            SlotVal::Nil => self.new_string_slot(b"nil"),
+            SlotVal::Boolean(true) => self.new_string_slot(b"true"),
+            SlotVal::Boolean(false) => self.new_string_slot(b"false"),
             SlotVal::Number(_) => unreachable!("handled above"),
-            SlotVal::String(_) => return Ok(value),
-            SlotVal::Table(_) => format!("table: {}", value.pointer_identity()).into_bytes(),
-            SlotVal::Function(f) => match self.heap.functions.get(f) {
-                Function::Native { .. } => {
-                    format!("function: builtin: {}", value.pointer_identity()).into_bytes()
-                }
-                Function::Lua { .. } => {
-                    format!("function: {}", value.pointer_identity()).into_bytes()
-                }
-            },
-            SlotVal::Userdata(_) => format!("userdata: {}", value.pointer_identity()).into_bytes(),
-            SlotVal::Thread(_) => format!("thread: {}", value.pointer_identity()).into_bytes(),
+            SlotVal::String(_) => Ok(value),
+            SlotVal::Table(_)
+            | SlotVal::Function(_)
+            | SlotVal::Userdata(_)
+            | SlotVal::Thread(_) => {
+                let prefix = match value {
+                    SlotVal::Function(f)
+                        if matches!(self.heap.functions.get(f), Function::Native { .. }) =>
+                    {
+                        "function: builtin: "
+                    }
+                    SlotVal::Function(_) => "function: ",
+                    SlotVal::Table(_) => "table: ",
+                    SlotVal::Userdata(_) => "userdata: ",
+                    SlotVal::Thread(_) => "thread: ",
+                    _ => unreachable!(),
+                };
+                let text = format!("{prefix}{}", value.pointer_identity());
+                self.new_string_slot(text.as_bytes())
+            }
             SlotVal::Cell(_) => unreachable!("scripts never hold a cell"),
-        };
-        self.new_string_slot(&text)
+        }
     }
 }

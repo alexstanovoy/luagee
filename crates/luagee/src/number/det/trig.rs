@@ -1,7 +1,7 @@
 //! Portable `sin`, `cos`, and `tan` using FDLIBM minimax kernels and `rem_pio2`.
 
 use super::rem_pio2::rem_pio2;
-use super::{CANON_NAN, hi_word};
+use super::{CANON_NAN, PIO4_HI, PIO4_LO, hi_word, with_lo_word};
 
 const S1: f64 = f64::from_bits(0xbfc5_5555_5555_5549); // -1/3!
 const S2: f64 = f64::from_bits(0x3f81_1111_1110_f8a6); //  1/5!
@@ -16,9 +16,6 @@ const C3: f64 = f64::from_bits(0x3efa_01a0_19cb_1590); //  1/8!
 const C4: f64 = f64::from_bits(0xbe92_7e4f_809c_52ad); // -1/10!
 const C5: f64 = f64::from_bits(0x3e21_ee9e_bdb4_b1c4); //  1/12!
 const C6: f64 = f64::from_bits(0xbda8_fae9_be88_38d4); // -1/14!
-
-const PIO4: f64 = f64::from_bits(0x3fe9_21fb_5444_2d18);
-const PIO4LO: f64 = f64::from_bits(0x3c81_a626_3314_5c07);
 
 const T: [f64; 13] = [
     f64::from_bits(0x3fd5_5555_5555_5563),
@@ -64,9 +61,6 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
     let ix = hi_word(x) & 0x7fff_ffff;
     if ix < 0x3e30_0000 {
         // |x| < 2^-28
-        if x == 0.0 && odd {
-            return -1.0 / x;
-        }
         return if odd { -1.0 / x } else { x };
     }
     let hx = hi_word(x);
@@ -77,8 +71,8 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
             x = -x;
             y = -y;
         }
-        let z = PIO4 - x;
-        let w = PIO4LO - y;
+        let z = PIO4_HI - x;
+        let w = PIO4_LO - y;
         x = z + w;
         y = 0.0;
         flip = true;
@@ -100,10 +94,10 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
         return w;
     }
     // Compute -1/(x + r) accurately using hi+lo split.
-    let z = f64::from_bits(w.to_bits() & 0xffff_ffff_0000_0000);
+    let z = with_lo_word(w, 0);
     let v = r - (z - x);
     let a = -1.0 / w;
-    let t = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
+    let t = with_lo_word(a, 0);
     let s = 1.0 + t * z;
     t + a * (s + t * v)
 }

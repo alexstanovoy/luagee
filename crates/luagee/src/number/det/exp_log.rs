@@ -1,16 +1,10 @@
 //! Portable `exp`, `expm1`, `ln`, `log10`, `sinh`, `cosh`, and `tanh` (FDLIBM algorithms).
 
-use super::{CANON_NAN, hi_word, scalbn, with_hi_word};
+use super::{CANON_NAN, exp_poly, hi_word, scalbn, with_hi_word, with_lo_word};
 
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 const INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
-
-const EXP_P1: f64 = f64::from_bits(0x3fc5_5555_5555_553e);
-const EXP_P2: f64 = f64::from_bits(0xbf66_c16c_16be_bd93);
-const EXP_P3: f64 = f64::from_bits(0x3f11_566a_af25_de2c);
-const EXP_P4: f64 = f64::from_bits(0xbebb_bd41_c5d2_6bf1);
-const EXP_P5: f64 = f64::from_bits(0x3e66_3769_72be_a4d0);
 
 const Q1: f64 = f64::from_bits(0xbfa1_1111_1111_10f4);
 const Q2: f64 = f64::from_bits(0x3f5a_01a0_19fe_5585);
@@ -52,8 +46,7 @@ pub fn exp(x: f64) -> f64 {
     }
     let (k, hi, lo) = reduce_ln2(x, ix);
     let r = hi - lo;
-    let t = r * r;
-    let c = r - t * (EXP_P1 + t * (EXP_P2 + t * (EXP_P3 + t * (EXP_P4 + t * EXP_P5))));
+    let c = r - exp_poly(r * r);
     let y = if k == 0 {
         1.0 - ((r * c) / (c - 2.0) - r)
     } else {
@@ -179,7 +172,7 @@ pub fn log10(x: f64) -> f64 {
     }
     let (k, hfsq, f, s_term) = ln_decompose(x);
     let y = f64::from(k);
-    let val_hi = f64::from_bits((f - hfsq).to_bits() & 0xffff_ffff_0000_0000);
+    let val_hi = with_lo_word(f - hfsq, 0);
     let val_lo = (f - val_hi) - hfsq + s_term;
     let hi = val_hi * IVLN10_HI;
     let lo = val_lo * (IVLN10_HI + IVLN10_LO) + val_hi * IVLN10_LO;

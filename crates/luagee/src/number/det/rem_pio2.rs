@@ -1,6 +1,6 @@
 //! Argument reduction modulo `pi/2` (FDLIBM Cody-Waite + exact `u128` Payne-Hanek for large angles).
 
-use super::{fast_two_sum, hi_word, lo_word, scalbn};
+use super::{PIO2_HI, PIO2_LO, fast_two_sum, hi_word, scalbn};
 
 const INV_PIO2: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883); // 2/pi
 const PIO2_1: f64 = f64::from_bits(0x3ff9_21fb_5440_0000);
@@ -9,8 +9,6 @@ const PIO2_2: f64 = f64::from_bits(0x3dd0_b461_1a60_0000);
 const PIO2_2T: f64 = f64::from_bits(0x3ba3_198a_2e03_7073);
 const PIO2_3: f64 = f64::from_bits(0x3ba3_198a_2e00_0000);
 const PIO2_3T: f64 = f64::from_bits(0x397b_839a_2520_49c1);
-const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
-const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
 
 /// 1280 fractional bits of `2/pi` in big-endian `u64` words (bit 0 = MSB of word 0 = `2^-1`).
 const TWO_OVER_PI: [u64; 20] = [
@@ -54,10 +52,6 @@ pub(super) fn rem_pio2(x: f64) -> (i32, f64, f64) {
 fn rem_pio2_small(x: f64, ix: u32) -> (i32, f64, f64) {
     let neg = x.is_sign_negative();
     let ax = x.abs();
-    if ix == 0x3ff9_21fb && lo_word(x) == 0x5444_2d18 {
-        let (y0, y1) = reduce_one_pio2(ax);
-        return if neg { (-1, -y0, -y1) } else { (1, y0, y1) };
-    }
     if ix <= 0x4002_d97c {
         let (y0, y1) = reduce_one_pio2(ax);
         if neg { (-1, -y0, -y1) } else { (1, y0, y1) }

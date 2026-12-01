@@ -1,25 +1,22 @@
 //! Portable `atan`, `atan2`, `asin`, and `acos` using FDLIBM rational and minimax approximations.
 
-use super::{CANON_NAN, hi_word, lo_word, with_lo_word};
+use super::{CANON_NAN, PIO2_HI, PIO2_LO, PIO4_HI, PIO4_LO, hi_word, lo_word, with_lo_word};
 
 const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
 const PI_LO: f64 = f64::from_bits(0x3ca1_a626_3314_5c07);
-const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
-const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
-const PIO4_HI: f64 = f64::from_bits(0x3fe9_21fb_5444_2d18);
 
 const ATAN_HI: [f64; 4] = [
     f64::from_bits(0x3fdd_ac67_0561_bb4f), // atan(0.5)
-    f64::from_bits(0x3fe9_21fb_5444_2d18), // atan(1.0)
+    PIO4_HI,                               // atan(1.0)
     f64::from_bits(0x3fef_730b_d281_f69b), // atan(1.5)
-    f64::from_bits(0x3ff9_21fb_5444_2d18), // atan(inf)
+    PIO2_HI,                               // atan(inf)
 ];
 
 const ATAN_LO: [f64; 4] = [
     f64::from_bits(0x3c7a_2b7f_222f_65e2),
-    f64::from_bits(0x3c81_a626_3314_5c07),
+    PIO4_LO,
     f64::from_bits(0x3c70_0788_7af0_cbbd),
-    f64::from_bits(0x3c91_a626_3314_5c07),
+    PIO2_LO,
 ];
 
 const AT: [f64; 11] = [

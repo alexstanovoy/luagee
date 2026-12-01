@@ -89,12 +89,16 @@ fn length(vm: &Vm, t: LocalHandle) -> i64 {
     vm.heap.table(t).border() as i64
 }
 
-fn getn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    // LuaJIT's fast path sees a missing argument as nil.
+/// LuaJIT's fast path sees a missing first table argument as `nil` rather than `no value`.
+fn check_table_nil(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     if args.count == 0 {
         return Err(vm.arg_error(args, 0, "table expected, got nil"));
     }
-    let t = vm.check_table_local(args, 0)?;
+    vm.check_table_local(args, 0)
+}
+
+fn getn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let t = check_table_nil(vm, args)?;
     let n = length(vm, t);
     vm.results_slots(&[SlotVal::Number(n as f64)])
 }
@@ -140,11 +144,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    // LuaJIT's fast path sees a missing argument as nil.
-    if args.count == 0 {
-        return Err(vm.arg_error(args, 0, "table expected, got nil"));
-    }
-    let t = vm.check_table_local(args, 0)?;
+    let t = check_table_nil(vm, args)?;
     let n = length(vm, t);
     let position = vm.opt_integer(args, 1, n)?;
     // LuaJIT removes nothing (and returns nothing) outside 1..n.
@@ -157,18 +157,13 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         let moved = get(vm, t, i + 1);
         set(vm, t, i, moved)?;
     }
-    if position <= n {
-        set(vm, t, n, SlotVal::Nil)?;
-    }
+    set(vm, t, n, SlotVal::Nil)?;
     vm.results_slots(&[removed])
 }
 
 /// LuaJIT's extension uses raw signed-32-bit keys, even when the loop controls are doubles.
 fn move_range(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    if args.count == 0 {
-        return Err(vm.arg_error(args, 0, "table expected, got nil"));
-    }
-    let source = vm.check_table_local(args, 0)?;
+    let source = check_table_nil(vm, args)?;
     let first = move_control(vm, args, 1)?;
     let last = move_control(vm, args, 2)?;
     let target = move_control(vm, args, 3)?;
@@ -232,10 +227,8 @@ fn move_key(index: f64) -> i64 {
 fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
     // Shared, not copied: the range may be empty and the separator never used.
-    let separator: std::rc::Rc<[u8]> = match vm.opt_string_local(args, 1)? {
-        Some(s) => vm.heap.string_rc(s),
-        None => std::rc::Rc::from(&[][..]),
-    };
+    let separator = vm.opt_string_rc(args, 1)?;
+    let separator = separator.as_deref().unwrap_or(b"");
     let first = vm.opt_integer(args, 2, 1)?;
     let last = match vm.arg_slot(args, 3) {
         SlotVal::Nil => length(vm, t),
@@ -244,22 +237,16 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.with_buf(|vm, out| {
         for i in first..=last {
             vm.charge_fuel(1)?;
-            match get(vm, t, i) {
-                SlotVal::String(s) => {
-                    let piece = vm.heap.string_rc(s);
-                    out.extend(vm, &piece)?;
-                }
-                SlotVal::Number(n) => out.extend_number(vm, n)?,
-                other => {
-                    let message = format!(
-                        "invalid value ({}) at index {i} in table for 'concat'",
-                        other.type_name()
-                    );
-                    return Err(vm.error(message));
-                }
+            let value = get(vm, t, i);
+            if !out.extend_value(vm, value)? {
+                let message = format!(
+                    "invalid value ({}) at index {i} in table for 'concat'",
+                    value.type_name()
+                );
+                return Err(vm.error(message));
             }
             if i < last {
-                out.extend(vm, &separator)?;
+                out.extend(vm, separator)?;
             }
         }
         vm.push_string(out.as_slice())

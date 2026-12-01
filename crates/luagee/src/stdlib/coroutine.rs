@@ -20,12 +20,16 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     Ok(())
 }
 
-fn create(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     let function = vm.arg_slot(args, 0);
     if !matches!(function, SlotVal::Function(_)) {
         return Err(vm.arg_type_error(args, 0, "function"));
     }
-    let thread = vm.new_thread(function)?;
+    vm.new_thread(function)
+}
+
+fn create(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let thread = create_thread(vm, args)?;
     vm.results_slots(&[SlotVal::Thread(thread)])
 }
 
@@ -82,11 +86,7 @@ fn wrap_error(vm: &mut Vm, error: SlotVal) -> Result<usize, LuaError> {
 }
 
 fn wrap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let function = vm.arg_slot(args, 0);
-    if !matches!(function, SlotVal::Function(_)) {
-        return Err(vm.arg_type_error(args, 0, "function"));
-    }
-    let thread = vm.new_thread(function)?;
+    let thread = create_thread(vm, args)?;
     let step = vm.native("wrap", wrap_step, vec![SlotVal::Thread(thread)])?;
     vm.results_slots(&[step])
 }
@@ -101,8 +101,7 @@ fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(vm.error("attempt to yield across a C-call boundary"));
     }
     vm.yielding = true;
-    let values: Vec<SlotVal> = (0..args.count).map(|i| vm.arg_slot(args, i)).collect();
-    vm.results_slots(&values)
+    vm.return_top(args.count)
 }
 
 fn running(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
