@@ -515,3 +515,203 @@ fn vm_hash_storage_writes_keep_the_numeric_hash_counter_connected() {
         "a disconnected counter cannot make the no-hashing test pass vacuously"
     );
 }
+
+#[test]
+fn arena_unswept_and_is_sweep_done_track_sweep_progress() {
+    let mut arena = Arena::new(1);
+    assert!(arena.is_sweep_done());
+    for i in 0..4 {
+        arena.insert(i);
+    }
+    assert!(arena.is_sweep_done());
+    assert_eq!(arena.unswept(), 0);
+
+    arena.begin_collection();
+    assert!(!arena.is_sweep_done());
+    assert_eq!(arena.unswept(), 4);
+
+    arena.sweep(2, |_| 8, |_, _| {});
+    assert!(!arena.is_sweep_done());
+    assert_eq!(arena.unswept(), 2);
+
+    arena.sweep(2, |_| 8, |_, _| {});
+    assert!(!arena.is_sweep_done());
+    assert_eq!(arena.unswept(), 0);
+
+    arena.end_sweep(8);
+    assert!(arena.is_sweep_done());
+}
+
+#[test]
+fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
+    let mut arena: Arena<usize> = Arena::new(1);
+    let mut memory = 0usize;
+    let ceiling = 1 << 20;
+    let mut fuel = crate::fuel::Fuel {
+        left: 10_000,
+        limit: crate::Limit::FuelPerCall,
+    };
+    let mut swept_delta = 0usize;
+    let slot_bytes = 32usize;
+    let object_bytes = 64usize;
+
+    // 1) During Phase::Idle and Phase::Marking, alloc_in_arena must not touch swept_delta.
+    for phase in [Phase::Idle, Phase::Marking] {
+        super::alloc_in_arena(
+            &mut arena,
+            &mut memory,
+            ceiling,
+            &mut fuel,
+            (phase, &mut swept_delta),
+            (object_bytes, object_bytes, slot_bytes),
+            || 1,
+        )
+        .expect("alloc in idle/marking");
+        assert_eq!(swept_delta, 0);
+    }
+
+    // Add two more slots (total 4 slots: indices 0, 1, 2, 3), start collection, sweep slots 0 and 1.
+    for _ in 0..2 {
+        super::alloc_in_arena(
+            &mut arena,
+            &mut memory,
+            ceiling,
+            &mut fuel,
+            (Phase::Idle, &mut swept_delta),
+            (object_bytes, object_bytes, slot_bytes),
+            || 1,
+        )
+        .expect("fill slots");
+    }
+    arena.begin_collection();
+    arena.sweep(2, |_| object_bytes, |_, _| {});
+    assert_eq!(arena.swept_cursor(), 2);
+
+    // 2) Sweeping with recycled slot index < swept_cursor (free list has 0, 1): adds object_bytes.
+    swept_delta = 0;
+    let recycled = super::alloc_in_arena(
+        &mut arena,
+        &mut memory,
+        ceiling,
+        &mut fuel,
+        (Phase::Sweeping, &mut swept_delta),
+        (object_bytes, object_bytes, slot_bytes),
+        || 2,
+    )
+    .expect("alloc recycled");
+    assert!((recycled.index() as usize) < arena.swept_cursor());
+    assert_eq!(swept_delta, object_bytes);
+
+    // Drain the other free slot (0), then allocate at index 4 (> swept_cursor=2) and check index == swept_cursor.
+    let _ = super::alloc_in_arena(
+        &mut arena,
+        &mut memory,
+        ceiling,
+        &mut fuel,
+        (Phase::Sweeping, &mut swept_delta),
+        (object_bytes, object_bytes, slot_bytes),
+        || 3,
+    )
+    .expect("alloc second recycled");
+
+    // 3) Sweeping at index > swept_cursor: sweep will visit it, so swept_delta stays unchanged.
+    let before = swept_delta;
+    let pushed = super::alloc_in_arena(
+        &mut arena,
+        &mut memory,
+        ceiling,
+        &mut fuel,
+        (Phase::Sweeping, &mut swept_delta),
+        (object_bytes, object_bytes, slot_bytes),
+        || 4,
+    )
+    .expect("alloc past cursor");
+    assert!((pushed.index() as usize) > arena.swept_cursor());
+    assert_eq!(swept_delta, before);
+
+    // Also test exact boundary index == swept_cursor (swept_cursor == 0 on fresh collection after appending at 0).
+    let mut fresh: Arena<usize> = Arena::new(1);
+    fresh.begin_collection();
+    assert_eq!(fresh.swept_cursor(), 0);
+    swept_delta = 0;
+    let at_cursor = super::alloc_in_arena(
+        &mut fresh,
+        &mut memory,
+        ceiling,
+        &mut fuel,
+        (Phase::Sweeping, &mut swept_delta),
+        (object_bytes, object_bytes, slot_bytes),
+        || 5,
+    )
+    .expect("alloc at exact cursor");
+    assert_eq!(at_cursor.index() as usize, fresh.swept_cursor());
+    assert_eq!(swept_delta, 0);
+
+    // 4) Sweeping after arena.end_sweep() (is_sweep_done() == true): adds charged - slot_bytes.
+    arena.sweep(usize::MAX, |_| object_bytes, |_, _| {});
+    arena.end_sweep(slot_bytes);
+    assert!(arena.is_sweep_done());
+    swept_delta = 0;
+    let mem_before = memory;
+    super::alloc_in_arena(
+        &mut arena,
+        &mut memory,
+        ceiling,
+        &mut fuel,
+        (Phase::Sweeping, &mut swept_delta),
+        (object_bytes, object_bytes, slot_bytes),
+        || 6,
+    )
+    .expect("alloc after sweep done");
+    let charged = memory - mem_before;
+    assert_eq!(swept_delta, charged.saturating_sub(slot_bytes));
+
+    // 5) Heap::record_swept_delta records only during Phase::Sweeping.
+    let mut heap = super::Heap::new(1 << 20, [1, 2], 1);
+    heap.phase = Phase::Idle;
+    heap.record_swept_delta(128);
+    assert_eq!(heap.swept_delta, 0);
+    heap.phase = Phase::Marking;
+    heap.record_swept_delta(128);
+    assert_eq!(heap.swept_delta, 0);
+    heap.phase = Phase::Sweeping;
+    heap.record_swept_delta(128);
+    assert_eq!(heap.swept_delta, 128);
+}
+
+#[test]
+fn heap_charge_and_add_transient_enforce_exact_ceiling_boundaries() {
+    let mut heap = super::Heap::new(1024, [1, 2], 1);
+    let ceiling = heap.ceiling();
+    assert_eq!(ceiling, 1024 + 256);
+
+    // Heap::charge: exact ceiling succeeds, +1 and +128 fail with Limit::Memory.
+    assert!(heap.charge(ceiling).is_ok());
+    assert_eq!(heap.memory, ceiling);
+    assert!(matches!(
+        heap.charge(1),
+        Err(crate::LuaError::Limit(crate::Limit::Memory))
+    ));
+    assert!(matches!(
+        heap.charge(128),
+        Err(crate::LuaError::Limit(crate::Limit::Memory))
+    ));
+
+    // Reset memory below ceiling and test overshoot by >1 in one call.
+    heap.memory = ceiling - 10;
+    assert!(matches!(
+        heap.charge(50),
+        Err(crate::LuaError::Limit(crate::Limit::Memory))
+    ));
+    assert_eq!(heap.memory, ceiling - 10);
+
+    // Heap::add_transient: exact room succeeds, +1 fails with Limit::Memory.
+    assert!(heap.add_transient(10).is_ok());
+    assert_eq!(heap.transient, 10);
+    assert!(matches!(
+        heap.add_transient(1),
+        Err(crate::LuaError::Limit(crate::Limit::Memory))
+    ));
+    heap.release_transient(10);
+    assert_eq!(heap.transient, 0);
+}

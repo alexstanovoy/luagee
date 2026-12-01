@@ -1956,3 +1956,606 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
         .expect("verify after rekey");
     assert_eq!(out, vec![Value::Boolean(true)]);
 }
+
+#[test]
+fn host_unpin_and_call_callback_charge_scaled_fuel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut lua = fresh_gc_lua();
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 10_000;
+        let mut pinned = Vec::new();
+        for i in 0..16 {
+            let v = Value::Number(f64::from(i));
+            vm.pin(v).expect("pin");
+            pinned.push(v);
+        }
+        let before = vm.heap.fuel.left;
+        let removed = vm.unpin(pinned[0]).expect("unpin");
+        let spent = before - vm.heap.fuel.left;
+        assert!(removed);
+        assert_eq!(spent, 1 + 16 / 8);
+    }
+
+    let ret0 = lua
+        .function("ret0", Rc::new(|vm, _| vm.results(&[])))
+        .expect("ret0");
+    let ret16 = lua
+        .function("ret16", Rc::new(|vm, _| vm.results(&[Value::Nil; 16])))
+        .expect("ret16");
+    let measured = Rc::new(Cell::new(0u64));
+    let measure = {
+        let measured = Rc::clone(&measured);
+        lua.function(
+            "measure",
+            Rc::new(move |vm, args| {
+                let target = vm.arg(args, 0);
+                let before = vm.heap.fuel.left;
+                let out = vm.call(target, &[])?;
+                measured.set(before - vm.heap.fuel.left);
+                vm.results(&[Value::Number(out.len() as f64)])
+            }),
+        )
+        .expect("measure")
+    };
+    lua.call(measure, &[ret0]).expect("call ret0");
+    let cost0 = measured.get();
+    lua.call(measure, &[ret16]).expect("call ret16");
+    let cost16 = measured.get();
+    // ret16 pays 16/VALUES_PER_FUEL in Vm::results plus (1 + 16/8) - (1 + 0/8) in Vm::call_callback.
+    assert_eq!(
+        cost16 - cost0,
+        (16 / super::VALUES_PER_FUEL + 16 / 8) as u64
+    );
+}
+
+#[test]
+fn gc_point_respects_threshold_and_cap_boundaries() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    // Keep enough distinct live tables so one incremental GC_STEP cannot finish marking.
+    lua.exec(
+        "live_tables",
+        b"live = {} for i = 1, 600 do live[i] = { i } end",
+    )
+    .expect("live_tables");
+    lua.collect().expect("initial collect");
+
+    let vm = lua.vm();
+    vm.heap.fuel.left = 1 << 30;
+    let base_memory = vm.heap.memory;
+    let cap = vm.heap.cap;
+    assert!(base_memory + 1024 < cap);
+
+    // Below gc_threshold: stays Idle.
+    vm.gc_requested = false;
+    vm.gc_threshold = base_memory + 1;
+    vm.gc_point().expect("below threshold");
+    assert_eq!(vm.heap.phase, Phase::Idle);
+
+    // Exactly at gc_threshold (still below cap): starts Marking and advances incrementally.
+    vm.gc_threshold = base_memory;
+    vm.gc_point().expect("at threshold");
+    assert_eq!(vm.heap.phase, Phase::Marking);
+
+    // Exactly at heap.cap: must stay incremental (not trigger gc_complete / gc_shrink).
+    vm.gc_shrink = false;
+    vm.heap.memory = cap;
+    vm.gc_point().expect("at exact cap");
+    assert_eq!(vm.heap.phase, Phase::Marking);
+    assert!(!vm.gc_shrink);
+
+    // Strictly past heap.cap: must complete the collection immediately.
+    vm.heap.memory = cap + 1;
+    vm.gc_point().expect("above cap");
+    assert_eq!(vm.heap.phase, Phase::Idle);
+}
+
+#[test]
+fn gc_push_roots_charges_fuel_for_all_root_sets() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.collect().expect("initial collect");
+
+    let checked = Rc::new(Cell::new(false));
+    let probe = {
+        let checked = Rc::clone(&checked);
+        lua.function(
+            "probe",
+            Rc::new(move |vm, _| {
+                // Populate pinned, temp_roots, and root_slots with non-zero lengths alongside live stack & frames.
+                let mut pins = Vec::new();
+                for i in 0..8 {
+                    let v = Value::Number(f64::from(i));
+                    vm.pin(v)?;
+                    pins.push(v);
+                }
+                for _ in 0..8 {
+                    vm.temp_roots.push(SlotVal::Nil);
+                }
+                let mut roots = Vec::new();
+                for i in 0..8 {
+                    roots.push(vm.alloc_root(Value::Number(f64::from(i)))?);
+                }
+                assert!(vm.stack.len() >= 4);
+                assert!(vm.frames.len() >= 8);
+                assert_eq!(vm.pinned.len(), 8);
+                assert_eq!(vm.temp_roots.len(), 8);
+                assert_eq!(vm.root_slots.len(), 8);
+
+                let expected_roots = vm.stack.len()
+                    + vm.pinned.len()
+                    + vm.temp_roots.len()
+                    + vm.root_slots.len()
+                    + 2 * vm.frames.len()
+                    + vm.names.all().len()
+                    + 5;
+                let expected_fuel = expected_roots.div_ceil(super::GC_OBJECTS_PER_FUEL) as u64;
+
+                let before = vm.heap.fuel.left;
+                vm.gc_start()?;
+                let spent = before - vm.heap.fuel.left;
+                assert_eq!(spent, expected_fuel);
+
+                // Clean up synthetic temp_roots, root_slots, and pins and finish GC cleanly.
+                vm.temp_roots.clear();
+                for id in roots {
+                    vm.free_root(id);
+                }
+                for v in pins {
+                    vm.unpin(v)?;
+                }
+                checked.set(true);
+                vm.results(&[Value::Number(0.0)])
+            }),
+        )
+        .expect("probe")
+    };
+    lua.set_global("probe", probe).expect("set probe");
+    lua.exec(
+        "deep_roots",
+        b"local function nest(n)
+              local a, b = n, n + 1
+              if n == 0 then return probe() end
+              return nest(n - 1) + a - b
+          end
+          nest(8)",
+    )
+    .expect("deep_roots");
+    assert!(checked.get());
+}
+
+#[test]
+fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.collect().expect("initial collect");
+
+    let vm = lua.vm();
+    vm.heap.fuel.left = 10_000;
+    vm.gc_start().expect("gc_start");
+    let globals = vm.globals;
+    // Right after gc_start(), push_roots() marked globals Gray (not yet Black): zero budget must not skip it.
+    assert!(vm.heap.tables.is_marked(globals));
+    assert!(!vm.heap.tables.is_black(globals));
+    vm.heap.gray.clear();
+    vm.heap.partial = None;
+    vm.heap.gray.push(SlotVal::Table(globals));
+    vm.heap.fuel.left = 0;
+    let done = vm.trace_gray(0).expect("trace_gray(0) on Gray entry");
+    assert!(!done);
+    assert_eq!(vm.heap.gray.last(), Some(&SlotVal::Table(globals)));
+
+    // Once Black, already-traced and non-GC entries must drain as done with zero budget and zero fuel.
+    assert!(vm.heap.tables.mark_black(globals));
+    vm.heap.gray.push(SlotVal::Number(1.0));
+    let done = vm.trace_gray(0).expect("trace_gray(0) on Black entry");
+    assert!(done);
+    assert!(vm.heap.gray.last().is_none());
+}
+
+#[test]
+fn gc_trace_and_trace_piece_account_exact_work() {
+    use std::rc::Rc;
+
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+
+    // Lua function with 0 upvalues and 0 constants, plus a closure factory with 2 captured upvalues.
+    let f_empty = lua.load("empty_fn", b"return").expect("load empty");
+    let factory = lua
+        .exec(
+            "upval_factory",
+            b"local a, b = 1, 2
+              return function() return a + b end, function() return a + b end",
+        )
+        .expect("factory");
+    let (f_up1, f_up2) = (factory[0], factory[1]);
+    let native_fn = lua
+        .function("native0", Rc::new(|vm, _| vm.results(&[])))
+        .expect("native0");
+    let fresh_co = lua
+        .exec("co", b"return coroutine.create(function() end)")
+        .expect("co")[0];
+    let big_co = lua
+        .exec(
+            "big_co",
+            b"local co = coroutine.create(function()
+                  local v01,v02,v03,v04,v05,v06,v07,v08 = 1,2,3,4,5,6,7,8
+                  local v09,v10,v11,v12,v13,v14,v15,v16 = 1,2,3,4,5,6,7,8
+                  local v17,v18,v19,v20,v21,v22,v23,v24 = 1,2,3,4,5,6,7,8
+                  local v25,v26,v27,v28,v29,v30,v31,v32 = 1,2,3,4,5,6,7,8
+                  local v33,v34,v35,v36,v37,v38,v39,v40 = 1,2,3,4,5,6,7,8
+                  coroutine.yield()
+                  return v01,v09,v17,v25,v33,v40
+              end)
+              coroutine.resume(co)
+              return co",
+        )
+        .expect("big_co")[0];
+
+    lua.pin(f_empty).expect("pin");
+    lua.pin(f_up1).expect("pin");
+    lua.pin(f_up2).expect("pin");
+    lua.pin(native_fn).expect("pin");
+    lua.pin(fresh_co).expect("pin");
+    lua.pin(big_co).expect("pin");
+    lua.collect().expect("clean collect");
+
+    let vm = lua.vm();
+    vm.heap.fuel.left = 100_000;
+    vm.gc_start().expect("gc_start");
+    vm.heap.gray.clear();
+    vm.heap.partial = None;
+
+    // 1) Upvalue-free Lua function with 0 constants: 1 + 0 + (1 + 0) == 2.
+    let Value::Function(empty_id) = f_empty else {
+        panic!("expected function");
+    };
+    let empty_local = empty_id.0.to_local();
+    let expected_consts = match vm.heap.functions.get(empty_local) {
+        Function::Lua { proto, .. } => proto.constants.len(),
+        _ => panic!("expected Lua function"),
+    };
+    assert_eq!(expected_consts, 0);
+    assert_eq!(vm.trace(SlotVal::Function(empty_local)), 2);
+
+    // 2) Two closures sharing the same Proto with 2 upvalues:
+    //    clone proto of f_up1 into a second closure via Function::Lua to test visited proto (trace_proto == 0).
+    let Value::Function(up1_id) = f_up1 else {
+        panic!("expected function");
+    };
+    let up1_local = up1_id.0.to_local();
+    let (proto1, upvals1, env1) = match vm.heap.functions.get(up1_local) {
+        Function::Lua {
+            proto,
+            upvalues,
+            env,
+        } => (proto.clone(), upvalues.clone(), *env),
+        _ => panic!("expected Lua function"),
+    };
+    assert_eq!(upvals1.len(), 2);
+    let work_first = vm.trace(SlotVal::Function(up1_local));
+    assert_eq!(work_first, 1 + 2 + 1 + proto1.constants.len());
+
+    let sibling = vm
+        .heap
+        .new_lua_function(upvals1.len(), || Function::Lua {
+            proto: proto1,
+            upvalues: upvals1,
+            env: env1,
+        })
+        .expect("sibling closure");
+    // New closures allocated during Phase::Marking are born Gray (not Black), so trace() still traces them.
+    assert!(!vm.heap.functions.is_black(sibling));
+    // Proto already visited in this epoch (trace_proto == 0): must still return 1 + 2 = 3.
+    assert_eq!(vm.trace(SlotVal::Function(sibling)), 3);
+
+    // 3) Native function with 0 upvalues: 1 + 0 == 1.
+    let Value::Function(nat_id) = native_fn else {
+        panic!("expected native function");
+    };
+    assert_eq!(vm.trace(SlotVal::Function(nat_id.0.to_local())), 1);
+
+    // 4) Fresh thread with 0 frames: 1 + 0 == 1.
+    let Value::Thread(fresh_tid) = fresh_co else {
+        panic!("expected thread");
+    };
+    assert_eq!(vm.trace(SlotVal::Thread(fresh_tid.0.to_local())), 1);
+    vm.heap.partial = None;
+
+    // 5) Partial::Thread tracing must charge exact (end - from) work, not (end + from).
+    let Value::Thread(big_tid) = big_co else {
+        panic!("expected thread");
+    };
+    let big_local = big_tid.0.to_local();
+    let stack_len = vm.heap.threads.get(big_local).stack.len();
+    assert!(
+        stack_len >= 40,
+        "expected >= 40 stack slots, got {stack_len}"
+    );
+    vm.heap.partial = Some(Partial::Thread {
+        id: big_local,
+        stack: stack_len,
+    });
+    vm.heap.gray.clear();
+    let before = vm.heap.fuel.left;
+    let done = vm.trace_gray(16).expect("partial thread trace");
+    let spent = before - vm.heap.fuel.left;
+    assert!(!done);
+    assert_eq!(spent, (16 / super::GC_OBJECTS_PER_FUEL) as u64);
+}
+
+#[test]
+fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.collect().expect("baseline collect");
+    let base_mem = lua.memory();
+
+    // Allocate a userdata with significant retained_bytes and pin it.
+    let ud = lua
+        .vm()
+        .userdata(0u64, None, 4096)
+        .expect("userdata with retained bytes");
+    lua.pin(ud).expect("pin userdata");
+
+    // Grow pinned and temp_roots capacities to non-zero values.
+    for i in 0..64 {
+        lua.pin(Value::Number(f64::from(i))).expect("pin num");
+    }
+    lua.vm().temp_roots.reserve(32);
+
+    // Grow string intern table past initial 1024 entries, then drop those strings so it is shrinkable.
+    lua.exec(
+        "grow_intern",
+        b"local t = {} for i = 1, 700 do t[i] = 'intern_shrink_' .. i end",
+    )
+    .expect("grow intern");
+    assert!(lua.vm().heap.intern_size() > 1024);
+
+    // Advance into Sweeping and sweep just past SweepArena::Strings to verify intern shrinks during Strings.
+    enter_sweeping(&mut lua);
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 1 << 30;
+        while vm.gc_arena == super::SweepArena::Strings {
+            vm.gc_advance(1).expect("sweep strings");
+        }
+        // String intern table must already be shrunk right after SweepArena::Strings (before Tables finishes).
+        assert_eq!(vm.gc_arena, super::SweepArena::Tables);
+        assert_eq!(vm.heap.intern_size(), 1024);
+    }
+
+    // Finish full collection and verify exact memory components.
+    lua.collect().expect("final collect");
+    let vm = lua.vm();
+    let intern_bytes = vm.heap.intern_size() * crate::heap::INTERN_ENTRY;
+    let pinned_bytes = vm.pinned.capacity() * crate::value::SLOT_BYTES;
+    let temp_roots_bytes = vm.temp_roots.capacity() * crate::value::SLOT_BYTES;
+    assert!(pinned_bytes >= 64 * crate::value::SLOT_BYTES);
+    assert!(temp_roots_bytes >= 32 * crate::value::SLOT_BYTES);
+
+    // Userdata adds (USERDATA_SIZE + 8 + 4096), never multiplies (48 * 4104 = 196_992).
+    let expected_delta_min = 4096 + pinned_bytes + temp_roots_bytes;
+    let expected_delta_max = expected_delta_min + 32_768;
+    let actual_mem = vm.heap.memory;
+    assert!(
+        actual_mem >= base_mem + expected_delta_min,
+        "memory {actual_mem} too small vs base {base_mem} + min delta {expected_delta_min}"
+    );
+    assert!(
+        actual_mem <= base_mem + expected_delta_max,
+        "memory {actual_mem} unexpectedly inflated vs base {base_mem} + max delta {expected_delta_max}"
+    );
+    // Specifically verify intern table storage (1024 * 8 = 8192, not 1024 / 8 = 128) is accounted.
+    assert!(actual_mem > intern_bytes + pinned_bytes + temp_roots_bytes + 4096);
+
+    // Exact differential check: double temp_roots capacity and verify collect() increases heap.memory by the exact delta.
+    let mem_before = vm.heap.memory;
+    let old_temp_cap = vm.temp_roots.capacity();
+    let old_pinned_cap = vm.pinned.capacity();
+    vm.temp_roots.reserve_exact(old_temp_cap * 2);
+    let new_temp_cap = vm.temp_roots.capacity();
+    assert!(new_temp_cap > old_temp_cap);
+    lua.collect().expect("collect after temp_roots growth");
+    let mem_after_temp = lua.memory();
+    assert_eq!(
+        mem_after_temp - mem_before,
+        (new_temp_cap - old_temp_cap) * crate::value::SLOT_BYTES
+    );
+
+    // Exact differential check for pinned capacity.
+    let vm = lua.vm();
+    vm.pinned.reserve_exact(old_pinned_cap * 2);
+    let new_pinned_cap = vm.pinned.capacity();
+    assert!(new_pinned_cap > old_pinned_cap);
+    lua.collect().expect("collect after pinned growth");
+    let mem_after_pinned = lua.memory();
+    assert_eq!(
+        mem_after_pinned - mem_after_temp,
+        (new_pinned_cap - old_pinned_cap) * crate::value::SLOT_BYTES
+    );
+
+    // Exact differential check for indexed root_slots capacity.
+    let root_id = lua.vm().alloc_root(Value::Number(1.0)).expect("alloc root");
+    lua.collect().expect("collect with root_slots");
+    let mem_before_roots = lua.memory();
+    let old_roots_cap = lua.vm().root_slots.capacity();
+    lua.vm().root_slots.reserve_exact(old_roots_cap * 2);
+    let new_roots_cap = lua.vm().root_slots.capacity();
+    assert!(new_roots_cap > old_roots_cap);
+    lua.collect().expect("collect after root_slots growth");
+    let mem_after_roots = lua.memory();
+    assert_eq!(
+        mem_after_roots - mem_before_roots,
+        (new_roots_cap - old_roots_cap) * super::ROOT_SLOT_BYTES
+    );
+    lua.vm().free_root(root_id);
+
+    // Crossing the string intern rehash threshold (1024 -> 2048 entries) with a single extra string adds
+    // 1024 * INTERN_ENTRY = 8192 bytes (not 1024 / INTERN_ENTRY = 128 bytes).
+    let mut probe_lua = fresh_gc_lua();
+    probe_lua.set_gc_stress(GcStress::Off);
+    let kept = probe_lua.vm().new_table().expect("kept table");
+    probe_lua.pin(Value::Table(kept)).expect("pin kept table");
+    let mut cross_at = 0usize;
+    while probe_lua.vm().heap.intern_size() == 1024 {
+        let s = probe_lua
+            .vm()
+            .new_string(format!("r{cross_at}").as_bytes())
+            .expect("intern");
+        probe_lua
+            .vm()
+            .raw_set(kept, Value::Number((cross_at + 1) as f64), s)
+            .expect("store");
+        cross_at += 1;
+    }
+    assert!(cross_at > 1);
+
+    let mut exact_lua = fresh_gc_lua();
+    exact_lua.set_gc_stress(GcStress::Off);
+    let kept2 = exact_lua.vm().new_table().expect("kept2 table");
+    exact_lua.pin(Value::Table(kept2)).expect("pin kept2");
+    // Pre-size kept2's array so the final store does not grow the table.
+    for i in 1..=(cross_at + 16) {
+        exact_lua
+            .vm()
+            .raw_set(kept2, Value::Number(i as f64), Value::Boolean(true))
+            .expect("presize");
+    }
+    for i in 0..(cross_at - 1) {
+        let s = exact_lua
+            .vm()
+            .new_string(format!("r{i}").as_bytes())
+            .expect("intern before");
+        exact_lua
+            .vm()
+            .raw_set(kept2, Value::Number((i + 1) as f64), s)
+            .expect("store before");
+    }
+    exact_lua.collect().expect("collect right before rehash");
+    assert_eq!(exact_lua.vm().heap.intern_size(), 1024);
+    let mem_before_rehash = exact_lua.memory();
+
+    let trigger_name = format!("r{}", cross_at - 1);
+    let trigger = exact_lua
+        .vm()
+        .new_string(trigger_name.as_bytes())
+        .expect("intern trigger");
+    exact_lua
+        .vm()
+        .raw_set(kept2, Value::Number(cross_at as f64), trigger)
+        .expect("store trigger");
+    exact_lua.collect().expect("collect right after rehash");
+    assert_eq!(exact_lua.vm().heap.intern_size(), 2048);
+    let mem_after_rehash = exact_lua.memory();
+    let rehash_delta = mem_after_rehash - mem_before_rehash;
+    // The 1-string rehash changes memory by trigger_name.len() + 1024 * INTERN_ENTRY (8192), plus
+    // at most a power-of-two strings-arena slot doubling (512 * STRING_OVERHEAD = 16384).
+    assert_eq!(
+        (rehash_delta - trigger_name.len()) % (512 * crate::heap::STRING_OVERHEAD),
+        1024 * crate::heap::INTERN_ENTRY,
+        "rehash delta {rehash_delta} must include 1024 * INTERN_ENTRY = {} bytes",
+        1024 * crate::heap::INTERN_ENTRY
+    );
+}
+
+#[test]
+fn gc_shrink_swept_arena_succeeds_at_exact_payable_fuel_boundary() {
+    // Find a small number of pinned live tables (0..4) so shrinkable work == 3 (mod GC_OBJECTS_PER_FUEL),
+    // allowing payable_work(0) == left * 4 + 3 == work exactly.
+    let mut hit = false;
+    for extra_live in 0..4usize {
+        let mut lua = fresh_gc_lua();
+        lua.set_gc_stress(GcStress::Off);
+        for _ in 0..extra_live {
+            let t = lua.vm().new_table().expect("live table");
+            lua.pin(Value::Table(t)).expect("pin live table");
+        }
+        lua.exec(
+            "many_tables",
+            b"local t = {} for i = 1, 200 do t[i] = {} end",
+        )
+        .expect("allocate tables");
+        enter_sweeping(&mut lua);
+        sweep_until_arena(&mut lua, super::SweepArena::Tables);
+
+        let vm = lua.vm();
+        vm.heap.fuel.left = 1 << 30;
+        let unswept = vm.heap.tables.unswept();
+        vm.heap
+            .tables
+            .sweep(unswept, crate::table::Table::bytes, |_, _| ());
+        assert!(vm.heap.tables.is_swept());
+        let work = vm
+            .heap
+            .tables
+            .shrinkable()
+            .expect("tables arena shrinkable");
+        if work % super::GC_OBJECTS_PER_FUEL != super::GC_OBJECTS_PER_FUEL - 1 {
+            continue;
+        }
+        // payable_work(0) == left * 4 + 3 == work exactly.
+        vm.heap.fuel.left = (work / super::GC_OBJECTS_PER_FUEL) as u64;
+        vm.gc_shrink = true;
+        // Budget 0 runs gc_arena_swept(&mut walked) with walked == 0, then stops before sweeping Functions.
+        vm.gc_advance(0).expect("gc_advance(0) at exact boundary");
+        assert!(
+            vm.heap.tables.shrinkable().is_none(),
+            "arena must shrink when work == payable_work(0)"
+        );
+        hit = true;
+        break;
+    }
+    assert!(
+        hit,
+        "expected one extra_live in 0..4 to align work mod 4 == 3"
+    );
+}
+
+#[test]
+fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.collect().expect("baseline");
+
+    let run_end_sweep = |lua: &mut Lua, live: usize, transient: usize| {
+        let vm = lua.vm();
+        vm.heap.phase = Phase::Sweeping;
+        vm.gc_arena = super::SweepArena::Done;
+        vm.gc_kept = live;
+        vm.gc_protos = 0;
+        vm.heap.swept_delta = 0;
+        vm.heap.transient = transient;
+        vm.heap.fuel.left = 10_000;
+        let res = vm.gc_advance(1);
+        vm.heap.transient = 0;
+        res
+    };
+
+    let cap = lua.vm().heap.cap;
+    let quarter = cap / 4;
+    assert!(quarter > 4);
+
+    // 1) live == cap, transient == 0 -> Ok (kills > -> >= on live > cap).
+    assert!(run_end_sweep(&mut lua, cap, 0).is_ok());
+
+    // 2) live <= cap, live + transient == cap + cap / 4 -> Ok (kills > -> >= and / -> % on transient check).
+    assert!(run_end_sweep(&mut lua, cap, quarter).is_ok());
+
+    // 3) live <= cap, live + transient == cap + cap / 4 + 1 -> Err(Memory) (kills > -> == and / -> *).
+    assert!(matches!(
+        run_end_sweep(&mut lua, cap, quarter + 1),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert!(matches!(
+        run_end_sweep(&mut lua, cap, quarter + 100),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+}
