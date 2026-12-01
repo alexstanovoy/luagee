@@ -135,19 +135,7 @@ impl Table {
         }
     }
 
-    /// The value at `key` (whose hash is `hash`), without metamethods.
-    #[inline]
-    pub(crate) fn get(&self, key: SlotVal, hash: u64) -> SlotVal {
-        if let Some(i) = self.array_slot(key) {
-            if i < self.array.len() {
-                return self.array[i];
-            }
-        }
-        self.find(key, hash)
-            .map_or(SlotVal::Nil, |e| self.entries[e].value)
-    }
-
-    /// Fast lookup for a string key (never in the array part), returning `(value, entry_slot)`.
+    /// Fast lookup for a key in the hash part, returning `(value, entry_slot)`.
     #[inline]
     pub(crate) fn get_string_with_slot(&self, key: SlotVal, hash: u64) -> (SlotVal, Option<usize>) {
         match self.find(key, hash) {

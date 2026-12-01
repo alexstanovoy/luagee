@@ -298,6 +298,29 @@ impl Names {
             name: intern("__name")?,
         })
     }
+
+    pub(super) fn all(&self) -> [LocalHandle; 18] {
+        [
+            self.index,
+            self.newindex,
+            self.call,
+            self.add,
+            self.sub,
+            self.mul,
+            self.div,
+            self.modulo,
+            self.pow,
+            self.unm,
+            self.concat,
+            self.len,
+            self.eq,
+            self.lt,
+            self.le,
+            self.tostring,
+            self.metatable,
+            self.name,
+        ]
+    }
 }
 
 /// The host's sink for `print`.
@@ -376,22 +399,35 @@ pub(crate) struct RootGuard<'a> {
     saved: usize,
 }
 
+/// Pushes a GC root into `roots`, charging memory (and optionally fuel) before growing storage, behind the barrier.
+pub(crate) fn push_root_vec(
+    heap: &mut Heap,
+    roots: &mut Vec<SlotVal>,
+    value: SlotVal,
+    charge_growth_fuel: bool,
+) -> Result<usize, LuaError> {
+    if roots.len() == roots.capacity() {
+        let growth = roots.capacity().max(4);
+        if charge_growth_fuel {
+            heap.fuel.spend(1 + roots.len() as u64 / 8)?;
+        }
+        heap.charge(
+            growth
+                .checked_mul(SLOT_BYTES)
+                .ok_or(LuaError::Limit(Limit::Memory))?,
+        )?;
+        roots.reserve_exact(growth);
+    }
+    heap.barrier(value);
+    let slot = roots.len();
+    roots.push(value);
+    Ok(slot)
+}
+
 impl RootGuard<'_> {
     /// Roots `value` for the lifetime of this guard and returns its slot index for [`set_root`](Self::set_root).
     pub(crate) fn push_root(&mut self, value: SlotVal) -> Result<usize, LuaError> {
-        if self.vm.temp_roots.len() == self.vm.temp_roots.capacity() {
-            let growth = self.vm.temp_roots.capacity().max(4);
-            self.vm.heap.charge(
-                growth
-                    .checked_mul(SLOT_BYTES)
-                    .ok_or(LuaError::Limit(Limit::Memory))?,
-            )?;
-            self.vm.temp_roots.reserve_exact(growth);
-        }
-        self.vm.heap.barrier(value);
-        let slot = self.vm.temp_roots.len();
-        self.vm.temp_roots.push(value);
-        Ok(slot)
+        push_root_vec(&mut self.vm.heap, &mut self.vm.temp_roots, value, false)
     }
 
     /// Replaces a previously pushed temporary root slot, maintaining the GC write barrier.
@@ -624,12 +660,20 @@ impl Vm {
         self.error("string length overflow")
     }
 
+    /// Rejects operations on an interpreter retired after a host unwind.
+    #[inline]
+    pub(crate) fn check_active(&mut self) -> Result<(), LuaError> {
+        if self.retired {
+            Err(self.error(crate::error::RETIRED_MESSAGE))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Spends fuel for work a native does (bytes copied, pattern steps).
     #[inline]
     pub fn charge_fuel(&mut self, amount: u64) -> Result<(), LuaError> {
-        if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
-        }
+        self.check_active()?;
         self.heap.fuel.spend(amount)
     }
 
@@ -643,11 +687,8 @@ impl Vm {
         };
         let result = run(&mut *scope.vm);
         scope.completed = true;
-        if scope.vm.retired {
-            Err(scope.vm.error(crate::error::RETIRED_MESSAGE))
-        } else {
-            result
-        }
+        scope.vm.check_active()?;
+        result
     }
 
     /// `chunk:line` of a frame's current instruction.
@@ -967,16 +1008,32 @@ impl Vm {
         Ok(())
     }
 
+    /// Ensures the stack covers the current frame's registers after a call or resume truncated it.
+    #[inline]
+    pub(super) fn restore_frame_top(&mut self) -> Result<(), LuaError> {
+        if let Some(frame) = self.frames.last() {
+            let top = frame.base + usize::from(frame.registers);
+            if self.stack.len() < top {
+                self.set_stack(top)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn is_current_thread_swept(&self) -> bool {
+        self.heap.phase == Phase::Sweeping
+            && (self.threads.is_sweep_done()
+                || (self.current.index() as usize) < self.threads.swept_cursor())
+    }
+
     /// Charges the running coroutine's stack and frames up to `bytes` before growing storage.
     #[inline]
     fn charge_stack_to(&mut self, bytes: usize) -> Result<(), LuaError> {
         if bytes > self.stack_charged {
             let delta = bytes - self.stack_charged;
             self.heap.charge(delta)?;
-            if self.heap.phase == Phase::Sweeping
-                && (self.threads.is_sweep_done()
-                    || (self.current.index() as usize) < self.threads.swept_cursor())
-            {
+            if self.is_current_thread_swept() {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
             }
             self.stack_charged = bytes;
@@ -1134,10 +1191,5 @@ impl Vm {
             }
             Err(crate::table::NextError::InvalidKey) => Ok(None),
         }
-    }
-
-    /// What a type error calls a value: its type name.
-    fn type_of(value: SlotVal) -> &'static str {
-        value.type_name()
     }
 }

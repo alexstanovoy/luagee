@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::heap::Function;
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SlotVal};
 use crate::{Args, Limit, LuaError, TableId, Value, Vm};
 
 impl Args {
@@ -150,13 +150,7 @@ impl Vm {
     ) -> Result<(), LuaError> {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
-        let meta_local = match metatable {
-            Some(meta) => {
-                self.validate(Value::Table(meta))?;
-                Some(meta.0.to_local())
-            }
-            None => None,
-        };
+        let meta_local = self.validate_opt_table(metatable)?;
         self.heap.set_metatable(table.0.to_local(), meta_local);
         Ok(())
     }
@@ -172,13 +166,7 @@ impl Vm {
         retained_bytes: usize,
     ) -> Result<Value, LuaError> {
         self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
-        let meta_local = match metatable {
-            Some(meta) => {
-                self.validate(Value::Table(meta))?;
-                Some(meta.0.to_local())
-            }
-            None => None,
-        };
+        let meta_local = self.validate_opt_table(metatable)?;
         let bytes = std::mem::size_of::<T>()
             .checked_add(retained_bytes)
             .ok_or(LuaError::Limit(Limit::Memory))?;
@@ -220,19 +208,12 @@ impl Vm {
     pub fn pin(&mut self, value: Value) -> Result<(), LuaError> {
         self.charge_fuel(1)?;
         self.validate(value)?;
-        if self.pinned.len() == self.pinned.capacity() {
-            let growth = self.pinned.capacity().max(4);
-            self.charge_fuel(1 + self.pinned.len() as u64 / 8)?;
-            self.heap.charge(
-                growth
-                    .checked_mul(crate::value::SLOT_BYTES)
-                    .ok_or(LuaError::Limit(Limit::Memory))?,
-            )?;
-            self.pinned.reserve_exact(growth);
-        }
-        let slot = SlotVal::from_validated(value);
-        self.heap.barrier(slot);
-        self.pinned.push(slot);
+        crate::vm::push_root_vec(
+            &mut self.heap,
+            &mut self.pinned,
+            SlotVal::from_validated(value),
+            true,
+        )?;
         Ok(())
     }
 
@@ -266,21 +247,43 @@ impl Vm {
         self.unwind_scope(|vm| vm.call_callback(function, args))
     }
 
+    pub(crate) fn invoke_host_args(
+        &mut self,
+        slot: usize,
+        function: Value,
+        args: &[Value],
+    ) -> Result<usize, LuaError> {
+        self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+        self.validate(function)?;
+        for &value in args {
+            self.validate(value)?;
+        }
+        self.push(SlotVal::from_validated(function))?;
+        for &value in args {
+            self.push(SlotVal::from_validated(value))?;
+        }
+        self.call_value(slot, args.len())
+    }
+
+    pub(crate) fn validate_opt_table(
+        &mut self,
+        table: Option<TableId>,
+    ) -> Result<Option<LocalHandle>, LuaError> {
+        match table {
+            Some(table) => {
+                self.validate(Value::Table(table))?;
+                Ok(Some(table.0.to_local()))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn call_callback(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
         let slot = self.stack.len();
         let depth = self.frames.len();
         let top = self.top;
         let result = (|| {
-            self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-            self.validate(function)?;
-            for &value in args {
-                self.validate(value)?;
-            }
-            self.push(SlotVal::from_validated(function))?;
-            for &value in args {
-                self.push(SlotVal::from_validated(value))?;
-            }
-            let count = self.call_value(slot, args.len())?;
+            let count = self.invoke_host_args(slot, function, args)?;
             self.charge_fuel(1 + count as u64 / 8)?;
             let owner = self.owner;
             Ok(self.stack[slot..slot + count]

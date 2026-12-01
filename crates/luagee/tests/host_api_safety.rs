@@ -50,6 +50,7 @@ pub fn contracts() {
     top_level_vm_setup_uses_a_fresh_budget();
     callback_loop_results_remain_charged_until_return();
     new_boundary_apis_reject_stale_and_foreign_handles();
+    syntax_error_line_survives_colons_in_chunk_name();
     #[cfg(not(target_arch = "wasm32"))]
     with_budget_panic_retires_the_interpreter();
     #[cfg(not(target_arch = "wasm32"))]
@@ -722,5 +723,20 @@ fn with_budget_panic_retires_the_interpreter() {
     let (res, spent) = lua.call_with_budget(Value::Nil, &[], 100, luagee::Limit::FuelPerCall, true);
     assert!(matches!(res, Err(Error::Runtime { message, .. }) if message.contains("retired")));
     assert_eq!(spent, 0);
+    assert!(lua.vm().observe_missing_reads(&[], None).is_err());
     poke_retired(&mut lua);
+}
+
+#[cfg_attr(test, test)]
+fn syntax_error_line_survives_colons_in_chunk_name() {
+    let mut lua = interpreter();
+    let ended = lua.load("ns:sub:chunk", b"\n\nlocal = 1");
+    assert!(
+        matches!(
+            &ended,
+            Err(Error::Syntax { chunk, line: 3, message })
+                if chunk == "ns:sub:chunk" && message.starts_with("ns:sub:chunk:3:")
+        ),
+        "{ended:?}"
+    );
 }

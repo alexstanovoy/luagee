@@ -60,13 +60,13 @@ impl Drop for CallScope<'_> {
     }
 }
 
-/// Compiles source into a function in the thread's globals: Ok(Err(message)) when it does not compile.
+/// Compiles source into a function in the thread's globals: `Ok(Err((line, message)))` when it does not compile.
 pub(crate) fn compile_chunk(
     vm: &mut Vm,
     source: &[u8],
     name: LocalHandle,
     chunk: &str,
-) -> Result<Result<SlotVal, String>, LuaError> {
+) -> Result<Result<SlotVal, (u32, String)>, LuaError> {
     let budget = vm.heap.cap.saturating_sub(vm.heap.memory);
     let (block, captured) = match crate::parser::parse(
         source,
@@ -76,7 +76,9 @@ pub(crate) fn compile_chunk(
         &mut vm.heap.fuel,
     ) {
         Ok(parsed) => parsed,
-        Err(ParseError::Syntax(e)) => return Ok(Err(format!("{chunk}:{}: {}", e.line, e.message))),
+        Err(ParseError::Syntax(e)) => {
+            return Ok(Err((e.line, format!("{chunk}:{}: {}", e.line, e.message))));
+        }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
     let (proto, charged_protos) = match crate::compiler::compile(
@@ -89,7 +91,9 @@ pub(crate) fn compile_chunk(
         vm.limits.function_upvalues,
     ) {
         Ok(compiled) => compiled,
-        Err(ParseError::Syntax(e)) => return Ok(Err(format!("{chunk}:{}: {}", e.line, e.message))),
+        Err(ParseError::Syntax(e)) => {
+            return Ok(Err((e.line, format!("{chunk}:{}: {}", e.line, e.message))));
+        }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
     let function = Function::Lua {
@@ -113,9 +117,9 @@ impl Lua {
     pub fn new(limits: Limits, keys: Keys) -> Result<Lua, Error> {
         limits.validate().map_err(Error::InvalidLimits)?;
         let owner = crate::value::next_owner()?;
-        let mut vm = Vm::new(limits, keys, owner).map_err(|e| to_error(&mut None, e))?;
+        let mut vm = Vm::new(limits, keys, owner).map_err(|e| to_error(None, e))?;
         vm.unmetered(crate::stdlib::open)
-            .map_err(|e| to_error(&mut None, e))?;
+            .map_err(|e| to_error(None, e))?;
         Ok(Lua { vm })
     }
 
@@ -129,15 +133,28 @@ impl Lua {
         self.vm.loader = Some(Box::new(loader));
     }
 
-    /// Starts a host tick: the fuel all calls of the tick may spend is full again.
-    pub fn begin_tick(&mut self) {
-        self.vm.tick_fuel = self.vm.limits.fuel_per_tick;
-        self.vm.heap.fuel.left = self.vm.limits.fuel_per_call.min(self.vm.tick_fuel);
-        self.vm.heap.fuel.limit = if self.vm.limits.fuel_per_call <= self.vm.tick_fuel {
+    fn prepare_call_fuel(&self) -> (u64, Limit) {
+        let budget = self.vm.limits.fuel_per_call.min(self.vm.tick_fuel);
+        let limit = if self.vm.limits.fuel_per_call <= self.vm.tick_fuel {
             Limit::FuelPerCall
         } else {
             Limit::FuelPerTick
         };
+        (budget, limit)
+    }
+
+    fn host_op<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, LuaError>) -> Result<T, Error> {
+        self.ensure_active()?;
+        let vm = &mut self.vm;
+        vm.unmetered(f).map_err(|e| to_error(Some(vm), e))
+    }
+
+    /// Starts a host tick: the fuel all calls of the tick may spend is full again.
+    pub fn begin_tick(&mut self) {
+        self.vm.tick_fuel = self.vm.limits.fuel_per_tick;
+        let (budget, limit) = self.prepare_call_fuel();
+        self.vm.heap.fuel.left = budget;
+        self.vm.heap.fuel.limit = limit;
     }
 
     /// The fuel the current tick has left; what the tick's calls spent is `fuel_per_tick` minus this.
@@ -167,12 +184,12 @@ impl Lua {
             }
             other => other,
         };
-        let compiled = compiled.map_err(|e| to_error(&mut Some(vm), e))?;
+        let compiled = compiled.map_err(|e| to_error(Some(vm), e))?;
         compiled
             .map(|slot| vm.to_value(slot))
-            .map_err(|message: String| Error::Syntax {
+            .map_err(|(line, message)| Error::Syntax {
                 chunk: chunk.to_owned(),
-                line: line_of(&message),
+                line,
                 message,
             })
     }
@@ -226,11 +243,11 @@ impl Lua {
                         _ => (0, 0),
                     };
                     if let Err(limit) = vm.charge_fuel(price) {
-                        return to_error(&mut Some(vm), limit);
+                        return to_error(Some(vm), limit);
                     }
                     crate::work::visit(crate::work::Work::Bytes, bytes);
                 }
-                to_error(&mut Some(vm), error)
+                to_error(Some(vm), error)
             })
         };
         let spent = budget.saturating_sub(vm.heap.fuel.left);
@@ -250,16 +267,7 @@ impl Lua {
     ) -> (Result<Vec<Value>, Error>, u64) {
         self.run_with_budget(budget, limit, charge_tick, |vm| {
             let slot = vm.stack.len();
-            vm.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-            vm.validate(function)?;
-            for &value in args {
-                vm.validate(value)?;
-            }
-            vm.push(SlotVal::from_validated(function))?;
-            for &arg in args {
-                vm.push(SlotVal::from_validated(arg))?;
-            }
-            let count = vm.call_value(slot, args.len())?;
+            let count = vm.invoke_host_args(slot, function, args)?;
             if vm.heap.memory > vm.heap.cap {
                 vm.gc_point()?;
             }
@@ -273,12 +281,7 @@ impl Lua {
 
     /// Calls a function with arguments under the call's and the tick's fuel; its results.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
-        let budget = self.vm.limits.fuel_per_call.min(self.vm.tick_fuel);
-        let limit = if self.vm.limits.fuel_per_call <= self.vm.tick_fuel {
-            Limit::FuelPerCall
-        } else {
-            Limit::FuelPerTick
-        };
+        let (budget, limit) = self.prepare_call_fuel();
         self.call_with_budget(function, args, budget, limit, true).0
     }
 
@@ -301,28 +304,19 @@ impl Lua {
 
     /// Keeps a value alive across calls until [`unpin`](Self::unpin).
     pub fn pin(&mut self, value: Value) -> Result<(), Error> {
-        self.ensure_active()?;
         // Setup, like `load`, is outside script execution; a result can be rooted after the call spent its fuel.
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.pin(value))
-            .map_err(|e| to_error(&mut Some(vm), e))
+        self.host_op(|vm| vm.pin(value))
     }
 
     /// Releases one matching pin; false if it was not pinned. Root storage and scans are bounded.
     pub fn unpin(&mut self, value: Value) -> Result<bool, Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.unpin(value))
-            .map_err(|e| to_error(&mut Some(vm), e))
+        self.host_op(|vm| vm.unpin(value))
     }
 
     /// A string value created during trusted host setup, outside script fuel accounting.
     /// Memory and string-length limits still apply; callbacks use `Vm::new_string` under their active budget.
     pub fn string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.new_string(bytes))
-            .map_err(|e| to_error(&mut Some(vm), e))
+        self.host_op(|vm| vm.new_string(bytes))
     }
 
     /// A string value's bytes.
@@ -339,29 +333,21 @@ impl Lua {
 
     /// `globals[name]`, without metamethods.
     pub fn global(&mut self, name: &str) -> Result<Value, Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.get_field(vm.globals, name).map(|v| vm.to_value(v)))
-            .map_err(|e| to_error(&mut Some(vm), e))
+        self.host_op(|vm| vm.get_field(vm.globals, name).map(|v| vm.to_value(v)))
     }
 
     /// `globals[name] = value`, without metamethods.
     pub fn set_global(&mut self, name: &str, value: Value) -> Result<(), Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| {
-            vm.validate(value)
-                .and_then(|()| vm.set_field(vm.globals, name, SlotVal::from_validated(value)))
+        self.host_op(|vm| {
+            vm.validate(value)?;
+            vm.set_field(vm.globals, name, SlotVal::from_validated(value))
         })
-        .map_err(|e| to_error(&mut Some(vm), e))
     }
 
     /// Sets a Lua function's environment table behind the collector's write barrier.
     /// Rejects stale/foreign handles, non-function values, and native functions.
     pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| {
+        self.host_op(|vm| {
             vm.validate(function)?;
             vm.validate(Value::Table(env))?;
             let Value::Function(id) = function else {
@@ -372,7 +358,6 @@ impl Lua {
             }
             Ok(())
         })
-        .map_err(|e| to_error(&mut Some(vm), e))
     }
 
     /// A Lua function's environment table, or `None` for native functions, non-function values,
@@ -393,17 +378,15 @@ impl Lua {
 
     /// A function value calling the host.
     pub fn function(&mut self, name: &'static str, f: HostFunction) -> Result<Value, Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
         let function = Function::Native {
             function: NativeFn::Host(f),
             upvalues: Box::new([]),
             name,
         };
-        let id = vm
-            .unmetered(|vm| vm.heap.new_function(function))
-            .map_err(|e| to_error(&mut Some(vm), e))?;
-        Ok(vm.to_value(SlotVal::Function(id)))
+        self.host_op(|vm| {
+            let id = vm.heap.new_function(function)?;
+            Ok(vm.to_value(SlotVal::Function(id)))
+        })
     }
 
     /// A userdata value carrying host data, with a metatable (its methods and operators) or none.
@@ -412,21 +395,11 @@ impl Lua {
         data: Box<dyn std::any::Any>,
         metatable: Option<TableId>,
     ) -> Result<Value, Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        let id = vm
-            .unmetered(|vm| {
-                let meta_local = match metatable {
-                    Some(meta) => {
-                        vm.validate(Value::Table(meta))?;
-                        Some(meta.0.to_local())
-                    }
-                    None => None,
-                };
-                vm.heap.new_userdata(data, meta_local)
-            })
-            .map_err(|e| to_error(&mut Some(vm), e))?;
-        Ok(vm.to_value(SlotVal::Userdata(id)))
+        self.host_op(|vm| {
+            let meta_local = vm.validate_opt_table(metatable)?;
+            let id = vm.heap.new_userdata(data, meta_local)?;
+            Ok(vm.to_value(SlotVal::Userdata(id)))
+        })
     }
 
     /// The host data of a userdata value, if it is one of type `T`.
@@ -453,10 +426,7 @@ impl Lua {
     /// start at) calls it once after its setup: otherwise the first metered call starts the collection and pays for
     /// tracing the whole heap. It fails only when what is alive is over the memory cap.
     pub fn collect(&mut self) -> Result<(), Error> {
-        self.ensure_active()?;
-        let vm = &mut self.vm;
-        vm.unmetered(|vm| vm.unwind_scope(|vm| vm.collect()))
-            .map_err(|e| to_error(&mut Some(vm), e))
+        self.host_op(|vm| vm.unwind_scope(|vm| vm.collect()))
     }
 
     /// A test mode of the collector: collect far more often than needed, so that a value the collector fails to see
@@ -492,16 +462,8 @@ impl Lua {
     }
 }
 
-fn line_of(message: &str) -> u32 {
-    message
-        .split(':')
-        .nth(1)
-        .and_then(|l| l.parse().ok())
-        .unwrap_or(0)
-}
-
 /// The host's view of an error: the message as text.
-fn to_error(vm: &mut Option<&mut Vm>, error: LuaError) -> Error {
+fn to_error(vm: Option<&Vm>, error: LuaError) -> Error {
     match error {
         LuaError::Limit(limit) => Error::Limit(limit),
         LuaError::Runtime(thrown) => {
@@ -510,10 +472,7 @@ fn to_error(vm: &mut Option<&mut Vm>, error: LuaError) -> Error {
             } = *thrown;
             let message = match (vm, value) {
                 (Some(vm), Value::String(s)) => text(vm, s.0.to_local()),
-                (Some(vm), Value::Number(n)) => {
-                    let _ = vm;
-                    crate::number::format(n)
-                }
+                (Some(_), Value::Number(n)) => crate::number::format(n),
                 (_, Value::Nil) => "nil".to_owned(),
                 (_, other) => format!("(error object is a {} value)", other.type_name()),
             };

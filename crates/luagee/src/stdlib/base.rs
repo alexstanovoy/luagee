@@ -467,10 +467,11 @@ pub(crate) fn compile(
     name: LocalHandle,
     chunk: &str,
     prepaid: u64,
-) -> Result<Result<SlotVal, String>, LuaError> {
+) -> Result<Result<SlotVal, (u32, String)>, LuaError> {
     if source.first() == Some(&0x1b) {
-        return Ok(Err(format!(
-            "{chunk}: cannot load bytecode: only source text is accepted"
+        return Ok(Err((
+            0,
+            format!("{chunk}: cannot load bytecode: only source text is accepted"),
         )));
     }
     if source.len() > vm.limits.module_size {
@@ -523,10 +524,10 @@ pub(crate) fn chunk_id(name: &[u8]) -> String {
     }
 }
 
-fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, String>) -> Result<usize, LuaError> {
+fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, (u32, String)>) -> Result<usize, LuaError> {
     match compiled {
         Ok(function) => vm.results_slots(&[function]),
-        Err(message) => {
+        Err((_, message)) => {
             let message = vm.new_string_slot(message.as_bytes())?;
             vm.results_slots(&[SlotVal::Nil, message])
         }
@@ -644,7 +645,7 @@ fn run_module(
     let source_name = vm.heap.intern(chunk.as_bytes())?;
     let function = match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
         Ok(function) => function,
-        Err(message) => {
+        Err((_, message)) => {
             return Err(vm.error(format!(
                 "error loading module '{}':\n\t{message}",
                 crate::shown(name)

@@ -151,7 +151,7 @@ impl Vm {
     }
 
     fn call_error(&mut self, value: SlotVal) -> LuaError {
-        self.error(format!("attempt to call a {} value", Self::type_of(value)))
+        self.error(format!("attempt to call a {} value", value.type_name()))
     }
 
     /// Calls a native function at `slot` with `count` arguments; moves its results to `slot`.
@@ -338,13 +338,9 @@ impl Vm {
             "the boundary is the innermost"
         );
         loop {
-            if self.retired {
-                return Err(self.error(crate::error::RETIRED_MESSAGE));
-            }
+            self.check_active()?;
             let result = self.run();
-            if self.retired {
-                return Err(self.error(crate::error::RETIRED_MESSAGE));
-            }
+            self.check_active()?;
             match result {
                 Err(LuaError::Runtime(thrown)) => self.catch(boundary, thrown)?,
                 other => return other,
@@ -408,17 +404,13 @@ impl Vm {
         let depth = self.frames.len();
         let native_depth = self.native_depth;
         let stack = self.stack.len();
-        if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
-        }
+        self.check_active()?;
         let mut vm = self.root_guard();
         if !handler.is_nil() {
             vm.push_root(handler)?;
         }
         let result = f(&mut vm);
-        if vm.retired {
-            return Err(vm.error(crate::error::RETIRED_MESSAGE));
-        }
+        vm.check_active()?;
         match result {
             Ok(value) => Ok(Ok(value)),
             Err(LuaError::Runtime(thrown)) => {
@@ -438,13 +430,7 @@ impl Vm {
         self.push(SlotVal::Boolean(false))?;
         self.push(value)?;
         self.place_results(slot, 2, slot, want)?;
-        if let Some(caller) = self.frames.last() {
-            let top = caller.base + usize::from(caller.registers);
-            if self.stack.len() < top {
-                self.set_stack(top)?;
-            }
-        }
-        Ok(())
+        self.restore_frame_top()
     }
 
     /// Whether a native is `pcall` (Some(false)) or `xpcall` (Some(true)).
@@ -484,14 +470,9 @@ impl Vm {
         } else {
             SlotVal::Nil
         };
-        // Keep `handler` rooted across `callable`, `push_frame`, and `call_native` so GC cannot sweep it.
-        let mut vm = self.root_guard();
-        if !handler.is_nil() {
-            vm.push_root(handler)?;
-        }
         let count = count + 1 - needed;
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
-        match vm.protect_with(handler, |vm| {
+        match self.protect_with(handler, |vm| {
             let (function, count) = vm.callable(slot + 1, count - 1)?;
             if matches!(vm.heap.functions.get(function), Function::Lua { .. }) {
                 vm.push_frame(function, slot + 1, count, inner_want, false)?;
@@ -503,10 +484,10 @@ impl Vm {
                 .map(Some)
         })? {
             Ok(None) => return Ok(Protected::Frame),
-            Ok(Some(_)) if vm.yielding => {
-                vm.yielding = false;
-                let current = vm.current;
-                let thread = vm.threads.get_mut(current);
+            Ok(Some(_)) if self.yielding => {
+                self.yielding = false;
+                let current = self.current;
+                let thread = self.threads.get_mut(current);
                 thread.pending = Some(Pending {
                     values: slot + 1,
                     slot,
@@ -516,10 +497,10 @@ impl Vm {
                 return Ok(Protected::Yielded);
             }
             Ok(Some(produced)) => {
-                vm.stack[slot] = SlotVal::Boolean(true);
-                vm.place_results(slot, produced + 1, slot, want)?;
+                self.stack[slot] = SlotVal::Boolean(true);
+                self.place_results(slot, produced + 1, slot, want)?;
             }
-            Err(value) => vm.finish_protected(slot, value, want)?,
+            Err(value) => self.finish_protected(slot, value, want)?,
         }
         Ok(Protected::Done)
     }

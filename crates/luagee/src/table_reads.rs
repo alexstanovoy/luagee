@@ -22,7 +22,7 @@ impl Vm {
         tables: &[TableId],
         observer: Option<MissingReadObserver>,
     ) -> Result<(), LuaError> {
-        self.validate(Value::Nil)?;
+        self.check_active()?;
         if tables.len() > MAX_OBSERVED_TABLES {
             return Err(self.error("too many observed tables"));
         }

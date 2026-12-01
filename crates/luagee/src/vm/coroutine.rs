@@ -1,6 +1,6 @@
 //! Coroutine lifecycle: creation, thread state switching, resume/yield, and dead stack reclamation.
 
-use crate::heap::{Function, Phase};
+use crate::heap::{Function, Phase, alloc_in_arena};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
 use super::{CallSite, Exec, LuaError, THREAD_BYTES, ThreadState, ThreadStatus, Vm};
@@ -8,29 +8,20 @@ use super::{CallSite, Exec, LuaError, THREAD_BYTES, ThreadState, ThreadStatus, V
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
         let ceiling = self.heap.ceiling();
-        let before = self.heap.memory;
-        self.threads.reserve(
+        let id = alloc_in_arena(
+            &mut self.threads,
             &mut self.heap.memory,
             ceiling,
-            THREAD_BYTES,
-            THREAD_BYTES,
             &mut self.heap.fuel,
+            (self.heap.phase, &mut self.heap.swept_delta),
+            (THREAD_BYTES, THREAD_BYTES, THREAD_BYTES),
+            || {
+                let mut thread = ThreadState::new();
+                thread.stack.push(function);
+                thread
+            },
         )?;
-        let charged = self.heap.memory - before;
-        let mut thread = ThreadState::new();
-        thread.stack.push(function);
         self.heap.barrier(function);
-        let id = self.threads.insert(thread);
-        if self.heap.phase == Phase::Sweeping {
-            if self.threads.is_sweep_done() {
-                self.heap.swept_delta = self
-                    .heap
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(THREAD_BYTES));
-            } else if (id.index() as usize) < self.threads.swept_cursor() {
-                self.heap.swept_delta = self.heap.swept_delta.saturating_add(THREAD_BYTES);
-            }
-        }
         Ok(id)
     }
 
@@ -96,61 +87,63 @@ impl Vm {
         from: LocalHandle,
         outcome: Result<Exec, LuaError>,
     ) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
-        let (results, status) = match outcome {
+        let copy_values = |vm: &mut Self, range: std::ops::Range<usize>, release: bool| {
+            let bytes = range
+                .len()
+                .checked_mul(SLOT_BYTES)
+                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+            vm.heap.add_transient(bytes)?;
+            let values = vm.stack[range.clone()].to_vec();
+            if release {
+                vm.release_dead_stack();
+            } else {
+                vm.stack.truncate(range.start);
+            }
+            vm.heap.release_transient(bytes);
+            Ok(values)
+        };
+        let (result, status) = match outcome {
             Ok(Exec::Yielded) => {
-                let pending = self
+                let start = self
                     .threads
                     .get(co)
                     .pending
-                    .expect("a yield leaves its values");
-                let count = self.stack.len().saturating_sub(pending.values);
-                let bytes = count.checked_mul(SLOT_BYTES);
-                if bytes.is_none_or(|b| self.heap.add_transient(b).is_err()) {
-                    self.release_dead_stack();
-                    self.threads.get_mut(co).status = ThreadStatus::Dead;
-                    self.switch(from);
-                    self.threads.get_mut(from).status = ThreadStatus::Running;
-                    return Err(LuaError::Limit(crate::Limit::Memory));
+                    .expect("a yield leaves its values")
+                    .values;
+                match copy_values(self, start..self.stack.len(), false) {
+                    Ok(values) => (Ok(Ok(values)), ThreadStatus::Suspended),
+                    Err(limit) => {
+                        self.release_dead_stack();
+                        (Err(limit), ThreadStatus::Dead)
+                    }
                 }
-                let values = self.stack[pending.values..].to_vec();
-                self.stack.truncate(pending.values);
-                self.heap.release_transient(bytes.expect("checked"));
-                (Ok(values), ThreadStatus::Suspended)
             }
             Ok(Exec::Returned) => {
                 let end = self.top.min(self.stack.len());
-                let bytes = end.checked_mul(SLOT_BYTES);
-                if bytes.is_none_or(|b| self.heap.add_transient(b).is_err()) {
-                    self.release_dead_stack();
-                    self.threads.get_mut(co).status = ThreadStatus::Dead;
-                    self.switch(from);
-                    self.threads.get_mut(from).status = ThreadStatus::Running;
-                    return Err(LuaError::Limit(crate::Limit::Memory));
+                match copy_values(self, 0..end, true) {
+                    Ok(values) => (Ok(Ok(values)), ThreadStatus::Dead),
+                    Err(limit) => {
+                        self.release_dead_stack();
+                        (Err(limit), ThreadStatus::Dead)
+                    }
                 }
-                let values = self.stack[..end].to_vec();
-                self.release_dead_stack();
-                self.heap.release_transient(bytes.expect("checked"));
-                (Ok(values), ThreadStatus::Dead)
             }
             Err(LuaError::Runtime(thrown)) => {
                 self.release_dead_stack();
                 (
-                    Err(SlotVal::from_validated(thrown.value)),
+                    Ok(Err(SlotVal::from_validated(thrown.value))),
                     ThreadStatus::Dead,
                 )
             }
             Err(limit @ LuaError::Limit(_)) => {
                 self.release_dead_stack();
-                self.threads.get_mut(co).status = ThreadStatus::Dead;
-                self.switch(from);
-                self.threads.get_mut(from).status = ThreadStatus::Running;
-                return Err(limit);
+                (Err(limit), ThreadStatus::Dead)
             }
         };
         self.threads.get_mut(co).status = status;
         self.switch(from);
         self.threads.get_mut(from).status = ThreadStatus::Running;
-        Ok(results)
+        result
     }
 
     /// Releases a dead coroutine's stack and frame `Vec` capacities and refunds their charged bytes.
@@ -161,10 +154,7 @@ impl Vm {
         self.top = 0;
         self.threads.get_mut(self.current).pending = None;
         self.heap.memory = self.heap.memory.saturating_sub(released);
-        if self.heap.phase == Phase::Sweeping
-            && (self.threads.is_sweep_done()
-                || (self.current.index() as usize) < self.threads.swept_cursor())
-        {
+        if self.is_current_thread_swept() {
             let from_delta = released.min(self.heap.swept_delta);
             self.heap.swept_delta -= from_delta;
             self.gc_kept = self.gc_kept.saturating_sub(released - from_delta);
@@ -235,11 +225,7 @@ impl Vm {
                 pending.slot,
                 pending.want,
             )?;
-            let frame = self.frames.last().expect("a suspended frame");
-            let frame_top = frame.base + usize::from(frame.registers);
-            if self.stack.len() < frame_top {
-                self.set_stack(frame_top)?;
-            }
+            self.restore_frame_top()?;
         }
         Ok(None)
     }

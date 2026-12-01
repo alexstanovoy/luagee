@@ -534,6 +534,17 @@ pub(crate) enum Function {
     },
 }
 
+impl Function {
+    /// The counted bytes of a function object.
+    pub(crate) fn bytes(&self) -> usize {
+        FUNCTION_SIZE
+            + match self {
+                Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
+                Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
+            }
+    }
+}
+
 /// A userdata object.
 pub(crate) struct Userdata {
     pub(crate) bytes: usize,
@@ -705,6 +716,54 @@ const _: () = {
     assert!(std::mem::size_of::<Slot<Table>>() <= TABLE_SIZE);
 };
 
+/// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has
+/// already passed the slot. `reserve_bytes` is charged upfront (including any side-index growth); `object_bytes` is
+/// the slot's own size.
+pub(crate) fn alloc_in_arena<T>(
+    arena: &mut Arena<T>,
+    memory: &mut usize,
+    ceiling: usize,
+    fuel: &mut Fuel,
+    (phase, swept_delta): (Phase, &mut usize),
+    (reserve_bytes, object_bytes, slot_bytes): (usize, usize, usize),
+    build: impl FnOnce() -> T,
+) -> Result<LocalHandle, LuaError> {
+    let before = *memory;
+    arena.reserve(memory, ceiling, reserve_bytes, slot_bytes, fuel)?;
+    let charged = *memory - before;
+    let id = arena.insert(build());
+    if phase == Phase::Sweeping {
+        if arena.is_sweep_done() {
+            *swept_delta = swept_delta.saturating_add(charged.saturating_sub(slot_bytes));
+        } else if (id.index() as usize) < arena.swept_cursor() {
+            *swept_delta = swept_delta.saturating_add(object_bytes);
+        }
+    }
+    Ok(id)
+}
+
+/// Moves the string index to `size` entries (a power of two, more than twice the strings), from its own entries.
+fn rehash_intern_table(intern: &mut Vec<u64>, interned: usize, size: usize) {
+    assert!(size.is_power_of_two(), "the string index is a power of two");
+    assert!(
+        size > interned * 2,
+        "the string index stays at most half full"
+    );
+    assert!(
+        size as u64 <= 1 << 32,
+        "the string index is addressed by 32 bits of hash"
+    );
+    let old = std::mem::replace(intern, vec![0; size]);
+    let mask = size - 1;
+    for entry in old.into_iter().filter(|&entry| entry != 0) {
+        let mut slot = (entry >> 32) as usize & mask;
+        while intern[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        intern[slot] = entry;
+    }
+}
+
 impl Heap {
     pub(crate) fn new(cap: usize, hash_key: [u64; 2], owner: u64) -> Heap {
         Heap {
@@ -853,33 +912,25 @@ impl Heap {
             .checked_add(bytes.len())
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.strings.reserve(
+        let interned = self.interned;
+        let id = alloc_in_arena(
+            &mut self.strings,
             &mut self.memory,
             ceiling,
-            object,
-            STRING_OVERHEAD,
             &mut self.fuel,
+            (self.phase, &mut self.swept_delta),
+            (object, STRING_OVERHEAD + bytes.len(), STRING_OVERHEAD),
+            || {
+                if grow {
+                    let next = self.intern.len() * 2;
+                    rehash_intern_table(&mut self.intern, interned, next);
+                }
+                LuaString {
+                    bytes: bytes.into(),
+                    hash,
+                }
+            },
         )?;
-        let charged = self.memory - before;
-        if grow {
-            self.rehash_intern(self.intern.len() * 2);
-        }
-        let id = self.strings.insert(LuaString {
-            bytes: bytes.into(),
-            hash,
-        });
-        if self.phase == Phase::Sweeping {
-            if self.strings.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(STRING_OVERHEAD));
-            } else if (id.index() as usize) < self.strings.swept_cursor() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(STRING_OVERHEAD + bytes.len());
-            }
-        }
         let mask = self.intern.len() - 1;
         let mut slot = home(hash) & mask;
         while self.intern[slot] != 0 {
@@ -888,28 +939,6 @@ impl Heap {
         self.intern[slot] = ((hash & 0xffff_ffff) << 32) | u64::from(id.index() + 1);
         self.interned += 1;
         Ok(id)
-    }
-
-    /// Moves the string index to `size` entries (a power of two, more than twice the strings), from its own entries.
-    fn rehash_intern(&mut self, size: usize) {
-        assert!(size.is_power_of_two(), "the string index is a power of two");
-        assert!(
-            size > self.interned * 2,
-            "the string index stays at most half full"
-        );
-        assert!(
-            size as u64 <= 1 << 32,
-            "the string index is addressed by 32 bits of hash"
-        );
-        let old = std::mem::replace(&mut self.intern, vec![0; size]);
-        let mask = size - 1;
-        for entry in old.into_iter().filter(|&entry| entry != 0) {
-            let mut slot = (entry >> 32) as usize & mask;
-            while self.intern[slot] != 0 {
-                slot = (slot + 1) & mask;
-            }
-            self.intern[slot] = entry;
-        }
     }
 
     /// Takes a freed string out of the index, moving later entries of its run back into the gap (so that no lookup
@@ -963,7 +992,8 @@ impl Heap {
 
     /// Shrinks the string index after a sweep left it mostly empty (`shrinkable_intern`).
     pub(crate) fn shrink_intern(&mut self) {
-        self.rehash_intern(self.shrunk_intern_size());
+        let size = self.shrunk_intern_size();
+        rehash_intern_table(&mut self.intern, self.interned, size);
     }
 
     /// Whether the string index is mostly empty enough to shrink.
@@ -1011,38 +1041,28 @@ impl Heap {
         let bytes =
             Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.tables
-            .reserve(&mut self.memory, ceiling, bytes, TABLE_SIZE, &mut self.fuel)?;
-        let charged = self.memory - before;
-        let table = Table::with_capacity(array, hash);
-        // `Vec::with_capacity` reserves exactly what it is asked for: the table holds what was counted.
-        debug_assert_eq!(
-            table.bytes(),
-            bytes,
-            "a new table holds the storage planned for it"
-        );
-        let id = self.tables.insert(table);
-        if self.phase == Phase::Sweeping {
-            if self.tables.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(TABLE_SIZE));
-            } else if (id.index() as usize) < self.tables.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(bytes);
-            }
-        }
-        Ok(id)
+        alloc_in_arena(
+            &mut self.tables,
+            &mut self.memory,
+            ceiling,
+            &mut self.fuel,
+            (self.phase, &mut self.swept_delta),
+            (bytes, bytes, TABLE_SIZE),
+            || {
+                let table = Table::with_capacity(array, hash);
+                debug_assert_eq!(
+                    table.bytes(),
+                    bytes,
+                    "a new table holds the storage planned for it"
+                );
+                table
+            },
+        )
     }
 
     pub(crate) fn new_function(&mut self, function: Function) -> Result<LocalHandle, LuaError> {
-        let size = FUNCTION_SIZE
-            + match &function {
-                Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
-                Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
-            };
-        let charged = self.reserve_function(size)?;
-        Ok(self.insert_function(function, size, charged))
+        let size = function.bytes();
+        self.alloc_function(size, || function)
     }
 
     /// A Lua function of `upvalue_count` upvalues, which `build` makes only once the memory for it is counted and the
@@ -1053,75 +1073,61 @@ impl Heap {
         build: impl FnOnce() -> Function,
     ) -> Result<LocalHandle, LuaError> {
         let size = FUNCTION_SIZE + upvalue_count * LOCAL_HANDLE_BYTES;
-        let charged = self.reserve_function(size)?;
-        let function = build();
-        assert!(
-            matches!(&function, Function::Lua { upvalues, .. } if upvalues.len() == upvalue_count),
-            "the function built has the upvalues it was reserved for"
-        );
-        Ok(self.insert_function(function, size, charged))
+        self.alloc_function(size, || {
+            let function = build();
+            assert!(
+                matches!(&function, Function::Lua { upvalues, .. } if upvalues.len() == upvalue_count),
+                "the function built has the upvalues it was reserved for"
+            );
+            function
+        })
     }
 
-    fn reserve_function(&mut self, size: usize) -> Result<usize, LuaError> {
+    fn alloc_function(
+        &mut self,
+        size: usize,
+        build: impl FnOnce() -> Function,
+    ) -> Result<LocalHandle, LuaError> {
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.functions.reserve(
+        let phase = self.phase;
+        let id = alloc_in_arena(
+            &mut self.functions,
             &mut self.memory,
             ceiling,
-            size,
-            FUNCTION_SIZE,
             &mut self.fuel,
-        )?;
-        Ok(self.memory - before)
-    }
-
-    fn insert_function(&mut self, function: Function, size: usize, charged: usize) -> LocalHandle {
-        // Born marked during a collection, so what it refers to is grayed here: nothing else would trace it.
-        if self.phase == Phase::Marking {
-            match &function {
-                Function::Lua { upvalues, env, .. } => {
-                    self.gray.extend(upvalues.iter().map(|c| SlotVal::Cell(*c)));
-                    self.gray.push(SlotVal::Table(*env));
+            (phase, &mut self.swept_delta),
+            (size, size, FUNCTION_SIZE),
+            || {
+                let function = build();
+                // Born marked during a collection, so what it refers to is grayed here: nothing else would trace it.
+                if phase == Phase::Marking {
+                    match &function {
+                        Function::Lua { upvalues, env, .. } => {
+                            self.gray.extend(upvalues.iter().map(|c| SlotVal::Cell(*c)));
+                            self.gray.push(SlotVal::Table(*env));
+                        }
+                        Function::Native { upvalues, .. } => self.gray.extend_from_slice(upvalues),
+                    }
                 }
-                Function::Native { upvalues, .. } => self.gray.extend_from_slice(upvalues),
-            }
-            self.count_gray();
-        }
-        let id = self.functions.insert(function);
-        if self.phase == Phase::Sweeping {
-            if self.functions.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(FUNCTION_SIZE));
-            } else if (id.index() as usize) < self.functions.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(size);
-            }
-        }
-        id
+                function
+            },
+        )?;
+        self.count_gray();
+        Ok(id)
     }
 
     pub(crate) fn new_cell(&mut self, value: SlotVal) -> Result<LocalHandle, LuaError> {
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.cells.reserve(
+        let id = alloc_in_arena(
+            &mut self.cells,
             &mut self.memory,
             ceiling,
-            CELL_SIZE,
-            CELL_SIZE,
             &mut self.fuel,
+            (self.phase, &mut self.swept_delta),
+            (CELL_SIZE, CELL_SIZE, CELL_SIZE),
+            || value,
         )?;
-        let charged = self.memory - before;
         self.barrier(value);
-        let id = self.cells.insert(value);
-        if self.phase == Phase::Sweeping {
-            if self.cells.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(CELL_SIZE));
-            } else if (id.index() as usize) < self.cells.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(CELL_SIZE);
-            }
-        }
         Ok(id)
     }
 
@@ -1144,31 +1150,21 @@ impl Heap {
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.userdata.reserve(
+        let id = alloc_in_arena(
+            &mut self.userdata,
             &mut self.memory,
             ceiling,
-            size,
-            USERDATA_SIZE,
             &mut self.fuel,
+            (self.phase, &mut self.swept_delta),
+            (size, size, USERDATA_SIZE),
+            || Userdata {
+                data,
+                metatable,
+                bytes,
+            },
         )?;
-        let charged = self.memory - before;
         if let Some(mt) = metatable {
             self.barrier(SlotVal::Table(mt));
-        }
-        let id = self.userdata.insert(Userdata {
-            data,
-            metatable,
-            bytes,
-        });
-        if self.phase == Phase::Sweeping {
-            if self.userdata.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(USERDATA_SIZE));
-            } else if (id.index() as usize) < self.userdata.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(size);
-            }
         }
         Ok(id)
     }
@@ -1197,19 +1193,20 @@ impl Heap {
     #[inline]
     pub(crate) fn raw_get(&self, t: LocalHandle, key: SlotVal) -> SlotVal {
         let table = self.tables.get(t);
-        match key {
+        let hash = match key {
             SlotVal::Number(n) => {
                 if let Some(idx) = crate::number::to_array_index(n) {
                     if let Some(&value) = table.array().get(idx) {
                         return value;
                     }
                 }
-                table.get(key, self.hasher.number(n))
+                self.hasher.number(n)
             }
-            SlotVal::String(s) => table.get_string_with_slot(key, self.strings.get(s).hash).0,
-            SlotVal::Nil => SlotVal::Nil,
-            _ => table.get(key, self.key_hash(key)),
-        }
+            SlotVal::String(s) => self.strings.get(s).hash,
+            SlotVal::Nil => return SlotVal::Nil,
+            _ => self.key_hash(key),
+        };
+        table.get_string_with_slot(key, hash).0
     }
 
     /// Clears only an existing entry for failed-operation cleanup, with no allocation or structural changes.

@@ -12,9 +12,41 @@ use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
 use crate::proto::Proto;
 use crate::table::Table;
-use crate::value::{LOCAL_HANDLE_BYTES, SLOT_BYTES, SlotVal};
+use crate::value::{SLOT_BYTES, SlotVal};
 
 use super::{FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm};
+
+macro_rules! match_arena {
+    ($vm:expr, $arena:ident => $body:expr, done => $done:expr) => {
+        match $vm.gc_arena {
+            SweepArena::Strings => {
+                let $arena = &mut $vm.heap.strings;
+                $body
+            }
+            SweepArena::Tables => {
+                let $arena = &mut $vm.heap.tables;
+                $body
+            }
+            SweepArena::Functions => {
+                let $arena = &mut $vm.heap.functions;
+                $body
+            }
+            SweepArena::Cells => {
+                let $arena = &mut $vm.heap.cells;
+                $body
+            }
+            SweepArena::Userdata => {
+                let $arena = &mut $vm.heap.userdata;
+                $body
+            }
+            SweepArena::Threads => {
+                let $arena = &mut $vm.threads;
+                $body
+            }
+            SweepArena::Done => $done,
+        }
+    };
+}
 
 /// The arena a sweep is in, in the order the sweep walks them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,15 +82,6 @@ pub(super) const GC_STEP: usize = 256;
 
 /// The smallest collection threshold.
 pub(super) const MIN_THRESHOLD: usize = 1 << 20;
-
-/// The counted bytes of a function object.
-fn function_bytes(function: &Function) -> usize {
-    crate::heap::FUNCTION_SIZE
-        + match function {
-            Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
-            Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
-        }
-}
 
 impl Vm {
     /// `collectgarbage("collect")`: a whole collection at the next instruction.
@@ -136,28 +159,7 @@ impl Vm {
     /// suspended coroutine is not a root; it is reached through whatever holds it. Looking at the roots is work in
     /// their number, nil registers too: paid first, and only what can hold other values is grayed.
     fn push_roots(&mut self) -> Result<(), LuaError> {
-        let names = &self.names;
-        let fixed = [
-            names.index,
-            names.newindex,
-            names.call,
-            names.add,
-            names.sub,
-            names.mul,
-            names.div,
-            names.modulo,
-            names.pow,
-            names.unm,
-            names.concat,
-            names.len,
-            names.eq,
-            names.lt,
-            names.le,
-            names.tostring,
-            names.metatable,
-            names.name,
-        ]
-        .map(SlotVal::String);
+        let fixed = self.names.all().map(SlotVal::String);
         let registry = [
             Some(SlotVal::Table(self.globals)),
             Some(SlotVal::Table(self.loaded)),
@@ -390,16 +392,7 @@ impl Vm {
             if walked >= budget {
                 return Ok(());
             }
-            let heap = &self.heap;
-            let unswept = match self.gc_arena {
-                SweepArena::Strings => heap.strings.unswept(),
-                SweepArena::Tables => heap.tables.unswept(),
-                SweepArena::Functions => heap.functions.unswept(),
-                SweepArena::Cells => heap.cells.unswept(),
-                SweepArena::Userdata => heap.userdata.unswept(),
-                SweepArena::Threads => self.threads.unswept(),
-                SweepArena::Done => 0,
-            };
+            let unswept = match_arena!(self, a => a.unswept(), done => 0);
             let step = (budget - walked)
                 .min(unswept)
                 .min(self.payable_work(walked));
@@ -411,7 +404,7 @@ impl Vm {
             let (kept, slots) = match self.gc_arena {
                 SweepArena::Strings => heap.sweep_strings(step),
                 SweepArena::Tables => heap.tables.sweep(step, Table::bytes, |_, _| ()),
-                SweepArena::Functions => heap.functions.sweep(step, function_bytes, |_, _| ()),
+                SweepArena::Functions => heap.functions.sweep(step, Function::bytes, |_, _| ()),
                 SweepArena::Cells => heap
                     .cells
                     .sweep(step, |_| crate::heap::CELL_SIZE, |_, _| ()),
@@ -466,20 +459,7 @@ impl Vm {
         if !self.gc_shrink {
             return;
         }
-        let work = match self.gc_arena {
-            SweepArena::Strings if self.heap.strings.is_swept() => self.heap.strings.shrinkable(),
-            SweepArena::Tables if self.heap.tables.is_swept() => self.heap.tables.shrinkable(),
-            SweepArena::Functions if self.heap.functions.is_swept() => {
-                self.heap.functions.shrinkable()
-            }
-            SweepArena::Cells if self.heap.cells.is_swept() => self.heap.cells.shrinkable(),
-            SweepArena::Userdata if self.heap.userdata.is_swept() => {
-                self.heap.userdata.shrinkable()
-            }
-            SweepArena::Threads if self.threads.is_swept() => self.threads.shrinkable(),
-            _ => None,
-        };
-        let Some(work) = work else {
+        let Some(work) = match_arena!(self, a => a.shrinkable(), done => None) else {
             return;
         };
         if work > self.payable_work(*walked) {
@@ -487,22 +467,17 @@ impl Vm {
         }
         self.pay_work(walked, work);
         crate::work::visit(crate::work::Work::Collector, work);
-        match self.gc_arena {
-            SweepArena::Strings => self.heap.strings.shrink(),
-            SweepArena::Tables => self.heap.tables.shrink(),
-            SweepArena::Functions => self.heap.functions.shrink(),
-            SweepArena::Cells => self.heap.cells.shrink(),
-            SweepArena::Userdata => self.heap.userdata.shrink(),
-            SweepArena::Threads => self.threads.shrink(),
-            SweepArena::Done => {}
-        }
+        match_arena!(self, a => a.shrink(), done => {});
     }
 
     /// When the arena being swept is done: counts its storage (and what goes with it), ends its sweep and returns
     /// true; false while it has slots left. Shrinking the string index or arena walks it: done, paid before as part of
     /// the run `walked` counts, when the fuel left pays for it, else left for another collection.
     fn gc_arena_swept(&mut self, walked: &mut usize) -> bool {
-        if self.gc_arena == SweepArena::Strings && self.heap.strings.is_swept() {
+        if !match_arena!(self, a => a.is_swept(), done => false) {
+            return false;
+        }
+        if self.gc_arena == SweepArena::Strings {
             let size = self.heap.intern_size();
             if self.heap.shrinkable_intern() && size <= self.payable_work(*walked) {
                 self.pay_work(walked, size);
@@ -513,30 +488,22 @@ impl Vm {
         self.shrink_swept_arena(walked);
         let heap = &mut self.heap;
         let storage = match self.gc_arena {
-            SweepArena::Strings if heap.strings.is_swept() => {
+            SweepArena::Strings => {
                 heap.strings.end_sweep(crate::heap::STRING_OVERHEAD)
                     + heap.intern_size() * crate::heap::INTERN_ENTRY
             }
-            SweepArena::Tables if heap.tables.is_swept() => {
-                heap.tables.end_sweep(crate::heap::TABLE_SIZE)
-            }
-            SweepArena::Functions if heap.functions.is_swept() => {
-                heap.functions.end_sweep(crate::heap::FUNCTION_SIZE)
-            }
-            SweepArena::Cells if heap.cells.is_swept() => {
-                heap.cells.end_sweep(crate::heap::CELL_SIZE)
-            }
-            SweepArena::Userdata if heap.userdata.is_swept() => {
-                heap.userdata.end_sweep(crate::heap::USERDATA_SIZE)
-            }
+            SweepArena::Tables => heap.tables.end_sweep(crate::heap::TABLE_SIZE),
+            SweepArena::Functions => heap.functions.end_sweep(crate::heap::FUNCTION_SIZE),
+            SweepArena::Cells => heap.cells.end_sweep(crate::heap::CELL_SIZE),
+            SweepArena::Userdata => heap.userdata.end_sweep(crate::heap::USERDATA_SIZE),
             // Each thread's stack and frames (including the running thread's) were counted when its slot was swept.
-            SweepArena::Threads if self.threads.is_swept() => {
+            SweepArena::Threads => {
                 self.threads.end_sweep(THREAD_BYTES)
                     + self.heap.gray.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
             }
-            _ => return false,
+            SweepArena::Done => unreachable!("checked above"),
         };
         self.gc_kept += storage;
         true

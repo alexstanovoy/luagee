@@ -77,89 +77,33 @@ pub struct Limits {
     pub math_mode: MathMode,
 }
 
+macro_rules! limit_setters {
+    ($( $method:ident ($field:ident : $ty:ty) ),* $(,)?) => {
+        $(
+            #[doc = concat!("These limits with [`", stringify!($field), "`](Limits::", stringify!($field), ") set.")]
+            #[must_use]
+            pub const fn $method(mut self, $field: $ty) -> Limits {
+                self.$field = $field;
+                self
+            }
+        )*
+    };
+}
+
 impl Limits {
-    /// These limits with [`fuel_per_call`](Limits::fuel_per_call) set.
-    #[must_use]
-    pub const fn with_fuel_per_call(mut self, fuel_per_call: u64) -> Limits {
-        self.fuel_per_call = fuel_per_call;
-        self
-    }
-
-    /// These limits with [`fuel_per_tick`](Limits::fuel_per_tick) set.
-    #[must_use]
-    pub const fn with_fuel_per_tick(mut self, fuel_per_tick: u64) -> Limits {
-        self.fuel_per_tick = fuel_per_tick;
-        self
-    }
-
-    /// These limits with [`memory`](Limits::memory) set.
-    #[must_use]
-    pub const fn with_memory(mut self, memory: usize) -> Limits {
-        self.memory = memory;
-        self
-    }
-
-    /// These limits with [`string_length`](Limits::string_length) set.
-    #[must_use]
-    pub const fn with_string_length(mut self, string_length: usize) -> Limits {
-        self.string_length = string_length;
-        self
-    }
-
-    /// These limits with [`call_depth`](Limits::call_depth) set.
-    #[must_use]
-    pub const fn with_call_depth(mut self, call_depth: u32) -> Limits {
-        self.call_depth = call_depth;
-        self
-    }
-
-    /// These limits with [`syntax_depth`](Limits::syntax_depth) set.
-    #[must_use]
-    pub const fn with_syntax_depth(mut self, syntax_depth: u32) -> Limits {
-        self.syntax_depth = syntax_depth;
-        self
-    }
-
-    /// These limits with [`pattern_depth`](Limits::pattern_depth) set.
-    #[must_use]
-    pub const fn with_pattern_depth(mut self, pattern_depth: u32) -> Limits {
-        self.pattern_depth = pattern_depth;
-        self
-    }
-
-    /// These limits with [`function_upvalues`](Limits::function_upvalues) set.
-    #[must_use]
-    pub const fn with_function_upvalues(mut self, function_upvalues: u8) -> Limits {
-        self.function_upvalues = function_upvalues;
-        self
-    }
-
-    /// These limits with [`module_size`](Limits::module_size) set.
-    #[must_use]
-    pub const fn with_module_size(mut self, module_size: usize) -> Limits {
-        self.module_size = module_size;
-        self
-    }
-
-    /// These limits with [`scripts_size`](Limits::scripts_size) set.
-    #[must_use]
-    pub const fn with_scripts_size(mut self, scripts_size: usize) -> Limits {
-        self.scripts_size = scripts_size;
-        self
-    }
-
-    /// These limits with [`module_count`](Limits::module_count) set.
-    #[must_use]
-    pub const fn with_module_count(mut self, module_count: u32) -> Limits {
-        self.module_count = module_count;
-        self
-    }
-
-    /// These limits with [`math_mode`](Limits::math_mode) set.
-    #[must_use]
-    pub const fn with_math_mode(mut self, math_mode: MathMode) -> Limits {
-        self.math_mode = math_mode;
-        self
+    limit_setters! {
+        with_fuel_per_call(fuel_per_call: u64),
+        with_fuel_per_tick(fuel_per_tick: u64),
+        with_memory(memory: usize),
+        with_string_length(string_length: usize),
+        with_call_depth(call_depth: u32),
+        with_syntax_depth(syntax_depth: u32),
+        with_pattern_depth(pattern_depth: u32),
+        with_function_upvalues(function_upvalues: u8),
+        with_module_size(module_size: usize),
+        with_scripts_size(scripts_size: usize),
+        with_module_count(module_count: u32),
+        with_math_mode(math_mode: MathMode),
     }
 }
 
