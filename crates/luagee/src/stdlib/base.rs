@@ -225,6 +225,7 @@ fn setfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 1)?;
     match target_function(vm, args)? {
         None => {
+            vm.heap.barrier(SlotVal::Table(table));
             vm.globals = table;
             Ok(0)
         }
@@ -272,7 +273,9 @@ fn setmetatable(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn ipairs_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 0)?;
-    let i = vm.check_integer(args, 1)? + 1;
+    let Some(i) = vm.check_integer(args, 1)?.checked_add(1) else {
+        return vm.results_slots(&[SlotVal::Nil]);
+    };
     let value = vm.heap.tables.get(table).get_int(i, &vm.heap.hasher);
     if value == SlotVal::Nil {
         return vm.results_slots(&[SlotVal::Nil]);
@@ -642,21 +645,32 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 /// Reads a module through the host's loader: the module name checked to stay in the script folder.
 fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
-    let text = crate::shown(name);
-    let module: ModuleName = match text.parse() {
+    let raw = match std::str::from_utf8(name) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(vm.error(format!(
+                "bad module name '{}': module name must be valid UTF-8",
+                crate::shown(name)
+            )));
+        }
+    };
+    let module: ModuleName = match raw.parse() {
         Ok(module) => module,
-        Err(e) => return Err(vm.error(format!("bad module name '{text}': {e}"))),
+        Err(e) => {
+            return Err(vm.error(format!("bad module name '{}': {e}", crate::shown(name))));
+        }
     };
     let source = match vm.loader.as_mut() {
         Some(loader) => loader.load(&module),
         None => None,
     };
-    source.ok_or_else(|| vm.error(format!("module '{text}' not found")))
+    source.ok_or_else(|| vm.error(format!("module '{}' not found", crate::shown(name))))
 }
 
 fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, LuaError> {
     let source = read_module(vm, name)?;
-    let chunk = format!("@{}", crate::shown(name));
+    let raw = std::str::from_utf8(name).expect("read_module validated UTF-8");
+    let chunk = format!("@{raw}");
     let source_name = vm.heap.intern(chunk.as_bytes())?;
     let function = match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
         Ok(function) => function,

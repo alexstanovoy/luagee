@@ -297,6 +297,10 @@ impl Vm {
         let top = self.top;
         let result = (|| {
             let count = self.invoke_host_args(slot, function, args)?;
+            if self.yielding {
+                self.yielding = false;
+                return Err(self.error("attempt to yield across a C-call boundary"));
+            }
             self.charge_fuel(1 + count as u64 / 8)?;
             let owner = self.owner;
             Ok(self.stack[slot..slot + count]
@@ -305,6 +309,7 @@ impl Vm {
                 .collect())
         })();
         let result = result.map_err(|error| self.locate(error, None));
+        self.yielding = false;
         self.frames.truncate(depth);
         self.top = top;
         if result.is_err() {
@@ -344,7 +349,7 @@ impl Vm {
             Value::Table(id) => self.heap.tables.try_get(id.0, phase).is_some(),
             Value::Function(id) => self.heap.functions.try_get(id.0, phase).is_some(),
             Value::Userdata(id) => self.heap.userdata.try_get(id.0, phase).is_some(),
-            Value::Thread(id) => self.threads.try_get(id.0, phase).is_some(),
+            Value::Thread(id) => self.heap.threads.try_get(id.0, phase).is_some(),
             Value::Cell(id) => self.heap.cells.try_get(id.0, phase).is_some(),
         };
         if live {
@@ -688,7 +693,10 @@ impl Vm {
                     .try_get(id.0, phase)
                     .map(|_| id.0.local)?,
             ),
-            Value::Thread(id) => (5u64, self.threads.try_get(id.0, phase).map(|_| id.0.local)?),
+            Value::Thread(id) => (
+                5u64,
+                self.heap.threads.try_get(id.0, phase).map(|_| id.0.local)?,
+            ),
             _ => return None,
         };
         // Mix kind tag in high nibble with generation/index in lower bits; always nonzero.
@@ -763,7 +771,7 @@ impl Vm {
                 Some(self.to_table_id(ud.env.unwrap_or(self.globals)))
             }
             Value::Thread(id) => {
-                self.threads.try_get(id.0, phase)?;
+                self.heap.threads.try_get(id.0, phase)?;
                 Some(self.to_table_id(self.globals))
             }
             _ => None,
@@ -1059,6 +1067,10 @@ impl Vm {
             let top = vm.top;
             let outcome = vm.protect_with_checked(handler_slot, |vm| {
                 let count = vm.invoke_host_args(slot, function, args)?;
+                if vm.yielding {
+                    vm.yielding = false;
+                    return Err(vm.error("attempt to yield across a C-call boundary"));
+                }
                 if vm.heap.memory > vm.heap.cap {
                     vm.gc_point()?;
                 }
@@ -1070,6 +1082,7 @@ impl Vm {
                 vm.stack.truncate(slot);
                 Ok(results)
             });
+            vm.yielding = false;
             vm.top = top;
             let outcome = outcome?;
             let owner = vm.owner;
@@ -1103,7 +1116,7 @@ impl Vm {
     /// Whether a thread handle is still live on the heap.
     #[must_use]
     pub fn is_thread_live(&self, id: ThreadId) -> bool {
-        !self.retired && self.threads.try_get(id.0, self.heap.phase).is_some()
+        !self.retired && self.heap.threads.try_get(id.0, self.heap.phase).is_some()
     }
 
     /// Current status of a live coroutine thread.
@@ -1112,7 +1125,7 @@ impl Vm {
         if self.retired {
             return None;
         }
-        let thread = self.threads.try_get(id.0, self.heap.phase)?;
+        let thread = self.heap.threads.try_get(id.0, self.heap.phase)?;
         Some(match thread.status {
             ThreadStatus::Fresh => ThreadStatusKind::Fresh,
             ThreadStatus::Suspended => ThreadStatusKind::Suspended,
@@ -1127,7 +1140,7 @@ impl Vm {
     pub fn is_yieldable(&self) -> bool {
         !self.retired
             && self.current != self.main
-            && self.native_depth == self.threads.get(self.current).depth + 1
+            && self.native_depth == self.heap.threads.get(self.current).depth + 1
     }
 
     /// Marks the active coroutine as yielding with `values` and pushes them as native results.
@@ -1135,7 +1148,7 @@ impl Vm {
         if self.current == self.main {
             return Err(self.error("attempt to yield from outside a coroutine"));
         }
-        let depth = self.threads.get(self.current).depth;
+        let depth = self.heap.threads.get(self.current).depth;
         if self.native_depth != depth + 1 {
             return Err(self.error("attempt to yield across a C-call boundary"));
         }

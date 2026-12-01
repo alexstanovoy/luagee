@@ -337,7 +337,7 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
         }
         // Traced already or not: tracing it again in pieces is what is tested.
         let id = id.0.to_local();
-        vm.heap.tables.mark(id);
+        vm.heap.tables.mark_black(id);
         vm.heap.partial = Some(Partial::Table { id, entries, array });
         vm.trace_gray(AMPLE as usize).expect("traces");
         assert!(vm.heap.partial.is_none(), "the pieces ended");
@@ -1154,5 +1154,188 @@ fn rekey_during_marking_and_sweeping_preserves_live_tables_and_strings() {
             Value::Number(3.0),
             Value::Nil
         ]
+    );
+}
+
+/// L-1: A `Function::Lua` closure created during `Phase::Marking` must trace its `proto`
+/// (`constants`, `source`, nested `protos`, `gc_protos`), even if its parent factory becomes unreachable
+/// before `gc_end_marking`.
+#[test]
+fn lua_closure_created_during_marking_traces_proto_constants_and_nested_protos() {
+    // Factory sits at t[1] (the untraced end of a 100k array) and creates an inner closure whose
+    // unique string constants live only inside its compiled `Proto`.
+    let lua = marking(
+        "t[1] = function()
+             return function()
+                 local inner = function() return 'l1_nested_proto_const' end
+                 return 'l1_inner_proto_const', inner()
+             end
+         end",
+    );
+    moved_then_checked(
+        lua,
+        "g = t[1]() t[1] = nil",
+        "local a, b = g()
+         assert(a == 'l1_inner_proto_const', tostring(a))
+         assert(b == 'l1_nested_proto_const', tostring(b))",
+    );
+}
+
+/// L-1: `compile_chunk` (`loadstring`) during `Phase::Marking` must trace `proto` and preserve
+/// `charged_protos` in `gc_protos` across `gc_end_sweep` (not lose the proto's byte accounting until
+/// the next collection).
+#[test]
+fn compile_chunk_during_marking_traces_source_and_preserves_charged_protos_across_sweep() {
+    let mut lua = marking("");
+    assert_eq!(lua.vm().heap.phase, Phase::Marking);
+    let body = format!("local s = 0\n{}\nreturn s", "s = s + 1\n".repeat(4000));
+    let src_val = lua.string(body.as_bytes()).expect("src string");
+    lua.set_global("chunk_src", src_val).expect("set chunk_src");
+    lua.exec(
+        "compile_in_marking",
+        b"g = assert(loadstring(chunk_src, 'l1_compiled_chunk'))
+          chunk_src = nil",
+    )
+    .expect("compile during marking");
+    // Finish the in-progress marking+sweeping cycle (WITHOUT starting a second cycle).
+    while lua.vm().heap.phase != Phase::Idle {
+        lua.vm()
+            .gc_advance(usize::MAX)
+            .expect("finish in-progress cycle");
+    }
+    assert_eq!(lua.vm().heap.phase, Phase::Idle);
+    let mem_after_first = lua.memory();
+    // Proto bytes (~100 KiB) must not have been dropped during gc_end_sweep.
+    lua.collect().expect("second full collect");
+    let mem_after_second = lua.memory();
+    assert!(
+        mem_after_first + 4096 >= mem_after_second,
+        "charged_protos was lost on gc_end_sweep: after_first={mem_after_first}, after_second={mem_after_second}"
+    );
+    lua.exec(
+        "verify_loaded_fn",
+        b"assert(g() == 4000)
+          local info = debug.getinfo(g, 'S')
+          assert(info.source == 'l1_compiled_chunk', tostring(info.source))",
+    )
+    .expect("compiled chunk and its source survived");
+}
+
+/// L-5: Three-color marking (`White -> Gray -> Black`) pushes each object to `Heap::gray` at most once,
+/// preventing `table.move` (which collapses indices >= 2^31 to `i32::MIN`) from bypassing memory caps
+/// during `Phase::Marking` for both tables and threads.
+#[test]
+fn table_move_during_marking_does_not_flood_gray_worklist_past_memory_cap() {
+    for value_expr in ["{}", "coroutine.create(function() end)"] {
+        let mut lua = Lua::new(
+            Limits::DEFAULT
+                .with_memory(2 << 20)
+                .with_fuel_per_call(AMPLE)
+                .with_fuel_per_tick(AMPLE),
+            Keys {
+                hash: [193, 271],
+                random: 0,
+            },
+        )
+        .expect("state");
+        lua.set_gc_stress(GcStress::Off);
+        // Keep `Phase::Marking` busy across the handful of instructions before `table.move` executes.
+        let setup = format!(
+            "pad = {{}} for i = 1, 10000 do pad[i] = i end
+             src = {{ [-2147483648] = {value_expr} }}
+             dst = {{}}"
+        );
+        lua.exec("setup", setup.as_bytes()).expect("setup");
+        let flood = lua
+            .load("flood", b"table.move(src, 2^31, 2^31 + 50000, 2^31, dst)")
+            .expect("load flood");
+        lua.pin(flood).expect("pin flood");
+        lua.collect().expect("baseline collect");
+        lua.vm().gc_start().expect("enter marking");
+        assert_eq!(lua.vm().heap.phase, Phase::Marking);
+        let gray_before = lua.vm().heap.gray.bytes();
+        // 50,000 repeated writes of the same object to dst[i32::MIN] inside one native call.
+        lua.call(flood, &[]).expect("table.move succeeds");
+        assert_eq!(
+            lua.vm().heap.phase,
+            Phase::Marking,
+            "table.move must have executed while still in Phase::Marking"
+        );
+        let gray_after = lua.vm().heap.gray.bytes();
+        assert!(
+            gray_after <= gray_before + 4096,
+            "gray worklist flooded for {value_expr}: before={gray_before}, after={gray_after}"
+        );
+        let (memory, ceiling) = {
+            let vm = lua.vm();
+            (vm.heap.memory, vm.heap.ceiling())
+        };
+        assert!(
+            memory <= ceiling,
+            "memory exceeded ceiling for {value_expr}: memory={memory}, ceiling={ceiling}"
+        );
+        lua.collect().expect("clean finish");
+    }
+}
+
+/// L-9: If `coroutine.yield` runs out of fuel inside `return_top`, `vm.yielding` must NOT remain `true`,
+/// and `call_callback` must never leak a stale `yielding` flag into its caller.
+#[test]
+fn coroutine_yield_out_of_fuel_does_not_leave_yielding_flag_set() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut lua = fresh_gc_lua();
+    // Build a coroutine that yields 200 arguments so `return_top(200)` charges 25 fuel.
+    let make_co_src = format!(
+        "local function make()
+             return coroutine.create(function()
+                 coroutine.yield({})
+             end)
+         end
+         return make",
+        vec!["1"; 200].join(",")
+    );
+    let make_fn = lua
+        .exec("make_fn", make_co_src.as_bytes())
+        .expect("make_fn")[0];
+    lua.pin(make_fn).expect("pin make");
+    let resume_fn = lua
+        .exec("get_resume", b"return coroutine.resume")
+        .expect("resume")[0];
+    lua.pin(resume_fn).expect("pin resume");
+
+    // Sweep every small fuel budget up to a successful yield (covering the exact `return_top` boundary).
+    let mut reached_yield = false;
+    for budget in 1..500u64 {
+        let co = lua.call(make_fn, &[]).expect("fresh co")[0];
+        let observed = Rc::new(Cell::new(false));
+        let observed_cb = Rc::clone(&observed);
+        let wrapper = lua
+            .function(
+                "wrapper",
+                Rc::new(move |vm, _| {
+                    let saved = vm.heap.fuel.left;
+                    vm.heap.fuel.left = budget;
+                    let res = vm.call(resume_fn, &[co]);
+                    observed_cb.set(vm.yielding);
+                    vm.heap.fuel.left = saved;
+                    vm.results(&[Value::Boolean(res.is_ok())])
+                }),
+            )
+            .expect("wrapper");
+        let out = lua.call(wrapper, &[]).expect("wrapper returns cleanly");
+        assert!(
+            !observed.get(),
+            "vm.yielding remained true after vm.call failed at fuel budget {budget}"
+        );
+        if out == vec![Value::Boolean(true)] {
+            reached_yield = true;
+            break;
+        }
+    }
+    assert!(
+        reached_yield,
+        "sweep must reach successful yield to guarantee every boundary including return_top was tested"
     );
 }

@@ -157,7 +157,7 @@ fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn randomseed(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let seed = vm.check_number(args, 0)?;
-    let bits = if vm.limits.math_mode == MathMode::Deterministic && seed.is_nan() {
+    let bits = if seed.is_nan() {
         det::CANON_NAN.to_bits()
     } else {
         seed.to_bits()

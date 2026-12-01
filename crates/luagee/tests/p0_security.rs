@@ -714,3 +714,117 @@ fn debug_traceback_charges_fuel_for_large_message_copies() {
         "expected Limit::FuelPerCall for repeated large debug.traceback copies, got {ended:?}"
     );
 }
+
+/// L-4: `ipairs_step` must use checked addition and return `nil` on `i64::MAX` overflow
+/// instead of panicking in debug/test-release or wrapping to `i64::MIN` in release.
+#[test]
+fn ipairs_step_does_not_overflow_at_i64_max() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "ipairs_overflow",
+            b"local step = ipairs({})
+              local t = { [-9223372036854775808] = 'WRAPPED' }
+              return step(t, math.huge), step(t, 2^63)",
+        )
+        .expect("ipairs_step must not panic on i64::MAX + 1");
+    assert_eq!(out, vec![Value::Nil, Value::Nil]);
+}
+
+/// L-4: Assigning a multi-valued expression to >= 255 targets (or past `MAX_REGISTERS`)
+/// must fail cleanly with a syntax error instead of overflowing `Want::Fixed(255).encode()`.
+#[test]
+fn compiler_rejects_assignment_with_255_targets_from_multi_without_overflow() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "want_encode_overflow",
+            b"local cases = {
+                  string.rep('a,', 254) .. 'a = f()',
+                  string.rep('a,', 255) .. 'a = f()',
+                  string.rep('a,', 254) .. 'a = ...',
+                  'local x; ' .. string.rep('a,', 249) .. 'a = f()',
+              }
+              for i, src in ipairs(cases) do
+                  local fn, err = loadstring(src)
+                  assert(fn == nil, 'case ' .. i .. ' must fail compilation')
+                  assert(string.find(err, 'too complex', 1, true), 'case ' .. i .. ': ' .. tostring(err))
+              end
+              return true",
+        )
+        .expect("compiler must not panic on Want::encode overflow");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+/// L-6: `require` and `dofile` must accept valid module names up to `ModuleName::MAX_LENGTH` (256 bytes)
+/// and reject invalid UTF-8 names before calling `Loader::load`.
+#[test]
+fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    struct RecordingLoader {
+        modules: BTreeMap<String, Vec<u8>>,
+        seen: Rc<RefCell<Vec<String>>>,
+    }
+    impl luagee::Loader for RecordingLoader {
+        fn load(&mut self, name: &luagee::ModuleName) -> Option<Vec<u8>> {
+            let key = name.to_string();
+            self.seen.borrow_mut().push(key.clone());
+            self.modules.get(&key).cloned()
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let name_100 = "a".repeat(100);
+    let name_256 = "b".repeat(256);
+    let mut modules = BTreeMap::new();
+    modules.insert(name_100.clone(), b"return 100".to_vec());
+    modules.insert(name_256.clone(), b"return 256".to_vec());
+
+    let mut lua = new_lua(Limits::DEFAULT);
+    lua.set_loader(RecordingLoader {
+        modules,
+        seen: Rc::clone(&seen),
+    });
+
+    let out = lua
+        .exec(
+            "long_module_names",
+            b"local r1 = require(string.rep('a', 100))
+              local d1 = dofile(string.rep('a', 100))
+              local r2 = require(string.rep('b', 256))
+              local d2 = dofile(string.rep('b', 256))
+              local ok_long, err_long = pcall(require, string.rep('c', 257))
+              assert(not ok_long and string.find(err_long, 'bad module name', 1, true))
+              return r1, d1, r2, d2",
+        )
+        .expect("valid >60-byte module names must load");
+    assert_eq!(
+        out,
+        vec![
+            Value::Number(100.0),
+            Value::Number(100.0),
+            Value::Number(256.0),
+            Value::Number(256.0),
+        ]
+    );
+
+    seen.borrow_mut().clear();
+    let out = lua
+        .exec(
+            "invalid_utf8_module_names",
+            b"local ok1, err1 = pcall(require, '\\255')
+              local ok2, err2 = pcall(dofile, '\\255')
+              assert(not ok1 and string.find(err1, 'bad module name', 1, true), tostring(err1))
+              assert(not ok2 and string.find(err2, 'bad module name', 1, true), tostring(err2))
+              return true",
+        )
+        .expect("invalid UTF-8 module names must error cleanly");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+    assert!(
+        seen.borrow().is_empty(),
+        "Loader::load must not be called for invalid UTF-8 module names, saw: {:?}",
+        seen.borrow()
+    );
+}

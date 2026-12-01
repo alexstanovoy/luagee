@@ -124,11 +124,22 @@ enum WriteHash {
     Ready(u64),
 }
 
+/// Tri-color mark state of an arena slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Color {
+    /// Unreached (or resting between collections).
+    White,
+    /// Reached and queued in `Heap::gray`, awaiting tracing.
+    Gray,
+    /// Reached and traced (or born live during marking/sweeping with outgoing references handled).
+    Black,
+}
+
 /// An arena slot.
 #[derive(Debug)]
 struct Slot<T> {
     object: Option<T>,
-    marked: bool,
+    color: Color,
     generation: u32,
 }
 
@@ -177,7 +188,7 @@ impl<T> Arena<T> {
             None => {
                 self.slots.push(Slot {
                     object: None,
-                    marked: false,
+                    color: Color::White,
                     generation: self.min_generation,
                 });
                 self.slots.len() - 1
@@ -186,7 +197,11 @@ impl<T> Arena<T> {
         let generation = self.slots[i].generation + 1;
         self.slots[i] = Slot {
             object: Some(object),
-            marked: i >= self.swept,
+            color: if i >= self.swept {
+                Color::Black
+            } else {
+                Color::White
+            },
             generation,
         };
         let index = u32::try_from(i).expect("an arena holds fewer than 2^32 objects");
@@ -260,12 +275,12 @@ impl<T> Arena<T> {
         LocalHandle::new(slot.generation, index)
     }
 
-    /// Whether a slot at `index` is condemned: unmarked at or past the sweep cursor during `Phase::Sweeping`.
+    /// Whether a slot at `index` is condemned: unmarked (`White`) at or past the sweep cursor during `Phase::Sweeping`.
     /// Its children in earlier-swept arenas (or earlier slots of this arena) may already have been freed, so host
     /// handles must treat it as already collected.
     #[inline]
-    fn is_condemned(swept: usize, index: usize, marked: bool, phase: Phase) -> bool {
-        phase == Phase::Sweeping && index >= swept && !marked
+    fn is_condemned(swept: usize, index: usize, color: Color, phase: Phase) -> bool {
+        phase == Phase::Sweeping && index >= swept && color == Color::White
     }
 
     pub(crate) fn try_get(&self, id: Handle, phase: Phase) -> Option<&T> {
@@ -273,7 +288,7 @@ impl<T> Arena<T> {
         let index = id.index() as usize;
         let slot = self.slots.get(index)?;
         (slot.generation == id.generation()).then_some(())?;
-        if Self::is_condemned(self.swept, index, slot.marked, phase) {
+        if Self::is_condemned(self.swept, index, slot.color, phase) {
             return None;
         }
         slot.object.as_ref()
@@ -285,7 +300,7 @@ impl<T> Arena<T> {
         let swept = self.swept;
         let slot = self.slots.get_mut(index)?;
         (slot.generation == id.generation()).then_some(())?;
-        if Self::is_condemned(swept, index, slot.marked, phase) {
+        if Self::is_condemned(swept, index, slot.color, phase) {
             return None;
         }
         slot.object.as_mut()
@@ -305,44 +320,65 @@ impl<T> Arena<T> {
         slot.object.as_mut().expect("a live internal handle")
     }
 
-    /// Whether an internal live handle is marked.
-    pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
+    /// Whether an internal live handle is fully traced (`Black`).
+    #[inline]
+    pub(crate) fn is_black(&self, id: LocalHandle) -> bool {
         let slot = &self.slots[id.index() as usize];
         assert_eq!(
             slot.generation,
             id.generation(),
             "an internal handle has a live generation"
         );
-        slot.marked
+        slot.color == Color::Black
     }
 
-    /// Unmarks an internal live handle while marking, so that it is traced again (its caller grays it).
-    pub(crate) fn unmark(&mut self, id: LocalHandle) {
-        let slot = &mut self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal unmark has a live generation"
-        );
-        slot.marked = false;
-    }
-
-    /// Marks an internal live handle; true when it was not marked yet.
-    pub(crate) fn mark(&mut self, id: LocalHandle) -> bool {
+    /// Transitions `White -> Gray`; returns true only on that transition so each object enters `Heap::gray` at most once.
+    #[inline]
+    pub(crate) fn mark_gray(&mut self, id: LocalHandle) -> bool {
         let slot = &mut self.slots[id.index() as usize];
         assert_eq!(
             slot.generation,
             id.generation(),
             "an internal mark has a live generation"
         );
-        !std::mem::replace(&mut slot.marked, true)
+        if slot.color == Color::White {
+            slot.color = Color::Gray;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions an internal live handle to `Gray` even if it was already `Black`, returning true when it was not
+    /// already `Gray`. Used when an already-black object (a switched coroutine or newly-born function) needs tracing.
+    #[inline]
+    pub(crate) fn force_gray(&mut self, id: LocalHandle) -> bool {
+        let slot = &mut self.slots[id.index() as usize];
+        assert_eq!(
+            slot.generation,
+            id.generation(),
+            "an internal regray has a live generation"
+        );
+        std::mem::replace(&mut slot.color, Color::Gray) != Color::Gray
+    }
+
+    /// Transitions an internal live handle to `Black`; true when it was not `Black` yet.
+    #[inline]
+    pub(crate) fn mark_black(&mut self, id: LocalHandle) -> bool {
+        let slot = &mut self.slots[id.index() as usize];
+        assert_eq!(
+            slot.generation,
+            id.generation(),
+            "an internal mark has a live generation"
+        );
+        std::mem::replace(&mut slot.color, Color::Black) != Color::Black
     }
 
     /// Revives an interned string without changing its generation.
     pub(crate) fn keep(&mut self, id: LocalHandle) {
         let index = id.index() as usize;
         if index >= self.swept {
-            self.slots[index].marked = true;
+            self.slots[index].color = Color::Black;
         }
     }
 
@@ -378,7 +414,12 @@ impl<T> Arena<T> {
         let mut kept = 0;
         for i in start..end {
             let slot = &mut self.slots[i];
-            if std::mem::replace(&mut slot.marked, false) {
+            debug_assert_ne!(
+                slot.color,
+                Color::Gray,
+                "marking finishes with no gray objects before sweeping"
+            );
+            if std::mem::replace(&mut slot.color, Color::White) != Color::White {
                 kept += slot.object.as_ref().map_or(0, |object| size(i, object));
             } else if let Some(object) = slot.object.take() {
                 self.objects -= 1;
@@ -596,6 +637,7 @@ pub(crate) struct Heap {
     pub(crate) functions: Arena<Function>,
     pub(crate) userdata: Arena<Userdata>,
     pub(crate) cells: Arena<SlotVal>,
+    pub(crate) threads: Arena<crate::vm::ThreadState>,
     pub(crate) hasher: KeyHasher,
     /// The bytes held, as counted.
     pub(crate) memory: usize,
@@ -667,20 +709,6 @@ impl Gray {
     pub(crate) fn push(&mut self, value: SlotVal) {
         self.make_room(1);
         self.values.push(value);
-    }
-
-    pub(crate) fn extend<V: std::borrow::Borrow<SlotVal>>(
-        &mut self,
-        values: impl IntoIterator<Item = V>,
-    ) {
-        for value in values {
-            self.push(*value.borrow());
-        }
-    }
-
-    pub(crate) fn extend_from_slice(&mut self, values: &[SlotVal]) {
-        self.make_room(values.len());
-        self.values.extend_from_slice(values);
     }
 
     pub(crate) fn last(&self) -> Option<&SlotVal> {
@@ -801,6 +829,7 @@ impl Heap {
             functions: Arena::new(owner),
             userdata: Arena::new(owner),
             cells: Arena::new(owner),
+            threads: Arena::new(owner),
             hasher: KeyHasher::new(hash_key),
             memory: 0,
             transient: 0,
@@ -870,12 +899,73 @@ impl Heap {
         }
     }
 
-    /// The write barrier: while marking, a value stored into an object is grayed, so that the object, if already
-    /// traced, does not hide it from the collection.
+    /// Marks `value` as reached during `Phase::Marking`: strings transition directly to `Black`
+    /// (they have no children); other objects transition `White -> Gray` and are pushed onto `self.gray`
+    /// at most once. Callers must follow up with `count_gray()` (or use `barrier`).
+    #[inline]
+    pub(crate) fn gray_value(&mut self, value: SlotVal) {
+        match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => {}
+            SlotVal::String(s) => {
+                self.strings.mark_black(s);
+            }
+            SlotVal::Table(t) => {
+                if self.tables.mark_gray(t) {
+                    self.gray.push(value);
+                }
+            }
+            SlotVal::Function(f) => {
+                if self.functions.mark_gray(f) {
+                    self.gray.push(value);
+                }
+            }
+            SlotVal::Cell(c) => {
+                if self.cells.mark_gray(c) {
+                    self.gray.push(value);
+                }
+            }
+            SlotVal::Userdata(u) => {
+                if self.userdata.mark_gray(u) {
+                    self.gray.push(value);
+                }
+            }
+            SlotVal::Thread(t) => {
+                if self.threads.mark_gray(t) {
+                    self.gray.push(value);
+                }
+            }
+        }
+    }
+
+    /// Re-grays a coroutine whose stack changed during `Phase::Marking`, pushing it only if not already `Gray`.
+    #[inline]
+    pub(crate) fn regray_thread(&mut self, id: LocalHandle) {
+        if self.threads.force_gray(id) {
+            self.gray.push(SlotVal::Thread(id));
+            self.count_gray();
+        }
+    }
+
+    /// Whether `value` is a primitive or already fully traced (`Black`).
+    #[inline]
+    pub(crate) fn is_black(&self, value: SlotVal) -> bool {
+        match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => true,
+            SlotVal::String(s) => self.strings.is_black(s),
+            SlotVal::Table(t) => self.tables.is_black(t),
+            SlotVal::Function(f) => self.functions.is_black(f),
+            SlotVal::Cell(c) => self.cells.is_black(c),
+            SlotVal::Userdata(u) => self.userdata.is_black(u),
+            SlotVal::Thread(t) => self.threads.is_black(t),
+        }
+    }
+
+    /// The write barrier: while marking, a value stored into an object is grayed (only on `White -> Gray`),
+    /// so that the object, if already traced, does not hide it from the collection.
     #[inline(always)]
     pub(crate) fn barrier(&mut self, value: SlotVal) {
         if value.is_gc_object() && self.phase == Phase::Marking {
-            self.gray.push(value);
+            self.gray_value(value);
             self.count_gray();
         }
     }
@@ -1199,22 +1289,16 @@ impl Heap {
             &mut self.fuel,
             (phase, &mut self.swept_delta),
             (size, size, FUNCTION_SIZE),
-            || {
-                let function = build();
-                // Born marked during a collection, so what it refers to is grayed here: nothing else would trace it.
-                if phase == Phase::Marking {
-                    match &function {
-                        Function::Lua { upvalues, env, .. } => {
-                            self.gray.extend(upvalues.iter().map(|c| SlotVal::Cell(*c)));
-                            self.gray.push(SlotVal::Table(*env));
-                        }
-                        Function::Native { upvalues, .. } => self.gray.extend_from_slice(upvalues),
-                    }
-                }
-                function
-            },
+            build,
         )?;
-        self.count_gray();
+        // During marking, queue the new function itself as Gray so `Vm::trace` traces all of its references
+        // (upvalues, env, and for Lua closures its `proto` constants/source/nested protos and `gc_protos`).
+        if phase == Phase::Marking {
+            if self.functions.force_gray(id) {
+                self.gray.push(SlotVal::Function(id));
+            }
+            self.count_gray();
+        }
         Ok(id)
     }
 

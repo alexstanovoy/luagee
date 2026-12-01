@@ -674,3 +674,85 @@ fn deterministic_randomseed_canonicalizes_nan_bit_patterns() {
         "math.log(-1.0) must seed identically to canonical NaN"
     );
 }
+
+#[test]
+fn default_limits_use_deterministic_math_mode() {
+    assert_eq!(
+        crate::Limits::DEFAULT.math_mode,
+        crate::MathMode::Deterministic
+    );
+    assert_eq!(crate::MathMode::default(), crate::MathMode::Deterministic);
+}
+
+#[test]
+fn native_randomseed_also_canonicalizes_nan_bit_patterns() {
+    let limits = crate::Limits::DEFAULT.with_math_mode(crate::MathMode::Native);
+    let keys = crate::Keys {
+        hash: [11, 22],
+        random: 33,
+    };
+    let mut lua = crate::Lua::new(limits, keys).expect("lua");
+    let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+    let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    let payload_nan = f64::from_bits(0x7ff8_0000_1234_5678);
+    lua.set_global("pos_nan", crate::Value::Number(pos_nan))
+        .expect("set pos_nan");
+    lua.set_global("neg_nan", crate::Value::Number(neg_nan))
+        .expect("set neg_nan");
+    lua.set_global("payload_nan", crate::Value::Number(payload_nan))
+        .expect("set payload_nan");
+
+    let run = |lua: &mut crate::Lua, expr: &str| {
+        let script = format!("math.randomseed({expr}); return math.random(), math.random()");
+        lua.exec("native_nan_seed", script.as_bytes())
+            .expect("exec")
+    };
+    let a = run(&mut lua, "pos_nan");
+    let b = run(&mut lua, "neg_nan");
+    let c = run(&mut lua, "payload_nan");
+    assert_eq!(a, b, "MathMode::Native must canonicalize +/-NaN seeds");
+    assert_eq!(a, c, "MathMode::Native must canonicalize NaN payload seeds");
+}
+
+#[test]
+fn to_bit_returns_zero_for_non_finite_and_hides_nan_payloads() {
+    assert_eq!(super::to_bit(f64::from_bits(0x7ff8_0000_0000_0042)), 0);
+    assert_eq!(super::to_bit(f64::from_bits(0xfff8_0000_0000_0099)), 0);
+    assert_eq!(super::to_bit(f64::from_bits(0x7ff8_0000_1234_5678)), 0);
+    assert_eq!(super::to_bit(f64::INFINITY), 0);
+    assert_eq!(super::to_bit(f64::NEG_INFINITY), 0);
+
+    let mut lua = crate::Lua::new(
+        crate::Limits::DEFAULT,
+        crate::Keys {
+            hash: [11, 22],
+            random: 33,
+        },
+    )
+    .expect("lua");
+    lua.set_global(
+        "nan_a",
+        crate::Value::Number(f64::from_bits(0x7ff8_0000_0000_0042)),
+    )
+    .expect("set nan_a");
+    lua.set_global(
+        "nan_b",
+        crate::Value::Number(f64::from_bits(0xfff8_0000_0000_0099)),
+    )
+    .expect("set nan_b");
+    let out = lua
+        .exec(
+            "tobit_nan",
+            b"return bit.tobit(nan_a), bit.tobit(nan_b), bit.tobit(math.huge), bit.tobit(-math.huge)",
+        )
+        .expect("exec");
+    assert_eq!(
+        out,
+        vec![
+            crate::Value::Number(0.0),
+            crate::Value::Number(0.0),
+            crate::Value::Number(0.0),
+            crate::Value::Number(0.0),
+        ]
+    );
+}

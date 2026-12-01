@@ -9,7 +9,7 @@ Sibling projects: `luagee` itself is general-purpose and game-agnostic; `bota` e
 - **Safe, dependency-free, portable:** `#![forbid(unsafe_code)]`, zero runtime crates, builds for native targets plus `wasm32-unknown-unknown` and `wasm32-wasip1`.
 - **Hard resource bounds:** pre-charged fuel per VM instruction and stdlib operation, interpreter-tracked memory cap, and limits on string length, call depth, syntax/pattern depth, source size, and native recursion.
 - **No ambient authority & hash-flooding resistance:** no `io`, `os`, `ffi`, JIT, or bytecode loading (modules load only through the host's `Loader`, or confined `FolderLoader` with default feature `fs`); table keys use host-keyed SipHash-1-3.
-- **Deterministic:** execution, iteration order, errors, fuel, and memory depend only on source, host calls, limits, random seed, and crate version; `MathMode::Deterministic` makes transcendental math bit-exact across IEEE 754 binary64 platforms (see [docs/guarantees.md](docs/guarantees.md)).
+- **Deterministic:** execution, iteration order, errors, fuel, and memory depend only on source, host calls, limits, random seed, and crate version; `MathMode::Deterministic` is the default so transcendental math is bit-exact across IEEE 754 binary64 platforms unless a host opts into `MathMode::Native` (see [docs/guarantees.md](docs/guarantees.md)).
 - **Conformance & performance:** checked against LuaJIT 2.1 (81 scripts), PUC Lua 5.1 (16 files), LuaJIT test cleanup (378 cases), Luau Lua-5.1 tests (15 files), 161 hostile scripts, and 7 fuzz targets; measured at `1.15x` C Lua 5.1 time and `11/11` external stress tests (see [docs/benchmarks.md](docs/benchmarks.md)).
 
 ## What is missing

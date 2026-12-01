@@ -521,7 +521,7 @@ impl Vm {
 
     fn suspend_yield(&mut self, slot: usize, want: i32, fuel: u64) -> Exec {
         self.yielding = false;
-        self.threads.get_mut(self.current).pending = Some(Pending {
+        self.heap.threads.get_mut(self.current).pending = Some(Pending {
             values: slot,
             slot,
             want,

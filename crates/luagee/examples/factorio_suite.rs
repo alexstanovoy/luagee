@@ -250,7 +250,6 @@ struct FactorioLoader {
     current_mod: Rc<RefCell<String>>,
     files_loaded: Rc<RefCell<BTreeSet<String>>>,
     stubs_synthesized: Rc<RefCell<BTreeSet<String>>>,
-    long_aliases: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
 }
 
 impl FactorioLoader {
@@ -285,8 +284,7 @@ impl FactorioLoader {
 
 impl Loader for FactorioLoader {
     fn load(&mut self, module: &ModuleName) -> Option<Vec<u8>> {
-        let key = module.to_string();
-        let name = self.long_aliases.borrow().get(&key).cloned().unwrap_or(key);
+        let name = module.to_string();
         if let Some((rel, path)) = self.resolve_file(&name) {
             if let Ok(bytes) = std::fs::read(&path) {
                 self.files_loaded.borrow_mut().insert(rel);
@@ -499,53 +497,12 @@ fn run_factorio(
     let current_mod = Rc::new(RefCell::new("core".to_owned()));
     let files_loaded = Rc::new(RefCell::new(BTreeSet::new()));
     let stubs_synthesized = Rc::new(RefCell::new(BTreeSet::new()));
-    let long_aliases: Rc<RefCell<std::collections::BTreeMap<String, String>>> =
-        Rc::new(RefCell::new(std::collections::BTreeMap::new()));
-    let long_reverse: Rc<RefCell<std::collections::BTreeMap<String, String>>> =
-        Rc::new(RefCell::new(std::collections::BTreeMap::new()));
     lua.set_loader(FactorioLoader {
         root: root.to_path_buf(),
         current_mod: Rc::clone(&current_mod),
         files_loaded: Rc::clone(&files_loaded),
         stubs_synthesized: Rc::clone(&stubs_synthesized),
-        long_aliases: Rc::clone(&long_aliases),
     });
-
-    // Temporary workaround: luagee's `stdlib/base.rs::read_module` truncates module names > 60 bytes via
-    // `shown()` before `ModuleName::from_str`. Map >60-byte module names to short deterministic aliases so
-    // they still load through `luagee::require` and `FactorioLoader` until `read_module` parses raw names.
-    let aliases_fwd = Rc::clone(&long_aliases);
-    let aliases_rev = Rc::clone(&long_reverse);
-    let alias_fn = lua
-        .function(
-            "__factorio_alias_module",
-            Rc::new(move |vm, args| {
-                let s = vm.check_string(args, 0)?;
-                let raw = String::from_utf8_lossy(vm.bytes(Value::String(s)).unwrap_or_default())
-                    .into_owned();
-                if raw.len() <= 60 {
-                    return vm.results(&[Value::String(s)]);
-                }
-                let normalized = raw.replace('.', "/");
-                let alias = {
-                    let mut rev = aliases_rev.borrow_mut();
-                    if let Some(existing) = rev.get(&normalized) {
-                        existing.clone()
-                    } else {
-                        let next_id = rev.len() + 1;
-                        let alias = format!("__long_{next_id:04}");
-                        rev.insert(normalized.clone(), alias.clone());
-                        aliases_fwd.borrow_mut().insert(alias.clone(), normalized);
-                        alias
-                    }
-                };
-                let out = vm.new_string(alias.as_bytes())?;
-                vm.results(&[out])
-            }),
-        )
-        .map_err(|e| format!("register alias helper: {e}"))?;
-    lua.set_global("__factorio_alias_module", alias_fn)
-        .map_err(|e| format!("set global alias helper: {e}"))?;
 
     let mut total_fuel: u64 = 0;
     let mut peak_memory: usize = lua.memory();
@@ -559,18 +516,6 @@ fn run_factorio(
         peak_memory = peak_memory.max(lua.memory());
         res
     };
-
-    run_chunk(
-        &mut lua,
-        "wrap_require",
-        br#"
-        local orig_require = require
-        local alias_mod = __factorio_alias_module
-        function require(name)
-            return orig_require(alias_mod(name))
-        end
-        "#,
-    )?;
 
     // 1. Load pinned `serpent.lua` (MIT) and expose global `serpent`.
     let serpent_src =

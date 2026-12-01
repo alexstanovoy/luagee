@@ -9,7 +9,7 @@ impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
         let ceiling = self.heap.ceiling();
         let id = alloc_in_arena(
-            &mut self.threads,
+            &mut self.heap.threads,
             &mut self.heap.memory,
             ceiling,
             &mut self.heap.fuel,
@@ -29,7 +29,7 @@ impl Vm {
     pub(crate) fn new_empty_thread_local(&mut self) -> Result<LocalHandle, LuaError> {
         let ceiling = self.heap.ceiling();
         alloc_in_arena(
-            &mut self.threads,
+            &mut self.heap.threads,
             &mut self.heap.memory,
             ceiling,
             &mut self.heap.fuel,
@@ -47,18 +47,18 @@ impl Vm {
         func: Option<SlotVal>,
         args: Vec<SlotVal>,
     ) -> Result<super::ResumeOutcome, LuaError> {
-        let status = self.threads.get(co).status;
-        if status == ThreadStatus::Fresh && self.threads.get(co).stack.is_empty() {
+        let status = self.heap.threads.get(co).status;
+        if status == ThreadStatus::Fresh && self.heap.threads.get(co).stack.is_empty() {
             let Some(f) = func else {
                 let msg = self.new_string_slot(b"cannot resume empty coroutine")?;
                 return Ok(super::ResumeOutcome::Error(self.to_value(msg)));
             };
             self.heap.barrier(f);
-            self.threads.get_mut(co).stack.push(f);
+            self.heap.threads.get_mut(co).stack.push(f);
         }
         let outcome = self.resume(co, args)?;
         let owner = self.owner;
-        let final_status = self.threads.get(co).status;
+        let final_status = self.heap.threads.get(co).status;
         Ok(match outcome {
             Ok(values) => {
                 let values = values.into_iter().map(|v| v.to_value(owner)).collect();
@@ -75,7 +75,7 @@ impl Vm {
     /// Makes `to` the running thread, storing the current one's stack.
     fn switch(&mut self, to: LocalHandle) {
         let from = self.current;
-        let thread = self.threads.get_mut(from);
+        let thread = self.heap.threads.get_mut(from);
         std::mem::swap(&mut thread.stack, &mut self.stack);
         std::mem::swap(&mut thread.frames, &mut self.frames);
         std::mem::swap(&mut thread.charged, &mut self.stack_charged);
@@ -83,13 +83,11 @@ impl Vm {
         // A coroutine traced before it ran has new values on its stack now: it is traced again (and that is paid as
         // tracing is), rather than its whole stack copied here at every switch.
         if self.heap.phase == Phase::Marking {
-            self.threads.unmark(from);
-            self.heap.gray.push(SlotVal::Thread(from));
-            self.heap.count_gray();
+            self.heap.regray_thread(from);
             // A half-traced coroutine needs nothing more: the one stopping is traced again whole, and the one starting
             // leaves an empty stack in its slot (its own is the running stack, a root), where the trace ends.
         }
-        let thread = self.threads.get_mut(to);
+        let thread = self.heap.threads.get_mut(to);
         std::mem::swap(&mut thread.stack, &mut self.stack);
         std::mem::swap(&mut thread.frames, &mut self.frames);
         // Each coroutine's stack is counted on its own: what one grows is charged however large another's is.
@@ -104,7 +102,7 @@ impl Vm {
         co: LocalHandle,
         args: Vec<SlotVal>,
     ) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
-        let status = self.threads.get(co).status;
+        let status = self.heap.threads.get(co).status;
         if status != ThreadStatus::Fresh && status != ThreadStatus::Suspended {
             let message = match status {
                 ThreadStatus::Dead => "cannot resume dead coroutine",
@@ -114,11 +112,11 @@ impl Vm {
             return Ok(Err(self.new_string_slot(message.as_bytes())?));
         }
         let from = self.current;
-        self.threads.get_mut(from).status = ThreadStatus::Normal;
+        self.heap.threads.get_mut(from).status = ThreadStatus::Normal;
         self.switch(co);
         let depth = self.native_depth;
         {
-            let thread = self.threads.get_mut(co);
+            let thread = self.heap.threads.get_mut(co);
             thread.status = ThreadStatus::Running;
             thread.depth = depth;
         }
@@ -152,6 +150,7 @@ impl Vm {
         let (result, status) = match outcome {
             Ok(Exec::Yielded) => {
                 let start = self
+                    .heap
                     .threads
                     .get(co)
                     .pending
@@ -187,9 +186,9 @@ impl Vm {
                 (Err(limit), ThreadStatus::Dead)
             }
         };
-        self.threads.get_mut(co).status = status;
+        self.heap.threads.get_mut(co).status = status;
         self.switch(from);
-        self.threads.get_mut(from).status = ThreadStatus::Running;
+        self.heap.threads.get_mut(from).status = ThreadStatus::Running;
         result
     }
 
@@ -199,7 +198,7 @@ impl Vm {
         self.stack = Vec::new();
         self.frames = Vec::new();
         self.top = 0;
-        self.threads.get_mut(self.current).pending = None;
+        self.heap.threads.get_mut(self.current).pending = None;
         self.heap.memory = self.heap.memory.saturating_sub(released);
         if self.is_current_thread_swept() {
             let from_delta = released.min(self.heap.swept_delta);
@@ -254,6 +253,7 @@ impl Vm {
             self.push_frame(function, 0, count, -1, true)?;
         } else {
             let pending = self
+                .heap
                 .threads
                 .get_mut(self.current)
                 .pending

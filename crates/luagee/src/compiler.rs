@@ -217,7 +217,10 @@ enum Want {
 impl Want {
     fn encode(self) -> u8 {
         match self {
-            Want::Fixed(n) => n + 1,
+            Want::Fixed(n) => {
+                debug_assert!(n < u8::MAX, "Want::Fixed must fit encoded in u8");
+                n + 1
+            }
             Want::All => 0,
         }
     }
@@ -1153,7 +1156,12 @@ impl Compiler<'_> {
             let last = i + 1 == values.len();
             if last && value.is_multi() && i < count {
                 let wanted = count - i;
-                self.multi(value, Want::Fixed(u8::try_from(wanted).unwrap_or(u8::MAX)))?;
+                let end = u32::try_from(count).ok().and_then(|c| base.checked_add(c));
+                if wanted >= usize::from(u8::MAX) || end.is_none_or(|end| end > MAX_REGISTERS) {
+                    let line = self.f().line;
+                    return Err(self.syntax(line, "function or expression too complex"));
+                }
+                self.multi(value, Want::Fixed(wanted as u8))?;
                 self.set_free(base + count as u32);
                 self.alloc(0)?;
                 return Ok(());

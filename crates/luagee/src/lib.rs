@@ -42,8 +42,8 @@
 //! A call's results, errors, fuel spent and memory counted depend on the source, host calls, [`Limits`],
 //! [`Keys::random`] seed and crate version. Table iteration follows insertion history, [`Keys::hash`] seeds
 //! lookups, and addresses, clocks and threads are outside the script. Transcendental math is reproducible
-//! bit-for-bit across IEEE 754 binary64 targets under [`MathMode::Deterministic`]. The default
-//! [`MathMode::Native`] uses platform libm. The contract, including host-visible NaN payloads, is in
+//! bit-for-bit across IEEE 754 binary64 targets under the default [`MathMode::Deterministic`];
+//! [`MathMode::Native`] opts into platform libm. The contract, including host-visible NaN payloads, is in
 //! `docs/guarantees.md` in the repository.
 //!
 //! # Use

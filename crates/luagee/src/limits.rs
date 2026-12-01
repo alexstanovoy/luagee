@@ -5,11 +5,11 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MathMode {
-    /// Uses the platform's IEEE 754 math routines (default, fastest).
-    #[default]
+    /// Uses the platform's IEEE 754 math routines (opt-in, fastest).
     Native,
     /// Uses pure-Rust portable IEEE 754 algorithms so transcendental results are bit-identical across platforms
-    /// (including `wasm32`).
+    /// (including `wasm32`) (default).
+    #[default]
     Deterministic,
 }
 
@@ -73,7 +73,7 @@ pub struct Limits {
     pub scripts_size: usize,
     /// The modules one interpreter may load.
     pub module_count: u32,
-    /// How transcendental math functions are evaluated ([`MathMode::Native`] by default).
+    /// How transcendental math functions are evaluated ([`MathMode::Deterministic`] by default).
     pub math_mode: MathMode,
 }
 
@@ -150,7 +150,7 @@ impl Limits {
         module_size: 1 << 20,
         scripts_size: 32 << 20,
         module_count: 2048,
-        math_mode: MathMode::Native,
+        math_mode: MathMode::Deterministic,
     };
 }
 

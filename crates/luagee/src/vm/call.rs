@@ -211,8 +211,15 @@ impl Vm {
         self.call_site = caller;
         self.active_serial = previous_serial;
         self.host_depth = previous_host_depth;
-        let results = result?;
+        let results = match result {
+            Ok(results) => results,
+            Err(error) => {
+                self.yielding = false;
+                return Err(error);
+            }
+        };
         if is_host && results > self.stack.len().saturating_sub(result_start) {
+            self.yielding = false;
             return Err(self.error("invalid host result count"));
         }
         let start = self.stack.len() - results;
@@ -507,7 +514,7 @@ impl Vm {
             Ok(Some(_)) if self.yielding => {
                 self.yielding = false;
                 let current = self.current;
-                let thread = self.threads.get_mut(current);
+                let thread = self.heap.threads.get_mut(current);
                 thread.pending = Some(Pending {
                     values: slot + 1,
                     slot,

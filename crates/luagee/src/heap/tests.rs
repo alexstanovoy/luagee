@@ -344,8 +344,8 @@ fn try_get_rejects_condemned_slots_only_during_sweeping() {
     let dead_late = arena.insert(40);
 
     arena.begin_collection();
-    arena.mark(kept_early);
-    arena.mark(kept_late);
+    arena.mark_black(kept_early);
+    arena.mark_black(kept_late);
 
     // During Marking, nothing is swept yet: even unmarked slots remain visible.
     assert_eq!(
@@ -441,7 +441,7 @@ fn shrinking_an_arena_releases_even_a_short_empty_tail() {
     let handles: Vec<_> = (0..128).map(|value| arena.insert(value)).collect();
     let last_live = handles[126];
     arena.begin_collection();
-    arena.mark(last_live);
+    arena.mark_black(last_live);
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
     assert!(arena.shrinkable().is_some());
     arena.shrink();

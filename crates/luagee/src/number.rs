@@ -6,8 +6,8 @@
 //! an add, and nothing here calls `mul_add`); numbers are printed and read in Rust, never through C's `printf` or
 //! `strtod`; and every NaN prints the same, so no NaN's sign or payload can be observed.
 //!
-//! Transcendentals use platform libm by default ([`crate::MathMode::Native`]). [`crate::MathMode::Deterministic`]
-//! selects safe Rust kernels with reproducible results on IEEE 754 binary64 targets.
+//! Transcendentals use safe Rust kernels by default ([`crate::MathMode::Deterministic`]) with bit-identical results
+//! across IEEE 754 binary64 targets. [`crate::MathMode::Native`] opts into platform libm.
 //!
 //! Reading numbers ([`parse`]: `tonumber`, string coercion and the lexer) follows LuaJIT's scanner.
 #![allow(
@@ -327,8 +327,12 @@ pub fn to_uint64(number: f64) -> u64 {
 }
 
 /// LuaJIT's `bit.tobit`: the double's value modulo 2^32, as a signed 32-bit integer.
+/// Non-finite inputs (NaN and infinities) return `0` deterministically without leaking NaN payload bits.
 #[must_use]
 pub fn to_bit(number: f64) -> i32 {
+    if !number.is_finite() {
+        return 0;
+    }
     // Adding 2^52 + 2^51 puts the integer part's low bits in the mantissa, as LuaJIT does.
     let shifted = number + 6_755_399_441_055_744.0;
     shifted.to_bits() as u32 as i32

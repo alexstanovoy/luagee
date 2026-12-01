@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use crate::Limit;
 use crate::Limits;
-use crate::heap::{Arena, Heap, Phase};
+use crate::heap::{Heap, Phase};
 use crate::number;
 use crate::proto::Proto;
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
@@ -403,7 +403,6 @@ pub struct Vm {
     pub(crate) frames: Vec<Frame>,
     /// The end of the values an open call or `...` left.
     pub(crate) top: usize,
-    pub(crate) threads: Arena<ThreadState>,
     pub(crate) current: LocalHandle,
     pub(crate) main: LocalHandle,
     pub(crate) globals: LocalHandle,
@@ -698,9 +697,8 @@ impl Vm {
         let names = Names::new(&mut heap)?;
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
-        let mut threads = Arena::new(owner);
-        let main = threads.insert(ThreadState::new());
-        threads.get_mut(main).status = ThreadStatus::Running;
+        let main = heap.threads.insert(ThreadState::new());
+        heap.threads.get_mut(main).status = ThreadStatus::Running;
         heap.fuel.left = limits.fuel_per_call;
         Ok(Vm {
             owner,
@@ -709,7 +707,6 @@ impl Vm {
             stack: Vec::new(),
             frames: Vec::new(),
             top: 0,
-            threads,
             current: main,
             main,
             globals,
@@ -1138,8 +1135,8 @@ impl Vm {
     #[inline]
     pub(super) fn is_current_thread_swept(&self) -> bool {
         self.heap.phase == Phase::Sweeping
-            && (self.threads.is_sweep_done()
-                || (self.current.index() as usize) < self.threads.swept_cursor())
+            && (self.heap.threads.is_sweep_done()
+                || (self.current.index() as usize) < self.heap.threads.swept_cursor())
     }
 
     /// Charges the running coroutine's stack and frames up to `bytes` before growing storage.

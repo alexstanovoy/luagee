@@ -94,13 +94,14 @@ fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if vm.current == vm.main {
         return Err(vm.error("attempt to yield from outside a coroutine"));
     }
-    let depth = vm.threads.get(vm.current).depth;
+    let depth = vm.heap.threads.get(vm.current).depth;
     // The yield must come straight from the coroutine's own loop: the yield is the one native level above its resume.
     if vm.native_depth != depth + 1 {
         return Err(vm.error("attempt to yield across a C-call boundary"));
     }
+    let count = vm.return_top(args.count)?;
     vm.yielding = true;
-    vm.return_top(args.count)
+    Ok(count)
 }
 
 fn running(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
@@ -112,7 +113,7 @@ fn running(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
 
 fn isyieldable(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     let yieldable =
-        vm.current != vm.main && vm.native_depth == vm.threads.get(vm.current).depth + 1;
+        vm.current != vm.main && vm.native_depth == vm.heap.threads.get(vm.current).depth + 1;
     vm.results_slots(&[SlotVal::Boolean(yieldable)])
 }
 
@@ -120,7 +121,7 @@ fn status(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
         return Err(vm.arg_error(args, 0, "coroutine expected"));
     };
-    let text: &[u8] = match vm.threads.get(co).status {
+    let text: &[u8] = match vm.heap.threads.get(co).status {
         ThreadStatus::Fresh | ThreadStatus::Suspended => b"suspended",
         ThreadStatus::Running => b"running",
         ThreadStatus::Normal => b"normal",
