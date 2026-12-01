@@ -46,6 +46,21 @@ fn position(i: i64, length: usize) -> i64 {
     }
 }
 
+/// LuaJIT's 32-bit signed string index argument (`lj_lib_checkint`), using `i32::MIN` for out-of-range/non-finite
+/// values deterministically across all platforms.
+fn check_index(vm: &mut Vm, args: Args, i: usize) -> Result<i64, LuaError> {
+    Ok(i64::from(number::to_int32_indefinite(
+        vm.check_number(args, i)?,
+    )))
+}
+
+fn opt_index(vm: &mut Vm, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
+    match vm.arg_slot(args, i) {
+        SlotVal::Nil => Ok(default),
+        _ => check_index(vm, args, i),
+    }
+}
+
 /// Charges the fuel for copying `length` bytes and checks the result's length.
 fn charge_copy(vm: &mut Vm, length: usize) -> Result<(), LuaError> {
     if length > vm.limits.string_length {
@@ -66,8 +81,8 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_rc(args, 0)?;
-    let start = position(vm.check_integer(args, 1)?, s.len()).max(1);
-    let end = position(vm.opt_integer(args, 2, -1)?, s.len()).min(s.len() as i64);
+    let start = position(check_index(vm, args, 1)?, s.len()).max(1);
+    let end = position(opt_index(vm, args, 2, -1)?, s.len()).min(s.len() as i64);
     if start > end {
         return vm.push_string(b"");
     }
@@ -131,10 +146,10 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_rc(args, 0)?;
-    let first = position(vm.opt_integer(args, 1, 1)?, s.len());
+    let first = position(opt_index(vm, args, 1, 1)?, s.len());
     let end = match vm.arg_slot(args, 2) {
         SlotVal::Nil => first,
-        _ => position(vm.check_integer(args, 2)?, s.len()),
+        _ => position(check_index(vm, args, 2)?, s.len()),
     }
     .min(s.len() as i64);
     let start = first.max(1);
@@ -296,7 +311,7 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
     let source = vm.check_string_rc(args, 0)?;
     let pattern = vm.check_string_rc(args, 1)?;
     // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
-    let init = (position(vm.opt_integer(args, 2, 1)?, source.len()).max(1) - 1)
+    let init = (position(opt_index(vm, args, 2, 1)?, source.len()).max(1) - 1)
         .min(source.len() as i64) as usize;
     let plain = vm.arg_slot(args, 3).is_truthy();
     if find && !plain {
