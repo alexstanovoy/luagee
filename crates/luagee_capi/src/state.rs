@@ -1,0 +1,1371 @@
+//! Core `lua_State` representation, virtual C-stack, GC rooting, userdata, and reentrant borrowing discipline.
+
+use core::cell::{Cell, RefCell};
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::panic::AssertUnwindSafe;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Once;
+
+use luagee::{
+    Args, Error, FuncId, Keys, Limit, Limits, Lua, LuaError, MathMode, TableId, ThreadId, Value, Vm,
+};
+
+use crate::types::{
+    LUA_ENVIRONINDEX, LUA_ERRMEM, LUA_ERRRUN, LUA_GLOBALSINDEX, LUA_OK, LUA_REGISTRYINDEX,
+    LUA_TBOOLEAN, LUA_TFUNCTION, LUA_TLIGHTUSERDATA, LUA_TNIL, LUA_TNONE, LUA_TNUMBER, LUA_TSTRING,
+    LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_YIELD, LUAI_MAXSTACK, lua_Alloc, lua_CFunction,
+};
+
+/// Default deterministic keys used when `lua_newstate` / `luaL_newstate` is called without explicit keys.
+pub(crate) const DEFAULT_KEYS: Keys = Keys {
+    hash: [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344],
+    random: 1,
+};
+
+/// Default limits for `luagee_capi`: `Limits::DEFAULT` with `MathMode::Deterministic`.
+#[must_use]
+pub(crate) const fn default_limits() -> Limits {
+    Limits::DEFAULT.with_math_mode(MathMode::Deterministic)
+}
+
+/// Panic payload used by `lua_error` / `luaL_error` to unwind across C frames cleanly to the nearest
+/// `catch_unwind` boundary (`c_closure_trampoline`, `lua_cpcall`, or `lua_load`).
+pub(crate) struct LuaRaise {
+    pub(crate) located: bool,
+    pub(crate) tid: ThreadId,
+}
+
+/// Panic payload used when a `luagee::Limit` is hit inside a C callback so `luagee` receives `LuaError::Limit`
+/// (uncatchable by Lua `pcall`) or `lua_cpcall` converts it into `LUA_ERRMEM`/`LUA_ERRRUN`.
+pub(crate) struct LuaLimitRaise(pub(crate) Limit);
+
+static PANIC_HOOK_INIT: Once = Once::new();
+
+/// Installs a one-time panic hook wrapper that suppresses stderr output for internal `LuaRaise`/`LuaLimitRaise`
+/// unwinds while preserving the previous hook verbatim for every real Rust panic.
+fn ensure_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().is::<LuaRaise>() || info.payload().is::<LuaLimitRaise>() {
+                return;
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// 16-byte-aligned block backing `lua_newuserdata`, satisfying `max_align_t` on 32/64-bit platforms.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Align16([u8; 16]);
+
+/// Full userdata payload managed by `luagee`'s GC.
+///
+/// Stores a raw heap pointer rather than exposing `&mut [u8]` references so C code may freely read/write the
+/// userdata buffer while Rust inspects `self.ptr` via `userdata_ref`, avoiding any aliasing UB.
+pub(crate) struct FullUserdata {
+    ptr: *mut Align16,
+    chunks: usize,
+    pub(crate) byte_len: usize,
+}
+
+impl FullUserdata {
+    /// Computes `(chunks, retained_bytes)` for `byte_len`, rejecting arithmetic or `isize::MAX` overflow
+    /// before allocating any host memory.
+    #[inline]
+    pub(crate) fn checked_layout(byte_len: usize) -> Option<(usize, usize)> {
+        let chunks = byte_len.checked_add(15)?.div_euclid(16).max(1);
+        let retained_bytes = chunks.checked_mul(16)?;
+        (retained_bytes <= isize::MAX as usize).then_some((chunks, retained_bytes))
+    }
+
+    pub(crate) fn new_with_chunks(byte_len: usize, chunks: usize) -> Self {
+        let boxed: Box<[Align16]> = vec![Align16([0; 16]); chunks].into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut Align16;
+        Self {
+            ptr,
+            chunks,
+            byte_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_ptr(&self) -> *mut c_void {
+        self.ptr.cast::<c_void>()
+    }
+}
+
+impl Drop for FullUserdata {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was produced by `Box::into_raw` for a slice of exactly `self.chunks` `Align16` items,
+        // and `FullUserdata` has unique ownership of that allocation until `Drop`.
+        unsafe {
+            let slice_ptr = core::ptr::slice_from_raw_parts_mut(self.ptr, self.chunks);
+            drop(Box::from_raw(slice_ptr));
+        }
+    }
+}
+
+/// Light userdata payload storing a raw pointer address (interned per-state by pointer value for Lua 5.1 equality).
+pub(crate) struct LightUserdata(pub(crate) usize);
+
+/// One slot on a thread's virtual C-API stack.
+pub(crate) struct StackSlot {
+    pub(crate) value: Value,
+    /// O(1) GC root handle in `Vm::root_slots` (only allocated for GC heap objects).
+    pub(crate) root: Option<u32>,
+    /// Cached NUL-terminated bytes for `lua_tolstring`, valid until this slot is popped or overwritten.
+    pub(crate) cstr: Option<Box<[u8]>>,
+}
+
+impl StackSlot {
+    pub(crate) fn primitive(value: Value) -> Self {
+        Self {
+            value,
+            root: None,
+            cstr: None,
+        }
+    }
+}
+
+/// Active C call frame on a thread's virtual C-API stack.
+pub(crate) struct CFrame {
+    /// Start index in `ThreadCStack::slots` where index `1` of this C frame resides.
+    pub(crate) base: usize,
+    /// The executing C closure's `FuncId` (for `LUA_ENVIRONINDEX` and `lua_upvalueindex(i)`), if inside a callback.
+    pub(crate) func: Option<FuncId>,
+    /// Set by `lua_yield(L, nresults)`.
+    pub(crate) yielded: bool,
+    pub(crate) yield_nresults: usize,
+    /// NUL-terminated temporary C strings returned from pseudo-indices / `lua_getupvalue` / `lua_getinfo`,
+    /// kept alive for the duration of this C frame.
+    pub(crate) temp_cstrs: Vec<Box<[u8]>>,
+}
+
+impl CFrame {
+    pub(crate) fn new(base: usize, func: Option<FuncId>) -> Self {
+        Self {
+            base,
+            func,
+            yielded: false,
+            yield_nresults: 0,
+            temp_cstrs: Vec::new(),
+        }
+    }
+}
+
+/// Virtual C-API stack for one Lua thread (main thread or coroutine).
+pub(crate) struct ThreadCStack {
+    pub(crate) slots: Vec<StackSlot>,
+    pub(crate) frames: Vec<CFrame>,
+    /// Last status code for `lua_status` (`LUA_OK`, `LUA_YIELD`, `LUA_ERRRUN`, `LUA_ERRMEM`).
+    pub(crate) status: c_int,
+}
+
+impl ThreadCStack {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            frames: vec![CFrame::new(0, None)],
+            status: LUA_OK,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn base(&self) -> usize {
+        self.frames.last().map_or(0, |f| f.base)
+    }
+
+    #[inline]
+    pub(crate) fn top(&self) -> usize {
+        self.slots.len().saturating_sub(self.base())
+    }
+
+    /// Resolves a positive or negative stack index into an absolute index in `self.slots`.
+    /// Returns `None` for invalid indices or pseudo-indices (`idx <= LUA_REGISTRYINDEX`).
+    #[inline]
+    pub(crate) fn resolve_slot(&self, idx: c_int) -> Option<usize> {
+        let base = self.base();
+        let top = self.top();
+        if idx > 0 {
+            let offset = (idx as usize).checked_sub(1)?;
+            (offset < top).then(|| base + offset)
+        } else if idx < 0 && idx > LUA_REGISTRYINDEX {
+            let offset = idx.unsigned_abs() as usize;
+            (offset <= top).then(|| self.slots.len() - offset)
+        } else {
+            None
+        }
+    }
+}
+
+/// Shared state owned by the main `lua_State` and referenced by all coroutine `lua_State` handles.
+pub(crate) struct SharedState {
+    /// Owned `luagee::Lua` heap allocation (`Box::into_raw`).
+    /// ONLY dereferenced when `active_vm` is null (top-level C calls outside any active `HostFn`).
+    lua: *mut Lua,
+    /// Non-null while inside a `HostFn` callback invoked by `luagee`; points to the active `&mut Vm`.
+    /// Whenever non-null, ALL C-API calls exclusively borrow `active_vm` and NEVER dereference `lua`.
+    active_vm: Cell<*mut Vm>,
+    /// Number of active `catch_unwind` boundaries (`c_closure_trampoline` / `lua_cpcall`).
+    protected_depth: Cell<usize>,
+    /// Fuel budget of the currently executing top-level call (used by `luagee_fuel_used` inside callbacks).
+    active_call_budget: Cell<Option<u64>>,
+    /// Main thread's `ThreadId`.
+    pub(crate) main_thread: ThreadId,
+    /// Pointer to the main `lua_State` (for `lua_tothread` / callbacks on main thread).
+    pub(crate) main_state: Cell<*mut lua_State>,
+    /// Registry table (`LUA_REGISTRYINDEX`), permanently rooted via `registry_root`.
+    pub(crate) registry: TableId,
+    /// Pre-interned `"not enough memory"` string, permanently rooted so `LUA_ERRMEM` never needs allocation.
+    pub(crate) oom_str: Value,
+    /// Optional panic handler registered via `lua_atpanic`.
+    pub(crate) panicf: Cell<Option<lua_CFunction>>,
+    /// Optional user allocator stored for `lua_getallocf`/`lua_setallocf`.
+    pub(crate) allocf: Cell<Option<lua_Alloc>>,
+    pub(crate) alloc_ud: Cell<*mut c_void>,
+    /// Per-thread virtual C stacks (`main_thread` and all coroutine `ThreadId`s).
+    pub(crate) stacks: RefCell<BTreeMap<ThreadId, ThreadCStack>>,
+    /// Companion `lua_State` wrappers for coroutines (`Box<lua_State>` gives each a stable address).
+    pub(crate) thread_states: RefCell<BTreeMap<ThreadId, Box<lua_State>>>,
+    /// Weak-via-generation-check intern map for light userdata pointer equality (`addr -> Value::Userdata`).
+    pub(crate) light_ud: RefCell<BTreeMap<usize, Value>>,
+    light_ud_prune_at: Cell<usize>,
+    /// Map of C closures created via `lua_pushcclosure` (`FuncId -> lua_CFunction`), lazily pruned on GC.
+    pub(crate) c_funcs: RefCell<BTreeMap<FuncId, lua_CFunction>>,
+    c_funcs_prune_at: Cell<usize>,
+    /// State-scoped deduplicated NUL-terminated debug strings (e.g. `lua_getinfo` `ar->source`).
+    pub(crate) debug_cstrs: RefCell<BTreeSet<Box<[u8]>>>,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        // Drop `Lua` FIRST while `SharedState` is still alive so any `HostFn` closures are destroyed before
+        // `SharedState` memory is reclaimed.
+        if !self.lua.is_null() {
+            // SAFETY: `self.lua` was allocated via `Box::into_raw(Box::new(lua))` in `create_state`
+            // and is only freed once here during `lua_close`.
+            unsafe {
+                drop(Box::from_raw(self.lua));
+            }
+            self.lua = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Opaque Lua 5.1 thread / state handle passed across the C ABI.
+#[repr(C)]
+pub struct lua_State {
+    pub(crate) shared: *const SharedState,
+    /// `None` for the main thread, `Some(tid)` for a coroutine thread.
+    pub(crate) thread: Option<ThreadId>,
+    /// `true` only for the owning main `lua_State` created by `lua_newstate` / `luagee_newstate_with_limits`.
+    pub(crate) is_main: bool,
+}
+
+/// RAII guard restoring `active_vm`, `protected_depth`, and `active_call_budget` on normal exit or unwind.
+struct CallbackGuard<'a> {
+    shared: &'a SharedState,
+    prev_vm: *mut Vm,
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.active_vm.set(self.prev_vm);
+        self.shared
+            .protected_depth
+            .set(self.shared.protected_depth.get().saturating_sub(1));
+    }
+}
+
+/// RAII guard for `lua_cpcall` incrementing/decrementing `protected_depth`.
+pub(crate) struct ProtectedGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl<'a> ProtectedGuard<'a> {
+    pub(crate) fn enter(shared: &'a SharedState) -> Self {
+        shared
+            .protected_depth
+            .set(shared.protected_depth.get().saturating_add(1));
+        Self { shared }
+    }
+}
+
+impl Drop for ProtectedGuard<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .protected_depth
+            .set(self.shared.protected_depth.get().saturating_sub(1));
+    }
+}
+
+/// RAII guard tracking the top-level call fuel budget for `luagee_fuel_used`.
+struct CallBudgetGuard<'a> {
+    shared: &'a SharedState,
+    prev: Option<u64>,
+}
+
+impl Drop for CallBudgetGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.active_call_budget.set(self.prev);
+    }
+}
+
+/// Checks `L` for null and returns a shared reference to `lua_State` and `SharedState`.
+///
+/// # Safety
+/// If `L` is non-null, it must point to a live `lua_State` created by this library and not yet closed.
+#[inline]
+pub(crate) unsafe fn state_ref<'a>(L: *mut lua_State) -> Option<(&'a lua_State, &'a SharedState)> {
+    if L.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees non-null `L` points to a live `lua_State` whose `shared` points to a live `SharedState`.
+    let st = unsafe { &*L };
+    if st.shared.is_null() {
+        return None;
+    }
+    let shared = unsafe { &*st.shared };
+    Some((st, shared))
+}
+
+#[inline]
+pub(crate) fn thread_id_of(st: &lua_State, shared: &SharedState) -> ThreadId {
+    st.thread.unwrap_or(shared.main_thread)
+}
+
+#[inline]
+pub(crate) fn is_gc_value(value: Value) -> bool {
+    !matches!(value, Value::Nil | Value::Boolean(_) | Value::Number(_))
+}
+
+/// Creates a new `lua_State` with the given `Limits` and `Keys` (empty globals, no stdlibs open yet).
+pub(crate) fn create_state(
+    limits: Limits,
+    keys: Keys,
+    allocf: Option<lua_Alloc>,
+    alloc_ud: *mut c_void,
+) -> *mut lua_State {
+    ensure_panic_hook();
+    let Ok(mut lua) = Lua::new_empty(limits, keys) else {
+        return core::ptr::null_mut();
+    };
+    let setup = lua.with_host_op(|vm| {
+        let main_thread = vm.main_thread();
+        let registry = vm.new_table()?;
+        let _reg_root = vm.alloc_root(Value::Table(registry))?;
+        let oom_str = vm.new_string(b"not enough memory")?;
+        let _oom_root = vm.alloc_root(oom_str)?;
+        Ok((main_thread, registry, oom_str))
+    });
+    let Ok((main_thread, registry, oom_str)) = setup else {
+        return core::ptr::null_mut();
+    };
+
+    let lua_raw = Box::into_raw(Box::new(lua));
+    let mut stacks = BTreeMap::new();
+    stacks.insert(main_thread, ThreadCStack::new());
+
+    let shared = Box::new(SharedState {
+        lua: lua_raw,
+        active_vm: Cell::new(core::ptr::null_mut()),
+        protected_depth: Cell::new(0),
+        active_call_budget: Cell::new(None),
+        main_thread,
+        main_state: Cell::new(core::ptr::null_mut()),
+        registry,
+        oom_str,
+        panicf: Cell::new(None),
+        allocf: Cell::new(allocf),
+        alloc_ud: Cell::new(alloc_ud),
+        stacks: RefCell::new(stacks),
+        thread_states: RefCell::new(BTreeMap::new()),
+        light_ud: RefCell::new(BTreeMap::new()),
+        light_ud_prune_at: Cell::new(256),
+        c_funcs: RefCell::new(BTreeMap::new()),
+        c_funcs_prune_at: Cell::new(256),
+        debug_cstrs: RefCell::new(BTreeSet::new()),
+    });
+    let shared_raw = Box::into_raw(shared) as *const SharedState;
+    let state = Box::new(lua_State {
+        shared: shared_raw,
+        thread: None,
+        is_main: true,
+    });
+    let state_raw = Box::into_raw(state);
+    // SAFETY: `shared_raw` was just allocated by `Box::into_raw` and is valid.
+    unsafe {
+        (*shared_raw).main_state.set(state_raw);
+    }
+    state_raw
+}
+
+/// Closes a main `lua_State` and frees all associated resources.
+///
+/// # Safety
+/// `L` must be null or a valid main `lua_State` not previously closed.
+pub(crate) unsafe fn close_state(L: *mut lua_State) {
+    if L.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `L` is a live `lua_State`.
+    let (is_main, shared_ptr) = unsafe { ((*L).is_main, (*L).shared) };
+    if !is_main {
+        return;
+    }
+    if !shared_ptr.is_null() {
+        // SAFETY: `shared_ptr` points to live `SharedState`. Refuse to free while a `HostFn` holds `&mut Vm`
+        // (calling `lua_close` from inside an active C callback would cause use-after-free).
+        if unsafe { !(*shared_ptr).active_vm.get().is_null() } {
+            return;
+        }
+    }
+    // SAFETY: `L` is an owning main `lua_State` created by `Box::into_raw` in `create_state`.
+    let state = unsafe { Box::from_raw(L) };
+    if !state.shared.is_null() {
+        // SAFETY: `state.shared` was allocated via `Box::into_raw` in `create_state` and uniquely owned by main `L`.
+        unsafe {
+            drop(Box::from_raw(state.shared as *mut SharedState));
+        }
+    }
+}
+
+impl SharedState {
+    #[inline]
+    pub(crate) fn in_callback(&self) -> bool {
+        !self.active_vm.get().is_null()
+    }
+
+    /// Runs a read-only closure against `&Vm` without violating aliasing rules at any reentrancy depth.
+    pub(crate) fn with_vm_ref<T>(&self, f: impl FnOnce(&Vm) -> T) -> T {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: While `active_vm` is non-null, it points to the unique active `&mut Vm` passed to the
+            // innermost `HostFn`; no other `&mut Vm` exists during this short call.
+            let vm = unsafe { &*active };
+            f(vm)
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            f(lua.vm())
+        }
+    }
+
+    /// Runs a trusted host setup/allocation operation (unmetered for fuel at top level; uses active budget inside callbacks).
+    pub(crate) fn with_vm_host<T>(
+        &self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`, dropped before returning.
+            let vm = unsafe { &mut *active };
+            f(vm)
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            // Run unmetered on `Lua`'s `Vm` so setup operations don't burn tick fuel, while still enforcing
+            // memory/string limits and keeping raw `LuaError` intact.
+            let mut result_slot: Option<Result<T, LuaError>> = None;
+            let _ = lua.with_host_op(|vm| {
+                result_slot = Some(f(vm));
+                Ok(())
+            });
+            match result_slot {
+                Some(res) => res,
+                None => Err(lua.vm().error("interpreter retired")),
+            }
+        }
+    }
+
+    /// Runs an allocating host operation; on `Limit::Memory`, runs a collection cycle and retries once
+    /// (matching PUC Lua 5.1's `luaC_checkGC`). Callers must keep all `Value`s referenced by `f` GC-rooted.
+    pub(crate) fn with_vm_alloc<T>(
+        &self,
+        mut f: impl FnMut(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.with_vm_host(|vm| match f(vm) {
+            Err(LuaError::Limit(Limit::Memory)) => {
+                vm.gc_collect()?;
+                f(vm)
+            }
+            other => other,
+        })
+    }
+
+    /// Runs a potentially Lua-executing operation (metamethods, `lua_call`, etc.) under call+tick fuel at top level,
+    /// or under the active call's budget inside a callback.
+    pub(crate) fn with_vm_call<T>(
+        &self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
+            let vm = unsafe { &mut *active };
+            f(vm)
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            let limits = lua.limits();
+            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
+            let _guard = CallBudgetGuard {
+                shared: self,
+                prev: self.active_call_budget.replace(Some(budget)),
+            };
+            let mut outcome: Option<Result<T, LuaError>> = None;
+            let (outer, _spent) = lua.with_call_budget(|vm| {
+                let res = f(vm);
+                match res {
+                    Ok(v) => {
+                        outcome = Some(Ok(v));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let propagated = match &e {
+                            LuaError::Limit(lim) => Some(LuaError::Limit(*lim)),
+                            LuaError::Runtime(_) => None,
+                        };
+                        outcome = Some(Err(e));
+                        match propagated {
+                            Some(lim) => Err(lim),
+                            None => Ok(()),
+                        }
+                    }
+                }
+            });
+            match outcome {
+                Some(res) => res,
+                None => match outer {
+                    Err(Error::Limit(lim)) => Err(LuaError::Limit(lim)),
+                    Err(err) => Err(lua.vm().error(err.to_string().as_bytes())),
+                    Ok(()) => Err(lua.vm().error("internal call error")),
+                },
+            }
+        }
+    }
+
+    /// Executes a protected call with optional error handler at top level or inside a callback.
+    pub(crate) fn do_pcall(
+        &self,
+        func: Value,
+        args: &[Value],
+        handler: Value,
+    ) -> Result<luagee::PcallOutcome, Limit> {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
+            let vm = unsafe { &mut *active };
+            match vm.pcall_with_handler(func, args, handler) {
+                Ok(out) => Ok(out),
+                Err(LuaError::Limit(lim)) => Err(lim),
+                Err(LuaError::Runtime(thrown)) => Ok(luagee::PcallOutcome::Err(thrown.value)),
+            }
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            let limits = lua.limits();
+            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
+            let _guard = CallBudgetGuard {
+                shared: self,
+                prev: self.active_call_budget.replace(Some(budget)),
+            };
+            let (res, _spent) = lua.pcall_with_handler(func, args, handler);
+            match res {
+                Ok(out) => Ok(out),
+                Err(Error::Limit(lim)) => Err(lim),
+                Err(err) => {
+                    let msg = lua
+                        .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
+                        .unwrap_or(self.oom_str);
+                    Ok(luagee::PcallOutcome::Err(msg))
+                }
+            }
+        }
+    }
+
+    /// Resumes coroutine `thread` at top level or inside a callback.
+    pub(crate) fn do_resume(
+        &self,
+        thread: ThreadId,
+        func: Option<Value>,
+        args: &[Value],
+    ) -> Result<luagee::ResumeOutcome, Limit> {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
+            let vm = unsafe { &mut *active };
+            match vm.resume_thread(thread, func, args) {
+                Ok(out) => Ok(out),
+                Err(LuaError::Limit(lim)) => Err(lim),
+                Err(LuaError::Runtime(thrown)) => Ok(luagee::ResumeOutcome::Error(thrown.value)),
+            }
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            let limits = lua.limits();
+            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
+            let _guard = CallBudgetGuard {
+                shared: self,
+                prev: self.active_call_budget.replace(Some(budget)),
+            };
+            let (res, _spent) = lua.resume_thread(thread, func, args);
+            match res {
+                Ok(out) => Ok(out),
+                Err(Error::Limit(lim)) => Err(lim),
+                Err(err) => {
+                    let msg = lua
+                        .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
+                        .unwrap_or(self.oom_str);
+                    Ok(luagee::ResumeOutcome::Error(msg))
+                }
+            }
+        }
+    }
+
+    /// Runs `f` with mutable access to `&mut Lua` when at top level (`None` when inside a callback).
+    pub(crate) fn with_top_level_lua<T>(&self, f: impl FnOnce(&mut Lua) -> T) -> Option<T> {
+        if self.active_vm.get().is_null() {
+            // SAFETY: `active_vm` is null so `self.lua` has no active borrow; the borrow ends before returning.
+            Some(f(unsafe { &mut *self.lua }))
+        } else {
+            None
+        }
+    }
+
+    /// Allocates a root slot for `value` if it is a GC object.
+    pub(crate) fn root_value(&self, value: Value) -> Result<Option<u32>, LuaError> {
+        if !is_gc_value(value) {
+            return Ok(None);
+        }
+        self.with_vm_host(|vm| vm.alloc_root(value)).map(Some)
+    }
+
+    /// Frees a root slot if present.
+    pub(crate) fn unroot_slot(&self, root: Option<u32>) {
+        if let Some(id) = root {
+            let _ = self.with_vm_host(|vm| {
+                vm.free_root(id);
+                Ok(())
+            });
+        }
+    }
+
+    /// Frees all root slots for a drained list of `StackSlot`s.
+    pub(crate) fn unroot_slots(&self, slots: impl IntoIterator<Item = StackSlot>) {
+        let mut ids = Vec::new();
+        for s in slots {
+            if let Some(id) = s.root {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            let _ = self.with_vm_host(|vm| {
+                for id in ids {
+                    vm.free_root(id);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// Pushes `value` onto thread `tid`'s virtual C-stack, rooting GC values.
+    pub(crate) fn push_value(&self, tid: ThreadId, value: Value) -> Result<(), LuaError> {
+        let root = self.root_value(value)?;
+        let mut stacks = self.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.slots.push(StackSlot {
+            value,
+            root,
+            cstr: None,
+        });
+        Ok(())
+    }
+
+    /// Pushes `self.oom_str` without needing any new root allocation (since `oom_str` is permanently rooted).
+    pub(crate) fn push_oom_string(&self, tid: ThreadId) {
+        let mut stacks = self.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.slots.push(StackSlot {
+            value: self.oom_str,
+            root: None,
+            cstr: None,
+        });
+    }
+
+    /// Pushes an error string for `Limit` onto thread `tid`'s stack (falling back to `oom_str` if memory is full).
+    pub(crate) fn push_limit_message(&self, tid: ThreadId, limit: Limit) {
+        if matches!(limit, Limit::Memory) {
+            self.push_oom_string(tid);
+            return;
+        }
+        let msg = limit.to_string();
+        match self.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
+            Ok(v) => {
+                if self.push_value(tid, v).is_err() {
+                    self.push_oom_string(tid);
+                }
+            }
+            Err(_) => self.push_oom_string(tid),
+        }
+    }
+
+    /// Pops top value from thread `tid`'s current frame, freeing its root slot.
+    pub(crate) fn pop_value(&self, tid: ThreadId) -> Option<Value> {
+        let popped = {
+            let mut stacks = self.stacks.borrow_mut();
+            let stack = stacks.get_mut(&tid)?;
+            if stack.slots.len() > stack.base() {
+                stack.slots.pop()
+            } else {
+                None
+            }
+        }?;
+        let val = popped.value;
+        self.unroot_slot(popped.root);
+        Some(val)
+    }
+
+    /// Peeks the top `n` values from thread `tid`'s current frame (in bottom-to-top order) WITHOUT popping or
+    /// unrooting them, so values stay GC-rooted across a VM call.
+    pub(crate) fn peek_top_n(&self, tid: ThreadId, n: usize) -> Vec<Value> {
+        let stacks = self.stacks.borrow();
+        let Some(stack) = stacks.get(&tid) else {
+            return Vec::new();
+        };
+        let avail = stack.top();
+        let take = n.min(avail);
+        let start = stack.slots.len() - take;
+        stack.slots[start..].iter().map(|s| s.value).collect()
+    }
+
+    /// Pops top `n` values from thread `tid`'s current frame (in bottom-to-top order), freeing their roots.
+    pub(crate) fn pop_n_values(&self, tid: ThreadId, n: usize) -> Vec<Value> {
+        let drained: Vec<StackSlot> = {
+            let mut stacks = self.stacks.borrow_mut();
+            let Some(stack) = stacks.get_mut(&tid) else {
+                return Vec::new();
+            };
+            let base = stack.base();
+            let avail = stack.slots.len().saturating_sub(base);
+            let take = n.min(avail);
+            let start = stack.slots.len() - take;
+            stack.slots.drain(start..).collect()
+        };
+        let mut values = Vec::with_capacity(drained.len());
+        let mut roots = Vec::new();
+        for slot in drained {
+            values.push(slot.value);
+            if let Some(id) = slot.root {
+                roots.push(id);
+            }
+        }
+        if !roots.is_empty() {
+            let _ = self.with_vm_host(|vm| {
+                for id in roots {
+                    vm.free_root(id);
+                }
+                Ok(())
+            });
+        }
+        values
+    }
+
+    /// Gets the `Value` at stack index or pseudo-index `idx` on thread `tid`.
+    pub(crate) fn get_index(&self, tid: ThreadId, idx: c_int) -> Option<Value> {
+        if idx == LUA_REGISTRYINDEX {
+            return Some(Value::Table(self.registry));
+        }
+        if idx == LUA_GLOBALSINDEX {
+            return Some(Value::Table(self.with_vm_ref(Vm::globals)));
+        }
+        if idx == LUA_ENVIRONINDEX {
+            let func = {
+                let stacks = self.stacks.borrow();
+                stacks.get(&tid).and_then(|s| s.frames.last()?.func)
+            };
+            let env = match func {
+                Some(fid) => self.c_closure_env(fid),
+                None => self.with_vm_ref(Vm::globals),
+            };
+            return Some(Value::Table(env));
+        }
+        if idx < LUA_GLOBALSINDEX {
+            // Upvalue index: 1-based `i = LUA_GLOBALSINDEX - idx` (overflow-free for all `c_int`).
+            // Our C closures store `env` at internal upvalue 0 and C upvalues at `1..=nup`.
+            let i = LUA_GLOBALSINDEX.abs_diff(idx) as usize;
+            let func = {
+                let stacks = self.stacks.borrow();
+                stacks.get(&tid).and_then(|s| s.frames.last()?.func)
+            }?;
+            return self.with_vm_ref(|vm| vm.get_upvalue(Value::Function(func), i).map(|(_, v)| v));
+        }
+        let stacks = self.stacks.borrow();
+        let stack = stacks.get(&tid)?;
+        let pos = stack.resolve_slot(idx)?;
+        Some(stack.slots[pos].value)
+    }
+
+    /// Reads the environment table of a C closure (`upvalues[0]`, falling back to `vm.globals()`).
+    pub(crate) fn c_closure_env(&self, fid: FuncId) -> TableId {
+        self.with_vm_ref(|vm| match vm.get_upvalue(Value::Function(fid), 0) {
+            Some((_, Value::Table(t))) => t,
+            _ => vm.globals(),
+        })
+    }
+
+    /// Returns whether `fid` is a C closure registered via `lua_pushcclosure`.
+    pub(crate) fn is_c_closure(&self, fid: FuncId) -> bool {
+        self.c_funcs.borrow().contains_key(&fid)
+    }
+
+    /// Returns (or lazily allocates) the stable `*mut lua_State` wrapper for `tid`.
+    pub(crate) fn thread_state_ptr(&self, tid: ThreadId) -> *mut lua_State {
+        if tid == self.main_thread {
+            return self.main_state.get();
+        }
+        let mut map = self.thread_states.borrow_mut();
+        if let Some(boxed) = map.get_mut(&tid) {
+            return core::ptr::from_mut(boxed.as_mut());
+        }
+        let mut boxed = Box::new(lua_State {
+            shared: core::ptr::from_ref(self),
+            thread: Some(tid),
+            is_main: false,
+        });
+        let ptr = core::ptr::from_mut(boxed.as_mut());
+        map.insert(tid, boxed);
+        drop(map);
+        self.stacks
+            .borrow_mut()
+            .entry(tid)
+            .or_insert_with(ThreadCStack::new);
+        ptr
+    }
+
+    /// Interns (or creates) a `LightUserdata` value for raw pointer address `addr`.
+    pub(crate) fn intern_light_userdata(&self, addr: usize) -> Result<Value, LuaError> {
+        if let Some(&existing) = self.light_ud.borrow().get(&addr) {
+            let live = self.with_vm_ref(|vm| {
+                vm.userdata_ref::<LightUserdata>(existing)
+                    .is_some_and(|ud| ud.0 == addr)
+            });
+            if live {
+                return Ok(existing);
+            }
+        }
+        let val = self.with_vm_host(|vm| vm.userdata(LightUserdata(addr), None, 0))?;
+        let need_prune = {
+            let mut map = self.light_ud.borrow_mut();
+            map.insert(addr, val);
+            map.len() >= self.light_ud_prune_at.get()
+        };
+        if need_prune {
+            self.prune_light_userdata();
+        }
+        Ok(val)
+    }
+
+    fn prune_light_userdata(&self) {
+        let mut map = self.light_ud.borrow_mut();
+        self.with_vm_ref(|vm| {
+            map.retain(|&addr, &mut v| {
+                vm.userdata_ref::<LightUserdata>(v)
+                    .is_some_and(|ud| ud.0 == addr)
+            });
+        });
+        let next = map.len().saturating_mul(2).max(256);
+        self.light_ud_prune_at.set(next);
+    }
+
+    /// Records a newly created C closure in `c_funcs`, lazily pruning collected closures.
+    pub(crate) fn register_c_func(&self, fid: FuncId, func: lua_CFunction) {
+        let need_prune = {
+            let mut map = self.c_funcs.borrow_mut();
+            map.insert(fid, func);
+            map.len() >= self.c_funcs_prune_at.get()
+        };
+        if need_prune {
+            let mut map = self.c_funcs.borrow_mut();
+            self.with_vm_ref(|vm| {
+                map.retain(|&id, _| vm.is_function_live(id));
+            });
+            let next = map.len().saturating_mul(2).max(256);
+            self.c_funcs_prune_at.set(next);
+        }
+    }
+
+    /// Lazily prunes coroutine wrappers whose `ThreadId`s have been garbage-collected and whose C stacks are empty.
+    pub(crate) fn prune_dead_threads(&self) {
+        let dead: Vec<ThreadId> = {
+            let map = self.thread_states.borrow();
+            if map.len() < 64 {
+                return;
+            }
+            self.with_vm_ref(|vm| {
+                map.keys()
+                    .copied()
+                    .filter(|&tid| !vm.is_thread_live(tid))
+                    .collect()
+            })
+        };
+        if dead.is_empty() {
+            return;
+        }
+        let mut removed_slots = Vec::new();
+        {
+            let mut tmap = self.thread_states.borrow_mut();
+            let mut smap = self.stacks.borrow_mut();
+            for tid in dead {
+                tmap.remove(&tid);
+                if let Some(st) = smap.remove(&tid) {
+                    removed_slots.extend(st.slots);
+                }
+            }
+        }
+        self.unroot_slots(removed_slots);
+    }
+
+    /// Returns the `LUA_T*` type tag for `value`.
+    pub(crate) fn value_type_tag(&self, value: Value) -> c_int {
+        match value {
+            Value::Nil => LUA_TNIL,
+            Value::Boolean(_) => LUA_TBOOLEAN,
+            Value::Number(_) => LUA_TNUMBER,
+            Value::String(_) => LUA_TSTRING,
+            Value::Table(_) => LUA_TTABLE,
+            Value::Function(_) => LUA_TFUNCTION,
+            Value::Userdata(_) => {
+                let is_light =
+                    self.with_vm_ref(|vm| vm.userdata_ref::<LightUserdata>(value).is_some());
+                if is_light {
+                    LUA_TLIGHTUSERDATA
+                } else {
+                    LUA_TUSERDATA
+                }
+            }
+            Value::Thread(_) => LUA_TTHREAD,
+            Value::Cell(_) => LUA_TNONE,
+        }
+    }
+
+    /// Converts slot at `idx` to a NUL-terminated C string (converting numbers to strings in-place per Lua 5.1!).
+    /// Returns `(ptr, byte_len)` where `ptr` stays valid as long as the slot stays on the stack (or frame for pseudo-indices).
+    pub(crate) fn tolstring(
+        &self,
+        tid: ThreadId,
+        idx: c_int,
+    ) -> Result<Option<(*const c_char, usize)>, LuaError> {
+        let Some(val) = self.get_index(tid, idx) else {
+            return Ok(None);
+        };
+        let slot_pos = {
+            let stacks = self.stacks.borrow();
+            stacks.get(&tid).and_then(|s| s.resolve_slot(idx))
+        };
+
+        // Fast path: already a cached string in a real stack slot.
+        if let Some(pos) = slot_pos {
+            let stacks = self.stacks.borrow();
+            if let Some(st) = stacks.get(&tid) {
+                if matches!(st.slots[pos].value, Value::String(_)) {
+                    if let Some(ref buf) = st.slots[pos].cstr {
+                        return Ok(Some((buf.as_ptr().cast::<c_char>(), buf.len() - 1)));
+                    }
+                }
+            }
+        }
+
+        // Obtain bytes (coercing number -> Lua string if needed).
+        let (final_val, raw_bytes): (Value, Vec<u8>) = match val {
+            Value::String(_) => {
+                let Some(bytes) = self.with_vm_ref(|vm| vm.bytes(val).map(<[u8]>::to_vec)) else {
+                    return Ok(None);
+                };
+                (val, bytes)
+            }
+            Value::Number(n) => {
+                let formatted = luagee::number::format(n);
+                let bytes = formatted.into_bytes();
+                let new_str = self.with_vm_host(|vm| vm.new_string(&bytes))?;
+                (new_str, bytes)
+            }
+            _ => return Ok(None),
+        };
+
+        let len = raw_bytes.len();
+        let mut nul_buf = Vec::with_capacity(len + 1);
+        nul_buf.extend_from_slice(&raw_bytes);
+        nul_buf.push(0);
+        let boxed = nul_buf.into_boxed_slice();
+        let ptr = boxed.as_ptr().cast::<c_char>();
+
+        if let Some(pos) = slot_pos {
+            // If coerced from number -> string, replace value in-place and root the new string.
+            let old_root = {
+                let stacks = self.stacks.borrow();
+                stacks.get(&tid).and_then(|s| s.slots[pos].root)
+            };
+            let new_root = if final_val != val {
+                match old_root {
+                    Some(id) => {
+                        self.with_vm_host(|vm| vm.set_root(id, final_val))?;
+                        Some(id)
+                    }
+                    None => self.root_value(final_val)?,
+                }
+            } else {
+                old_root
+            };
+            let mut stacks = self.stacks.borrow_mut();
+            if let Some(st) = stacks.get_mut(&tid) {
+                st.slots[pos].value = final_val;
+                st.slots[pos].root = new_root;
+                st.slots[pos].cstr = Some(boxed);
+            }
+        } else {
+            // Pseudo-index: store cached buffer in the active C frame.
+            let mut stacks = self.stacks.borrow_mut();
+            let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+            if let Some(frame) = st.frames.last_mut() {
+                frame.temp_cstrs.push(boxed);
+            }
+        }
+
+        Ok(Some((ptr, len)))
+    }
+
+    /// Stores a NUL-terminated string in the current C frame's temporary cache and returns its pointer.
+    pub(crate) fn cache_frame_cstr(&self, tid: ThreadId, bytes: &[u8]) -> *const c_char {
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        let boxed = buf.into_boxed_slice();
+        let ptr = boxed.as_ptr().cast::<c_char>();
+        let mut stacks = self.stacks.borrow_mut();
+        let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        if let Some(frame) = st.frames.last_mut() {
+            frame.temp_cstrs.push(boxed);
+        }
+        ptr
+    }
+
+    /// Stores a deduplicated NUL-terminated debug string for the lifetime of the state (for `lua_getinfo` `ar->source`).
+    pub(crate) fn cache_debug_cstr(&self, bytes: &[u8]) -> *const c_char {
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        let boxed = buf.into_boxed_slice();
+        let mut set = self.debug_cstrs.borrow_mut();
+        if let Some(existing) = set.get(boxed.as_ref()) {
+            return existing.as_ptr().cast::<c_char>();
+        }
+        let ptr = boxed.as_ptr().cast::<c_char>();
+        set.insert(boxed);
+        ptr
+    }
+
+    /// Current fuel spent in this tick (including any in-progress top-level call).
+    pub(crate) fn fuel_used(&self) -> u64 {
+        let (limits, tick_left, call_left) =
+            self.with_vm_ref(|vm| (vm.limits(), vm.tick_fuel_left(), vm.fuel_left()));
+        let tick_spent = limits.fuel_per_tick.saturating_sub(tick_left);
+        let active_spent = match self.active_call_budget.get() {
+            Some(budget) => budget.saturating_sub(call_left),
+            None => 0,
+        };
+        tick_spent.saturating_add(active_spent)
+    }
+
+    /// Creates a `HostFn` trampoline wrapping `c_fn` for `lua_pushcclosure`.
+    pub(crate) fn make_c_trampoline(&self, c_fn: lua_CFunction) -> Rc<luagee::HostFn> {
+        let shared_addr = core::ptr::from_ref(self) as usize;
+        Rc::new(move |vm: &mut Vm, args: Args| {
+            // SAFETY: `SharedState` owns `Box<Lua>` and drops `Lua` (and thus this closure) BEFORE freeing
+            // `SharedState`, so `shared_addr` always points to the live `SharedState`.
+            let shared = unsafe { &*(shared_addr as *const SharedState) };
+
+            let tid = vm.current_thread();
+            let func_id = vm.active_function(args);
+            let thread_L = shared.thread_state_ptr(tid);
+
+            // Prepare argument values and allocate roots before entering C; clean up partial roots on OOM.
+            let argc = args.len();
+            let mut arg_slots: Vec<StackSlot> = Vec::with_capacity(argc);
+            for i in 0..argc {
+                let v = vm.arg(args, i);
+                let root = if is_gc_value(v) {
+                    match vm.alloc_root(v) {
+                        Ok(id) => Some(id),
+                        Err(err) => {
+                            for s in arg_slots {
+                                if let Some(id) = s.root {
+                                    vm.free_root(id);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
+                arg_slots.push(StackSlot {
+                    value: v,
+                    root,
+                    cstr: None,
+                });
+            }
+
+            let frame_base = {
+                let mut stacks = shared.stacks.borrow_mut();
+                let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+                let base = st.slots.len();
+                st.frames.push(CFrame::new(base, func_id));
+                st.slots.extend(arg_slots);
+                base
+            };
+
+            let vm_ptr = core::ptr::from_mut(vm);
+            let prev_vm = shared.active_vm.replace(vm_ptr);
+            shared
+                .protected_depth
+                .set(shared.protected_depth.get().saturating_add(1));
+            let guard = CallbackGuard { shared, prev_vm };
+
+            // Call the C function inside `catch_unwind` so `lua_error` unwinds stop strictly here
+            // and NEVER cross `luagee`'s `UnwindScope`.
+            let call_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `c_fn` is a user-supplied C callback invoked with a valid `lua_State *` whose
+                // `active_vm` is bound to `vm` and whose C-stack frame holds the function's arguments.
+                unsafe { c_fn(thread_L) }
+            }));
+
+            drop(guard);
+
+            match call_res {
+                Ok(nret) => {
+                    let (yielded, yield_n, drained_slots) = {
+                        let mut stacks = shared.stacks.borrow_mut();
+                        let st = stacks
+                            .get_mut(&tid)
+                            .expect("thread C-stack exists for active frame");
+                        let frame = st.frames.pop().expect("active C frame exists");
+                        let drained: Vec<StackSlot> = st.slots.drain(frame_base..).collect();
+                        (frame.yielded, frame.yield_nresults, drained)
+                    };
+
+                    let want = if yielded {
+                        yield_n
+                    } else if nret > 0 {
+                        nret as usize
+                    } else {
+                        0
+                    };
+                    let start = drained_slots.len().saturating_sub(want);
+                    let results: Vec<Value> =
+                        drained_slots[start..].iter().map(|s| s.value).collect();
+
+                    // Push results to `vm` BEFORE freeing root slots so results stay GC-rooted continuously.
+                    let vm_res = if yielded {
+                        vm.yield_results(&results)
+                    } else {
+                        vm.results(&results)
+                    };
+                    for s in drained_slots {
+                        if let Some(id) = s.root {
+                            vm.free_root(id);
+                        }
+                    }
+                    vm_res
+                }
+                Err(payload) => {
+                    let raise_info = payload
+                        .downcast_ref::<LuaRaise>()
+                        .map(|r| (r.located, r.tid));
+                    let (err_val, drained_slots) = {
+                        let mut stacks = shared.stacks.borrow_mut();
+                        let st = stacks
+                            .get_mut(&tid)
+                            .expect("thread C-stack exists for active frame");
+                        let _ = st.frames.pop();
+                        let top_val = if st.slots.len() > frame_base {
+                            st.slots.last().map_or(Value::Nil, |s| s.value)
+                        } else {
+                            Value::Nil
+                        };
+                        let mut drained: Vec<StackSlot> = st.slots.drain(frame_base..).collect();
+                        let err_val = match raise_info {
+                            Some((_, err_tid)) if err_tid != tid => {
+                                if let Some(other) = stacks.get_mut(&err_tid) {
+                                    if other.slots.len() > other.base() {
+                                        if let Some(slot) = other.slots.pop() {
+                                            let v = slot.value;
+                                            drained.push(slot);
+                                            v
+                                        } else {
+                                            top_val
+                                        }
+                                    } else {
+                                        top_val
+                                    }
+                                } else {
+                                    top_val
+                                }
+                            }
+                            _ => top_val,
+                        };
+                        (err_val, drained)
+                    };
+
+                    // Free root slots (never triggers GC, so `err_val` remains valid until `call_native` takes it).
+                    for s in drained_slots {
+                        if let Some(id) = s.root {
+                            vm.free_root(id);
+                        }
+                    }
+
+                    if let Some((located, _)) = raise_info {
+                        Err(LuaError::runtime(
+                            err_val,
+                            luagee::Traceback::default(),
+                            located,
+                        ))
+                    } else if let Some(limit) = payload.downcast_ref::<LuaLimitRaise>() {
+                        Err(LuaError::Limit(limit.0))
+                    } else {
+                        Err(vm.error("unexpected panic inside C callback"))
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Raises the error object currently on top of `L`'s stack. Never returns.
+///
+/// Inside a protected boundary (`lua_CFunction` or `lua_cpcall`), unwinds via `panic_any(LuaRaise)`.
+/// At top level (unprotected), calls `atpanic` if set and aborts cleanly so no Rust panic crosses `extern "C"`.
+pub(crate) fn raise_top_error(L: *mut lua_State, located: bool) -> ! {
+    // SAFETY: Caller verified `L` is a live `lua_State`.
+    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
+        std::process::abort();
+    };
+    if shared.protected_depth.get() > 0 {
+        std::panic::panic_any(LuaRaise {
+            located,
+            tid: thread_id_of(st, shared),
+        });
+    }
+    unprotected_panic(L, st, shared)
+}
+
+/// Handles a `LuaError` returned by an internal `Vm` operation during a C-API call. Never returns.
+pub(crate) fn raise_vm_error(L: *mut lua_State, err: LuaError) -> ! {
+    // SAFETY: Caller verified `L` is a live `lua_State`.
+    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
+        std::process::abort();
+    };
+    let tid = thread_id_of(st, shared);
+    match err {
+        LuaError::Runtime(thrown) => {
+            if shared.push_value(tid, thrown.value).is_err() {
+                shared.push_oom_string(tid);
+            }
+            raise_top_error(L, thrown.located)
+        }
+        LuaError::Limit(limit) => {
+            if shared.protected_depth.get() > 0 {
+                std::panic::panic_any(LuaLimitRaise(limit));
+            }
+            shared.push_limit_message(tid, limit);
+            unprotected_panic(L, st, shared)
+        }
+    }
+}
+
+/// Handles an unprotected error outside any `lua_pcall`/`lua_cpcall`/`lua_CFunction`. Never returns.
+fn unprotected_panic(L: *mut lua_State, st: &lua_State, shared: &SharedState) -> ! {
+    if let Some(panicf) = shared.panicf.get() {
+        // SAFETY: User-registered panic handler invoked with valid `L` and error message on top of stack.
+        let _ = unsafe { panicf(L) };
+    }
+    let tid = thread_id_of(st, shared);
+    let msg = shared
+        .tolstring(tid, -1)
+        .ok()
+        .flatten()
+        .map(|(ptr, len)| {
+            // SAFETY: `tolstring` returned a valid pointer to `len` bytes.
+            let slice = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+            String::from_utf8_lossy(slice).into_owned()
+        })
+        .unwrap_or_else(|| "(error object is not a string)".to_owned());
+    eprintln!("PANIC: unprotected error in call to Lua API ({msg})");
+    std::process::abort();
+}
+
+/// Converts a non-null C string pointer to `&[u8]`.
+///
+/// # Safety
+/// `s` must be null or point to a valid NUL-terminated C string.
+#[inline]
+pub(crate) unsafe fn cstr_bytes<'a>(s: *const c_char) -> Option<&'a [u8]> {
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees non-null `s` points to a valid NUL-terminated C string.
+    Some(unsafe { CStr::from_ptr(s) }.to_bytes())
+}
+
+/// Ensures `sz` extra slots can be pushed without exceeding `LUAI_MAXSTACK`.
+pub(crate) fn check_stack_capacity(st: &lua_State, shared: &SharedState, extra: c_int) -> bool {
+    if extra < 0 {
+        return false;
+    }
+    let tid = thread_id_of(st, shared);
+    let stacks = shared.stacks.borrow();
+    let cur = stacks.get(&tid).map_or(0, |s| s.slots.len());
+    cur.checked_add(extra as usize)
+        .is_some_and(|total| total <= LUAI_MAXSTACK)
+}
+
+/// Maps `Limit` to Lua 5.1 status code (`LUA_ERRMEM` for memory limit, `LUA_ERRRUN` for fuel/other limits).
+#[inline]
+pub(crate) fn limit_to_status(limit: Limit) -> c_int {
+    match limit {
+        Limit::Memory => LUA_ERRMEM,
+        _ => LUA_ERRRUN,
+    }
+}
+
+/// Maps `ThreadStatusKind` + recorded status to `lua_status` return code.
+pub(crate) fn compute_thread_status(st: &lua_State, shared: &SharedState) -> c_int {
+    let tid = thread_id_of(st, shared);
+    if tid == shared.main_thread {
+        return LUA_OK;
+    }
+    let recorded = shared
+        .stacks
+        .borrow()
+        .get(&tid)
+        .map_or(LUA_OK, |s| s.status);
+    match shared.with_vm_ref(|vm| vm.thread_status(tid)) {
+        Some(luagee::ThreadStatusKind::Suspended) => LUA_YIELD,
+        Some(
+            luagee::ThreadStatusKind::Fresh
+            | luagee::ThreadStatusKind::Running
+            | luagee::ThreadStatusKind::Normal,
+        ) => LUA_OK,
+        Some(luagee::ThreadStatusKind::Dead) => {
+            if recorded == LUA_YIELD {
+                LUA_OK
+            } else {
+                recorded
+            }
+        }
+        None => recorded,
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "luagee_capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Lua 5.1 C-API (cdylib + staticlib) over the safe, sandboxed, deterministic luagee interpreter."
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+luagee = { path = "../luagee", default-features = false }
+
+[lints]
+workspace = true

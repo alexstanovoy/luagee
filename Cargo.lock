@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "luagee"
 version = "0.1.5"
+
+[[package]]
+name = "luagee_capi"
+version = "0.1.5"
+dependencies = [
+ "luagee",
+]
