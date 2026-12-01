@@ -1,0 +1,1346 @@
+//! Integration tests for `luagee_capi`: Lua 5.1 C-API coverage, reentrancy, unwinding, GC rooting,
+//! userdata, coroutines, sandbox limits, and determinism.
+
+#![allow(non_snake_case)]
+
+use core::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr;
+
+use luagee_capi::*;
+
+unsafe fn cstr(ptr: *const c_char) -> String {
+    assert!(!ptr.is_null(), "expected non-null C string");
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe fn dostring(L: *mut lua_State, code: &CStr) -> c_int {
+    let rc = unsafe { luaL_loadstring(L, code.as_ptr()) };
+    if rc != LUA_OK {
+        return rc;
+    }
+    unsafe { lua_pcall(L, 0, LUA_MULTRET, 0) }
+}
+
+struct StateGuard(*mut lua_State);
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        unsafe { lua_close(self.0) };
+    }
+}
+
+#[test]
+fn stack_ops_types_and_string_stability() {
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+
+        assert_eq!(lua_gettop(L), 0);
+        lua_pushnil(L);
+        lua_pushboolean(L, 1);
+        lua_pushinteger(L, 42);
+        lua_pushnumber(L, 3.5);
+        lua_pushlstring(L, b"a\0b".as_ptr().cast::<c_char>(), 3);
+        lua_pushstring(L, ptr::null()); // Lua 5.1: NULL pushes nil
+
+        assert_eq!(lua_gettop(L), 6);
+        assert_eq!(lua_type(L, 1), LUA_TNIL);
+        assert_eq!(lua_type(L, 2), LUA_TBOOLEAN);
+        assert_eq!(lua_type(L, 3), LUA_TNUMBER);
+        assert_eq!(lua_type(L, 4), LUA_TNUMBER);
+        assert_eq!(lua_type(L, 5), LUA_TSTRING);
+        assert_eq!(lua_type(L, 6), LUA_TNIL);
+        assert_eq!(lua_type(L, 99), LUA_TNONE);
+        assert_eq!(lua_type(L, 0), LUA_TNONE);
+
+        assert_eq!(cstr(lua_typename(L, LUA_TNONE)), "no value");
+        assert_eq!(cstr(lua_typename(L, LUA_TLIGHTUSERDATA)), "userdata");
+        assert_eq!(cstr(lua_typename(L, LUA_TUSERDATA)), "userdata");
+        assert_eq!(cstr(lua_typename(L, LUA_TTABLE)), "table");
+
+        assert_eq!(lua_toboolean(L, 1), 0);
+        assert_eq!(lua_toboolean(L, 2), 1);
+        assert_eq!(lua_tointeger(L, 3), 42);
+        assert_eq!(lua_tonumber(L, 4).to_bits(), 3.5_f64.to_bits());
+
+        // Embedded NUL string + pointer stability across many subsequent stack pushes (Vec reallocation!).
+        let mut slen: usize = 0;
+        let sptr = lua_tolstring(L, 5, &mut slen);
+        assert_eq!(slen, 3);
+        let raw = core::slice::from_raw_parts(sptr.cast::<u8>(), 4);
+        assert_eq!(raw, b"a\0b\0");
+
+        for i in 0..200 {
+            lua_pushinteger(L, i);
+        }
+        // `sptr` MUST remain valid after 200 pushes because the string stays at slot 5!
+        let raw_after = core::slice::from_raw_parts(sptr.cast::<u8>(), 4);
+        assert_eq!(raw_after, b"a\0b\0");
+
+        // Shrink back to 5.
+        lua_settop(L, 5);
+        assert_eq!(lua_gettop(L), 5);
+
+        // Number-to-string in-place conversion on `lua_tolstring`.
+        let mut nlen = 0usize;
+        let nptr = lua_tolstring(L, 3, &mut nlen);
+        assert_eq!(nlen, 2);
+        assert_eq!(cstr(nptr), "42");
+        assert_eq!(lua_type(L, 3), LUA_TSTRING);
+        assert_eq!(lua_isnumber(L, 3), 1);
+        assert_eq!(lua_tointeger(L, 3), 42);
+
+        // Insert / remove / replace / pushvalue.
+        lua_pushvalue(L, 3);
+        assert_eq!(lua_gettop(L), 6);
+        lua_insert(L, 1);
+        assert_eq!(cstr(lua_tolstring(L, 1, ptr::null_mut())), "42");
+        lua_remove(L, 1);
+        assert_eq!(lua_gettop(L), 5);
+        lua_pushinteger(L, 999);
+        lua_replace(L, 2);
+        assert_eq!(lua_gettop(L), 5);
+        assert_eq!(lua_tointeger(L, 2), 999);
+
+        // `lua_checkstack`
+        assert_eq!(lua_checkstack(L, 100), 1);
+        assert_eq!(lua_checkstack(L, 1_000_000), 0);
+        assert_eq!(lua_checkstack(L, -1), 0);
+
+        // Null state safety
+        assert_eq!(lua_gettop(ptr::null_mut()), 0);
+        assert_eq!(lua_type(ptr::null_mut(), 1), LUA_TNONE);
+        assert_eq!(luagee_memory_used(ptr::null_mut()), 0);
+        assert_eq!(luagee_fuel_used(ptr::null_mut()), 0);
+    }
+}
+
+#[test]
+fn tables_metatables_comparisons_concat_and_next() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // Table creation, rawgeti/rawseti, field access, deterministic `lua_next`.
+        lua_createtable(L, 2, 2);
+        lua_pushinteger(L, 10);
+        lua_rawseti(L, -2, 1);
+        lua_pushinteger(L, 20);
+        lua_rawseti(L, -2, 2);
+        lua_pushstring(L, c"first".as_ptr());
+        lua_setfield(L, -2, c"a".as_ptr());
+        lua_pushstring(L, c"second".as_ptr());
+        lua_setfield(L, -2, c"b".as_ptr());
+        assert_eq!(lua_objlen(L, -1), 2);
+
+        lua_rawgeti(L, -1, 2);
+        assert_eq!(lua_tointeger(L, -1), 20);
+        lua_settop(L, -2);
+
+        // Iterate with `lua_next` — deterministic order: 1, 2, "a", "b".
+        let mut keys = Vec::new();
+        lua_pushnil(L);
+        while lua_next(L, -2) != 0 {
+            lua_pushvalue(L, -2); // duplicate key so tolstring doesn't mutate it during next!
+            keys.push(cstr(lua_tolstring(L, -1, ptr::null_mut())));
+            lua_settop(L, -3); // pop dup key + value, keep original key
+        }
+        assert_eq!(keys, vec!["1", "2", "a", "b"]);
+        lua_settop(L, 0);
+
+        // Metamethods: __index, __eq, __lt, __concat.
+        let rc = dostring(
+            L,
+            c"
+            mt = {
+                __index = function(t, k) return 'fallback:' .. k end,
+                __eq = function(a, b) return a.v == b.v end,
+                __lt = function(a, b) return a.v < b.v end,
+                __concat = function(a, b) return tostring(a.v) .. '+' .. tostring(b.v) end,
+            }
+            t1 = setmetatable({ v = 10 }, mt)
+            t2 = setmetatable({ v = 10 }, mt)
+            t3 = setmetatable({ v = 25 }, mt)
+            ",
+        );
+        assert_eq!(rc, LUA_OK);
+
+        lua_getfield(L, LUA_GLOBALSINDEX, c"t1".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"t2".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"t3".as_ptr());
+
+        assert_eq!(lua_rawequal(L, 1, 2), 0);
+        assert_eq!(lua_equal(L, 1, 2), 1);
+        assert_eq!(lua_equal(L, 1, 3), 0);
+        assert_eq!(lua_lessthan(L, 1, 3), 1);
+        assert_eq!(lua_lessthan(L, 3, 1), 0);
+
+        lua_getfield(L, 1, c"missing".as_ptr());
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "fallback:missing"
+        );
+        lua_settop(L, -2);
+
+        // Concat t1 .. t3 via __concat
+        lua_pushvalue(L, 1);
+        lua_pushvalue(L, 3);
+        lua_concat(L, 2);
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "10+25");
+    }
+}
+
+unsafe extern "C-unwind" fn counter_closure(L: *mut lua_State) -> c_int {
+    unsafe {
+        let cur = lua_tointeger(L, lua_upvalueindex(1));
+        let step = luaL_optinteger(L, 1, 1);
+        let next = cur + step;
+        lua_pushinteger(L, next);
+        lua_replace(L, lua_upvalueindex(1));
+        lua_pushinteger(L, next);
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn read_env_fn(L: *mut lua_State) -> c_int {
+    unsafe {
+        lua_getfield(L, LUA_ENVIRONINDEX, c"secret".as_ptr());
+        1
+    }
+}
+
+#[test]
+fn c_closures_upvalues_and_environments() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // C closure with mutable upvalue
+        lua_pushinteger(L, 100);
+        lua_pushcclosure(L, Some(counter_closure), 1);
+        assert_eq!(lua_iscfunction(L, -1), 1);
+        assert!(lua_tocfunction(L, -1).is_some());
+
+        // Inspect/mutate C upvalue via `lua_getupvalue` / `lua_setupvalue`
+        let uname = lua_getupvalue(L, -1, 1);
+        assert!(!uname.is_null());
+        assert_eq!(lua_tointeger(L, -1), 100);
+        lua_settop(L, -2);
+
+        lua_pushinteger(L, 200);
+        assert!(!lua_setupvalue(L, -2, 1).is_null());
+        assert!(lua_getupvalue(L, -1, 2).is_null());
+
+        lua_setfield(L, LUA_GLOBALSINDEX, c"counter".as_ptr());
+
+        assert_eq!(
+            dostring(L, c"return counter(), counter(5), counter(10)"),
+            LUA_OK
+        );
+        assert_eq!(lua_tointeger(L, 1), 201);
+        assert_eq!(lua_tointeger(L, 2), 206);
+        assert_eq!(lua_tointeger(L, 3), 216);
+        lua_settop(L, 0);
+
+        // C closure custom environment (`lua_setfenv` + `LUA_ENVIRONINDEX`)
+        lua_pushcclosure(L, Some(read_env_fn), 0);
+        lua_createtable(L, 0, 1);
+        lua_pushstring(L, c"from_c_env".as_ptr());
+        lua_setfield(L, -2, c"secret".as_ptr());
+        assert_eq!(lua_setfenv(L, -2), 1);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"read_env".as_ptr());
+
+        assert_eq!(dostring(L, c"return read_env()"), LUA_OK);
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "from_c_env");
+        lua_settop(L, 0);
+
+        // Lua closure `lua_getupvalue` / `lua_setupvalue`
+        assert_eq!(
+            dostring(L, c"local x = 7; return function() return x end"),
+            LUA_OK
+        );
+        let nm = lua_getupvalue(L, -1, 1);
+        assert_eq!(cstr(nm), "x");
+        assert_eq!(lua_tointeger(L, -1), 7);
+        lua_settop(L, -2);
+        lua_pushinteger(L, 77);
+        assert_eq!(cstr(lua_setupvalue(L, -2, 1)), "x");
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 77);
+    }
+}
+
+#[repr(C)]
+struct PairUd {
+    a: i64,
+    b: i64,
+}
+
+unsafe extern "C-unwind" fn pair_sum(L: *mut lua_State) -> c_int {
+    unsafe {
+        let p = luaL_checkudata(L, 1, c"PairUd".as_ptr()).cast::<PairUd>();
+        lua_pushinteger(L, ((*p).a + (*p).b) as lua_Integer);
+        1
+    }
+}
+
+#[test]
+fn full_and_light_userdata_with_metatables_and_gc() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // Full userdata alignment & size
+        let zero_ud = lua_newuserdata(L, 0);
+        assert!(!zero_ud.is_null());
+        assert_eq!(lua_objlen(L, -1), 0);
+        assert_eq!(lua_type(L, -1), LUA_TUSERDATA);
+        assert_eq!(lua_isuserdata(L, -1), 1);
+        lua_settop(L, 0);
+
+        assert_eq!(luaL_newmetatable(L, c"PairUd".as_ptr()), 1);
+        assert_eq!(luaL_newmetatable(L, c"PairUd".as_ptr()), 0);
+        lua_settop(L, -2);
+        lua_pushcclosure(L, Some(pair_sum), 0);
+        lua_setfield(L, -2, c"sum".as_ptr());
+        lua_pushvalue(L, -1);
+        lua_setfield(L, -2, c"__index".as_ptr());
+        lua_settop(L, 0);
+
+        let raw = lua_newuserdata(L, core::mem::size_of::<PairUd>());
+        assert!(!raw.is_null());
+        assert_eq!(raw as usize % 16, 0, "userdata must be 16-byte aligned");
+        assert_eq!(lua_objlen(L, -1), core::mem::size_of::<PairUd>());
+        let pair = raw.cast::<PairUd>();
+        (*pair).a = 19;
+        (*pair).b = 23;
+
+        // Attach userdata environment table too
+        lua_createtable(L, 0, 1);
+        lua_pushstring(L, c"ud_tag".as_ptr());
+        lua_setfield(L, -2, c"tag".as_ptr());
+        assert_eq!(lua_setfenv(L, -2), 1);
+
+        lua_getfield(L, LUA_REGISTRYINDEX, c"PairUd".as_ptr());
+        assert_eq!(lua_setmetatable(L, -2), 1);
+
+        // Verify userdata env
+        lua_getfenv(L, -1);
+        lua_getfield(L, -1, c"tag".as_ptr());
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "ud_tag");
+        lua_settop(L, -3);
+
+        lua_setfield(L, LUA_GLOBALSINDEX, c"mypair".as_ptr());
+
+        assert_eq!(dostring(L, c"return mypair:sum()"), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 42);
+        lua_settop(L, 0);
+
+        // Light userdata pointer equality & registry keying!
+        let mut sentinel_a: i32 = 1;
+        let mut sentinel_b: i32 = 2;
+        let pa = ptr::addr_of_mut!(sentinel_a).cast::<c_void>();
+        let pb = ptr::addr_of_mut!(sentinel_b).cast::<c_void>();
+
+        lua_pushlightuserdata(L, pa);
+        assert_eq!(lua_type(L, -1), LUA_TLIGHTUSERDATA);
+        assert_eq!(lua_isuserdata(L, -1), 1);
+        assert_eq!(lua_touserdata(L, -1), pa);
+        lua_pushstring(L, c"stored_under_pa".as_ptr());
+        lua_settable(L, LUA_REGISTRYINDEX);
+
+        // Look up again with a FRESH `lua_pushlightuserdata(L, pa)` after a full GC!
+        assert_eq!(lua_gc(L, LUA_GCCOLLECT, 0), 0);
+        lua_pushlightuserdata(L, pa);
+        lua_gettable(L, LUA_REGISTRYINDEX);
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "stored_under_pa"
+        );
+        lua_settop(L, 0);
+
+        // Equality in Lua scripts and `lua_rawequal`
+        lua_pushlightuserdata(L, pa);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"lud1".as_ptr());
+        lua_pushlightuserdata(L, pa);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"lud2".as_ptr());
+        lua_pushlightuserdata(L, pb);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"lud3".as_ptr());
+
+        assert_eq!(
+            dostring(
+                L,
+                c"return lud1 == lud2, rawequal(lud1, lud2), lud1 == lud3, type(lud1)"
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_toboolean(L, 1), 1);
+        assert_eq!(lua_toboolean(L, 2), 1);
+        assert_eq!(lua_toboolean(L, 3), 0);
+        assert_eq!(cstr(lua_tolstring(L, 4, ptr::null_mut())), "userdata");
+        lua_settop(L, 0);
+
+        // `luaL_checkudata` must reject light userdata!
+        lua_pushcclosure(L, Some(pair_sum), 0);
+        lua_pushlightuserdata(L, pa);
+        assert_eq!(lua_pcall(L, 1, 1, 0), LUA_ERRRUN);
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("PairUd expected"));
+    }
+}
+
+unsafe extern "C-unwind" fn nested_reentry_cb(L: *mut lua_State) -> c_int {
+    unsafe {
+        let depth = luaL_checkinteger(L, 1);
+        if depth <= 0 {
+            lua_pushinteger(L, 1);
+            return 1;
+        }
+        // Call back into Lua `recurse(depth - 1)` via `lua_pcall`!
+        lua_getfield(L, LUA_GLOBALSINDEX, c"recurse".as_ptr());
+        lua_pushinteger(L, depth - 1);
+        let rc = lua_pcall(L, 1, 1, 0);
+        if rc != LUA_OK {
+            lua_error(L);
+        }
+        let sub = lua_tointeger(L, -1);
+        lua_pushinteger(L, sub + depth);
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn raise_table_error(L: *mut lua_State) -> c_int {
+    unsafe {
+        lua_createtable(L, 0, 1);
+        lua_pushinteger(L, 404);
+        lua_setfield(L, -2, c"code".as_ptr());
+        lua_error(L);
+        0
+    }
+}
+
+unsafe extern "C-unwind" fn raise_laux_error(L: *mut lua_State) -> c_int {
+    unsafe {
+        let _ = luaL_checknumber(L, 1);
+        0
+    }
+}
+
+unsafe extern "C-unwind" fn cpcall_worker(L: *mut lua_State) -> c_int {
+    unsafe {
+        let flag = lua_touserdata(L, 1).cast::<i32>();
+        if *flag < 0 {
+            luagee_laux_error_str(L, c"cpcall boom".as_ptr());
+        }
+        *flag = 1234;
+        0
+    }
+}
+
+#[test]
+fn nested_reentrancy_and_lua_error_unwinding() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        lua_pushcclosure(L, Some(nested_reentry_cb), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"c_step".as_ptr());
+        lua_pushcclosure(L, Some(raise_table_error), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"throw_tbl".as_ptr());
+        lua_pushcclosure(L, Some(raise_laux_error), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"need_num".as_ptr());
+
+        assert_eq!(
+            dostring(
+                L,
+                c"
+                function recurse(n)
+                    return c_step(n)
+                end
+                return recurse(10)
+                "
+            ),
+            LUA_OK
+        );
+        // 1 + (1 + 2 + ... + 10) = 56
+        assert_eq!(lua_tointeger(L, -1), 56);
+        lua_settop(L, 0);
+
+        // Table error thrown from C, caught in Lua `pcall`
+        assert_eq!(
+            dostring(L, c"local ok, err = pcall(throw_tbl); return ok, err.code"),
+            LUA_OK
+        );
+        assert_eq!(lua_toboolean(L, 1), 0);
+        assert_eq!(lua_tointeger(L, 2), 404);
+        lua_settop(L, 0);
+
+        // Table error thrown from C, caught by C `lua_pcall`
+        lua_getfield(L, LUA_GLOBALSINDEX, c"throw_tbl".as_ptr());
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_ERRRUN);
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_getfield(L, -1, c"code".as_ptr());
+        assert_eq!(lua_tointeger(L, -1), 404);
+        lua_settop(L, 0);
+
+        // `luaL_checknumber` error inside C callback caught by `lua_pcall` with custom error handler!
+        assert_eq!(
+            dostring(
+                L,
+                c"
+                function handler(msg) return 'WRAPPED:' .. tostring(msg) end
+                function bad_handler() error('handler failed') end
+                function call_bad() return need_num('not_a_number') end
+                "
+            ),
+            LUA_OK
+        );
+
+        lua_getfield(L, LUA_GLOBALSINDEX, c"handler".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"call_bad".as_ptr());
+        assert_eq!(lua_pcall(L, 0, 0, 1), LUA_ERRRUN);
+        let msg = cstr(lua_tolstring(L, -1, ptr::null_mut()));
+        assert!(msg.starts_with("WRAPPED:"), "got: {msg}");
+        assert!(msg.contains("number expected, got string"), "got: {msg}");
+        lua_settop(L, 0);
+
+        // Failing error handler returns `LUA_ERRERR`
+        lua_getfield(L, LUA_GLOBALSINDEX, c"bad_handler".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"call_bad".as_ptr());
+        assert_eq!(lua_pcall(L, 0, 0, 1), LUA_ERRERR);
+        lua_settop(L, 0);
+
+        // `lua_cpcall` success and failure
+        let mut val: i32 = 1;
+        assert_eq!(
+            lua_cpcall(
+                L,
+                Some(cpcall_worker),
+                ptr::addr_of_mut!(val).cast::<c_void>()
+            ),
+            LUA_OK
+        );
+        assert_eq!(val, 1234);
+
+        let mut bad_val: i32 = -1;
+        assert_eq!(
+            lua_cpcall(
+                L,
+                Some(cpcall_worker),
+                ptr::addr_of_mut!(bad_val).cast::<c_void>()
+            ),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("cpcall boom"));
+        lua_settop(L, 0);
+
+        // State remains completely healthy after all caught errors!
+        assert_eq!(dostring(L, c"return 2 + 2"), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 4);
+    }
+}
+
+unsafe extern "C-unwind" fn c_yield_fn(L: *mut lua_State) -> c_int {
+    unsafe {
+        let x = luaL_checkinteger(L, 1);
+        lua_pushinteger(L, x * 10);
+        lua_yield(L, 1)
+    }
+}
+
+#[test]
+fn coroutines_resume_yield_and_status() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        lua_pushcclosure(L, Some(c_yield_fn), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"cyield".as_ptr());
+
+        let co = lua_newthread(L);
+        assert!(!co.is_null());
+        assert_eq!(lua_type(L, -1), LUA_TTHREAD);
+        assert_eq!(lua_tothread(L, -1), co);
+        assert_eq!(lua_status(co), LUA_OK);
+
+        // `lua_pushthread` returns 1 on main thread, 0 on coroutine.
+        assert_eq!(lua_pushthread(L), 1);
+        lua_settop(L, -2);
+        assert_eq!(lua_pushthread(co), 0);
+        lua_settop(co, 0);
+
+        let rc = luaL_loadstring(
+            co,
+            c"
+            local a = ...
+            local b = coroutine.yield(a + 1, a + 2)
+            local c = cyield(b)
+            return c + 5
+            "
+            .as_ptr(),
+        );
+        assert_eq!(rc, LUA_OK);
+        lua_pushinteger(co, 10);
+
+        // First resume -> yields 11, 12
+        assert_eq!(lua_resume(co, 1), LUA_YIELD);
+        assert_eq!(lua_status(co), LUA_YIELD);
+        assert_eq!(lua_gettop(co), 2);
+        assert_eq!(lua_tointeger(co, 1), 11);
+        assert_eq!(lua_tointeger(co, 2), 12);
+
+        // Second resume with 7 -> C function `cyield(7)` yields 70!
+        lua_settop(co, 0);
+        lua_pushinteger(co, 7);
+        assert_eq!(lua_resume(co, 1), LUA_YIELD);
+        assert_eq!(lua_status(co), LUA_YIELD);
+        assert_eq!(lua_gettop(co), 1);
+        assert_eq!(lua_tointeger(co, 1), 70);
+
+        // Third resume with 3 -> returns 8
+        lua_settop(co, 0);
+        lua_pushinteger(co, 3);
+        assert_eq!(lua_resume(co, 1), LUA_OK);
+        assert_eq!(lua_status(co), LUA_OK);
+        assert_eq!(lua_gettop(co), 1);
+        assert_eq!(lua_tointeger(co, 1), 8);
+
+        // Coroutine that raises an error
+        let co_err = lua_newthread(L);
+        assert_eq!(
+            luaL_loadstring(co_err, c"error('co_fail')".as_ptr()),
+            LUA_OK
+        );
+        assert_eq!(lua_resume(co_err, 0), LUA_ERRRUN);
+        assert_eq!(lua_status(co_err), LUA_ERRRUN);
+        assert!(cstr(lua_tolstring(co_err, -1, ptr::null_mut())).contains("co_fail"));
+    }
+}
+
+unsafe extern "C-unwind" fn inspect_caller(L: *mut lua_State) -> c_int {
+    unsafe {
+        let mut ar: lua_Debug = core::mem::zeroed();
+        assert_eq!(lua_getstack(L, 1, &mut ar), 1);
+        assert_eq!(lua_getinfo(L, c"Slu".as_ptr(), &mut ar), 1);
+        lua_pushstring(L, ar.what);
+        lua_pushinteger(L, ar.currentline as lua_Integer);
+        lua_pushstring(L, ar.short_src.as_ptr());
+        3
+    }
+}
+
+#[test]
+fn auxlib_ref_buffer_register_option_load_and_debug() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // `luaL_ref` / `luaL_unref` across GC
+        lua_pushnil(L);
+        assert_eq!(luaL_ref(L, LUA_REGISTRYINDEX), LUA_REFNIL);
+
+        lua_createtable(L, 0, 1);
+        lua_pushstring(L, c"kept_alive".as_ptr());
+        lua_setfield(L, -2, c"msg".as_ptr());
+        let r1 = luaL_ref(L, LUA_REGISTRYINDEX);
+        assert!(r1 > 0);
+        assert_eq!(lua_gettop(L), 0);
+
+        assert_eq!(lua_gc(L, LUA_GCCOLLECT, 0), 0);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, r1);
+        lua_getfield(L, -1, c"msg".as_ptr());
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "kept_alive");
+        lua_settop(L, 0);
+
+        luaL_unref(L, LUA_REGISTRYINDEX, r1);
+        lua_pushinteger(L, 555);
+        let r2 = luaL_ref(L, LUA_REGISTRYINDEX);
+        assert_eq!(r2, r1, "freed ref slot must be reused");
+        luaL_unref(L, LUA_REGISTRYINDEX, r2);
+
+        // `luaL_Buffer` across multiple 8 KiB buffer flushes
+        let mut buf: luaL_Buffer = core::mem::zeroed();
+        luaL_buffinit(L, &mut buf);
+        for _ in 0..20_000 {
+            luaL_addchar(&mut buf, b'x' as c_char);
+        }
+        luaL_addstring(&mut buf, c"_tail".as_ptr());
+        luaL_pushresult(&mut buf);
+        let mut out_len = 0usize;
+        let out_ptr = lua_tolstring(L, -1, &mut out_len);
+        assert_eq!(out_len, 20_005);
+        let slice = core::slice::from_raw_parts(out_ptr.cast::<u8>(), out_len);
+        assert!(slice.ends_with(b"xxx_tail"));
+        lua_settop(L, 0);
+
+        // `luaL_gsub`
+        let res = luaL_gsub(L, c"foo-bar-foo".as_ptr(), c"foo".as_ptr(), c"baz".as_ptr());
+        assert_eq!(cstr(res), "baz-bar-baz");
+        lua_settop(L, 0);
+
+        // `luaL_register` + `luaL_checkoption` + `lua_getstack`/`lua_getinfo`
+        unsafe extern "C-unwind" fn pick_opt(L: *mut lua_State) -> c_int {
+            unsafe {
+                let opts = [c"alpha".as_ptr(), c"beta".as_ptr(), ptr::null()];
+                let idx = luaL_checkoption(L, 1, c"alpha".as_ptr(), opts.as_ptr());
+                lua_pushinteger(L, idx as lua_Integer);
+                1
+            }
+        }
+        let regs = [
+            luaL_Reg {
+                name: c"pick".as_ptr(),
+                func: Some(pick_opt),
+            },
+            luaL_Reg {
+                name: c"caller".as_ptr(),
+                func: Some(inspect_caller),
+            },
+            luaL_Reg {
+                name: ptr::null(),
+                func: None,
+            },
+        ];
+        luaL_register(L, c"mylib".as_ptr(), regs.as_ptr());
+        lua_settop(L, 0);
+
+        assert_eq!(
+            dostring(L, c"return mylib.pick(), mylib.pick('beta')"),
+            LUA_OK
+        );
+        assert_eq!(lua_tointeger(L, 1), 0);
+        assert_eq!(lua_tointeger(L, 2), 1);
+        lua_settop(L, 0);
+
+        let src = b"\nlocal function f()\n  return mylib.caller()\nend\nreturn f()\n";
+        assert_eq!(
+            luaL_loadbuffer(
+                L,
+                src.as_ptr().cast::<c_char>(),
+                src.len(),
+                c"@debug_test.lua".as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 3, 0), LUA_OK);
+        assert_eq!(cstr(lua_tolstring(L, 1, ptr::null_mut())), "Lua");
+        assert_eq!(lua_tointeger(L, 2), 3);
+        assert_eq!(cstr(lua_tolstring(L, 3, ptr::null_mut())), "debug_test.lua");
+        lua_settop(L, 0);
+
+        // Custom `lua_Reader` with `lua_load`
+        struct ReaderState<'a> {
+            chunks: &'a [&'a [u8]],
+            idx: usize,
+        }
+        unsafe extern "C-unwind" fn chunk_reader(
+            _L: *mut lua_State,
+            ud: *mut c_void,
+            sz: *mut usize,
+        ) -> *const c_char {
+            let st = unsafe { &mut *ud.cast::<ReaderState<'_>>() };
+            if st.idx >= st.chunks.len() {
+                unsafe { *sz = 0 };
+                return ptr::null();
+            }
+            let c = st.chunks[st.idx];
+            st.idx += 1;
+            unsafe { *sz = c.len() };
+            c.as_ptr().cast::<c_char>()
+        }
+        let mut rstate = ReaderState {
+            chunks: &[b"local a = 20; ", b"return a + 22"],
+            idx: 0,
+        };
+        assert_eq!(
+            lua_load(
+                L,
+                Some(chunk_reader),
+                ptr::addr_of_mut!(rstate).cast::<c_void>(),
+                c"=reader_chunk".as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 42);
+    }
+}
+
+#[test]
+fn sandbox_limits_fuel_memory_and_determinism() {
+    unsafe {
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut lim);
+        assert_eq!(lim.math_mode, LUAGEE_MATH_DETERMINISTIC);
+        lim.fuel_per_call = 2_000;
+        lim.fuel_per_tick = 5_000;
+        lim.memory = 256 * 1024;
+
+        let keys_a = luagee_Keys {
+            hash_k0: 0x1111_2222_3333_4444,
+            hash_k1: 0x5555_6666_7777_8888,
+            random_seed: 98765,
+        };
+        let keys_b = luagee_Keys {
+            hash_k0: 0xDEAD_BEEF_CAFE_BABE,
+            hash_k1: 0x0123_4567_89AB_CDEF,
+            random_seed: 98765,
+        };
+
+        let L1 = luagee_newstate_with_limits(&lim, &keys_a);
+        let L2 = luagee_newstate_with_limits(&lim, &keys_b);
+        assert!(!L1.is_null() && !L2.is_null());
+        let _g1 = StateGuard(L1);
+        let _g2 = StateGuard(L2);
+
+        // Fresh state has NO stdlibs open until `luaL_openlibs` or `luaopen_*`.
+        assert_eq!(dostring(L1, c"return math, io, os"), LUA_OK);
+        assert_eq!(lua_type(L1, 1), LUA_TNIL);
+        assert_eq!(lua_type(L1, 2), LUA_TNIL);
+        assert_eq!(lua_type(L1, 3), LUA_TNIL);
+        lua_settop(L1, 0);
+
+        luaL_openlibs(L1);
+        luaL_openlibs(L2);
+
+        // Sandbox: `io` and `os` stay nil even after `luaL_openlibs`!
+        assert_eq!(dostring(L1, c"return io, os, bit.band(0xff, 0x0f)"), LUA_OK);
+        assert_eq!(lua_type(L1, 1), LUA_TNIL);
+        assert_eq!(lua_type(L1, 2), LUA_TNIL);
+        assert_eq!(lua_tointeger(L1, 3), 0x0f);
+        lua_settop(L1, 0);
+
+        // Determinism: `math.sin(1.0)`, `math.random()`, and `pairs()` MUST match bit-for-bit across different hash keys!
+        let det_script = c"
+            local t = {}
+            t.zebra = 1; t.alpha = 2; t.mango = 3; t.beta = 4
+            local order = {}
+            for k, v in pairs(t) do order[#order + 1] = k .. '=' .. v end
+            return math.sin(1.0), math.random(), table.concat(order, ',')
+        ";
+        assert_eq!(dostring(L1, det_script), LUA_OK);
+        assert_eq!(dostring(L2, det_script), LUA_OK);
+
+        let sin1 = lua_tonumber(L1, 1);
+        let sin2 = lua_tonumber(L2, 1);
+        assert_eq!(sin1.to_bits(), sin2.to_bits());
+        assert_eq!(sin1.to_bits(), luagee::number::det::sin(1.0).to_bits());
+        assert_eq!(lua_tonumber(L1, 2).to_bits(), lua_tonumber(L2, 2).to_bits());
+        assert_eq!(
+            cstr(lua_tolstring(L1, 3, ptr::null_mut())),
+            cstr(lua_tolstring(L2, 3, ptr::null_mut()))
+        );
+        assert_eq!(
+            cstr(lua_tolstring(L1, 3, ptr::null_mut())),
+            "zebra=1,alpha=2,mango=3,beta=4"
+        );
+        lua_settop(L1, 0);
+        lua_settop(L2, 0);
+
+        // `luagee_set_keys` rehashes live tables/strings cleanly!
+        assert_eq!(
+            dostring(L1, c"live_tbl = { hello = 123, world = 456 }"),
+            LUA_OK
+        );
+        assert_eq!(luagee_set_keys(L1, &keys_b), 0);
+        assert_eq!(
+            dostring(L1, c"return live_tbl.hello, live_tbl.world"),
+            LUA_OK
+        );
+        assert_eq!(lua_tointeger(L1, 1), 123);
+        assert_eq!(lua_tointeger(L1, 2), 456);
+        lua_settop(L1, 0);
+
+        // Fuel metering & uncatchable infinite loop protection!
+        assert!(luagee_fuel_used(L1) > 0);
+        luagee_reset_tick_fuel(L1);
+        assert_eq!(luagee_fuel_used(L1), 0);
+
+        // Even wrapped in Lua `pcall`, an infinite loop cannot escape fuel_per_call!
+        let rc = dostring(L1, c"pcall(function() while true do end end)");
+        assert_eq!(rc, LUA_ERRRUN);
+        assert!(cstr(lua_tolstring(L1, -1, ptr::null_mut())).contains("fuel"));
+        lua_settop(L1, 0);
+
+        // Memory limit returns `LUA_ERRMEM` with "not enough memory" and does not crash host!
+        luagee_reset_tick_fuel(L1);
+        lim.fuel_per_call = 500_000;
+        lim.fuel_per_tick = 2_000_000;
+        assert_eq!(luagee_set_limits(L1, &lim), 0);
+
+        let rc_oom = dostring(
+            L1,
+            c"local t = {}; for i = 1, 100000 do t[i] = string.rep('a', 64) end",
+        );
+        assert_eq!(rc_oom, LUA_ERRMEM);
+        assert_eq!(
+            cstr(lua_tolstring(L1, -1, ptr::null_mut())),
+            "not enough memory"
+        );
+        lua_settop(L1, 0);
+
+        // Verify GC root non-leakage under repeated pushes/pops + C callbacks
+        assert_eq!(lua_gc(L1, LUA_GCCOLLECT, 0), 0);
+        let mem_before = luagee_memory_used(L1);
+        for _ in 0..1000 {
+            lua_createtable(L1, 4, 4);
+            lua_pushstring(L1, c"temporary_string_value".as_ptr());
+            lua_setfield(L1, -2, c"k".as_ptr());
+            lua_settop(L1, 0);
+        }
+        assert_eq!(lua_gc(L1, LUA_GCCOLLECT, 0), 0);
+        let mem_after = luagee_memory_used(L1);
+        assert!(
+            mem_after <= mem_before + 8192,
+            "memory grew unexpectedly: before={mem_before}, after={mem_after}"
+        );
+    }
+}
+
+#[test]
+fn selective_stdlib_openers_and_auxlib_extras() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+
+        // Open `table` BEFORE `package` — must succeed cleanly without requiring `package` first!
+        assert_eq!(luaopen_table(L), 1);
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_settop(L, 0);
+
+        assert_eq!(luaopen_base(L), 2);
+        assert_eq!(lua_type(L, 1), LUA_TTABLE);
+        assert_eq!(lua_type(L, 2), LUA_TTABLE);
+        lua_settop(L, 0);
+
+        assert_eq!(luaopen_string(L), 1);
+        assert_eq!(luaopen_math(L), 1);
+        assert_eq!(luaopen_debug(L), 1);
+        assert_eq!(luaopen_package(L), 1);
+        assert_eq!(luaopen_bit(L), 1);
+        lua_settop(L, 0);
+
+        assert_eq!(
+            dostring(
+                L,
+                c"return string.upper('ok'), table.concat({'a','b'}, '-'), bit.bxor(5, 3), type(debug.traceback)"
+            ),
+            LUA_OK
+        );
+        assert_eq!(cstr(lua_tolstring(L, 1, ptr::null_mut())), "OK");
+        assert_eq!(cstr(lua_tolstring(L, 2, ptr::null_mut())), "a-b");
+        assert_eq!(lua_tointeger(L, 3), 6);
+        assert_eq!(cstr(lua_tolstring(L, 4, ptr::null_mut())), "function");
+        lua_settop(L, 0);
+
+        // `luaL_openlib` with shared upvalue + dotted module path
+        unsafe extern "C-unwind" fn add_shared(L: *mut lua_State) -> c_int {
+            unsafe {
+                let base = lua_tointeger(L, lua_upvalueindex(1));
+                luaL_checkany(L, 1);
+                luaL_checktype(L, 1, LUA_TNUMBER);
+                let n = luaL_optnumber(L, 1, 0.0);
+                let tag = luaL_optlstring(L, 2, c"def".as_ptr(), ptr::null_mut());
+                luaL_checkstack(L, 4, c"room".as_ptr());
+                lua_pushinteger(L, base + (n as lua_Integer));
+                lua_pushstring(L, tag);
+                2
+            }
+        }
+        let regs = [
+            luaL_Reg {
+                name: c"add".as_ptr(),
+                func: Some(add_shared),
+            },
+            luaL_Reg {
+                name: ptr::null(),
+                func: None,
+            },
+        ];
+        lua_pushinteger(L, 50);
+        luaL_openlib(L, c"ns.sub".as_ptr(), regs.as_ptr(), 1);
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_settop(L, 0);
+
+        assert_eq!(dostring(L, c"return ns.sub.add(7)"), LUA_OK);
+        assert_eq!(lua_tointeger(L, 1), 57);
+        assert_eq!(cstr(lua_tolstring(L, 2, ptr::null_mut())), "def");
+        lua_settop(L, 0);
+
+        // `luaL_getmetafield` and `luaL_callmeta`
+        assert_eq!(
+            dostring(
+                L,
+                c"return setmetatable({x=9}, { __tostring = function(t) return 'X=' .. t.x end })"
+            ),
+            LUA_OK
+        );
+        assert_eq!(luaL_getmetafield(L, 1, c"__tostring".as_ptr()), 1);
+        assert_eq!(lua_type(L, -1), LUA_TFUNCTION);
+        lua_settop(L, 1);
+        assert_eq!(luaL_callmeta(L, 1, c"__tostring".as_ptr()), 1);
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "X=9");
+        lua_settop(L, 0);
+
+        // `lua_xmove` + `lua_topointer`
+        let co = lua_newthread(L);
+        assert!(!lua_topointer(L, -1).is_null());
+        lua_pushinteger(L, 11);
+        lua_pushstring(L, c"moved".as_ptr());
+        lua_xmove(L, co, 2);
+        assert_eq!(lua_gettop(co), 2);
+        assert_eq!(lua_tointeger(co, 1), 11);
+        assert_eq!(cstr(lua_tolstring(co, 2, ptr::null_mut())), "moved");
+        lua_settop(co, 0);
+        lua_settop(L, 0);
+
+        // `lua_gc` step/count/countb & `lua_getallocf`/`lua_setallocf`
+        assert!(lua_gc(L, LUA_GCCOUNT, 0) >= 0);
+        assert!(lua_gc(L, LUA_GCCOUNTB, 0) < 1024);
+        let _ = lua_gc(L, LUA_GCSTEP, 4);
+
+        let mut ud_val: i32 = 99;
+        let ud_ptr = ptr::addr_of_mut!(ud_val).cast::<c_void>();
+        lua_setallocf(L, None, ud_ptr);
+        let mut got_ud: *mut c_void = ptr::null_mut();
+        assert!(lua_getallocf(L, &mut got_ud).is_none());
+        assert_eq!(got_ud, ud_ptr);
+
+        // `luaL_loadfile` missing file -> `LUA_ERRFILE`
+        assert_eq!(
+            luaL_loadfile(L, c"/nonexistent/luagee_capi_test_missing.lua".as_ptr()),
+            LUA_ERRFILE
+        );
+        lua_settop(L, 0);
+
+        // `luaL_loadfile` valid file with shebang
+        let tmp_path = std::env::temp_dir().join("luagee_capi_loadfile_test.lua");
+        std::fs::write(&tmp_path, b"#!/usr/bin/env lua\nreturn 123 + 456\n").unwrap();
+        let path_c = format!("{}\0", tmp_path.display());
+        assert_eq!(luaL_loadfile(L, path_c.as_ptr().cast::<c_char>()), LUA_OK);
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 579);
+    }
+}
+
+unsafe extern "C-unwind" fn report_inflight_fuel(L: *mut lua_State) -> c_int {
+    unsafe {
+        let used = luagee_fuel_used(L);
+        lua_pushinteger(L, used as lua_Integer);
+        1
+    }
+}
+
+#[test]
+fn limits_roundtrip_and_inflight_fuel_tracking() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        assert_eq!(luagee_get_limits(L, &mut lim), 0);
+        assert_eq!(lim.math_mode, LUAGEE_MATH_DETERMINISTIC);
+
+        // Invalid memory limit (< 64 KiB) must be rejected cleanly.
+        let mut bad = lim;
+        bad.memory = 1024;
+        assert_ne!(luagee_set_limits(L, &bad), 0);
+        assert!(luagee_newstate_with_limits(&bad, ptr::null()).is_null());
+
+        // Live in-flight fuel measurement inside a C callback
+        lua_pushcclosure(L, Some(report_inflight_fuel), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"fuel_now".as_ptr());
+        luagee_reset_tick_fuel(L);
+        assert_eq!(
+            dostring(
+                L,
+                c"local s = 0; for i = 1, 50 do s = s + i end; return fuel_now()"
+            ),
+            LUA_OK
+        );
+        let inflight = lua_tointeger(L, -1);
+        assert!(
+            inflight > 0,
+            "expected positive in-flight fuel, got {inflight}"
+        );
+        lua_settop(L, 0);
+
+        // Switching math_mode after `luaL_openlibs` takes effect immediately.
+        lim.math_mode = LUAGEE_MATH_NATIVE;
+        assert_eq!(luagee_set_limits(L, &lim), 0);
+        let mut readback: luagee_Limits = core::mem::zeroed();
+        assert_eq!(luagee_get_limits(L, &mut readback), 0);
+        assert_eq!(readback.math_mode, LUAGEE_MATH_NATIVE);
+        assert_eq!(dostring(L, c"return math.sin(1.0)"), LUA_OK);
+        assert_eq!(lua_tonumber(L, -1).to_bits(), 1.0_f64.sin().to_bits());
+    }
+}
+
+#[test]
+fn audit_soundness_bounds_and_edge_cases() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. Light userdata must NOT have fenv (`lua_getfenv` -> nil, `lua_setfenv` -> 0).
+        let mut tag: i32 = 7;
+        let ptr_tag = ptr::addr_of_mut!(tag).cast::<c_void>();
+        lua_pushlightuserdata(L, ptr_tag);
+        lua_getfenv(L, -1);
+        assert_eq!(
+            lua_type(L, -1),
+            LUA_TNIL,
+            "light userdata must have nil fenv"
+        );
+        lua_settop(L, -2);
+        lua_createtable(L, 0, 0);
+        assert_eq!(
+            lua_setfenv(L, -2),
+            0,
+            "lua_setfenv must fail on light userdata"
+        );
+        lua_settop(L, 0);
+
+        // 2. `lua_settop` with huge index must be bounded by `LUAI_MAXSTACK` (never OOM-abort).
+        lua_settop(L, 1_000_000);
+        assert!(
+            lua_gettop(L) <= LUAI_MAXSTACK as c_int,
+            "lua_settop exceeded LUAI_MAXSTACK: {}",
+            lua_gettop(L)
+        );
+        lua_settop(L, 0);
+
+        // 3. Out-of-bounds negative/positive/extreme indices and empty-stack `luaL_ref` must never panic/underflow;
+        //    `luaL_unref(L, t, 0)` must not clobber freelist head at slot 0.
+        assert_eq!(lua_gettop(L), 0);
+        assert_eq!(lua_type(L, -1), LUA_TNONE);
+        assert_eq!(lua_type(L, -9999), LUA_TNONE);
+        assert_eq!(lua_type(L, c_int::MIN), LUA_TNONE);
+        assert_eq!(lua_type(L, c_int::MAX), LUA_TNONE);
+        assert_eq!(luaL_ref(L, LUA_REGISTRYINDEX), LUA_REFNIL);
+        lua_createtable(L, 0, 0);
+        lua_pushinteger(L, 111);
+        let r1 = luaL_ref(L, 1);
+        assert_eq!(r1, 1);
+        lua_pushinteger(L, 222);
+        let r2 = luaL_ref(L, 1);
+        assert_eq!(r2, 2);
+        luaL_unref(L, 1, r1);
+        luaL_unref(L, 1, 0); // must be ignored, preserving freelist pointing to r1!
+        lua_pushinteger(L, 333);
+        let r3 = luaL_ref(L, 1);
+        assert_eq!(r3, r1, "luaL_unref(..., 0) corrupted freelist");
+        lua_settop(L, 0);
+
+        // 4. `luaL_checkudata` with NULL tname must fail even if registry[""] matches metatable.
+        let ud = lua_newuserdata(L, 8);
+        assert!(!ud.is_null());
+        lua_createtable(L, 0, 0);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, c"".as_ptr());
+        assert_eq!(lua_setmetatable(L, -2), 1);
+        unsafe extern "C-unwind" fn check_null_tname(L: *mut lua_State) -> c_int {
+            unsafe {
+                let _ = luaL_checkudata(L, 1, ptr::null());
+                0
+            }
+        }
+        lua_pushcclosure(L, Some(check_null_tname), 0);
+        lua_insert(L, -2);
+        assert_eq!(
+            lua_pcall(L, 1, 0, 0),
+            LUA_ERRRUN,
+            "luaL_checkudata with NULL tname must raise error"
+        );
+        lua_settop(L, 0);
+
+        // 5. Invalid `math_mode` must be rejected by `luagee_set_limits` and `luagee_newstate_with_limits`.
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut lim);
+        lim.math_mode = 99;
+        assert_ne!(luagee_set_limits(L, &lim), 0);
+        assert!(luagee_newstate_with_limits(&lim, ptr::null()).is_null());
+
+        // 6. Calling `lua_yield(main_L, 1)` from inside a coroutine callback must raise an error,
+        //    and `lua_getstack(suspended_co, 0, ...)` from main must not expose main's frames.
+        let main_addr = L as usize;
+        lua_pushinteger(L, main_addr as lua_Integer);
+        unsafe extern "C-unwind" fn yield_wrong_thread(L: *mut lua_State) -> c_int {
+            unsafe {
+                let main_L = lua_tointeger(L, lua_upvalueindex(1)) as usize as *mut lua_State;
+                lua_pushinteger(L, 1);
+                lua_yield(main_L, 1)
+            }
+        }
+        lua_pushcclosure(L, Some(yield_wrong_thread), 1);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"bad_yield".as_ptr());
+
+        let co = lua_newthread(L);
+        assert_eq!(luaL_loadstring(co, c"return bad_yield()".as_ptr()), LUA_OK);
+        assert_eq!(
+            lua_resume(co, 0),
+            LUA_ERRRUN,
+            "lua_yield on non-current main_L must fail"
+        );
+
+        let co2 = lua_newthread(L);
+        let mut ar: lua_Debug = core::mem::zeroed();
+        unsafe extern "C-unwind" fn check_other_thread_stack(L: *mut lua_State) -> c_int {
+            unsafe {
+                let other = lua_tothread(L, 1);
+                let mut ar: lua_Debug = core::mem::zeroed();
+                let got = lua_getstack(other, 0, &mut ar);
+                lua_pushinteger(L, got as lua_Integer);
+                1
+            }
+        }
+        lua_pushcclosure(L, Some(check_other_thread_stack), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"check_other_stack".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"check_other_stack".as_ptr());
+        lua_pushvalue(L, -2); // co2
+        assert_eq!(lua_pcall(L, 1, 1, 0), LUA_OK);
+        assert_eq!(
+            lua_tointeger(L, -1),
+            0,
+            "lua_getstack on non-running thread must not report running thread's frames"
+        );
+        let _ = (&co2, &mut ar);
+        lua_settop(L, 0);
+
+        // 7. `lua_load` catches `lua_error` raised inside custom `lua_Reader` cleanly without aborting.
+        unsafe extern "C-unwind" fn raising_reader(
+            L: *mut lua_State,
+            _ud: *mut c_void,
+            _sz: *mut usize,
+        ) -> *const c_char {
+            unsafe {
+                luagee_laux_error_str(L, c"reader_boom".as_ptr());
+                ptr::null()
+            }
+        }
+        assert_eq!(
+            lua_load(
+                L,
+                Some(raising_reader),
+                ptr::null_mut(),
+                c"=bad_reader".as_ptr()
+            ),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("reader_boom"));
+        lua_settop(L, 0);
+
+        // 8. `sz > isize::MAX` on `luaL_loadbuffer`, `lua_pushlstring`, and `lua_newuserdata(usize::MAX)`
+        //    must fail cleanly without UB or abort.
+        let huge = (isize::MAX as usize) + 1;
+        assert_eq!(
+            luaL_loadbuffer(L, c"x".as_ptr(), huge, c"=huge".as_ptr()),
+            LUA_ERRMEM
+        );
+        lua_settop(L, 0);
+
+        unsafe extern "C-unwind" fn push_huge_lstring(L: *mut lua_State) -> c_int {
+            unsafe {
+                let huge = (isize::MAX as usize) + 1;
+                lua_pushlstring(L, c"x".as_ptr(), huge);
+                0
+            }
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(push_huge_lstring), ptr::null_mut()),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("string length overflow"));
+        lua_settop(L, 0);
+
+        unsafe extern "C-unwind" fn alloc_huge_ud(L: *mut lua_State) -> c_int {
+            unsafe {
+                let _ = lua_newuserdata(L, usize::MAX);
+                0
+            }
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(alloc_huge_ud), ptr::null_mut()),
+            LUA_ERRMEM
+        );
+        lua_settop(L, 0);
+
+        // 9. `luaL_gsub` amplification respects `limits.string_length` without unbounded allocation.
+        let mut small_lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut small_lim);
+        small_lim.string_length = 256;
+        small_lim.module_size = 64;
+        assert_eq!(luagee_set_limits(L, &small_lim), 0);
+
+        unsafe extern "C-unwind" fn amplify_gsub(L: *mut lua_State) -> c_int {
+            unsafe {
+                let _ = luaL_gsub(
+                    L,
+                    c"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_ptr(),
+                    c"a".as_ptr(),
+                    c"bbbbbbbbbbbbbbbb".as_ptr(),
+                );
+                0
+            }
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(amplify_gsub), ptr::null_mut()),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("string length overflow"));
+        lua_settop(L, 0);
+
+        // 10. `luaL_loadfile` respects `limits.module_size` with bounded read.
+        let big_path = std::env::temp_dir().join("luagee_capi_oversize_file.lua");
+        std::fs::write(&big_path, vec![b' '; 200]).unwrap();
+        let big_c = format!("{}\0", big_path.display());
+        assert_eq!(
+            luaL_loadfile(L, big_c.as_ptr().cast::<c_char>()),
+            LUA_ERRMEM
+        );
+        let _ = std::fs::remove_file(&big_path);
+        lua_settop(L, 0);
+
+        // Restore default limits for remaining checks.
+        luagee_default_limits(&mut small_lim);
+        assert_eq!(luagee_set_limits(L, &small_lim), 0);
+
+        // 11. `lua_pushcclosure` on a brand-new coroutine with 0 upvalues works cleanly.
+        unsafe extern "C-unwind" fn ret_seven(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_pushinteger(L, 7);
+                1
+            }
+        }
+        let fresh_co = lua_newthread(L);
+        lua_pushcclosure(fresh_co, Some(ret_seven), 0);
+        assert_eq!(lua_gettop(fresh_co), 1);
+        assert_eq!(lua_resume(fresh_co, 0), LUA_OK);
+        assert_eq!(lua_tointeger(fresh_co, 1), 7);
+        lua_settop(L, 0);
+
+        // 12. Calling `lua_close(L)` inside a callback must be ignored (no use-after-free).
+        unsafe extern "C-unwind" fn close_self_cb(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_close(L);
+                lua_pushinteger(L, 99);
+                1
+            }
+        }
+        lua_pushcclosure(L, Some(close_self_cb), 0);
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 99);
+        lua_settop(L, 0);
+    }
+}
