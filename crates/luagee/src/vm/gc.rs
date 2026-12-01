@@ -141,7 +141,7 @@ impl Vm {
     }
 
     /// Up to `budget` work of the collection under way: gray values traced, or slots swept.
-    fn gc_advance(&mut self, budget: usize) -> Result<(), LuaError> {
+    pub(super) fn gc_advance(&mut self, budget: usize) -> Result<(), LuaError> {
         match self.heap.phase {
             Phase::Idle => Ok(()),
             Phase::Marking => {

@@ -447,3 +447,561 @@ fn the_collectors_worklist_counts_as_memory_while_it_grows() {
     assert!(grown > 0, "tracing a table of tables grows the worklist");
     assert_eq!(vm.heap.memory - memory, grown, "and only the worklist grew");
 }
+
+/// Advances `lua` from `Phase::Idle` through marking into `Phase::Sweeping` at `SweepArena::Strings` (cursor 0).
+fn enter_sweeping(lua: &mut Lua) {
+    let vm = lua.vm();
+    assert_eq!(vm.heap.phase, Phase::Idle);
+    vm.gc_start().expect("marking starts");
+    vm.gc_advance(usize::MAX).expect("marking finishes");
+    assert_eq!(vm.heap.phase, Phase::Sweeping);
+    assert_eq!(vm.gc_arena, super::SweepArena::Strings);
+}
+
+/// Advances sweeping until `vm.gc_arena == target` (with its cursor still at 0).
+fn sweep_until_arena(lua: &mut Lua, target: super::SweepArena) {
+    let vm = lua.vm();
+    assert_eq!(vm.heap.phase, Phase::Sweeping);
+    while vm.gc_arena != target {
+        assert_ne!(
+            vm.gc_arena,
+            super::SweepArena::Done,
+            "reached Done before {target:?}"
+        );
+        vm.gc_advance(1).expect("sweep step");
+    }
+    assert_eq!(vm.heap.phase, Phase::Sweeping);
+    assert_eq!(vm.gc_arena, target);
+}
+
+fn fresh_gc_lua() -> Lua {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(AMPLE)
+            .with_fuel_per_tick(AMPLE),
+        Keys {
+            hash: [193, 271],
+            random: 0,
+        },
+    )
+    .expect("state");
+    lua.set_gc_stress(GcStress::Off);
+    lua.collect().expect("baseline collect");
+    lua
+}
+
+/// Exact reproduction of the `Phase::Sweeping` dead-handle resurrection bug:
+/// after `SweepArena::Strings` frees an unmarked table's string keys/values, before `SweepArena::Tables`
+/// frees the table itself, every host operation on that condemned table must reject it as stale instead of
+/// reading, mutating, or pinning it (which would leave a freed generation in `vm.pinned` and panic on the next GC).
+#[test]
+fn condemned_table_during_sweeping_is_rejected_and_cannot_be_pinned() {
+    let mut lua = fresh_gc_lua();
+    let live_fn = lua.load("live_fn", b"return 1").expect("fn");
+    lua.pin(live_fn).expect("pin fn");
+    let (dead_table, live_key) = {
+        let vm = lua.vm();
+        let table = vm.new_table().expect("dead table");
+        let meta = vm.new_table().expect("dead meta");
+        let dead_key = vm.new_string(b"condemned_unique_key").expect("dead key");
+        let dead_val = vm.new_string(b"condemned_unique_val").expect("dead val");
+        vm.raw_set(table, dead_key, dead_val).expect("set dead");
+        vm.set_metatable(table, Some(meta)).expect("set meta");
+        let live_key = vm.new_string(b"live_probe_key").expect("live key");
+        vm.pin(live_key).expect("pin live key");
+        (table, live_key)
+    };
+
+    enter_sweeping(&mut lua);
+    // Sweep Strings completely so dead_key and dead_val are already freed while dead_table is still unswept.
+    sweep_until_arena(&mut lua, super::SweepArena::Tables);
+    let check_str = lua
+        .vm()
+        .new_string(b"other_alloc_check")
+        .expect("alloc string");
+    assert!(lua.bytes(check_str).is_some());
+
+    {
+        let vm = lua.vm();
+        assert!(
+            vm.raw_get(dead_table, Value::Nil).is_err(),
+            "raw_get(nil) on condemned table must fail"
+        );
+        assert!(
+            vm.raw_get(dead_table, live_key).is_err(),
+            "raw_get on condemned table must fail"
+        );
+        assert!(
+            vm.raw_set(dead_table, live_key, Value::Number(1.0))
+                .is_err(),
+            "raw_set on condemned table must fail"
+        );
+        assert!(
+            vm.raw_next(dead_table, Value::Nil).is_err(),
+            "raw_next on condemned table must fail"
+        );
+        assert!(
+            vm.raw_get_field(dead_table, b"x").is_err(),
+            "raw_get_field on condemned table must fail"
+        );
+        assert!(
+            vm.raw_set_field(dead_table, b"x", Value::Number(1.0))
+                .is_err(),
+            "raw_set_field on condemned table must fail"
+        );
+        assert!(
+            vm.set_metatable(dead_table, None).is_err(),
+            "set_metatable on condemned table must fail"
+        );
+        assert!(
+            vm.userdata(1u8, Some(dead_table), 0).is_err(),
+            "userdata with condemned metatable must fail"
+        );
+        assert!(
+            vm.observe_missing_reads(&[dead_table], None).is_err(),
+            "observe_missing_reads on condemned table must fail"
+        );
+        assert!(
+            vm.pin(Value::Table(dead_table)).is_err(),
+            "Vm::pin on condemned table must fail"
+        );
+    }
+    assert!(
+        lua.pin(Value::Table(dead_table)).is_err(),
+        "Lua::pin on condemned table must fail"
+    );
+    assert!(
+        lua.set_global("dead", Value::Table(dead_table)).is_err(),
+        "Lua::set_global with condemned table must fail"
+    );
+    assert!(
+        lua.set_env(live_fn, dead_table).is_err(),
+        "Lua::set_env with condemned table must fail"
+    );
+
+    // Finish sweeping, reuse the freed table slot (bumping its generation), and run repeated GC cycles.
+    lua.collect().expect("finish sweep + collect");
+    let _reused = lua.vm().new_table().expect("reuse slot");
+    lua.collect().expect("next collect must not panic");
+    lua.collect().expect("second collect must not panic");
+}
+
+/// Every GC object type (`String`, `Table`, `Function`, `Userdata`, `Thread`, `Cell`) condemned at the end of
+/// marking must be treated as already collected across all host ingress and read APIs while sweeping is in progress.
+#[test]
+fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
+    let mut lua = fresh_gc_lua();
+    let live_table = lua.vm().new_table().expect("live table");
+    let live_env = lua.vm().new_table().expect("live env");
+    lua.pin(Value::Table(live_table)).expect("pin live table");
+    lua.pin(Value::Table(live_env)).expect("pin live env");
+
+    // 1. Allocate padding strings so the victim string sits past the first few swept slots.
+    for i in 0..32 {
+        lua.vm()
+            .new_string(format!("pad_string_{i}").as_bytes())
+            .expect("pad string");
+    }
+    let dead_string = lua
+        .vm()
+        .new_string(b"condemned_victim_string")
+        .expect("dead string");
+
+    // 2. Condemned table (with padding so we can also test mid-arena sweep).
+    for _ in 0..16 {
+        lua.vm().new_table().expect("pad table");
+    }
+    let dead_table = lua.vm().new_table().expect("dead table");
+
+    // 3. Condemned Lua function with unique string constant and dedicated env table.
+    let dead_fn = lua
+        .load("dead_fn", b"return 'condemned_proto_constant'")
+        .expect("dead fn");
+    let dead_fn_env = lua.vm().new_table().expect("dead fn env");
+    lua.set_env(dead_fn, dead_fn_env).expect("set dead fn env");
+
+    // 4. Condemned cell.
+    let dead_cell_local = lua.vm().heap.new_cell(SlotVal::Number(42.0)).expect("cell");
+    let dead_cell = lua.vm().to_value(SlotVal::Cell(dead_cell_local));
+
+    // 5. Condemned userdata with dedicated metatable.
+    let dead_ud_meta = lua.vm().new_table().expect("dead ud meta");
+    let dead_ud = lua
+        .vm()
+        .userdata(99u64, Some(dead_ud_meta), 0)
+        .expect("dead ud");
+
+    // 6. Condemned suspended coroutine holding live-at-creation table/string on its stack.
+    let dead_thread = lua
+        .exec(
+            "make_co",
+            b"local co = coroutine.create(function()
+                  local t = { 'condemned_thread_str' }
+                  coroutine.yield(t)
+                  return t[1]
+              end)
+              coroutine.resume(co)
+              return co",
+        )
+        .expect("make co")[0];
+    assert!(matches!(dead_thread, Value::Thread(_)));
+
+    enter_sweeping(&mut lua);
+
+    // Phase 1: SweepArena::Strings (cursor 0, victim string not yet swept).
+    assert!(
+        lua.bytes(dead_string).is_none(),
+        "bytes() must reject condemned string"
+    );
+    assert!(
+        lua.vm().pin(dead_string).is_err(),
+        "pin() must reject condemned string"
+    );
+    assert!(
+        lua.vm()
+            .raw_set(live_table, dead_string, Value::Number(1.0))
+            .is_err(),
+        "raw_set() must reject condemned string key"
+    );
+    assert!(
+        lua.set_global("dead_str", dead_string).is_err(),
+        "set_global() must reject condemned string"
+    );
+
+    // Phase 2: SweepArena::Tables (Strings already swept!). Advance partially into Tables but stay before dead_table.
+    sweep_until_arena(&mut lua, super::SweepArena::Tables);
+    let dead_table_idx = dead_table.0.index() as usize;
+    if dead_table_idx > 2 {
+        lua.vm().gc_advance(2).expect("partial tables sweep");
+        assert!(lua.vm().heap.tables.swept_cursor() <= dead_table_idx);
+    }
+    assert!(lua.vm().raw_get(dead_table, Value::Nil).is_err());
+    assert!(lua.vm().pin(Value::Table(dead_table)).is_err());
+
+    // Phase 3: SweepArena::Functions (Strings and Tables already swept: proto constants & env table are freed!).
+    sweep_until_arena(&mut lua, super::SweepArena::Functions);
+    assert!(
+        lua.env(dead_fn).is_none(),
+        "Lua::env must reject condemned function"
+    );
+    assert!(
+        lua.vm().instantiate_chunk(dead_fn).is_err(),
+        "instantiate_chunk must reject condemned function"
+    );
+    assert!(
+        lua.set_env(dead_fn, live_env).is_err(),
+        "set_env must reject condemned function"
+    );
+    assert!(
+        lua.call(dead_fn, &[]).is_err(),
+        "call must reject condemned function"
+    );
+    assert!(
+        lua.vm().pin(dead_fn).is_err(),
+        "pin must reject condemned function"
+    );
+
+    // Phase 4: SweepArena::Cells.
+    sweep_until_arena(&mut lua, super::SweepArena::Cells);
+    assert!(
+        lua.vm().validate(dead_cell).is_err(),
+        "validate must reject condemned cell"
+    );
+
+    // Phase 5: SweepArena::Userdata (metatable already freed!).
+    sweep_until_arena(&mut lua, super::SweepArena::Userdata);
+    assert!(
+        lua.userdata_ref::<u64>(dead_ud).is_none(),
+        "userdata_ref must reject condemned userdata"
+    );
+    assert!(
+        lua.userdata_mut::<u64>(dead_ud).is_none(),
+        "userdata_mut must reject condemned userdata"
+    );
+    assert!(
+        lua.vm().pin(dead_ud).is_err(),
+        "pin must reject condemned userdata"
+    );
+    assert!(
+        lua.set_global("dead_ud", dead_ud).is_err(),
+        "set_global must reject condemned userdata"
+    );
+
+    // Phase 6: SweepArena::Threads (stack objects already freed!).
+    sweep_until_arena(&mut lua, super::SweepArena::Threads);
+    assert!(
+        lua.vm().pin(dead_thread).is_err(),
+        "pin must reject condemned thread"
+    );
+    assert!(
+        lua.set_global("dead_co", dead_thread).is_err(),
+        "set_global must reject condemned thread"
+    );
+    let resume = lua
+        .exec("get_resume", b"return coroutine.resume")
+        .expect("resume")[0];
+    assert!(
+        lua.call(resume, &[dead_thread]).is_err(),
+        "coroutine.resume via Lua::call must reject condemned thread"
+    );
+
+    // Also verify host callbacks returning or throwing a condemned value are rejected cleanly.
+    lua.collect().expect("finish sweep");
+    let dead_for_cb = lua.vm().new_table().expect("dead for cb");
+    let return_dead = lua
+        .function(
+            "return_dead",
+            std::rc::Rc::new(move |vm, _| vm.results(&[Value::Table(dead_for_cb)])),
+        )
+        .expect("return_dead");
+    let throw_dead = lua
+        .function(
+            "throw_dead",
+            std::rc::Rc::new(move |_, _| {
+                Err(crate::LuaError::runtime(
+                    Value::Table(dead_for_cb),
+                    crate::Traceback::default(),
+                    false,
+                ))
+            }),
+        )
+        .expect("throw_dead");
+    lua.pin(return_dead).expect("pin return_dead");
+    lua.pin(throw_dead).expect("pin throw_dead");
+
+    enter_sweeping(&mut lua);
+    sweep_until_arena(&mut lua, super::SweepArena::Tables);
+    assert!(
+        lua.call(return_dead, &[]).is_err(),
+        "Vm::results must reject condemned handle"
+    );
+    assert!(
+        lua.call(throw_dead, &[]).is_err(),
+        "host callback throwing condemned handle must be rejected"
+    );
+    lua.collect().expect("clean finish");
+    lua.collect().expect("clean second collect");
+}
+
+/// Live objects (marked before sweeping, already swept, or newly allocated during sweeping) must stay valid
+/// across all sweep cursor positions, including unpinned-but-Lua-referenced tables re-pinned during `Phase::Sweeping`.
+#[test]
+fn live_handles_remain_valid_throughout_sweeping_and_repeated_collections() {
+    let mut lua = fresh_gc_lua();
+    let live_table = lua.vm().new_table().expect("live table");
+    let key = lua.vm().new_string(b"tag").expect("key");
+    let val = lua.vm().new_string(b"alive_tag").expect("val");
+    lua.vm().raw_set(live_table, key, val).expect("set field");
+    lua.set_global("held_by_lua", Value::Table(live_table))
+        .expect("global holds table");
+
+    let live_ud = lua.vm().userdata(123u64, None, 0).expect("live ud");
+    lua.set_global("held_ud", live_ud).expect("global holds ud");
+    let live_fn = lua.load("kept_fn", b"return 7").expect("live fn");
+    lua.set_global("held_fn", live_fn).expect("global holds fn");
+    let live_str = lua.vm().new_string(b"held_string_val").expect("live str");
+    lua.set_global("held_str", live_str)
+        .expect("global holds str");
+
+    enter_sweeping(&mut lua);
+
+    // Before SweepArena::Strings finishes: live_str is marked and valid.
+    assert_eq!(lua.bytes(live_str), Some(b"held_string_val".as_slice()));
+
+    // Before SweepArena::Tables runs (marked, unswept): live_table is valid and re-pinnable!
+    sweep_until_arena(&mut lua, super::SweepArena::Tables);
+    assert_eq!(
+        lua.vm().raw_get(live_table, key).expect("live raw_get"),
+        val
+    );
+    lua.vm().pin(Value::Table(live_table)).expect("re-pin live");
+
+    // Newly allocated table during sweeping (born marked when >= cursor, unmarked when < cursor) is live too.
+    let born_during_sweep = lua.vm().new_table().expect("born during sweep");
+    lua.vm()
+        .raw_set_field(born_during_sweep, b"n", Value::Number(9.0))
+        .expect("write born");
+    lua.pin(Value::Table(born_during_sweep))
+        .expect("pin born during sweep");
+
+    // Before SweepArena::Functions / Userdata: marked live handles stay accessible.
+    sweep_until_arena(&mut lua, super::SweepArena::Functions);
+    assert!(lua.env(live_fn).is_some());
+    assert!(lua.vm().instantiate_chunk(live_fn).is_ok());
+    assert_eq!(lua.userdata_ref::<u64>(live_ud), Some(&123));
+    *lua.userdata_mut::<u64>(live_ud).expect("live ud mut") = 456;
+
+    // After Tables finished sweeping (swept == usize::MAX): live_table and born_during_sweep remain valid!
+    assert_eq!(
+        lua.vm().raw_get(live_table, key).expect("post-sweep get"),
+        val
+    );
+    assert_eq!(
+        lua.vm()
+            .raw_get_field(born_during_sweep, b"n")
+            .expect("born post-sweep get"),
+        Value::Number(9.0)
+    );
+
+    // Finish sweeping and run two more full collections; verify all data survived intact.
+    lua.collect().expect("collect 1");
+    lua.collect().expect("collect 2");
+    assert_eq!(lua.userdata_ref::<u64>(live_ud), Some(&456));
+    assert_eq!(lua.vm().raw_get(live_table, key).expect("final get"), val);
+    assert_eq!(
+        lua.vm()
+            .raw_get_field(born_during_sweep, b"n")
+            .expect("final born get"),
+        Value::Number(9.0)
+    );
+    lua.vm().unpin(Value::Table(live_table)).expect("unpin");
+    lua.vm()
+        .unpin(Value::Table(born_during_sweep))
+        .expect("unpin born");
+}
+
+/// During `Phase::Marking` (nothing has been swept yet), reviving an unpinned host handle via `pin` must
+/// gray it through the write barrier so the object and all of its children survive the collection.
+#[test]
+fn unpinned_host_handles_revived_during_marking_keep_their_children_alive() {
+    let mut lua = fresh_gc_lua();
+    let table = lua.vm().new_table().expect("table");
+    let meta = lua.vm().new_table().expect("meta");
+    let k = lua.vm().new_string(b"marking_revive_k").expect("k");
+    let v = lua.vm().new_string(b"marking_revive_v").expect("v");
+    lua.vm().raw_set(table, k, v).expect("set");
+    lua.vm().set_metatable(table, Some(meta)).expect("set meta");
+    let mk = lua.vm().new_string(b"meta_tag").expect("mk");
+    let mv = lua.vm().new_string(b"meta_alive").expect("mv");
+    lua.vm().raw_set(meta, mk, mv).expect("set meta field");
+
+    let ud_meta = lua.vm().new_table().expect("ud meta");
+    let ud = lua.vm().userdata(77u64, Some(ud_meta), 0).expect("ud");
+
+    let func = lua
+        .load("revived_fn", b"return 'revived_fn_const'")
+        .expect("func");
+
+    // Start marking while none of these are rooted.
+    lua.vm().gc_start().expect("gc_start");
+    assert_eq!(lua.vm().heap.phase, Phase::Marking);
+
+    // Revive them via raw_get + pin during Phase::Marking.
+    assert!(lua.vm().raw_get(table, Value::Nil).is_ok());
+    lua.pin(Value::Table(table)).expect("pin table in marking");
+    lua.pin(ud).expect("pin ud in marking");
+    lua.pin(func).expect("pin func in marking");
+
+    // Finish this collection and run two more full collections.
+    lua.collect().expect("collect 1");
+    lua.collect().expect("collect 2");
+
+    // Verify every revived object and all its children survived intact.
+    let got = lua
+        .vm()
+        .raw_get_field(table, b"marking_revive_k")
+        .expect("field survived");
+    assert_eq!(lua.bytes(got), Some(b"marking_revive_v".as_slice()));
+    assert_eq!(lua.userdata_ref::<u64>(ud), Some(&77));
+    let res = lua.call(func, &[]).expect("func survived");
+    assert_eq!(lua.bytes(res[0]), Some(b"revived_fn_const".as_slice()));
+}
+
+/// End-to-end stress test of a host weak-identity handle cache (retire/unpin handles, validate with
+/// `raw_get(table, nil)` before re-pinning) under `GcStress::Incremental`.
+#[test]
+fn host_handle_cache_under_incremental_gc_stress_never_resurrects_condemned_tables() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Incremental);
+
+    let cached: Rc<RefCell<Option<crate::TableId>>> = Rc::new(RefCell::new(None));
+    let pinned: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+
+    let acquire = {
+        let cached = Rc::clone(&cached);
+        let pinned = Rc::clone(&pinned);
+        lua.function(
+            "acquire",
+            Rc::new(move |vm, _| {
+                let maybe_table = *cached.borrow();
+                if let Some(table) = maybe_table {
+                    if *pinned.borrow() {
+                        return vm.results(&[Value::Table(table)]);
+                    }
+                    match vm.raw_get(table, Value::Nil) {
+                        Ok(_) => {
+                            vm.pin(Value::Table(table))?;
+                            *pinned.borrow_mut() = true;
+                            return vm.results(&[Value::Table(table)]);
+                        }
+                        Err(crate::LuaError::Limit(limit)) => {
+                            return Err(crate::LuaError::Limit(limit));
+                        }
+                        Err(_) => {
+                            *cached.borrow_mut() = None;
+                        }
+                    }
+                }
+                let table = vm.new_table()?;
+                vm.pin(Value::Table(table))?;
+                *cached.borrow_mut() = Some(table);
+                *pinned.borrow_mut() = true;
+                vm.results(&[Value::Table(table)])
+            }),
+        )
+        .expect("acquire")
+    };
+    let retire = {
+        let cached = Rc::clone(&cached);
+        let pinned = Rc::clone(&pinned);
+        lua.function(
+            "retire",
+            Rc::new(move |vm, _| {
+                if *pinned.borrow() {
+                    if let Some(table) = *cached.borrow() {
+                        vm.unpin(Value::Table(table))?;
+                    }
+                    *pinned.borrow_mut() = false;
+                }
+                Ok(0)
+            }),
+        )
+        .expect("retire")
+    };
+    lua.set_global("acquire", acquire).expect("set acquire");
+    lua.set_global("retire", retire).expect("set retire");
+
+    lua.exec(
+        "stress",
+        b"for round = 1, 200 do
+              local h = acquire()
+              h['k_' .. round] = 'v_' .. round
+              retire()
+              -- Sometimes keep a Lua reference across incremental GC steps, sometimes drop it.
+              if round % 3 == 0 then
+                  local churn = {}
+                  for i = 1, 40 do churn[i] = 's_' .. round .. '_' .. i end
+                  local h2 = acquire()
+                  assert(h2 == h, 'live Lua-referenced handle kept identity')
+                  assert(h2['k_' .. round] == 'v_' .. round, 'custom field preserved')
+              else
+                  h = nil
+                  for step = 1, 25 do
+                      local tmp = { 'junk_' .. round .. '_' .. step }
+                      if step % 5 == 0 then
+                          local h2 = acquire()
+                          h2.seen = round
+                          retire()
+                          h2 = nil
+                      end
+                  end
+              end
+          end
+          collectgarbage()
+          collectgarbage()",
+    )
+    .expect("incremental handle stress must not panic");
+}

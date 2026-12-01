@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use super::{Arena, Heap, TABLE_SIZE};
+use super::{Arena, Heap, Phase, TABLE_SIZE};
 use crate::{Error, Keys, Limit, Limits, Lua};
 
 fn four_slot_heap(cap: usize) -> Heap {
@@ -309,7 +309,7 @@ fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
     arena.end_sweep(0);
     let replacement = arena.insert(41);
     assert_ne!(last.index(), replacement.index());
-    assert!(arena.try_get(last.with_owner(0)).is_none());
+    assert!(arena.try_get(last.with_owner(0), Phase::Idle).is_none());
 }
 
 #[test]
@@ -332,7 +332,106 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
         let fresh = arena.insert(i);
         assert!(fresh.generation() > victim.generation());
     }
-    assert!(arena.try_get(victim.with_owner(1)).is_none());
+    assert!(arena.try_get(victim.with_owner(1), Phase::Idle).is_none());
+}
+
+#[test]
+fn try_get_rejects_condemned_slots_only_during_sweeping() {
+    let mut arena = Arena::new(1);
+    let kept_early = arena.insert(10);
+    let dead_early = arena.insert(20);
+    let kept_late = arena.insert(30);
+    let dead_late = arena.insert(40);
+
+    arena.begin_collection();
+    arena.mark(kept_early);
+    arena.mark(kept_late);
+
+    // During Marking, nothing is swept yet: even unmarked slots remain visible.
+    assert_eq!(
+        arena.try_get(dead_early.with_owner(1), Phase::Marking),
+        Some(&20)
+    );
+    assert_eq!(
+        arena.try_get(dead_late.with_owner(1), Phase::Marking),
+        Some(&40)
+    );
+
+    // At the start of Sweeping (cursor = 0): unmarked slots are condemned, marked slots are live.
+    assert_eq!(
+        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
+        Some(&10)
+    );
+    assert_eq!(
+        arena.try_get(dead_early.with_owner(1), Phase::Sweeping),
+        None
+    );
+    assert_eq!(
+        arena.try_get_mut(dead_late.with_owner(1), Phase::Sweeping),
+        None
+    );
+    assert_eq!(
+        arena.try_get_mut(kept_late.with_owner(1), Phase::Sweeping),
+        Some(&mut 30)
+    );
+
+    // Sweep the first two slots (cursor = 2): kept_early was swept (unmarked now, < cursor -> live),
+    // dead_early was freed, kept_late is still marked (>= cursor -> live), dead_late is still condemned.
+    arena.sweep(2, |_| 0, |_, _| {});
+    assert_eq!(
+        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
+        Some(&10)
+    );
+    assert_eq!(
+        arena.try_get(dead_early.with_owner(1), Phase::Sweeping),
+        None
+    );
+    assert_eq!(
+        arena.try_get(kept_late.with_owner(1), Phase::Sweeping),
+        Some(&30)
+    );
+    assert_eq!(
+        arena.try_get(dead_late.with_owner(1), Phase::Sweeping),
+        None
+    );
+
+    // New slot reusing dead_early (< cursor, born unmarked) and new slot pushed at end (>= cursor, born marked) are both live.
+    let born_below = arena.insert(50);
+    assert!((born_below.index() as usize) < arena.swept_cursor());
+    assert_eq!(
+        arena.try_get(born_below.with_owner(1), Phase::Sweeping),
+        Some(&50)
+    );
+    let born_above = arena.insert(60);
+    assert!((born_above.index() as usize) >= arena.swept_cursor());
+    assert_eq!(
+        arena.try_get(born_above.with_owner(1), Phase::Sweeping),
+        Some(&60)
+    );
+
+    // Finish sweeping this arena (swept = usize::MAX): all surviving/new objects remain live even while other arenas sweep.
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.end_sweep(0);
+    assert_eq!(
+        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
+        Some(&10)
+    );
+    assert_eq!(
+        arena.try_get(kept_late.with_owner(1), Phase::Sweeping),
+        Some(&30)
+    );
+    assert_eq!(
+        arena.try_get(born_below.with_owner(1), Phase::Sweeping),
+        Some(&50)
+    );
+    assert_eq!(
+        arena.try_get(born_above.with_owner(1), Phase::Sweeping),
+        Some(&60)
+    );
+    assert_eq!(
+        arena.try_get(dead_late.with_owner(1), Phase::Sweeping),
+        None
+    );
 }
 
 #[test]

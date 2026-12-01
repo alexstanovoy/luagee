@@ -368,10 +368,12 @@ impl Lua {
             return None;
         }
         match function {
-            Value::Function(id) => match self.vm.heap.functions.try_get(id.0)? {
-                Function::Lua { env, .. } => Some(self.vm.to_table_id(*env)),
-                Function::Native { .. } => None,
-            },
+            Value::Function(id) => {
+                match self.vm.heap.functions.try_get(id.0, self.vm.heap.phase)? {
+                    Function::Lua { env, .. } => Some(self.vm.to_table_id(*env)),
+                    Function::Native { .. } => None,
+                }
+            }
             _ => None,
         }
     }

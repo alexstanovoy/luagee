@@ -84,7 +84,10 @@ Ok::<(), luagee::Error>(())
 ### Handle liveness (unreleased fix)
 
 Heap handles carry slot generations. Collecting and reusing an arena slot never
-makes an old handle refer to the replacement. Host reads of expired strings or
+makes an old handle refer to the replacement. Once incremental marking finishes,
+handles to unreachable objects expire immediately — even before sweeping reaches
+their arena slots — so condemned objects cannot be read, mutated, pinned, or
+reintroduced into Lua while their children may already have been swept. Host reads of expired strings or
 userdata return `None`; writes, roots, calls and result/error ingress return a Lua
 error before a stale handle can enter the interpreter. Handles carry an independent
 process-local interpreter tag as well as slot generation. Foreign handles are rejected, including when two interpreters have

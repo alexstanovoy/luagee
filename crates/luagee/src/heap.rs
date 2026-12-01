@@ -260,17 +260,34 @@ impl<T> Arena<T> {
         LocalHandle::new(slot.generation, index)
     }
 
-    pub(crate) fn try_get(&self, id: Handle) -> Option<&T> {
+    /// Whether a slot at `index` is condemned: unmarked at or past the sweep cursor during `Phase::Sweeping`.
+    /// Its children in earlier-swept arenas (or earlier slots of this arena) may already have been freed, so host
+    /// handles must treat it as already collected.
+    #[inline]
+    fn is_condemned(swept: usize, index: usize, marked: bool, phase: Phase) -> bool {
+        phase == Phase::Sweeping && index >= swept && !marked
+    }
+
+    pub(crate) fn try_get(&self, id: Handle, phase: Phase) -> Option<&T> {
         (id.owner == self.owner).then_some(())?;
-        let slot = self.slots.get(id.index() as usize)?;
+        let index = id.index() as usize;
+        let slot = self.slots.get(index)?;
         (slot.generation == id.generation()).then_some(())?;
+        if Self::is_condemned(self.swept, index, slot.marked, phase) {
+            return None;
+        }
         slot.object.as_ref()
     }
 
-    pub(crate) fn try_get_mut(&mut self, id: Handle) -> Option<&mut T> {
+    pub(crate) fn try_get_mut(&mut self, id: Handle, phase: Phase) -> Option<&mut T> {
         (id.owner == self.owner).then_some(())?;
-        let slot = self.slots.get_mut(id.index() as usize)?;
+        let index = id.index() as usize;
+        let swept = self.swept;
+        let slot = self.slots.get_mut(index)?;
         (slot.generation == id.generation()).then_some(())?;
+        if Self::is_condemned(swept, index, slot.marked, phase) {
+            return None;
+        }
         slot.object.as_mut()
     }
 

@@ -31,7 +31,7 @@ impl Vm {
             Value::String(string) => self
                 .heap
                 .strings
-                .try_get(string.0)
+                .try_get(string.0, self.heap.phase)
                 .map(|string| string.bytes.as_ref()),
             _ => None,
         }
@@ -184,7 +184,12 @@ impl Vm {
             return None;
         }
         match value {
-            Value::Userdata(id) => self.heap.userdata.try_get(id.0)?.data.downcast_ref(),
+            Value::Userdata(id) => self
+                .heap
+                .userdata
+                .try_get(id.0, self.heap.phase)?
+                .data
+                .downcast_ref(),
             _ => None,
         }
     }
@@ -198,7 +203,12 @@ impl Vm {
             return None;
         }
         match value {
-            Value::Userdata(id) => self.heap.userdata.try_get_mut(id.0)?.data.downcast_mut(),
+            Value::Userdata(id) => self
+                .heap
+                .userdata
+                .try_get_mut(id.0, self.heap.phase)?
+                .data
+                .downcast_mut(),
             _ => None,
         }
     }
@@ -322,16 +332,17 @@ impl Vm {
         }
     }
 
-    /// Rejects collected or reused handles before they enter a script's stack or heap.
+    /// Rejects collected, condemned (unmarked during sweeping), or reused handles before they enter a script's stack or heap.
     pub(crate) fn validate(&mut self, value: Value) -> Result<(), LuaError> {
+        let phase = self.heap.phase;
         let live = match value {
             Value::Nil | Value::Boolean(_) | Value::Number(_) => true,
-            Value::String(id) => self.heap.strings.try_get(id.0).is_some(),
-            Value::Table(id) => self.heap.tables.try_get(id.0).is_some(),
-            Value::Function(id) => self.heap.functions.try_get(id.0).is_some(),
-            Value::Userdata(id) => self.heap.userdata.try_get(id.0).is_some(),
-            Value::Thread(id) => self.threads.try_get(id.0).is_some(),
-            Value::Cell(id) => self.heap.cells.try_get(id.0).is_some(),
+            Value::String(id) => self.heap.strings.try_get(id.0, phase).is_some(),
+            Value::Table(id) => self.heap.tables.try_get(id.0, phase).is_some(),
+            Value::Function(id) => self.heap.functions.try_get(id.0, phase).is_some(),
+            Value::Userdata(id) => self.heap.userdata.try_get(id.0, phase).is_some(),
+            Value::Thread(id) => self.threads.try_get(id.0, phase).is_some(),
+            Value::Cell(id) => self.heap.cells.try_get(id.0, phase).is_some(),
         };
         if live {
             Ok(())
