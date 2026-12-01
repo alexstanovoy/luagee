@@ -1,0 +1,206 @@
+//! Ergonomic `mlua`-compatible facade over the sandboxed deterministic `luagee` Lua 5.1 VM.
+//!
+//! # Guarantees
+//! - `#![forbid(unsafe_code)]` and zero external runtime dependencies (only `std` and `luagee`).
+//! - Unconditionally `Send` (and `Sync`) without feature flags: live `Lua` instances and handles
+//!   move freely across threads while preserving bit-identical `luagee` determinism.
+//! - Safe arbitrary reentrancy (`Rust → Lua → Rust callback → Lua ops → Lua`) without
+//!   `BorrowMutError` panics or `Mutex` deadlocks.
+//! - Full sandbox enforcement: fuel, memory, depth, and source bounds propagate as uncatchable
+//!   [`Error::Limit`].
+//!
+//! # Example
+//!
+//! ```
+//! use luagee_mlua::prelude::*;
+//!
+//! let lua = Lua::new();
+//! let double = lua.create_function(|_, x: i64| Ok(x * 2))?;
+//! lua.globals().set("double", double)?;
+//! let out: i64 = lua.load("return double(21)").eval()?;
+//! assert_eq!(out, 42);
+//! # Ok::<(), LuaError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod conversion;
+mod error;
+mod lua;
+mod state;
+mod types;
+mod userdata;
+
+pub use conversion::FromLua;
+pub use conversion::FromLuaMulti;
+pub use conversion::IntoLua;
+pub use conversion::IntoLuaMulti;
+pub use error::Error;
+pub use error::Result;
+pub use lua::AsChunk;
+pub use lua::Chunk;
+pub use lua::Lua;
+pub use types::AppDataRef;
+pub use types::AppDataRefMut;
+pub use types::Function;
+pub use types::LuaString;
+pub use types::RegistryKey;
+pub use types::Table;
+pub use types::TablePairs;
+pub use types::TableSequence;
+pub use types::Thread;
+pub use types::ThreadStatus;
+pub use userdata::AnyUserData;
+pub use userdata::MetaMethod;
+pub use userdata::UserData;
+pub use userdata::UserDataFields;
+pub use userdata::UserDataMethods;
+pub use userdata::UserDataRef;
+pub use userdata::UserDataRefMut;
+pub use value::MultiValue;
+pub use value::Nil;
+pub use value::Value;
+pub use value::Variadic;
+
+mod value;
+
+#[cfg(feature = "fs")]
+pub use luagee::FolderLoader;
+pub use luagee::Keys;
+pub use luagee::Limit;
+pub use luagee::Limits;
+pub use luagee::LimitsError;
+pub use luagee::Loader;
+pub use luagee::MathMode;
+pub use luagee::ModuleName;
+pub use luagee::ModuleNameError;
+pub use luagee::PrintSink;
+
+/// Common traits and types for convenient wildcard import (`use luagee_mlua::prelude::*;`).
+pub mod prelude {
+    pub use crate::AnyUserData as LuaAnyUserData;
+    pub use crate::Chunk as LuaChunk;
+    pub use crate::Error as LuaError;
+    pub use crate::FromLua;
+    pub use crate::FromLuaMulti;
+    pub use crate::Function as LuaFunction;
+    pub use crate::IntoLua;
+    pub use crate::IntoLuaMulti;
+    pub use crate::Lua;
+    pub use crate::LuaString;
+    pub use crate::MetaMethod as LuaMetaMethod;
+    pub use crate::MultiValue as LuaMultiValue;
+    pub use crate::Nil as LuaNil;
+    pub use crate::RegistryKey as LuaRegistryKey;
+    pub use crate::Result as LuaResult;
+    pub use crate::Table as LuaTable;
+    pub use crate::Thread as LuaThread;
+    pub use crate::ThreadStatus as LuaThreadStatus;
+    pub use crate::UserData as LuaUserData;
+    pub use crate::UserDataFields as LuaUserDataFields;
+    pub use crate::UserDataMethods as LuaUserDataMethods;
+    pub use crate::Value as LuaValue;
+    pub use crate::Variadic as LuaVariadic;
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send::<Lua>();
+    assert_send_sync::<Lua>();
+    assert_send_sync::<Error>();
+    assert_send_sync::<Value>();
+    assert_send_sync::<MultiValue>();
+    assert_send_sync::<Variadic<Value>>();
+    assert_send_sync::<LuaString>();
+    assert_send_sync::<Table>();
+    assert_send_sync::<Function>();
+    assert_send_sync::<Thread>();
+    assert_send_sync::<ThreadStatus>();
+    assert_send_sync::<AnyUserData>();
+    assert_send_sync::<RegistryKey>();
+    assert_send_sync::<MetaMethod>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use crate::Error;
+    use crate::Function;
+    use crate::Limit;
+    use crate::Limits;
+    use crate::Lua;
+    use crate::Result;
+    use crate::Table;
+    use crate::ThreadStatus;
+
+    #[derive(Debug)]
+    struct SampleErr;
+
+    impl fmt::Display for SampleErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sample external error")
+        }
+    }
+
+    impl std::error::Error for SampleErr {}
+
+    #[test]
+    fn zero_fuel_interpreter_allows_host_setup_and_fails_on_exec() -> Result<()> {
+        let lua = Lua::new_with_limits(Limits::DEFAULT.with_fuel_per_call(0))?;
+        let t = lua.create_table()?;
+        t.raw_set("k", 1i64)?;
+        lua.globals().set("t", t)?;
+        let err = lua.load("return t.k").eval::<i64>().unwrap_err();
+        assert!(matches!(err, Error::Limit(Limit::FuelPerCall)));
+        Ok(())
+    }
+
+    #[test]
+    fn reentrant_index_metamethod_and_coroutine_resume_inside_callback() -> Result<()> {
+        let lua = Lua::new();
+        let worker: Function = lua
+            .load("return function(x) local y = coroutine.yield(x + 1); return y * 3 end")
+            .eval()?;
+        let th = lua.create_thread(worker)?;
+
+        let mt = lua.create_table()?;
+        let th_cb = th.clone();
+        mt.raw_set(
+            "__index",
+            lua.create_function(move |_lua, (_t, key): (Table, String)| -> Result<i64> {
+                if key == "first" {
+                    th_cb.resume::<i64>(10)
+                } else {
+                    th_cb.resume::<i64>(20)
+                }
+            })?,
+        )?;
+        let proxy = lua.create_table()?;
+        proxy.set_metatable(Some(mt))?;
+
+        let a: i64 = proxy.get("first")?;
+        assert_eq!(a, 11);
+        assert_eq!(th.status(), ThreadStatus::Resumable);
+        let b: i64 = proxy.get("second")?;
+        assert_eq!(b, 60);
+        assert_eq!(th.status(), ThreadStatus::Finished);
+        Ok(())
+    }
+
+    #[test]
+    fn external_error_roundtrips_through_pcall() -> Result<()> {
+        let lua = Lua::new();
+        let fail =
+            lua.create_function(|_, ()| -> Result<()> { Err(Error::external(SampleErr)) })?;
+        lua.globals().set("fail", fail)?;
+        let (ok, msg): (bool, String) = lua.load("return pcall(fail)").eval()?;
+        assert!(!ok);
+        assert!(msg.contains("sample external error"));
+        let ext = Error::external(SampleErr);
+        assert!(std::error::Error::source(&ext).is_some());
+        Ok(())
+    }
+}

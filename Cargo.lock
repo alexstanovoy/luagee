@@ -12,3 +12,10 @@ version = "0.1.5"
 dependencies = [
  "luagee",
 ]
+
+[[package]]
+name = "luagee_mlua"
+version = "0.1.5"
+dependencies = [
+ "luagee",
+]

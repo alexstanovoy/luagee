@@ -7,8 +7,8 @@ profile = "test-release"
 # Match tools/gate.sh and tools/precheck.sh so optional features (e.g. `fs` / FolderLoader) are exercised.
 all_features = true
 
-# Run tests across the full workspace (`luagee` + `luagee_capi`) so mutations in `luagee`'s extended host
-# embedding API are also exercised by `luagee_capi`'s integration suite (~1 s overhead).
+# Run tests across the full workspace (`luagee` + `luagee_mlua` + `luagee_capi`) so mutations in `luagee`'s
+# extended host embedding API are also exercised by both facades' integration suites.
 test_workspace = true
 
 # Keep all generated artifacts under gitignored temp/ so the working tree stays clean.

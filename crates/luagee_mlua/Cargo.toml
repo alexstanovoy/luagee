@@ -1,0 +1,22 @@
+[package]
+name = "luagee_mlua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "An mlua-style safe, Send, reentrant ergonomic facade over the sandboxed deterministic luagee Lua 5.1 interpreter, with zero unsafe code and zero external dependencies."
+readme = "README.md"
+keywords = ["lua", "mlua", "sandbox", "scripting", "deterministic"]
+categories.workspace = true
+
+[features]
+default = []
+fs = ["luagee/fs"]
+
+[dependencies]
+luagee = { path = "../luagee", default-features = false }
+
+[lints]
+workspace = true

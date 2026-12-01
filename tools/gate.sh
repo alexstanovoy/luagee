@@ -46,10 +46,10 @@ step ignored-audit tools/ignored_audit.sh
 step bench-tooling python3 -I -m unittest discover -s tools/bench -p 'test_*.py'
 step wasm-audit tools/wasm_audit.sh
 step fuzz-check fuzz/fuzz.sh check
-step clippy cargo clippy --all-targets --all-features -- -D warnings
-step test cargo test --profile test-release --all-features
+step clippy cargo clippy --workspace --all-targets --all-features -- -D warnings
+step test cargo test --workspace --profile test-release --all-features
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
-step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee --no-default-features --target wasm32-unknown-unknown
+step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua --no-default-features --target wasm32-unknown-unknown
 step capi-test tools/capi_test.sh
 step fuzz-smoke fuzz/fuzz.sh smoke "${GATE_FUZZ_SECONDS:-20}"
 step wasm-corpus tools/wasm.sh corpus
