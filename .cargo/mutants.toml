@@ -1,0 +1,61 @@
+# cargo-mutants configuration for luagee (https://mutants.rs/).
+# Run via `tools/mutants.sh` (which handles pinned binary lookup and presets).
+
+# Reuse luagee's fast optimized test profile (release optimizations + debug-assertions + overflow-checks).
+profile = "test-release"
+
+# Match tools/gate.sh and tools/precheck.sh so optional features (e.g. `fs` / FolderLoader) are exercised.
+all_features = true
+
+# Run tests across the full workspace (`luagee` + `luagee_capi`) so mutations in `luagee`'s extended host
+# embedding API are also exercised by `luagee_capi`'s integration suite (~1 s overhead).
+test_workspace = true
+
+# Keep all generated artifacts under gitignored temp/ so the working tree stays clean.
+output = "temp/mutants"
+
+# Avoid copying gitignored build/temp/fuzz directories or .git metadata into scratch workspaces.
+gitignore = true
+copy_vcs = false
+
+# Prevent ambient RUSTFLAGS warning denials from turning viable mutants into false unviable failures.
+cap_lints = true
+
+# Run unit tests (`--lib`) and all integration test binaries (`--tests`) across every workspace crate
+# (`luagee` including `suites` and `weak_tables`, plus `luagee_capi`'s `capi`), skipping `--doc`
+# per-doctest recompiles and skipping only the 5 slow multi-pass `corpus.rs` tests (~24 s per mutant,
+# leaving a ~13 s baseline). Using `--lib --tests` avoids crate-specific `--test <name>` flags that
+# fail on `luagee_capi` and automatically picks up newly added integration test suites.
+# Pass `--no-config` (or `--config` without these skips) when full multi-pass corpus verification is needed.
+additional_cargo_test_args = [
+    "--lib",
+    "--tests",
+    "--",
+    "--skip", "conformance_scripts_print_what_luajit_prints",
+    "--skip", "conformance_scripts_print_the_same_when_a_whole_collection_runs_at_every_instruction",
+    "--skip", "conformance_scripts_print_the_same_when_a_collection_is_always_under_way",
+    "--skip", "hostile_scripts_end_as_the_sandbox_promises",
+    "--skip", "the_corpora_pass_on_a_one_megabyte_native_stack",
+]
+
+# Bound runaway mutations (e.g. broken GC progress or infinite loops) without spurious timeouts under parallel jobs.
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+build_timeout_multiplier = 4.0
+
+exclude_globs = [
+    # Non-library code: unit test modules, integration tests, examples, benches, fuzzers, and scripts.
+    "**/tests.rs",
+    "**/tests/**",
+    "**/examples/**",
+    "**/benches/**",
+    "fuzz/**",
+    "tools/**",
+    # Test-only work-accounting instrumentation (compiles to a no-op outside #[cfg(test)]).
+    "crates/luagee/src/work.rs",
+]
+
+exclude_re = [
+    # Internal diagnostic fmt::Debug placeholders (e.g. NativeFn, Userdata); never part of script or API contracts.
+    "replace <impl (?:(?:std|core)::)?fmt::Debug for [^>]+>::fmt",
+]

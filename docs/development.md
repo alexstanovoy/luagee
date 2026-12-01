@@ -23,3 +23,17 @@ hard invariants: hash-key independence (two `Keys::hash` seeds produce bit-ident
 cross-platform determinism (native `x86-64` vs `wasm32-wasip1` under wasmtime), GC determinism (`GcStress::Off` vs
 `GcStress::Incremental`), and sorted `data.raw` SHA-256 + prototype count equivalence against reference LuaJIT (`-joff`,
 via `tools/suites/factorio_ref.lua`).
+
+`tools/mutants.sh` runs mutation testing with `cargo-mutants`, configured by `.cargo/mutants.toml` (which uses the
+`test-release` profile, runs workspace-wide `--lib --tests` across `luagee` and `luagee_capi` while skipping `--doc`
+and the 5 slow multi-pass `corpus.rs` tests, excludes non-library code, test-only `work.rs`, and internal `fmt::Debug`
+placeholders, and writes artifacts under gitignored `temp/mutants/`). If `cargo-mutants` is not in `PATH`, the script
+fetches a pinned, sha256-verified Linux `x86_64` release into `temp/tools/cargo-mutants/`. Modes: `tools/mutants.sh
+check` validates `.cargo/mutants.toml` and counts mutants without running tests; `tools/mutants.sh diff [BASE]` mutates
+only lines changed since `BASE` (default `HEAD`); `tools/mutants.sh critical` targets the security- and
+correctness-critical modules (`limits.rs`, `host.rs`, `vm/gc.rs`, `heap.rs`, `number/det/`); `tools/mutants.sh all`
+runs across the whole workspace (pass `-p luagee` or `-p luagee_capi` to narrow to one crate). Extra `cargo-mutants`
+flags (such as `--jobs`, `--file`, `--re`, `--test-workspace=false`) pass through; `MUTANTS_JOBS` overrides the default
+worker count (capped at 4), and when `CARGO_TARGET_DIR` is set per-worker scratch build trees are isolated under a
+per-run directory in `$CARGO_TARGET_DIR/mutants-scratch` (cleaned on exit, so parallel workers never race on a shared
+`target/`). Mutation testing is intentionally not part of `tools/gate.sh` so the merge gate stays fast.
