@@ -31,6 +31,10 @@ crate-type = ["cdylib"]
 name = "corpus"
 required-features = ["fs"]
 
+[[example]]
+name = "factorio_suite"
+required-features = ["fs"]
+
 [[test]]
 name = "corpus"
 required-features = ["fs"]
