@@ -338,7 +338,12 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
         // Traced already or not: tracing it again in pieces is what is tested.
         let id = id.0.to_local();
         vm.heap.tables.mark_black(id);
-        vm.heap.partial = Some(Partial::Table { id, entries, array });
+        vm.heap.partial = Some(Partial::Table {
+            id,
+            entries,
+            array,
+            mode: crate::table::WeakMode::Strong,
+        });
         vm.trace_gray(AMPLE as usize).expect("traces");
         assert!(vm.heap.partial.is_none(), "the pieces ended");
         lua.collect().expect("collects");
@@ -1338,4 +1343,616 @@ fn coroutine_yield_out_of_fuel_does_not_leave_yielding_flag_set() {
         reached_yield,
         "sweep must reach successful yield to guarantee every boundary including return_top was tested"
     );
+}
+
+/// Changing a weak table's metatable or `__mode` field mid-`Phase::Marking` (including strengthening
+/// back to Strong, swapping `"k"` <-> `"v"`, or calling `table.clear(mt)`) must never cause UAF or
+/// lose newly strong entries. Objects start anchored at `t[1]`/`t[2]` (the untraced end of the 100k array)
+/// so they survive `marking()`'s baseline collect, remain `White` when `w` is traced, and are then unanchored
+/// from `t` right as `w`'s mode changes mid-marking.
+#[test]
+fn weak_table_mode_changes_during_marking_preserve_soundness_and_avoid_uaf() {
+    let cases = [
+        (
+            "v_to_strong_via_setmetatable_nil",
+            "t[1] = { 'v_nil_alive' }
+             mt = { __mode = 'v' }
+             w = setmetatable({ t[1] }, mt)",
+            "t[1] = nil setmetatable(w, nil)",
+            "assert(w[1] and w[1][1] == 'v_nil_alive')",
+        ),
+        (
+            "v_to_strong_via_mode_nil",
+            "t[1] = { 'v_mode_nil_alive' }
+             mt = { __mode = 'v' }
+             w = setmetatable({ t[1] }, mt)",
+            "t[1] = nil mt.__mode = nil",
+            "assert(w[1] and w[1][1] == 'v_mode_nil_alive')",
+        ),
+        (
+            "k_to_strong_via_table_clear_mt",
+            "t[1] = { 'k_clear_key' }
+             t[2] = { 'k_clear_val' }
+             mt = { __mode = 'k' }
+             w = setmetatable({}, mt)
+             w[t[1]] = t[2]",
+            "t[1] = nil t[2] = nil require('table.clear')(mt)",
+            "local k, v = next(w)
+             assert(k and k[1] == 'k_clear_key' and v and v[1] == 'k_clear_val')",
+        ),
+        (
+            "kv_to_strong_via_mode_empty",
+            "t[1] = { 'kv_arr_alive' }
+             t[2] = { 'kv_key' }
+             t[3] = { 'kv_val' }
+             mt = { __mode = 'kv' }
+             w = setmetatable({ t[1] }, mt)
+             w[t[2]] = t[3]",
+            "t[1] = nil t[2] = nil t[3] = nil mt.__mode = ''",
+            "assert(w[1] and w[1][1] == 'kv_arr_alive')
+             local count = 0
+             for k, v in pairs(w) do
+                 count = count + 1
+                 if type(k) == 'table' then assert(k[1] == 'kv_key' and v[1] == 'kv_val') end
+             end
+             assert(count == 2)",
+        ),
+        (
+            "k_to_v_strengthens_keys",
+            "t[1] = { 'now_strong_k' }
+             mt = { __mode = 'k' }
+             w = setmetatable({}, mt)
+             keep_v = { 'kept_v' }
+             w[t[1]] = keep_v",
+            "t[1] = nil mt.__mode = 'v'",
+            "local k, v = next(w)
+             assert(k and k[1] == 'now_strong_k' and v == keep_v)",
+        ),
+        (
+            "kv_to_k_strengthens_array_and_live_key_values",
+            "t[1] = { 'now_strong_arr' }
+             t[2] = { 'now_strong_ephem_v' }
+             mt = { __mode = 'kv' }
+             w = setmetatable({ t[1] }, mt)
+             keep_k = { 'kept_k' }
+             w[keep_k] = t[2]",
+            "t[1] = nil t[2] = nil mt.__mode = 'k'",
+            "assert(w[1] and w[1][1] == 'now_strong_arr')
+             assert(w[keep_k] and w[keep_k][1] == 'now_strong_ephem_v')",
+        ),
+        (
+            "v_to_k_switches_weakness_cleanly",
+            "t[1] = { 'arr_now_strong' }
+             t[2] = { 'val_now_strong' }
+             mt = { __mode = 'v' }
+             w = setmetatable({ t[1] }, mt)
+             keep_k = { 'kept_k2' }
+             w[keep_k] = t[2]",
+            "t[1] = nil t[2] = nil mt.__mode = 'k'",
+            "assert(w[1] and w[1][1] == 'arr_now_strong')
+             assert(w[keep_k] and w[keep_k][1] == 'val_now_strong')",
+        ),
+        (
+            "k_to_kv_weakens_values",
+            "t[1] = { 'dead_v_after_weaken' }
+             t[2] = { 'dead_v2' }
+             mt = { __mode = 'k' }
+             w = setmetatable({ t[1] }, mt)
+             keep_k = { 'kept_k3' }
+             w[keep_k] = t[2]",
+            "t[1] = nil t[2] = nil mt.__mode = 'kv'",
+            "assert(w[1] == nil or w[1][1] == 'dead_v_after_weaken')
+             -- Next full collect must definitely clear both weak values.
+             collectgarbage()
+             assert(w[1] == nil and w[keep_k] == nil)",
+        ),
+        (
+            "strong_to_kv_sound_then_collects_next_cycle",
+            "w = { { 'was_strong' } }",
+            "setmetatable(w, { __mode = 'kv' })",
+            "if w[1] then assert(w[1][1] == 'was_strong') end
+             collectgarbage()
+             assert(w[1] == nil)",
+        ),
+    ];
+
+    for (name, prepare, mutate, check) in cases {
+        let mut lua = marking(prepare);
+        let Value::Table(w_id) = lua.global("w").expect("w") else {
+            panic!("{name}: w must be a table");
+        };
+        let w_local = w_id.0.to_local();
+        // Right after `gc_start()`, `heap.partial` is `None`: trace `w` to Black first while `t` (100k items)
+        // remains untouched so `Phase::Marking` stays active across `mutate`.
+        let vm = lua.vm();
+        assert!(vm.heap.partial.is_none());
+        vm.trace(SlotVal::Table(w_local));
+        while vm.heap.partial.is_some() {
+            vm.trace_gray(16).expect("finish tracing w");
+        }
+        assert!(
+            vm.heap.tables.is_black(w_local),
+            "{name}: w must be traced Black before mutation"
+        );
+        assert_eq!(
+            vm.heap.phase,
+            Phase::Marking,
+            "{name}: still marking before mutate"
+        );
+        lua.exec("mutate", mutate.as_bytes())
+            .unwrap_or_else(|e| panic!("{name}: mutate failed: {e}"));
+        assert_eq!(
+            lua.vm().heap.phase,
+            Phase::Marking,
+            "{name}: must still be in Phase::Marking right after mutate"
+        );
+        // Finish the in-progress marking+sweeping cycle first (where a UAF would manifest).
+        while lua.vm().heap.phase != Phase::Idle {
+            lua.vm()
+                .gc_advance(usize::MAX)
+                .unwrap_or_else(|e| panic!("{name}: finish cycle failed: {e:?}"));
+        }
+        lua.exec("check", check.as_bytes())
+            .unwrap_or_else(|e| panic!("{name}: check failed: {e}"));
+        // Run another full GC cycle to ensure heap invariants remain clean.
+        lua.collect()
+            .unwrap_or_else(|e| panic!("{name}: post collect failed: {e}"));
+    }
+}
+
+/// Dead entries in weak tables (`"k"`, `"v"`, `"kv"`) are cleared atomically in `gc_end_marking` BEFORE
+/// `Phase::Sweeping` begins, so neither Lua nor host APIs can ever observe a condemned object during sweeping.
+#[test]
+fn weak_table_entries_are_cleared_before_sweeping_so_no_condemned_object_is_readable() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"wv = setmetatable({}, { __mode = 'v' })
+          wk = setmetatable({}, { __mode = 'k' })
+          wkv = setmetatable({}, { __mode = 'kv' })
+          live_k = { tag = 'live_k' }
+          live_v = { tag = 'live_v' }
+          wv[1] = { tag = 'dead_v_arr' }
+          wv.live = live_v
+          wv.dead = { tag = 'dead_v_hash' }
+          wk[live_k] = { tag = 'ephem_live_val' }
+          wk[{ tag = 'dead_k' }] = { tag = 'dead_k_val' }
+          wkv[live_k] = live_v
+          wkv[1] = { tag = 'dead_kv_arr' }
+          wkv[{ tag = 'dead_kv_k' }] = live_v
+          wkv[live_k] = live_v",
+    )
+    .expect("setup");
+
+    let wv = match lua.global("wv").expect("wv") {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+    let wk = match lua.global("wk").expect("wk") {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+    let wkv = match lua.global("wkv").expect("wkv") {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+
+    // Enter Phase::Sweeping at SweepArena::Strings cursor 0 (NO dead objects have been freed yet!).
+    enter_sweeping(&mut lua);
+
+    // Host raw_get / raw_next MUST NOT see any dead/condemned entry even before Strings/Tables sweep!
+    assert_eq!(
+        lua.vm().raw_get(wv, Value::Number(1.0)).expect("wv[1]"),
+        Value::Nil
+    );
+    assert_eq!(
+        lua.vm().raw_get_field(wv, b"dead").expect("wv.dead"),
+        Value::Nil
+    );
+    assert_ne!(
+        lua.vm().raw_get_field(wv, b"live").expect("wv.live"),
+        Value::Nil
+    );
+    assert_eq!(
+        lua.vm().raw_get(wkv, Value::Number(1.0)).expect("wkv[1]"),
+        Value::Nil
+    );
+
+    // Walk all entries via host raw_next during Phase::Sweeping and validate every returned handle is live!
+    for (label, tbl, expected_len) in [("wv", wv, 1usize), ("wk", wk, 1), ("wkv", wkv, 1)] {
+        let mut cursor = Value::Nil;
+        let mut count = 0;
+        while let Some((k, v)) = lua.vm().raw_next(tbl, cursor).expect("raw_next") {
+            assert!(
+                lua.vm().validate(k).is_ok(),
+                "{label}: key returned during sweeping is condemned"
+            );
+            assert!(
+                lua.vm().validate(v).is_ok(),
+                "{label}: value returned during sweeping is condemned"
+            );
+            count += 1;
+            cursor = k;
+        }
+        assert_eq!(count, expected_len, "{label}: only live entry remains");
+    }
+
+    // Lua reads during Phase::Sweeping (mid-sweep) also see clean cleared tables and can safely write new entries.
+    lua.exec(
+        "read_during_sweep",
+        b"assert(wv[1] == nil and wv.dead == nil and wv.live.tag == 'live_v')
+          assert(wk[live_k] and wk[live_k].tag == 'ephem_live_val')
+          assert(wkv[1] == nil and wkv[live_k] == live_v)
+          wv[2] = { tag = 'born_in_sweep' }
+          assert(wv[2].tag == 'born_in_sweep')",
+    )
+    .expect("read and write during sweep");
+    lua.collect().expect("clean finish");
+}
+
+/// Weak tables and ephemeron chains stopped by fuel at every single fuel boundary resume cleanly
+/// across `GcStress::Off`, `GcStress::Incremental`, and `GcStress::Full`.
+#[test]
+fn ephemeron_and_weak_collection_stopped_by_fuel_anywhere_resumes_cleanly() {
+    const WEAK_SCRIPT: &str = "
+        live = {}
+        wk = setmetatable({}, { __mode = 'k' })
+        wv = setmetatable({}, { __mode = 'v' })
+        wkv = setmetatable({}, { __mode = 'kv' })
+        local prev = { 1 }
+        live[1] = { 1, '1' }
+        wk_head = prev
+        for i = 2, 12 do
+            local node = { i }
+            wk[prev] = node
+            prev = node
+            wv[i] = { i }
+            wkv[{ i }] = { i }
+        end
+        do
+            local a, b = {}, {}
+            wk[a] = b
+            wk[b] = a
+        end
+        collectgarbage()
+        assert(wk[wk_head] ~= nil)
+    ";
+    for (stress, stride) in [
+        (GcStress::Off, 1),
+        (GcStress::Incremental, 1),
+        (GcStress::Full, 3),
+    ] {
+        resumes_after_every_fuel_stop(stress, WEAK_SCRIPT, stride);
+    }
+}
+
+/// Reviving a `White` ephemeron key from an uncleared weak-value table into a strong table (triggering
+/// `Heap::barrier` without setting `weak_dirty`) while `converge_ephemerons` is paused on fuel past `wk1`
+/// must re-converge `wk1` before `clear_weak_tables` and `Phase::Sweeping` so `wk1[k]` never dangles.
+#[test]
+fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barrier() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"wk1 = setmetatable({}, { __mode = 'k' })
+          wk2 = setmetatable({}, { __mode = 'k' })
+          wv = setmetatable({}, { __mode = 'v' })
+          strong = {}
+          do
+              local k = { tag = 'ephem_k' }
+              local v = { tag = 'ephem_v' }
+              wk1[k] = v
+              wv[1] = k
+          end
+          for i = 1, 200 do
+              wk2[{ i }] = { i }
+          end",
+    )
+    .expect("setup");
+
+    let vm = lua.vm();
+    vm.gc_start().expect("gc_start");
+    while !vm.trace_gray(64).expect("trace") {}
+    assert_eq!(vm.heap.phase, Phase::Marking);
+    assert_eq!(vm.heap.weak.keys.len(), 2);
+
+    // Ensure wk1 is at index 0 and wk2 is at index 1 in discovery order.
+    let wk1_id = match lua.global("wk1").expect("wk1") {
+        Value::Table(t) => t.0.to_local(),
+        _ => panic!("wk1"),
+    };
+    if lua.vm().heap.weak.keys[0] != wk1_id {
+        lua.vm().heap.weak.keys.swap(0, 1);
+    }
+
+    // Pause converge_ephemerons inside wk2 (weak_index == 1, progress == false).
+    let mut paused_in_wk2 = false;
+    for _ in 0..200 {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 10;
+        let _ = vm.gc_advance(usize::MAX);
+        if vm.heap.phase == Phase::Marking {
+            if let Some(cur) = vm.gc_ephemeron {
+                if cur.weak_index == 1 && !cur.progress {
+                    paused_in_wk2 = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        paused_in_wk2,
+        "must pause converge_ephemerons in wk2 with progress == false"
+    );
+
+    // Revive `k` from `wv[1]` directly into `strong` (as C-API / host callback does between GC steps:
+    // triggers write barrier on strong table without setting weak_dirty!).
+    let (wv, strong) = match (
+        lua.global("wv").expect("wv"),
+        lua.global("strong").expect("strong"),
+    ) {
+        (Value::Table(wv), Value::Table(strong)) => (wv, strong),
+        _ => panic!("expected tables"),
+    };
+    lua.with_host_op(|vm| {
+        let k = vm.raw_get_i(wv, 1)?;
+        vm.raw_set_field(strong, b"rescued", k)?;
+        Ok(())
+    })
+    .expect("revive into strong table");
+    assert_eq!(
+        lua.vm().heap.phase,
+        Phase::Marking,
+        "must remain in Phase::Marking across revive"
+    );
+
+    // Finish the cycle and access wk1[strong.rescued] — must not panic with UAF / dead handle!
+    let vm = lua.vm();
+    vm.heap.fuel.left = AMPLE;
+    while vm.heap.phase != Phase::Idle {
+        vm.gc_advance(usize::MAX).expect("finish cycle");
+    }
+    lua.exec(
+        "verify",
+        b"local v = wk1[strong.rescued]
+          assert(v ~= nil and v.tag == 'ephem_v', tostring(v))",
+    )
+    .expect("revived ephemeron value must be traced and live");
+    lua.collect().expect("post collect");
+}
+
+/// Reviving a `White` object referencing an undiscovered weak-key table into a strong table while
+/// `clear_weak_tables` is paused in `weak.values` (list 1, past list 0) must re-run ephemeron
+/// convergence and weak clearing for list 0 so the newly discovered weak table never retains dead entries.
+#[test]
+fn weak_clear_cursor_paused_by_fuel_must_reconverge_and_clear_revived_weak_table() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"wk1 = setmetatable({}, { __mode = 'k' })
+          wv = setmetatable({}, { __mode = 'v' })
+          strong = {}
+          for i = 1, 199 do
+              wv[i] = { i }
+          end
+          do
+              local inner_wk = setmetatable({}, { __mode = 'k' })
+              inner_wk[{ tag = 'dead_inner_k' }] = { tag = 'dead_inner_v' }
+              wv[200] = { inner = inner_wk }
+          end",
+    )
+    .expect("setup");
+
+    let vm = lua.vm();
+    vm.gc_start().expect("gc_start");
+    while !vm.trace_gray(64).expect("trace") {}
+    assert_eq!(vm.heap.phase, Phase::Marking);
+
+    // Advance gc_end_marking with small fuel until clear_weak_tables is paused in list 1 (`weak.values`)
+    // before index 199 (`wv[200]`).
+    let mut paused_in_wv = false;
+    for _ in 0..200 {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 10;
+        let _ = vm.gc_advance(usize::MAX);
+        if vm.heap.phase == Phase::Marking {
+            if let Some(cur) = vm.gc_weak_clear {
+                if cur.list == 1 && !cur.in_entries && cur.slot_index < 199 {
+                    paused_in_wv = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        paused_in_wv,
+        "must pause clear_weak_tables inside weak.values before wv[200]"
+    );
+
+    // Revive holder + inner_wk into strong table (barrier grays holder; weak_dirty stays false).
+    let (wv, strong) = match (
+        lua.global("wv").expect("wv"),
+        lua.global("strong").expect("strong"),
+    ) {
+        (Value::Table(wv), Value::Table(strong)) => (wv, strong),
+        _ => panic!("expected tables"),
+    };
+    lua.with_host_op(|vm| {
+        let holder = vm.raw_get_i(wv, 200)?;
+        vm.raw_set_field(strong, b"rescued", holder)?;
+        Ok(())
+    })
+    .expect("revive holder");
+    assert_eq!(lua.vm().heap.phase, Phase::Marking);
+
+    // Finish the GC cycle.
+    let vm = lua.vm();
+    vm.heap.fuel.left = AMPLE;
+    while vm.heap.phase != Phase::Idle {
+        vm.gc_advance(usize::MAX).expect("finish cycle");
+    }
+
+    // `inner_wk`'s dead entry must have been cleared before sweeping; reading it must not UAF/panic!
+    lua.exec(
+        "verify",
+        b"local inner = strong.rescued.inner
+          assert(type(inner) == 'table')
+          local k, v = next(inner)
+          assert(k == nil and v == nil, 'dead weak key must be cleared before sweeping')",
+    )
+    .expect("revived weak table must have dead entries cleared");
+    lua.collect().expect("post collect");
+}
+
+/// Chained 1-entry ephemeron tables must accumulate `walked` across `trace_gray` calls rather than
+/// resetting `walked = 0` on every link (which allowed O(N) ephemeron convergence for 0 fuel).
+#[test]
+fn converge_ephemerons_charges_fuel_across_chained_single_entry_tables() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"chain_tables = {}
+          local prev = {}
+          head = prev
+          for i = 1, 200 do
+              local nxt = {}
+              local e = setmetatable({}, { __mode = 'k' })
+              e[prev] = nxt
+              chain_tables[i] = e
+              prev = nxt
+          end",
+    )
+    .expect("setup");
+
+    // Extract the exact ordered handles of chain_tables[1..=200].
+    let chain_tbl = match lua.global("chain_tables").expect("chain_tables") {
+        Value::Table(t) => t,
+        _ => panic!("expected table"),
+    };
+    let ordered: Vec<_> = (1..=200i64)
+        .map(|i| match lua.vm().raw_get_i(chain_tbl, i).expect("get") {
+            Value::Table(t) => t.0.to_local(),
+            _ => panic!("expected table"),
+        })
+        .collect();
+
+    let vm = lua.vm();
+    vm.gc_start().expect("gc_start");
+    while !vm.trace_gray(64).expect("trace") {}
+    assert_eq!(vm.heap.phase, Phase::Marking);
+    assert_eq!(vm.heap.weak.keys.len(), 200);
+    // Order weak.keys in forward chain order so every single 1-entry table triggers `newly_grayed = true`.
+    vm.heap.weak.keys = ordered;
+
+    // Give enough fuel for push_roots + ~56 ephemeron links (20 fuel total), far below 200 links.
+    // With the `walked = 0` bug, all 200 links of pass 1 completed for 0 fuel!
+    vm.heap.fuel.left = 20;
+    let res = vm.gc_advance(usize::MAX);
+    assert!(
+        matches!(res, Err(crate::LuaError::Limit(Limit::FuelPerCall))),
+        "200 chained 1-entry ephemeron tables must exhaust 20 fuel, got {res:?}"
+    );
+    let cur = vm
+        .gc_ephemeron
+        .expect("must still be in converge_ephemerons");
+    assert!(
+        cur.progress && cur.weak_index < 100,
+        "20 fuel must stop pass 1 well before link 100 (walked=0 bypass ran all 200 links for 0 fuel!): cursor={cur:?}"
+    );
+}
+
+/// `Heap::rekey` (`set_keys`) must remain 100% sound when weak tables exist across `Idle`, `Marking`,
+/// paused `converge_ephemerons`, paused `clear_weak_tables`, and `Sweeping`, including weak-key tables
+/// whose cleared entries were scrubbed to `SlotVal::Nil` keys.
+#[test]
+fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"wk = setmetatable({}, { __mode = 'k' })
+          wv = setmetatable({}, { __mode = 'v' })
+          wkv = setmetatable({}, { __mode = 'kv' })
+          live_k = { tag = 'live_k' }
+          live_v = { tag = 'live_v' }
+          wk[live_k] = { tag = 'ephem_v' }
+          wv.keep = live_v
+          wkv[live_k] = live_v
+          for i = 1, 200 do
+              wk[{ i }] = { i }
+              wv['dead_' .. i] = { i }
+              wkv[{ i }] = { i }
+          end",
+    )
+    .expect("setup");
+
+    // 1. Collect once so `wk` and `wkv` hold scrubbed `SlotVal::Nil` keys, then rekey in Idle.
+    lua.collect().expect("first collect");
+    lua.set_keys(Keys {
+        hash: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+        random: 1,
+    });
+    // Add more weak entries so the next cycle exercises Marking, Ephemeron, WeakClear, and Sweeping.
+    lua.exec(
+        "refill",
+        b"for i = 1, 150 do
+              wk[{ i }] = { i }
+              wv['dead2_' .. i] = { i }
+          end",
+    )
+    .expect("refill");
+
+    // 2. Rekey mid-Marking, mid-converge_ephemerons, mid-clear_weak_tables, and mid-Sweeping.
+    let mut seed = 10u64;
+    let mut saw_marking = false;
+    let mut saw_ephemeron = false;
+    let mut saw_weak_clear = false;
+    let mut saw_sweeping = false;
+    lua.vm().gc_start().expect("gc_start");
+    for _ in 0..5000 {
+        let vm = lua.vm();
+        if vm.heap.phase == Phase::Idle {
+            break;
+        }
+        if vm.heap.phase == Phase::Marking {
+            saw_marking = true;
+            if vm.gc_ephemeron.is_some() {
+                saw_ephemeron = true;
+            }
+            if vm.gc_weak_clear.is_some() {
+                saw_weak_clear = true;
+            }
+        } else if vm.heap.phase == Phase::Sweeping {
+            saw_sweeping = true;
+        }
+        seed += 1;
+        vm.set_keys(Keys {
+            hash: [seed.wrapping_mul(0x9e37_79b9), seed ^ 0xa5a5_5a5a],
+            random: seed,
+        });
+        vm.heap.fuel.left = 8;
+        let _ = vm.gc_advance(16);
+    }
+    assert!(
+        saw_marking && saw_ephemeron && saw_weak_clear && saw_sweeping,
+        "must hit all phases: marking={saw_marking}, eph={saw_ephemeron}, clear={saw_weak_clear}, sweep={saw_sweeping}"
+    );
+    lua.vm().heap.fuel.left = AMPLE;
+    lua.collect().expect("final collect");
+
+    let out = lua
+        .exec(
+            "verify",
+            b"assert(wk[live_k] and wk[live_k].tag == 'ephem_v')
+              assert(wv.keep == live_v)
+              assert(wkv[live_k] == live_v)
+              local k1, v1 = next(wk)
+              assert(k1 == live_k and v1.tag == 'ephem_v' and next(wk, k1) == nil)
+              local k2, v2 = next(wv)
+              assert(k2 == 'keep' and v2 == live_v and next(wv, k2) == nil)
+              local k3, v3 = next(wkv)
+              assert(k3 == live_k and v3 == live_v and next(wkv, k3) == nil)
+              return true",
+        )
+        .expect("verify after rekey");
+    assert_eq!(out, vec![Value::Boolean(true)]);
 }

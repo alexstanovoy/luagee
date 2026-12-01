@@ -1563,6 +1563,7 @@ impl Compiler<'_> {
             self.emit(Op::Test {
                 a: target,
                 expect: op == BinOp::Or,
+                clear: false,
             });
             ends.push(self.jump());
             self.expr_to_reg(right, target)?;
@@ -1632,18 +1633,40 @@ impl Compiler<'_> {
                 let b = self.expr_to_rk(left)?;
                 let c = self.expr_to_rk(right)?;
                 let (b, c) = if swap { (c, b) } else { (b, c) };
+                let clear = u8::from(b.0 < Rk::CONSTANT && u32::from(b.0) >= saved)
+                    | (u8::from(c.0 < Rk::CONSTANT && u32::from(c.0) >= saved) << 1);
                 self.f().line = e.line;
                 let expect = when != negate;
                 self.emit(match kind {
-                    0 => Op::Eq { b, c, expect },
-                    1 => Op::Lt { b, c, expect },
-                    _ => Op::Le { b, c, expect },
+                    0 => Op::Eq {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    },
+                    1 => Op::Lt {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    },
+                    _ => Op::Le {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    },
                 });
                 vec![self.jump()]
             }
             _ => {
                 let a = self.expr_to_any(e)?;
-                self.emit(Op::Test { a, expect: when });
+                let clear = u32::from(a) >= saved;
+                self.emit(Op::Test {
+                    a,
+                    expect: when,
+                    clear,
+                });
                 vec![self.jump()]
             }
         };

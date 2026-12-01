@@ -258,6 +258,46 @@ const PROGRAMS: &[(&str, &str)] = &[
         print(total, n)
         "##,
     ),
+    (
+        "weak tables and ephemerons",
+        r##"
+        local wk = setmetatable({}, {__mode = "k"})
+        local wv = setmetatable({}, {__mode = "v"})
+        local wkv = setmetatable({}, {__mode = "kv"})
+        local keep = {}
+        for i = 1, 20 do
+            local k = { id = i }
+            if i % 2 == 0 then keep[#keep + 1] = k end
+            wk[k] = { tag = "val_" .. i }
+            wv["slot_" .. i] = (i % 3 == 0) and keep[#keep] or { dead = i }
+            wkv[k] = (i % 4 == 0) and k or { ephem = i }
+        end
+        -- Ephemeron chain (reverse insertion order) rooted at keep[1] + unrooted cycle
+        local chain_head = keep[1]
+        local nodes = { chain_head }
+        for i = 2, 25 do nodes[i] = { step = i } end
+        for i = 24, 1, -1 do wk[nodes[i]] = nodes[i + 1] end
+        wk[nodes[25]] = "chain_end"
+        nodes = nil
+        do
+            local cyc1, cyc2 = {}, {}
+            wk[cyc1] = cyc2
+            wk[cyc2] = cyc1
+        end
+        collectgarbage()
+        local out = {}
+        for k, v in pairs(wk) do
+            out[#out + 1] = tostring(k.id or k.step) .. ":" .. tostring(type(v) == "table" and (v.tag or v.step) or v)
+        end
+        for k, v in pairs(wv) do
+            out[#out + 1] = tostring(k) .. "=" .. tostring(v.id)
+        end
+        for k, v in pairs(wkv) do
+            out[#out + 1] = "kv:" .. tostring(k.id) .. "=" .. tostring(v == k)
+        end
+        print(#out, table.concat(out, ","))
+        "##,
+    ),
 ];
 
 #[test]

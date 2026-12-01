@@ -22,7 +22,7 @@ use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
 
 #[cfg(test)]
 use gc::TRACE_PIECE;
-use gc::{GC_STEP, MIN_THRESHOLD, SweepArena};
+use gc::{EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
 
 /// How deeply native functions may nest Lua calls ("C stack overflow" past it), as Lua 5.1's C calls do.
 /// Mixed nesting, parsing and pattern matching are checked on a 1 MiB native stack, and under wasmtime with a
@@ -339,6 +339,7 @@ pub(crate) struct Names {
     pub(crate) le: LocalHandle,
     pub(crate) tostring: LocalHandle,
     pub(crate) metatable: LocalHandle,
+    pub(crate) mode: LocalHandle,
     pub(crate) name: LocalHandle,
 }
 
@@ -363,11 +364,12 @@ impl Names {
             le: intern("__le")?,
             tostring: intern("__tostring")?,
             metatable: intern("__metatable")?,
+            mode: intern("__mode")?,
             name: intern("__name")?,
         })
     }
 
-    pub(super) fn all(&self) -> [LocalHandle; 18] {
+    pub(super) fn all(&self) -> [LocalHandle; 19] {
         [
             self.index,
             self.newindex,
@@ -386,6 +388,7 @@ impl Names {
             self.le,
             self.tostring,
             self.metatable,
+            self.mode,
             self.name,
         ]
     }
@@ -440,6 +443,10 @@ pub struct Vm {
     gc_kept: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
+    /// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
+    gc_ephemeron: Option<EphemeronCursor>,
+    /// Resumable cursor for weak-table clearing inside `gc_end_marking`.
+    gc_weak_clear: Option<WeakClearCursor>,
     /// A test mode that collects far more often than needed, to find a root or a barrier missing.
     pub(crate) gc_stress: GcStress,
     pub(crate) stack_charged: usize,
@@ -695,6 +702,7 @@ impl Vm {
         assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
         let mut heap = Heap::new(limits.memory, keys.hash, owner);
         let names = Names::new(&mut heap)?;
+        heap.set_mode_name(names.mode);
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let main = heap.threads.insert(ThreadState::new());
@@ -734,6 +742,8 @@ impl Vm {
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
+            gc_ephemeron: None,
+            gc_weak_clear: None,
             gc_stress: GcStress::Off,
             stack_charged: 0,
             scripts_loaded: 0,

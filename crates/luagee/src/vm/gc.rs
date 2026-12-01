@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
 use crate::proto::Proto;
-use crate::table::Table;
+use crate::table::{Table, WeakMode};
 use crate::value::{SLOT_BYTES, SlotVal};
 
 use super::{FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm};
@@ -72,6 +72,24 @@ impl SweepArena {
             SweepArena::Threads | SweepArena::Done => SweepArena::Done,
         }
     }
+}
+
+/// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EphemeronCursor {
+    pub(super) weak_index: usize,
+    pub(super) entry_index: usize,
+    pub(super) progress: bool,
+}
+
+/// Resumable cursor for weak-table clearing inside `gc_end_marking`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WeakClearCursor {
+    /// 0 = `weak.keys`, 1 = `weak.values`, 2 = `weak.all`.
+    pub(super) list: u8,
+    pub(super) table_index: usize,
+    pub(super) in_entries: bool,
+    pub(super) slot_index: usize,
 }
 
 /// The most units of one object traced at once.
@@ -163,7 +181,8 @@ impl Vm {
     /// Every root, in one place: the running coroutine's stack and frames, what the host pinned, the registry. A
     /// suspended coroutine is not a root; it is reached through whatever holds it. Looking at the roots is work in
     /// their number, nil registers too: paid first, and only what can hold other values is grayed.
-    fn push_roots(&mut self) -> Result<(), LuaError> {
+    /// Returns `true` iff at least one non-string object transitioned `White -> Gray`.
+    fn push_roots(&mut self) -> Result<bool, LuaError> {
         let fixed = self.names.all().map(SlotVal::String);
         let registry = [
             Some(SlotVal::Table(self.globals)),
@@ -181,39 +200,42 @@ impl Vm {
             + registry.len();
         self.charge_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
         crate::work::visit(crate::work::Work::Collector, roots);
+        let mut marked_any = false;
         for &value in &self.stack {
-            self.heap.gray_value(value);
+            marked_any |= self.heap.gray_value(value);
         }
         for &value in &self.pinned {
-            self.heap.gray_value(value);
+            marked_any |= self.heap.gray_value(value);
         }
         for &value in &self.temp_roots {
-            self.heap.gray_value(value);
+            marked_any |= self.heap.gray_value(value);
         }
         for slot in &self.root_slots {
             if let super::RootSlot::Occupied(value) = *slot {
-                self.heap.gray_value(value);
+                marked_any |= self.heap.gray_value(value);
             }
         }
-        Self::push_frames(&self.frames, &mut self.heap);
+        marked_any |= Self::push_frames(&self.frames, &mut self.heap);
         for value in registry.into_iter().flatten() {
-            self.heap.gray_value(value);
+            marked_any |= self.heap.gray_value(value);
         }
         for value in fixed {
-            self.heap.gray_value(value);
+            marked_any |= self.heap.gray_value(value);
         }
         self.heap.count_gray();
-        Ok(())
+        Ok(marked_any)
     }
 
     /// What a list of frames holds beyond its stack: the functions running, and the handlers of `xpcall`s waiting.
-    fn push_frames(frames: &[Frame], heap: &mut Heap) {
+    fn push_frames(frames: &[Frame], heap: &mut Heap) -> bool {
+        let mut marked_any = false;
         for frame in frames {
-            heap.gray_value(SlotVal::Function(frame.function));
+            marked_any |= heap.gray_value(SlotVal::Function(frame.function));
             if let Some(catch) = frame.catch {
-                heap.gray_value(catch.handler);
+                marked_any |= heap.gray_value(catch.handler);
             }
         }
+        marked_any
     }
 
     pub(crate) fn gc_start(&mut self) -> Result<(), LuaError> {
@@ -221,7 +243,12 @@ impl Vm {
         self.gc_epoch += 1;
         self.gc_protos = 0;
         self.gc_threshold = 0;
+        self.gc_ephemeron = None;
+        self.gc_weak_clear = None;
         self.heap.gray.clear();
+        self.heap.weak.clear();
+        self.heap.weak_dirty = false;
+        self.heap.weak_modes_dirty = false;
         assert!(
             self.heap.partial.is_none(),
             "a collection ends with no object half traced"
@@ -234,7 +261,7 @@ impl Vm {
         heap.cells.begin_collection();
         heap.userdata.begin_collection();
         heap.threads.begin_collection();
-        self.push_roots()
+        self.push_roots().map(|_| ())
     }
 
     /// Collect again when memory doubles (at least a megabyte later), never past the cap; at once under stress.
@@ -294,36 +321,79 @@ impl Vm {
     fn trace_piece(&mut self, partial: Partial, room: usize) -> usize {
         let heap = &mut self.heap;
         let work = match partial {
-            Partial::Table { id, entries, array } => {
+            Partial::Table {
+                id,
+                entries,
+                array,
+                mode,
+            } => {
                 let entries = entries.min(heap.tables.get(id).entry_count());
                 if array.is_none() && entries > 0 {
                     let from = entries.saturating_sub(room);
-                    for index in (from..entries).rev() {
-                        // A removed key is never looked at again: its key need not stay alive.
-                        let (key, value) = heap.tables.get(id).entry(index);
-                        if !value.is_nil() {
-                            heap.gray_value(key);
-                            heap.gray_value(value);
+                    match mode {
+                        WeakMode::Strong => {
+                            for index in (from..entries).rev() {
+                                // A removed key is never looked at again: its key need not stay alive.
+                                let (key, value) = heap.tables.get(id).entry(index);
+                                if !value.is_nil() {
+                                    heap.gray_value(key);
+                                    heap.gray_value(value);
+                                }
+                            }
+                        }
+                        WeakMode::Values => {
+                            // Strong keys, weak values (strings are non-collectable values).
+                            for index in (from..entries).rev() {
+                                let (key, value) = heap.tables.get(id).entry(index);
+                                if !value.is_nil() {
+                                    heap.gray_value(key);
+                                    if matches!(value, SlotVal::String(_)) {
+                                        heap.gray_value(value);
+                                    }
+                                }
+                            }
+                        }
+                        WeakMode::Keys | WeakMode::Both => {
+                            unreachable!("weak-key hash entries are handled in gc_end_marking")
                         }
                     }
                     heap.partial = Some(Partial::Table {
                         id,
                         entries: from,
                         array: None,
+                        mode,
                     });
                     entries - from
                 } else {
                     let array_len = heap.tables.get(id).array().len();
                     let end = array.unwrap_or(array_len).min(array_len);
                     let from = end.saturating_sub(room);
-                    for index in from..end {
-                        let value = heap.tables.get(id).array()[index];
-                        heap.gray_value(value);
+                    match mode {
+                        WeakMode::Strong | WeakMode::Keys => {
+                            // Integer array keys are always alive, so array values of Strong and Keys tables are strong.
+                            for index in from..end {
+                                let value = heap.tables.get(id).array()[index];
+                                heap.gray_value(value);
+                            }
+                        }
+                        WeakMode::Values => {
+                            // Only string values (value semantics) are kept strongly; collectable values stay weak.
+                            for index in from..end {
+                                let value = heap.tables.get(id).array()[index];
+                                if matches!(value, SlotVal::String(_)) {
+                                    heap.gray_value(value);
+                                }
+                            }
+                        }
+                        WeakMode::Both => {
+                            unreachable!("weak-both array slots are handled in clear_weak_tables")
+                        }
                     }
                     heap.partial = (from > 0).then_some(Partial::Table {
                         id,
                         entries: 0,
                         array: Some(from),
+                        mode,
                     });
                     end - from
                 }
@@ -354,23 +424,375 @@ impl Vm {
         self.heap.fuel.exhaust()
     }
 
-    /// The end of marking: the roots once more (they changed while marking went on) and every gray value traced; then
-    /// the sweep begins. Out of fuel on the way, marking stays unfinished, and the next point ends it.
+    /// The end of marking: re-scans roots, drains gray objects, reconciles weak tables whose `__mode` changed
+    /// mid-marking, converges ephemerons (`__mode = "k"`) to a deterministic fixed point, and atomically clears all
+    /// dead weak entries BEFORE transitioning to `Phase::Sweeping` (so no condemned object can ever be read from a
+    /// weak table during sweeping). Out of fuel on the way, marking stays unfinished with resumable cursors and the
+    /// next point resumes cleanly.
     fn gc_end_marking(&mut self) -> Result<(), LuaError> {
-        self.push_roots()?;
-        let done = self.trace_gray(usize::MAX)?;
-        assert!(done, "an unbounded trace ends with no gray value left");
-        debug_assert!(
-            self.heap.partial.is_none(),
-            "an unbounded trace ends every partial object"
-        );
-        // The worklist is empty until the next collection: its storage goes back, and out of the count with the sweep.
+        let marked_roots = self.push_roots()?;
+        let pending_gray = !self.heap.gray.is_empty() || self.heap.partial.is_some();
+        if marked_roots || self.heap.weak_dirty {
+            self.gc_ephemeron = None;
+            self.gc_weak_clear = None;
+            self.heap.weak_dirty = false;
+        } else if pending_gray {
+            // An external write barrier (or interrupted ephemeron `trace_gray`) left gray work pending:
+            // never resume `clear_weak_tables` past earlier weak lists, and force at least one more full
+            // ephemeron pass once `trace_gray` finishes draining.
+            self.gc_weak_clear = None;
+            if let Some(cursor) = &mut self.gc_ephemeron {
+                cursor.progress = true;
+            }
+        }
+        loop {
+            let done = self.trace_gray(usize::MAX)?;
+            assert!(done, "an unbounded trace ends with no gray value left");
+            debug_assert!(
+                self.heap.partial.is_none(),
+                "an unbounded trace ends every partial object"
+            );
+            if !self.reconcile_weak_modes()? {
+                break;
+            }
+            self.gc_ephemeron = None;
+            self.gc_weak_clear = None;
+        }
+        if self.gc_weak_clear.is_none() {
+            self.converge_ephemerons()?;
+        }
+        self.clear_weak_tables()?;
+        // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
+        self.gc_ephemeron = None;
+        self.gc_weak_clear = None;
+        self.heap.weak_dirty = false;
+        self.heap.weak_modes_dirty = false;
         self.heap.gray.release();
+        self.heap.weak.release();
         self.heap.phase = Phase::Sweeping;
         self.gc_arena = SweepArena::Strings;
         self.gc_kept = 0;
         self.heap.swept_delta = 0;
         Ok(())
+    }
+
+    /// Re-checks the current `__mode` of every weak table registered during marking when metatables or `__mode`
+    /// fields were modified mid-marking. Any table whose keys or values became stronger is removed from its old weak
+    /// list and re-grayed so `trace_gray` re-traces it under its current mode.
+    fn reconcile_weak_modes(&mut self) -> Result<bool, LuaError> {
+        if !self.heap.weak_modes_dirty || self.heap.weak.is_empty() {
+            self.heap.weak_modes_dirty = false;
+            return Ok(false);
+        }
+        let count = self.heap.weak.total_len();
+        self.charge_fuel(count.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
+        crate::work::visit(crate::work::Work::Collector, count);
+
+        let mut regrayed = false;
+
+        // 1. Check `weak.all` first so promotions from `keys`/`values` can append directly to `weak.all`
+        //    without an uncounted temporary `Vec`, preserving exact deterministic order.
+        let mut write = 0;
+        for read in 0..self.heap.weak.all.len() {
+            let id = self.heap.weak.all[read];
+            if self.heap.weak_mode(id) == WeakMode::Both {
+                self.heap.weak.all[write] = id;
+                write += 1;
+            } else {
+                if self.heap.tables.force_gray(id) {
+                    self.heap.gray.push(SlotVal::Table(id));
+                }
+                regrayed = true;
+            }
+        }
+        self.heap.weak.all.truncate(write);
+
+        // 2. Check `weak.keys` (ephemerons): Keys -> Both only weakens; Keys -> Strong/Values strengthens keys.
+        let mut write = 0;
+        for read in 0..self.heap.weak.keys.len() {
+            let id = self.heap.weak.keys[read];
+            match self.heap.weak_mode(id) {
+                WeakMode::Keys => {
+                    self.heap.weak.keys[write] = id;
+                    write += 1;
+                }
+                WeakMode::Both => self.heap.weak.push(WeakMode::Both, id),
+                WeakMode::Strong | WeakMode::Values => {
+                    if self.heap.tables.force_gray(id) {
+                        self.heap.gray.push(SlotVal::Table(id));
+                    }
+                    regrayed = true;
+                }
+            }
+        }
+        self.heap.weak.keys.truncate(write);
+
+        // 3. Check `weak.values`: Values -> Both only weakens; Values -> Strong/Keys strengthens values.
+        let mut write = 0;
+        for read in 0..self.heap.weak.values.len() {
+            let id = self.heap.weak.values[read];
+            match self.heap.weak_mode(id) {
+                WeakMode::Values => {
+                    self.heap.weak.values[write] = id;
+                    write += 1;
+                }
+                WeakMode::Both => self.heap.weak.push(WeakMode::Both, id),
+                WeakMode::Strong | WeakMode::Keys => {
+                    if self.heap.tables.force_gray(id) {
+                        self.heap.gray.push(SlotVal::Table(id));
+                    }
+                    regrayed = true;
+                }
+            }
+        }
+        self.heap.weak.values.truncate(write);
+
+        self.heap.count_gray();
+        self.heap.weak_modes_dirty = false;
+        Ok(regrayed)
+    }
+
+    /// Fixed-point convergence for ephemerons (`__mode = "k"` only): repeats in deterministic table and insertion
+    /// order until a full pass marks zero new collectable values. Chains (`k1 -> k2 -> k3`) survive when `k1` is
+    /// reachable; unrooted cycles (`k1 -> k2 -> k1`) remain unmarked and are cleared next.
+    fn converge_ephemerons(&mut self) -> Result<(), LuaError> {
+        if self.heap.weak.keys.is_empty() {
+            self.gc_ephemeron = None;
+            return Ok(());
+        }
+        let mut cursor = self.gc_ephemeron.unwrap_or(EphemeronCursor {
+            weak_index: 0,
+            entry_index: 0,
+            progress: false,
+        });
+        let mut walked = 0usize;
+        loop {
+            if cursor.weak_index >= self.heap.weak.keys.len() {
+                if !cursor.progress {
+                    self.gc_ephemeron = None;
+                    return Ok(());
+                }
+                cursor = EphemeronCursor {
+                    weak_index: 0,
+                    entry_index: 0,
+                    progress: false,
+                };
+                continue;
+            }
+            let table_id = self.heap.weak.keys[cursor.weak_index];
+            let total = self.heap.tables.get(table_id).entry_count();
+            if cursor.entry_index >= total {
+                if total == 0 {
+                    if self.payable_work(walked) == 0 {
+                        self.gc_ephemeron = Some(cursor);
+                        return Err(self.out_of_fuel());
+                    }
+                    self.pay_work(&mut walked, 1);
+                    crate::work::visit(crate::work::Work::Collector, 1);
+                }
+                cursor.weak_index += 1;
+                cursor.entry_index = 0;
+                continue;
+            }
+            let remaining = total - cursor.entry_index;
+            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
+            if step == 0 {
+                self.gc_ephemeron = Some(cursor);
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, step);
+            crate::work::visit(crate::work::Work::Collector, step);
+            let end = cursor.entry_index + step;
+            let mut newly_grayed = false;
+            for idx in cursor.entry_index..end {
+                let (key, value) = self.heap.tables.get(table_id).entry(idx);
+                if value.is_nil() {
+                    continue;
+                }
+                if self.heap.is_weak_alive(key) {
+                    if let SlotVal::String(ks) = key {
+                        self.heap.strings.mark_black(ks);
+                    }
+                    if self.heap.gray_value(value) {
+                        newly_grayed = true;
+                    }
+                }
+            }
+            self.heap.count_gray();
+            cursor.entry_index = end;
+            if newly_grayed {
+                cursor.progress = true;
+                self.gc_ephemeron = Some(cursor);
+                let done = self.trace_gray(usize::MAX)?;
+                assert!(done, "an unbounded trace ends with no gray value left");
+                // Keep sub-fuel remainder across `trace_gray` calls so chains of 1-entry ephemeron
+                // tables cannot reset `walked` and bypass fuel billing.
+                walked %= GC_OBJECTS_PER_FUEL;
+            }
+        }
+    }
+
+    /// Clears all dead weak entries from `weak.keys`, `weak.values`, and `weak.all` in deterministic order before
+    /// `Phase::Sweeping` begins, marking surviving string keys/values so `SweepArena::Strings` retains them and
+    /// scrubbing unmarked keys while preserving marked keys for active `next()`/`pairs()` traversals.
+    fn clear_weak_tables(&mut self) -> Result<(), LuaError> {
+        if self.heap.weak.is_empty() {
+            self.gc_weak_clear = None;
+            return Ok(());
+        }
+        let mut cursor = self.gc_weak_clear.unwrap_or(WeakClearCursor {
+            list: 0,
+            table_index: 0,
+            in_entries: false,
+            slot_index: 0,
+        });
+        let mut walked = 0usize;
+        loop {
+            let (table_id, mode) = match cursor.list {
+                0 => match self.heap.weak.keys.get(cursor.table_index) {
+                    Some(&id) => (id, WeakMode::Keys),
+                    None => {
+                        cursor = WeakClearCursor {
+                            list: 1,
+                            table_index: 0,
+                            in_entries: false,
+                            slot_index: 0,
+                        };
+                        continue;
+                    }
+                },
+                1 => match self.heap.weak.values.get(cursor.table_index) {
+                    Some(&id) => (id, WeakMode::Values),
+                    None => {
+                        cursor = WeakClearCursor {
+                            list: 2,
+                            table_index: 0,
+                            in_entries: false,
+                            slot_index: 0,
+                        };
+                        continue;
+                    }
+                },
+                2 => match self.heap.weak.all.get(cursor.table_index) {
+                    Some(&id) => (id, WeakMode::Both),
+                    None => {
+                        self.gc_weak_clear = None;
+                        return Ok(());
+                    }
+                },
+                _ => unreachable!("weak list index is 0, 1, or 2"),
+            };
+            // Weak-key-only tables never clear array slots (integer keys are non-collectable).
+            if mode == WeakMode::Keys && !cursor.in_entries {
+                cursor.in_entries = true;
+                cursor.slot_index = 0;
+            }
+            let total = if cursor.in_entries {
+                self.heap.tables.get(table_id).entry_count()
+            } else {
+                self.heap.tables.get(table_id).array().len()
+            };
+            if cursor.slot_index >= total {
+                if cursor.in_entries {
+                    if total == 0 {
+                        if self.payable_work(walked) == 0 {
+                            self.gc_weak_clear = Some(cursor);
+                            return Err(self.out_of_fuel());
+                        }
+                        self.pay_work(&mut walked, 1);
+                        crate::work::visit(crate::work::Work::Collector, 1);
+                    }
+                    cursor.table_index += 1;
+                    cursor.in_entries = false;
+                    cursor.slot_index = 0;
+                } else {
+                    cursor.in_entries = true;
+                    cursor.slot_index = 0;
+                }
+                continue;
+            }
+            let remaining = total - cursor.slot_index;
+            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
+            if step == 0 {
+                self.gc_weak_clear = Some(cursor);
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, step);
+            crate::work::visit(crate::work::Work::Collector, step);
+            let end = cursor.slot_index + step;
+            if !cursor.in_entries {
+                for idx in cursor.slot_index..end {
+                    let value = self.heap.tables.get(table_id).array()[idx];
+                    if value.is_nil() {
+                        continue;
+                    }
+                    if !self.heap.is_weak_alive(value) {
+                        self.heap.tables.get_mut(table_id).clear_array_slot(idx);
+                    } else if let SlotVal::String(s) = value {
+                        self.heap.strings.mark_black(s);
+                    }
+                }
+            } else {
+                match mode {
+                    WeakMode::Keys => {
+                        for idx in cursor.slot_index..end {
+                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
+                            if !value.is_nil() && !self.heap.is_weak_alive(key) {
+                                self.heap
+                                    .tables
+                                    .get_mut(table_id)
+                                    .clear_weak_entry(idx, true);
+                            }
+                        }
+                    }
+                    WeakMode::Values => {
+                        for idx in cursor.slot_index..end {
+                            let (_, value) = self.heap.tables.get(table_id).entry(idx);
+                            if value.is_nil() {
+                                continue;
+                            }
+                            if !self.heap.is_weak_alive(value) {
+                                self.heap
+                                    .tables
+                                    .get_mut(table_id)
+                                    .clear_weak_entry(idx, false);
+                            } else if let SlotVal::String(s) = value {
+                                self.heap.strings.mark_black(s);
+                            }
+                        }
+                    }
+                    WeakMode::Both => {
+                        for idx in cursor.slot_index..end {
+                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
+                            if value.is_nil() {
+                                continue;
+                            }
+                            let k_alive = self.heap.is_weak_alive(key);
+                            let v_alive = self.heap.is_weak_alive(value);
+                            if !k_alive || !v_alive {
+                                let key_marked = match key {
+                                    SlotVal::String(s) => self.heap.strings.is_marked(s),
+                                    _ => k_alive,
+                                };
+                                self.heap
+                                    .tables
+                                    .get_mut(table_id)
+                                    .clear_weak_entry(idx, !key_marked);
+                            } else {
+                                if let SlotVal::String(s) = key {
+                                    self.heap.strings.mark_black(s);
+                                }
+                                if let SlotVal::String(s) = value {
+                                    self.heap.strings.mark_black(s);
+                                }
+                            }
+                        }
+                    }
+                    WeakMode::Strong => unreachable!("strong tables are not in weak lists"),
+                }
+            }
+            cursor.slot_index = end;
+        }
     }
 
     /// Sweeps up to `budget` slots, arena after arena, each step paid before it is walked (4 slots a fuel, rounded
@@ -500,6 +922,7 @@ impl Vm {
                 }
                 heap.threads.end_sweep(THREAD_BYTES)
                     + heap.gray.bytes()
+                    + heap.weak.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
                     + self.root_slots.capacity() * super::ROOT_SLOT_BYTES
@@ -541,18 +964,47 @@ impl Vm {
                 if !heap.tables.mark_black(t) {
                     return 0;
                 }
-                let (mt, entries) = {
+                let (mt, entries, array_len) = {
                     let table = heap.tables.get(t);
-                    (table.metatable, table.entry_count())
+                    (table.metatable, table.entry_count(), table.array().len())
                 };
                 if let Some(mt) = mt {
                     heap.gray_value(SlotVal::Table(mt));
                 }
-                heap.partial = Some(Partial::Table {
-                    id: t,
-                    entries,
-                    array: None,
-                });
+                let mode = heap.weak_mode(t);
+                match mode {
+                    WeakMode::Strong => {
+                        heap.partial = Some(Partial::Table {
+                            id: t,
+                            entries,
+                            array: None,
+                            mode: WeakMode::Strong,
+                        });
+                    }
+                    WeakMode::Values => {
+                        heap.weak.push(WeakMode::Values, t);
+                        heap.partial = Some(Partial::Table {
+                            id: t,
+                            entries,
+                            array: None,
+                            mode: WeakMode::Values,
+                        });
+                    }
+                    WeakMode::Keys => {
+                        heap.weak.push(WeakMode::Keys, t);
+                        if array_len > 0 {
+                            heap.partial = Some(Partial::Table {
+                                id: t,
+                                entries: 0,
+                                array: Some(array_len),
+                                mode: WeakMode::Keys,
+                            });
+                        }
+                    }
+                    WeakMode::Both => {
+                        heap.weak.push(WeakMode::Both, t);
+                    }
+                }
                 1
             }
             SlotVal::Function(f) => {

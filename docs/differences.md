@@ -31,7 +31,7 @@ the two on random programs.
 Three other implementations' test suites run as well (`crates/luagee/tests/suites`, each with its provenance and
 license): PUC-Rio's Lua 5.1 tests, LuaJIT's test-cleanup tree and the Luau conformance scripts that are Lua 5.1.
 `skips.txt` there lists what does not run as written, each with its reason: what the sandbox leaves out (`io`, `os`,
-most of `debug`, `string.dump`, `newproxy`, weak tables), the places where LuaJIT, whose behaviour luagee follows,
+most of `debug`, `string.dump`, `newproxy`), the places where LuaJIT, whose behaviour luagee follows,
 differs from PUC Lua or Luau, and the differences above.
 
 ## Known differences from LuaJIT
@@ -39,7 +39,10 @@ differs from PUC Lua or Luau, and the differences above.
 - A coroutine cannot yield inside a metamethod or a library callback (a `table.sort` comparator, a `gsub` function,
   or an `__eq` handler called by `table.move`),
   as in Lua 5.1. Yielding through `pcall` and `xpcall` works.
-- `__mode` and `__gc` have no effect: weak tables hold their entries, and nothing is finalized.
+- `__gc` has no effect: nothing is finalized. Weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with Lua 5.2+
+  ephemeron semantics for weak-key tables (`__mode = "k"`): values of weak-key tables are marked only when their keys
+  are reachable (converged to a fixed point), so unrooted key-value cycles such as `a[t] = t` are collected rather than
+  retained as in Lua 5.1 / LuaJIT. Primitives and interned strings have value semantics and are not collected.
 - Native code calling back into Lua (metamethods, library callbacks, nested coroutine resumes) stops at 200
   levels ("C stack overflow"), as in Lua 5.1; LuaJIT runs metamethods as Lua frames and goes deeper.
 - Syntax that only recent LuaJIT builds accept (`//`, `&`, `<<`, `!=`, `+=`) does not parse.

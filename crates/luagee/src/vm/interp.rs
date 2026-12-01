@@ -468,13 +468,18 @@ impl Vm {
             unreachable!("field op always uses a string constant key")
         };
         let hint = proto.caches[usize::from(cache)].get() as usize;
-        if state.fuel > 0 {
+        if state.fuel > 0 && ks != self.names.mode {
             let tbl = self.heap.tables.get_mut(t);
             if let Some(entry) = tbl.entries_get_mut(hint) {
                 if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                     entry.value = value;
                     state.fuel -= 1;
                     self.heap.barrier(value);
+                    if self.heap.phase == crate::heap::Phase::Marking
+                        && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
+                    {
+                        self.heap.weak_dirty = true;
+                    }
                     return Ok(());
                 }
             }
@@ -641,8 +646,20 @@ impl Vm {
                 }
                 state.fuel -= 1;
                 if state.need_gc {
-                    self.frames.last_mut().expect("a running frame").pc = pc;
-                    loc!(self.gc_point(), pc);
+                    let defer = !self.gc_requested
+                        && self.gc_stress == super::GcStress::Off
+                        && self.heap.memory <= self.heap.cap
+                        && matches!(
+                            code[pc],
+                            Op::Test { clear: true, .. }
+                                | Op::Eq { clear: 1.., .. }
+                                | Op::Lt { clear: 1.., .. }
+                                | Op::Le { clear: 1.., .. }
+                        );
+                    if !defer {
+                        self.frames.last_mut().expect("a running frame").pc = pc;
+                        loc!(self.gc_point(), pc);
+                    }
                 }
                 let op = code[pc];
                 pc += 1;
@@ -793,6 +810,13 @@ impl Vm {
                                             *slot = value;
                                             state.fuel -= 1;
                                             self.heap.barrier(value);
+                                            if self.heap.phase == crate::heap::Phase::Marking
+                                                && has_meta
+                                                && self.heap.weak_mode(t)
+                                                    != crate::table::WeakMode::Strong
+                                            {
+                                                self.heap.weak_dirty = true;
+                                            }
                                             continue;
                                         }
                                     }
@@ -894,7 +918,12 @@ impl Vm {
                         self.stack[base + usize::from(a)] = value;
                     }
                     Op::Jump { offset } => pc = pc.wrapping_add_signed(offset as isize),
-                    Op::Eq { b, c, expect } => {
+                    Op::Eq {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    } => {
                         let x = self.rk(&proto, base, b);
                         let y = self.rk(&proto, base, c);
                         let result = if x == y {
@@ -909,9 +938,20 @@ impl Vm {
                         } else {
                             false
                         };
+                        if clear & 1 != 0 {
+                            self.stack[base + usize::from(b.0)] = SlotVal::Nil;
+                        }
+                        if clear & 2 != 0 {
+                            self.stack[base + usize::from(c.0)] = SlotVal::Nil;
+                        }
                         pc = Self::follow_jump(code, pc, result == expect);
                     }
-                    Op::Lt { b, c, expect } => {
+                    Op::Lt {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    } => {
                         let x = self.rk(&proto, base, b);
                         let y = self.rk(&proto, base, c);
                         let result = match (x, y) {
@@ -921,9 +961,20 @@ impl Vm {
                                 loc!(self.less_than(x, y), pc)
                             }
                         };
+                        if clear & 1 != 0 {
+                            self.stack[base + usize::from(b.0)] = SlotVal::Nil;
+                        }
+                        if clear & 2 != 0 {
+                            self.stack[base + usize::from(c.0)] = SlotVal::Nil;
+                        }
                         pc = Self::follow_jump(code, pc, result == expect);
                     }
-                    Op::Le { b, c, expect } => {
+                    Op::Le {
+                        b,
+                        c,
+                        expect,
+                        clear,
+                    } => {
                         let x = self.rk(&proto, base, b);
                         let y = self.rk(&proto, base, c);
                         let result = match (x, y) {
@@ -933,10 +984,20 @@ impl Vm {
                                 loc!(self.less_equal(x, y), pc)
                             }
                         };
+                        if clear & 1 != 0 {
+                            self.stack[base + usize::from(b.0)] = SlotVal::Nil;
+                        }
+                        if clear & 2 != 0 {
+                            self.stack[base + usize::from(c.0)] = SlotVal::Nil;
+                        }
                         pc = Self::follow_jump(code, pc, result == expect);
                     }
-                    Op::Test { a, expect } => {
-                        let truthy = self.stack[base + usize::from(a)].is_truthy();
+                    Op::Test { a, expect, clear } => {
+                        let slot = &mut self.stack[base + usize::from(a)];
+                        let truthy = slot.is_truthy();
+                        if clear {
+                            *slot = SlotVal::Nil;
+                        }
                         pc = Self::follow_jump(code, pc, truthy == expect);
                     }
                     Op::Call {

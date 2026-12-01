@@ -71,6 +71,10 @@ fn clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
     vm.charge_fuel(vm.heap.table(t).slots() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
     vm.heap.tables.get_mut(t).clear();
+    if vm.heap.phase == crate::heap::Phase::Marking {
+        vm.heap.weak_dirty = true;
+        vm.heap.weak_modes_dirty = true;
+    }
     Ok(0)
 }
 

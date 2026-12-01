@@ -1344,3 +1344,139 @@ fn audit_soundness_bounds_and_edge_cases() {
         lua_settop(L, 0);
     }
 }
+
+#[test]
+fn weak_tables_ephemerons_root_slots_lightuserdata_and_rekey() {
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. Weak tables (`k`, `v`, `kv`), ephemeron chains, and unrooted cycles via Lua + `lua_gc`.
+        assert_eq!(
+            dostring(
+                L,
+                c"
+                wk = setmetatable({}, { __mode = 'k' })
+                wv = setmetatable({}, { __mode = 'v' })
+                wkv = setmetatable({}, { __mode = 'kv' })
+
+                -- Rooted ephemeron chain survives; unrooted cycle is collected.
+                local n1, n2, n3 = { id = 1 }, { id = 2 }, { id = 3 }
+                wk[n1] = n2
+                wk[n2] = n3
+                wk[n3] = 'tail'
+                chain_head = n1
+                do
+                    local c1, c2 = {}, {}
+                    wk[c1] = c2
+                    wk[c2] = c1
+                end
+                wv.dead = { 'gone' }
+                wkv[{ 'dead_k' }] = { 'dead_v' }
+                "
+            ),
+            LUA_OK
+        );
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        assert_eq!(
+            dostring(
+                L,
+                c"
+                local n2 = wk[chain_head]
+                local n3 = wk[n2]
+                assert(n2 and n2.id == 2 and n3 and n3.id == 3 and wk[n3] == 'tail')
+                local n = 0
+                for _ in pairs(wk) do n = n + 1 end
+                assert(n == 3, 'unrooted ephemeron cycle must be collected, got ' .. n)
+                assert(wv.dead == nil and next(wkv) == nil)
+                "
+            ),
+            LUA_OK
+        );
+
+        // 2. C-stack `root_slots` pins a table in a weak-value table across incremental & full GC,
+        //    and popping it from the C stack lets GC collect it cleanly.
+        lua_getfield(L, LUA_GLOBALSINDEX, c"wv".as_ptr()); // stack[1] = wv
+        lua_createtable(L, 0, 0); // stack[2] = pinned_obj (rooted via Vm::root_slots)
+        lua_pushinteger(L, 777);
+        lua_setfield(L, -2, c"magic".as_ptr());
+        lua_pushvalue(L, -1); // stack[3] = pinned_obj
+        lua_setfield(L, 1, c"from_c".as_ptr()); // wv.from_c = pinned_obj; stack has [wv, pinned_obj]
+
+        // Step GC incrementally all the way through a cycle while stack[2] roots pinned_obj.
+        while lua_gc(L, LUA_GCSTEP, 2) == 0 {}
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_getfield(L, 1, c"from_c".as_ptr());
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_getfield(L, -1, c"magic".as_ptr());
+        assert_eq!(lua_tointeger(L, -1), 777);
+        lua_settop(L, -3); // pop 2; stack still has [wv, pinned_obj]
+
+        // Now pop pinned_obj (freeing its `root_slots` entry) and collect: wv.from_c must become nil!
+        lua_settop(L, -2); // pop 1; stack has [wv]
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_getfield(L, 1, c"from_c".as_ptr());
+        assert_eq!(lua_type(L, -1), LUA_TNIL);
+        lua_settop(L, 0);
+
+        // 3. `lua_pushlightuserdata` weak interning with weak tables + incremental `LUA_GCSTEP`
+        //    + `luagee_set_keys` rekeying across GC phases.
+        let mut marker_a: u64 = 1;
+        let mut marker_b: u64 = 2;
+        let ptr_a = (&raw mut marker_a).cast::<c_void>();
+        let ptr_b = (&raw mut marker_b).cast::<c_void>();
+
+        // Store ptr_a strongly in registry AND as ephemeron key in `wk`; store ptr_b ONLY in `wv`.
+        lua_getfield(L, LUA_GLOBALSINDEX, c"wk".as_ptr());
+        lua_pushlightuserdata(L, ptr_a);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, c"strong_light_a".as_ptr());
+        lua_createtable(L, 0, 0);
+        lua_pushinteger(L, 1234);
+        lua_setfield(L, -2, c"val".as_ptr());
+        lua_rawset(L, -3); // wk[ptr_a] = { val = 1234 }
+        lua_settop(L, -2);
+
+        lua_getfield(L, LUA_GLOBALSINDEX, c"wv".as_ptr());
+        lua_pushlightuserdata(L, ptr_b);
+        lua_setfield(L, -2, c"weak_light_b".as_ptr());
+        lua_settop(L, -2);
+
+        // Step incrementally while re-keying SipHash and re-pushing ptr_b mid-collection/sweeping.
+        let mut step_n: u64 = 1;
+        while lua_gc(L, LUA_GCSTEP, 1) == 0 {
+            let keys = luagee_Keys {
+                hash_k0: step_n.wrapping_mul(0x1234_5678_9abc_def1),
+                hash_k1: step_n ^ 0xfedc_ba98_7654_3210,
+                random_seed: step_n,
+            };
+            luagee_set_keys(L, &keys);
+            step_n += 1;
+        }
+        lua_gc(L, LUA_GCCOLLECT, 0);
+
+        // ptr_a is rooted in registry so `wk[ptr_a]` kept `{ val = 1234 }` alive and pointer equality holds!
+        lua_getfield(L, LUA_GLOBALSINDEX, c"wk".as_ptr());
+        lua_pushlightuserdata(L, ptr_a);
+        lua_rawget(L, -2);
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_getfield(L, -1, c"val".as_ptr());
+        assert_eq!(lua_tointeger(L, -1), 1234);
+        lua_settop(L, -4);
+
+        // ptr_b was only weakly held and collected; pushing ptr_b again yields a fresh valid light userdata.
+        lua_getfield(L, LUA_GLOBALSINDEX, c"wv".as_ptr());
+        lua_getfield(L, -1, c"weak_light_b".as_ptr());
+        assert_eq!(lua_type(L, -1), LUA_TNIL);
+        lua_settop(L, -3);
+
+        lua_pushlightuserdata(L, ptr_b);
+        assert_eq!(lua_type(L, -1), LUA_TLIGHTUSERDATA);
+        assert_eq!(lua_touserdata(L, -1), ptr_b);
+        lua_pushlightuserdata(L, ptr_b);
+        assert_eq!(lua_rawequal(L, -1, -2), 1);
+        lua_settop(L, 0);
+    }
+}

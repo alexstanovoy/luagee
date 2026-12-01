@@ -1,0 +1,585 @@
+//! End-to-end tests for deterministic weak tables and ephemerons (`__mode = "k"`, `"v"`, `"kv"`).
+
+use std::rc::Rc;
+
+use luagee::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
+
+const KEYS: Keys = Keys {
+    hash: [193, 271],
+    random: 42,
+};
+
+fn new_lua(limits: Limits) -> Lua {
+    Lua::new(limits, KEYS).expect("valid limits")
+}
+
+#[test]
+fn weak_values_collect_objects_but_keep_primitives_and_strings() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let host_ud_alive = lua.vm().userdata(101u64, None, 0).expect("ud alive");
+    let host_ud_dead = lua.vm().userdata(202u64, None, 0).expect("ud dead");
+    let host_fn_alive = lua
+        .function(
+            "host_alive",
+            Rc::new(|vm, _| vm.results(&[Value::Number(7.0)])),
+        )
+        .expect("host fn alive");
+    let host_fn_dead = lua
+        .function(
+            "host_dead",
+            Rc::new(|vm, _| vm.results(&[Value::Number(8.0)])),
+        )
+        .expect("host fn dead");
+    lua.set_global("ud_alive", host_ud_alive).expect("set");
+    lua.set_global("ud_dead", host_ud_dead).expect("set");
+    lua.set_global("fn_alive", host_fn_alive).expect("set");
+    lua.set_global("fn_dead", host_fn_dead).expect("set");
+
+    let out = lua
+        .exec(
+            "weak_v",
+            b"local w = setmetatable({}, { __mode = 'v' })
+              local keep_t = { 'keep' }
+              local keep_f = function() return 99 end
+              local keep_co = coroutine.create(function() coroutine.yield(1) end)
+              coroutine.resume(keep_co)
+
+              -- Primitives and interned strings (value semantics: never collected)
+              w[1] = 123
+              w[2] = true
+              w[3] = false
+              w[4] = string.rep('s', 30)
+              w.str_hash = string.rep('h', 30)
+
+              -- Live collectable objects
+              w[5] = keep_t
+              w[6] = keep_f
+              w[7] = keep_co
+              w[8] = ud_alive
+              w[9] = fn_alive
+
+              -- Dead collectable objects (both array and hash parts)
+              w[10] = { 'dead_table' }
+              w[11] = function() return 0 end
+              w[12] = coroutine.create(function() end)
+              w[13] = ud_dead
+              w[14] = fn_dead
+              w.dead_t = { 'dead_hash_table' }
+              w.dead_f = function() end
+              w.dead_co = coroutine.create(function() end)
+              ud_dead = nil
+              fn_dead = nil
+
+              -- Strong key keeps identical value alive in __mode='v'
+              do
+                  local self_t = { 'self_key_strong' }
+                  w[self_t] = self_t
+              end
+
+              collectgarbage()
+
+              assert(w[1] == 123 and w[2] == true and w[3] == false)
+              assert(w[4] == string.rep('s', 30))
+              assert(w.str_hash == string.rep('h', 30))
+              assert(w[5] == keep_t and w[6] == keep_f and w[7] == keep_co)
+              assert(w[8] == ud_alive and w[9] == fn_alive)
+              assert(w[10] == nil and w[11] == nil and w[12] == nil)
+              assert(w[13] == nil and w[14] == nil)
+              assert(w.dead_t == nil and w.dead_f == nil and w.dead_co == nil)
+
+              local self_found = false
+              for k, v in pairs(w) do
+                  if type(k) == 'table' then
+                      assert(k == v and k[1] == 'self_key_strong')
+                      self_found = true
+                  end
+              end
+              assert(self_found)
+              return true",
+        )
+        .expect("weak_v");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn weak_keys_and_weak_both_handle_all_types_and_strings() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let ud_live = lua.vm().userdata(1u32, None, 0).expect("ud live");
+    let ud_dead = lua.vm().userdata(2u32, None, 0).expect("ud dead");
+    lua.set_global("ud_live", ud_live).expect("set");
+    lua.set_global("ud_dead", ud_dead).expect("set");
+
+    let out = lua
+        .exec(
+            "weak_k_kv",
+            b"local wk = setmetatable({}, { __mode = 'k' })
+              local k_tab = { 'kt' }
+              local k_fn = function() end
+              local k_co = coroutine.create(function() end)
+              wk[k_tab] = { 'vt' }
+              wk[k_fn] = { 'vf' }
+              wk[k_co] = { 'vco' }
+              wk[ud_live] = { 'vud' }
+              wk[1] = { 'arr_strong' }
+              wk[true] = { 'bool_strong' }
+              wk[string.rep('k', 25)] = string.rep('v', 25)
+              wk[{}] = { 'dead1' }
+              wk[function() end] = { 'dead2' }
+              wk[coroutine.create(function() end)] = { 'dead3' }
+              wk[ud_dead] = { 'dead4' }
+              ud_dead = nil
+
+              collectgarbage()
+
+              assert(wk[k_tab][1] == 'vt')
+              assert(wk[k_fn][1] == 'vf')
+              assert(wk[k_co][1] == 'vco')
+              assert(wk[ud_live][1] == 'vud')
+              assert(wk[1][1] == 'arr_strong')
+              assert(wk[true][1] == 'bool_strong')
+              assert(wk[string.rep('k', 25)] == string.rep('v', 25))
+              local count = 0
+              for _ in pairs(wk) do count = count + 1 end
+              assert(count == 7, 'expected 7 surviving entries, got ' .. count)
+
+              local wkv = setmetatable({}, { __mode = 'vk' })
+              local live_val = { 'lv' }
+              wkv[k_tab] = live_val
+              wkv[k_fn] = { 'dead_val_for_live_key' }
+              wkv[{}] = live_val
+              wkv[string.rep('a', 22)] = string.rep('b', 22)
+              wkv[string.rep('c', 22)] = { 'dead_val_for_str_key' }
+              wkv[{}] = string.rep('d', 22)
+              wkv[1] = live_val
+              wkv[2] = { 'dead_arr_val' }
+              wkv[3] = string.rep('e', 22)
+              collectgarbage()
+
+              assert(wkv[k_tab] == live_val)
+              assert(wkv[k_fn] == nil)
+              assert(wkv[string.rep('a', 22)] == string.rep('b', 22))
+              assert(wkv[string.rep('c', 22)] == nil)
+              assert(wkv[1] == live_val and wkv[2] == nil and wkv[3] == string.rep('e', 22))
+              local kv_count = 0
+              for _ in pairs(wkv) do kv_count = kv_count + 1 end
+              assert(kv_count == 4, 'expected 4 surviving kv entries, got ' .. kv_count)
+              return true",
+        )
+        .expect("weak_k_kv");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn ephemeron_chains_of_depth_60_survive_forward_reverse_and_cross_table() {
+    let mut lua = new_lua(
+        Limits::DEFAULT
+            .with_fuel_per_call(20_000_000)
+            .with_fuel_per_tick(20_000_000),
+    );
+    let out = lua
+        .exec(
+            "ephemeron_chains",
+            b"local function test_chain(depth, reverse)
+                  local e = setmetatable({}, { __mode = 'k' })
+                  local nodes = {}
+                  for i = 1, depth do nodes[i] = { idx = i } end
+                  if reverse then
+                      for i = depth - 1, 1, -1 do e[nodes[i]] = nodes[i + 1] end
+                  else
+                      for i = 1, depth - 1 do e[nodes[i]] = nodes[i + 1] end
+                  end
+                  e[nodes[depth]] = 'tail_' .. depth
+                  local head = nodes[1]
+                  nodes = nil
+
+                  collectgarbage()
+
+                  -- Walk the entire chain from head; every single link must have survived.
+                  local cur = head
+                  for i = 1, depth - 1 do
+                      assert(type(cur) == 'table' and cur.idx == i, 'broken at ' .. i)
+                      cur = e[cur]
+                  end
+                  assert(type(cur) == 'table' and cur.idx == depth)
+                  assert(e[cur] == 'tail_' .. depth)
+
+                  -- Drop head: the entire chain must be collected!
+                  head, cur = nil, nil
+                  collectgarbage()
+                  assert(next(e) == nil, 'chain leaked after dropping head')
+              end
+
+              test_chain(64, false)
+              test_chain(64, true)
+
+              -- Cross-table ephemeron chain + transitively discovered inner ephemeron table!
+              local e1 = setmetatable({}, { __mode = 'k' })
+              local e2 = setmetatable({}, { __mode = 'k' })
+              local head = { id = 'head' }
+              do
+                  local mid = { id = 'mid' }
+                  local leaf = { id = 'leaf' }
+                  local hidden_ephem = setmetatable({}, { __mode = 'k' })
+                  hidden_ephem[leaf] = { secret = 'found_via_hidden_ephem' }
+                  -- Reverse cross-links so convergence requires multiple passes + discovering hidden_ephem.
+                  e2[mid] = { next_key = leaf, extra = hidden_ephem }
+                  e1[head] = mid
+              end
+              collectgarbage()
+              local mid = e1[head]
+              assert(mid and mid.id == 'mid')
+              local pack = e2[mid]
+              assert(pack and pack.next_key.id == 'leaf')
+              assert(pack.extra[pack.next_key].secret == 'found_via_hidden_ephem')
+
+              head, mid, pack = nil, nil, nil
+              collectgarbage()
+              assert(next(e1) == nil and next(e2) == nil)
+              return true",
+        )
+        .expect("ephemeron chains");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn unrooted_ephemeron_cycles_are_collected_and_rooted_cycles_survive() {
+    let mut lua = new_lua(
+        Limits::DEFAULT
+            .with_fuel_per_call(10_000_000)
+            .with_fuel_per_tick(10_000_000),
+    );
+    let out = lua
+        .exec(
+            "ephemeron_cycles",
+            b"local e = setmetatable({}, { __mode = 'k' })
+
+              -- 1. Self-cycle: a[t] = t
+              do
+                  local t = { 'self' }
+                  e[t] = t
+              end
+
+              -- 2. 2-cycle: a -> b -> a
+              do
+                  local a, b = { 'a' }, { 'b' }
+                  e[a] = b
+                  e[b] = a
+              end
+
+              -- 3. 50-cycle across closures and wrapper tables
+              do
+                  local ring = {}
+                  for i = 1, 50 do ring[i] = { i } end
+                  for i = 1, 50 do
+                      local nxt = ring[(i % 50) + 1]
+                      e[ring[i]] = function() return nxt end
+                  end
+              end
+
+              -- 4. Rooted cycle: must survive completely!
+              local root = { 'rooted_a' }
+              do
+                  local b = { 'rooted_b' }
+                  local c = { 'rooted_c' }
+                  e[root] = b
+                  e[b] = c
+                  e[c] = root
+              end
+
+              collectgarbage()
+
+              -- Only the 3 entries of the rooted cycle survive.
+              local b = e[root]
+              local c = e[b]
+              assert(b and b[1] == 'rooted_b')
+              assert(c and c[1] == 'rooted_c')
+              assert(e[c] == root)
+              local n = 0
+              for _ in pairs(e) do n = n + 1 end
+              assert(n == 3, 'unrooted cycles must be collected, got ' .. n)
+
+              -- Dropping root collects the remaining cycle too.
+              root, b, c = nil, nil, nil
+              collectgarbage()
+              assert(next(e) == nil)
+              return true",
+        )
+        .expect("ephemeron cycles");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn faf_trashbag_and_2d_weak_cache_patterns() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "faf_patterns",
+            b"-- Pattern 1: TrashBag (__mode = 'v') tracking live objects in deterministic insertion order
+              local bag = setmetatable({}, { __mode = 'v' })
+              local live = {}
+              for i = 1, 20 do
+                  local obj = { id = i }
+                  bag['unit_' .. i] = obj
+                  if i % 3 == 0 then live[#live + 1] = obj end
+              end
+              collectgarbage()
+              local seen = {}
+              for k, v in pairs(bag) do
+                  seen[#seen + 1] = k .. '=' .. v.id
+              end
+              assert(
+                  table.concat(seen, ',') == 'unit_3=3,unit_6=6,unit_9=9,unit_12=12,unit_15=15,unit_18=18',
+                  table.concat(seen, ',')
+              )
+
+              -- Pattern 2: 2D ephemeron cache cache[a][b] = value
+              local weak_k_mt = { __mode = 'k' }
+              local cache = setmetatable({}, weak_k_mt)
+              local function put(a, b, val)
+                  local inner = cache[a]
+                  if not inner then
+                      inner = setmetatable({}, weak_k_mt)
+                      cache[a] = inner
+                  end
+                  inner[b] = val
+              end
+
+              local a1, a2 = { 'a1' }, { 'a2' }
+              local b1, b2 = { 'b1' }, { 'b2' }
+              put(a1, b1, { res = 'a1_b1' })
+              put(a1, b2, { res = 'a1_b2' })
+              put(a2, b1, { res = 'a2_b1' })
+
+              collectgarbage()
+              assert(cache[a1][b1].res == 'a1_b1')
+              assert(cache[a1][b2].res == 'a1_b2')
+              assert(cache[a2][b1].res == 'a2_b1')
+
+              -- Drop b2: only cache[a1][b2] disappears; a1 and b1 stay intact.
+              b2 = nil
+              collectgarbage()
+              assert(cache[a1][b1].res == 'a1_b1')
+              local inner_count = 0
+              for _ in pairs(cache[a1]) do inner_count = inner_count + 1 end
+              assert(inner_count == 1)
+
+              -- Drop a2: entire cache[a2] inner table disappears.
+              a2 = nil
+              collectgarbage()
+              local outer_count = 0
+              for _ in pairs(cache) do outer_count = outer_count + 1 end
+              assert(outer_count == 1)
+
+              -- Drop a1: everything disappears.
+              a1 = nil
+              collectgarbage()
+              assert(next(cache) == nil)
+              return true",
+        )
+        .expect("faf patterns");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn pairs_and_next_over_weak_tables_preserve_insertion_order_and_handle_mid_iteration_gc() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "pairs_weak",
+            b"-- Mid-iteration GC on weak-value table where values die during traversal
+              local wv = setmetatable({}, { __mode = 'v' })
+              local refs = {}
+              for i = 1, 10 do
+                  refs[i] = { id = i }
+                  wv['k' .. i] = refs[i]
+              end
+              local order = {}
+              for k, v in pairs(wv) do
+                  order[#order + 1] = k .. ':' .. v.id
+                  -- Drop the current entry's value AND a future entry's value, then force GC!
+                  refs[v.id] = nil
+                  if v.id == 2 then refs[3] = nil refs[4] = nil end
+                  v = nil
+                  collectgarbage()
+              end
+              -- k3 and k4 were dropped before being visited; all others visited in exact insertion order!
+              assert(
+                  table.concat(order, ',') == 'k1:1,k2:2,k5:5,k6:6,k7:7,k8:8,k9:9,k10:10',
+                  table.concat(order, ',')
+              )
+              assert(next(wv) == nil)
+
+              -- Mid-iteration GC on weak-both ('kv') table with string keys where value dies mid-loop
+              local wkv = setmetatable({}, { __mode = 'kv' })
+              local keep = {}
+              for i = 1, 6 do
+                  keep[i] = { i }
+                  wkv['s_' .. i] = keep[i]
+              end
+              local kv_order = {}
+              for k, v in pairs(wkv) do
+                  kv_order[#kv_order + 1] = k
+                  keep[v[1]] = nil
+                  v = nil
+                  collectgarbage()
+              end
+              assert(
+                  table.concat(kv_order, ',') == 's_1,s_2,s_3,s_4,s_5,s_6',
+                  table.concat(kv_order, ',')
+              )
+              assert(next(wkv) == nil)
+
+              -- Weak-key table preserves insertion order of surviving object keys across repeated clear/rehash
+              local wk = setmetatable({}, { __mode = 'k' })
+              local alive = {}
+              for i = 1, 30 do
+                  local k = { id = i }
+                  wk[k] = i
+                  if i % 5 == 0 then alive[#alive + 1] = k end
+              end
+              collectgarbage()
+              -- Trigger rehash by inserting more keys
+              for i = 1, 40 do wk[{}] = i end
+              collectgarbage()
+              local ids = {}
+              for k, v in pairs(wk) do
+                  assert(k.id == v)
+                  ids[#ids + 1] = tostring(v)
+              end
+              assert(table.concat(ids, ',') == '5,10,15,20,25,30', table.concat(ids, ','))
+              return true",
+        )
+        .expect("pairs weak");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}
+
+#[test]
+fn weak_tables_under_incremental_and_full_gc_stress() {
+    let script = br#"
+        -- Automatic GC detection loops (both `while x[1] do` and `while x[1] ~= nil do`)
+        local A = 0
+        local x = setmetatable({ [1] = {} }, { __mode = 'kv' })
+        while x[1] do
+            local s = A .. A .. A .. A
+            A = A + 1
+        end
+        assert(x[1] == nil)
+
+        local y = setmetatable({ [1] = {} }, { __mode = 'v' })
+        while y[1] ~= nil do
+            local s = A .. A .. A .. A
+            A = A + 1
+        end
+        assert(y[1] == nil)
+
+        -- Stress ephemeron chains, cycles, and mode churn under aggressive GC interleaving
+        local wk = setmetatable({}, { __mode = 'k' })
+        local wv = setmetatable({}, { __mode = 'v' })
+        local wkv = setmetatable({}, { __mode = 'kv' })
+        local keep = { id = 0 }
+        for round = 1, 30 do
+            local prev = keep
+            for step = 1, 10 do
+                local n = { round = round, step = step }
+                wk[prev] = n
+                prev = n
+            end
+            wv[round] = { round }
+            wkv[{ round }] = { round }
+            do
+                local c1, c2 = {}, {}
+                wk[c1] = c2
+                wk[c2] = c1
+            end
+            local cur = keep
+            for step = 1, 10 do
+                cur = wk[cur]
+                assert(cur and cur.round == round and cur.step == step)
+            end
+        end
+        collectgarbage()
+        local n_wv = 0
+        for _ in pairs(wv) do n_wv = n_wv + 1 end
+        assert(n_wv == 0)
+        assert(next(wkv) == nil)
+        return true
+    "#;
+
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = new_lua(
+            Limits::DEFAULT
+                .with_fuel_per_call(100_000_000)
+                .with_fuel_per_tick(100_000_000),
+        );
+        lua.set_gc_stress(stress);
+        let out = lua
+            .exec("stress_weak", script)
+            .unwrap_or_else(|e| panic!("{stress:?}: {e}"));
+        assert_eq!(out, vec![Value::Boolean(true)], "{stress:?}");
+    }
+}
+
+#[test]
+fn hostile_huge_mode_string_charges_fuel_instead_of_free_gc_scanning() {
+    let mut lua = new_lua(
+        Limits::DEFAULT
+            .with_string_length(300_000)
+            .with_fuel_per_call(100_000)
+            .with_fuel_per_tick(100_000),
+    );
+    let big = lua.string(&vec![b'x'; 200_000]).expect("big string");
+    lua.set_global("big", big).expect("set big");
+    lua.begin_tick();
+    // Repeatedly assigning a 200 KB `__mode` string must pay ~12,500 fuel per write and hit FuelPerCall.
+    let err = lua
+        .exec(
+            "hostile_mode",
+            b"local mt = {}
+              for i = 1, 50 do
+                  mt.__mode = big
+                  mt.__mode = nil
+              end",
+        )
+        .expect_err("must exhaust fuel on huge __mode writes");
+    assert_eq!(err, Error::Limit(Limit::FuelPerCall));
+}
+
+#[test]
+fn non_string_and_extra_mode_characters_and_self_metatable_follow_lua_rules() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "mode_edge_cases",
+            b"-- Non-string __mode is ignored (table stays strong)
+              local t1 = setmetatable({ {} }, { __mode = 123 })
+              local t2 = setmetatable({ {} }, { __mode = true })
+              local t3 = setmetatable({ {} }, { __mode = {} })
+              -- Extra characters in __mode string are ignored; only presence of 'k' / 'v' matters
+              local t4 = setmetatable({ [{}] = 1 }, { __mode = 'xyz_k_abc' })
+              local t5 = setmetatable({ {} }, { __mode = '123v456' })
+              -- Self-metatable weak table keeps its own string '__mode' field alive!
+              local self_k = {}
+              self_k.__mode = 'k'
+              setmetatable(self_k, self_k)
+              self_k[{}] = 'gone'
+              local self_kv = {}
+              self_kv.__mode = 'kv'
+              setmetatable(self_kv, self_kv)
+              self_kv[1] = {}
+
+              collectgarbage()
+
+              assert(type(t1[1]) == 'table' and type(t2[1]) == 'table' and type(t3[1]) == 'table')
+              assert(next(t4) == nil and t5[1] == nil)
+              assert(self_k.__mode == 'k')
+              assert(self_kv.__mode == 'kv' and self_kv[1] == nil)
+              -- Only '__mode' remains in self_k and self_kv
+              local k1, v1 = next(self_k)
+              assert(k1 == '__mode' and v1 == 'k' and next(self_k, k1) == nil)
+              local k2, v2 = next(self_kv)
+              assert(k2 == '__mode' and v2 == 'kv' and next(self_kv, k2) == nil)
+              return true",
+        )
+        .expect("mode edge cases");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+}

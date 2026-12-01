@@ -120,6 +120,7 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 
 - **`lua_newuserdata` alignment:** buffers are 16-byte aligned and uniquely allocated even for `sz == 0`, with their size accounted against `Limits::memory`.
 - **`lua_pushlightuserdata`:** pointer-value equality (`==`, `rawequal`, table/registry keys) is preserved via weak generation-checked interning without pinning collected pointers.
+- **Weak tables & finalizers:** weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with deterministic ephemeron semantics for weak keys; `__gc` finalizers have no effect (nothing is finalized).
 - **No bytecode loading:** `lua_load` / `luaL_loadbuffer` / `luaL_loadfile` accept Lua source text only (rejecting `\x1bLua` bytecode with `LUA_ERRSYNTAX`).
 - **No `io` / `os`:** `luaL_openlibs` opens only `luagee`'s sandboxed libraries (`base`, `coroutine`, `package`, `table`, `string`, `math`, `debug`, `bit`). `luaL_loadfile` is a host-only C helper and is not exposed to Lua scripts.
 - **Custom allocators:** `lua_newstate(f, ud)` / `lua_setallocf` store `(f, ud)` for `lua_getallocf`, while actual heap allocation and accounting remain under `luagee`'s deterministic memory cap.

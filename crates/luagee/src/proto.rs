@@ -184,27 +184,34 @@ pub(crate) enum Op {
         offset: i32,
     },
     /// The next instruction (a jump) runs exactly when `(b == c) == expect`.
+    /// `clear` bit 0 / bit 1 clears temporary register `b` / `c` to `nil` after comparing so dead condition
+    /// temporaries (e.g. `while weak[1] ~= nil do`) do not pin weak objects on the stack.
     Eq {
         b: Rk,
         c: Rk,
         expect: bool,
+        clear: u8,
     },
     /// The next instruction (a jump) runs exactly when `(b < c) == expect`.
     Lt {
         b: Rk,
         c: Rk,
         expect: bool,
+        clear: u8,
     },
     /// The next instruction (a jump) runs exactly when `(b <= c) == expect`.
     Le {
         b: Rk,
         c: Rk,
         expect: bool,
+        clear: u8,
     },
     /// The next instruction (a jump) runs exactly when `R[a]`'s truth is `expect`.
+    /// When `clear` is true, `R[a]` is a dead condition temporary and is cleared to `nil` immediately.
     Test {
         a: u8,
         expect: bool,
+        clear: bool,
     },
     /// Calls `R[func]` with `args - 1` arguments (0: up to the top) for `results - 1` results (0: all, setting the
     /// top).

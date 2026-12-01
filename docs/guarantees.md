@@ -127,6 +127,14 @@ Tables iterate in the order their keys first arrived (`src/table.rs`), `tostring
 (below), the collector runs at points the interpreter's own accounting decides, and `math.random` draws from a stream
 the host seeds.
 
+Weak tables (`__mode = "k"`, `"v"`, `"kv"`) are fully deterministic: collection timing is driven strictly by the
+interpreter's deterministic allocation/memory/fuel accounting and explicit `collectgarbage()` calls, never by host
+addresses, clocks, or `Keys::hash`. Weak-key tables (`__mode = "k"`) converge as ephemerons in deterministic table and
+insertion order, dead weak entries are cleared before `Phase::Sweeping` begins (so no script or host call can observe a
+condemned object through a weak table during sweeping), and `pairs()`/`next()` over weak tables preserve deterministic
+insertion order. Primitives (`nil`, `boolean`, `number`) and interned strings have value semantics and are never
+collected as weak keys or weak values.
+
 Numeric-for loops preserve LuaJIT's signed-zero direction for real steps. A NaN step always uses the Lua 5.1
 nonpositive comparison (`limit <= index`), independent of its sign or payload. This intentionally differs from
 LuaJIT where its sign-bit test makes unequal-bound NaN loops depend on how that NaN was produced or the platform.

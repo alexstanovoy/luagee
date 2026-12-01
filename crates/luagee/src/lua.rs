@@ -296,7 +296,7 @@ impl Lua {
         self.run_with_budget(budget, limit, charge_tick, |vm| {
             let slot = vm.stack.len();
             let count = vm.invoke_host_args(slot, function, args)?;
-            if vm.heap.memory > vm.heap.cap {
+            if vm.gc_requested || vm.heap.memory > vm.heap.cap {
                 vm.gc_point()?;
             }
             let owner = vm.owner;

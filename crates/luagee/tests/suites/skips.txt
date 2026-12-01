@@ -17,8 +17,6 @@ skip lua-5.1-tests/calls.lua:243-243 -- dump: string.dump
 skip lua-5.1-tests/calls.lua:245-246 -- dump: loads the dump of line 243
 skip lua-5.1-tests/calls.lua:248-250 -- known: load calls its reader until the end of the source before it compiles, so a syntax error does not stop the reading early
 skip lua-5.1-tests/calls.lua:270-285 -- dump: string.dump, and debug.setupvalue
-omit lua-5.1-tests/closure.lua:26-29 -- gc: waits for a weak table to lose its entry, which in luagee it never does (weak tables hold their entries)
-skip lua-5.1-tests/closure.lua:332-332 -- gc: a weak table losing its entry
 skip lua-5.1-tests/closure.lua:409-419 -- debug: debug.setfenv and debug.getfenv
 skip lua-5.1-tests/constructs.lua:189-189 -- debug: debug.getinfo's "n" (luagee reports a function's source and lines only)
 skip lua-5.1-tests/db.lua -- debug: hooks, locals, upvalues and the rest of the debug library
@@ -41,7 +39,7 @@ skip lua-5.1-tests/vararg.lua:36-40 -- luajit: LuaJIT has no implicit `arg` tabl
 skip lua-5.1-tests/vararg.lua:44-46 -- luajit: LuaJIT has no implicit `arg` table in vararg functions (LUA_COMPAT_VARARG)
 skip lua-5.1-tests/verybig.lua -- io: writes the program it compiles to a file through io and os.tmpname
 skip lua-5.1-tests/gc.lua:97-115 -- gc: how many collectgarbage("step") calls a cycle takes (LuaJIT's steps differ from these too)
-skip lua-5.1-tests/gc.lua:150-200 -- gc: weak tables losing their entries
+skip lua-5.1-tests/gc.lua:161-161 -- gc: Lua 5.1 lacks ephemerons and expects unrooted a[t]=t cycles in __mode='k' to survive (3*lim); luagee implements ephemerons and collects them (2*lim)
 skip lua-5.1-tests/gc.lua:203-256 -- newproxy: userdata from newproxy, finalized by __gc
 skip lua-5.1-tests/gc.lua:287-310 -- newproxy: userdata from newproxy, finalized by __gc
 omit lua-5.1-tests/gc.lua:118-129 -- gc: waits for gcinfo() to fall under 1 MB after collectgarbage("stop") and "restart"; luagee's collector cannot be stopped, and its count includes the storage it keeps for reuse, so the wait would never end
@@ -62,7 +60,6 @@ omit luau-conformance/tpack.luau -- luau: string.pack and string.unpack
 omit luau-conformance/types.luau -- luau-api: checks the globals against Luau's type information (RTTI) from the harness
 skip luau-conformance/assert.luau:23-23 -- luau: Luau's message for assert() is "missing argument #1"
 skip luau-conformance/calls.luau:257-263 -- luau: table.create
-omit luau-conformance/closure.luau:30-33 -- gc: waits for a weak table to lose its entry, which in luagee it never does (weak tables hold their entries)
 skip luau-conformance/constructs.luau:240-253 -- luau: continue
 skip luau-conformance/iter_fenv.luau -- luau: Luau's message for iterating over a string ("attempt to iterate over a string value")
 skip luau-conformance/pm.luau:271-271 -- luau: Luau, as Lua 5.2, rejects a % that ends a gsub replacement; LuaJIT adds a NUL there
@@ -84,7 +81,8 @@ skip luau-conformance/tmerror.luau:57-57 -- luau: Luau's message names no field 
 skip luau-conformance/tmerror.luau:76-76 -- luau: Luau's message names no field here; LuaJIT's says "attempt to call field 'missingmethod'"
 skip luau-conformance/gc.luau:76-103 -- gc: how many collectgarbage("step") calls a cycle takes
 omit luau-conformance/gc.luau:105-121 -- gc: waits for gcinfo() to fall under 1 MB after collectgarbage("stop") and "restart"; luagee's collector cannot be stopped, and its count includes the storage it keeps for reuse, so the wait would never end
-skip luau-conformance/gc.luau:141-244 -- gc: weak tables losing their entries, and Luau's shrinking weak tables ('s' mode), table.clear, table.create
+skip luau-conformance/gc.luau:153-153 -- gc: Lua 5.1/Luau test expects unrooted a[t]=t cycles in __mode='k' to survive (3*lim); luagee implements ephemerons and collects them (2*lim)
+skip luau-conformance/gc.luau:203-244 -- luau: setblockallocations, generalized iteration and table.create
 skip luau-conformance/gc.luau:246-290 -- newproxy: userdata from newproxy, finalized by __gc
 skip luau-conformance/gc.luau:326-349 -- newproxy: userdata from newproxy, finalized by __gc
 

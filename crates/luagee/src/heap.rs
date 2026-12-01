@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::fuel::Fuel;
 use crate::proto::Proto;
-use crate::table::Table;
+use crate::table::{Table, WeakMode};
 use crate::value::{Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
@@ -318,6 +318,18 @@ impl<T> Arena<T> {
         let slot = &mut self.slots[id.index() as usize];
         assert_eq!(slot.generation, id.generation(), "a live internal handle");
         slot.object.as_mut().expect("a live internal handle")
+    }
+
+    /// Whether an internal live handle has been reached (`Gray` or `Black`).
+    #[inline]
+    pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
+        let slot = &self.slots[id.index() as usize];
+        assert_eq!(
+            slot.generation,
+            id.generation(),
+            "an internal handle has a live generation"
+        );
+        slot.color != Color::White
     }
 
     /// Whether an internal live handle is fully traced (`Black`).
@@ -649,6 +661,15 @@ pub(crate) struct Heap {
     pub(crate) phase: Phase,
     /// The collector's worklist: values reached but not traced yet.
     pub(crate) gray: Gray,
+    /// Weak tables discovered during `Phase::Marking`, split by traced mode in deterministic discovery order.
+    pub(crate) weak: WeakLists,
+    /// Set during `Phase::Marking` if a weak table, metatable, or `__mode` field is mutated so `gc_end_marking`
+    /// invalidates any in-progress resumable ephemeron/clear cursor.
+    pub(crate) weak_dirty: bool,
+    /// Set during `Phase::Marking` if any metatable or `__mode` field changed, requiring mode reconciliation.
+    pub(crate) weak_modes_dirty: bool,
+    /// Interned `"__mode"` string handle for O(1) detection of metatable `__mode` writes.
+    mode_name: Option<LocalHandle>,
     /// The running call's fuel, which the heap's own work spends too.
     pub(crate) fuel: Fuel,
     /// The object marking is tracing a piece at a time, if any.
@@ -681,9 +702,70 @@ pub(crate) enum Partial {
         id: LocalHandle,
         entries: usize,
         array: Option<usize>,
+        mode: WeakMode,
     },
     /// A suspended coroutine: its stack values below `stack`. A coroutine that runs is traced again when it stops.
     Thread { id: LocalHandle, stack: usize },
+}
+
+/// Weak tables registered during `Phase::Marking`, partitioned by their traced [`WeakMode`] in deterministic
+/// discovery order. Storage is counted in `Heap::memory` just like [`Gray`], and released before sweeping.
+#[derive(Debug, Default)]
+pub(crate) struct WeakLists {
+    /// Tables traced with `__mode` containing `'k'` only (ephemerons).
+    pub(crate) keys: Vec<LocalHandle>,
+    /// Tables traced with `__mode` containing `'v'` only.
+    pub(crate) values: Vec<LocalHandle>,
+    /// Tables traced with `__mode` containing both `'k'` and `'v'`.
+    pub(crate) all: Vec<LocalHandle>,
+    /// Bytes the vectors grew by that `Heap::count_gray` has not counted yet.
+    pub(crate) grown: usize,
+}
+
+impl WeakLists {
+    fn push_into(vec: &mut Vec<LocalHandle>, grown: &mut usize, id: LocalHandle) {
+        if vec.len() == vec.capacity() {
+            let before = vec.capacity();
+            vec.reserve(1);
+            *grown =
+                grown.saturating_add((vec.capacity() - before).saturating_mul(LOCAL_HANDLE_BYTES));
+        }
+        vec.push(id);
+    }
+
+    pub(crate) fn push(&mut self, mode: WeakMode, id: LocalHandle) {
+        let vec = match mode {
+            WeakMode::Keys => &mut self.keys,
+            WeakMode::Values => &mut self.values,
+            WeakMode::Both => &mut self.all,
+            WeakMode::Strong => unreachable!("strong tables are not added to WeakLists"),
+        };
+        Self::push_into(vec, &mut self.grown, id);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.values.is_empty() && self.all.is_empty()
+    }
+
+    pub(crate) fn total_len(&self) -> usize {
+        self.keys.len() + self.values.len() + self.all.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+        self.all.clear();
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.keys = Vec::new();
+        self.values = Vec::new();
+        self.all = Vec::new();
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        (self.keys.capacity() + self.values.capacity() + self.all.capacity()) * LOCAL_HANDLE_BYTES
+    }
 }
 
 /// The collector's worklist. Its storage is memory like any other: what it grows by is counted (`Heap::count_gray`)
@@ -709,6 +791,10 @@ impl Gray {
     pub(crate) fn push(&mut self, value: SlotVal) {
         self.make_room(1);
         self.values.push(value);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     pub(crate) fn last(&self) -> Option<&SlotVal> {
@@ -836,6 +922,10 @@ impl Heap {
             cap,
             phase: Phase::Idle,
             gray: Gray::default(),
+            weak: WeakLists::default(),
+            weak_dirty: false,
+            weak_modes_dirty: false,
+            mode_name: None,
             fuel: Fuel {
                 left: u64::MAX,
                 limit: crate::Limit::FuelPerCall,
@@ -899,39 +989,85 @@ impl Heap {
         }
     }
 
+    /// Registers the interned `"__mode"` handle once `Names` is initialized.
+    pub(crate) fn set_mode_name(&mut self, mode: LocalHandle) {
+        self.mode_name = Some(mode);
+    }
+
+    /// The current [`WeakMode`] of table `t` from its metatable's `"__mode"` field (O(1) via `Table::meta_mode`).
+    #[inline]
+    pub(crate) fn weak_mode(&self, t: LocalHandle) -> WeakMode {
+        match self.tables.get(t).metatable {
+            Some(mt) => self.tables.get(mt).meta_mode,
+            None => WeakMode::Strong,
+        }
+    }
+
+    /// Whether `value` is alive under weak-table semantics at the end of marking:
+    /// primitives (`nil`, `boolean`, `number`) and interned strings (`string`) have value semantics and are never
+    /// collected as weak keys or weak values; collectable objects are alive iff marked (`Gray` or `Black`).
+    #[inline]
+    pub(crate) fn is_weak_alive(&self, value: SlotVal) -> bool {
+        match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::String(_) => true,
+            SlotVal::Table(t) => self.tables.is_marked(t),
+            SlotVal::Function(f) => self.functions.is_marked(f),
+            SlotVal::Userdata(u) => self.userdata.is_marked(u),
+            SlotVal::Thread(t) => self.threads.is_marked(t),
+            SlotVal::Cell(c) => self.cells.is_marked(c),
+        }
+    }
+
     /// Marks `value` as reached during `Phase::Marking`: strings transition directly to `Black`
     /// (they have no children); other objects transition `White -> Gray` and are pushed onto `self.gray`
-    /// at most once. Callers must follow up with `count_gray()` (or use `barrier`).
+    /// at most once. Returns `true` iff a non-string object was pushed onto `self.gray`.
+    /// Callers must follow up with `count_gray()` (or use `barrier`).
     #[inline]
-    pub(crate) fn gray_value(&mut self, value: SlotVal) {
+    pub(crate) fn gray_value(&mut self, value: SlotVal) -> bool {
         match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => {}
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => false,
             SlotVal::String(s) => {
                 self.strings.mark_black(s);
+                false
             }
             SlotVal::Table(t) => {
                 if self.tables.mark_gray(t) {
                     self.gray.push(value);
+                    true
+                } else {
+                    false
                 }
             }
             SlotVal::Function(f) => {
                 if self.functions.mark_gray(f) {
                     self.gray.push(value);
+                    true
+                } else {
+                    false
                 }
             }
             SlotVal::Cell(c) => {
                 if self.cells.mark_gray(c) {
                     self.gray.push(value);
+                    true
+                } else {
+                    false
                 }
             }
             SlotVal::Userdata(u) => {
                 if self.userdata.mark_gray(u) {
                     self.gray.push(value);
+                    true
+                } else {
+                    false
                 }
             }
             SlotVal::Thread(t) => {
                 if self.threads.mark_gray(t) {
                     self.gray.push(value);
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -942,6 +1078,7 @@ impl Heap {
     pub(crate) fn regray_thread(&mut self, id: LocalHandle) {
         if self.threads.force_gray(id) {
             self.gray.push(SlotVal::Thread(id));
+            self.weak_dirty = true;
             self.count_gray();
         }
     }
@@ -965,16 +1102,19 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn barrier(&mut self, value: SlotVal) {
         if value.is_gc_object() && self.phase == Phase::Marking {
-            self.gray_value(value);
+            if self.gray_value(value) {
+                self.weak_dirty = true;
+            }
             self.count_gray();
         }
     }
 
-    /// Counts what the collector's worklist grew by. It grows with paid work (a store, a trace), so the count may pass
-    /// the ceiling: the next check of the cap then collects or refuses.
+    /// Counts what the collector's worklists (`gray` and `weak`) grew by. They grow with paid work (a store, a trace),
+    /// so the count may pass the ceiling: the next check of the cap then collects or refuses.
     #[inline]
     pub(crate) fn count_gray(&mut self) {
-        let grown = std::mem::take(&mut self.gray.grown);
+        let grown = std::mem::take(&mut self.gray.grown)
+            .saturating_add(std::mem::take(&mut self.weak.grown));
         self.memory = self.memory.saturating_add(grown);
     }
 
@@ -1143,6 +1283,10 @@ impl Heap {
         if let Some(mt) = metatable {
             self.barrier(SlotVal::Table(mt));
         }
+        if self.phase == Phase::Marking {
+            self.weak_dirty = true;
+            self.weak_modes_dirty = true;
+        }
         self.tables.get_mut(id).metatable = metatable;
     }
 
@@ -1296,6 +1440,7 @@ impl Heap {
         if phase == Phase::Marking {
             if self.functions.force_gray(id) {
                 self.gray.push(SlotVal::Function(id));
+                self.weak_dirty = true;
             }
             self.count_gray();
         }
@@ -1399,7 +1544,23 @@ impl Heap {
     /// Clears only an existing entry for failed-operation cleanup, with no allocation or structural changes.
     pub(crate) fn clear_existing(&mut self, table: LocalHandle, key: SlotVal) {
         let hash = self.key_hash(key);
-        self.tables.get_mut(table).clear_existing(key, hash);
+        let cleared_mode = matches!(
+            (key, self.mode_name),
+            (SlotVal::String(k), Some(mode)) if k == mode
+        );
+        let mark_weak_dirty = self.phase == Phase::Marking
+            && (cleared_mode || self.weak_mode(table) != WeakMode::Strong);
+        let tbl = self.tables.get_mut(table);
+        tbl.clear_existing(key, hash);
+        if cleared_mode {
+            tbl.meta_mode = WeakMode::Strong;
+            if self.phase == Phase::Marking {
+                self.weak_modes_dirty = true;
+            }
+        }
+        if mark_weak_dirty {
+            self.weak_dirty = true;
+        }
     }
 
     /// Writes through one budgeted mutation path: all storage is charged before reserving it.
@@ -1410,11 +1571,29 @@ impl Heap {
         key: SlotVal,
         value: SlotVal,
     ) -> Result<Option<usize>, LuaError> {
+        let updating_mode = matches!(
+            (key, self.mode_name),
+            (SlotVal::String(k), Some(mode)) if k == mode
+        );
+        let new_meta_mode = if updating_mode {
+            match value {
+                SlotVal::String(s) => {
+                    let bytes = self.strings.get(s).bytes.as_ref();
+                    self.fuel.spend(bytes.len() as u64 / 16)?;
+                    WeakMode::from_bytes(bytes)
+                }
+                _ => WeakMode::Strong,
+            }
+        } else {
+            WeakMode::Strong
+        };
         let hash = match key {
             SlotVal::Number(number) => WriteHash::Number(number),
             _ => WriteHash::Ready(self.key_hash(key)),
         };
         let hasher = self.hasher;
+        let mark_weak_dirty = self.phase == Phase::Marking
+            && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
         self.barrier(key);
         self.barrier(value);
         let ceiling = self.ceiling();
@@ -1435,7 +1614,7 @@ impl Heap {
             }
             Ok(())
         };
-        self.tables.get_mut(t).set(
+        let slot = self.tables.get_mut(t).set(
             key,
             || match hash {
                 WriteHash::Number(number) => hasher.number(number),
@@ -1444,6 +1623,16 @@ impl Heap {
             value,
             &hasher,
             &mut budget,
-        )
+        )?;
+        if updating_mode {
+            self.tables.get_mut(t).meta_mode = new_meta_mode;
+            if self.phase == Phase::Marking {
+                self.weak_modes_dirty = true;
+            }
+        }
+        if mark_weak_dirty {
+            self.weak_dirty = true;
+        }
+        Ok(slot)
     }
 }

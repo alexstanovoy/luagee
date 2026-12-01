@@ -25,6 +25,34 @@ pub(crate) struct Entry {
 pub(crate) const ENTRY_BYTES: usize = 40;
 const _: () = assert!(std::mem::size_of::<Entry>() == ENTRY_BYTES);
 
+/// How a table's keys and values are treated by the collector, parsed from its metatable's `__mode` field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WeakMode {
+    /// Both keys and values are strong references.
+    #[default]
+    Strong,
+    /// Weak keys, strong values (ephemeron table: `__mode` contains `'k'` only).
+    Keys,
+    /// Strong keys, weak values (`__mode` contains `'v'` only).
+    Values,
+    /// Both keys and values are weak (`__mode` contains both `'k'` and `'v'`).
+    Both,
+}
+
+impl WeakMode {
+    #[inline]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> WeakMode {
+        let k = bytes.contains(&b'k');
+        let v = bytes.contains(&b'v');
+        match (k, v) {
+            (false, false) => WeakMode::Strong,
+            (true, false) => WeakMode::Keys,
+            (false, true) => WeakMode::Values,
+            (true, true) => WeakMode::Both,
+        }
+    }
+}
+
 /// A table.
 #[derive(Debug, Default)]
 pub(crate) struct Table {
@@ -37,6 +65,9 @@ pub(crate) struct Table {
     pub(crate) metatable: Option<LocalHandle>,
     /// Hint for `next`/`pairs` cursor position in `entries` (purely a lookup speedup; never observable).
     next_hint: Cell<u32>,
+    /// Cached [`WeakMode`] parsed from this table's own `"__mode"` field (for O(1) lookup when used as a metatable).
+    /// Fits in existing padding after `next_hint`, adding zero bytes to `Table` or `Slot<Table>`.
+    pub(crate) meta_mode: WeakMode,
 }
 
 /// Why `next` found no entry to return.
@@ -60,6 +91,7 @@ impl Table {
             index: vec![0; index],
             metatable: None,
             next_hint: Cell::new(0),
+            meta_mode: WeakMode::Strong,
         }
     }
 
@@ -364,6 +396,10 @@ impl Table {
         self.index.fill(0);
         for e in 0..self.entries.len() {
             let key = self.entries[e].key;
+            if key.is_nil() {
+                self.entries[e].hash = 0;
+                continue;
+            }
             self.entries[e].hash = hash_of(key);
             self.place(e);
         }
@@ -446,6 +482,26 @@ impl Table {
         for entry in &mut self.entries {
             entry.value = SlotVal::Nil;
         }
+        self.meta_mode = WeakMode::Strong;
+    }
+
+    /// Clears a dead weak array slot to `nil` during weak-table clearing.
+    #[inline]
+    pub(crate) fn clear_array_slot(&mut self, index: usize) {
+        self.array[index] = SlotVal::Nil;
+    }
+
+    /// Clears a dead weak hash entry during weak-table clearing.
+    /// When `clear_key` is true (dead/unmarked key), the key is scrubbed to `Nil` so no dead handle remains in
+    /// `entries`; when false (live key, dead weak value), the key stays in place so an active `next(t, key)` loop
+    /// continues cleanly without raising `invalid key to 'next'`.
+    #[inline]
+    pub(crate) fn clear_weak_entry(&mut self, index: usize, clear_key: bool) {
+        let entry = &mut self.entries[index];
+        if clear_key {
+            entry.key = SlotVal::Nil;
+        }
+        entry.value = SlotVal::Nil;
     }
 
     /// How many slots the table holds, set or not: the work of clearing it.
