@@ -1,10 +1,10 @@
 //! LuaJIT's `bit` library: 32-bit operations on the doubles' integer values.
 
 use crate::number::to_bit;
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     vm.library(
         "bit",
         &[
@@ -29,8 +29,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
             }),
             ("bswap", |vm, a| unary(vm, a, i32::swap_bytes)),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 fn bits(vm: &mut Vm, args: Args, i: usize) -> Result<i32, LuaError> {

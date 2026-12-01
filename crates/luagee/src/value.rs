@@ -186,23 +186,23 @@ impl SlotVal {
 }
 
 /// A string on the heap. Strings are interned: two strings are equal exactly when their handles are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StrId(pub(crate) Handle);
 
 /// A table on the heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableId(pub(crate) Handle);
 
 /// A function (Lua or native) on the heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FuncId(pub(crate) Handle);
 
 /// A userdata on the heap: a host value scripts see only through its metatable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserdataId(pub(crate) Handle);
 
 /// A coroutine on the heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(pub(crate) Handle);
 
 /// A heap cell holding a local variable that a closure captured; it lives only in registers, never in a value a

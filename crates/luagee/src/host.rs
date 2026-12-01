@@ -2,9 +2,12 @@
 
 use std::rc::Rc;
 
-use crate::heap::Function;
+use crate::heap::{Function, NativeFn, Phase};
 use crate::value::{LocalHandle, SlotVal};
-use crate::{Args, Limit, LuaError, TableId, Value, Vm};
+use crate::vm::{DebugInfo, PcallOutcome, ResumeOutcome, ThreadStatus, ThreadStatusKind};
+use crate::{
+    Args, FuncId, HostFunction, Keys, Limit, Limits, LuaError, TableId, ThreadId, Value, Vm,
+};
 
 impl Args {
     /// The number of arguments, including explicit nils. Argument indexes start at zero.
@@ -349,5 +352,835 @@ impl Vm {
         } else {
             Err(self.error("stale interpreter handle"))
         }
+    }
+
+    // --- extended host embedding API (used by C-API and advanced embedders) ----------------------------------
+
+    /// Current interpreter limits.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Updates interpreter limits after validation, adjusting memory cap, GC threshold, and tick fuel.
+    pub fn set_limits(&mut self, limits: Limits) -> Result<(), LuaError> {
+        if let Err(err) = limits.validate() {
+            return Err(self.error(format!("invalid limits: {err}")));
+        }
+        self.limits = limits;
+        self.heap.cap = limits.memory;
+        if self.heap.phase == Phase::Idle && !self.gc_requested {
+            self.gc_threshold = self.next_threshold(self.heap.memory);
+        }
+        self.tick_fuel = limits.fuel_per_tick;
+        let call_cap = limits.fuel_per_call.min(limits.fuel_per_tick);
+        if self.host_depth == 0 {
+            self.heap.fuel.left = call_cap;
+        } else {
+            self.heap.fuel.left = self.heap.fuel.left.min(call_cap);
+        }
+        Ok(())
+    }
+
+    /// Replaces the table/string SipHash key and reseeds `math.random` in place.
+    pub fn set_keys(&mut self, keys: Keys) {
+        self.random.seed(keys.random);
+        self.heap.rekey(keys.hash);
+    }
+
+    /// Accounted heap memory in bytes.
+    #[must_use]
+    pub fn memory(&self) -> usize {
+        self.heap.memory
+    }
+
+    /// Fuel remaining in the current call budget.
+    #[must_use]
+    pub fn fuel_left(&self) -> u64 {
+        self.heap.fuel.left
+    }
+
+    /// Fuel remaining in the current tick budget.
+    #[must_use]
+    pub fn tick_fuel_left(&self) -> u64 {
+        self.tick_fuel
+    }
+
+    /// Whether the interpreter was retired after an uncaught host panic.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.retired
+    }
+
+    /// The current globals table.
+    #[must_use]
+    pub fn globals(&self) -> TableId {
+        self.to_table_id(self.globals)
+    }
+
+    /// Replaces the globals table behind the GC write barrier.
+    pub fn set_globals(&mut self, table: TableId) -> Result<(), LuaError> {
+        self.validate(Value::Table(table))?;
+        let local = table.0.to_local();
+        self.heap.barrier(SlotVal::Table(local));
+        self.globals = local;
+        Ok(())
+    }
+
+    // --- O(1) indexed root slots -----------------------------------------------------------------------------
+
+    /// Allocates an O(1) GC-traced root slot holding `value`, charged against the memory cap.
+    pub fn alloc_root(&mut self, value: Value) -> Result<u32, LuaError> {
+        self.check_active()?;
+        self.validate(value)?;
+        let slot = SlotVal::from_validated(value);
+        if let Some(id) = self.root_free_head {
+            let next = match self.root_slots[id as usize] {
+                crate::vm::RootSlot::Free(next) => next,
+                crate::vm::RootSlot::Occupied(_) => unreachable!("free list points to free slot"),
+            };
+            self.root_free_head = next;
+            self.root_live += 1;
+            self.heap.barrier(slot);
+            self.root_slots[id as usize] = crate::vm::RootSlot::Occupied(slot);
+            return Ok(id);
+        }
+        let idx =
+            u32::try_from(self.root_slots.len()).map_err(|_| LuaError::Limit(Limit::Memory))?;
+        if self.root_slots.len() == self.root_slots.capacity() {
+            let growth = self.root_slots.capacity().max(4);
+            let bytes = growth
+                .checked_mul(crate::vm::ROOT_SLOT_BYTES)
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            self.heap.charge(bytes)?;
+            self.root_slots.reserve_exact(growth);
+        }
+        self.heap.barrier(slot);
+        self.root_slots.push(crate::vm::RootSlot::Occupied(slot));
+        self.root_live += 1;
+        Ok(idx)
+    }
+
+    /// Overwrites an existing root slot with `value` behind the GC write barrier.
+    pub fn set_root(&mut self, id: u32, value: Value) -> Result<(), LuaError> {
+        self.check_active()?;
+        self.validate(value)?;
+        let slot = SlotVal::from_validated(value);
+        let Some(crate::vm::RootSlot::Occupied(entry)) = self.root_slots.get_mut(id as usize)
+        else {
+            return Err(self.error("invalid root slot"));
+        };
+        self.heap.barrier(slot);
+        *entry = slot;
+        Ok(())
+    }
+
+    /// Releases a previously allocated root slot in O(1), clearing the slab when all slots are freed.
+    /// Releasing an already-freed or out-of-range slot is a safe no-op.
+    pub fn free_root(&mut self, id: u32) {
+        if let Some(entry @ crate::vm::RootSlot::Occupied(_)) = self.root_slots.get_mut(id as usize)
+        {
+            *entry = crate::vm::RootSlot::Free(self.root_free_head);
+            self.root_free_head = Some(id);
+            self.root_live -= 1;
+            if self.root_live == 0 {
+                self.root_slots.clear();
+                self.root_free_head = None;
+            }
+        }
+    }
+
+    // --- selective standard library openers ------------------------------------------------------------------
+
+    /// Opens base globals (`_G`, `print`, `pcall`, `pairs`, ...) without `package`/`require`.
+    pub fn open_base(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_base_only(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens `package`, `module`, and `require`.
+    pub fn open_package(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_package(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the `table` standard library.
+    pub fn open_table(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_table(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the `string` standard library and installs the string metatable.
+    pub fn open_string(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_string(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the `math` standard library.
+    pub fn open_math(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_math(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the sandboxed `debug` library (`traceback`, `getinfo`).
+    pub fn open_debug(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_debug(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the LuaJIT `bit` library.
+    pub fn open_bit(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_bit(self).map(|id| self.to_table_id(id))
+    }
+
+    /// Opens the `coroutine` standard library.
+    pub fn open_coroutine(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_coroutine(self).map(|id| self.to_table_id(id))
+    }
+
+    // --- tables, metamethods, comparisons, concatenation -----------------------------------------------------
+
+    /// Creates an empty table pre-sized for `array` sequential entries and `hash` hash entries.
+    pub fn new_table_with_capacity(
+        &mut self,
+        array: usize,
+        hash: usize,
+    ) -> Result<TableId, LuaError> {
+        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+        let id = self.allocate_table(array, hash)?;
+        Ok(self.to_table_id(id))
+    }
+
+    /// Metamethod-aware `object[key]` (`__index`).
+    pub fn get_table(&mut self, object: Value, key: Value) -> Result<Value, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(object)?;
+        self.validate(key)?;
+        let slot = self.index(
+            SlotVal::from_validated(object),
+            SlotVal::from_validated(key),
+        )?;
+        Ok(self.to_value(slot))
+    }
+
+    /// Metamethod-aware `object[key] = value` (`__newindex`).
+    pub fn set_table(&mut self, object: Value, key: Value, value: Value) -> Result<(), LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(object)?;
+        self.validate(key)?;
+        self.validate(value)?;
+        self.set_index(
+            SlotVal::from_validated(object),
+            SlotVal::from_validated(key),
+            SlotVal::from_validated(value),
+        )?;
+        Ok(())
+    }
+
+    /// Integer-keyed raw table read `table[index]` without metamethods.
+    pub fn raw_get_i(&mut self, table: TableId, index: i64) -> Result<Value, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(Value::Table(table))?;
+        let slot = self
+            .heap
+            .tables
+            .get(table.0.to_local())
+            .get_int(index, &self.heap.hasher);
+        Ok(self.to_value(slot))
+    }
+
+    /// Integer-keyed raw table write `table[index] = value` without metamethods.
+    pub fn raw_set_i(&mut self, table: TableId, index: i64, value: Value) -> Result<(), LuaError> {
+        self.validate(Value::Table(table))?;
+        self.validate(value)?;
+        self.raw_set_checked(
+            table.0.to_local(),
+            SlotVal::Number(index as f64),
+            SlotVal::from_validated(value),
+        )?;
+        Ok(())
+    }
+
+    /// Raw equality (`rawequal`), without metamethods.
+    #[must_use]
+    pub fn values_raw_equal(&self, a: Value, b: Value) -> bool {
+        a == b
+    }
+
+    /// Metamethod-aware equality (`==`, calling `__eq`).
+    pub fn values_equal(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(a)?;
+        self.validate(b)?;
+        self.equal(SlotVal::from_validated(a), SlotVal::from_validated(b))
+    }
+
+    /// Metamethod-aware less-than (`<`, calling `__lt`).
+    pub fn values_less_than(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(a)?;
+        self.validate(b)?;
+        self.less_than(SlotVal::from_validated(a), SlotVal::from_validated(b))
+    }
+
+    /// Metamethod-aware concatenation (`..`, right-to-left) of `values`.
+    pub fn concat_values(&mut self, values: &[Value]) -> Result<Value, LuaError> {
+        if values.is_empty() {
+            return self.new_string(b"");
+        }
+        if values.len() == 1 {
+            self.validate(values[0])?;
+            return Ok(values[0]);
+        }
+        for &v in values {
+            self.validate(v)?;
+        }
+        let first = self.stack.len();
+        let top = self.top;
+        for &v in values {
+            if let Err(err) = self.push(SlotVal::from_validated(v)) {
+                self.stack.truncate(first);
+                self.top = top;
+                return Err(err);
+            }
+        }
+        let last = self.stack.len() - 1;
+        let mut culprit = None;
+        let result = self.concat(first, last, &mut culprit);
+        self.stack.truncate(first);
+        self.top = top;
+        result.map(|slot| self.to_value(slot))
+    }
+
+    /// The raw border length (`#t`) of a live table, or `None` if stale/collected.
+    #[must_use]
+    pub fn table_len(&self, table: TableId) -> Option<usize> {
+        if self.retired {
+            return None;
+        }
+        self.heap
+            .tables
+            .try_get(table.0, self.heap.phase)
+            .map(crate::table::Table::border)
+    }
+
+    /// A deterministic non-zero identity tag for a live GC object (`Table`, `Function`, `Userdata`, `Thread`, `String`).
+    #[must_use]
+    pub fn value_identity(&self, value: Value) -> Option<u64> {
+        if self.retired {
+            return None;
+        }
+        let phase = self.heap.phase;
+        let (tag, local) = match value {
+            Value::String(id) => (
+                1u64,
+                self.heap.strings.try_get(id.0, phase).map(|_| id.0.local)?,
+            ),
+            Value::Table(id) => (
+                2u64,
+                self.heap.tables.try_get(id.0, phase).map(|_| id.0.local)?,
+            ),
+            Value::Function(id) => (
+                3u64,
+                self.heap
+                    .functions
+                    .try_get(id.0, phase)
+                    .map(|_| id.0.local)?,
+            ),
+            Value::Userdata(id) => (
+                4u64,
+                self.heap
+                    .userdata
+                    .try_get(id.0, phase)
+                    .map(|_| id.0.local)?,
+            ),
+            Value::Thread(id) => (5u64, self.threads.try_get(id.0, phase).map(|_| id.0.local)?),
+            _ => return None,
+        };
+        // Mix kind tag in high nibble with generation/index in lower bits; always nonzero.
+        Some((tag << 60) ^ local)
+    }
+
+    // --- metatables & environments ---------------------------------------------------------------------------
+
+    /// Raw metatable of a value (ignoring `__metatable`), or `None`.
+    #[must_use]
+    pub fn get_metatable(&self, value: Value) -> Option<TableId> {
+        if self.retired {
+            return None;
+        }
+        let phase = self.heap.phase;
+        let mt = match value {
+            Value::Table(id) => self.heap.tables.try_get(id.0, phase)?.metatable?,
+            Value::Userdata(id) => self.heap.userdata.try_get(id.0, phase)?.metatable?,
+            Value::String(id) => {
+                self.heap.strings.try_get(id.0, phase)?;
+                self.string_meta?
+            }
+            _ => return None,
+        };
+        Some(self.to_table_id(mt))
+    }
+
+    /// Sets the raw metatable of a table, userdata, or string behind the GC barrier.
+    pub fn set_value_metatable(
+        &mut self,
+        value: Value,
+        metatable: Option<TableId>,
+    ) -> Result<bool, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(value)?;
+        let meta_local = self.validate_opt_table(metatable)?;
+        match value {
+            Value::Table(id) => {
+                self.heap.set_metatable(id.0.to_local(), meta_local);
+                Ok(true)
+            }
+            Value::Userdata(id) => {
+                self.heap
+                    .set_userdata_metatable(id.0.to_local(), meta_local);
+                Ok(true)
+            }
+            Value::String(_) => {
+                if let Some(mt) = meta_local {
+                    self.heap.barrier(SlotVal::Table(mt));
+                }
+                self.string_meta = meta_local;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Environment table of a Lua function, userdata, or thread (`None` for native functions without custom env).
+    #[must_use]
+    pub fn get_fenv(&self, value: Value) -> Option<TableId> {
+        if self.retired {
+            return None;
+        }
+        let phase = self.heap.phase;
+        match value {
+            Value::Function(id) => match self.heap.functions.try_get(id.0, phase)? {
+                Function::Lua { env, .. } => Some(self.to_table_id(*env)),
+                Function::Native { .. } => Some(self.to_table_id(self.globals)),
+            },
+            Value::Userdata(id) => {
+                let ud = self.heap.userdata.try_get(id.0, phase)?;
+                Some(self.to_table_id(ud.env.unwrap_or(self.globals)))
+            }
+            Value::Thread(id) => {
+                self.threads.try_get(id.0, phase)?;
+                Some(self.to_table_id(self.globals))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets the environment table of a Lua function, userdata, or thread behind the GC barrier.
+    pub fn set_fenv(&mut self, value: Value, env: TableId) -> Result<bool, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(value)?;
+        self.validate(Value::Table(env))?;
+        let env_local = env.0.to_local();
+        match value {
+            Value::Function(id) => Ok(self.set_function_env(id.0.to_local(), env_local)),
+            Value::Userdata(id) => {
+                self.heap.set_userdata_env(id.0.to_local(), env_local);
+                Ok(true)
+            }
+            Value::Thread(_) => {
+                self.heap.barrier(SlotVal::Table(env_local));
+                self.globals = env_local;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    // --- closures, upvalues, debug introspection -------------------------------------------------------------
+
+    /// Creates a host function closure with GC-traced `upvalues`.
+    pub fn function_with_upvalues(
+        &mut self,
+        name: &'static str,
+        f: HostFunction,
+        upvalues: &[Value],
+    ) -> Result<Value, LuaError> {
+        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+        let mut slots = Vec::with_capacity(upvalues.len());
+        for &v in upvalues {
+            self.validate(v)?;
+            slots.push(SlotVal::from_validated(v));
+        }
+        let function = Function::Native {
+            function: NativeFn::Host(f),
+            upvalues: slots.into_boxed_slice(),
+            name,
+        };
+        let id = self.heap.new_function(function)?;
+        Ok(self.to_value(SlotVal::Function(id)))
+    }
+
+    /// Whether `value` is a live native (host or builtin) function.
+    #[must_use]
+    pub fn is_native_function(&self, value: Value) -> bool {
+        if self.retired {
+            return false;
+        }
+        matches!(
+            value,
+            Value::Function(id)
+                if matches!(
+                    self.heap.functions.try_get(id.0, self.heap.phase),
+                    Some(Function::Native { .. })
+                )
+        )
+    }
+
+    /// Whether a function handle is still live on the heap.
+    #[must_use]
+    pub fn is_function_live(&self, id: FuncId) -> bool {
+        !self.retired && self.heap.functions.try_get(id.0, self.heap.phase).is_some()
+    }
+
+    /// The currently running native function's handle, given its live `Args`.
+    #[must_use]
+    pub fn active_function(&self, args: Args) -> Option<FuncId> {
+        if !self.args_are_live(args) || args.base == 0 {
+            return None;
+        }
+        match self.stack.get(args.base - 1).copied() {
+            Some(SlotVal::Function(id)) => Some(FuncId(id.with_owner(self.owner))),
+            _ => None,
+        }
+    }
+
+    /// Number of upvalues attached to a live Lua or native function.
+    #[must_use]
+    pub fn num_upvalues(&self, func: Value) -> usize {
+        if self.retired {
+            return 0;
+        }
+        let Value::Function(id) = func else {
+            return 0;
+        };
+        match self.heap.functions.try_get(id.0, self.heap.phase) {
+            Some(Function::Lua { upvalues, .. }) => upvalues.len(),
+            Some(Function::Native { upvalues, .. }) => upvalues.len(),
+            None => 0,
+        }
+    }
+
+    /// Reads 0-based upvalue `index` of a Lua or native function, returning `(name, value)`.
+    #[must_use]
+    pub fn get_upvalue(&self, func: Value, index: usize) -> Option<(String, Value)> {
+        if self.retired {
+            return None;
+        }
+        let Value::Function(id) = func else {
+            return None;
+        };
+        match self.heap.functions.try_get(id.0, self.heap.phase)? {
+            Function::Lua {
+                proto, upvalues, ..
+            } => {
+                let cell = *upvalues.get(index)?;
+                let val = *self.heap.cells.get(cell);
+                let name = proto
+                    .upvalue_names
+                    .get(index)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                Some((name, self.to_value(val)))
+            }
+            Function::Native { upvalues, .. } => {
+                let val = *upvalues.get(index)?;
+                Some((String::new(), self.to_value(val)))
+            }
+        }
+    }
+
+    /// Writes 0-based upvalue `index` of a Lua or native function behind the GC write barrier,
+    /// returning its name if the index was in range.
+    pub fn set_upvalue(
+        &mut self,
+        func: Value,
+        index: usize,
+        value: Value,
+    ) -> Result<Option<String>, LuaError> {
+        self.validate(func)?;
+        self.validate(value)?;
+        let Value::Function(id) = func else {
+            return Ok(None);
+        };
+        let local = id.0.to_local();
+        let slot = SlotVal::from_validated(value);
+        match self.heap.functions.get(local) {
+            Function::Lua {
+                proto, upvalues, ..
+            } => {
+                let Some(&cell) = upvalues.get(index) else {
+                    return Ok(None);
+                };
+                let name = proto
+                    .upvalue_names
+                    .get(index)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                self.heap.set_cell(cell, slot);
+                Ok(Some(name))
+            }
+            Function::Native { .. } => {
+                if self.heap.set_native_upvalue(local, index, slot) {
+                    Ok(Some(String::new()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Source location prefix (`"chunk:line: "`) at call-stack `level` above the running native, as `luaL_where`.
+    #[must_use]
+    pub fn where_prefix(&self, level: i64) -> Vec<u8> {
+        self.native_where(level)
+    }
+
+    /// Number of active Lua call frames on the current thread.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Debug metadata for the Lua frame at 0-based `level` from the top (`0` is the innermost Lua frame).
+    #[must_use]
+    pub fn debug_info_at(&self, level: usize) -> Option<DebugInfo> {
+        if self.retired {
+            return None;
+        }
+        let frame = self.frames.iter().rev().nth(level)?;
+        let proto = self.frame_proto(frame.function);
+        let line = proto
+            .lines
+            .get(frame.pc.saturating_sub(1))
+            .copied()
+            .map_or(-1, |l| l as i32);
+        let source = String::from_utf8_lossy(self.heap.string(proto.source)).into_owned();
+        let short_src = proto.chunk.to_string();
+        let what = if proto.line == 0 { "main" } else { "Lua" };
+        let nups = match self.heap.functions.get(frame.function) {
+            Function::Lua { upvalues, .. } => upvalues.len(),
+            Function::Native { upvalues, .. } => upvalues.len(),
+        };
+        Some(DebugInfo {
+            what,
+            source,
+            short_src,
+            linedefined: proto.line as i32,
+            currentline: line,
+            nups,
+            func: Some(self.to_value(SlotVal::Function(frame.function))),
+        })
+    }
+
+    /// Debug metadata for a function value.
+    #[must_use]
+    pub fn debug_info_of(&self, func: Value) -> Option<DebugInfo> {
+        if self.retired {
+            return None;
+        }
+        let Value::Function(id) = func else {
+            return None;
+        };
+        match self.heap.functions.try_get(id.0, self.heap.phase)? {
+            Function::Lua {
+                proto, upvalues, ..
+            } => {
+                let source = String::from_utf8_lossy(self.heap.string(proto.source)).into_owned();
+                Some(DebugInfo {
+                    what: if proto.line == 0 { "main" } else { "Lua" },
+                    source,
+                    short_src: proto.chunk.to_string(),
+                    linedefined: proto.line as i32,
+                    currentline: -1,
+                    nups: upvalues.len(),
+                    func: Some(func),
+                })
+            }
+            Function::Native { upvalues, .. } => Some(DebugInfo {
+                what: "C",
+                source: "=[C]".to_owned(),
+                short_src: "[C]".to_owned(),
+                linedefined: -1,
+                currentline: -1,
+                nups: upvalues.len(),
+                func: Some(func),
+            }),
+        }
+    }
+
+    // --- loading, protected calls, coroutines, GC ------------------------------------------------------------
+
+    /// Compiles source text using Lua 5.1 chunk-name conventions (`@file`, `=name`, or string).
+    /// Returns `Ok(Ok(func))` on success, `Ok(Err(syntax_message))` on syntax/bytecode error, or `Err(LuaError::Limit)`.
+    pub fn load_chunk(
+        &mut self,
+        chunk_name: &str,
+        source: &[u8],
+    ) -> Result<Result<Value, String>, LuaError> {
+        self.check_active()?;
+        let (saved_scripts, saved_modules) = (self.scripts_loaded, self.modules_loaded);
+        let attempt = |vm: &mut Vm| {
+            let chunk = crate::stdlib::chunk_id(chunk_name.as_bytes());
+            let name = vm.heap.intern(chunk_name.as_bytes())?;
+            crate::stdlib::compile_source(vm, source, name, &chunk, 0)
+        };
+        let compiled = match attempt(self) {
+            Err(LuaError::Limit(Limit::Memory)) if self.host_depth == 0 => {
+                self.scripts_loaded = saved_scripts;
+                self.modules_loaded = saved_modules;
+                self.unwind_scope(Vm::collect)?;
+                attempt(self)?
+            }
+            other => other?,
+        };
+        Ok(compiled
+            .map(|slot| self.to_value(slot))
+            .map_err(|(_, message)| message))
+    }
+
+    /// Protected call with optional error handler `handler` (`Value::Nil` for none), usable from host callbacks.
+    /// Restores the VM stack on return so repeated calls inside a callback do not grow the VM stack.
+    pub fn pcall_with_handler(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        handler: Value,
+    ) -> Result<PcallOutcome, LuaError> {
+        self.charge_fuel(0)?;
+        self.validate(handler)?;
+        let handler_slot = SlotVal::from_validated(handler);
+        self.unwind_scope(|vm| {
+            let slot = vm.stack.len();
+            let top = vm.top;
+            let outcome = vm.protect_with_checked(handler_slot, |vm| {
+                let count = vm.invoke_host_args(slot, function, args)?;
+                if vm.heap.memory > vm.heap.cap {
+                    vm.gc_point()?;
+                }
+                let owner = vm.owner;
+                let results: Vec<Value> = vm.stack[slot..slot + count]
+                    .iter()
+                    .map(|&v| v.to_value(owner))
+                    .collect();
+                vm.stack.truncate(slot);
+                Ok(results)
+            });
+            vm.top = top;
+            let outcome = outcome?;
+            let owner = vm.owner;
+            Ok(match outcome {
+                Ok(results) => PcallOutcome::Ok(results),
+                Err((val, false)) => PcallOutcome::Err(val.to_value(owner)),
+                Err((val, true)) => PcallOutcome::HandlerErr(val.to_value(owner)),
+            })
+        })
+    }
+
+    /// Creates a fresh coroutine with an empty stack (for `lua_newthread`).
+    pub fn new_empty_thread(&mut self) -> Result<ThreadId, LuaError> {
+        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+        let id = self.new_empty_thread_local()?;
+        Ok(ThreadId(id.with_owner(self.owner)))
+    }
+
+    /// The main thread handle.
+    #[must_use]
+    pub fn main_thread(&self) -> ThreadId {
+        ThreadId(self.main.with_owner(self.owner))
+    }
+
+    /// The currently executing thread handle.
+    #[must_use]
+    pub fn current_thread(&self) -> ThreadId {
+        ThreadId(self.current.with_owner(self.owner))
+    }
+
+    /// Whether a thread handle is still live on the heap.
+    #[must_use]
+    pub fn is_thread_live(&self, id: ThreadId) -> bool {
+        !self.retired && self.threads.try_get(id.0, self.heap.phase).is_some()
+    }
+
+    /// Current status of a live coroutine thread.
+    #[must_use]
+    pub fn thread_status(&self, id: ThreadId) -> Option<ThreadStatusKind> {
+        if self.retired {
+            return None;
+        }
+        let thread = self.threads.try_get(id.0, self.heap.phase)?;
+        Some(match thread.status {
+            ThreadStatus::Fresh => ThreadStatusKind::Fresh,
+            ThreadStatus::Suspended => ThreadStatusKind::Suspended,
+            ThreadStatus::Running => ThreadStatusKind::Running,
+            ThreadStatus::Normal => ThreadStatusKind::Normal,
+            ThreadStatus::Dead => ThreadStatusKind::Dead,
+        })
+    }
+
+    /// Whether the currently executing host callback can legally yield.
+    #[must_use]
+    pub fn is_yieldable(&self) -> bool {
+        !self.retired
+            && self.current != self.main
+            && self.native_depth == self.threads.get(self.current).depth + 1
+    }
+
+    /// Marks the active coroutine as yielding with `values` and pushes them as native results.
+    pub fn yield_results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
+        if self.current == self.main {
+            return Err(self.error("attempt to yield from outside a coroutine"));
+        }
+        let depth = self.threads.get(self.current).depth;
+        if self.native_depth != depth + 1 {
+            return Err(self.error("attempt to yield across a C-call boundary"));
+        }
+        let count = self.results(values)?;
+        self.yielding = true;
+        Ok(count)
+    }
+
+    /// Resumes coroutine `thread` (supplying `func` when `Fresh` and stack-empty) with `args`.
+    pub fn resume_thread(
+        &mut self,
+        thread: ThreadId,
+        func: Option<Value>,
+        args: &[Value],
+    ) -> Result<ResumeOutcome, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(Value::Thread(thread))?;
+        let func_slot = match func {
+            Some(f) => {
+                self.validate(f)?;
+                Some(SlotVal::from_validated(f))
+            }
+            None => None,
+        };
+        let mut arg_slots = Vec::with_capacity(args.len());
+        for &a in args {
+            self.validate(a)?;
+            arg_slots.push(SlotVal::from_validated(a));
+        }
+        self.unwind_scope(|vm| vm.resume_host(thread.0.to_local(), func_slot, arg_slots))
+    }
+
+    /// Runs a full garbage collection cycle.
+    pub fn gc_collect(&mut self) -> Result<(), LuaError> {
+        self.unwind_scope(|vm| vm.collect())
+    }
+
+    /// Advances incremental garbage collection by `budget` units; returns `true` when a cycle finishes.
+    pub fn gc_step(&mut self, budget: usize) -> Result<bool, LuaError> {
+        self.unwind_scope(|vm| {
+            if vm.heap.phase == Phase::Idle {
+                vm.gc_start()?;
+            }
+            vm.gc_advance(budget.max(1))?;
+            Ok(vm.heap.phase == Phase::Idle)
+        })
     }
 }

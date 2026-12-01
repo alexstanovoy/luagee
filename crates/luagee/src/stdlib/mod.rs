@@ -16,7 +16,40 @@ use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
 use crate::vm::{Args, LuaError, Vm};
 
+pub(crate) use base::chunk_id;
 pub(crate) use base::compile as compile_source;
+
+pub(crate) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    base::open_base_only(vm)
+}
+
+pub(crate) fn open_package(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    base::open_package_only(vm)
+}
+
+pub(crate) fn open_table(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    table::open(vm)
+}
+
+pub(crate) fn open_string(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    string::open(vm)
+}
+
+pub(crate) fn open_math(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    math::open(vm)
+}
+
+pub(crate) fn open_debug(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    debug::open(vm)
+}
+
+pub(crate) fn open_bit(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    bit::open(vm)
+}
+
+pub(crate) fn open_coroutine(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    coroutine::open(vm)
+}
 
 pub(crate) type Native = fn(&mut Vm, Args) -> Result<usize, LuaError>;
 

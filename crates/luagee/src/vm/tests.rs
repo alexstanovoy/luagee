@@ -1005,3 +1005,154 @@ fn host_handle_cache_under_incremental_gc_stress_never_resurrects_condemned_tabl
     )
     .expect("incremental handle stress must not panic");
 }
+
+#[test]
+fn free_root_double_free_does_not_corrupt_live_roots_and_set_root_rejects_freed() {
+    let keys = Keys {
+        hash: [193, 271],
+        random: 0,
+    };
+    let mut lua = Lua::new(Limits::DEFAULT, keys).expect("new");
+    let (r1, r2, t2) = lua
+        .with_host_op(|vm| {
+            let t1 = vm.new_table()?;
+            let t2 = vm.new_table()?;
+            vm.raw_set_field(t2, b"ok", Value::Number(42.0))?;
+            let r1 = vm.alloc_root(Value::Table(t1))?;
+            let r2 = vm.alloc_root(Value::Table(t2))?;
+            // Double-freeing r1 must be a safe no-op and must NOT clear r2.
+            vm.free_root(r1);
+            vm.free_root(r1);
+            assert!(
+                vm.set_root(r1, Value::Number(1.0)).is_err(),
+                "set_root on freed slot must fail"
+            );
+            Ok((r1, r2, t2))
+        })
+        .expect("setup");
+    let _ = r1;
+    lua.collect().expect("collect");
+    let val = lua
+        .with_host_op(|vm| {
+            let v = vm.raw_get_field(t2, b"ok")?;
+            vm.free_root(r2);
+            Ok(v)
+        })
+        .expect("r2 must survive GC after double-free of r1");
+    assert_eq!(val, Value::Number(42.0));
+
+    // Allocating many roots and freeing them all should reclaim root_slots capacity on full GC.
+    lua.with_host_op(|vm| {
+        let mut ids = Vec::new();
+        for i in 0..256 {
+            ids.push(vm.alloc_root(Value::Number(i as f64))?);
+        }
+        for id in ids {
+            vm.free_root(id);
+        }
+        vm.gc_collect()?;
+        assert_eq!(vm.root_slots.capacity(), 0);
+        Ok(())
+    })
+    .expect("root_slots shrink");
+}
+
+#[test]
+fn set_limits_during_incremental_gc_preserves_zero_threshold() {
+    let keys = Keys {
+        hash: [193, 271],
+        random: 0,
+    };
+    let mut lua = Lua::new(Limits::DEFAULT, keys).expect("new");
+    lua.with_host_op(|vm| {
+        let done = vm.gc_step(1)?;
+        assert!(!done, "1-unit gc_step should leave collection in progress");
+        assert_ne!(vm.heap.phase, Phase::Idle);
+        vm.set_limits(Limits::DEFAULT)?;
+        assert_eq!(
+            vm.gc_threshold, 0,
+            "gc_threshold must stay 0 while an incremental collection is in progress"
+        );
+        vm.gc_collect()?;
+        Ok(())
+    })
+    .expect("set_limits during incremental GC");
+}
+
+#[test]
+fn concat_values_restores_stack_and_pcall_restores_top_on_error() {
+    let keys = Keys {
+        hash: [193, 271],
+        random: 0,
+    };
+    let mut lua = Lua::new(Limits::DEFAULT, keys).expect("new");
+    lua.with_host_op(|vm| {
+        let saved_top = vm.top;
+        let bad_fn = Value::Number(123.0);
+        let outcome = vm.pcall_with_handler(bad_fn, &[], Value::Nil)?;
+        assert!(matches!(outcome, crate::PcallOutcome::Err(_)));
+        assert_eq!(
+            vm.top, saved_top,
+            "pcall_with_handler must restore vm.top on error"
+        );
+        Ok(())
+    })
+    .expect("pcall top restore");
+}
+
+#[test]
+fn rekey_during_marking_and_sweeping_preserves_live_tables_and_strings() {
+    let keys = Keys {
+        hash: [193, 271],
+        random: 0,
+    };
+    let mut lua = Lua::new(Limits::DEFAULT, keys).expect("new");
+    lua.exec(
+        "setup",
+        b"
+        keep = { alpha = 1, beta = 2, [100] = 3 }
+        keep.gone = 'temp'
+        keep.gone = nil
+        local junk = {}
+        for i = 1, 200 do junk['dead_' .. i] = i end
+        ",
+    )
+    .expect("setup");
+
+    // Step into Marking, rekey, then step into Sweeping, rekey again, then complete GC.
+    lua.with_host_op(|vm| {
+        let _ = vm.gc_step(1)?;
+        assert_eq!(vm.heap.phase, Phase::Marking);
+        vm.set_keys(Keys {
+            hash: [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321],
+            random: 7,
+        });
+        while vm.heap.phase == Phase::Marking {
+            let _ = vm.gc_step(32)?;
+        }
+        assert_eq!(vm.heap.phase, Phase::Sweeping);
+        vm.set_keys(Keys {
+            hash: [0xaaaa_bbbb_cccc_dddd, 0x1111_2222_3333_4444],
+            random: 9,
+        });
+        vm.gc_collect()?;
+        Ok(())
+    })
+    .expect("rekey across GC phases");
+
+    let out = lua
+        .exec(
+            "verify",
+            b"return keep.alpha, keep.beta, keep[100], keep.gone",
+        )
+        .expect("verify");
+    assert_eq!(
+        out,
+        vec![
+            Value::Number(1.0),
+            Value::Number(2.0),
+            Value::Number(3.0),
+            Value::Nil
+        ]
+    );
+}

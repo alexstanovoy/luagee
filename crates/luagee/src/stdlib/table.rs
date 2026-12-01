@@ -4,7 +4,7 @@
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let library = vm.library(
         "table",
         &[
@@ -21,26 +21,24 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     )?;
     // LuaJIT 2.1's extension modules: `require "table.new"` and `require "table.clear"` give the function and put it
     // in `table`, through package.preload as in LuaJIT.
-    let SlotVal::Table(package) = vm.get_field(vm.loaded, "package")? else {
-        unreachable!("the base library opens package first")
-    };
-    let SlotVal::Table(preload) = vm.get_field(package, "preload")? else {
-        unreachable!("package has its preload table")
-    };
-    for (module, name, f) in [
-        ("table.new", "new", new as super::Native),
-        ("table.clear", "clear", clear),
-    ] {
-        let function = vm.native(name, f, Vec::new())?;
-        let field = vm.new_string_slot(name.as_bytes())?;
-        let loader = vm.native(
-            module,
-            extension,
-            vec![SlotVal::Table(library), field, function],
-        )?;
-        vm.set_field(preload, module, loader)?;
+    if let SlotVal::Table(package) = vm.get_field(vm.loaded, "package")? {
+        if let SlotVal::Table(preload) = vm.get_field(package, "preload")? {
+            for (module, name, f) in [
+                ("table.new", "new", new as super::Native),
+                ("table.clear", "clear", clear),
+            ] {
+                let function = vm.native(name, f, Vec::new())?;
+                let field = vm.new_string_slot(name.as_bytes())?;
+                let loader = vm.native(
+                    module,
+                    extension,
+                    vec![SlotVal::Table(library), field, function],
+                )?;
+                vm.set_field(preload, module, loader)?;
+            }
+        }
     }
-    Ok(())
+    Ok(library)
 }
 
 /// The loader of an extension module: puts its function in `table` and returns it.

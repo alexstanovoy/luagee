@@ -2,12 +2,11 @@
 //! Nothing that reads or changes another function's locals, upvalues, hooks or metatables.
 
 use crate::heap::Function;
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
-    vm.library("debug", &[("getinfo", getinfo), ("traceback", traceback)])?;
-    Ok(())
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    vm.library("debug", &[("getinfo", getinfo), ("traceback", traceback)])
 }
 
 fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

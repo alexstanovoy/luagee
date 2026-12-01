@@ -336,7 +336,7 @@ impl Vm {
 
     /// Concatenates the stack's `first..=last`, right to left as Lua does. When an operand cannot be concatenated,
     /// `culprit` gets its slot, for the message to name it.
-    fn concat(
+    pub(crate) fn concat(
         &mut self,
         first: usize,
         last: usize,

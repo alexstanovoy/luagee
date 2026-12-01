@@ -117,14 +117,19 @@ impl Vm {
     pub(crate) fn collect(&mut self) -> Result<(), LuaError> {
         self.gc_requested = false;
         self.gc_shrink = true;
-        self.gc_complete()?;
+        // If an interrupted cycle ends over the cap because it had marked objects that are now unreachable
+        // (e.g. after an aborted OOM call), still run the fresh collection before reporting Limit::Memory.
+        match self.gc_complete() {
+            Ok(()) | Err(LuaError::Limit(Limit::Memory)) => {}
+            Err(other) => return Err(other),
+        }
         self.gc_shrink = true;
         self.gc_start()?;
         self.gc_complete()
     }
 
     /// Runs the collection under way to its end.
-    fn gc_complete(&mut self) -> Result<(), LuaError> {
+    pub(crate) fn gc_complete(&mut self) -> Result<(), LuaError> {
         // Each advance with no bound ends its phase (or runs out of fuel): marking, then sweeping.
         for _ in 0..2 {
             if self.heap.phase == Phase::Idle {
@@ -141,7 +146,7 @@ impl Vm {
     }
 
     /// Up to `budget` work of the collection under way: gray values traced, or slots swept.
-    pub(super) fn gc_advance(&mut self, budget: usize) -> Result<(), LuaError> {
+    pub(crate) fn gc_advance(&mut self, budget: usize) -> Result<(), LuaError> {
         match self.heap.phase {
             Phase::Idle => Ok(()),
             Phase::Marking => {
@@ -170,6 +175,7 @@ impl Vm {
         let roots = self.stack.len()
             + self.pinned.len()
             + self.temp_roots.len()
+            + self.root_slots.len()
             + 2 * self.frames.len()
             + fixed.len()
             + registry.len();
@@ -180,6 +186,10 @@ impl Vm {
         gray.extend(self.stack.iter().filter(objects));
         gray.extend(self.pinned.iter().filter(objects));
         gray.extend(self.temp_roots.iter().filter(objects));
+        gray.extend(self.root_slots.iter().filter_map(|slot| match *slot {
+            super::RootSlot::Occupied(v) if v.is_gc_object() => Some(v),
+            _ => None,
+        }));
         Self::push_frames(&self.frames, gray);
         gray.extend(registry.into_iter().flatten());
         gray.extend(fixed);
@@ -197,7 +207,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn gc_start(&mut self) -> Result<(), LuaError> {
+    pub(crate) fn gc_start(&mut self) -> Result<(), LuaError> {
         assert_eq!(self.heap.phase, Phase::Idle, "one collection at a time");
         self.gc_epoch += 1;
         self.gc_protos = 0;
@@ -498,10 +508,14 @@ impl Vm {
             SweepArena::Userdata => heap.userdata.end_sweep(crate::heap::USERDATA_SIZE),
             // Each thread's stack and frames (including the running thread's) were counted when its slot was swept.
             SweepArena::Threads => {
+                if self.gc_shrink && self.root_live == 0 && self.root_slots.capacity() > 0 {
+                    self.root_slots = Vec::new();
+                }
                 self.threads.end_sweep(THREAD_BYTES)
                     + self.heap.gray.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
+                    + self.root_slots.capacity() * super::ROOT_SLOT_BYTES
             }
             SweepArena::Done => unreachable!("checked above"),
         };
@@ -586,8 +600,12 @@ impl Vm {
                 if !heap.userdata.mark(u) {
                     return 0;
                 }
-                if let Some(mt) = heap.userdata.get(u).metatable {
+                let ud = heap.userdata.get(u);
+                if let Some(mt) = ud.metatable {
                     heap.gray.push(SlotVal::Table(mt));
+                }
+                if let Some(env) = ud.env {
+                    heap.gray.push(SlotVal::Table(env));
                 }
                 1
             }

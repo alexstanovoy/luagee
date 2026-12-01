@@ -25,6 +25,53 @@ impl Vm {
         Ok(id)
     }
 
+    /// Creates a fresh coroutine with an empty stack (for C-API `lua_newthread` where the function is supplied at first resume).
+    pub(crate) fn new_empty_thread_local(&mut self) -> Result<LocalHandle, LuaError> {
+        let ceiling = self.heap.ceiling();
+        alloc_in_arena(
+            &mut self.threads,
+            &mut self.heap.memory,
+            ceiling,
+            &mut self.heap.fuel,
+            (self.heap.phase, &mut self.heap.swept_delta),
+            (THREAD_BYTES, THREAD_BYTES, THREAD_BYTES),
+            ThreadState::new,
+        )
+    }
+
+    /// Resumes `co` from host code, optionally seeding its entry function when `Fresh` and stack-empty,
+    /// distinguishing yielded vs returned vs error outcomes.
+    pub(crate) fn resume_host(
+        &mut self,
+        co: LocalHandle,
+        func: Option<SlotVal>,
+        args: Vec<SlotVal>,
+    ) -> Result<super::ResumeOutcome, LuaError> {
+        let status = self.threads.get(co).status;
+        if status == ThreadStatus::Fresh && self.threads.get(co).stack.is_empty() {
+            let Some(f) = func else {
+                let msg = self.new_string_slot(b"cannot resume empty coroutine")?;
+                return Ok(super::ResumeOutcome::Error(self.to_value(msg)));
+            };
+            self.heap.barrier(f);
+            self.threads.get_mut(co).stack.push(f);
+        }
+        let outcome = self.resume(co, args)?;
+        let owner = self.owner;
+        let final_status = self.threads.get(co).status;
+        Ok(match outcome {
+            Ok(values) => {
+                let values = values.into_iter().map(|v| v.to_value(owner)).collect();
+                if final_status == ThreadStatus::Suspended {
+                    super::ResumeOutcome::Yielded(values)
+                } else {
+                    super::ResumeOutcome::Returned(values)
+                }
+            }
+            Err(err) => super::ResumeOutcome::Error(err.to_value(owner)),
+        })
+    }
+
     /// Makes `to` the running thread, storing the current one's stack.
     fn switch(&mut self, to: LocalHandle) {
         let from = self.current;

@@ -371,16 +371,26 @@ impl Vm {
     /// handler runs where the error happened, the failed call's frames still there (so `debug.traceback` shows them),
     /// as in LuaJIT; an error in the handler is "error in error handling".
     pub(crate) fn handle(&mut self, handler: SlotVal, error: SlotVal) -> Result<SlotVal, LuaError> {
+        self.handle_checked(handler, error).map(|(value, _)| value)
+    }
+
+    /// As [`handle`](Self::handle), also reporting whether the handler itself failed (`LUA_ERRERR`).
+    pub(crate) fn handle_checked(
+        &mut self,
+        handler: SlotVal,
+        error: SlotVal,
+    ) -> Result<(SlotVal, bool), LuaError> {
         if self.retired {
             return Err(self.error(crate::error::RETIRED_MESSAGE));
         }
         if handler.is_nil() {
-            return Ok(error);
+            return Ok((error, false));
         }
         match self.protect(|vm| vm.call_meta(handler, &[error])) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(_)) => Ok(SlotVal::String(
-                self.heap.intern(b"error in error handling")?,
+            Ok(Ok(value)) => Ok((value, false)),
+            Ok(Err(_)) => Ok((
+                SlotVal::String(self.heap.intern(b"error in error handling")?),
+                true,
             )),
             Err(limit) => Err(limit),
         }
@@ -401,6 +411,16 @@ impl Vm {
         handler: SlotVal,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<Result<T, SlotVal>, LuaError> {
+        self.protect_with_checked(handler, f)
+            .map(|r| r.map_err(|(value, _)| value))
+    }
+
+    /// As [`protect_with`](Self::protect_with), also reporting whether the error handler itself raised an error.
+    pub(crate) fn protect_with_checked<T>(
+        &mut self,
+        handler: SlotVal,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<Result<T, (SlotVal, bool)>, LuaError> {
         let depth = self.frames.len();
         let native_depth = self.native_depth;
         let stack = self.stack.len();
@@ -414,7 +434,7 @@ impl Vm {
         match result {
             Ok(value) => Ok(Ok(value)),
             Err(LuaError::Runtime(thrown)) => {
-                let value = vm.handle(handler, SlotVal::from_validated(thrown.value));
+                let value = vm.handle_checked(handler, SlotVal::from_validated(thrown.value));
                 vm.frames.truncate(depth);
                 vm.native_depth = native_depth;
                 vm.stack.truncate(stack);

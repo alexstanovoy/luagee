@@ -5,10 +5,10 @@ use super::base::MAX_RESULTS;
 use super::pattern::{Capture, Matcher, is_plain};
 use crate::heap::Function;
 use crate::number;
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let string = vm.library(
         "string",
         &[
@@ -34,7 +34,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         SlotVal::Table(string),
     )?;
     vm.string_meta = Some(meta);
-    Ok(())
+    Ok(string)
 }
 
 /// Lua 5.1's relative string positions: negative counts from the end.

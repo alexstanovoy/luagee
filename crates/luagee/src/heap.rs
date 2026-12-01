@@ -496,6 +496,15 @@ impl<T> Arena<T> {
         self.swept = usize::MAX;
         (self.slots.capacity() - self.objects) * empty_slot + self.free.capacity() * 4
     }
+
+    /// Visits every occupied slot with its arena index (used when re-keying hashes).
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(u32, &mut T)) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(object) = slot.object.as_mut() {
+                f(i as u32, object);
+            }
+        }
+    }
 }
 
 fn compact_capacity(len: usize) -> usize {
@@ -567,6 +576,7 @@ pub(crate) struct Userdata {
     pub(crate) bytes: usize,
     pub(crate) data: Box<dyn Any>,
     pub(crate) metatable: Option<LocalHandle>,
+    pub(crate) env: Option<LocalHandle>,
 }
 
 impl std::fmt::Debug for Userdata {
@@ -1046,6 +1056,81 @@ impl Heap {
         self.tables.get_mut(id).metatable = metatable;
     }
 
+    /// Sets a userdata's metatable (behind the barrier).
+    pub(crate) fn set_userdata_metatable(
+        &mut self,
+        id: LocalHandle,
+        metatable: Option<LocalHandle>,
+    ) {
+        if let Some(mt) = metatable {
+            self.barrier(SlotVal::Table(mt));
+        }
+        self.userdata.get_mut(id).metatable = metatable;
+    }
+
+    /// Sets a userdata's environment table (behind the barrier).
+    pub(crate) fn set_userdata_env(&mut self, id: LocalHandle, env: LocalHandle) {
+        self.barrier(SlotVal::Table(env));
+        self.userdata.get_mut(id).env = Some(env);
+    }
+
+    /// Sets a native function's upvalue at `index` (behind the barrier); false if out of bounds or not native.
+    pub(crate) fn set_native_upvalue(
+        &mut self,
+        id: LocalHandle,
+        index: usize,
+        value: SlotVal,
+    ) -> bool {
+        self.barrier(value);
+        match self.functions.get_mut(id) {
+            Function::Native { upvalues, .. } => {
+                if let Some(slot) = upvalues.get_mut(index) {
+                    *slot = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            Function::Lua { .. } => false,
+        }
+    }
+
+    /// Replaces the SipHash key and rehashes all live strings and tables in place (zero allocation).
+    pub(crate) fn rekey(&mut self, hash_key: [u64; 2]) {
+        self.hasher = KeyHasher::new(hash_key);
+        let hasher = self.hasher;
+        let intern = &mut self.intern;
+        intern.fill(0);
+        let mask = intern.len() - 1;
+        self.strings.for_each_mut(|index, s| {
+            let hash = hasher.bytes(&s.bytes);
+            s.hash = hash;
+            let mut slot = home(hash) & mask;
+            while intern[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            intern[slot] = ((hash & 0xffff_ffff) << 32) | u64::from(index + 1);
+        });
+        let strings = &self.strings;
+        self.tables.for_each_mut(|_, table| {
+            table.rehash_in_place(|key| match key {
+                SlotVal::String(s) => strings
+                    .slots
+                    .get(s.index() as usize)
+                    .filter(|slot| slot.generation == s.generation())
+                    .and_then(|slot| slot.object.as_ref())
+                    .map_or(0, |st| st.hash),
+                SlotVal::Number(n) => hasher.number(n),
+                SlotVal::Boolean(b) => hasher.word(2, u64::from(b)),
+                SlotVal::Table(t) => hasher.word(3, u64::from(t.index())),
+                SlotVal::Function(f) => hasher.word(4, u64::from(f.index())),
+                SlotVal::Userdata(u) => hasher.word(5, u64::from(u.index())),
+                SlotVal::Thread(t) => hasher.word(6, u64::from(t.index())),
+                SlotVal::Nil | SlotVal::Cell(_) => 0,
+            });
+        });
+    }
+
     /// Sets a cell's value (behind the barrier).
     #[inline]
     pub(crate) fn set_cell(&mut self, cell: LocalHandle, value: SlotVal) {
@@ -1177,6 +1262,7 @@ impl Heap {
             || Userdata {
                 data,
                 metatable,
+                env: None,
                 bytes,
             },
         )?;

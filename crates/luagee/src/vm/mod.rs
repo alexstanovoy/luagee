@@ -35,7 +35,19 @@ const TRACEBACK_FRAMES: usize = 16;
 const FRAME_BYTES: usize = 112;
 /// The bytes a coroutine is counted as, beyond its stack.
 pub(crate) const THREAD_BYTES: usize = 256;
+/// Counted size of one host root slab slot (`RootSlot`).
+pub(crate) const ROOT_SLOT_BYTES: usize = 24;
 const _: () = assert!(std::mem::size_of::<Frame>() <= FRAME_BYTES);
+
+/// Entry in [`Vm::root_slots`]: either an occupied GC root or an intrusive free-list link.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RootSlot {
+    Free(Option<u32>),
+    Occupied(SlotVal),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RootSlot>() <= ROOT_SLOT_BYTES);
 
 /// The fuel an allocation costs beyond its instruction (a string, table or closure: made, counted, collected later).
 pub(crate) const ALLOCATION_FUEL: u64 = 4;
@@ -141,6 +153,62 @@ pub(crate) enum ThreadStatus {
     Running,
     Normal,
     Dead,
+}
+
+/// Public coroutine status reported to host embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadStatusKind {
+    /// Created and not yet resumed.
+    Fresh,
+    /// Suspended via `yield`.
+    Suspended,
+    /// Currently running.
+    Running,
+    /// Waiting on a nested resumed coroutine.
+    Normal,
+    /// Finished returning or terminated by an error.
+    Dead,
+}
+
+/// Outcome of a protected call with an optional error handler.
+#[derive(Clone, Debug)]
+pub enum PcallOutcome {
+    /// Completed normally with these results.
+    Ok(Vec<Value>),
+    /// Raised a Lua runtime error; holds the error value (after any handler).
+    Err(Value),
+    /// The error handler itself raised an error (`"error in error handling"`).
+    HandlerErr(Value),
+}
+
+/// Outcome of resuming a coroutine from host code.
+#[derive(Clone, Debug)]
+pub enum ResumeOutcome {
+    /// The coroutine yielded these values.
+    Yielded(Vec<Value>),
+    /// The coroutine finished and returned these values.
+    Returned(Vec<Value>),
+    /// The coroutine failed with this Lua runtime error value.
+    Error(Value),
+}
+
+/// Debug activation / function metadata returned to host embeddings.
+#[derive(Clone, Debug)]
+pub struct DebugInfo {
+    /// `"Lua"`, `"C"`, or `"main"`.
+    pub what: &'static str,
+    /// Raw source name (`@file`, `=name`, or `=[C]`).
+    pub source: String,
+    /// Shortened chunk name (up to 60 bytes).
+    pub short_src: String,
+    /// Line where function is defined (`0` for main chunk, `-1` for C).
+    pub linedefined: i32,
+    /// Current executing line (`-1` if unavailable).
+    pub currentline: i32,
+    /// Number of upvalues.
+    pub nups: usize,
+    /// Function value if available.
+    pub func: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -348,6 +416,12 @@ pub struct Vm {
     pub(crate) pinned: Vec<SlotVal>,
     /// Temporary GC roots held across re-entrant native calls via [`RootGuard`].
     pub(crate) temp_roots: Vec<SlotVal>,
+    /// O(1) indexed host root slab with intrusive free list (empty unless host allocates root slots).
+    pub(crate) root_slots: Vec<RootSlot>,
+    /// Head of intrusive free list in `root_slots`.
+    pub(crate) root_free_head: Option<u32>,
+    /// Number of currently occupied slots in `root_slots`.
+    pub(crate) root_live: usize,
     pub(crate) limits: Limits,
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
@@ -645,6 +719,9 @@ impl Vm {
             names,
             pinned: Vec::new(),
             temp_roots: Vec::new(),
+            root_slots: Vec::new(),
+            root_free_head: None,
+            root_live: 0,
             limits,
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,

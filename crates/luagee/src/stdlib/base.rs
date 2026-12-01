@@ -59,6 +59,63 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     Ok(())
 }
 
+/// Opens the base globals (without `package`, `module`, `require`) for selective C-API loading.
+pub(super) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    let globals = vm.globals;
+    for (name, f) in [
+        ("assert", assert as super::Native),
+        ("collectgarbage", collectgarbage),
+        ("dofile", dofile),
+        ("error", error),
+        ("gcinfo", gcinfo),
+        ("getfenv", getfenv),
+        ("getmetatable", getmetatable),
+        ("load", load),
+        ("loadstring", load),
+        ("next", next),
+        ("pairs", pairs),
+        ("pcall", pcall),
+        ("print", print),
+        ("rawequal", rawequal),
+        ("rawget", rawget),
+        ("rawset", rawset),
+        ("select", select),
+        ("setfenv", setfenv),
+        ("setmetatable", setmetatable),
+        ("tonumber", tonumber),
+        ("tostring", tostring),
+        ("type", type_),
+        ("unpack", unpack),
+        ("xpcall", xpcall),
+    ] {
+        vm.register(globals, name, f)?;
+    }
+    let step = vm.native("ipairs_aux", ipairs_step, Vec::new())?;
+    let ipairs = vm.native("ipairs", ipairs, vec![step])?;
+    vm.set_field(globals, "ipairs", ipairs)?;
+    vm.set_field(globals, "_G", SlotVal::Table(globals))?;
+    let version = vm.new_string_slot(b"Lua 5.1")?;
+    vm.set_field(globals, "_VERSION", version)?;
+    vm.set_field(vm.loaded, "_G", SlotVal::Table(globals))?;
+    Ok(globals)
+}
+
+/// Opens `package`, `module`, and `require` for selective C-API loading.
+pub(super) fn open_package_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    let globals = vm.globals;
+    vm.register(globals, "module", module)?;
+    let package = vm.allocate_table(0, 4)?;
+    vm.set_field(package, "loaded", SlotVal::Table(vm.loaded))?;
+    let preload = vm.allocate_table(0, 0)?;
+    vm.set_field(package, "preload", SlotVal::Table(preload))?;
+    vm.register(package, "seeall", seeall)?;
+    vm.set_field(globals, "package", SlotVal::Table(package))?;
+    let require = vm.native("require", require, vec![SlotVal::Table(package)])?;
+    vm.set_field(globals, "require", require)?;
+    vm.set_field(vm.loaded, "package", SlotVal::Table(package))?;
+    Ok(package)
+}
+
 fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let value = vm.check_any_slot(args, 0)?;
     if value.is_truthy() {

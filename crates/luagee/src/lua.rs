@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use crate::heap::{Function, NativeFn};
 use crate::parser::ParseError;
-use crate::value::{LocalHandle, SlotVal, TableId, Value};
-use crate::vm::{LuaError, PrintSink, Thrown, Vm};
+use crate::value::{LocalHandle, SlotVal, TableId, ThreadId, Value};
+use crate::vm::{LuaError, PcallOutcome, PrintSink, ResumeOutcome, Thrown, Vm};
 use crate::{Error, Limit, Limits};
 
 /// A host function: it reads its arguments with [`Vm`]'s accessors and pushes its results, returning their count.
@@ -121,6 +121,34 @@ impl Lua {
         vm.unmetered(crate::stdlib::open)
             .map_err(|e| to_error(None, e))?;
         Ok(Lua { vm })
+    }
+
+    /// An interpreter with an empty global environment (no standard libraries opened yet).
+    pub fn new_empty(limits: Limits, keys: Keys) -> Result<Lua, Error> {
+        limits.validate().map_err(Error::InvalidLimits)?;
+        let owner = crate::value::next_owner()?;
+        let vm = Vm::new(limits, keys, owner).map_err(|e| to_error(None, e))?;
+        Ok(Lua { vm })
+    }
+
+    /// Current interpreter limits.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.vm.limits()
+    }
+
+    /// Updates interpreter limits after validation, adjusting memory cap, GC threshold, and tick fuel.
+    pub fn set_limits(&mut self, limits: Limits) -> Result<(), Error> {
+        limits.validate().map_err(Error::InvalidLimits)?;
+        self.ensure_active()?;
+        self.vm
+            .set_limits(limits)
+            .map_err(|e| to_error(Some(&self.vm), e))
+    }
+
+    /// Replaces the table/string SipHash key and reseeds `math.random` in place.
+    pub fn set_keys(&mut self, keys: Keys) {
+        self.vm.set_keys(keys);
     }
 
     /// Where `print` writes; without one it writes nothing.
@@ -294,6 +322,49 @@ impl Lua {
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> (Result<T, Error>, u64) {
         self.run_with_budget(budget, limit, true, f)
+    }
+
+    /// Runs a host operation on the [`Vm`] under the current call and tick fuel budgets, deducting spent fuel.
+    pub fn with_call_budget<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> (Result<T, Error>, u64) {
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, f)
+    }
+
+    /// Runs a trusted setup operation outside script fuel accounting (memory and string limits still apply).
+    pub fn with_host_op<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, Error> {
+        self.host_op(f)
+    }
+
+    /// Protected call at top level with an optional Lua error handler, returning the raw error value on failure.
+    pub fn pcall_with_handler(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        handler: Value,
+    ) -> (Result<PcallOutcome, Error>, u64) {
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, |vm| {
+            vm.pcall_with_handler(function, args, handler)
+        })
+    }
+
+    /// Resumes coroutine `thread` at top level under the call and tick fuel budgets.
+    pub fn resume_thread(
+        &mut self,
+        thread: ThreadId,
+        func: Option<Value>,
+        args: &[Value],
+    ) -> (Result<ResumeOutcome, Error>, u64) {
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, |vm| {
+            vm.resume_thread(thread, func, args)
+        })
     }
 
     /// Loads and runs a chunk.

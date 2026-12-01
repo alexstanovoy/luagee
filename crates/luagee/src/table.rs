@@ -356,6 +356,19 @@ impl Table {
         self.index[slot] = entry as u32 + 1;
     }
 
+    /// Recomputes every entry's hash and rebuilds the open-addressing index in place (zero allocation).
+    pub(crate) fn rehash_in_place(&mut self, mut hash_of: impl FnMut(SlotVal) -> u64) {
+        if self.index.is_empty() {
+            return;
+        }
+        self.index.fill(0);
+        for e in 0..self.entries.len() {
+            let key = self.entries[e].key;
+            self.entries[e].hash = hash_of(key);
+            self.place(e);
+        }
+    }
+
     /// The length operator: a border (a non-nil `t[n]` with a nil `t[n + 1]`, or 0), found the same way every time.
     pub(crate) fn border(&self) -> usize {
         let n = self.array.len();

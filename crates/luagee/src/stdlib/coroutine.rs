@@ -4,7 +4,7 @@
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, ThreadStatus, Vm};
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     vm.library(
         "coroutine",
         &[
@@ -16,8 +16,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
             ("wrap", wrap),
             ("yield", yield_),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {

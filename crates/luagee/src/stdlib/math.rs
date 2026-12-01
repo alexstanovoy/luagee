@@ -3,23 +3,24 @@
 
 use crate::MathMode;
 use crate::number::{self, det, math};
-use crate::value::SlotVal;
+use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
 macro_rules! mode_fn {
-    ($deterministic:expr, $name:expr, $wrap:ident, $det:path, $native:path) => {
+    ($name:expr, $wrap:ident, $det:path, $native:path) => {
         (
             $name,
-            if $deterministic {
-                |vm, args| $wrap(vm, args, $det)
-            } else {
-                |vm, args| $wrap(vm, args, $native)
-            },
+            (|vm: &mut Vm, args: Args| {
+                if vm.limits.math_mode == MathMode::Deterministic {
+                    $wrap(vm, args, $det)
+                } else {
+                    $wrap(vm, args, $native)
+                }
+            }) as super::Native,
         )
     };
-    ($deterministic:expr, $function:ident) => {
+    ($function:ident) => {
         mode_fn!(
-            $deterministic,
             stringify!($function),
             unary,
             det::$function,
@@ -28,44 +29,43 @@ macro_rules! mode_fn {
     };
 }
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
-    let deterministic = vm.limits.math_mode == MathMode::Deterministic;
+pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let table = vm.library(
         "math",
         &[
             ("abs", |vm, a| unary(vm, a, math::abs)),
-            mode_fn!(deterministic, acos),
-            mode_fn!(deterministic, asin),
-            mode_fn!(deterministic, atan),
-            mode_fn!(deterministic, "atan2", binary, det::atan2, math::atan2),
+            mode_fn!(acos),
+            mode_fn!(asin),
+            mode_fn!(atan),
+            mode_fn!("atan2", binary, det::atan2, math::atan2),
             ("ceil", |vm, a| unary(vm, a, math::ceil)),
-            mode_fn!(deterministic, cos),
-            mode_fn!(deterministic, cosh),
+            mode_fn!(cos),
+            mode_fn!(cosh),
             ("deg", |vm, a| unary(vm, a, math::deg)),
-            mode_fn!(deterministic, exp),
+            mode_fn!(exp),
             ("floor", |vm, a| unary(vm, a, math::floor)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
-            mode_fn!(deterministic, "log", log_with, det::ln, math::ln),
-            mode_fn!(deterministic, log10),
+            mode_fn!("log", log_with, det::ln, math::ln),
+            mode_fn!(log10),
             ("max", |vm, a| extremum(vm, a, |x, best| x > best)),
             ("min", |vm, a| extremum(vm, a, |x, best| x < best)),
             ("modf", modf),
-            mode_fn!(deterministic, "pow", binary, det::pow, number::pow),
+            mode_fn!("pow", binary, det::pow, number::pow),
             ("rad", |vm, a| unary(vm, a, math::rad)),
             ("random", random),
             ("randomseed", randomseed),
-            mode_fn!(deterministic, sin),
-            mode_fn!(deterministic, sinh),
+            mode_fn!(sin),
+            mode_fn!(sinh),
             ("sqrt", |vm, a| unary(vm, a, math::sqrt)),
-            mode_fn!(deterministic, tan),
-            mode_fn!(deterministic, tanh),
+            mode_fn!(tan),
+            mode_fn!(tanh),
         ],
     )?;
     vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;
     vm.set_field(table, "huge", SlotVal::Number(f64::INFINITY))?;
-    Ok(())
+    Ok(table)
 }
 
 fn unary(vm: &mut Vm, args: Args, f: fn(f64) -> f64) -> Result<usize, LuaError> {
