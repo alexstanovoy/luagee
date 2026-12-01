@@ -197,7 +197,9 @@ fn exp2_hilo(p_h: f64, p_l: f64) -> f64 {
     1.0 - ((z * c) / (c - 2.0) - z)
 }
 
-pub(crate) fn pow(x: f64, y: f64) -> f64 {
+/// Deterministic `pow(x, y)`.
+#[must_use]
+pub fn pow(x: f64, y: f64) -> f64 {
     if let Some(special) = pow_special(x, y) {
         return special;
     }

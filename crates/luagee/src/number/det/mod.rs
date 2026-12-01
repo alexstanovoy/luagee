@@ -10,10 +10,10 @@ mod pow;
 mod rem_pio2;
 mod trig;
 
-pub(crate) use exp_log::{cosh, exp, ln, log10, sinh, tanh};
-pub(crate) use inv_trig::{acos, asin, atan, atan2};
-pub(crate) use pow::pow;
-pub(crate) use trig::{cos, sin, tan};
+pub use exp_log::{cosh, exp, ln, log10, sinh, tanh};
+pub use inv_trig::{acos, asin, atan, atan2};
+pub use pow::pow;
+pub use trig::{cos, sin, sin_cos, tan};
 
 /// Canonical quiet NaN returned by all deterministic operations on NaN or out-of-domain inputs.
 pub(crate) const CANON_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);

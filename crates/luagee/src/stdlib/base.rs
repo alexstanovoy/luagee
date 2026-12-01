@@ -1,7 +1,6 @@
 //! The base library: `print`, `type`, `pcall`, `setfenv`, `require`, ... Source-only loading, no files.
 
 use crate::heap::Function;
-use crate::table::NextError;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 use crate::{Limit, ModuleName};
@@ -176,16 +175,6 @@ fn getfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Table(env)])
 }
 
-/// Gives a Lua function a new environment; its running activations (in every coroutine) read it from the function.
-pub(crate) fn set_env(vm: &mut Vm, f: LocalHandle, table: LocalHandle) -> bool {
-    match vm.heap.functions.get_mut(f) {
-        Function::Lua { env, .. } => *env = table,
-        Function::Native { .. } => return false,
-    }
-    vm.heap.barrier(SlotVal::Table(table));
-    true
-}
-
 fn setfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 1)?;
     match target_function(vm, args)? {
@@ -194,7 +183,7 @@ fn setfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             Ok(0)
         }
         Some(SlotVal::Function(f)) => {
-            if !set_env(vm, f, table) {
+            if !vm.set_function_env(f, table) {
                 return Err(vm.error("'setfenv' cannot change environment of given object"));
             }
             vm.results_slots(&[SlotVal::Function(f)])
@@ -256,24 +245,9 @@ fn ipairs(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn next(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 0)?;
     let key = vm.arg_slot(args, 1);
-    // Each empty slot stepped over costs a fuel: the walk stops where the fuel left stops paying for it.
-    let affordable = vm.heap.fuel.affordable(1);
-    let heap = &vm.heap;
-    match heap
-        .table(table)
-        .next(key, || heap.key_hash(key), affordable)
-    {
-        Ok((found, skipped)) => {
-            if skipped > 0 {
-                vm.charge_fuel(skipped as u64)?;
-            }
-            match found {
-                Some((k, v)) => vm.results_slots(&[k, v]),
-                None => vm.results_slots(&[SlotVal::Nil]),
-            }
-        }
-        Err(NextError::Unaffordable) => Err(vm.heap.fuel.exhaust()),
-        Err(NextError::InvalidKey) => Err(vm.error("invalid key to 'next'")),
+    match vm.table_next(table, key, true)? {
+        Some((k, v)) => vm.results_slots(&[k, v]),
+        None => vm.results_slots(&[SlotVal::Nil]),
     }
 }
 
@@ -838,7 +812,7 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     if let Some(frame) = vm.frames.last() {
         let f = frame.function;
-        set_env(vm, f, table);
+        vm.set_function_env(f, table);
     }
     let mut vm = vm.root_guard();
     vm.push_root(SlotVal::Table(table))?;

@@ -34,7 +34,9 @@ const LOG10_2LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
 const OVERFLOW_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef); // 709.782712893384
 const UNDERFLOW_THRESHOLD: f64 = f64::from_bits(0xc087_4910_d52d_3051); // -745.1332191019411
 
-pub(crate) fn exp(x: f64) -> f64 {
+/// Deterministic `exp(x)`.
+#[must_use]
+pub fn exp(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }
@@ -142,7 +144,9 @@ fn ln_decompose(mut x: f64) -> (i32, f64, f64, f64) {
     (k, hfsq, f, s * (hfsq + r))
 }
 
-pub(crate) fn ln(x: f64) -> f64 {
+/// Deterministic natural logarithm `ln(x)`.
+#[must_use]
+pub fn ln(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return CANON_NAN;
     }
@@ -161,7 +165,9 @@ pub(crate) fn ln(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn log10(x: f64) -> f64 {
+/// Deterministic base-10 logarithm `log10(x)`.
+#[must_use]
+pub fn log10(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return CANON_NAN;
     }
@@ -180,7 +186,9 @@ pub(crate) fn log10(x: f64) -> f64 {
     y * LOG10_2LO + lo + hi + y * LOG10_2HI
 }
 
-pub(crate) fn sinh(x: f64) -> f64 {
+/// Deterministic `sinh(x)`.
+#[must_use]
+pub fn sinh(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }
@@ -216,7 +224,9 @@ pub(crate) fn sinh(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn cosh(x: f64) -> f64 {
+/// Deterministic `cosh(x)`.
+#[must_use]
+pub fn cosh(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }
@@ -247,7 +257,9 @@ pub(crate) fn cosh(x: f64) -> f64 {
     f64::INFINITY
 }
 
-pub(crate) fn tanh(x: f64) -> f64 {
+/// Deterministic `tanh(x)`.
+#[must_use]
+pub fn tanh(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }

@@ -1,7 +1,6 @@
 //! The table library, with LuaJIT's 5.1 extras (`foreach`, `foreachi`, `getn`, `maxn`); every element moved or
 //! compared is paid in fuel.
 
-use crate::table::NextError;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
@@ -276,17 +275,9 @@ fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     loop {
         // Each entry and each empty slot stepped over costs a fuel, paid for before the walk reaches it.
         vm.charge_fuel(1)?;
-        let affordable = vm.heap.fuel.affordable(1);
-        let heap = &vm.heap;
-        let (found, skipped) = match heap.table(t).next(key, || heap.key_hash(key), affordable) {
-            Ok(step) => step,
-            Err(NextError::Unaffordable) => return Err(vm.heap.fuel.exhaust()),
-            Err(NextError::InvalidKey) => return Ok(0),
+        let Some((k, v)) = vm.table_next(t, key, false)? else {
+            return Ok(0);
         };
-        if skipped > 0 {
-            vm.charge_fuel(skipped as u64)?;
-        }
-        let Some((k, v)) = found else { return Ok(0) };
         // Keep `k` rooted across the callback so deleting `t[k]` and collecting cannot sweep it.
         vm.set_root(key_slot, k);
         let result = vm.call_meta(f, &[k, v])?;

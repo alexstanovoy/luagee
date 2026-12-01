@@ -1,5 +1,8 @@
 //! Operations for embedding callbacks. Allocation never runs script code or collects; reentry through `call` can.
 
+use std::rc::Rc;
+
+use crate::heap::Function;
 use crate::value::SlotVal;
 use crate::{Args, Limit, LuaError, TableId, Value, Vm};
 
@@ -64,6 +67,78 @@ impl Vm {
             SlotVal::from_validated(value),
         )?;
         Ok(())
+    }
+
+    /// The next key-value pair in `table` after `key` (`Value::Nil` for the first), without metamethods.
+    /// Pays 1 fuel for the step plus 1 fuel per skipped empty slot before scanning past the remaining budget.
+    pub fn raw_next(
+        &mut self,
+        table: TableId,
+        key: Value,
+    ) -> Result<Option<(Value, Value)>, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(Value::Table(table))?;
+        self.validate(key)?;
+        Ok(self
+            .table_next(table.0.to_local(), SlotVal::from_validated(key), true)?
+            .map(|(k, v)| (self.to_value(k), self.to_value(v))))
+    }
+
+    /// A string-keyed table lookup without metamethods, equivalent in fuel and behavior to
+    /// [`new_string`](Self::new_string) followed by [`raw_get`](Self::raw_get).
+    pub fn raw_get_field(&mut self, table: TableId, key: &[u8]) -> Result<Value, LuaError> {
+        let key = self.new_string_slot(key)?;
+        self.charge_fuel(1)?;
+        self.validate(Value::Table(table))?;
+        let slot = self.heap.raw_get(table.0.to_local(), key);
+        Ok(self.to_value(slot))
+    }
+
+    /// A string-keyed table write without metamethods, behind the collector's barrier, equivalent in fuel and
+    /// behavior to [`new_string`](Self::new_string) followed by [`raw_set`](Self::raw_set).
+    pub fn raw_set_field(
+        &mut self,
+        table: TableId,
+        key: &[u8],
+        value: Value,
+    ) -> Result<(), LuaError> {
+        let key = self.new_string_slot(key)?;
+        self.validate(Value::Table(table))?;
+        self.validate(value)?;
+        self.raw_set_checked(table.0.to_local(), key, SlotVal::from_validated(value))?;
+        Ok(())
+    }
+
+    /// Creates a fresh Lua function sharing the compiled prototype of an upvalue-free Lua function `func`,
+    /// bound to the interpreter's current globals table as its environment.
+    /// Rejects stale/foreign handles, non-Lua functions, and closures with captured upvalues.
+    pub fn instantiate_chunk(&mut self, func: Value) -> Result<Value, LuaError> {
+        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+        self.validate(func)?;
+        let Value::Function(id) = func else {
+            return Err(self.error("Lua chunk function expected"));
+        };
+        let func_local = id.0.to_local();
+        let proto = match self.heap.functions.get(func_local) {
+            Function::Lua {
+                proto, upvalues, ..
+            } if upvalues.is_empty() => proto.clone(),
+            Function::Lua { .. } => {
+                return Err(self.error("cannot instantiate closure with upvalues"));
+            }
+            Function::Native { .. } => {
+                return Err(self.error("cannot instantiate native function"));
+            }
+        };
+        let env = self.globals;
+        let new_id = self.heap.new_lua_function(0, || Function::Lua {
+            proto,
+            upvalues: Rc::from([]),
+            env,
+        })?;
+        // Ensure the source chunk's prototype constants stay traced if the template becomes unreachable mid-marking.
+        self.heap.barrier(SlotVal::Function(func_local));
+        Ok(self.to_value(SlotVal::Function(new_id)))
     }
 
     /// Sets a table's metatable behind the collector's barrier. The host can replace a protected metatable.

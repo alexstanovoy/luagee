@@ -34,6 +34,7 @@ struct CallScope<'a> {
     vm: &'a mut Vm,
     slot: usize,
     budget: u64,
+    charge_tick: bool,
     completed: bool,
 }
 
@@ -42,10 +43,12 @@ impl Drop for CallScope<'_> {
         if !self.completed {
             self.vm.retired = true;
         }
-        self.vm.tick_fuel = self
-            .vm
-            .tick_fuel
-            .saturating_sub(self.budget.saturating_sub(self.vm.heap.fuel.left));
+        if self.charge_tick {
+            self.vm.tick_fuel = self
+                .vm
+                .tick_fuel
+                .saturating_sub(self.budget.saturating_sub(self.vm.heap.fuel.left));
+        }
         self.vm.stack.truncate(self.slot);
         self.vm.temp_roots.clear();
         self.vm.frames.clear();
@@ -173,45 +176,29 @@ impl Lua {
             })
     }
 
-    /// Calls a function with arguments under the call's and the tick's fuel; its results.
-    pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
-        self.ensure_active()?;
+    fn run_with_budget<T>(
+        &mut self,
+        budget: u64,
+        limit: Limit,
+        charge_tick: bool,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> (Result<T, Error>, u64) {
+        if let Err(error) = self.ensure_active() {
+            return (Err(error), 0);
+        }
         let vm = &mut self.vm;
-        let budget = vm.limits.fuel_per_call.min(vm.tick_fuel);
         vm.heap.fuel.left = budget;
-        vm.heap.fuel.limit = if vm.limits.fuel_per_call <= vm.tick_fuel {
-            Limit::FuelPerCall
-        } else {
-            Limit::FuelPerTick
-        };
+        vm.heap.fuel.limit = limit;
         let slot = vm.stack.len();
         let mut scope = CallScope {
             vm,
             slot,
             budget,
+            charge_tick,
             completed: false,
         };
         let vm = &mut *scope.vm;
-        let result = (|| {
-            vm.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-            vm.validate(function)?;
-            for &value in args {
-                vm.validate(value)?;
-            }
-            vm.push(SlotVal::from_validated(function))?;
-            for &arg in args {
-                vm.push(SlotVal::from_validated(arg))?;
-            }
-            let count = vm.call_value(slot, args.len())?;
-            if vm.heap.memory > vm.heap.cap {
-                vm.gc_point()?;
-            }
-            let owner = vm.owner;
-            Ok(vm.stack[slot..slot + count]
-                .iter()
-                .map(|&v| v.to_value(owner))
-                .collect())
-        })();
+        let result = f(vm);
         let result = if vm.retired {
             Err(Error::Runtime {
                 message: crate::error::RETIRED_MESSAGE.to_owned(),
@@ -219,6 +206,13 @@ impl Lua {
             })
         } else {
             result.map_err(|error| {
+                let error = match error {
+                    LuaError::Runtime(thrown) => match vm.validate(thrown.value) {
+                        Ok(()) => LuaError::Runtime(thrown),
+                        Err(stale) => stale,
+                    },
+                    other => other,
+                };
                 let error = vm.locate(error, None);
                 // Exporting a script's error can copy a string or convert a number before returning to the host.
                 if let LuaError::Runtime(thrown) = &error {
@@ -238,8 +232,64 @@ impl Lua {
                 to_error(&mut Some(vm), error)
             })
         };
+        let spent = budget.saturating_sub(vm.heap.fuel.left);
         scope.completed = true;
-        result
+        (result, spent)
+    }
+
+    /// Calls a function with arguments under an explicit fuel budget and limit, returning its results and the fuel
+    /// spent (including on error). Deducts spent fuel from the tick budget only when `charge_tick` is true.
+    pub fn call_with_budget(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        budget: u64,
+        limit: Limit,
+        charge_tick: bool,
+    ) -> (Result<Vec<Value>, Error>, u64) {
+        self.run_with_budget(budget, limit, charge_tick, |vm| {
+            let slot = vm.stack.len();
+            vm.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+            vm.validate(function)?;
+            for &value in args {
+                vm.validate(value)?;
+            }
+            vm.push(SlotVal::from_validated(function))?;
+            for &arg in args {
+                vm.push(SlotVal::from_validated(arg))?;
+            }
+            let count = vm.call_value(slot, args.len())?;
+            if vm.heap.memory > vm.heap.cap {
+                vm.gc_point()?;
+            }
+            let owner = vm.owner;
+            Ok(vm.stack[slot..slot + count]
+                .iter()
+                .map(|&v| v.to_value(owner))
+                .collect())
+        })
+    }
+
+    /// Calls a function with arguments under the call's and the tick's fuel; its results.
+    pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let budget = self.vm.limits.fuel_per_call.min(self.vm.tick_fuel);
+        let limit = if self.vm.limits.fuel_per_call <= self.vm.tick_fuel {
+            Limit::FuelPerCall
+        } else {
+            Limit::FuelPerTick
+        };
+        self.call_with_budget(function, args, budget, limit, true).0
+    }
+
+    /// Runs a host operation on the [`Vm`] under an explicit fuel budget and limit, returning its result and the fuel
+    /// spent (including on error), and deducting the spent fuel from the tick budget.
+    pub fn with_budget<T>(
+        &mut self,
+        budget: u64,
+        limit: Limit,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> (Result<T, Error>, u64) {
+        self.run_with_budget(budget, limit, true, f)
     }
 
     /// Loads and runs a chunk.
@@ -303,6 +353,41 @@ impl Lua {
                 .and_then(|()| vm.set_field(vm.globals, name, SlotVal::from_validated(value)))
         })
         .map_err(|e| to_error(&mut Some(vm), e))
+    }
+
+    /// Sets a Lua function's environment table behind the collector's write barrier.
+    /// Rejects stale/foreign handles, non-function values, and native functions.
+    pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
+        self.ensure_active()?;
+        let vm = &mut self.vm;
+        vm.unmetered(|vm| {
+            vm.validate(function)?;
+            vm.validate(Value::Table(env))?;
+            let Value::Function(id) = function else {
+                return Err(vm.error("Lua function expected"));
+            };
+            if !vm.set_function_env(id.0.to_local(), env.0.to_local()) {
+                return Err(vm.error("cannot change environment of native function"));
+            }
+            Ok(())
+        })
+        .map_err(|e| to_error(&mut Some(vm), e))
+    }
+
+    /// A Lua function's environment table, or `None` for native functions, non-function values,
+    /// stale/foreign handles, or a retired interpreter.
+    #[must_use]
+    pub fn env(&self, function: Value) -> Option<TableId> {
+        if self.vm.retired {
+            return None;
+        }
+        match function {
+            Value::Function(id) => match self.vm.heap.functions.try_get(id.0)? {
+                Function::Lua { env, .. } => Some(self.vm.to_table_id(*env)),
+                Function::Native { .. } => None,
+            },
+            _ => None,
+        }
     }
 
     /// A function value calling the host.

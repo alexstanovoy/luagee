@@ -55,7 +55,9 @@ fn asin_poly(z: f64) -> f64 {
     p / q
 }
 
-pub(crate) fn atan(x: f64) -> f64 {
+/// Deterministic `atan(x)`.
+#[must_use]
+pub fn atan(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }
@@ -101,7 +103,9 @@ pub(crate) fn atan(x: f64) -> f64 {
     if (hx >> 31) != 0 { -out } else { out }
 }
 
-pub(crate) fn atan2(y: f64, x: f64) -> f64 {
+/// Deterministic `atan2(y, x)`.
+#[must_use]
+pub fn atan2(y: f64, x: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         return CANON_NAN;
     }
@@ -161,7 +165,9 @@ pub(crate) fn atan2(y: f64, x: f64) -> f64 {
     }
 }
 
-pub(crate) fn asin(x: f64) -> f64 {
+/// Deterministic `asin(x)`.
+#[must_use]
+pub fn asin(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }
@@ -194,7 +200,9 @@ pub(crate) fn asin(x: f64) -> f64 {
     if (hx >> 31) != 0 { -out } else { out }
 }
 
-pub(crate) fn acos(x: f64) -> f64 {
+/// Deterministic `acos(x)`.
+#[must_use]
+pub fn acos(x: f64) -> f64 {
     if x.is_nan() {
         return CANON_NAN;
     }

@@ -496,6 +496,143 @@ fn lua_deterministic_math_mode_produces_exact_pinned_bits() {
             .collect();
         assert_eq!(bits, EXPECTED);
     }
+    // Verify exported `det::sin_cos` matches exact pinned bits (and `(det::sin, det::cos)`) under Wasmtime too.
+    const SIN_COS_CASES: [(f64, u64, u64); 10] = [
+        (0.0, 0x0000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (-0.0, 0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (5e-324, 0x0000_0000_0000_0001, 0x3ff0_0000_0000_0000),
+        (
+            f64::from_bits(0x3e4c_0000_0000_0000),
+            0x3e4c_0000_0000_0000,
+            0x3fef_ffff_ffff_ffff,
+        ),
+        (1.23456789, 0x3fee_354b_7e84_3329, 0x3fd5_1d8e_d14b_6b82),
+        (
+            std::f64::consts::FRAC_PI_2,
+            0x3ff0_0000_0000_0000,
+            0x3c91_a626_3314_5c07,
+        ),
+        (1e20, 0xbfe4_a5e6_05fd_6450, 0x3fe8_7272_0fc6_0d3d),
+        (1e300, 0xbfea_2c16_b010_e385, 0xbfe2_6990_22ad_c4c1),
+        (f64::INFINITY, 0x7ff8_0000_0000_0000, 0x7ff8_0000_0000_0000),
+        (
+            f64::from_bits(0xfff8_1234_5678_9abc),
+            0x7ff8_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+        ),
+    ];
+    for (x, expected_sin, expected_cos) in SIN_COS_CASES {
+        let (s, c) = super::det::sin_cos(x);
+        assert_eq!(s.to_bits(), super::det::sin(x).to_bits(), "sin({x:e})");
+        assert_eq!(c.to_bits(), super::det::cos(x).to_bits(), "cos({x:e})");
+        assert_eq!(s.to_bits(), expected_sin, "pinned sin({x:e})");
+        assert_eq!(c.to_bits(), expected_cos, "pinned cos({x:e})");
+    }
+}
+
+#[test]
+fn deterministic_sin_cos_matches_sin_and_cos_bit_for_bit() {
+    use super::det;
+    let pi = std::f64::consts::PI;
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let edge_cases = [
+        0.0,
+        -0.0,
+        5e-324,
+        -5e-324,
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        -f64::from_bits(0x000f_ffff_ffff_ffff),
+        1e-308,
+        -1e-308,
+        1e-100,
+        1e-16,
+        f64::from_bits(0x3e46_a09d_ffff_ffff),
+        -f64::from_bits(0x3e46_a09d_ffff_ffff),
+        f64::from_bits(0x3e46_a09e_0000_0000),
+        -f64::from_bits(0x3e46_a09e_0000_0000),
+        f64::from_bits(0x3e4f_ffff_ffff_ffff),
+        -f64::from_bits(0x3e4f_ffff_ffff_ffff),
+        f64::from_bits(0x3e50_0000_0000_0000),
+        -f64::from_bits(0x3e50_0000_0000_0000),
+        1e-4,
+        0.1,
+        0.5,
+        std::f64::consts::FRAC_PI_4,
+        -std::f64::consts::FRAC_PI_4,
+        f64::from_bits(0x3fe9_21fb_ffff_ffff),
+        f64::from_bits(0x3fe9_21fc_0000_0000),
+        1.0,
+        -1.0,
+        1.23456789,
+        half_pi,
+        -half_pi,
+        f64::from_bits(half_pi.to_bits() - 1),
+        f64::from_bits(half_pi.to_bits() + 1),
+        pi,
+        -pi,
+        3.0 * half_pi,
+        -3.0 * half_pi,
+        2.0 * pi,
+        -2.0 * pi,
+        10.0,
+        -10.0,
+        100.0,
+        -100.0,
+        1e5,
+        -1e5,
+        1e10,
+        -1e10,
+        1e20,
+        -1e20,
+        1e100,
+        -1e100,
+        1e300,
+        -1e300,
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0xfff8_0000_0000_0000),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0xfff8_1234_5678_9abc),
+    ];
+    for x in edge_cases {
+        let (s, c) = det::sin_cos(x);
+        assert_eq!(
+            s.to_bits(),
+            det::sin(x).to_bits(),
+            "sin_cos.0 != sin for {x:e} ({:#018x})",
+            x.to_bits()
+        );
+        assert_eq!(
+            c.to_bits(),
+            det::cos(x).to_bits(),
+            "sin_cos.1 != cos for {x:e} ({:#018x})",
+            x.to_bits()
+        );
+    }
+    let mut samples = MathSamples(0x9e37_79b9_7f4a_7c15);
+    let half_pi_bits = half_pi.to_bits();
+    for _ in 0..2048 {
+        let pole = f64::from_bits(half_pi_bits + samples.bits() % 32769 - 16384);
+        let large = f64::from_bits(samples.bits() % f64::MAX.to_bits());
+        let subnormal = f64::from_bits(1 + samples.bits() % ((1_u64 << 52) - 1));
+        for x in [
+            samples.signed() * 8.0,
+            samples.signed() * 1e-8,
+            pole,
+            -pole,
+            large,
+            -large,
+            subnormal,
+            -subnormal,
+        ] {
+            let (s, c) = det::sin_cos(x);
+            assert_eq!(s.to_bits(), det::sin(x).to_bits(), "sin({x:e})");
+            assert_eq!(c.to_bits(), det::cos(x).to_bits(), "cos({x:e})");
+        }
+    }
 }
 
 #[test]

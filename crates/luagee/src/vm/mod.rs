@@ -1097,6 +1097,45 @@ impl Vm {
         }
     }
 
+    /// Gives a Lua function a new environment behind the collector's write barrier; false for native functions.
+    pub(crate) fn set_function_env(&mut self, function: LocalHandle, table: LocalHandle) -> bool {
+        match self.heap.functions.get_mut(function) {
+            crate::heap::Function::Lua { env, .. } => *env = table,
+            crate::heap::Function::Native { .. } => return false,
+        }
+        self.heap.barrier(SlotVal::Table(table));
+        true
+    }
+
+    /// Advances table iteration after `key` (`SlotVal::Nil` starts at the first live entry), paying 1 fuel
+    /// per skipped empty slot before scanning past the remaining budget.
+    pub(crate) fn table_next(
+        &mut self,
+        table: LocalHandle,
+        key: SlotVal,
+        error_on_invalid: bool,
+    ) -> Result<Option<(SlotVal, SlotVal)>, LuaError> {
+        // Each empty slot stepped over costs a fuel: the walk stops where the fuel left stops paying for it.
+        let affordable = self.heap.fuel.affordable(1);
+        let heap = &self.heap;
+        match heap
+            .table(table)
+            .next(key, || heap.key_hash(key), affordable)
+        {
+            Ok((found, skipped)) => {
+                if skipped > 0 {
+                    self.charge_fuel(skipped as u64)?;
+                }
+                Ok(found)
+            }
+            Err(crate::table::NextError::Unaffordable) => Err(self.heap.fuel.exhaust()),
+            Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
+                Err(self.error("invalid key to 'next'"))
+            }
+            Err(crate::table::NextError::InvalidKey) => Ok(None),
+        }
+    }
+
     /// What a type error calls a value: its type name.
     fn type_of(value: SlotVal) -> &'static str {
         value.type_name()

@@ -49,6 +49,9 @@ pub fn contracts() {
     foreign_handles_are_rejected_even_with_identical_keys();
     top_level_vm_setup_uses_a_fresh_budget();
     callback_loop_results_remain_charged_until_return();
+    new_boundary_apis_reject_stale_and_foreign_handles();
+    #[cfg(not(target_arch = "wasm32"))]
+    with_budget_panic_retires_the_interpreter();
     #[cfg(not(target_arch = "wasm32"))]
     callback_panic_does_not_leave_an_active_callback_context();
     #[cfg(not(target_arch = "wasm32"))]
@@ -520,11 +523,19 @@ fn poke_retired(lua: &mut Lua) {
         let _ = lua.function("f", Rc::new(|_, _| Ok(0)));
         lua.begin_tick();
         let _ = lua.exec("x", b"return 1");
+        let _ = lua.call_with_budget(Value::Nil, &[], 10, luagee::Limit::FuelPerCall, true);
+        let _ = lua.with_budget(10, luagee::Limit::FuelPerCall, |_| Ok(()));
+        let _ = lua.set_env(Value::Nil, globals);
+        assert_eq!(lua.env(Value::Nil), None);
         let vm = lua.vm();
         let _ = vm.new_table();
         let _ = vm.raw_get(globals, Value::Number(1.0));
         let _ = vm.raw_set(globals, Value::Number(1.0), Value::Nil);
         let _ = vm.raw_set(globals, Value::Nil, Value::Nil);
+        let _ = vm.raw_next(globals, Value::Nil);
+        let _ = vm.raw_get_field(globals, b"x");
+        let _ = vm.raw_set_field(globals, b"x", Value::Nil);
+        let _ = vm.instantiate_chunk(Value::Nil);
         let _ = vm.set_metatable(globals, None);
         let _ = vm.new_string(b"x");
         let _ = vm.error("x");
@@ -604,5 +615,112 @@ fn payload_drop_panics_retire_the_interpreter() {
         "{ended:?}"
     );
     assert_eq!(effects.get(), 0);
+    poke_retired(&mut lua);
+}
+
+#[cfg_attr(test, test)]
+fn new_boundary_apis_reject_stale_and_foreign_handles() {
+    let mut source = interpreter();
+    let mut target = interpreter();
+
+    let foreign_fn = source.load("f", b"return 1").expect("foreign fn");
+    let foreign_table = source.vm().new_table().expect("foreign table");
+    let foreign_str = source.string(b"fk").expect("foreign str");
+    source.pin(foreign_fn).expect("pin");
+    source.pin(Value::Table(foreign_table)).expect("pin");
+    source.pin(foreign_str).expect("pin");
+
+    let own_fn = target.load("o", b"return 2").expect("own fn");
+    let own_table = target.vm().new_table().expect("own table");
+    target.pin(own_fn).expect("pin");
+    target.pin(Value::Table(own_table)).expect("pin");
+
+    // Foreign handles rejected everywhere.
+    assert_eq!(target.env(foreign_fn), None);
+    assert!(target.set_env(foreign_fn, own_table).is_err());
+    assert!(target.set_env(own_fn, foreign_table).is_err());
+    assert!(target.vm().raw_next(foreign_table, Value::Nil).is_err());
+    assert!(target.vm().raw_next(own_table, foreign_str).is_err());
+    assert!(target.vm().raw_get_field(foreign_table, b"k").is_err());
+    assert!(
+        target
+            .vm()
+            .raw_set_field(foreign_table, b"k", Value::Number(1.0))
+            .is_err()
+    );
+    assert!(
+        target
+            .vm()
+            .raw_set_field(own_table, b"k", foreign_str)
+            .is_err()
+    );
+    assert!(target.vm().instantiate_chunk(foreign_fn).is_err());
+    let (res, _) = target.call_with_budget(foreign_fn, &[], 100, luagee::Limit::FuelPerCall, true);
+    assert!(res.is_err());
+
+    // Stale handles after collection + slot reuse rejected everywhere.
+    let stale_fn = target.load("stale_fn", b"return 3").expect("stale fn");
+    let stale_table = target.vm().new_table().expect("stale table");
+    let stale_str = target.string(b"stale_key").expect("stale key");
+    target.collect().expect("collect stale");
+    let _reused_fn = target.load("reused", b"return 4").expect("reused fn");
+    let _reused_table = target.vm().new_table().expect("reused table");
+    let _reused_str = target.string(b"reused_key").expect("reused str");
+
+    assert_eq!(target.env(stale_fn), None);
+    assert!(target.set_env(stale_fn, own_table).is_err());
+    assert!(target.set_env(own_fn, stale_table).is_err());
+    assert!(target.vm().raw_next(stale_table, Value::Nil).is_err());
+    assert!(target.vm().raw_next(own_table, stale_str).is_err());
+    assert!(target.vm().raw_get_field(stale_table, b"k").is_err());
+    assert!(
+        target
+            .vm()
+            .raw_set_field(stale_table, b"k", Value::Number(1.0))
+            .is_err()
+    );
+    assert!(
+        target
+            .vm()
+            .raw_set_field(own_table, b"k", stale_str)
+            .is_err()
+    );
+    assert!(target.vm().instantiate_chunk(stale_fn).is_err());
+
+    // Vm::call inside with_budget is rejected; throwing a stale handle from with_budget does not panic.
+    let (res, _) = target.with_budget(100, luagee::Limit::FuelPerCall, |vm| vm.call(own_fn, &[]));
+    assert!(matches!(res, Err(Error::Runtime { message, .. }) if message.contains("Vm::call")));
+    let (res, _) = target.with_budget(100, luagee::Limit::FuelPerCall, |_| {
+        Err::<(), _>(luagee::LuaError::runtime(
+            stale_str,
+            luagee::Traceback::default(),
+            false,
+        ))
+    });
+    assert!(
+        matches!(res, Err(Error::Runtime { message, .. }) if message.contains("stale interpreter handle"))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(test, test)]
+fn with_budget_panic_retires_the_interpreter() {
+    let mut lua = interpreter();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+        lua.with_budget::<()>(100, luagee::Limit::FuelPerCall, |vm| {
+            vm.charge_fuel(17)?;
+            panic!("host budget panic");
+        })
+    }));
+    assert!(ended.is_err());
+    assert_eq!(lua.tick_fuel_left(), before - 17);
+    let (res, spent) = lua.with_budget(100, luagee::Limit::FuelPerCall, |_| Ok(1));
+    assert!(matches!(res, Err(Error::Runtime { message, .. }) if message.contains("retired")));
+    assert_eq!(spent, 0);
+    let (res, spent) = lua.call_with_budget(Value::Nil, &[], 100, luagee::Limit::FuelPerCall, true);
+    assert!(matches!(res, Err(Error::Runtime { message, .. }) if message.contains("retired")));
+    assert_eq!(spent, 0);
     poke_retired(&mut lua);
 }

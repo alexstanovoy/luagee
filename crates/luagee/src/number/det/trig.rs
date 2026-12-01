@@ -108,7 +108,9 @@ fn kernel_tan(mut x: f64, mut y: f64, odd: bool) -> f64 {
     t + a * (s + t * v)
 }
 
-pub(crate) fn sin(x: f64) -> f64 {
+/// Deterministic `sin(x)` using pure IEEE-754 binary64 FDLIBM kernels.
+#[must_use]
+pub fn sin(x: f64) -> f64 {
     let ix = hi_word(x) & 0x7fff_ffff;
     if ix >= 0x7ff0_0000 {
         return CANON_NAN;
@@ -128,7 +130,9 @@ pub(crate) fn sin(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn cos(x: f64) -> f64 {
+/// Deterministic `cos(x)` using pure IEEE-754 binary64 FDLIBM kernels.
+#[must_use]
+pub fn cos(x: f64) -> f64 {
     let ix = hi_word(x) & 0x7fff_ffff;
     if ix >= 0x7ff0_0000 {
         return CANON_NAN;
@@ -148,7 +152,40 @@ pub(crate) fn cos(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn tan(x: f64) -> f64 {
+/// Deterministic `(sin(x), cos(x))`, bit-identical to `(sin(x), cos(x))` with a single `rem_pio2` reduction.
+#[must_use]
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    let ix = hi_word(x) & 0x7fff_ffff;
+    if ix >= 0x7ff0_0000 {
+        return (CANON_NAN, CANON_NAN);
+    }
+    if ix <= 0x3fe9_21fb {
+        let s = if ix < 0x3e50_0000 {
+            x
+        } else {
+            kernel_sin(x, 0.0)
+        };
+        let c = if ix < 0x3e46_a09e {
+            1.0
+        } else {
+            kernel_cos(x, 0.0)
+        };
+        return (s, c);
+    }
+    let (n, y0, y1) = rem_pio2(x);
+    let s = kernel_sin(y0, y1);
+    let c = kernel_cos(y0, y1);
+    match n & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// Deterministic `tan(x)` using pure IEEE-754 binary64 FDLIBM kernels.
+#[must_use]
+pub fn tan(x: f64) -> f64 {
     let ix = hi_word(x) & 0x7fff_ffff;
     if ix >= 0x7ff0_0000 {
         return CANON_NAN;

@@ -641,7 +641,7 @@ pub mod math {
     }
 }
 
-pub(crate) mod det;
+pub mod det;
 
 #[cfg(test)]
 mod tests;
