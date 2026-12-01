@@ -234,3 +234,47 @@ fn native_argument_loops_require_fuel() {
     }
     check_precharge(&format!("return string.char({numbers})"), 85);
 }
+
+#[test]
+fn string_constant_intern_growth_reports_fuel_limit_not_memory() {
+    use luagee::{Error, Limit};
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_memory(16 << 20)
+            .with_fuel_per_call(2_000_000)
+            .with_fuel_per_tick(2_000_000),
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("state");
+    // Fill the string intern table close to its 512-entry growth threshold (initial capacity is 1024).
+    lua.exec(
+        "fill",
+        b"pinned = {} for i = 1, 450 do pinned[i] = 'pre_' .. i end",
+    )
+    .expect("fill");
+    let literals: String = (0..100)
+        .map(|i| format!("'lit_{i}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let chunk = format!("return loadstring([[return {{{literals}}}]])");
+    let loader = lua.load("loader", chunk.as_bytes()).expect("load");
+    lua.pin(loader).expect("pin");
+    // Sweep fuel budgets across the exact compile-time intern-growth boundary; every exhaustion must be FuelPerCall.
+    let mut saw_fuel_limit = false;
+    let mut saw_success = false;
+    for budget in (200..=6_000).step_by(50) {
+        let (res, _) = lua.call_with_budget(loader, &[], budget, Limit::FuelPerCall, false);
+        match res {
+            Err(Error::Limit(Limit::FuelPerCall)) => saw_fuel_limit = true,
+            Ok(_) => {
+                saw_success = true;
+                break;
+            }
+            other => panic!("unexpected result at budget {budget}: {other:?}"),
+        }
+    }
+    assert!(saw_fuel_limit && saw_success);
+}

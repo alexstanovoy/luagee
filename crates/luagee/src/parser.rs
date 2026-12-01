@@ -5,13 +5,26 @@
 //! Every node is counted against a byte budget, so a source cannot build an unbounded tree.
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
+use crate::compiler::ScopeIndex;
 use crate::fuel::Fuel;
 use crate::lexer::{Lexer, SyntaxError, Token};
+use crate::work::{self, Work};
 use crate::{Limit, LuaError};
 
 pub(crate) enum ParseError {
     Syntax(SyntaxError),
     Limit(Limit),
+}
+
+impl ParseError {
+    pub(crate) fn from_limit(error: LuaError) -> Self {
+        match error {
+            LuaError::Limit(limit) => ParseError::Limit(limit),
+            LuaError::Runtime(_) => {
+                unreachable!("limit-bounded compiler work only fails at a limit")
+            }
+        }
+    }
 }
 
 impl From<SyntaxError> for ParseError {
@@ -21,6 +34,79 @@ impl From<SyntaxError> for ParseError {
 }
 
 type Parse<T> = Result<T, ParseError>;
+
+/// Tracks which local declarations a nested function captures, in exact compiler declaration order.
+struct CaptureTracker {
+    /// Per active function, its open blocks of declared names.
+    functions: Vec<Vec<Vec<Name>>>,
+    /// Active declarations: `(function_index, declaration_id)`.
+    scope: ScopeIndex<(usize, usize)>,
+    captured: Vec<bool>,
+}
+
+impl CaptureTracker {
+    fn new() -> Self {
+        Self {
+            functions: vec![vec![Vec::new()]],
+            scope: ScopeIndex::new(),
+            captured: Vec::new(),
+        }
+    }
+
+    fn declare(&mut self, name: &Name) {
+        let id = self.captured.len();
+        self.captured.push(false);
+        let function = self.functions.len() - 1;
+        self.scope.declare(name, (function, id));
+        self.functions
+            .last_mut()
+            .expect("a function")
+            .last_mut()
+            .expect("a block")
+            .push(name.clone());
+    }
+
+    fn begin_block(&mut self) {
+        self.functions
+            .last_mut()
+            .expect("a function")
+            .push(Vec::new());
+    }
+
+    fn end_block(&mut self) {
+        let block = self
+            .functions
+            .last_mut()
+            .expect("a function")
+            .pop()
+            .expect("a block");
+        for name in block.iter().rev() {
+            self.scope.end(name);
+        }
+    }
+
+    fn begin_function(&mut self, params: &[Name]) {
+        self.functions.push(vec![Vec::new()]);
+        for param in params {
+            self.declare(param);
+        }
+    }
+
+    fn end_function(&mut self) {
+        self.end_block();
+        self.functions.pop();
+    }
+
+    fn reference(&mut self, name: &Name) {
+        let current = self.functions.len() - 1;
+        work::visit(Work::Names, 1);
+        if let Some(&(function, id)) = self.scope.innermost(name) {
+            if function != current {
+                self.captured[id] = true;
+            }
+        }
+    }
+}
 
 pub(crate) struct Parser<'a, 'f> {
     lexer: Lexer<'a>,
@@ -38,6 +124,7 @@ pub(crate) struct Parser<'a, 'f> {
     max_depth: u32,
     /// Bytes of tree the parser may still build.
     budget: usize,
+    captures: CaptureTracker,
 }
 
 /// The bytes a node is counted as.
@@ -49,14 +136,14 @@ const NODE: usize = 64;
 /// dearest source in `examples/compile_price.rs` within the ~35 ns a fuel the audit allows.
 pub(crate) const TOKEN_FUEL: u64 = 8;
 
-/// Parses a chunk.
+/// Parses a chunk, returning its syntax tree and per-declaration capture flags in compiler declaration order.
 pub(crate) fn parse(
     source: &[u8],
     max_depth: u32,
     max_string: usize,
     budget: usize,
     fuel: &mut Fuel,
-) -> Parse<Block> {
+) -> Parse<(Block, Vec<bool>)> {
     let mut lexer = Lexer::new(source, max_string);
     let token = read_token(&mut lexer, fuel)?;
     let line = lexer.line;
@@ -72,21 +159,20 @@ pub(crate) fn parse(
         depth: 0,
         max_depth,
         budget,
+        captures: CaptureTracker::new(),
     };
-    let block = parser.block()?;
+    let block = parser.block_contents()?;
+    parser.captures.end_function();
     if parser.token != Token::Eof {
         return Err(parser.error_near("'<eof>' expected"));
     }
-    Ok(block)
+    Ok((block, parser.captures.captured))
 }
 
 /// The next token, its price paid before the lexer reads it: a source that the call cannot pay for stops being read
 /// at the token that cannot be paid.
 fn read_token(lexer: &mut Lexer<'_>, fuel: &mut Fuel) -> Parse<Token> {
-    fuel.spend(TOKEN_FUEL).map_err(|error| match error {
-        LuaError::Limit(limit) => ParseError::Limit(limit),
-        LuaError::Runtime(_) => unreachable!("spending fuel only fails by running out"),
-    })?;
+    fuel.spend(TOKEN_FUEL).map_err(ParseError::from_limit)?;
     Ok(lexer.next_token()?)
 }
 
@@ -112,68 +198,6 @@ fn binary_op(token: &Token) -> Option<(BinOp, u8, u8)> {
 }
 
 const UNARY_PRIORITY: u8 = 8;
-
-fn describe(token: &Token) -> String {
-    match token {
-        Token::Name(n) | Token::String(n) => crate::shown(n),
-        Token::Number(n) => crate::number::format(*n),
-        Token::Eof => "<eof>".into(),
-        other => {
-            let text = match other {
-                Token::And => "and",
-                Token::Break => "break",
-                Token::Do => "do",
-                Token::Else => "else",
-                Token::Elseif => "elseif",
-                Token::End => "end",
-                Token::False => "false",
-                Token::For => "for",
-                Token::Function => "function",
-                Token::If => "if",
-                Token::In => "in",
-                Token::Local => "local",
-                Token::Nil => "nil",
-                Token::Not => "not",
-                Token::Or => "or",
-                Token::Repeat => "repeat",
-                Token::Return => "return",
-                Token::Then => "then",
-                Token::True => "true",
-                Token::Until => "until",
-                Token::While => "while",
-                Token::Plus => "+",
-                Token::Minus => "-",
-                Token::Star => "*",
-                Token::Slash => "/",
-                Token::Percent => "%",
-                Token::Caret => "^",
-                Token::Hash => "#",
-                Token::Equal => "==",
-                Token::NotEqual => "~=",
-                Token::LessEqual => "<=",
-                Token::GreaterEqual => ">=",
-                Token::Less => "<",
-                Token::Greater => ">",
-                Token::Assign => "=",
-                Token::LeftParen => "(",
-                Token::RightParen => ")",
-                Token::LeftBrace => "{",
-                Token::RightBrace => "}",
-                Token::LeftBracket => "[",
-                Token::RightBracket => "]",
-                Token::DoubleColon => "::",
-                Token::Semicolon => ";",
-                Token::Colon => ":",
-                Token::Comma => ",",
-                Token::Dot => ".",
-                Token::Concat => "..",
-                Token::Dots => "...",
-                _ => "?",
-            };
-            text.into()
-        }
-    }
-}
 
 impl Parser<'_, '_> {
     fn advance(&mut self) -> Parse<()> {
@@ -212,7 +236,7 @@ impl Parser<'_, '_> {
     /// quotes with its escapes decoded, a long string as written.
     fn near(&self) -> String {
         match &self.token {
-            Token::Name(_) | Token::Number(_) => crate::shown(self.text),
+            Token::Eof => "<eof>".into(),
             Token::String(s) => match self.text.first() {
                 Some(&quote @ (b'"' | b'\'')) => {
                     let mut shown = vec![quote];
@@ -222,7 +246,7 @@ impl Parser<'_, '_> {
                 }
                 _ => crate::shown(self.text),
             },
-            other => describe(other),
+            _ => crate::shown(self.text),
         }
     }
 
@@ -296,6 +320,13 @@ impl Parser<'_, '_> {
     }
 
     fn block(&mut self) -> Parse<Block> {
+        self.captures.begin_block();
+        let block = self.block_contents()?;
+        self.captures.end_block();
+        Ok(block)
+    }
+
+    fn block_contents(&mut self) -> Parse<Block> {
         self.enter()?;
         let mut block = Block::default();
         loop {
@@ -360,15 +391,19 @@ impl Parser<'_, '_> {
             Token::For => self.for_statement(line),
             Token::Repeat => {
                 self.advance()?;
-                let body = self.block()?;
+                self.captures.begin_block();
+                let body = self.block_contents()?;
                 self.expect_match(Token::Until, "until", "repeat", line)?;
                 let condition = self.expr()?;
+                self.captures.end_block();
                 Ok(Statement::Repeat { body, condition })
             }
             Token::Function => {
                 self.advance()?;
+                let root = self.name()?;
+                self.captures.reference(&root);
                 let mut target = Expr {
-                    kind: ExprKind::Name(self.name()?),
+                    kind: ExprKind::Name(root),
                     line,
                 };
                 let mut method = false;
@@ -402,6 +437,7 @@ impl Parser<'_, '_> {
                 if self.token == Token::Function {
                     self.advance()?;
                     let name = self.name()?;
+                    self.captures.declare(&name);
                     let body = self.function_body(false, line)?;
                     return Ok(Statement::LocalFunction {
                         name,
@@ -419,6 +455,9 @@ impl Parser<'_, '_> {
                 } else {
                     Vec::new()
                 };
+                for name in &names {
+                    self.captures.declare(name);
+                }
                 Ok(Statement::Local {
                     names,
                     values,
@@ -490,7 +529,10 @@ impl Parser<'_, '_> {
                     None
                 };
                 self.expect(Token::Do, "do")?;
+                self.captures.begin_block();
+                self.captures.declare(&first);
                 let body = self.block()?;
+                self.captures.end_block();
                 self.expect_match(Token::End, "end", "for", line)?;
                 Ok(Statement::NumericFor {
                     var: first,
@@ -511,7 +553,12 @@ impl Parser<'_, '_> {
                 let call_line = self.line;
                 let values = self.expr_list()?;
                 self.expect(Token::Do, "do")?;
+                self.captures.begin_block();
+                for name in &names {
+                    self.captures.declare(name);
+                }
                 let body = self.block()?;
+                self.captures.end_block();
                 self.expect_match(Token::End, "end", "for", line)?;
                 Ok(Statement::GenericFor {
                     names,
@@ -579,7 +626,9 @@ impl Parser<'_, '_> {
             }
         }
         self.expect(Token::RightParen, ")")?;
-        let body = self.block()?;
+        self.captures.begin_function(&params);
+        let body = self.block_contents()?;
+        self.captures.end_function();
         let end_line = self.line;
         self.expect_match(Token::End, "end", "function", line)?;
         self.leave();
@@ -675,10 +724,14 @@ impl Parser<'_, '_> {
     fn primary_expr(&mut self) -> Parse<Expr> {
         let line = self.line;
         match self.token {
-            Token::Name(_) => Ok(Expr {
-                kind: ExprKind::Name(self.name()?),
-                line,
-            }),
+            Token::Name(_) => {
+                let name = self.name()?;
+                self.captures.reference(&name);
+                Ok(Expr {
+                    kind: ExprKind::Name(name),
+                    line,
+                })
+            }
             Token::LeftParen => {
                 self.advance()?;
                 let inner = self.expr()?;

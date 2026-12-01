@@ -68,19 +68,20 @@ pub(crate) fn compile_chunk(
     chunk: &str,
 ) -> Result<Result<SlotVal, String>, LuaError> {
     let budget = vm.heap.cap.saturating_sub(vm.heap.memory);
-    let block = match crate::parser::parse(
+    let (block, captured) = match crate::parser::parse(
         source,
         vm.limits.syntax_depth,
         vm.limits.string_length,
         budget,
         &mut vm.heap.fuel,
     ) {
-        Ok(block) => block,
+        Ok(parsed) => parsed,
         Err(ParseError::Syntax(e)) => return Ok(Err(format!("{chunk}:{}: {}", e.line, e.message))),
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
     let (proto, charged_protos) = match crate::compiler::compile(
         &block,
+        captured,
         chunk.into(),
         name,
         &mut vm.heap,

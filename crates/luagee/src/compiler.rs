@@ -16,7 +16,6 @@ use crate::lexer::SyntaxError;
 use crate::parser::ParseError;
 use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::LuaError;
 use crate::work::{self, Work};
 
 type Compile<T> = Result<T, ParseError>;
@@ -35,25 +34,18 @@ pub(super) const CAPTURE_FUEL: u64 = 4;
 /// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
 pub(crate) fn compile(
     block: &Block,
+    captured: Vec<bool>,
     chunk: Rc<str>,
     source: LocalHandle,
     heap: &mut Heap,
     max_depth: u32,
     max_upvalues: u8,
 ) -> Compile<(Rc<Proto>, usize)> {
-    let mut resolver = Resolver {
-        functions: Vec::new(),
-        scope: ScopeIndex::new(),
-        captured: Vec::new(),
-        depth: 0,
-        max_depth,
-    };
-    resolver.function(&[], block)?;
     let mut compiler = Compiler {
         heap,
         functions: Vec::new(),
         scope: ScopeIndex::new(),
-        captured: resolver.captured,
+        captured,
         declared: 0,
         chunk,
         source,
@@ -63,7 +55,14 @@ pub(crate) fn compile(
         charged_protos: 0,
     };
     match compiler.function_proto(&[], true, block, 0, 0) {
-        Ok(proto) => Ok((proto, compiler.charged_protos)),
+        Ok(proto) => {
+            debug_assert_eq!(
+                compiler.declared,
+                compiler.captured.len(),
+                "capture tracker matched every declaration"
+            );
+            Ok((proto, compiler.charged_protos))
+        }
         Err(error) => {
             compiler.heap.memory = compiler.heap.memory.saturating_sub(compiler.charged_protos);
             Err(error)
@@ -77,19 +76,19 @@ pub(crate) fn compile(
 // enclosing functions there are. Scanning each function's locals for each reference instead costs a reference
 // (enclosing functions x locals) steps, which a script of one-line statements can make the whole compile.
 
-struct ScopeIndex<T> {
+pub(crate) struct ScopeIndex<T> {
     by_name: BTreeMap<Name, Vec<T>>,
 }
 
 impl<T> ScopeIndex<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         ScopeIndex {
             by_name: BTreeMap::new(),
         }
     }
 
     /// `name` is declared, shadowing every earlier declaration of it that is still active.
-    fn declare(&mut self, name: &Name, entry: T) {
+    pub(crate) fn declare(&mut self, name: &Name, entry: T) {
         work::visit(Work::Names, 1);
         match self.by_name.get_mut(name) {
             Some(entries) => entries.push(entry),
@@ -101,7 +100,7 @@ impl<T> ScopeIndex<T> {
 
     /// The innermost declaration of `name` ends: the declarations it shadowed show again. Declarations end in the
     /// reverse of the order they were made, as scopes nest.
-    fn end(&mut self, name: &Name) {
+    pub(crate) fn end(&mut self, name: &Name) {
         work::visit(Work::Names, 1);
         let entries = self
             .by_name
@@ -115,250 +114,8 @@ impl<T> ScopeIndex<T> {
 
     /// The innermost active declaration of `name`, if any: none means a global. The caller counts the lookup (the
     /// ones that take an upvalue are paid for by it).
-    fn innermost(&self, name: &Name) -> Option<&T> {
+    pub(crate) fn innermost(&self, name: &Name) -> Option<&T> {
         self.by_name.get(name).and_then(|entries| entries.last())
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// The resolver: which local declarations a nested function captures. It declares names in exactly the order the
-// compiler does, so the n-th declaration of one is the n-th of the other.
-
-struct Resolver {
-    /// Per function being resolved, its blocks of (name, declaration) pairs.
-    functions: Vec<Vec<Vec<(Name, usize)>>>,
-    /// The active declarations: the function that made each (its index in `functions`) and its number.
-    scope: ScopeIndex<(usize, usize)>,
-    captured: Vec<bool>,
-    depth: u32,
-    max_depth: u32,
-}
-
-impl Resolver {
-    fn depth_line(&self) -> u32 {
-        0
-    }
-
-    fn enter(&mut self) -> Compile<()> {
-        self.depth += 1;
-        if self.depth > self.max_depth.saturating_mul(2) {
-            return Err(ParseError::Syntax(SyntaxError {
-                line: self.depth_line(),
-                message: "chunk has too many syntax levels".into(),
-            }));
-        }
-        Ok(())
-    }
-
-    fn declare(&mut self, name: &Name) {
-        let id = self.captured.len();
-        self.captured.push(false);
-        let function = self.functions.len() - 1;
-        self.scope.declare(name, (function, id));
-        let blocks = self.functions.last_mut().expect("a function");
-        blocks.last_mut().expect("a block").push((name.clone(), id));
-    }
-
-    /// The innermost block of the current function ends, and with it the names it declared.
-    fn end_block(&mut self) {
-        let block = self
-            .functions
-            .last_mut()
-            .expect("a function")
-            .pop()
-            .expect("a block");
-        for (name, _) in block.iter().rev() {
-            self.scope.end(name);
-        }
-    }
-
-    fn begin_block(&mut self) {
-        self.functions
-            .last_mut()
-            .expect("a function")
-            .push(Vec::new());
-    }
-
-    fn reference(&mut self, name: &Name) {
-        let current = self.functions.len() - 1;
-        work::visit(Work::Names, 1);
-        if let Some(&(function, id)) = self.scope.innermost(name) {
-            if function != current {
-                self.captured[id] = true;
-            }
-        }
-    }
-
-    fn function(&mut self, params: &[Name], body: &Block) -> Compile<()> {
-        self.enter()?;
-        self.functions.push(vec![Vec::new()]);
-        for param in params {
-            self.declare(param);
-        }
-        self.block_contents(body)?;
-        self.end_block();
-        self.functions.pop();
-        self.depth -= 1;
-        Ok(())
-    }
-
-    fn block(&mut self, block: &Block) -> Compile<()> {
-        self.begin_block();
-        self.block_contents(block)?;
-        self.end_block();
-        Ok(())
-    }
-
-    fn block_contents(&mut self, block: &Block) -> Compile<()> {
-        self.enter()?;
-        for statement in &block.statements {
-            self.statement(statement)?;
-        }
-        if let Some((values, _)) = &block.ret {
-            for value in values {
-                self.expr(value)?;
-            }
-        }
-        self.depth -= 1;
-        Ok(())
-    }
-
-    fn statement(&mut self, statement: &Statement) -> Compile<()> {
-        match statement {
-            Statement::Call(e) => self.expr(e),
-            Statement::Local { names, values, .. } => {
-                for value in values {
-                    self.expr(value)?;
-                }
-                for name in names {
-                    self.declare(name);
-                }
-                Ok(())
-            }
-            Statement::Assign {
-                targets, values, ..
-            } => {
-                for target in targets {
-                    self.expr(target)?;
-                }
-                for value in values {
-                    self.expr(value)?;
-                }
-                Ok(())
-            }
-            Statement::Do(block) => self.block(block),
-            Statement::While { condition, body } => {
-                self.expr(condition)?;
-                self.block(body)
-            }
-            Statement::Repeat { body, condition } => {
-                self.begin_block();
-                for statement in &body.statements {
-                    self.statement(statement)?;
-                }
-                if let Some((values, _)) = &body.ret {
-                    for value in values {
-                        self.expr(value)?;
-                    }
-                }
-                self.expr(condition)?;
-                self.end_block();
-                Ok(())
-            }
-            Statement::If { arms, otherwise } => {
-                for (condition, block) in arms {
-                    self.expr(condition)?;
-                    self.block(block)?;
-                }
-                if let Some(block) = otherwise {
-                    self.block(block)?;
-                }
-                Ok(())
-            }
-            Statement::NumericFor {
-                var,
-                start,
-                limit,
-                step,
-                body,
-                ..
-            } => {
-                self.expr(start)?;
-                self.expr(limit)?;
-                if let Some(step) = step {
-                    self.expr(step)?;
-                }
-                self.begin_block();
-                self.declare(var);
-                self.block(body)?;
-                self.end_block();
-                Ok(())
-            }
-            Statement::GenericFor {
-                names,
-                values,
-                body,
-                ..
-            } => {
-                for value in values {
-                    self.expr(value)?;
-                }
-                self.begin_block();
-                for name in names {
-                    self.declare(name);
-                }
-                self.block(body)?;
-                self.end_block();
-                Ok(())
-            }
-            Statement::LocalFunction { name, body } => {
-                self.declare(name);
-                self.function(&body.params, &body.body)
-            }
-            Statement::Break { .. } | Statement::Goto { .. } | Statement::Label { .. } => Ok(()),
-        }
-    }
-
-    /// Walks an expression in the compiler's order, with an explicit stack so long chains do not recurse.
-    fn expr(&mut self, expr: &Expr) -> Compile<()> {
-        let mut pending: Vec<&Expr> = vec![expr];
-        while let Some(e) = pending.pop() {
-            match &e.kind {
-                ExprKind::Name(name) => self.reference(name),
-                ExprKind::Function(body) => self.function(&body.params, &body.body)?,
-                ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
-                    pending.push(right);
-                    pending.push(left);
-                }
-                ExprKind::Unary(_, inner) | ExprKind::Paren(inner) => pending.push(inner),
-                ExprKind::Call(function, args) => {
-                    pending.extend(args.iter().rev());
-                    pending.push(function);
-                }
-                ExprKind::Method(object, _, args) => {
-                    pending.extend(args.iter().rev());
-                    pending.push(object);
-                }
-                ExprKind::Table(fields) => {
-                    for field in fields.iter().rev() {
-                        match field {
-                            Field::Positional(value) => pending.push(value),
-                            Field::Keyed(key, value) => {
-                                pending.push(value);
-                                pending.push(key);
-                            }
-                        }
-                    }
-                }
-                ExprKind::Nil
-                | ExprKind::True
-                | ExprKind::False
-                | ExprKind::Dots
-                | ExprKind::Number(_)
-                | ExprKind::String(_) => {}
-            }
-        }
-        Ok(())
     }
 }
 
@@ -685,11 +442,12 @@ impl Compiler<'_> {
         Ok(k)
     }
 
+    fn intern_string(&mut self, bytes: &[u8]) -> Compile<LocalHandle> {
+        self.heap.intern(bytes).map_err(ParseError::from_limit)
+    }
+
     fn string_constant(&mut self, bytes: &[u8]) -> Compile<u32> {
-        let s = self.heap.intern(bytes).map_err(|error| match error {
-            LuaError::Limit(limit) => ParseError::Limit(limit),
-            LuaError::Runtime(_) => unreachable!("interning only fails at a limit"),
-        })?;
+        let s = self.intern_string(bytes)?;
         self.constant(SlotVal::String(s))
     }
 
@@ -700,11 +458,7 @@ impl Compiler<'_> {
             ExprKind::True => SlotVal::Boolean(true),
             ExprKind::False => SlotVal::Boolean(false),
             ExprKind::Number(n) => SlotVal::Number(*n),
-            ExprKind::String(s) => SlotVal::String(
-                self.heap
-                    .intern(s)
-                    .map_err(|_| ParseError::Limit(Limit::Memory))?,
-            ),
+            ExprKind::String(s) => SlotVal::String(self.intern_string(s)?),
             ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
                 ExprKind::Number(n) => SlotVal::Number(crate::number::neg(n)),
                 _ => return Ok(None),
@@ -770,10 +524,7 @@ impl Compiler<'_> {
 
     /// Spends fuel on work about to be done: the compile ends there when the call cannot pay for it.
     fn pay(&mut self, fuel: u64) -> Compile<()> {
-        self.heap.fuel.spend(fuel).map_err(|error| match error {
-            LuaError::Limit(limit) => ParseError::Limit(limit),
-            LuaError::Runtime(_) => unreachable!("spending fuel only fails by running out"),
-        })
+        self.heap.fuel.spend(fuel).map_err(ParseError::from_limit)
     }
 
     /// The index of `function`'s upvalue for `name`, a local of the function `owner` above it, made (and made in the
@@ -861,9 +612,7 @@ impl Compiler<'_> {
             visited: Cell::new(0),
         };
         let bytes = proto.bytes();
-        self.heap
-            .charge(bytes)
-            .map_err(|_| ParseError::Limit(Limit::Memory))?;
+        self.heap.charge(bytes).map_err(ParseError::from_limit)?;
         self.charged_protos = self.charged_protos.saturating_add(bytes);
         self.leave();
         Ok(Rc::new(proto))
@@ -1282,26 +1031,38 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    fn emit_store_var(&mut self, var: Var, source: u8) {
+        match var {
+            Var::Local(register, false) => {
+                self.emit(Op::Move {
+                    a: register,
+                    b: source,
+                });
+            }
+            Var::Local(register, true) => {
+                self.emit(Op::SetCell {
+                    cell: register,
+                    b: source,
+                });
+            }
+            Var::Upvalue(upvalue) => {
+                self.emit(Op::SetUpvalue { upvalue, b: source });
+            }
+            Var::Global(k) => {
+                self.emit_set_global(source, k);
+            }
+        }
+    }
+
     fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Compile<()> {
         let base = self.free();
         if let ([target], [value]) = (targets, values) {
             match &target.kind {
                 ExprKind::Name(name) => match self.resolve(name)? {
                     Var::Local(register, false) => self.expr_to_reg(value, register)?,
-                    Var::Local(register, true) => {
+                    var => {
                         let v = self.expr_to_any(value)?;
-                        self.emit(Op::SetCell {
-                            cell: register,
-                            b: v,
-                        });
-                    }
-                    Var::Upvalue(upvalue) => {
-                        let v = self.expr_to_any(value)?;
-                        self.emit(Op::SetUpvalue { upvalue, b: v });
-                    }
-                    Var::Global(k) => {
-                        let v = self.expr_to_any(value)?;
-                        self.emit_set_global(v, k);
+                        self.emit_store_var(var, v);
                     }
                 },
                 ExprKind::Index(table, key) => {
@@ -1336,24 +1097,7 @@ impl Compiler<'_> {
                 (Var::Local(table, _), Some(key)) => {
                     self.emit_set_table(table, key, Rk(u16::from(source)));
                 }
-                (Var::Local(register, false), None) => {
-                    self.emit(Op::Move {
-                        a: register,
-                        b: source,
-                    });
-                }
-                (Var::Local(register, true), None) => {
-                    self.emit(Op::SetCell {
-                        cell: register,
-                        b: source,
-                    });
-                }
-                (Var::Upvalue(upvalue), _) => {
-                    self.emit(Op::SetUpvalue { upvalue, b: source });
-                }
-                (Var::Global(k), _) => {
-                    self.emit_set_global(source, k);
-                }
+                (var, _) => self.emit_store_var(var, source),
             }
         }
         self.set_free(base);
@@ -1783,10 +1527,8 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// `a and b and ...` or `a or b or ...` into `reg`, as a loop down the left spine.
-    fn logical_to_reg(&mut self, e: &Expr, op: BinOp, reg: u8) -> Compile<()> {
+    fn logical_spine(mut node: &Expr, op: BinOp) -> (&Expr, Vec<&Expr>) {
         let mut rights = Vec::new();
-        let mut node = e;
         while let ExprKind::Binary(o, left, right) = &node.kind {
             if *o != op {
                 break;
@@ -1794,14 +1536,21 @@ impl Compiler<'_> {
             rights.push(right.as_ref());
             node = left;
         }
+        rights.reverse();
+        (node, rights)
+    }
+
+    /// `a and b and ...` or `a or b or ...` into `reg`, as a loop down the left spine.
+    fn logical_to_reg(&mut self, e: &Expr, op: BinOp, reg: u8) -> Compile<()> {
+        let (first, rights) = Self::logical_spine(e, op);
         let target = if self.needs_temp(reg) {
             self.alloc(1)?
         } else {
             reg
         };
-        self.expr_to_reg(node, target)?;
+        self.expr_to_reg(first, target)?;
         let mut ends = Vec::new();
-        for right in rights.into_iter().rev() {
+        for right in rights {
             // `and` stops at the first false value, `or` at the first true one.
             self.emit(Op::Test {
                 a: target,
@@ -1841,23 +1590,13 @@ impl Compiler<'_> {
             ExprKind::Unary(UnOp::Not, inner) => self.jump_if(inner, !when)?,
             ExprKind::Paren(inner) => self.jump_if(inner, when)?,
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), _, _) => {
-                let mut operands = Vec::new();
-                let mut node = e;
-                while let ExprKind::Binary(o, left, right) = &node.kind {
-                    if o != op {
-                        break;
-                    }
-                    operands.push(right.as_ref());
-                    node = left;
-                }
-                operands.push(node);
-                operands.reverse();
+                let (first, rights) = Self::logical_spine(e, *op);
                 // `or` jumps out when an operand is true; `and` when one is false.
                 let decisive = *op == BinOp::Or;
-                let (last, rest) = operands.split_last().expect("two operands at least");
+                let (last, mid) = rights.split_last().expect("two operands at least");
                 let mut out = Vec::new();
                 let mut past = Vec::new();
-                for operand in rest {
+                for operand in std::iter::once(first).chain(mid.iter().copied()) {
                     let jumps = self.jump_if(operand, decisive)?;
                     if decisive == when {
                         out.extend(jumps);
@@ -1905,18 +1644,30 @@ impl Compiler<'_> {
         Ok(jumps)
     }
 
+    fn flush_list(&mut self, table: u8, pending: &mut u32, stored: &mut u32) {
+        if *pending > 0 {
+            self.emit(Op::SetList {
+                table,
+                count: *pending as u8 + 1,
+                start: *stored + 1,
+            });
+            *stored += *pending;
+            *pending = 0;
+            self.set_free(u32::from(table) + 1);
+        }
+    }
+
     fn table(&mut self, fields: &[Field], reg: u8) -> Compile<()> {
         let array = fields
             .iter()
             .filter(|f| matches!(f, Field::Positional(_)))
             .count();
         let hash = fields.len() - array;
-        let pc = self.emit(Op::NewTable {
+        self.emit(Op::NewTable {
             a: reg,
             array: array.min(u16::MAX as usize) as u16,
             hash: hash.min(u16::MAX as usize) as u16,
         });
-        let _ = pc;
         let mut pending = 0u32;
         let mut stored = 0u32;
         for (i, field) in fields.iter().enumerate() {
@@ -1936,28 +1687,12 @@ impl Compiler<'_> {
                     self.expr_to_next(value)?;
                     pending += 1;
                     if pending == FIELDS_PER_FLUSH {
-                        self.emit(Op::SetList {
-                            table: reg,
-                            count: pending as u8 + 1,
-                            start: stored + 1,
-                        });
-                        stored += pending;
-                        pending = 0;
-                        self.set_free(u32::from(reg) + 1);
+                        self.flush_list(reg, &mut pending, &mut stored);
                     }
                 }
                 Field::Keyed(key, value) => {
                     // Store in source order, as LuaJIT's constructors do: positional items first.
-                    if pending > 0 {
-                        self.emit(Op::SetList {
-                            table: reg,
-                            count: pending as u8 + 1,
-                            start: stored + 1,
-                        });
-                        stored += pending;
-                        pending = 0;
-                        self.set_free(u32::from(reg) + 1);
-                    }
+                    self.flush_list(reg, &mut pending, &mut stored);
                     let saved = self.free();
                     let key = self.expr_to_rk(key)?;
                     let value = self.expr_to_rk(value)?;
@@ -1966,13 +1701,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        if pending > 0 {
-            self.emit(Op::SetList {
-                table: reg,
-                count: pending as u8 + 1,
-                start: stored + 1,
-            });
-        }
+        self.flush_list(reg, &mut pending, &mut stored);
         self.set_free(u32::from(reg) + 1);
         Ok(())
     }
