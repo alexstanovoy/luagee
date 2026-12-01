@@ -4,9 +4,8 @@
 //! A corpus is a folder of scripts of one [`Kind`], which sets the limits they run under and how each must end.
 //! Scripts run on the calling thread: the caller chooses the native stack.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 #[allow(
     clippy::duplicate_mod,
@@ -106,7 +105,7 @@ impl Kind {
         }
         let chunk = script.file_name().expect("a file name").to_string_lossy();
         let ended = lua.lua.exec(&chunk, &source).map(|_| ());
-        let printed = lua.printed.borrow();
+        let printed = lua.printed.lock().unwrap();
         match self {
             Kind::Conformance => {
                 let expected = std::fs::read(script.with_extension("out"))
@@ -151,11 +150,11 @@ impl Kind {
 
 struct Interpreter {
     lua: Lua,
-    printed: Rc<RefCell<Vec<u8>>>,
+    printed: Arc<Mutex<Vec<u8>>>,
 }
 
 fn interpreter(limits: Limits, stress: GcStress, loader: impl Loader + 'static) -> Interpreter {
-    let printed = Rc::new(RefCell::new(Vec::new()));
+    let printed = Arc::new(Mutex::new(Vec::new()));
     let mut lua = Lua::new(
         limits,
         luagee::Keys {
@@ -167,7 +166,7 @@ fn interpreter(limits: Limits, stress: GcStress, loader: impl Loader + 'static) 
     let sink = printed.clone();
     lua.set_gc_stress(stress);
     lua.set_print(Box::new(move |line| {
-        sink.borrow_mut().extend_from_slice(line)
+        sink.lock().unwrap().extend_from_slice(line)
     }));
     lua.set_loader(loader);
     Interpreter { lua, printed }

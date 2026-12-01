@@ -5,9 +5,10 @@
 //! closing when a scope ends. Long left-associative chains (`a + b + c ...`, `x or y or z ...`) compile in loops;
 //! other nesting is bounded by `Limits::syntax_depth`.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 
 use crate::Limit;
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
@@ -35,12 +36,12 @@ pub(super) const CAPTURE_FUEL: u64 = 4;
 pub(crate) fn compile(
     block: &Block,
     captured: Vec<bool>,
-    chunk: Rc<str>,
+    chunk: Arc<str>,
     source: LocalHandle,
     heap: &mut Heap,
     max_depth: u32,
     max_upvalues: u8,
-) -> Compile<(Rc<Proto>, usize)> {
+) -> Compile<(Arc<Proto>, usize)> {
     let mut compiler = Compiler {
         heap,
         functions: Vec::new(),
@@ -159,7 +160,7 @@ struct FunctionState {
     strings: BTreeMap<LocalHandle, u32>,
     nil: Option<u32>,
     booleans: [Option<u32>; 2],
-    protos: Vec<Rc<Proto>>,
+    protos: Vec<Arc<Proto>>,
     captures: Vec<Capture>,
     /// The index of each upvalue by its name (the proto lists the names by index).
     upvalue_indices: BTreeMap<Name, u8>,
@@ -234,7 +235,7 @@ struct Compiler<'h> {
     scope: ScopeIndex<(usize, usize)>,
     captured: Vec<bool>,
     declared: usize,
-    chunk: Rc<str>,
+    chunk: Arc<str>,
     source: LocalHandle,
     depth: u32,
     max_depth: u32,
@@ -578,7 +579,7 @@ impl Compiler<'_> {
         body: &Block,
         line: u32,
         end_line: u32,
-    ) -> Compile<Rc<Proto>> {
+    ) -> Compile<Arc<Proto>> {
         self.enter()?;
         self.functions.push(FunctionState::new(vararg, line));
         if params.len() > MAX_LOCALS {
@@ -601,7 +602,10 @@ impl Compiler<'_> {
             code: f.code,
             lines: f.lines,
             constants: f.constants,
-            caches: vec![Cell::new(0); f.cache_count].into_boxed_slice(),
+            caches: (0..f.cache_count)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             protos: f.protos,
             captures: f.captures,
             locals: f.infos,
@@ -612,13 +616,13 @@ impl Compiler<'_> {
             chunk: self.chunk.clone(),
             source: self.source,
             line,
-            visited: Cell::new(0),
+            visited: AtomicU64::new(0),
         };
         let bytes = proto.bytes();
         self.heap.charge(bytes).map_err(ParseError::from_limit)?;
         self.charged_protos = self.charged_protos.saturating_add(bytes);
         self.leave();
-        Ok(Rc::new(proto))
+        Ok(Arc::new(proto))
     }
 
     fn block(&mut self, block: &Block, is_loop: bool, is_repeat: bool) -> Compile<()> {

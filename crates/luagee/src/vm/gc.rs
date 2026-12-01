@@ -6,7 +6,8 @@
 //! call's fuel; the next point goes on from there. Memory is recounted from what the sweep kept, plus what was
 //! charged in already-swept arenas/slots while it ran.
 
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
@@ -941,6 +942,9 @@ impl Vm {
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
         self.gc_shrink = false;
+        if let Some(cache) = self.run_cache.as_mut() {
+            cache.clear(self.gc_epoch);
+        }
         self.gc_threshold = if self.gc_requested {
             0
         } else {
@@ -1017,12 +1021,20 @@ impl Vm {
                         upvalues,
                         env,
                     } => {
-                        let (proto, cells, env) = (proto.clone(), upvalues.clone(), *env);
-                        for &c in cells.iter() {
+                        let len = upvalues.len();
+                        let env = *env;
+                        let proto = (proto.visited.load(Ordering::Relaxed) != self.gc_epoch)
+                            .then(|| proto.clone());
+                        for i in 0..len {
+                            let c = match heap.functions.get(f) {
+                                Function::Lua { upvalues, .. } => upvalues[i],
+                                Function::Native { .. } => unreachable!("checked Lua"),
+                            };
                             heap.gray_value(SlotVal::Cell(c));
                         }
                         heap.gray_value(SlotVal::Table(env));
-                        1 + cells.len() + self.trace_proto(proto)
+                        let proto_work = proto.map_or(0, |p| self.trace_proto(p));
+                        1 + len + proto_work
                     }
                     Function::Native { upvalues, .. } => {
                         let len = upvalues.len();
@@ -1093,14 +1105,15 @@ impl Vm {
     }
 
     /// Grays a function's constants and its nested functions' (once per collection); returns the work.
-    fn trace_proto(&mut self, proto: Rc<Proto>) -> usize {
+    fn trace_proto(&mut self, proto: Arc<Proto>) -> usize {
         let epoch = self.gc_epoch;
         let mut protos = vec![proto];
         let mut work = 0;
         while let Some(proto) = protos.pop() {
-            if proto.visited.replace(epoch) == epoch {
+            if proto.visited.load(Ordering::Relaxed) == epoch {
                 continue;
             }
+            proto.visited.store(epoch, Ordering::Relaxed);
             self.gc_protos += proto.bytes();
             for &constant in &proto.constants {
                 self.heap.gray_value(constant);

@@ -1,9 +1,8 @@
 //! `luagee`-backed Valkey scripting engine with readonly global protection, `redis`/`server` API,
 //! shebang flags, `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL`, and deterministic `MathMode::Deterministic`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use luagee::{Error, Keys, Limits, Lua, LuaError, MathMode, TableId, Value, Vm};
 
@@ -186,13 +185,13 @@ struct RegisteredFn {
 /// The Valkey scripting engine wrapping a `luagee::Lua` VM and shared `KvState`.
 pub struct ValkeyEngine {
     pub lua: Lua,
-    pub kv: Rc<RefCell<KvState>>,
+    pub kv: Arc<Mutex<KvState>>,
     real_g: TableId,
     proxy_g: TableId,
     runner: Value,
-    last_reply: Rc<RefCell<Option<RespValue>>>,
-    current_sha: Rc<RefCell<String>>,
-    pending_regs: Rc<RefCell<Option<Vec<RegisteredFn>>>>,
+    last_reply: Arc<Mutex<Option<RespValue>>>,
+    current_sha: Arc<Mutex<String>>,
+    pending_regs: Arc<Mutex<Option<Vec<RegisteredFn>>>>,
     compiled_eval: BTreeMap<String, Value>,
     compiled_funcs: BTreeMap<String, Value>,
     limits: Limits,
@@ -209,23 +208,23 @@ impl ValkeyEngine {
         keys: Keys,
         lua_enable_insecure_api: bool,
     ) -> Result<Self, Error> {
-        let kv = Rc::new(RefCell::new(KvState::new(lua_enable_insecure_api)));
+        let kv = Arc::new(Mutex::new(KvState::new(lua_enable_insecure_api)));
         Self::build(kv, limits, keys)
     }
 
     /// Rebuilds the underlying `luagee::Lua` VM (used by `SCRIPT FLUSH` and `CONFIG SET lua-enable-insecure-api`).
     pub fn reset_vm(&mut self) -> Result<(), Error> {
-        let kv = Rc::clone(&self.kv);
+        let kv = Arc::clone(&self.kv);
         let rebuilt = Self::build(kv, self.limits, self.keys)?;
         *self = rebuilt;
         Ok(())
     }
 
-    fn build(kv: Rc<RefCell<KvState>>, limits: Limits, keys: Keys) -> Result<Self, Error> {
+    fn build(kv: Arc<Mutex<KvState>>, limits: Limits, keys: Keys) -> Result<Self, Error> {
         let mut lua = Lua::new(limits, keys)?;
-        let last_reply: Rc<RefCell<Option<RespValue>>> = Rc::new(RefCell::new(None));
-        let current_sha: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-        let pending_regs: Rc<RefCell<Option<Vec<RegisteredFn>>>> = Rc::new(RefCell::new(None));
+        let last_reply: Arc<Mutex<Option<RespValue>>> = Arc::new(Mutex::new(None));
+        let current_sha: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let pending_regs: Arc<Mutex<Option<Vec<RegisteredFn>>>> = Arc::new(Mutex::new(None));
 
         let (cjson_t, _null) = json::build_table(&mut lua)?;
         lua.pin(Value::Table(cjson_t))?;
@@ -233,10 +232,10 @@ impl ValkeyEngine {
         lua.pin(Value::Table(cmsgpack_t))?;
         let struct_t = struct_lib::build_table(&mut lua)?;
         lua.pin(Value::Table(struct_t))?;
-        let redis_t = build_redis_table(&mut lua, Rc::clone(&kv), Rc::clone(&pending_regs))?;
+        let redis_t = build_redis_table(&mut lua, Arc::clone(&kv), Arc::clone(&pending_regs))?;
         lua.pin(Value::Table(redis_t))?;
 
-        let insecure = kv.borrow().lua_enable_insecure_api;
+        let insecure = kv.lock().unwrap().lua_enable_insecure_api;
         let setup_chunk = lua.load("valkey_sandbox", SANDBOX_SETUP.as_bytes())?;
         let setup_res = lua.call(
             setup_chunk,
@@ -267,12 +266,12 @@ impl ValkeyEngine {
         lua.unpin(Value::Table(struct_t))?;
         lua.unpin(Value::Table(redis_t))?;
 
-        let kv_run = Rc::clone(&kv);
-        let reply_slot = Rc::clone(&last_reply);
-        let sha_slot = Rc::clone(&current_sha);
+        let kv_run = Arc::clone(&kv);
+        let reply_slot = Arc::clone(&last_reply);
+        let sha_slot = Arc::clone(&current_sha);
         let runner = lua.function(
             "valkey_runner",
-            Rc::new(move |vm, args| {
+            Arc::new(move |vm, args| {
                 let func = vm.check_any(args, 0)?;
                 let mut call_args = Vec::new();
                 for i in 1..args.len() {
@@ -281,16 +280,16 @@ impl ValkeyEngine {
                 match vm.call(func, &call_args) {
                     Ok(values) => {
                         let ret = values.first().copied().unwrap_or(Value::Nil);
-                        let resp_ver = kv_run.borrow().script_resp;
+                        let resp_ver = kv_run.lock().unwrap().script_resp;
                         let resp = lua_to_resp(vm, ret, resp_ver)?;
-                        *reply_slot.borrow_mut() = Some(resp);
+                        *reply_slot.lock().unwrap() = Some(resp);
                         Ok(0)
                     }
                     Err(LuaError::Limit(limit)) => Err(LuaError::Limit(limit)),
                     Err(LuaError::Runtime(thrown)) => {
-                        let sha = sha_slot.borrow().clone();
+                        let sha = sha_slot.lock().unwrap().clone();
                         let reply = format_thrown_error(vm, thrown.value, &sha)?;
-                        *reply_slot.borrow_mut() = Some(reply);
+                        *reply_slot.lock().unwrap() = Some(reply);
                         Ok(0)
                     }
                 }
@@ -331,15 +330,15 @@ impl ValkeyEngine {
             "fcall" => self.cmd_fcall(&args[1..], false),
             "fcall_ro" => self.cmd_fcall(&args[1..], true),
             "config" => {
-                let prev_insecure = self.kv.borrow().lua_enable_insecure_api;
-                let reply = self.kv.borrow_mut().execute_command(args);
-                let new_insecure = self.kv.borrow().lua_enable_insecure_api;
+                let prev_insecure = self.kv.lock().unwrap().lua_enable_insecure_api;
+                let reply = self.kv.lock().unwrap().execute_command(args);
+                let new_insecure = self.kv.lock().unwrap().lua_enable_insecure_api;
                 if prev_insecure != new_insecure {
                     self.reset_vm()?;
                 }
                 Ok(reply)
             }
-            _ => Ok(self.kv.borrow_mut().execute_command(args)),
+            _ => Ok(self.kv.lock().unwrap().execute_command(args)),
         }
     }
 
@@ -364,11 +363,11 @@ impl ValkeyEngine {
                     ));
                 }
                 let _ = flags;
-                let sha = self.kv.borrow_mut().cache_load_script(source);
+                let sha = self.kv.lock().unwrap().cache_load_script(source);
                 Ok(RespValue::bulk(sha.into_bytes()))
             }
             "exists" => {
-                let kv = self.kv.borrow();
+                let kv = self.kv.lock().unwrap();
                 let res = args[1..]
                     .iter()
                     .map(|sha| RespValue::Integer(i64::from(kv.script_exists(sha))))
@@ -376,7 +375,7 @@ impl ValkeyEngine {
                 Ok(RespValue::Array(res))
             }
             "show" if args.len() == 2 => {
-                if let Some((_, src)) = self.kv.borrow_mut().lookup_script(&args[1], false) {
+                if let Some((_, src)) = self.kv.lock().unwrap().lookup_script(&args[1], false) {
                     Ok(RespValue::bulk(src))
                 } else {
                     Ok(RespValue::err(
@@ -385,7 +384,7 @@ impl ValkeyEngine {
                 }
             }
             "flush" => {
-                self.kv.borrow_mut().flush_scripts();
+                self.kv.lock().unwrap().flush_scripts();
                 self.reset_vm()?;
                 Ok(RespValue::ok())
             }
@@ -412,7 +411,7 @@ impl ValkeyEngine {
                 return Ok(reply);
             }
         };
-        let sha = self.kv.borrow_mut().cache_eval_script(source);
+        let sha = self.kv.lock().unwrap().cache_eval_script(source);
         let reply = self.run_eval_source(cmd_name, &sha, source, keys, argv, read_only)?;
         Ok(reply)
     }
@@ -426,7 +425,7 @@ impl ValkeyEngine {
             self.record_eval_stat(cmd_name, &reply, true);
             return Ok(reply);
         }
-        let Some((sha, source)) = self.kv.borrow_mut().lookup_script(&args[0], true) else {
+        let Some((sha, source)) = self.kv.lock().unwrap().lookup_script(&args[0], true) else {
             let reply = RespValue::err(b"NOSCRIPT No matching script. Please use EVAL.".to_vec());
             self.record_eval_stat(cmd_name, &reply, false);
             return Ok(reply);
@@ -462,7 +461,7 @@ impl ValkeyEngine {
         if flags.has_shebang
             && !flags.allow_oom
             && !flags.no_writes
-            && self.kv.borrow().maxmemory > 0
+            && self.kv.lock().unwrap().maxmemory > 0
         {
             let reply =
                 RespValue::err(b"OOM command not allowed when used memory > 'maxmemory'.".to_vec());
@@ -491,7 +490,7 @@ impl ValkeyEngine {
 
         // Keep compiled chunk cache aligned with LRU evictions to avoid unbounded pinned roots.
         if self.compiled_eval.len() > 600 {
-            let kv = self.kv.borrow();
+            let kv = self.kv.lock().unwrap();
             let stale: Vec<String> = self
                 .compiled_eval
                 .keys()
@@ -565,10 +564,10 @@ impl ValkeyEngine {
                     }
                 };
                 self.lua.set_env(chunk, self.proxy_g)?;
-                *self.pending_regs.borrow_mut() = Some(Vec::new());
+                *self.pending_regs.lock().unwrap() = Some(Vec::new());
                 self.lua.begin_tick();
                 let load_res = self.lua.call(chunk, &[]);
-                let regs = self.pending_regs.borrow_mut().take().unwrap_or_default();
+                let regs = self.pending_regs.lock().unwrap().take().unwrap_or_default();
                 if let Err(err) = load_res {
                     for r in regs {
                         let _ = self.lua.unpin(r.callback);
@@ -576,7 +575,7 @@ impl ValkeyEngine {
                     return Ok(RespValue::err(format!("ERR {err}").into_bytes()));
                 }
                 if !replace {
-                    let kv = self.kv.borrow();
+                    let kv = self.kv.lock().unwrap();
                     if kv.functions.values().any(|f| f.library == lib_name) {
                         for r in regs {
                             let _ = self.lua.unpin(r.callback);
@@ -589,14 +588,15 @@ impl ValkeyEngine {
                 // Remove old functions of this library when replacing.
                 let old_names: Vec<String> = self
                     .kv
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .functions
                     .iter()
                     .filter(|(_, f)| f.library == lib_name)
                     .map(|(k, _)| k.clone())
                     .collect();
                 for old in old_names {
-                    self.kv.borrow_mut().functions.remove(&old);
+                    self.kv.lock().unwrap().functions.remove(&old);
                     if let Some(cb) = self.compiled_funcs.remove(&old) {
                         let _ = self.lua.unpin(cb);
                     }
@@ -606,7 +606,7 @@ impl ValkeyEngine {
                     if let Some(prev) = self.compiled_funcs.insert(key.clone(), reg.callback) {
                         let _ = self.lua.unpin(prev);
                     }
-                    self.kv.borrow_mut().functions.insert(
+                    self.kv.lock().unwrap().functions.insert(
                         key,
                         LoadedFunction {
                             library: lib_name.clone(),
@@ -619,7 +619,7 @@ impl ValkeyEngine {
                 Ok(RespValue::bulk(lib_name.into_bytes()))
             }
             "flush" => {
-                self.kv.borrow_mut().functions.clear();
+                self.kv.lock().unwrap().functions.clear();
                 self.reset_vm()?;
                 Ok(RespValue::ok())
             }
@@ -627,7 +627,8 @@ impl ValkeyEngine {
                 let lib = String::from_utf8_lossy(&args[1]).into_owned();
                 let to_remove: Vec<String> = self
                     .kv
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .functions
                     .iter()
                     .filter(|(_, f)| f.library.eq_ignore_ascii_case(&lib))
@@ -637,7 +638,7 @@ impl ValkeyEngine {
                     return Ok(RespValue::err(b"ERR Library not found".to_vec()));
                 }
                 for k in to_remove {
-                    self.kv.borrow_mut().functions.remove(&k);
+                    self.kv.lock().unwrap().functions.remove(&k);
                     if let Some(cb) = self.compiled_funcs.remove(&k) {
                         let _ = self.lua.unpin(cb);
                     }
@@ -660,7 +661,7 @@ impl ValkeyEngine {
             return Ok(reply);
         }
         let fn_key = String::from_utf8_lossy(&args[0]).to_ascii_lowercase();
-        let Some(meta) = self.kv.borrow().functions.get(&fn_key).cloned() else {
+        let Some(meta) = self.kv.lock().unwrap().functions.get(&fn_key).cloned() else {
             let reply = RespValue::err(b"ERR Function not found".to_vec());
             self.record_eval_stat(cmd_name, &reply, false);
             return Ok(reply);
@@ -699,7 +700,7 @@ impl ValkeyEngine {
         allow_oom: bool,
     ) -> Result<RespValue, Error> {
         {
-            let mut kv = self.kv.borrow_mut();
+            let mut kv = self.kv.lock().unwrap();
             kv.in_script = true;
             kv.script_db = Some(kv.client_db);
             kv.script_frozen_ms = Some(kv.now_ms);
@@ -709,8 +710,8 @@ impl ValkeyEngine {
             kv.script_resp = 2;
             kv.script_counted_errors.clear();
         }
-        *self.current_sha.borrow_mut() = sha.to_owned();
-        *self.last_reply.borrow_mut() = None;
+        *self.current_sha.lock().unwrap() = sha.to_owned();
+        *self.last_reply.lock().unwrap() = None;
 
         let mut call_args = Vec::with_capacity(1 + extra_args.len());
         call_args.push(func);
@@ -720,7 +721,7 @@ impl ValkeyEngine {
         let call_res = self.lua.call(self.runner, &call_args);
 
         let counted_inner = {
-            let mut kv = self.kv.borrow_mut();
+            let mut kv = self.kv.lock().unwrap();
             kv.in_script = false;
             kv.script_db = None;
             kv.script_frozen_ms = None;
@@ -734,11 +735,12 @@ impl ValkeyEngine {
 
         let reply = self
             .last_reply
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .take()
             .unwrap_or(RespValue::Null);
         {
-            let mut kv = self.kv.borrow_mut();
+            let mut kv = self.kv.lock().unwrap();
             let stat = kv.cmdstats.entry(cmd_name.to_owned()).or_default();
             stat.calls += 1;
             if let RespValue::Error(ref msg) = reply {
@@ -752,7 +754,7 @@ impl ValkeyEngine {
     }
 
     fn record_eval_stat(&mut self, cmd_name: &str, reply: &RespValue, rejected: bool) {
-        let mut kv = self.kv.borrow_mut();
+        let mut kv = self.kv.lock().unwrap();
         let stat = kv.cmdstats.entry(cmd_name.to_owned()).or_default();
         if rejected {
             stat.rejected_calls += 1;
@@ -770,27 +772,27 @@ impl ValkeyEngine {
 
 fn build_redis_table(
     lua: &mut Lua,
-    kv: Rc<RefCell<KvState>>,
-    pending_regs: Rc<RefCell<Option<Vec<RegisteredFn>>>>,
+    kv: Arc<Mutex<KvState>>,
+    pending_regs: Arc<Mutex<Option<Vec<RegisteredFn>>>>,
 ) -> Result<TableId, Error> {
     let table = lua.vm().new_table().map_err(map_lua_err)?;
     lua.pin(Value::Table(table))?;
 
-    let kv_call = Rc::clone(&kv);
+    let kv_call = Arc::clone(&kv);
     let call_fn = lua.function(
         "redis.call",
-        Rc::new(move |vm, args| lua_redis_call(vm, args, &kv_call, true)),
+        Arc::new(move |vm, args| lua_redis_call(vm, args, &kv_call, true)),
     )?;
 
-    let kv_pcall = Rc::clone(&kv);
+    let kv_pcall = Arc::clone(&kv);
     let pcall_fn = lua.function(
         "redis.pcall",
-        Rc::new(move |vm, args| lua_redis_call(vm, args, &kv_pcall, false)),
+        Arc::new(move |vm, args| lua_redis_call(vm, args, &kv_pcall, false)),
     )?;
 
     let error_reply = lua.function(
         "redis.error_reply",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let s = vm.check_string(args, 0)?;
             let raw = vm.bytes(Value::String(s)).unwrap_or_default();
             let trimmed = raw.strip_prefix(b"-").unwrap_or(raw);
@@ -809,7 +811,7 @@ fn build_redis_table(
 
     let status_reply = lua.function(
         "redis.status_reply",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let s = vm.check_string(args, 0)?;
             let raw = vm.bytes(Value::String(s)).unwrap_or_default();
             let sanitized = sanitize_single_line(raw);
@@ -822,7 +824,7 @@ fn build_redis_table(
 
     let sha1hex_fn = lua.function(
         "redis.sha1hex",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             if args.len() != 1 {
                 return Err(vm.error("ERR wrong number of arguments"));
             }
@@ -838,10 +840,10 @@ fn build_redis_table(
         }),
     )?;
 
-    let kv_log = Rc::clone(&kv);
+    let kv_log = Arc::clone(&kv);
     let log_fn = lua.function(
         "redis.log",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             if args.len() < 2 {
                 return Err(vm.error("ERR server.log() requires two arguments or more."));
             }
@@ -863,15 +865,15 @@ fn build_redis_table(
                     _ => {}
                 }
             }
-            kv_log.borrow_mut().logs.push(msg);
+            kv_log.lock().unwrap().logs.push(msg);
             Ok(0)
         }),
     )?;
 
-    let kv_resp = Rc::clone(&kv);
+    let kv_resp = Arc::clone(&kv);
     let setresp_fn = lua.function(
         "redis.setresp",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             if args.len() != 1 {
                 return Err(vm.error("ERR server.setresp() requires one argument."));
             }
@@ -879,20 +881,20 @@ fn build_redis_table(
             if ver != 2 && ver != 3 {
                 return Err(vm.error("ERR RESP version must be 2 or 3."));
             }
-            kv_resp.borrow_mut().script_resp = ver as u8;
+            kv_resp.lock().unwrap().script_resp = ver as u8;
             Ok(0)
         }),
     )?;
 
     let replicate_commands = lua.function(
         "redis.replicate_commands",
-        Rc::new(|vm, _| vm.results(&[Value::Boolean(true)])),
+        Arc::new(|vm, _| vm.results(&[Value::Boolean(true)])),
     )?;
 
-    let kv_repl = Rc::clone(&kv);
+    let kv_repl = Arc::clone(&kv);
     let set_repl = lua.function(
         "redis.set_repl",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             if args.len() != 1 {
                 return Err(vm.error("ERR server.set_repl() requires one argument."));
             }
@@ -900,31 +902,31 @@ fn build_redis_table(
             if !(0..=3).contains(&flags) {
                 return Err(vm.error("ERR Invalid replication flags."));
             }
-            kv_repl.borrow_mut().script_repl = flags as u8;
+            kv_repl.lock().unwrap().script_repl = flags as u8;
             Ok(0)
         }),
     )?;
 
-    let kv_acl = Rc::clone(&kv);
+    let kv_acl = Arc::clone(&kv);
     let acl_check_cmd = lua.function(
         "redis.acl_check_cmd",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             let cmd_args = extract_command_args(vm, args)?;
-            match kv_acl.borrow().acl_check_cmd(&cmd_args) {
+            match kv_acl.lock().unwrap().acl_check_cmd(&cmd_args) {
                 Ok(allowed) => vm.results(&[Value::Boolean(allowed)]),
                 Err(msg) => Err(vm.error(msg)),
             }
         }),
     )?;
 
-    let breakpoint_fn = lua.function("redis.breakpoint", Rc::new(|_, _| Ok(0)))?;
-    let debug_fn = lua.function("redis.debug", Rc::new(|_, _| Ok(0)))?;
+    let breakpoint_fn = lua.function("redis.breakpoint", Arc::new(|_, _| Ok(0)))?;
+    let debug_fn = lua.function("redis.debug", Arc::new(|_, _| Ok(0)))?;
 
-    let regs_slot = Rc::clone(&pending_regs);
+    let regs_slot = Arc::clone(&pending_regs);
     let register_fn = lua.function(
         "redis.register_function",
-        Rc::new(move |vm, args| {
-            let mut guard = regs_slot.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut guard = regs_slot.lock().unwrap();
             let Some(ref mut regs) = *guard else {
                 return Err(vm.error(
                     "ERR server.register_function can only be called during FUNCTION LOAD",
@@ -1023,7 +1025,7 @@ fn build_redis_table(
 fn lua_redis_call(
     vm: &mut Vm,
     args: luagee::Args,
-    kv: &Rc<RefCell<KvState>>,
+    kv: &Arc<Mutex<KvState>>,
     raise_on_error: bool,
 ) -> Result<usize, LuaError> {
     if args.is_empty() {
@@ -1031,7 +1033,7 @@ fn lua_redis_call(
     }
     let cmd_args = extract_command_args(vm, args)?;
     let (reply, resp_ver) = {
-        let mut state = kv.borrow_mut();
+        let mut state = kv.lock().unwrap();
         let reply = state.execute_command(&cmd_args);
         let ver = state.script_resp;
         (reply, ver)

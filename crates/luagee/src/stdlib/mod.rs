@@ -10,7 +10,7 @@ mod pattern;
 mod string;
 mod table;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
@@ -269,9 +269,9 @@ impl Vm {
         Ok(self.to_str_id(s))
     }
 
-    pub(crate) fn check_string_rc(&mut self, args: Args, i: usize) -> Result<Rc<[u8]>, LuaError> {
+    pub(crate) fn check_string_arc(&mut self, args: Args, i: usize) -> Result<Arc<[u8]>, LuaError> {
         let s = self.check_string_local(args, i)?;
-        Ok(self.heap.string_rc(s))
+        Ok(self.heap.string_arc(s))
     }
 
     pub(crate) fn opt_string_local(
@@ -286,14 +286,14 @@ impl Vm {
         }
     }
 
-    pub(crate) fn opt_string_rc(
+    pub(crate) fn opt_string_arc(
         &mut self,
         args: Args,
         i: usize,
-    ) -> Result<Option<Rc<[u8]>>, LuaError> {
+    ) -> Result<Option<Arc<[u8]>>, LuaError> {
         Ok(self
             .opt_string_local(args, i)?
-            .map(|s| self.heap.string_rc(s)))
+            .map(|s| self.heap.string_arc(s)))
     }
 
     /// A string argument (coercing numbers), or None for missing/nil.

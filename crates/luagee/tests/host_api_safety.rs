@@ -1,9 +1,11 @@
 //! Security regressions at the public embedding boundary.
 
-use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use luagee::{Args, Error, GcStress, Keys, Limits, Lua, Value};
 
@@ -82,7 +84,7 @@ fn host_raw_set_growth_overwrite_and_migration_stay_linear() {
     register(
         &mut lua,
         "fill_and_migrate",
-        Rc::new(|vm, _| {
+        Arc::new(|vm, _| {
             let list = vm.new_table()?;
             for index in 1..=1000 {
                 let n = Value::Number(f64::from(index));
@@ -109,21 +111,21 @@ fn host_raw_set_growth_overwrite_and_migration_stay_linear() {
 #[cfg_attr(test, test)]
 fn saved_argument_contexts_cannot_read_a_later_callback() {
     let mut lua = interpreter();
-    let saved = Rc::new(Cell::<Option<Args>>::new(None));
+    let saved = Arc::new(Mutex::<Option<Args>>::new(None));
     let capture = saved.clone();
     register(
         &mut lua,
         "save",
-        Rc::new(move |_, args| {
-            capture.set(Some(args));
+        Arc::new(move |_, args| {
+            *capture.lock().unwrap() = Some(args);
             Ok(0)
         }),
     );
     register(
         &mut lua,
         "read",
-        Rc::new(move |vm, _| {
-            let args = saved.get().expect("the script saved an argument context");
+        Arc::new(move |vm, _| {
+            let args = (*saved.lock().unwrap()).expect("the script saved an argument context");
             assert_eq!(vm.arg(args, 0), Value::Nil);
             assert!(vm.opt_integer(args, 0, 0).is_err());
             assert!(vm.opt_string(args, 0).is_err());
@@ -141,7 +143,7 @@ fn saved_argument_contexts_cannot_read_a_later_callback() {
     register(
         &mut lua,
         "outer",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let function = vm.check_any(args, 0)?;
             vm.call(function, &[])?;
             let value = vm.check_any(args, 1)?;
@@ -192,7 +194,7 @@ fn hash_churn_pays_for_rebuilding_without_storage_growth() {
     register(
         &mut lua,
         "churn",
-        Rc::new(|vm, _| {
+        Arc::new(|vm, _| {
             let table = vm.new_table()?;
             for index in 0..1024 {
                 vm.raw_set(
@@ -234,7 +236,7 @@ fn interrupted_migration_leaves_the_original_table_valid() {
     register(
         &mut lua,
         "blocked",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let table = vm.check_table(args, 0)?;
             vm.charge_fuel(49_500)?;
             vm.raw_set(table, Value::Number(1.0), Value::Number(1.0))?;
@@ -272,17 +274,17 @@ fn require_retries_after_fuel_exhaustion_during_cache_commit() {
             },
         )
         .expect("interpreter");
-        let drain = Rc::new(Cell::new(true));
-        let succeeded = Rc::new(Cell::new(false));
+        let drain = Arc::new(AtomicBool::new(true));
+        let succeeded = Arc::new(AtomicBool::new(false));
         let phase = drain.clone();
         let finished = succeeded.clone();
         register(
             &mut lua,
             "loader",
-            Rc::new(move |vm, _| {
-                if phase.get() {
+            Arc::new(move |vm, _| {
+                if phase.load(Ordering::Relaxed) {
                     vm.charge_fuel(20)?;
-                    finished.set(true);
+                    finished.store(true, Ordering::Relaxed);
                     Ok(0)
                 } else {
                     vm.results(&[Value::Number(71.0)])
@@ -297,11 +299,13 @@ fn require_retries_after_fuel_exhaustion_during_cache_commit() {
         }
         lua.begin_tick();
         let ended = lua.exec("commit", b"return require('retry')");
-        if !succeeded.get() || !matches!(ended, Err(Error::Limit(luagee::Limit::FuelPerCall))) {
+        if !succeeded.load(Ordering::Relaxed)
+            || !matches!(ended, Err(Error::Limit(luagee::Limit::FuelPerCall)))
+        {
             continue;
         }
         observed_edge = true;
-        drain.set(false);
+        drain.store(false, Ordering::Relaxed);
         lua.begin_tick();
         let values = lua
             .exec("retry", b"return require('retry')")
@@ -417,7 +421,7 @@ fn callback_panic_does_not_leave_an_active_callback_context() {
         register(
             &mut lua,
             "host_panic",
-            Rc::new(|_, _| panic!("host callback failure")),
+            Arc::new(|_, _| panic!("host callback failure")),
         );
         let probe = lua
             .load("probe", b"return coroutine.running()")
@@ -458,7 +462,7 @@ fn callback_loop_results_remain_charged_until_return() {
     register(
         &mut lua,
         "retain_loop",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let make = vm.check_any(args, 0)?;
             for _ in 0..20_000 {
                 drop(vm.call(make, &[])?);
@@ -488,23 +492,23 @@ fn catching_a_nested_panic_cannot_resume_the_interpreter() {
         &b"local a,b,c=1,2,3 xpcall(swallow,handler,function() coroutine.resume(coroutine.create(host_panic)) end) return a+b+c"[..],
     ] {
         let mut lua = interpreter();
-        register(&mut lua, "host_panic", Rc::new(|_, _| panic!("nested host panic")));
-        register(&mut lua, "swallow", Rc::new(|vm, args| {
+        register(&mut lua, "host_panic", Arc::new(|_, _| panic!("nested host panic")));
+        register(&mut lua, "swallow", Arc::new(|vm, args| {
             let function = vm.check_any(args, 0)?;
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.call(function, &[])));
             assert!(caught.is_err());
             Ok(0)
         }));
-        let handled = Rc::new(Cell::new(false));
+        let handled = Arc::new(AtomicBool::new(false));
         let observed = handled.clone();
-        register(&mut lua, "handler", Rc::new(move |vm, args| {
-            observed.set(true);
+        register(&mut lua, "handler", Arc::new(move |vm, args| {
+            observed.store(true, Ordering::Relaxed);
             let value = vm.arg(args, 0);
             vm.results(&[value])
         }));
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lua.exec("nested_panic", source)));
         assert!(matches!(ended, Ok(Err(Error::Runtime { message, .. })) if message.contains("interpreter retired")));
-        assert!(!handled.get(), "retirement bypasses Lua error handlers");
+        assert!(!handled.load(Ordering::Relaxed), "retirement bypasses Lua error handlers");
         assert!(lua.exec("after", b"return 71").is_err());
     }
 }
@@ -521,7 +525,7 @@ fn poke_retired(lua: &mut Lua) {
         let _ = lua.pin(Value::Table(globals));
         let _ = lua.unpin(Value::Table(globals));
         let _ = lua.userdata(Box::new(1u8), None);
-        let _ = lua.function("f", Rc::new(|_, _| Ok(0)));
+        let _ = lua.function("f", Arc::new(|_, _| Ok(0)));
         lua.begin_tick();
         let _ = lua.exec("x", b"return 1");
         let _ = lua.call_with_budget(Value::Nil, &[], 10, luagee::Limit::FuelPerCall, true);
@@ -576,12 +580,12 @@ fn payload_drop_panics_retire_the_interpreter() {
     poke_retired(&mut lua);
 
     // 3. Nested Vm::call where the callback catches the Rust unwind.
-    let effects = Rc::new(Cell::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
     let mut lua = interpreter();
     register(
         &mut lua,
         "swallow",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let function = vm.check_any(args, 0)?;
             assert!(catch_unwind(AssertUnwindSafe(|| vm.call(function, &[]))).is_err());
             Ok(0)
@@ -591,15 +595,15 @@ fn payload_drop_panics_retire_the_interpreter() {
     register(
         &mut lua,
         "side_effect",
-        Rc::new(move |_, _| {
-            side_effects.set(side_effects.get() + 1);
+        Arc::new(move |_, _| {
+            side_effects.fetch_add(1, Ordering::Relaxed);
             Ok(0)
         }),
     );
     register(
         &mut lua,
         "bomb",
-        Rc::new(|vm, _| {
+        Arc::new(|vm, _| {
             vm.userdata(PanicOnDrop, None, 0)?;
             Ok(0)
         }),
@@ -615,7 +619,7 @@ fn payload_drop_panics_retire_the_interpreter() {
         matches!(&ended, Ok(Err(Error::Runtime { message, .. })) if message.contains("retired")),
         "{ended:?}"
     );
-    assert_eq!(effects.get(), 0);
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
     poke_retired(&mut lua);
 }
 

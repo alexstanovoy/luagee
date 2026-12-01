@@ -132,6 +132,9 @@ impl Vm {
         from: LocalHandle,
         outcome: Result<Exec, LuaError>,
     ) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
+        if self.retired {
+            return Err(self.error(crate::error::RETIRED_MESSAGE));
+        }
         let copy_values = |vm: &mut Self, range: std::ops::Range<usize>, release: bool| {
             let bytes = range
                 .len()
@@ -160,6 +163,7 @@ impl Vm {
                     Ok(values) => (Ok(Ok(values)), ThreadStatus::Suspended),
                     Err(limit) => {
                         self.release_dead_stack();
+                        self.heap.threads.get_mut(co).errored = true;
                         (Err(limit), ThreadStatus::Dead)
                     }
                 }
@@ -170,12 +174,14 @@ impl Vm {
                     Ok(values) => (Ok(Ok(values)), ThreadStatus::Dead),
                     Err(limit) => {
                         self.release_dead_stack();
+                        self.heap.threads.get_mut(co).errored = true;
                         (Err(limit), ThreadStatus::Dead)
                     }
                 }
             }
             Err(LuaError::Runtime(thrown)) => {
                 self.release_dead_stack();
+                self.heap.threads.get_mut(co).errored = true;
                 (
                     Ok(Err(SlotVal::from_validated(thrown.value))),
                     ThreadStatus::Dead,
@@ -183,6 +189,7 @@ impl Vm {
             }
             Err(limit @ LuaError::Limit(_)) => {
                 self.release_dead_stack();
+                self.heap.threads.get_mut(co).errored = true;
                 (Err(limit), ThreadStatus::Dead)
             }
         };

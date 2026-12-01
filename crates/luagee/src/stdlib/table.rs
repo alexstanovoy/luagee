@@ -229,7 +229,7 @@ fn move_key(index: f64) -> i64 {
 fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
     // Shared, not copied: the range may be empty and the separator never used.
-    let separator = vm.opt_string_rc(args, 1)?;
+    let separator = vm.opt_string_arc(args, 1)?;
     let separator = separator.as_deref().unwrap_or(b"");
     let first = vm.opt_integer(args, 2, 1)?;
     let last = match vm.arg_slot(args, 3) {

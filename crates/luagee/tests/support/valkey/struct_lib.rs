@@ -1,6 +1,6 @@
 //! Compact pure-Rust Redis/Valkey `struct` Lua library (`struct.pack`, `struct.unpack`, `struct.size`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Error, Lua, LuaError, TableId, Value, Vm};
 
@@ -17,7 +17,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let pack = lua.function(
         "struct.pack",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let fmt_id = vm.check_string(args, 0)?;
             let fmt = vm.bytes(Value::String(fmt_id)).unwrap_or_default().to_vec();
             let mut endian = Endian::Little;
@@ -100,7 +100,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let unpack = lua.function(
         "struct.unpack",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let fmt_id = vm.check_string(args, 0)?;
             let fmt = vm.bytes(Value::String(fmt_id)).unwrap_or_default().to_vec();
             let data_id = vm.check_string(args, 1)?;
@@ -218,7 +218,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let size_fn = lua.function(
         "struct.size",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let fmt_id = vm.check_string(args, 0)?;
             let fmt = vm.bytes(Value::String(fmt_id)).unwrap_or_default().to_vec();
             let mut max_align = 1usize;

@@ -1,6 +1,6 @@
 //! Compact pure-Rust `cmsgpack` Lua library matching Valkey's `lua_cmsgpack` behavior.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Error, Lua, LuaError, TableId, Value, Vm};
 
@@ -13,7 +13,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let pack = lua.function(
         "cmsgpack.pack",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let n = args.len();
             if n == 0 {
                 return Err(vm.error("cmsgpack.pack requires at least one argument"));
@@ -30,7 +30,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let unpack = lua.function(
         "cmsgpack.unpack",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let s = vm.check_string(args, 0)?;
             let bytes = vm.bytes(Value::String(s)).unwrap_or_default().to_vec();
             vm.charge_fuel(1 + (bytes.len() / 16) as u64)?;
@@ -49,7 +49,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let unpack_one = lua.function(
         "cmsgpack.unpack_one",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let s = vm.check_string(args, 0)?;
             let offset = vm.opt_integer(args, 1, 0)?;
             unpack_limit_impl(vm, s, 1, offset)
@@ -58,7 +58,7 @@ pub fn build_table(lua: &mut Lua) -> Result<TableId, Error> {
 
     let unpack_limit = lua.function(
         "cmsgpack.unpack_limit",
-        Rc::new(|vm, args| {
+        Arc::new(|vm, args| {
             let s = vm.check_string(args, 0)?;
             let limit = vm.check_integer(args, 1)?;
             let offset = vm.opt_integer(args, 2, 0)?;

@@ -1,7 +1,8 @@
 //! Compiled functions: compact 8-byte register bytecode, 16-byte constants, inline field caches, and line numbers.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
@@ -289,8 +290,8 @@ pub(crate) struct Proto {
     /// Numbers, strings, booleans and nil.
     pub(crate) constants: Vec<SlotVal>,
     /// Per-site polymorphic table-entry slot hints for `GetGlobal`/`SetGlobal`/`GetField`/`SetField`/`SelfField`.
-    pub(crate) caches: Box<[Cell<u32>]>,
-    pub(crate) protos: Vec<Rc<Proto>>,
+    pub(crate) caches: Box<[AtomicU32]>,
+    pub(crate) protos: Vec<Arc<Proto>>,
     pub(crate) captures: Vec<Capture>,
     pub(crate) locals: Vec<LocalInfo>,
     pub(crate) upvalue_names: Vec<Box<[u8]>>,
@@ -298,16 +299,16 @@ pub(crate) struct Proto {
     pub(crate) vararg: bool,
     pub(crate) registers: u8,
     /// The chunk's name, as error positions print it.
-    pub(crate) chunk: Rc<str>,
+    pub(crate) chunk: Arc<str>,
     /// The chunk's name as it was given (`@file`, `=name`, or the source itself): `debug.getinfo`'s `source`. The
     /// collector keeps it with the function.
     pub(crate) source: LocalHandle,
     pub(crate) line: u32,
     /// The collector's mark: the collection that last visited this function's constants.
-    pub(crate) visited: Cell<u64>,
+    pub(crate) visited: AtomicU64,
 }
 
-// Fixed across targets; includes the native Rust header and Rc's strong/weak counters.
+// Fixed across targets; includes the native Rust header and Arc's strong/weak counters.
 const PROTO_OVERHEAD: usize = 256;
 /// What an upvalue's name takes beyond its bytes: the box's pointer and length in the proto's list.
 const NAME_OVERHEAD: usize = 16;

@@ -162,16 +162,44 @@ impl Vm {
         count: usize,
         site: CallSite,
     ) -> Result<usize, LuaError> {
+        self.call_native_cached(function, slot, count, site, None)
+    }
+
+    /// Calls a native function at `slot` with `count` arguments, reusing a per-VM host callback cache
+    /// when available to avoid `Arc` refcount traffic on hot host calls.
+    pub(super) fn call_native_cached(
+        &mut self,
+        function: LocalHandle,
+        slot: usize,
+        count: usize,
+        site: CallSite,
+        host_cache: Option<
+            &mut [Option<std::sync::Arc<crate::heap::HostFn>>; super::HOST_CACHE_LEN],
+        >,
+    ) -> Result<usize, LuaError> {
         let Function::Native {
             function: native, ..
         } = self.heap.functions.get(function)
         else {
             unreachable!("a native")
         };
-        let (builtin, host) = match native {
+        let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
+        let (builtin, cached_host) = match native {
             NativeFn::Builtin(f) => (Some(*f), None),
-            NativeFn::Host(f) => (None, Some(f.clone())),
+            NativeFn::Host(f) => {
+                if let Some(cache) = host_cache {
+                    let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
+                    if !matches!(&cache[hslot], Some(cached) if std::sync::Arc::ptr_eq(cached, f)) {
+                        super::RunCache::store_host(&mut cache[hslot], f);
+                    }
+                    (None, cache[hslot].as_deref())
+                } else {
+                    owned_host = Some(std::sync::Arc::clone(f));
+                    (None, None)
+                }
+            }
         };
+        let host = cached_host.or(owned_host.as_deref());
         let is_host = host.is_some();
         let serial = self
             .next_serial
@@ -198,7 +226,7 @@ impl Vm {
             if let Some(f) = builtin {
                 f(vm, args)
             } else {
-                host.as_ref().expect("host callback")(vm, args)
+                host.expect("host callback")(vm, args)
             }
         });
         let result = match result {
@@ -344,15 +372,36 @@ impl Vm {
             self.frames[boundary + 1..].iter().all(|f| !f.boundary),
             "the boundary is the innermost"
         );
-        loop {
-            self.check_active()?;
-            let result = self.run();
-            self.check_active()?;
+        let mut cache = self.run_cache.take();
+        if cache.is_none() && self.native_depth == 0 {
+            cache = Some(super::RunCache::boxed(self.gc_epoch));
+        }
+        let outcome = loop {
+            if let Err(err) = self.check_active() {
+                break Err(err);
+            }
+            let result = self.run(cache.as_deref_mut());
+            if let Err(err) = self.check_active() {
+                break Err(err);
+            }
             match result {
-                Err(LuaError::Runtime(thrown)) => self.catch(boundary, thrown)?,
-                other => return other,
+                Err(LuaError::Runtime(thrown)) => {
+                    if let Err(err) = self.catch(boundary, thrown) {
+                        break Err(err);
+                    }
+                }
+                other => break other,
+            }
+        };
+        if let Some(mut cache) = cache {
+            if !self.retired {
+                if cache.epoch != self.gc_epoch {
+                    cache.clear(self.gc_epoch);
+                }
+                self.run_cache = Some(cache);
             }
         }
+        outcome
     }
 
     /// Hands an error to the innermost `pcall` this loop runs (its handler runs first, where the error happened),

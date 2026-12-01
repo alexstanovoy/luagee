@@ -1,8 +1,7 @@
 //! The sandbox's bounds across calls, as a host sees them: the tick's fuel, all the source loaded, the collector
 //! giving memory back, and runs that repeat exactly.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use luagee::{Error, GcStress, Limit, Limits, Lua, Value};
 
@@ -258,15 +257,15 @@ fn table_move_destination_growth_is_accounted_under_the_memory_limit() {
 fn format_pointer_identity_and_quote_bounds() {
     let source = b"local t={}; local id=string.format('%p',t); collectgarbage(); assert(id==string.format('%p',t)); local released=string.format('%p',{}); collectgarbage(); assert(released~=string.format('%p',{})); print(id, string.format('%p',print), string.format('%p','text'))";
     let run = || {
-        let output = Rc::new(RefCell::new(Vec::new()));
+        let output = Arc::new(Mutex::new(Vec::new()));
         let sink = output.clone();
         let mut lua = lua(Limits::DEFAULT);
         lua.set_print(Box::new(move |bytes| {
-            sink.borrow_mut().extend_from_slice(bytes)
+            sink.lock().unwrap().extend_from_slice(bytes)
         }));
         lua.exec("identity", source)
             .expect("identity relations hold");
-        output.take()
+        std::mem::take(&mut *output.lock().unwrap())
     };
     assert_eq!(run(), run());
 

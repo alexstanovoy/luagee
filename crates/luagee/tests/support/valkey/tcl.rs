@@ -305,7 +305,7 @@ impl TclRunner<'_> {
             "after" => {
                 if let Some(ms) = args.first().and_then(|s| s.parse::<i64>().ok()) {
                     if let Ok(srv) = self.server_mut(0) {
-                        let mut kv = srv.engine.kv.borrow_mut();
+                        let mut kv = srv.engine.kv.lock().unwrap();
                         kv.now_ms = kv.now_ms.saturating_add(ms);
                     }
                 }
@@ -352,7 +352,7 @@ impl TclRunner<'_> {
                 let Ok(srv) = self.server_mut(0) else {
                     return EvalFlow::Err("no server".to_owned());
                 };
-                let n = srv.engine.kv.borrow().logs.len();
+                let n = srv.engine.kv.lock().unwrap().logs.len();
                 EvalFlow::Ok(n.to_string())
             }
             "verify_log_message" => self.cmd_verify_log(args),
@@ -653,7 +653,7 @@ impl TclRunner<'_> {
 
         if outcome.is_err() {
             if let Ok(srv) = self.server_mut(0) {
-                let mut kv = srv.engine.kv.borrow_mut();
+                let mut kv = srv.engine.kv.lock().unwrap();
                 kv.readraw = false;
                 kv.raw_queue.clear();
             }
@@ -685,7 +685,7 @@ impl TclRunner<'_> {
         if sub == "readraw" {
             let enable = rest.get(1).is_some_and(|v| v != "0");
             if let Ok(srv) = self.server_mut(offset) {
-                let mut kv = srv.engine.kv.borrow_mut();
+                let mut kv = srv.engine.kv.lock().unwrap();
                 kv.readraw = enable;
                 if !enable {
                     kv.raw_queue.clear();
@@ -697,7 +697,7 @@ impl TclRunner<'_> {
             let Ok(srv) = self.server_mut(offset) else {
                 return EvalFlow::Err("no server".to_owned());
             };
-            let on = srv.engine.kv.borrow().readraw;
+            let on = srv.engine.kv.lock().unwrap().readraw;
             return EvalFlow::Ok(if on { "1" } else { "0" }.to_owned());
         }
         if sub == "read" {
@@ -707,7 +707,8 @@ impl TclRunner<'_> {
             let line = srv
                 .engine
                 .kv
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .raw_queue
                 .pop_front()
                 .unwrap_or_default();
@@ -727,14 +728,14 @@ impl TclRunner<'_> {
             .execute(raw_args)
             .map_err(|e| format!("ERR {e}"))?;
         let (readraw, client_resp) = {
-            let kv = srv.engine.kv.borrow();
+            let kv = srv.engine.kv.lock().unwrap();
             (kv.readraw, kv.client_resp)
         };
         if readraw {
             let lines = to_raw_lines(&reply, client_resp);
             let mut iter = lines.into_iter();
             let first = iter.next().unwrap_or_default();
-            let mut kv = srv.engine.kv.borrow_mut();
+            let mut kv = srv.engine.kv.lock().unwrap();
             kv.raw_queue.extend(iter);
             Ok(bytes_to_tcl_string(&first))
         } else {
@@ -832,7 +833,7 @@ impl TclRunner<'_> {
                 let _ = self.cmd_deferred_client(id, &["read".to_owned()]);
             } else if self
                 .server_mut(0)
-                .is_ok_and(|s| s.engine.kv.borrow().readraw)
+                .is_ok_and(|s| s.engine.kv.lock().unwrap().readraw)
             {
                 let _ = self.cmd_redis_client(&["read".to_owned()]);
             }
@@ -861,16 +862,29 @@ impl TclRunner<'_> {
                 let _ = srv.engine.lua.collect();
                 srv.engine.lua.memory().to_string()
             }
-            "number_of_cached_scripts" => srv.engine.kv.borrow().cached_script_count().to_string(),
-            "evicted_scripts" => srv.engine.kv.borrow().evicted_scripts.to_string(),
-            "total_error_replies" => srv.engine.kv.borrow().total_error_replies.to_string(),
+            "number_of_cached_scripts" => srv
+                .engine
+                .kv
+                .lock()
+                .unwrap()
+                .cached_script_count()
+                .to_string(),
+            "evicted_scripts" => srv.engine.kv.lock().unwrap().evicted_scripts.to_string(),
+            "total_error_replies" => srv
+                .engine
+                .kv
+                .lock()
+                .unwrap()
+                .total_error_replies
+                .to_string(),
             "arch_bits" => "64".to_owned(),
             "mem_allocator" => "rust-std".to_owned(),
             _ => {
                 let info = srv
                     .engine
                     .kv
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .execute_command(&[b"info".to_vec()]);
                 if let RespValue::BulkString(bytes) = info {
                     let text = String::from_utf8_lossy(&bytes);
@@ -893,7 +907,7 @@ impl TclRunner<'_> {
         let Ok(srv) = self.server_mut(0) else {
             return EvalFlow::Err("no server".to_owned());
         };
-        let count = srv.engine.kv.borrow().errorstats.get(code).copied();
+        let count = srv.engine.kv.lock().unwrap().errorstats.get(code).copied();
         match count {
             Some(n) if n > 0 => EvalFlow::Ok(format!("count={n}")),
             _ => EvalFlow::Ok(String::new()),
@@ -911,7 +925,8 @@ impl TclRunner<'_> {
         let stat = srv
             .engine
             .kv
-            .borrow()
+            .lock()
+            .unwrap()
             .cmdstats
             .get(&key)
             .cloned()
@@ -931,7 +946,7 @@ impl TclRunner<'_> {
         let Ok(srv) = self.server_mut(0) else {
             return EvalFlow::Err("no server".to_owned());
         };
-        let kv = srv.engine.kv.borrow();
+        let kv = srv.engine.kv.lock().unwrap();
         let found = kv.logs.get(start..).is_some_and(|slice| {
             slice
                 .iter()

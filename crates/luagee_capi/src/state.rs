@@ -4,8 +4,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::panic::AssertUnwindSafe;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use luagee::{
     Args, Error, FuncId, Keys, Limit, Limits, Lua, LuaError, MathMode, TableId, ThreadId, Value, Vm,
@@ -70,6 +69,10 @@ pub(crate) struct FullUserdata {
     chunks: usize,
     pub(crate) byte_len: usize,
 }
+
+// SAFETY: `FullUserdata` has unique ownership of the `Box<[Align16]>` heap buffer pointed to by `self.ptr`
+// and frees it exclusively in `Drop`; transferring ownership across threads is sound.
+unsafe impl Send for FullUserdata {}
 
 impl FullUserdata {
     /// Computes `(chunks, retained_bytes)` for `byte_len`, rejecting arithmetic or `isize::MAX` overflow
@@ -1081,11 +1084,16 @@ impl SharedState {
     }
 
     /// Creates a `HostFn` trampoline wrapping `c_fn` for `lua_pushcclosure`.
-    pub(crate) fn make_c_trampoline(&self, c_fn: lua_CFunction) -> Rc<luagee::HostFn> {
+    pub(crate) fn make_c_trampoline(&self, c_fn: lua_CFunction) -> Arc<luagee::HostFn> {
         let shared_addr = core::ptr::from_ref(self) as usize;
-        Rc::new(move |vm: &mut Vm, args: Args| {
-            // SAFETY: `SharedState` owns `Box<Lua>` and drops `Lua` (and thus this closure) BEFORE freeing
-            // `SharedState`, so `shared_addr` always points to the live `SharedState`.
+        Arc::new(move |vm: &mut Vm, args: Args| {
+            // SAFETY:
+            // 1. Lifetime: `SharedState` owns `Box<Lua>` and drops `Lua` (destroying every `HostFn` closure stored
+            //    inside it) BEFORE freeing `SharedState`, so `shared_addr` always points to the live `SharedState`.
+            // 2. Single-threaded access: This `Arc<HostFn>` is stored exclusively inside this `SharedState`'s
+            //    private `Box<Lua>` (never shared outside `luagee_capi`), `luagee` never spawns threads and invokes
+            //    callbacks strictly synchronously on the caller's thread, and `lua_State*` is single-threaded per
+            //    the Lua 5.1 C-API contract.
             let shared = unsafe { &*(shared_addr as *const SharedState) };
 
             let tid = vm.current_thread();
@@ -1364,6 +1372,13 @@ pub(crate) fn compute_thread_status(st: &lua_State, shared: &SharedState) -> c_i
                 LUA_OK
             } else {
                 recorded
+            }
+        }
+        Some(luagee::ThreadStatusKind::Error) => {
+            if recorded != LUA_OK && recorded != LUA_YIELD {
+                recorded
+            } else {
+                LUA_ERRRUN
             }
         }
         None => recorded,

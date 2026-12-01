@@ -1,6 +1,6 @@
 //! End-to-end tests for deterministic weak tables and ephemerons (`__mode = "k"`, `"v"`, `"kv"`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 
@@ -21,13 +21,13 @@ fn weak_values_collect_objects_but_keep_primitives_and_strings() {
     let host_fn_alive = lua
         .function(
             "host_alive",
-            Rc::new(|vm, _| vm.results(&[Value::Number(7.0)])),
+            Arc::new(|vm, _| vm.results(&[Value::Number(7.0)])),
         )
         .expect("host fn alive");
     let host_fn_dead = lua
         .function(
             "host_dead",
-            Rc::new(|vm, _| vm.results(&[Value::Number(8.0)])),
+            Arc::new(|vm, _| vm.results(&[Value::Number(8.0)])),
         )
         .expect("host fn dead");
     lua.set_global("ud_alive", host_ud_alive).expect("set");

@@ -68,11 +68,11 @@ scripts cannot change userdata metatables or manufacture typed payloads. The old
 use `Vm::userdata` when retaining additional owned allocation.
 
 ```rust
-use std::rc::Rc;
+use std::sync::Arc;
 use luagee::{Keys, Limits, Lua, Value};
 
 let mut lua = Lua::new(Limits::DEFAULT, Keys { hash: [1, 2], random: 3 })?;
-let echo = lua.function("echo", Rc::new(|vm, args| {
+let echo = lua.function("echo", Arc::new(|vm, args| {
     let value = vm.check_any(args, 0)?;
     vm.results(&[value])
 }))?;

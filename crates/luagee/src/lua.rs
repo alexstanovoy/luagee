@@ -1,15 +1,15 @@
 //! The host's handle on an interpreter.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::heap::{Function, NativeFn};
+use crate::heap::Function;
 use crate::parser::ParseError;
 use crate::value::{LocalHandle, SlotVal, TableId, ThreadId, Value};
 use crate::vm::{LuaError, PcallOutcome, PrintSink, ResumeOutcome, Thrown, Vm};
 use crate::{Error, Limit, Limits};
 
 /// A host function: it reads its arguments with [`Vm`]'s accessors and pushes its results, returning their count.
-pub type HostFunction = Rc<crate::heap::HostFn>;
+pub type HostFunction = Arc<crate::heap::HostFn>;
 
 /// What an interpreter's randomness comes from: both chosen by the host, as the library takes nothing from the
 /// operating system (it runs the same everywhere, wasm included).
@@ -98,7 +98,7 @@ pub(crate) fn compile_chunk(
     };
     let function = Function::Lua {
         proto,
-        upvalues: Rc::from(Vec::new()),
+        upvalues: Box::new([]),
         env: vm.globals,
     };
     let id = match vm.heap.new_function(function) {
@@ -131,10 +131,36 @@ impl Lua {
         Ok(Lua { vm })
     }
 
+    pub(crate) fn from_vm(vm: Vm) -> Lua {
+        Lua { vm }
+    }
+
+    pub(crate) fn into_vm(self) -> Vm {
+        self.vm
+    }
+
     /// Current interpreter limits.
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.vm.limits()
+    }
+
+    /// Whether a host callback is currently active on this interpreter.
+    #[must_use]
+    pub fn in_callback(&self) -> bool {
+        self.vm.host_depth > 0
+    }
+
+    /// Read-only access to the underlying [`Vm`].
+    #[must_use]
+    pub fn vm_ref(&self) -> &Vm {
+        &self.vm
+    }
+
+    /// The shared immutable bytes of a string value, or `None` for non-strings or stale handles.
+    #[must_use]
+    pub fn string_bytes_arc(&self, value: Value) -> Option<Arc<[u8]>> {
+        self.vm.string_bytes_arc(value)
     }
 
     /// Updates interpreter limits after validation, adjusting memory cap, GC threshold, and tick fuel.
@@ -177,12 +203,27 @@ impl Lua {
         vm.unmetered(f).map_err(|e| to_error(Some(vm), e))
     }
 
+    fn setup_or_metered<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            f(vm).map_err(|e| to_error(Some(vm), e))
+        } else {
+            self.host_op(f)
+        }
+    }
+
     /// Starts a host tick: the fuel all calls of the tick may spend is full again.
     pub fn begin_tick(&mut self) {
         self.vm.tick_fuel = self.vm.limits.fuel_per_tick;
-        let (budget, limit) = self.prepare_call_fuel();
-        self.vm.heap.fuel.left = budget;
-        self.vm.heap.fuel.limit = limit;
+        if self.vm.host_depth == 0 {
+            let (budget, limit) = self.prepare_call_fuel();
+            self.vm.heap.fuel.left = budget;
+            self.vm.heap.fuel.limit = limit;
+        }
     }
 
     /// The fuel the current tick has left; what the tick's calls spent is `fuel_per_tick` minus this.
@@ -195,6 +236,24 @@ impl Lua {
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
+        if vm.host_depth > 0 {
+            let compiled = vm
+                .new_string_slot(format!("@{chunk}").as_bytes())
+                .and_then(|name| {
+                    let SlotVal::String(name) = name else {
+                        unreachable!("new_string_slot returns a string")
+                    };
+                    crate::stdlib::compile_source(vm, source, name, chunk, 0)
+                })
+                .map_err(|e| to_error(Some(vm), e))?;
+            return compiled
+                .map(|slot| vm.to_value(slot))
+                .map_err(|(line, message)| Error::Syntax {
+                    chunk: chunk.to_owned(),
+                    line,
+                    message,
+                });
+        }
         // The host's own loading is not a script's work: it spends no script fuel (the source limits still hold).
         // As a file is in Lua, the chunk's source is "@" and its name.
         let (saved_scripts, saved_modules) = (vm.scripts_loaded, vm.modules_loaded);
@@ -231,6 +290,17 @@ impl Lua {
     ) -> (Result<T, Error>, u64) {
         if let Err(error) = self.ensure_active() {
             return (Err(error), 0);
+        }
+        if self.vm.host_depth > 0 {
+            return (
+                Err(Error::Runtime {
+                    message:
+                        "cannot start a new top-level fuel budget inside an active host callback"
+                            .to_owned(),
+                    traceback: Vec::new(),
+                }),
+                0,
+            );
         }
         let vm = &mut self.vm;
         vm.heap.fuel.left = budget;
@@ -309,8 +379,127 @@ impl Lua {
 
     /// Calls a function with arguments under the call's and the tick's fuel; its results.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(|vm| {
+                    let slot = vm.stack.len();
+                    let count = vm.invoke_host_args(slot, function, args)?;
+                    if vm.yielding {
+                        vm.yielding = false;
+                        return Err(vm.error("attempt to yield across a C-call boundary"));
+                    }
+                    if vm.gc_requested || vm.heap.memory > vm.heap.cap {
+                        vm.gc_point()?;
+                    }
+                    vm.charge_fuel(1 + count as u64 / 8)?;
+                    let owner = vm.owner;
+                    Ok(vm.stack[slot..slot + count]
+                        .iter()
+                        .map(|&v| v.to_value(owner))
+                        .collect())
+                })
+                .map_err(|e| to_error(Some(vm), e));
+        }
         let (budget, limit) = self.prepare_call_fuel();
         self.call_with_budget(function, args, budget, limit, true).0
+    }
+
+    /// Reads `object[key]` honoring `__index` metamethods under the active call and tick fuel budgets.
+    pub fn index(&mut self, object: Value, key: Value) -> Result<Value, Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(|vm| vm.get_table(object, key))
+                .map_err(|e| to_error(Some(vm), e));
+        }
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, |vm| vm.get_table(object, key))
+            .0
+    }
+
+    /// Writes `object[key] = value` honoring `__newindex` metamethods under the active call and tick fuel budgets.
+    pub fn set_index(&mut self, object: Value, key: Value, value: Value) -> Result<(), Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(|vm| vm.set_table(object, key, value))
+                .map_err(|e| to_error(Some(vm), e));
+        }
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, |vm| vm.set_table(object, key, value))
+            .0
+    }
+
+    /// Evaluates `#value` honoring `__len` metamethods under the active call and tick fuel budgets.
+    pub fn len(&mut self, value: Value) -> Result<Value, Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(|vm| vm.len(value))
+                .map_err(|e| to_error(Some(vm), e));
+        }
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, |vm| vm.len(value))
+            .0
+    }
+
+    /// Writes `table[key] = value` without metamethods or script fuel accounting (for trusted host root maintenance).
+    pub fn raw_set_unmetered(
+        &mut self,
+        table: TableId,
+        key: Value,
+        value: Value,
+    ) -> Result<(), Error> {
+        self.host_op(|vm| vm.raw_set(table, key, value))
+    }
+
+    /// Reads `table[key]` without metamethods or script fuel accounting (for trusted host root maintenance).
+    pub fn raw_get_unmetered(&mut self, table: TableId, key: Value) -> Result<Value, Error> {
+        self.host_op(|vm| vm.raw_get(table, key))
+    }
+
+    /// Creates an empty table (outside script fuel during top-level setup; metered inside callbacks).
+    pub fn new_table(&mut self) -> Result<TableId, Error> {
+        self.new_table_with_capacity(0, 0)
+    }
+
+    /// Creates a pre-sized empty table (outside script fuel during top-level setup; metered inside callbacks).
+    pub fn new_table_with_capacity(&mut self, array: usize, hash: usize) -> Result<TableId, Error> {
+        self.setup_or_metered(|vm| vm.new_table_with_capacity(array, hash))
+    }
+
+    /// Sets or clears a table's metatable (outside script fuel at top level; metered inside callbacks).
+    pub fn set_metatable(
+        &mut self,
+        table: TableId,
+        metatable: Option<TableId>,
+    ) -> Result<(), Error> {
+        self.setup_or_metered(|vm| vm.set_metatable(table, metatable))
+    }
+
+    /// Clears all keys in `table` (outside script fuel at top level; metered inside callbacks).
+    pub fn clear_table(&mut self, table: TableId) -> Result<(), Error> {
+        self.setup_or_metered(|vm| vm.clear_table(table))
+    }
+
+    /// Creates a coroutine thread (outside script fuel at top level; metered inside callbacks).
+    pub fn create_thread(&mut self, function: Value) -> Result<ThreadId, Error> {
+        self.setup_or_metered(|vm| vm.create_thread(function))
+    }
+
+    /// Creates a typed userdata with explicit retained-byte accounting (unmetered at top level; metered in callbacks).
+    pub fn userdata_typed<T: Send + 'static>(
+        &mut self,
+        data: T,
+        metatable: Option<TableId>,
+        retained_bytes: usize,
+    ) -> Result<Value, Error> {
+        self.setup_or_metered(|vm| vm.userdata(data, metatable, retained_bytes))
     }
 
     /// Runs a host operation on the [`Vm`] under an explicit fuel budget and limit, returning its result and the fuel
@@ -329,6 +518,16 @@ impl Lua {
         &mut self,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> (Result<T, Error>, u64) {
+        if self.vm.host_depth > 0 {
+            if let Err(error) = self.ensure_active() {
+                return (Err(error), 0);
+            }
+            let vm = &mut self.vm;
+            let before = vm.heap.fuel.left;
+            let result = vm.reentrant_op(f).map_err(|e| to_error(Some(vm), e));
+            let spent = before.saturating_sub(vm.heap.fuel.left);
+            return (result, spent);
+        }
         let (budget, limit) = self.prepare_call_fuel();
         self.run_with_budget(budget, limit, true, f)
     }
@@ -341,26 +540,50 @@ impl Lua {
         self.host_op(f)
     }
 
-    /// Protected call at top level with an optional Lua error handler, returning the raw error value on failure.
+    /// Protected call with an optional Lua error handler, returning the raw error value on failure.
     pub fn pcall_with_handler(
         &mut self,
         function: Value,
         args: &[Value],
         handler: Value,
     ) -> (Result<PcallOutcome, Error>, u64) {
+        if self.vm.host_depth > 0 {
+            if let Err(error) = self.ensure_active() {
+                return (Err(error), 0);
+            }
+            let vm = &mut self.vm;
+            let before = vm.heap.fuel.left;
+            let result = vm
+                .pcall_with_handler(function, args, handler)
+                .map_err(|e| to_error(Some(vm), e));
+            let spent = before.saturating_sub(vm.heap.fuel.left);
+            return (result, spent);
+        }
         let (budget, limit) = self.prepare_call_fuel();
         self.run_with_budget(budget, limit, true, |vm| {
             vm.pcall_with_handler(function, args, handler)
         })
     }
 
-    /// Resumes coroutine `thread` at top level under the call and tick fuel budgets.
+    /// Resumes coroutine `thread` under the active call and tick fuel budgets.
     pub fn resume_thread(
         &mut self,
         thread: ThreadId,
         func: Option<Value>,
         args: &[Value],
     ) -> (Result<ResumeOutcome, Error>, u64) {
+        if self.vm.host_depth > 0 {
+            if let Err(error) = self.ensure_active() {
+                return (Err(error), 0);
+            }
+            let vm = &mut self.vm;
+            let before = vm.heap.fuel.left;
+            let result = vm
+                .reentrant_op(|vm| vm.resume_thread(thread, func, args))
+                .map_err(|e| to_error(Some(vm), e));
+            let spent = before.saturating_sub(vm.heap.fuel.left);
+            return (result, spent);
+        }
         let (budget, limit) = self.prepare_call_fuel();
         self.run_with_budget(budget, limit, true, |vm| {
             vm.resume_thread(thread, func, args)
@@ -376,18 +599,17 @@ impl Lua {
     /// Keeps a value alive across calls until [`unpin`](Self::unpin).
     pub fn pin(&mut self, value: Value) -> Result<(), Error> {
         // Setup, like `load`, is outside script execution; a result can be rooted after the call spent its fuel.
-        self.host_op(|vm| vm.pin(value))
+        self.setup_or_metered(|vm| vm.pin(value))
     }
 
     /// Releases one matching pin; false if it was not pinned. Root storage and scans are bounded.
     pub fn unpin(&mut self, value: Value) -> Result<bool, Error> {
-        self.host_op(|vm| vm.unpin(value))
+        self.setup_or_metered(|vm| vm.unpin(value))
     }
 
-    /// A string value created during trusted host setup, outside script fuel accounting.
-    /// Memory and string-length limits still apply; callbacks use `Vm::new_string` under their active budget.
+    /// A string value created outside script fuel during setup, or under the active budget inside a callback.
     pub fn string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
-        self.host_op(|vm| vm.new_string(bytes))
+        self.setup_or_metered(|vm| vm.new_string(bytes))
     }
 
     /// A string value's bytes.
@@ -404,21 +626,19 @@ impl Lua {
 
     /// `globals[name]`, without metamethods.
     pub fn global(&mut self, name: &str) -> Result<Value, Error> {
-        self.host_op(|vm| vm.get_field(vm.globals, name).map(|v| vm.to_value(v)))
+        self.setup_or_metered(|vm| vm.raw_get_field(vm.globals(), name.as_bytes()))
     }
 
     /// `globals[name] = value`, without metamethods.
     pub fn set_global(&mut self, name: &str, value: Value) -> Result<(), Error> {
-        self.host_op(|vm| {
-            vm.validate(value)?;
-            vm.set_field(vm.globals, name, SlotVal::from_validated(value))
-        })
+        self.setup_or_metered(|vm| vm.raw_set_field(vm.globals(), name.as_bytes(), value))
     }
 
     /// Sets a Lua function's environment table behind the collector's write barrier.
     /// Rejects stale/foreign handles, non-function values, and native functions.
     pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
-        self.host_op(|vm| {
+        self.setup_or_metered(|vm| {
+            vm.charge_fuel(1)?;
             vm.validate(function)?;
             vm.validate(Value::Table(env))?;
             let Value::Function(id) = function else {
@@ -451,24 +671,17 @@ impl Lua {
 
     /// A function value calling the host.
     pub fn function(&mut self, name: &'static str, f: HostFunction) -> Result<Value, Error> {
-        let function = Function::Native {
-            function: NativeFn::Host(f),
-            upvalues: Box::new([]),
-            name,
-        };
-        self.host_op(|vm| {
-            let id = vm.heap.new_function(function)?;
-            Ok(vm.to_value(SlotVal::Function(id)))
-        })
+        self.setup_or_metered(|vm| vm.new_function(name, f))
     }
 
     /// A userdata value carrying host data, with a metatable (its methods and operators) or none.
     pub fn userdata(
         &mut self,
-        data: Box<dyn std::any::Any>,
+        data: Box<dyn std::any::Any + Send>,
         metatable: Option<TableId>,
     ) -> Result<Value, Error> {
-        self.host_op(|vm| {
+        self.setup_or_metered(|vm| {
+            vm.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
             let meta_local = vm.validate_opt_table(metatable)?;
             let id = vm.heap.new_userdata(data, meta_local)?;
             Ok(vm.to_value(SlotVal::Userdata(id)))
@@ -494,12 +707,13 @@ impl Lua {
         self.vm.heap.memory
     }
 
-    /// Runs a whole collection now, outside any call's fuel, and sets the threshold of the next one from what is alive.
+    /// Runs a whole collection now, outside any call's fuel at top level (or under the active budget inside a callback),
+    /// and sets the threshold of the next one from what is alive.
     /// A host that builds a large heap with host calls (they run no instruction, so the collector gets no point to
     /// start at) calls it once after its setup: otherwise the first metered call starts the collection and pays for
     /// tracing the whole heap. It fails only when what is alive is over the memory cap.
     pub fn collect(&mut self) -> Result<(), Error> {
-        self.host_op(|vm| vm.unwind_scope(|vm| vm.collect()))
+        self.setup_or_metered(Vm::gc_collect)
     }
 
     /// A test mode of the collector: collect far more often than needed, so that a value the collector fails to see
@@ -525,18 +739,26 @@ impl Lua {
     /// Setup never spends tick fuel and cannot execute Lua through `Vm::call`; use `Lua::call` for execution.
     /// Callbacks receive their active VM directly and share the executing call's budget.
     pub fn vm(&mut self) -> &mut Vm {
-        self.vm.heap.fuel.left = if self.vm.retired {
-            0
-        } else {
-            self.vm.limits.fuel_per_call
-        };
-        self.vm.heap.fuel.limit = Limit::FuelPerCall;
+        if self.vm.host_depth == 0 {
+            self.vm.heap.fuel.left = if self.vm.retired {
+                0
+            } else {
+                self.vm.limits.fuel_per_call
+            };
+            self.vm.heap.fuel.limit = Limit::FuelPerCall;
+        }
         &mut self.vm
     }
 }
 
 /// The host's view of an error: the message as text.
 fn to_error(vm: Option<&Vm>, error: LuaError) -> Error {
+    if vm.is_some_and(|vm| vm.retired) {
+        return Error::Runtime {
+            message: crate::error::RETIRED_MESSAGE.to_owned(),
+            traceback: Vec::new(),
+        };
+    }
     match error {
         LuaError::Limit(limit) => Error::Limit(limit),
         LuaError::Runtime(thrown) => {

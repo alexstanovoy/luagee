@@ -756,13 +756,13 @@ fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
     let return_dead = lua
         .function(
             "return_dead",
-            std::rc::Rc::new(move |vm, _| vm.results(&[Value::Table(dead_for_cb)])),
+            std::sync::Arc::new(move |vm, _| vm.results(&[Value::Table(dead_for_cb)])),
         )
         .expect("return_dead");
     let throw_dead = lua
         .function(
             "throw_dead",
-            std::rc::Rc::new(move |_, _| {
+            std::sync::Arc::new(move |_, _| {
                 Err(crate::LuaError::runtime(
                     Value::Table(dead_for_cb),
                     crate::Traceback::default(),
@@ -916,60 +916,59 @@ fn unpinned_host_handles_revived_during_marking_keep_their_children_alive() {
 /// `raw_get(table, nil)` before re-pinning) under `GcStress::Incremental`.
 #[test]
 fn host_handle_cache_under_incremental_gc_stress_never_resurrects_condemned_tables() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Incremental);
 
-    let cached: Rc<RefCell<Option<crate::TableId>>> = Rc::new(RefCell::new(None));
-    let pinned: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let cached: Arc<Mutex<Option<crate::TableId>>> = Arc::new(Mutex::new(None));
+    let pinned: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
 
     let acquire = {
-        let cached = Rc::clone(&cached);
-        let pinned = Rc::clone(&pinned);
+        let cached = Arc::clone(&cached);
+        let pinned = Arc::clone(&pinned);
         lua.function(
             "acquire",
-            Rc::new(move |vm, _| {
-                let maybe_table = *cached.borrow();
+            Arc::new(move |vm, _| {
+                let maybe_table = *cached.lock().unwrap();
                 if let Some(table) = maybe_table {
-                    if *pinned.borrow() {
+                    if *pinned.lock().unwrap() {
                         return vm.results(&[Value::Table(table)]);
                     }
                     match vm.raw_get(table, Value::Nil) {
                         Ok(_) => {
                             vm.pin(Value::Table(table))?;
-                            *pinned.borrow_mut() = true;
+                            *pinned.lock().unwrap() = true;
                             return vm.results(&[Value::Table(table)]);
                         }
                         Err(crate::LuaError::Limit(limit)) => {
                             return Err(crate::LuaError::Limit(limit));
                         }
                         Err(_) => {
-                            *cached.borrow_mut() = None;
+                            *cached.lock().unwrap() = None;
                         }
                     }
                 }
                 let table = vm.new_table()?;
                 vm.pin(Value::Table(table))?;
-                *cached.borrow_mut() = Some(table);
-                *pinned.borrow_mut() = true;
+                *cached.lock().unwrap() = Some(table);
+                *pinned.lock().unwrap() = true;
                 vm.results(&[Value::Table(table)])
             }),
         )
         .expect("acquire")
     };
     let retire = {
-        let cached = Rc::clone(&cached);
-        let pinned = Rc::clone(&pinned);
+        let cached = Arc::clone(&cached);
+        let pinned = Arc::clone(&pinned);
         lua.function(
             "retire",
-            Rc::new(move |vm, _| {
-                if *pinned.borrow() {
-                    if let Some(table) = *cached.borrow() {
+            Arc::new(move |vm, _| {
+                if *pinned.lock().unwrap() {
+                    if let Some(table) = *cached.lock().unwrap() {
                         vm.unpin(Value::Table(table))?;
                     }
-                    *pinned.borrow_mut() = false;
+                    *pinned.lock().unwrap() = false;
                 }
                 Ok(0)
             }),
@@ -1287,8 +1286,8 @@ fn table_move_during_marking_does_not_flood_gray_worklist_past_memory_cap() {
 /// and `call_callback` must never leak a stale `yielding` flag into its caller.
 #[test]
 fn coroutine_yield_out_of_fuel_does_not_leave_yielding_flag_set() {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut lua = fresh_gc_lua();
     // Build a coroutine that yields 200 arguments so `return_top(200)` charges 25 fuel.
@@ -1314,16 +1313,16 @@ fn coroutine_yield_out_of_fuel_does_not_leave_yielding_flag_set() {
     let mut reached_yield = false;
     for budget in 1..500u64 {
         let co = lua.call(make_fn, &[]).expect("fresh co")[0];
-        let observed = Rc::new(Cell::new(false));
-        let observed_cb = Rc::clone(&observed);
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_cb = Arc::clone(&observed);
         let wrapper = lua
             .function(
                 "wrapper",
-                Rc::new(move |vm, _| {
+                Arc::new(move |vm, _| {
                     let saved = vm.heap.fuel.left;
                     vm.heap.fuel.left = budget;
                     let res = vm.call(resume_fn, &[co]);
-                    observed_cb.set(vm.yielding);
+                    observed_cb.store(vm.yielding, Ordering::Relaxed);
                     vm.heap.fuel.left = saved;
                     vm.results(&[Value::Boolean(res.is_ok())])
                 }),
@@ -1331,7 +1330,7 @@ fn coroutine_yield_out_of_fuel_does_not_leave_yielding_flag_set() {
             .expect("wrapper");
         let out = lua.call(wrapper, &[]).expect("wrapper returns cleanly");
         assert!(
-            !observed.get(),
+            !observed.load(Ordering::Relaxed),
             "vm.yielding remained true after vm.call failed at fuel budget {budget}"
         );
         if out == vec![Value::Boolean(true)] {
@@ -1959,8 +1958,8 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
 
 #[test]
 fn host_unpin_and_call_callback_charge_scaled_fuel() {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let mut lua = fresh_gc_lua();
     {
@@ -1980,30 +1979,30 @@ fn host_unpin_and_call_callback_charge_scaled_fuel() {
     }
 
     let ret0 = lua
-        .function("ret0", Rc::new(|vm, _| vm.results(&[])))
+        .function("ret0", Arc::new(|vm, _| vm.results(&[])))
         .expect("ret0");
     let ret16 = lua
-        .function("ret16", Rc::new(|vm, _| vm.results(&[Value::Nil; 16])))
+        .function("ret16", Arc::new(|vm, _| vm.results(&[Value::Nil; 16])))
         .expect("ret16");
-    let measured = Rc::new(Cell::new(0u64));
+    let measured = Arc::new(AtomicU64::new(0));
     let measure = {
-        let measured = Rc::clone(&measured);
+        let measured = Arc::clone(&measured);
         lua.function(
             "measure",
-            Rc::new(move |vm, args| {
+            Arc::new(move |vm, args| {
                 let target = vm.arg(args, 0);
                 let before = vm.heap.fuel.left;
                 let out = vm.call(target, &[])?;
-                measured.set(before - vm.heap.fuel.left);
+                measured.store(before - vm.heap.fuel.left, Ordering::Relaxed);
                 vm.results(&[Value::Number(out.len() as f64)])
             }),
         )
         .expect("measure")
     };
     lua.call(measure, &[ret0]).expect("call ret0");
-    let cost0 = measured.get();
+    let cost0 = measured.load(Ordering::Relaxed);
     lua.call(measure, &[ret16]).expect("call ret16");
-    let cost16 = measured.get();
+    let cost16 = measured.load(Ordering::Relaxed);
     // ret16 pays 16/VALUES_PER_FUEL in Vm::results plus (1 + 16/8) - (1 + 0/8) in Vm::call_callback.
     assert_eq!(
         cost16 - cost0,
@@ -2055,19 +2054,19 @@ fn gc_point_respects_threshold_and_cap_boundaries() {
 
 #[test]
 fn gc_push_roots_charges_fuel_for_all_root_sets() {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
     lua.collect().expect("initial collect");
 
-    let checked = Rc::new(Cell::new(false));
+    let checked = Arc::new(AtomicBool::new(false));
     let probe = {
-        let checked = Rc::clone(&checked);
+        let checked = Arc::clone(&checked);
         lua.function(
             "probe",
-            Rc::new(move |vm, _| {
+            Arc::new(move |vm, _| {
                 // Populate pinned, temp_roots, and root_slots with non-zero lengths alongside live stack & frames.
                 let mut pins = Vec::new();
                 for i in 0..8 {
@@ -2110,7 +2109,7 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
                 for v in pins {
                     vm.unpin(v)?;
                 }
-                checked.set(true);
+                checked.store(true, Ordering::Relaxed);
                 vm.results(&[Value::Number(0.0)])
             }),
         )
@@ -2127,7 +2126,7 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
           nest(8)",
     )
     .expect("deep_roots");
-    assert!(checked.get());
+    assert!(checked.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -2161,7 +2160,7 @@ fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
 
 #[test]
 fn gc_trace_and_trace_piece_account_exact_work() {
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
@@ -2177,7 +2176,7 @@ fn gc_trace_and_trace_piece_account_exact_work() {
         .expect("factory");
     let (f_up1, f_up2) = (factory[0], factory[1]);
     let native_fn = lua
-        .function("native0", Rc::new(|vm, _| vm.results(&[])))
+        .function("native0", Arc::new(|vm, _| vm.results(&[])))
         .expect("native0");
     let fresh_co = lua
         .exec("co", b"return coroutine.create(function() end)")
@@ -2245,7 +2244,7 @@ fn gc_trace_and_trace_piece_account_exact_work() {
 
     let sibling = vm
         .heap
-        .new_lua_function(upvals1.len(), || Function::Lua {
+        .new_lua_function(upvals1.len(), |_| Function::Lua {
             proto: proto1,
             upvalues: upvals1,
             env: env1,

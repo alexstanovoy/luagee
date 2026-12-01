@@ -2,8 +2,7 @@
 //! metatables, environments, error values), in seeded random programs: each program checks every object it holds
 //! when it runs `verify`, and its output must not depend on how the collector is paced.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use luagee::{GcStress, Keys, Limits, Lua};
 
@@ -177,17 +176,18 @@ fn printed(source: &str, stress: GcStress) -> Vec<String> {
         },
     )
     .expect("state");
-    let output = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&output);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&output);
     lua.set_print(Box::new(move |line| {
-        sink.borrow_mut()
+        sink.lock()
+            .unwrap()
             .push(String::from_utf8_lossy(line).into_owned())
     }));
     lua.set_gc_stress(stress);
     if let Err(error) = lua.exec("moves", source.as_bytes()) {
         panic!("{stress:?}: {error}\n{source}");
     }
-    output.take()
+    std::mem::take(&mut *output.lock().unwrap())
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Operations for embedding callbacks. Allocation never runs script code or collects; reentry through `call` can.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::heap::{Function, NativeFn, Phase};
 use crate::value::{LocalHandle, SlotVal};
@@ -24,6 +24,12 @@ impl Args {
 }
 
 impl Vm {
+    /// Whether a host callback is currently executing on this VM.
+    #[must_use]
+    pub fn in_callback(&self) -> bool {
+        self.host_depth > 0
+    }
+
     /// The bytes of a string value, or None for a collected handle. Values belong to this interpreter.
     #[must_use]
     pub fn bytes(&self, value: Value) -> Option<&[u8]> {
@@ -40,11 +46,45 @@ impl Vm {
         }
     }
 
+    /// The shared immutable byte storage of a string value, or None for a non-string or collected handle.
+    #[must_use]
+    pub fn string_bytes_arc(&self, value: Value) -> Option<Arc<[u8]>> {
+        if self.retired {
+            return None;
+        }
+        match value {
+            Value::String(string) => self
+                .heap
+                .strings
+                .try_get(string.0, self.heap.phase)
+                .map(|string| string.bytes.clone()),
+            _ => None,
+        }
+    }
+
     /// An empty table. Pin it before calling back into Lua if Lua cannot otherwise reach it.
     pub fn new_table(&mut self) -> Result<TableId, LuaError> {
-        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
-        let id = self.allocate_table(0, 0)?;
-        Ok(self.to_table_id(id))
+        self.new_table_with_capacity(0, 0)
+    }
+
+    /// Removes every key from `table`, keeping its storage, under the active fuel budget.
+    pub fn clear_table(&mut self, table: TableId) -> Result<(), LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(Value::Table(table))?;
+        let local = table.0.to_local();
+        let slots = self.heap.table(local).slots();
+        self.charge_fuel(slots as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+        self.heap.tables.get_mut(local).clear();
+        if self.heap.phase == Phase::Marking {
+            self.heap.weak_dirty = true;
+            self.heap.weak_modes_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// A host function value created under the active fuel and memory limits.
+    pub fn new_function(&mut self, name: &'static str, f: HostFunction) -> Result<Value, LuaError> {
+        self.function_with_upvalues(name, f, &[])
     }
 
     /// A table lookup without metamethods. Collected handles raise Lua errors; handles belong to this interpreter.
@@ -134,9 +174,9 @@ impl Vm {
             }
         };
         let env = self.globals;
-        let new_id = self.heap.new_lua_function(0, || Function::Lua {
+        let new_id = self.heap.new_lua_function(0, |_| Function::Lua {
             proto,
-            upvalues: Rc::from([]),
+            upvalues: Box::new([]),
             env,
         })?;
         // Ensure the source chunk's prototype constants stay traced if the template becomes unreachable mid-marking.
@@ -162,7 +202,7 @@ impl Vm {
     /// `retained_bytes` must cover allocations owned by `data` beyond its inline size (for example a Vec's capacity).
     /// Host code must bound such allocations before constructing `data`; callbacks are trusted Rust code.
     /// A payload's embedded Lua handles are not traced: pin them separately, as for handles captured by callbacks.
-    pub fn userdata<T: 'static>(
+    pub fn userdata<T: Send + 'static>(
         &mut self,
         data: T,
         metatable: Option<TableId>,
@@ -258,6 +298,23 @@ impl Vm {
             );
         }
         self.unwind_scope(|vm| vm.call_callback(function, args))
+    }
+
+    pub(crate) fn reentrant_op<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.unwind_scope(|vm| {
+            let slot = vm.stack.len();
+            let depth = vm.frames.len();
+            let top = vm.top;
+            let result = f(vm).map_err(|error| vm.locate(error, None));
+            vm.yielding = false;
+            vm.frames.truncate(depth);
+            vm.top = top;
+            vm.stack.truncate(slot);
+            result
+        })
     }
 
     pub(crate) fn invoke_host_args(
@@ -574,6 +631,14 @@ impl Vm {
             SlotVal::from_validated(value),
         )?;
         Ok(())
+    }
+
+    /// Metamethod-aware `#value` (`__len`).
+    pub fn len(&mut self, value: Value) -> Result<Value, LuaError> {
+        self.charge_fuel(1)?;
+        self.validate(value)?;
+        let slot = self.length(SlotVal::from_validated(value))?;
+        Ok(self.to_value(slot))
     }
 
     /// Integer-keyed raw table read `table[index]` without metamethods.
@@ -1101,6 +1166,17 @@ impl Vm {
         Ok(ThreadId(id.with_owner(self.owner)))
     }
 
+    /// Creates a suspended coroutine thread pre-loaded with `function`.
+    pub fn create_thread(&mut self, function: Value) -> Result<ThreadId, LuaError> {
+        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+        self.validate(function)?;
+        let Value::Function(_) = function else {
+            return Err(self.error("Lua function expected"));
+        };
+        let id = self.new_thread(SlotVal::from_validated(function))?;
+        Ok(ThreadId(id.with_owner(self.owner)))
+    }
+
     /// The main thread handle.
     #[must_use]
     pub fn main_thread(&self) -> ThreadId {
@@ -1131,7 +1207,13 @@ impl Vm {
             ThreadStatus::Suspended => ThreadStatusKind::Suspended,
             ThreadStatus::Running => ThreadStatusKind::Running,
             ThreadStatus::Normal => ThreadStatusKind::Normal,
-            ThreadStatus::Dead => ThreadStatusKind::Dead,
+            ThreadStatus::Dead => {
+                if thread.errored {
+                    ThreadStatusKind::Error
+                } else {
+                    ThreadStatusKind::Dead
+                }
+            }
         })
     }
 
@@ -1164,7 +1246,7 @@ impl Vm {
         func: Option<Value>,
         args: &[Value],
     ) -> Result<ResumeOutcome, LuaError> {
-        self.charge_fuel(1)?;
+        self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
         self.validate(Value::Thread(thread))?;
         let func_slot = match func {
             Some(f) => {
@@ -1178,11 +1260,18 @@ impl Vm {
             self.validate(a)?;
             arg_slots.push(SlotVal::from_validated(a));
         }
-        self.unwind_scope(|vm| vm.resume_host(thread.0.to_local(), func_slot, arg_slots))
+        self.unwind_scope(|vm| {
+            let outcome = vm.resume_host(thread.0.to_local(), func_slot, arg_slots)?;
+            if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
+                vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+            }
+            Ok(outcome)
+        })
     }
 
     /// Runs a full garbage collection cycle.
     pub fn gc_collect(&mut self) -> Result<(), LuaError> {
+        self.check_active()?;
         self.unwind_scope(|vm| vm.collect())
     }
 

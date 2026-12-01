@@ -17,11 +17,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use luagee::{GcStress, Keys, Limits, Loader, Lua, MathMode, ModuleName, TableId, Value, Vm};
@@ -247,9 +246,9 @@ const EMPTY_TABLE_STUB_SOURCE: &[u8] = b"return {}\n";
 
 struct FactorioLoader {
     root: PathBuf,
-    current_mod: Rc<RefCell<String>>,
-    files_loaded: Rc<RefCell<BTreeSet<String>>>,
-    stubs_synthesized: Rc<RefCell<BTreeSet<String>>>,
+    current_mod: Arc<Mutex<String>>,
+    files_loaded: Arc<Mutex<BTreeSet<String>>>,
+    stubs_synthesized: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl FactorioLoader {
@@ -266,7 +265,7 @@ impl FactorioLoader {
         if let Some(mod_name) = explicit_mod {
             candidates.push(format!("{mod_name}/{rest}.lua"));
         } else {
-            let cur = self.current_mod.borrow().clone();
+            let cur = self.current_mod.lock().unwrap().clone();
             candidates.push(format!("{cur}/{rest}.lua"));
             candidates.push(format!("core/lualib/{rest}.lua"));
             candidates.push(format!("core/{rest}.lua"));
@@ -287,17 +286,17 @@ impl Loader for FactorioLoader {
         let name = module.to_string();
         if let Some((rel, path)) = self.resolve_file(&name) {
             if let Ok(bytes) = std::fs::read(&path) {
-                self.files_loaded.borrow_mut().insert(rel);
+                self.files_loaded.lock().unwrap().insert(rel);
                 return Some(normalize_lua52_call_newlines(&bytes));
             }
         }
         // `wube/factorio-data` publishes Lua prototypes without binary graphics / menu-simulation assets.
         if name.contains("/graphics/") || name.starts_with("graphics/") {
-            self.stubs_synthesized.borrow_mut().insert(name);
+            self.stubs_synthesized.lock().unwrap().insert(name);
             return Some(SPRITE_STUB_SOURCE.to_vec());
         }
         if name.contains("/menu-simulations/") || name.starts_with("menu-simulations/") {
-            self.stubs_synthesized.borrow_mut().insert(name);
+            self.stubs_synthesized.lock().unwrap().insert(name);
             return Some(EMPTY_TABLE_STUB_SOURCE.to_vec());
         }
         None
@@ -494,14 +493,14 @@ fn run_factorio(
     let mut lua = Lua::new(FACTORIO_LIMITS, keys).map_err(|e| format!("Lua::new failed: {e}"))?;
     lua.set_gc_stress(gc_stress);
 
-    let current_mod = Rc::new(RefCell::new("core".to_owned()));
-    let files_loaded = Rc::new(RefCell::new(BTreeSet::new()));
-    let stubs_synthesized = Rc::new(RefCell::new(BTreeSet::new()));
+    let current_mod = Arc::new(Mutex::new("core".to_owned()));
+    let files_loaded = Arc::new(Mutex::new(BTreeSet::new()));
+    let stubs_synthesized = Arc::new(Mutex::new(BTreeSet::new()));
     lua.set_loader(FactorioLoader {
         root: root.to_path_buf(),
-        current_mod: Rc::clone(&current_mod),
-        files_loaded: Rc::clone(&files_loaded),
-        stubs_synthesized: Rc::clone(&stubs_synthesized),
+        current_mod: Arc::clone(&current_mod),
+        files_loaded: Arc::clone(&files_loaded),
+        stubs_synthesized: Arc::clone(&stubs_synthesized),
     });
 
     let mut total_fuel: u64 = 0;
@@ -550,13 +549,13 @@ fn run_factorio(
             }
             continue;
         }
-        *current_mod.borrow_mut() = mod_name.to_owned();
+        *current_mod.lock().unwrap() = mod_name.to_owned();
         if rel_path != "core/lualib/dataloader.lua" {
             run_chunk(&mut lua, "clear_loaded", CLEAR_PACKAGE_LOADED.as_bytes())?;
         }
         let src = std::fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
         let src = normalize_lua52_call_newlines(&src);
-        files_loaded.borrow_mut().insert(rel_path.to_owned());
+        files_loaded.lock().unwrap().insert(rel_path.to_owned());
         run_chunk(&mut lua, rel_path, &src)?;
     }
 
@@ -613,8 +612,8 @@ fn run_factorio(
         sorted_sha256,
         categories,
         prototypes,
-        files_loaded: files_loaded.borrow().len(),
-        stubs_synthesized: stubs_synthesized.borrow().len(),
+        files_loaded: files_loaded.lock().unwrap().len(),
+        stubs_synthesized: stubs_synthesized.lock().unwrap().len(),
         fuel_spent: total_fuel,
         peak_memory,
         final_memory,

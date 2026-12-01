@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Arena, Heap, Phase, TABLE_SIZE};
 use crate::{Error, Keys, Limit, Limits, Lua};
@@ -222,7 +222,7 @@ fn native_and_host_table_creators_share_the_same_arena_reservation_guard() {
             let function = lua
                 .function(
                     "make_table",
-                    Rc::new(|vm, _| {
+                    Arc::new(|vm, _| {
                         vm.new_table()?;
                         vm.results(&[])
                     }),

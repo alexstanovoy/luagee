@@ -1,7 +1,6 @@
 //! Compact pure-Rust `cjson` Lua library matching Valkey's `lua_cjson` behavior.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use luagee::{Error, Lua, LuaError, TableId, Value, Vm};
 
@@ -44,19 +43,19 @@ impl Default for JsonConfig {
 
 /// Builds the `cjson` table (not yet wrapped in readonly protection).
 pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
-    let config = Rc::new(RefCell::new(JsonConfig::default()));
+    let config = Arc::new(Mutex::new(JsonConfig::default()));
     let null = lua.userdata(Box::new(JsonNull), None)?;
     lua.pin(null)?;
 
     let table = lua.vm().new_table().map_err(map_setup_err)?;
     lua.pin(Value::Table(table))?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let encode = lua.function(
         "cjson.encode",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             let val = vm.arg(args, 0);
-            let cfg = *c.borrow();
+            let cfg = *c.lock().unwrap();
             let mut out = Vec::new();
             encode_value(vm, val, 0, &cfg, &mut out)?;
             let s = vm.new_string(&out)?;
@@ -64,14 +63,14 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let decode = lua.function(
         "cjson.decode",
-        Rc::new(move |vm, args| {
+        Arc::new(move |vm, args| {
             let s = vm.check_string(args, 0)?;
             let bytes = vm.bytes(Value::String(s)).unwrap_or_default().to_vec();
             vm.charge_fuel(1 + (bytes.len() / 8) as u64)?;
-            let cfg = *c.borrow();
+            let cfg = *c.lock().unwrap();
             let mut parser = Parser {
                 bytes: &bytes,
                 pos: 0,
@@ -88,11 +87,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let encode_keep_buffer = lua.function(
         "cjson.encode_keep_buffer",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() {
                 cfg.encode_keep_buffer = vm.arg(args, 0).is_truthy();
             }
@@ -100,11 +99,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let encode_max_depth = lua.function(
         "cjson.encode_max_depth",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() {
                 let n = vm.check_integer(args, 0)?;
                 if n < 1 {
@@ -116,11 +115,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let decode_max_depth = lua.function(
         "cjson.decode_max_depth",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() {
                 let n = vm.check_integer(args, 0)?;
                 if n < 1 {
@@ -132,11 +131,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let encode_invalid_numbers = lua.function(
         "cjson.encode_invalid_numbers",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() {
                 match vm.arg(args, 0) {
                     Value::Boolean(b) => {
@@ -166,11 +165,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let decode_invalid_numbers = lua.function(
         "cjson.decode_invalid_numbers",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() {
                 cfg.decode_invalid_numbers = vm.arg(args, 0).is_truthy();
             }
@@ -178,11 +177,11 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
         }),
     )?;
 
-    let c = Rc::clone(&config);
+    let c = Arc::clone(&config);
     let encode_sparse_array = lua.function(
         "cjson.encode_sparse_array",
-        Rc::new(move |vm, args| {
-            let mut cfg = c.borrow_mut();
+        Arc::new(move |vm, args| {
+            let mut cfg = c.lock().unwrap();
             if !args.is_empty() && !matches!(vm.arg(args, 0), Value::Nil) {
                 cfg.encode_sparse_convert = vm.arg(args, 0).is_truthy();
             }

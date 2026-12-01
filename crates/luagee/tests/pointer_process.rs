@@ -1,9 +1,8 @@
 //! Pointer text is a deterministic local identity, including across fresh host processes.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::cell::RefCell;
 use std::process::Command;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use luagee::{Keys, Limits, Lua};
 
@@ -24,10 +23,10 @@ fn pointer_snapshot() -> Vec<u8> {
     lua.pin(second).expect("root");
     lua.set_global("first", first).expect("global");
     lua.set_global("second", second).expect("global");
-    let output = Rc::new(RefCell::new(Vec::new()));
+    let output = Arc::new(Mutex::new(Vec::new()));
     let sink = output.clone();
     lua.set_print(Box::new(move |bytes| {
-        sink.borrow_mut().extend_from_slice(bytes)
+        sink.lock().unwrap().extend_from_slice(bytes)
     }));
     lua.exec(
         "pointer_snapshot",
@@ -46,7 +45,7 @@ fn pointer_snapshot() -> Vec<u8> {
     "#,
     )
     .expect("exact identities and shapes");
-    output.take()
+    std::mem::take(&mut *output.lock().unwrap())
 }
 
 #[test]

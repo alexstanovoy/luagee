@@ -80,7 +80,7 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
+    let s = vm.check_string_arc(args, 0)?;
     let start = position(check_index(vm, args, 1)?, s.len()).max(1);
     let end = position(opt_index(vm, args, 2, -1)?, s.len()).min(s.len() as i64);
     if start > end {
@@ -92,30 +92,35 @@ fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn upper(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
-    charge_copy(vm, s.len())?;
-    vm.push_string(&s.to_ascii_uppercase())
+    let s = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s).len();
+    charge_copy(vm, len)?;
+    let out = vm.heap.string(s).to_ascii_uppercase();
+    vm.push_string(&out)
 }
 
 fn lower(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
-    charge_copy(vm, s.len())?;
-    vm.push_string(&s.to_ascii_lowercase())
+    let s = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s).len();
+    charge_copy(vm, len)?;
+    let out = vm.heap.string(s).to_ascii_lowercase();
+    vm.push_string(&out)
 }
 
 fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
-    charge_copy(vm, s.len())?;
-    let mut reversed = s.to_vec();
+    let s = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s).len();
+    charge_copy(vm, len)?;
+    let mut reversed = vm.heap.string(s).to_vec();
     reversed.reverse();
     vm.push_string(&reversed)
 }
 
 fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
+    let s = vm.check_string_arc(args, 0)?;
     let count = vm.check_integer(args, 1)?;
     // Shared, not copied: a count below 2 never uses the separator.
-    let separator = vm.opt_string_rc(args, 2)?;
+    let separator = vm.opt_string_arc(args, 2)?;
     let separator = separator.as_deref().unwrap_or(b"");
     if count <= 0 || (s.is_empty() && separator.is_empty()) {
         return vm.push_string(b"");
@@ -145,13 +150,14 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_rc(args, 0)?;
-    let first = position(opt_index(vm, args, 1, 1)?, s.len());
+    let s = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s).len();
+    let first = position(opt_index(vm, args, 1, 1)?, len);
     let end = match vm.arg_slot(args, 2) {
         SlotVal::Nil => first,
-        _ => position(check_index(vm, args, 2)?, s.len()),
+        _ => position(check_index(vm, args, 2)?, len),
     }
-    .min(s.len() as i64);
+    .min(len as i64);
     let start = first.max(1);
     if start > end {
         return Ok(0);
@@ -161,7 +167,10 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(vm.error("string slice too long"));
     }
     vm.charge_fuel(count as u64)?;
-    for &b in &s[start as usize - 1..end as usize] {
+    let start_idx = start as usize - 1;
+    let end_idx = end as usize;
+    for i in start_idx..end_idx {
+        let b = vm.heap.string(s)[i];
         vm.push(SlotVal::Number(f64::from(b)))?;
     }
     Ok(count)
@@ -308,8 +317,8 @@ fn find_match(
 }
 
 fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
-    let source = vm.check_string_rc(args, 0)?;
-    let pattern = vm.check_string_rc(args, 1)?;
+    let source = vm.check_string_arc(args, 0)?;
+    let pattern = vm.check_string_arc(args, 1)?;
     // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
     let init = (position(opt_index(vm, args, 2, 1)?, source.len()).max(1) - 1)
         .min(source.len() as i64) as usize;
@@ -361,8 +370,8 @@ fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Number(at) = vm.native_upvalue(args, 2) else {
         unreachable!("gmatch keeps its position")
     };
-    let source = vm.heap.string_rc(source);
-    let pattern = vm.heap.string_rc(pattern);
+    let source = vm.heap.string_arc(source);
+    let pattern = vm.heap.string_arc(pattern);
     let Some((start, end, captures)) =
         find_match(vm, &source, &pattern, at as usize, false, false)?
     else {
@@ -399,8 +408,8 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let source = vm.check_string_rc(args, 0)?;
-    let pattern = vm.check_string_rc(args, 1)?;
+    let source = vm.check_string_arc(args, 0)?;
+    let pattern = vm.check_string_arc(args, 1)?;
     let replacement = vm.arg_slot(args, 2);
     let replacement = match replacement {
         SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
@@ -459,7 +468,7 @@ fn add_value(
 ) -> Result<(), LuaError> {
     let value = match replacement {
         SlotVal::String(r) => {
-            let r = vm.heap.string_rc(r);
+            let r = vm.heap.string_arc(r);
             vm.charge_fuel(r.len() as u64 / 4)?;
             let mut i = 0;
             while i < r.len() {
@@ -532,7 +541,7 @@ struct Spec {
 }
 
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let template = vm.check_string_rc(args, 0)?;
+    let template = vm.check_string_arc(args, 0)?;
     vm.charge_fuel(template.len() as u64 / 16)?;
     vm.with_buf(|vm, out| {
         let mut argument = 1;
@@ -665,7 +674,7 @@ fn format_string(
     let SlotVal::String(s) = format_value(vm, value)? else {
         unreachable!("default rendering returns a string");
     };
-    let piece = vm.heap.string_rc(s);
+    let piece = vm.heap.string_arc(s);
     let kept = spec.precision.map_or(piece.len(), |p| p.min(piece.len()));
     write_padded(vm, out, spec, b"", &piece[..kept], false)
 }
@@ -871,7 +880,7 @@ fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     let SlotVal::String(id) = shown else {
         return Err(vm.error("string expected"));
     };
-    let bytes = vm.heap.string_rc(id);
+    let bytes = vm.heap.string_arc(id);
     vm.charge_fuel(3 + bytes.len() as u64 / 4)?;
     out.push(vm, b'"')?;
     for (i, &byte) in bytes.iter().enumerate() {

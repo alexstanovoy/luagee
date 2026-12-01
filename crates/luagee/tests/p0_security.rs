@@ -1,6 +1,6 @@
 //! Regression tests for P0 security, crash, and GC-accounting bugs.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 
@@ -282,7 +282,7 @@ fn host_api_methods_succeed_after_fuel_exhaustion() {
     let s = lua.string(b"host setup").expect("string");
     assert_eq!(lua.bytes(s), Some(b"host setup".as_slice()));
     let f = lua
-        .function("host_fn", Rc::new(|_, _| Ok(0)))
+        .function("host_fn", Arc::new(|_, _| Ok(0)))
         .expect("function");
     assert!(matches!(f, Value::Function(_)));
     let u = lua.userdata(Box::new(42u32), None).expect("userdata");
@@ -760,22 +760,22 @@ fn compiler_rejects_assignment_with_255_targets_from_multi_without_overflow() {
 /// and reject invalid UTF-8 names before calling `Loader::load`.
 #[test]
 fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
-    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     struct RecordingLoader {
         modules: BTreeMap<String, Vec<u8>>,
-        seen: Rc<RefCell<Vec<String>>>,
+        seen: Arc<Mutex<Vec<String>>>,
     }
     impl luagee::Loader for RecordingLoader {
         fn load(&mut self, name: &luagee::ModuleName) -> Option<Vec<u8>> {
             let key = name.to_string();
-            self.seen.borrow_mut().push(key.clone());
+            self.seen.lock().unwrap().push(key.clone());
             self.modules.get(&key).cloned()
         }
     }
 
-    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
     let name_100 = "a".repeat(100);
     let name_256 = "b".repeat(256);
     let mut modules = BTreeMap::new();
@@ -785,7 +785,7 @@ fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
     let mut lua = new_lua(Limits::DEFAULT);
     lua.set_loader(RecordingLoader {
         modules,
-        seen: Rc::clone(&seen),
+        seen: Arc::clone(&seen),
     });
 
     let out = lua
@@ -810,7 +810,7 @@ fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
         ]
     );
 
-    seen.borrow_mut().clear();
+    seen.lock().unwrap().clear();
     let out = lua
         .exec(
             "invalid_utf8_module_names",
@@ -823,8 +823,8 @@ fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
         .expect("invalid UTF-8 module names must error cleanly");
     assert_eq!(out, vec![Value::Boolean(true)]);
     assert!(
-        seen.borrow().is_empty(),
+        seen.lock().unwrap().is_empty(),
         "Loader::load must not be called for invalid UTF-8 module names, saw: {:?}",
-        seen.borrow()
+        seen.lock().unwrap()
     );
 }

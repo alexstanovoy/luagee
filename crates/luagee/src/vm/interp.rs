@@ -1,6 +1,7 @@
 //! Bytecode dispatch loop, metamethod-aware operations, inline field caches, and register naming for error messages.
 
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::heap::Function;
 use crate::number;
@@ -8,7 +9,8 @@ use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::{
-    ALLOCATION_FUEL, CallSite, Exec, LuaError, Pending, Protected, Traceback, VALUES_PER_FUEL, Vm,
+    ALLOCATION_FUEL, CallSite, Exec, LuaError, PROTO_CACHE_LEN, Pending, Protected, RunCache,
+    Traceback, VALUES_PER_FUEL, Vm,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -23,6 +25,12 @@ macro_rules! save_pc {
 struct RunState {
     fuel: u64,
     need_gc: bool,
+}
+
+#[inline(always)]
+fn proto_cache_slot(proto: &Arc<Proto>) -> usize {
+    let addr = Arc::as_ptr(proto) as usize;
+    ((addr >> 7) ^ (addr >> 13)) & (PROTO_CACHE_LEN - 1)
 }
 
 impl Vm {
@@ -399,7 +407,7 @@ impl Vm {
             unreachable!("field op always uses a string constant key")
         };
         let tbl = self.heap.tables.get(t);
-        let hint = proto.caches[usize::from(cache)].get() as usize;
+        let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
         if let Some(entry) = tbl.entries_get(hint) {
             if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                 return Ok(entry.value);
@@ -444,7 +452,7 @@ impl Vm {
         let hash = self.heap.strings.get(s).hash;
         let (value, found) = self.heap.tables.get(t).get_string_with_slot(key, hash);
         if let Some(slot) = found {
-            proto.caches[usize::from(cache)].set(slot as u32);
+            proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
         }
         if !value.is_nil() {
             return Ok(value);
@@ -467,7 +475,7 @@ impl Vm {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
-        let hint = proto.caches[usize::from(cache)].get() as usize;
+        let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
         if state.fuel > 0 && ks != self.names.mode {
             let tbl = self.heap.tables.get_mut(t);
             if let Some(entry) = tbl.entries_get_mut(hint) {
@@ -519,7 +527,7 @@ impl Vm {
         cache: u16,
     ) -> Result<(), LuaError> {
         if let Some(slot) = self.set_table_slow(t, key, value, pc)? {
-            proto.caches[usize::from(cache)].set(slot as u32);
+            proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -539,14 +547,15 @@ impl Vm {
     // --- dispatch loop ---------------------------------------------------------------------------------------
 
     /// The loop itself.
-    pub(super) fn run(&mut self) -> Result<Exec, LuaError> {
-        let mut cur_func = self.frames.last().expect("a running frame").function;
-        let (mut proto, mut upvalues) = match self.heap.functions.get(cur_func) {
-            Function::Lua {
-                proto, upvalues, ..
-            } => (proto.clone(), upvalues.clone()),
-            Function::Native { .. } => unreachable!("a Lua frame"),
+    pub(super) fn run(&mut self, cache: Option<&mut RunCache>) -> Result<Exec, LuaError> {
+        let (mut proto_cache, mut host_cache) = match cache {
+            Some(c) => (Some(&mut c.protos), Some(&mut c.hosts)),
+            None => (None, None),
         };
+        let mut fallback_proto: Option<Arc<Proto>> = None;
+        let mut cur_func: Option<LocalHandle> = None;
+        let mut proto_slot = 0usize;
+        let mut uv_inline = [self.globals; 4];
         let mut state = RunState {
             fuel: self.heap.fuel.left,
             need_gc: self.heap.memory >= self.gc_threshold,
@@ -573,48 +582,66 @@ impl Vm {
                 }
             }};
         }
-        macro_rules! loc_named {
-            ($expr:expr, $reg:expr, $pc:expr) => {{
-                save_pc!(self, $pc);
-                self.heap.fuel.left = state.fuel;
-                match $expr {
-                    Ok(value) => {
-                        state.fuel = self.heap.fuel.left;
-                        state.need_gc = self.heap.memory >= self.gc_threshold;
-                        value
-                    }
-                    Err(error) => {
-                        let error = self.name_error(error, &proto, $pc - 1, $reg);
-                        return Err(self.locate(error, Some($pc)));
-                    }
-                }
-            }};
-        }
         'frame: loop {
             let frame = *self.frames.last().expect("a running frame");
-            if frame.function != cur_func {
-                cur_func = frame.function;
+            let frame_func = frame.function;
+            if cur_func != Some(frame_func) {
+                cur_func = Some(frame_func);
                 let Function::Lua {
                     proto: next_proto,
                     upvalues: next_upvalues,
                     ..
-                } = self.heap.functions.get(cur_func)
+                } = self.heap.functions.get(frame_func)
                 else {
                     unreachable!("a Lua frame")
                 };
-                proto = next_proto.clone();
-                upvalues = next_upvalues.clone();
+                if !next_upvalues.is_empty() {
+                    let n = next_upvalues.len().min(4);
+                    uv_inline[..n].copy_from_slice(&next_upvalues[..n]);
+                }
+                if let Some(cache) = proto_cache.as_deref_mut() {
+                    let slot = proto_cache_slot(next_proto);
+                    if !matches!(&cache[slot], Some(cached) if Arc::ptr_eq(cached, next_proto)) {
+                        RunCache::store_proto(&mut cache[slot], next_proto);
+                    }
+                    proto_slot = slot;
+                } else if !matches!(&fallback_proto, Some(cached) if Arc::ptr_eq(cached, next_proto))
+                {
+                    RunCache::store_proto(&mut fallback_proto, next_proto);
+                }
             }
+            let proto: &Proto = if let Some(cache) = proto_cache.as_deref() {
+                cache[proto_slot].as_deref().expect("cached proto")
+            } else {
+                fallback_proto.as_deref().expect("fallback proto")
+            };
             let base = frame.base;
             let mut pc = frame.pc;
             let code = &proto.code[..];
+            macro_rules! loc_named {
+                ($expr:expr, $reg:expr, $pc:expr) => {{
+                    save_pc!(self, $pc);
+                    self.heap.fuel.left = state.fuel;
+                    match $expr {
+                        Ok(value) => {
+                            state.fuel = self.heap.fuel.left;
+                            state.need_gc = self.heap.memory >= self.gc_threshold;
+                            value
+                        }
+                        Err(error) => {
+                            let error = self.name_error(error, proto, $pc - 1, $reg);
+                            return Err(self.locate(error, Some($pc)));
+                        }
+                    }
+                }};
+            }
             macro_rules! arith_op {
                 ($a:expr, $b:expr, $c:expr, $op:ident, $fast:expr) => {{
-                    let x = self.rk(&proto, base, $b);
-                    let y = self.rk(&proto, base, $c);
+                    let x = self.rk(proto, base, $b);
+                    let y = self.rk(proto, base, $c);
                     let value = match (x, y) {
                         (SlotVal::Number(x), SlotVal::Number(y)) => SlotVal::Number(($fast)(x, y)),
-                        _ => synced!(self.arith_slow(&proto, pc, ArithOp::$op, ($b, $c), (x, y)))?,
+                        _ => synced!(self.arith_slow(proto, pc, ArithOp::$op, ($b, $c), (x, y)))?,
                     };
                     self.stack[base + usize::from($a)] = value;
                 }};
@@ -698,18 +725,28 @@ impl Vm {
                         self.heap.set_cell(cell, self.stack[base + usize::from(b)]);
                     }
                     Op::GetUpvalue { a, upvalue } => {
-                        let cell = upvalues[usize::from(upvalue)];
+                        let idx = usize::from(upvalue);
+                        let cell = if idx < 4 {
+                            uv_inline[idx]
+                        } else {
+                            self.frame_upvalues(frame_func)[idx]
+                        };
                         self.stack[base + usize::from(a)] = *self.heap.cells.get(cell);
                     }
                     Op::SetUpvalue { upvalue, b } => {
-                        let cell = upvalues[usize::from(upvalue)];
+                        let idx = usize::from(upvalue);
+                        let cell = if idx < 4 {
+                            uv_inline[idx]
+                        } else {
+                            self.frame_upvalues(frame_func)[idx]
+                        };
                         self.heap.set_cell(cell, self.stack[base + usize::from(b)]);
                     }
                     Op::GetGlobal { a, k, cache } => {
                         let env = self.running_env();
                         let key = proto.constants[usize::from(k)];
                         let value =
-                            self.get_field_cached(&proto, pc, env, key, cache, &mut state)?;
+                            self.get_field_cached(proto, pc, env, key, cache, &mut state)?;
                         self.stack[base + usize::from(a)] = value;
                     }
                     Op::GetGlobalLong { a, k } => {
@@ -725,7 +762,7 @@ impl Vm {
                         let env = self.running_env();
                         let key = proto.constants[usize::from(k)];
                         let value = self.stack[base + usize::from(b)];
-                        self.set_field_cached(&proto, pc, env, (key, value), cache, &mut state)?;
+                        self.set_field_cached(proto, pc, env, (key, value), cache, &mut state)?;
                     }
                     Op::SetGlobalLong { b, k } => {
                         let env = self.running_env();
@@ -738,7 +775,7 @@ impl Vm {
                         let key = proto.constants[usize::from(k)];
                         let value = match object {
                             SlotVal::Table(t) => {
-                                self.get_field_cached(&proto, pc, t, key, cache, &mut state)?
+                                self.get_field_cached(proto, pc, t, key, cache, &mut state)?
                             }
                             _ => loc_named!(self.index(object, key), table, pc),
                         };
@@ -746,7 +783,7 @@ impl Vm {
                     }
                     Op::GetTable { a, table, key } => {
                         let object = self.stack[base + usize::from(table)];
-                        let key = self.rk(&proto, base, key);
+                        let key = self.rk(proto, base, key);
                         let value = match object {
                             SlotVal::Table(t) => {
                                 if let SlotVal::Number(n) = key {
@@ -783,7 +820,7 @@ impl Vm {
                         match object {
                             SlotVal::Table(t) => {
                                 self.set_field_cached(
-                                    &proto,
+                                    proto,
                                     pc,
                                     t,
                                     (key, value),
@@ -798,8 +835,8 @@ impl Vm {
                     }
                     Op::SetTable { table, key, value } => {
                         let object = self.stack[base + usize::from(table)];
-                        let key = self.rk(&proto, base, key);
-                        let value = self.rk(&proto, base, value);
+                        let key = self.rk(proto, base, key);
+                        let value = self.rk(proto, base, value);
                         if let (SlotVal::Table(t), SlotVal::Number(n)) = (object, key) {
                             if let Some(idx) = number::to_array_index(n) {
                                 if state.fuel > 0 {
@@ -850,7 +887,7 @@ impl Vm {
                         let key = proto.constants[usize::from(k)];
                         let method = match receiver {
                             SlotVal::Table(t) => {
-                                self.get_field_cached(&proto, pc, t, key, cache, &mut state)?
+                                self.get_field_cached(proto, pc, t, key, cache, &mut state)?
                             }
                             _ => loc_named!(self.index(receiver, key), object, pc),
                         };
@@ -859,7 +896,7 @@ impl Vm {
                     }
                     Op::SelfMethod { a, object, key } => {
                         let receiver = self.stack[base + usize::from(object)];
-                        let key = self.rk(&proto, base, key);
+                        let key = self.rk(proto, base, key);
                         let method = loc_named!(self.index(receiver, key), object, pc);
                         self.stack[base + usize::from(a) + 1] = receiver;
                         self.stack[base + usize::from(a)] = method;
@@ -906,7 +943,7 @@ impl Vm {
                             )
                             .map_err(|e| match culprit {
                                 Some(slot) => {
-                                    self.name_error(e, &proto, pc - 1, (slot - base) as u8)
+                                    self.name_error(e, proto, pc - 1, (slot - base) as u8)
                                 }
                                 None => e,
                             })
@@ -924,8 +961,8 @@ impl Vm {
                         expect,
                         clear,
                     } => {
-                        let x = self.rk(&proto, base, b);
-                        let y = self.rk(&proto, base, c);
+                        let x = self.rk(proto, base, b);
+                        let y = self.rk(proto, base, c);
                         let result = if x == y {
                             true
                         } else if matches!(
@@ -952,8 +989,8 @@ impl Vm {
                         expect,
                         clear,
                     } => {
-                        let x = self.rk(&proto, base, b);
-                        let y = self.rk(&proto, base, c);
+                        let x = self.rk(proto, base, b);
+                        let y = self.rk(proto, base, c);
                         let result = match (x, y) {
                             (SlotVal::Number(x), SlotVal::Number(y)) => x < y,
                             _ => {
@@ -975,8 +1012,8 @@ impl Vm {
                         expect,
                         clear,
                     } => {
-                        let x = self.rk(&proto, base, b);
-                        let y = self.rk(&proto, base, c);
+                        let x = self.rk(proto, base, b);
+                        let y = self.rk(proto, base, c);
                         let result = match (x, y) {
                             (SlotVal::Number(x), SlotVal::Number(y)) => x <= y,
                             _ => {
@@ -1025,7 +1062,16 @@ impl Vm {
                             continue;
                         }
                         let site = CallSite::Call { register: func };
-                        let produced = loc!(self.call_native(function, slot, count, site), pc);
+                        let produced = loc!(
+                            self.call_native_cached(
+                                function,
+                                slot,
+                                count,
+                                site,
+                                host_cache.as_deref_mut()
+                            ),
+                            pc
+                        );
                         if self.yielding {
                             return Ok(self.suspend_yield(slot, want, state.fuel));
                         }
@@ -1064,11 +1110,12 @@ impl Vm {
                                 Protected::Done => continue,
                             }
                         }
-                        let produced = match synced!(self.call_native(
+                        let produced = match synced!(self.call_native_cached(
                             function,
                             slot,
                             count,
-                            CallSite::Tail
+                            CallSite::Tail,
+                            host_cache.as_deref_mut()
                         )) {
                             Ok(produced) => produced,
                             Err(error) => return Err(self.locate_tail(error)),
@@ -1236,16 +1283,19 @@ impl Vm {
 
     // Closure construction does not reenter execution; keep its temporaries off recursive execution frames.
     #[inline(never)]
-    fn create_closure(&mut self, base: usize, child: Rc<Proto>) -> Result<LocalHandle, LuaError> {
+    fn create_closure(&mut self, base: usize, child: Arc<Proto>) -> Result<LocalHandle, LuaError> {
         self.charge_fuel(ALLOCATION_FUEL + (child.captures.len() / VALUES_PER_FUEL) as u64)?;
         let env = self.running_env();
         let function = self.frames.last().expect("a running frame").function;
-        let parent_upvalues = self.frame_upvalues(function).clone();
         let stack = &self.stack;
         let captures = child.captures.len();
-        self.heap.new_lua_function(captures, || {
+        self.heap.new_lua_function(captures, |functions| {
             crate::work::visit(crate::work::Work::Cells, captures);
-            let upvalues: Rc<[LocalHandle]> = child
+            let parent_upvalues = match functions.get(function) {
+                Function::Lua { upvalues, .. } => upvalues.as_ref(),
+                Function::Native { .. } => unreachable!("a Lua frame"),
+            };
+            let upvalues: Box<[LocalHandle]> = child
                 .captures
                 .iter()
                 .map(|capture| match *capture {
@@ -1257,7 +1307,7 @@ impl Vm {
                 })
                 .collect();
             Function::Lua {
-                proto: child.clone(),
+                proto: child,
                 upvalues,
                 env,
             }

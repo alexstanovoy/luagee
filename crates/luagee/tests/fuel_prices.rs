@@ -1,7 +1,7 @@
 //! Host-boundary call fuel formulas and documented ordinary-code load prices.
 //! Per-operation asymptotic fuel contracts are verified parametrically in `src/work/tests.rs`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Keys, Limits, Lua, Value};
 
@@ -30,7 +30,7 @@ fn interpreter(fuel: u64) -> Lua {
 /// A host function that does nothing, and a Lua function that does nothing, as `Value`s of `lua`.
 fn empty_functions(lua: &mut Lua) -> (Value, Value) {
     let native = lua
-        .function("nothing", Rc::new(|vm, _args| vm.results(&[])))
+        .function("nothing", Arc::new(|vm, _args| vm.results(&[])))
         .expect("a host function");
     let script = lua
         .exec("empty", b"return function() end")
@@ -56,7 +56,7 @@ fn callback_call_price(lua: &mut Lua, function: Value, count: usize) -> u64 {
     let caller = lua
         .function(
             "caller",
-            Rc::new(move |vm, _args| {
+            Arc::new(move |vm, _args| {
                 vm.call(function, &arguments(count))?;
                 vm.results(&[])
             }),

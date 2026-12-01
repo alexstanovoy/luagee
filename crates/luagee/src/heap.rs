@@ -5,7 +5,7 @@
 //! sweeps these arenas; a freed slot's index is reused.
 
 use std::any::Any;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::fuel::Fuel;
 use crate::proto::Proto;
@@ -578,18 +578,18 @@ fn home(hash: u64) -> usize {
 #[derive(Debug)]
 pub(crate) struct LuaString {
     /// Shared, so a library function can hold a string's bytes while the heap changes, without copying them.
-    pub(crate) bytes: Rc<[u8]>,
+    pub(crate) bytes: Arc<[u8]>,
     pub(crate) hash: u64,
 }
 
 /// A host function's body.
-pub type HostFn = dyn Fn(&mut Vm, Args) -> Result<usize, LuaError>;
+pub type HostFn = dyn Fn(&mut Vm, Args) -> Result<usize, LuaError> + Send + Sync;
 
 /// A native function: a builtin or the host's.
 #[derive(Clone)]
 pub(crate) enum NativeFn {
     Builtin(fn(&mut Vm, Args) -> Result<usize, LuaError>),
-    Host(Rc<HostFn>),
+    Host(Arc<HostFn>),
 }
 
 impl std::fmt::Debug for NativeFn {
@@ -602,8 +602,8 @@ impl std::fmt::Debug for NativeFn {
 #[derive(Debug)]
 pub(crate) enum Function {
     Lua {
-        proto: Rc<Proto>,
-        upvalues: Rc<[LocalHandle]>,
+        proto: Arc<Proto>,
+        upvalues: Box<[LocalHandle]>,
         env: LocalHandle,
     },
     Native {
@@ -627,7 +627,7 @@ impl Function {
 /// A userdata object.
 pub(crate) struct Userdata {
     pub(crate) bytes: usize,
-    pub(crate) data: Box<dyn Any>,
+    pub(crate) data: Box<dyn Any + Send>,
     pub(crate) metatable: Option<LocalHandle>,
     pub(crate) env: Option<LocalHandle>,
 }
@@ -928,6 +928,36 @@ impl Heap {
             mode_name: None,
             fuel: Fuel {
                 left: u64::MAX,
+                limit: crate::Limit::FuelPerCall,
+            },
+            partial: None,
+            swept_delta: 0,
+        }
+    }
+
+    /// Allocation-free empty heap used only by a retired placeholder `Vm` during `Vm::with_owned`.
+    pub(crate) fn retired_shell() -> Heap {
+        Heap {
+            strings: Arena::new(0),
+            intern: Vec::new(),
+            interned: 0,
+            tables: Arena::new(0),
+            functions: Arena::new(0),
+            userdata: Arena::new(0),
+            cells: Arena::new(0),
+            threads: Arena::new(0),
+            hasher: KeyHasher::new([0, 0]),
+            memory: 0,
+            transient: 0,
+            cap: 0,
+            phase: Phase::Idle,
+            gray: Gray::default(),
+            weak: WeakLists::default(),
+            weak_dirty: false,
+            weak_modes_dirty: false,
+            mode_name: None,
+            fuel: Fuel {
+                left: 0,
                 limit: crate::Limit::FuelPerCall,
             },
             partial: None,
@@ -1269,7 +1299,7 @@ impl Heap {
     }
 
     /// A string's bytes, shared.
-    pub(crate) fn string_rc(&self, id: LocalHandle) -> Rc<[u8]> {
+    pub(crate) fn string_arc(&self, id: LocalHandle) -> Arc<[u8]> {
         self.strings.get(id).bytes.clone()
     }
 
@@ -1398,7 +1428,7 @@ impl Heap {
 
     pub(crate) fn new_function(&mut self, function: Function) -> Result<LocalHandle, LuaError> {
         let size = function.bytes();
-        self.alloc_function(size, || function)
+        self.alloc_function(size, |_| function)
     }
 
     /// A Lua function of `upvalue_count` upvalues, which `build` makes only once the memory for it is counted and the
@@ -1406,11 +1436,11 @@ impl Heap {
     pub(crate) fn new_lua_function(
         &mut self,
         upvalue_count: usize,
-        build: impl FnOnce() -> Function,
+        build: impl FnOnce(&Arena<Function>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
         let size = FUNCTION_SIZE + upvalue_count * LOCAL_HANDLE_BYTES;
-        self.alloc_function(size, || {
-            let function = build();
+        self.alloc_function(size, |functions| {
+            let function = build(functions);
             assert!(
                 matches!(&function, Function::Lua { upvalues, .. } if upvalues.len() == upvalue_count),
                 "the function built has the upvalues it was reserved for"
@@ -1422,19 +1452,30 @@ impl Heap {
     fn alloc_function(
         &mut self,
         size: usize,
-        build: impl FnOnce() -> Function,
+        build: impl FnOnce(&Arena<Function>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
         let ceiling = self.ceiling();
         let phase = self.phase;
-        let id = alloc_in_arena(
-            &mut self.functions,
+        let before = self.memory;
+        self.functions.reserve(
             &mut self.memory,
             ceiling,
+            size,
+            FUNCTION_SIZE,
             &mut self.fuel,
-            (phase, &mut self.swept_delta),
-            (size, size, FUNCTION_SIZE),
-            build,
         )?;
+        let charged = self.memory - before;
+        let value = build(&self.functions);
+        let id = self.functions.insert(value);
+        if phase == Phase::Sweeping {
+            if self.functions.is_sweep_done() {
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(FUNCTION_SIZE));
+            } else if (id.index() as usize) < self.functions.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(size);
+            }
+        }
         // During marking, queue the new function itself as Gray so `Vm::trace` traces all of its references
         // (upvalues, env, and for Lua closures its `proto` constants/source/nested protos and `gc_protos`).
         if phase == Phase::Marking {
@@ -1464,7 +1505,7 @@ impl Heap {
 
     pub(crate) fn new_userdata(
         &mut self,
-        data: Box<dyn Any>,
+        data: Box<dyn Any + Send>,
         metatable: Option<LocalHandle>,
     ) -> Result<LocalHandle, LuaError> {
         let bytes = std::mem::size_of_val(data.as_ref());
@@ -1473,7 +1514,7 @@ impl Heap {
 
     pub(crate) fn new_userdata_charged(
         &mut self,
-        data: Box<dyn Any>,
+        data: Box<dyn Any + Send>,
         metatable: Option<LocalHandle>,
         bytes: usize,
     ) -> Result<LocalHandle, LuaError> {

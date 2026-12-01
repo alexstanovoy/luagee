@@ -4,11 +4,9 @@
 //! under several keys and require identical output, outcome, fuel spent and memory counted, also when the program is
 //! cut short by a fuel or a memory limit.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use luagee::{FolderLoader, Keys, Limits, Lua};
 
@@ -35,7 +33,7 @@ struct Observed {
 }
 
 fn run(source: &[u8], limits: Limits, hash: [u64; 2], modules: Option<&Path>) -> Observed {
-    let printed = Rc::new(RefCell::new(Vec::new()));
+    let printed = Arc::new(Mutex::new(Vec::new()));
     let mut lua = Lua::new(
         limits,
         Keys {
@@ -46,7 +44,7 @@ fn run(source: &[u8], limits: Limits, hash: [u64; 2], modules: Option<&Path>) ->
     .expect("an interpreter");
     let sink = printed.clone();
     lua.set_print(Box::new(move |line| {
-        sink.borrow_mut().extend_from_slice(line)
+        sink.lock().unwrap().extend_from_slice(line)
     }));
     if let Some(folder) = modules {
         lua.set_loader(FolderLoader::new(folder, limits.module_size as u64).expect("a folder"));
@@ -59,7 +57,7 @@ fn run(source: &[u8], limits: Limits, hash: [u64; 2], modules: Option<&Path>) ->
     let memory_after_collection = lua.memory();
     Observed {
         ended: format!("{ended} collect={collected}"),
-        printed: printed.take(),
+        printed: std::mem::take(&mut *printed.lock().unwrap()),
         fuel_spent,
         memory,
         memory_after_collection,
@@ -413,10 +411,10 @@ fn random_stream_is_pinned_for_a_host_seed() {
                 },
             )
             .expect("interpreter");
-            let printed = Rc::new(RefCell::new(Vec::new()));
+            let printed = Arc::new(Mutex::new(Vec::new()));
             let sink = printed.clone();
             lua.set_print(Box::new(move |line| {
-                sink.borrow_mut().extend_from_slice(line)
+                sink.lock().unwrap().extend_from_slice(line)
             }));
             lua.exec(
                 "draws",
@@ -424,7 +422,7 @@ fn random_stream_is_pinned_for_a_host_seed() {
             )
             .expect("runs");
             assert_eq!(
-                String::from_utf8(printed.take()).expect("text"),
+                String::from_utf8(std::mem::take(&mut *printed.lock().unwrap())).expect("text"),
                 format!("{expected}\n"),
                 "seed {seed}"
             );

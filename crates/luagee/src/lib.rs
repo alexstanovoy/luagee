@@ -109,3 +109,39 @@ pub use vm::{
 };
 
 pub use table_reads::{MAX_OBSERVED_TABLES, MissingReadObserver};
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send::<Lua>();
+    assert_send::<Vm>();
+    assert_send::<PrintSink>();
+    assert_send_sync::<Error>();
+    assert_send_sync::<Limit>();
+    assert_send_sync::<Limits>();
+    assert_send_sync::<LimitsError>();
+    assert_send_sync::<MathMode>();
+    assert_send_sync::<Keys>();
+    assert_send_sync::<Value>();
+    assert_send_sync::<StrId>();
+    assert_send_sync::<TableId>();
+    assert_send_sync::<FuncId>();
+    assert_send_sync::<UserdataId>();
+    assert_send_sync::<ThreadId>();
+    assert_send_sync::<Args>();
+    assert_send_sync::<DebugInfo>();
+    assert_send_sync::<PcallOutcome>();
+    assert_send_sync::<ResumeOutcome>();
+    assert_send_sync::<ThreadStatusKind>();
+    assert_send_sync::<GcStress>();
+    assert_send_sync::<LuaError>();
+    assert_send_sync::<Thrown>();
+    assert_send_sync::<Traceback>();
+    assert_send_sync::<HostFunction>();
+    assert_send_sync::<MissingReadObserver>();
+    assert_send_sync::<ModuleName>();
+    assert_send_sync::<ModuleNameError>();
+    #[cfg(feature = "fs")]
+    assert_send_sync::<FolderLoader>();
+};

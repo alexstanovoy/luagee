@@ -1,6 +1,6 @@
 //! External embedding contracts, also run by the single-threaded wasm runner.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use luagee::{Error, GcStress, Keys, Limit, Limits, Lua};
 
@@ -194,7 +194,7 @@ fn host_allocations_and_roots_are_bounded() {
 fn invalid_result_counts_are_errors() {
     let mut lua = interpreter(Limits::DEFAULT);
     let bad = lua
-        .function("bad", Rc::new(|_, _| Ok(usize::MAX)))
+        .function("bad", Arc::new(|_, _| Ok(usize::MAX)))
         .expect("callback");
     lua.set_global("bad", bad).expect("global");
     let ended = lua.exec("bad_count", b"bad()");
@@ -226,7 +226,7 @@ fn nested_runtime_errors_can_be_handled_inside_a_callback() {
     let value = lua
         .function(
             "recover",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let first = vm.check_any(args, 0)?;
                 match vm.call(first, &[]) {
                     Err(luagee::LuaError::Runtime(thrown)) => {
@@ -668,7 +668,7 @@ fn set_env_and_env_switch_environments_under_gc_stress() {
 
         // Native functions and non-function values are rejected by set_env and return None from env.
         let native_host = lua
-            .function("host_noop", Rc::new(|_, _| Ok(0)))
+            .function("host_noop", Arc::new(|_, _| Ok(0)))
             .expect("host fn");
         let native_builtin = lua.global("print").expect("builtin");
         let tbl = lua.vm().new_table().expect("tbl");
@@ -959,7 +959,7 @@ fn instantiate_chunk_isolates_environments_and_checks_caps() {
         let spawn = lua
             .function(
                 "spawn_and_drop",
-                Rc::new(|vm, args| {
+                Arc::new(|vm, args| {
                     let holder = vm.check_table(args, 0)?;
                     let tpl = vm.raw_get_field(holder, b"tpl")?;
                     let inst = vm.instantiate_chunk(tpl)?;
@@ -1002,7 +1002,7 @@ fn instantiate_chunk_isolates_environments_and_checks_caps() {
         .expect("upval")[0];
     lua.pin(closure).expect("pin closure");
     let native_host = lua
-        .function("host_f", Rc::new(|_, _| Ok(0)))
+        .function("host_f", Arc::new(|_, _| Ok(0)))
         .expect("host fn");
     let native_builtin = lua.global("tostring").expect("builtin");
     let tbl = lua.vm().new_table().expect("tbl");

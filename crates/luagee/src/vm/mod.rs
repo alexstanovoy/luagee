@@ -11,7 +11,7 @@ mod interp;
 #[cfg(test)]
 mod tests;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Limit;
 use crate::Limits;
@@ -97,7 +97,7 @@ const _: () = assert!(std::mem::size_of::<LuaError>() <= 16);
 /// Where the Lua calls running at an error stood, innermost first: kept as functions and instruction indexes, and
 /// turned into text only when the error reaches the host (most errors are caught and never shown).
 #[derive(Clone, Debug, Default)]
-pub struct Traceback(Vec<(Rc<Proto>, usize)>);
+pub struct Traceback(Vec<(Arc<Proto>, usize)>);
 
 impl Traceback {
     /// `chunk:line` per frame, innermost first.
@@ -166,8 +166,10 @@ pub enum ThreadStatusKind {
     Running,
     /// Waiting on a nested resumed coroutine.
     Normal,
-    /// Finished returning or terminated by an error.
+    /// Finished returning normally.
     Dead,
+    /// Terminated with a runtime error or limit exhaustion.
+    Error,
 }
 
 /// Outcome of a protected call with an optional error handler.
@@ -217,6 +219,7 @@ pub(crate) struct ThreadState {
     pub(crate) frames: Vec<Frame>,
     pub(crate) top: usize,
     pub(crate) status: ThreadStatus,
+    pub(crate) errored: bool,
     /// Where a suspended coroutine's yield left its values and where the values a resume passes in go.
     pub(crate) pending: Option<Pending>,
     /// The native nesting when this coroutine was last resumed.
@@ -238,6 +241,7 @@ impl ThreadState {
             frames: Vec::new(),
             top: 0,
             status: ThreadStatus::Fresh,
+            errored: false,
             pending: None,
             depth: 0,
             charged: 0,
@@ -369,6 +373,31 @@ impl Names {
         })
     }
 
+    fn retired_shell() -> Self {
+        let dummy = LocalHandle::new(1, 0);
+        Self {
+            index: dummy,
+            newindex: dummy,
+            call: dummy,
+            add: dummy,
+            sub: dummy,
+            mul: dummy,
+            div: dummy,
+            modulo: dummy,
+            pow: dummy,
+            unm: dummy,
+            concat: dummy,
+            len: dummy,
+            eq: dummy,
+            lt: dummy,
+            le: dummy,
+            tostring: dummy,
+            metatable: dummy,
+            mode: dummy,
+            name: dummy,
+        }
+    }
+
     pub(super) fn all(&self) -> [LocalHandle; 19] {
         [
             self.index,
@@ -395,7 +424,53 @@ impl Names {
 }
 
 /// The host's sink for `print`.
-pub type PrintSink = Box<dyn FnMut(&[u8])>;
+pub type PrintSink = Box<dyn FnMut(&[u8]) + Send>;
+
+pub(crate) const PROTO_CACHE_LEN: usize = 64;
+pub(crate) const HOST_CACHE_LEN: usize = 64;
+
+/// Heap-allocated per-VM dispatch cache avoiding `Arc` refcount traffic on hot Lua/host calls
+/// without bloating recursive `Vm::run` stack frames.
+pub(crate) struct RunCache {
+    pub(crate) protos: [Option<Arc<Proto>>; PROTO_CACHE_LEN],
+    pub(crate) hosts: [Option<Arc<crate::heap::HostFn>>; HOST_CACHE_LEN],
+    pub(crate) epoch: u64,
+}
+
+impl RunCache {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn boxed(epoch: u64) -> Box<Self> {
+        Box::new(Self {
+            protos: [const { None }; PROTO_CACHE_LEN],
+            hosts: [const { None }; HOST_CACHE_LEN],
+            epoch,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear(&mut self, epoch: u64) {
+        self.protos.fill(None);
+        self.hosts.fill(None);
+        self.epoch = epoch;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn store_proto(slot: &mut Option<Arc<Proto>>, proto: &Arc<Proto>) {
+        *slot = Some(Arc::clone(proto));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn store_host(
+        slot: &mut Option<Arc<crate::heap::HostFn>>,
+        host: &Arc<crate::heap::HostFn>,
+    ) {
+        *slot = Some(Arc::clone(host));
+    }
+}
 
 /// The interpreter's state; host functions get it to read their arguments and push their results.
 pub struct Vm {
@@ -455,6 +530,7 @@ pub struct Vm {
     pub(crate) random: crate::stdlib::Random,
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
+    pub(crate) run_cache: Option<Box<RunCache>>,
 }
 
 /// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
@@ -614,8 +690,9 @@ impl VmBuf {
     pub(crate) fn extend_value(&mut self, vm: &mut Vm, value: SlotVal) -> Result<bool, LuaError> {
         match value {
             SlotVal::String(s) => {
-                let piece = vm.heap.string_rc(s);
-                self.extend(vm, &piece)?;
+                let len = vm.heap.string(s).len();
+                self.charge(vm, len)?;
+                self.bytes.extend_from_slice(vm.heap.string(s));
                 Ok(true)
             }
             SlotVal::Number(n) => {
@@ -751,13 +828,83 @@ impl Vm {
             random: crate::stdlib::Random::new(keys.random),
             print: None,
             loader: None,
+            run_cache: None,
         })
+    }
+
+    /// Allocation-free retired placeholder used while lending `&mut Vm` through [`Self::with_owned`].
+    pub(crate) fn retired_shell() -> Vm {
+        let dummy = LocalHandle::new(1, 0);
+        Vm {
+            owner: 0,
+            retired: true,
+            heap: Heap::retired_shell(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            top: 0,
+            current: dummy,
+            main: dummy,
+            globals: dummy,
+            table_reads: None,
+            loaded: dummy,
+            string_meta: None,
+            names: Names::retired_shell(),
+            pinned: Vec::new(),
+            temp_roots: Vec::new(),
+            root_slots: Vec::new(),
+            root_free_head: None,
+            root_live: 0,
+            limits: Limits::DEFAULT,
+            tick_fuel: 0,
+            native_depth: 0,
+            host_depth: 0,
+            active_serial: 0,
+            next_serial: 0,
+            call_site: CallSite::None,
+            yielding: false,
+            gc_threshold: 0,
+            gc_epoch: 0,
+            gc_requested: false,
+            gc_shrink: false,
+            gc_arena: SweepArena::Strings,
+            gc_kept: 0,
+            gc_protos: 0,
+            gc_ephemeron: None,
+            gc_weak_clear: None,
+            gc_stress: GcStress::Off,
+            stack_charged: 0,
+            scripts_loaded: 0,
+            modules_loaded: 0,
+            random: crate::stdlib::Random::new(0),
+            print: None,
+            loader: None,
+            run_cache: None,
+        }
+    }
+
+    /// Temporarily lends this `Vm` as an owned [`Lua`](crate::Lua) value to `f`, restoring it when `f` returns.
+    ///
+    /// If `f` unwinds, returns `None`, or returns a different interpreter, this `Vm` remains retired.
+    pub fn with_owned<R>(&mut self, f: impl FnOnce(crate::Lua) -> (Option<crate::Lua>, R)) -> R {
+        let owner = self.owner;
+        let owned = crate::Lua::from_vm(std::mem::replace(self, Vm::retired_shell()));
+        let (returned, result) = f(owned);
+        if let Some(lua) = returned {
+            let vm = lua.into_vm();
+            if owner != 0 && vm.owner == owner {
+                *self = vm;
+            }
+        }
+        result
     }
 
     // --- errors ----------------------------------------------------------------------------------------------
 
     /// A runtime error with a message; the position of the running Lua code is added where it is raised.
     pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
+        if self.heap.intern_size() == 0 {
+            return LuaError::runtime(Value::Nil, Traceback::default(), true);
+        }
         match self.heap.intern(message.as_ref()) {
             Ok(s) => LuaError::runtime(
                 self.to_value(SlotVal::String(s)),
@@ -811,7 +958,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub(crate) fn frame_proto(&self, function: LocalHandle) -> &Rc<Proto> {
+    pub(crate) fn frame_proto(&self, function: LocalHandle) -> &Arc<Proto> {
         match self.heap.functions.get(function) {
             crate::heap::Function::Lua { proto, .. } => proto,
             crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
@@ -819,7 +966,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub(crate) fn frame_upvalues(&self, function: LocalHandle) -> &Rc<[LocalHandle]> {
+    pub(crate) fn frame_upvalues(&self, function: LocalHandle) -> &[LocalHandle] {
         match self.heap.functions.get(function) {
             crate::heap::Function::Lua { upvalues, .. } => upvalues,
             crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),

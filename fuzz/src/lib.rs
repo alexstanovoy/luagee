@@ -9,8 +9,7 @@ mod fuzz_oracle;
 mod host_api;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use luagee::{Error, Keys, Limits, Lua, Value};
@@ -80,16 +79,16 @@ pub fn peak_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 /// An interpreter under [`LIMITS`] whose `print` writes into the returned buffer, and whose modules all read
 /// `return ...`.
-pub fn interpreter(keys: Keys) -> (Lua, Rc<RefCell<Vec<u8>>>) {
+pub fn interpreter(keys: Keys) -> (Lua, Arc<Mutex<Vec<u8>>>) {
     interpreter_under(LIMITS, keys)
 }
 
-fn interpreter_under(limits: Limits, keys: Keys) -> (Lua, Rc<RefCell<Vec<u8>>>) {
+fn interpreter_under(limits: Limits, keys: Keys) -> (Lua, Arc<Mutex<Vec<u8>>>) {
     let mut lua = Lua::new(limits, keys).expect("an interpreter");
-    let printed = Rc::new(RefCell::new(Vec::new()));
+    let printed = Arc::new(Mutex::new(Vec::new()));
     let sink = printed.clone();
     lua.set_print(Box::new(move |line| {
-        let mut sink = sink.borrow_mut();
+        let mut sink = sink.lock().unwrap();
         // The printed output is bounded too: a script may print in a loop until its fuel runs out.
         if sink.len() < 1 << 20 {
             sink.extend_from_slice(line);
@@ -114,7 +113,7 @@ pub fn run(source: &[u8], keys: Keys) -> Outcome {
     let (mut lua, printed) = interpreter(keys);
     let ended = lua.exec("stdin", source);
     let ended = describe(&lua, ended);
-    let printed = printed.borrow().clone();
+    let printed = printed.lock().unwrap().clone();
     Outcome {
         printed,
         ended,

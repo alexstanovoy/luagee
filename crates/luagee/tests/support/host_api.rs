@@ -1,7 +1,7 @@
 //! A small capability table shared by embedding tests and coverage-guided inputs.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use luagee::{Error, Lua, Value};
 
@@ -39,11 +39,11 @@ fn callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
     methods.extend(argument_scope_callbacks());
     methods.extend(raw_table_callbacks());
     methods.extend(counter_callbacks());
-    let first = std::cell::Cell::new(true);
+    let first = AtomicBool::new(true);
     methods.push((
         "exhaust_once",
-        Rc::new(move |vm, _| {
-            if first.replace(false) {
+        Arc::new(move |vm, _| {
+            if first.swap(false, Ordering::Relaxed) {
                 vm.charge_fuel(u64::MAX)?;
             }
             vm.results(&[Value::Number(71.0)])
@@ -56,7 +56,7 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
     vec![
         (
             "arity",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 vm.results(&[
                     Value::Number(args.len() as f64),
                     Value::Boolean(args.is_empty()),
@@ -66,14 +66,14 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "burn",
-            Rc::new(|vm, _| {
+            Arc::new(|vm, _| {
                 vm.charge_fuel(u64::MAX)?;
                 Ok(0)
             }),
         ),
         (
             "string",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let value = vm.check_string(args, 0)?;
                 let bytes = vm.bytes(Value::String(value)).unwrap_or_default();
                 let size = bytes.len();
@@ -85,7 +85,7 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "make",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let value = vm.check_any(args, 0)?;
                 let table = vm.new_table()?;
                 vm.raw_set(table, Value::Number(1.0), value)?;
@@ -94,7 +94,7 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "read",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let table = vm.check_table(args, 0)?;
                 let value = vm.raw_get(table, Value::Number(1.0))?;
                 vm.results(&[value])
@@ -102,7 +102,7 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "convert",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let number = vm.check_integer(args, 0)?;
                 vm.opt_integer(args, 1, 7)?;
                 let string = vm.check_string(args, 2)?;
@@ -113,7 +113,7 @@ fn argument_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "optional",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let number = vm.opt_integer(args, 0, 7)?;
                 vm.opt_string(args, 1)?;
                 vm.results(&[Value::Number(number as f64)])
@@ -126,7 +126,7 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
     vec![
         (
             "object",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let number = vm.check_number(args, 0)?;
                 let meta = vm.new_table()?;
                 let key = vm.new_string(b"__metatable")?;
@@ -138,7 +138,7 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "object_value",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let object = vm.arg(args, 0);
                 let number = vm
                     .userdata_ref::<f64>(object)
@@ -149,7 +149,7 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "bad_key",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let table = vm.new_table()?;
                 vm.raw_set(table, vm.arg(args, 0), Value::Boolean(true))?;
                 Ok(0)
@@ -157,7 +157,7 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "invoke",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let function = vm.check_any(args, 0)?;
                 vm.charge_fuel(1 + args.len() as u64 / 8)?;
                 let arguments: Vec<Value> =
@@ -168,7 +168,7 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "collect",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let function = vm.check_any(args, 0)?;
                 let value = vm.check_any(args, 1)?;
                 let table = vm.new_table()?;
@@ -184,28 +184,28 @@ fn object_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
 }
 
 fn cache_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
-    let saved = Rc::new(RefCell::new(Vec::new()));
+    let saved = Arc::new(Mutex::new(Vec::new()));
     vec![
         ("remember", {
             let saved = saved.clone();
-            Rc::new(move |vm, args| {
+            Arc::new(move |vm, args| {
                 let value = vm.check_any(args, 0)?;
                 vm.pin(value)?;
-                saved.borrow_mut().push(value);
+                saved.lock().unwrap().push(value);
                 Ok(0)
             })
         }),
         ("recall", {
             let saved = saved.clone();
-            Rc::new(move |vm, _| {
-                let value = saved.borrow().last().copied().unwrap_or(Value::Nil);
+            Arc::new(move |vm, _| {
+                let value = saved.lock().unwrap().last().copied().unwrap_or(Value::Nil);
                 vm.results(&[value])
             })
         }),
         ("forget", {
             let saved = saved.clone();
-            Rc::new(move |vm, _| {
-                while let Some(value) = saved.borrow_mut().pop() {
+            Arc::new(move |vm, _| {
+                while let Some(value) = saved.lock().unwrap().pop() {
                     vm.unpin(value)?;
                 }
                 Ok(0)
@@ -213,7 +213,7 @@ fn cache_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         }),
         (
             "retain",
-            Rc::new(|vm, _| {
+            Arc::new(|vm, _| {
                 let value = vm.userdata([0u8; 8], None, 4096)?;
                 vm.pin(value)?;
                 Ok(0)
@@ -223,31 +223,36 @@ fn cache_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
 }
 
 fn unrooted_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
-    let saved = Rc::new(std::cell::Cell::new(Value::Nil));
+    let saved = Arc::new(Mutex::new(Value::Nil));
     vec![
         ("save_unrooted", {
             let saved = saved.clone();
-            Rc::new(move |vm, args| {
-                saved.set(vm.check_any(args, 0)?);
+            Arc::new(move |vm, args| {
+                *saved.lock().unwrap() = vm.check_any(args, 0)?;
                 Ok(0)
             })
         }),
         ("read_unrooted", {
             let saved = saved.clone();
-            Rc::new(move |vm, _| {
-                let value = vm.userdata_ref::<f64>(saved.get()).copied();
+            Arc::new(move |vm, _| {
+                let val = *saved.lock().unwrap();
+                let value = vm.userdata_ref::<f64>(val).copied();
                 vm.results(&[value.map_or(Value::Nil, Value::Number)])
             })
         }),
         ("result_unrooted", {
             let saved = saved.clone();
-            Rc::new(move |vm, _| vm.results(&[saved.get()]))
+            Arc::new(move |vm, _| {
+                let val = *saved.lock().unwrap();
+                vm.results(&[val])
+            })
         }),
         (
             "error_unrooted",
-            Rc::new(move |_, _| {
+            Arc::new(move |_, _| {
+                let val = *saved.lock().unwrap();
                 Err(luagee::LuaError::runtime(
-                    saved.get(),
+                    val,
                     luagee::Traceback::default(),
                     false,
                 ))
@@ -257,20 +262,19 @@ fn unrooted_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
 }
 
 fn argument_scope_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
-    let saved = Rc::new(std::cell::Cell::new(None));
+    let saved = Arc::new(Mutex::new(None));
     vec![
         ("save_args", {
             let saved = saved.clone();
-            Rc::new(move |_, args| {
-                saved.set(Some(args));
+            Arc::new(move |_, args| {
+                *saved.lock().unwrap() = Some(args);
                 Ok(0)
             })
         }),
         (
             "read_args",
-            Rc::new(move |vm, _| {
-                let args = saved
-                    .get()
+            Arc::new(move |vm, _| {
+                let args = (*saved.lock().unwrap())
                     .ok_or_else(|| vm.error("no saved callback arguments"))?;
                 let value = vm.check_any(args, 0)?;
                 vm.results(&[value])
@@ -278,7 +282,7 @@ fn argument_scope_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "retain_results",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let values = vm.call(vm.arg(args, 0), &[])?;
                 vm.call(vm.arg(args, 1), &[])?;
                 vm.results(&values)
@@ -291,7 +295,7 @@ fn raw_table_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
     vec![
         (
             "raw_get",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let table = vm.check_table(args, 0)?;
                 let key = vm.check_any(args, 1)?;
                 let value = vm.raw_get(table, key)?;
@@ -300,7 +304,7 @@ fn raw_table_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "raw_set",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let table = vm.check_table(args, 0)?;
                 let key = vm.check_any(args, 1)?;
                 let value = vm.check_any(args, 2)?;
@@ -310,7 +314,7 @@ fn raw_table_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "set_metatable",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let table = vm.check_table(args, 0)?;
                 let metatable = match vm.arg(args, 1) {
                     Value::Nil => None,
@@ -330,7 +334,7 @@ fn counter_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
     vec![
         (
             "counter",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let number = vm.check_integer(args, 0)?.unsigned_abs();
                 let value = vm.userdata(Counter(number), None, 0)?;
                 vm.results(&[value])
@@ -338,7 +342,7 @@ fn counter_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "counter_value",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let value = vm.arg(args, 0);
                 let Some(counter) = vm.userdata_ref::<Counter>(value) else {
                     return Err(vm.arg_error(args, 0, "counter expected"));
@@ -349,7 +353,7 @@ fn counter_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
         ),
         (
             "increment",
-            Rc::new(|vm, args| {
+            Arc::new(|vm, args| {
                 let value = vm.arg(args, 0);
                 let Some(counter) = vm.userdata_mut::<Counter>(value) else {
                     return Err(vm.arg_error(args, 0, "counter expected"));
@@ -359,7 +363,7 @@ fn counter_callbacks() -> Vec<(&'static str, luagee::HostFunction)> {
                 vm.results(&[Value::Number(number as f64)])
             }),
         ),
-        ("bad_count", Rc::new(|_, _| Ok(1))),
+        ("bad_count", Arc::new(|_, _| Ok(1))),
     ]
 }
 
@@ -379,20 +383,21 @@ fn install_foreign_probe(lua: &mut Lua, table: luagee::TableId) -> Result<(), Er
     other.pin(Value::Table(foreign_table))?;
     let foreign_string = other.string(b"foreign bytes")?;
     other.pin(foreign_string)?;
-    let saved = Rc::new(std::cell::Cell::new(None));
+    let saved = Arc::new(Mutex::new(None));
     let capture = saved.clone();
     let function = other.function(
         "capture",
-        Rc::new(move |_, args| {
-            capture.set(Some(args));
+        Arc::new(move |_, args| {
+            *capture.lock().unwrap() = Some(args);
             Ok(0)
         }),
     )?;
     other.set_global("capture", function)?;
     other.exec("capture", b"return capture(17)")?;
+    let other = Mutex::new(other);
     let probe = lua.function(
         "foreign_probe",
-        Rc::new(move |vm, _| {
+        Arc::new(move |vm, _| {
             let _keep_alive = &other;
             assert!(vm.userdata_ref::<f64>(foreign).is_none());
             assert!(vm.userdata_mut::<f64>(foreign).is_none());
@@ -400,8 +405,11 @@ fn install_foreign_probe(lua: &mut Lua, table: luagee::TableId) -> Result<(), Er
             assert!(vm.pin(foreign).is_err());
             assert!(vm.raw_get(foreign_table, Value::Number(1.0)).is_err());
             assert!(
-                vm.check_any(saved.get().expect("captured foreign context"), 0)
-                    .is_err()
+                vm.check_any(
+                    (*saved.lock().unwrap()).expect("captured foreign context"),
+                    0
+                )
+                .is_err()
             );
             vm.results(&[Value::Boolean(true)])
         }),

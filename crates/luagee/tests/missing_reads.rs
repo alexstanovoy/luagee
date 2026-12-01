@@ -1,5 +1,5 @@
 use luagee::{Keys, Limits, Lua, Value};
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, Mutex};
 
 fn run(observe: bool) -> (Vec<Value>, u64, Vec<Vec<u8>>) {
     let limits = Limits::DEFAULT;
@@ -12,14 +12,14 @@ fn run(observe: bool) -> (Vec<Value>, u64, Vec<Vec<u8>>) {
     )
     .unwrap();
     let table = lua.globals();
-    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
     if observe {
         let capture = seen.clone();
         lua.vm()
             .observe_missing_reads(
                 &[table],
-                Some(Rc::new(move |_, name| {
-                    capture.borrow_mut().push(name.to_vec())
+                Some(Arc::new(move |_, name| {
+                    capture.lock().unwrap().push(name.to_vec())
                 })),
             )
             .unwrap();
@@ -38,7 +38,7 @@ fn run(observe: bool) -> (Vec<Value>, u64, Vec<Vec<u8>>) {
     lua.begin_tick();
     let result = lua.call(script, &[]).unwrap();
     let fuel = limits.fuel_per_tick - lua.tick_fuel_left();
-    let names = seen.borrow().clone();
+    let names = seen.lock().unwrap().clone();
     (result, fuel, names)
 }
 #[test]
@@ -65,16 +65,16 @@ fn missing_read_registration_is_bounded_and_validates_table_ownership() {
     let own = lua.globals();
     assert!(
         lua.vm()
-            .observe_missing_reads(&[own; 17], Some(Rc::new(|_, _| {})))
+            .observe_missing_reads(&[own; 17], Some(Arc::new(|_, _| {})))
             .is_err()
     );
     assert!(
         lua.vm()
-            .observe_missing_reads(&[other.globals()], Some(Rc::new(|_, _| {})))
+            .observe_missing_reads(&[other.globals()], Some(Arc::new(|_, _| {})))
             .is_err()
     );
     lua.vm()
-        .observe_missing_reads(&[own], Some(Rc::new(|_, _| {})))
+        .observe_missing_reads(&[own], Some(Arc::new(|_, _| {})))
         .unwrap();
     lua.vm().observe_missing_reads(&[], None).unwrap();
     lua.exec(

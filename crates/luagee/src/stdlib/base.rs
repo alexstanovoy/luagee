@@ -148,7 +148,7 @@ fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // Shared, not copied: an invalid option can be a string of any length.
-    let option = vm.opt_string_rc(args, 0)?;
+    let option = vm.opt_string_arc(args, 0)?;
     let option = option.as_deref().unwrap_or(b"collect");
     match option {
         b"collect" => {
@@ -588,7 +588,7 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let (shared, source_name) = match chunk {
         SlotVal::String(_) | SlotVal::Number(_) => {
             let text = vm.check_string_local(args, 0)?;
-            (Some(vm.heap.string_rc(text)), Some(text))
+            (Some(vm.heap.string_arc(text)), Some(text))
         }
         SlotVal::Function(_) => {
             let source = &mut read;
@@ -710,7 +710,7 @@ fn module_argument(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
 
 fn dofile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = module_argument(vm, args)?;
-    let name = vm.heap.string_rc(name);
+    let name = vm.heap.string_arc(name);
     let slot = vm.stack.len();
     let produced = run_module(vm, &name, None)?;
     vm.stack.truncate(slot + produced);
