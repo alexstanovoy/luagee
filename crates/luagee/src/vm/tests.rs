@@ -442,7 +442,7 @@ fn writing_an_existing_finalizer_keeps_incremental_separation_progress() {
             vm.gc_advance(usize::MAX),
             Err(crate::LuaError::Limit(Limit::FuelPerCall))
         ));
-        if vm.heap.staged_finalizers.len() > 0 {
+        if !vm.heap.staged_finalizers.is_empty() {
             break;
         }
         budget += 1;
@@ -517,6 +517,7 @@ fn comparator_sort_reserves_partition_storage_once_per_capacity_growth() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut lua = fresh_gc_lua();
+    lua.set_limits(Limits::DEFAULT).unwrap();
     let largest = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&largest);
     let cmp = lua

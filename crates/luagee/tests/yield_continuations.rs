@@ -192,8 +192,10 @@ fn concat_combines_primitive_runs_after_yielding_and_names_bad_operands() {
             assert(ok and value == "prefix:a2cmiddle")
 
             local function bad_concat()
-                local good, bad = "joined", false
-                return bad .. good
+                do
+                    local bad = false
+                    bad = bad .. "joined"
+                end
             end
             local success, message = pcall(bad_concat)
             assert(not success and message:find("attempt to concatenate local 'bad' (a boolean value)", 1, true), message)
@@ -361,6 +363,21 @@ fn sort_continuations_switch_back_to_primitives_and_release_finished_scan_values
             end)
             assert(calls == 9)
             for i = 1, 5 do assert(values[i].rank == i) end
+
+            values = {{rank=3}, {rank=6}, {rank=2}, {rank=4}, {rank=1}, {rank=7}, {rank=5}}
+            observed[1] = values[2]
+            calls = 0
+            table.sort(values, function(left, right)
+                calls = calls + 1
+                if calls == 6 then
+                    assert(values[5].rank == 6)
+                    values[5] = {rank = 6}
+                    collectgarbage("collect")
+                    assert(observed[1] == nil, "completed swap retained its old operand")
+                end
+                return left.rank < right.rank
+            end)
+            for i = 1, 7 do assert(values[i].rank == i) end
             "#,
         )
         .unwrap_or_else(|error| panic!("sort continuations under {stress:?}: {error}"));
@@ -470,6 +487,7 @@ fn bytecode_reads_preserve_receivers_through_cold_fields_and_cached_tombstones()
                 return 19
             end
             local function absent()
+                -- Give SELF a high destination register in a small caller.
                 local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z
                 local actual_argument = argument
                 return receiver():absent(actual_argument())
@@ -542,6 +560,17 @@ fn primitive_coercion_and_comparison_preserve_operands_and_argument_errors() {
             local function invalid_literal(value) return value + "not numeric" end
             local ok, message = pcall(invalid_literal, 3)
             assert(not ok and message:find("attempt to perform arithmetic on a string value", 1, true), message)
+            -- The local ends immediately after the failing instruction.
+            local scoped = {
+                function() do local operand = false; operand = operand + 3 end end,
+                function() do local operand = false; operand = -operand end end,
+                function() do local operand = false; operand = #operand end end,
+                function() do local operand = false; operand = operand.field end end,
+            }
+            for _, operation in ipairs(scoped) do
+                ok, message = pcall(operation)
+                assert(not ok and message:find("local 'operand' (a boolean value)", 1, true), message)
+            end
             "#,
         )
         .unwrap_or_else(|error| panic!("primitive operations under {stress:?}: {error}"));
@@ -630,7 +659,10 @@ fn ordinary_returns_pad_a_missing_result_and_drop_an_ignored_result() {
         KEYS_A,
         GcStress::Full,
         r#"
-        local function empty(unused) return end
+        local function empty(unused)
+            do local expired = 23 end
+            return
+        end
         local padded = empty(17)
         assert(padded == nil)
 
@@ -700,6 +732,7 @@ fn wide_constant_indices_preserve_global_and_method_results() {
     source.push_str(
         r#"} end
         local before, picked = 13, WideGlobal
+        WideWritten = picked
         local object = {value = 37}
         function object:wide_method(offset) return self.value + offset end
         return before, picked, object:wide_method(5)
@@ -713,6 +746,10 @@ fn wide_constant_indices_preserve_global_and_method_results() {
             Value::Number(17.0),
             Value::Number(42.0)
         ]
+    );
+    assert_eq!(
+        lua.exec("check_wide_write", b"return WideWritten").unwrap(),
+        [Value::Number(17.0)]
     );
 }
 
