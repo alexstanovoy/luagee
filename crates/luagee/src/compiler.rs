@@ -1549,13 +1549,17 @@ impl Compiler<'_> {
         };
         self.expr_to_reg(first, result)?;
         let base = u32::from(result);
-        for suffix in suffixes.into_iter().rev() {
+        let mut written = result;
+        let last = suffixes.len() - 1;
+        for (index, suffix) in suffixes.into_iter().rev().enumerate() {
             self.f().line = suffix.line;
             match &suffix.kind {
                 ExprKind::Index(_, key) => {
                     let key = self.expr_to_rk(key)?;
                     self.f().line = suffix.line;
-                    self.emit_get_table(result, result, key);
+                    let target = if index == last { reg } else { result };
+                    self.emit_get_table(target, result, key);
+                    written = target;
                 }
                 ExprKind::Call(_, args) | ExprKind::Method(_, _, args) => {
                     if let ExprKind::Method(_, name, _) = &suffix.kind {
@@ -1567,13 +1571,14 @@ impl Compiler<'_> {
                         args,
                         results: Want::Fixed(1).encode(),
                     });
+                    written = result;
                 }
                 _ => unreachable!("a suffix"),
             }
             self.set_free(base + 1);
         }
-        if result != reg {
-            self.emit(Op::Move { a: reg, b: result });
+        if written != reg {
+            self.emit(Op::Move { a: reg, b: written });
         }
         Ok(())
     }
@@ -1918,5 +1923,65 @@ mod tests {
         compiler.emit_set_global(0, long);
         assert!(compiler.method_setup(0, 0, b"method").is_ok());
         assert_eq!(compiler.f().cache_count, 1);
+    }
+
+    #[test]
+    fn suffix_index_chain_writes_directly_to_local_without_trailing_move() {
+        let mut lua = crate::Lua::new(
+            crate::Limits::DEFAULT,
+            crate::Keys {
+                hash: [17, 19],
+                random: 0,
+            },
+        )
+        .unwrap();
+        let crate::Value::Function(func) = lua
+            .load(
+                "suffix_local_target",
+                b"local t, x = ...; x = t.a.b; x = t[x][x]; return x",
+            )
+            .unwrap()
+        else {
+            panic!("expected Lua function");
+        };
+        let crate::heap::Function::Lua { proto, .. } =
+            lua.vm().heap.functions.get(func.0.to_local())
+        else {
+            panic!("expected Lua prototype");
+        };
+        assert!(
+            !proto.code.iter().any(|op| matches!(op, Op::Move { .. })),
+            "final index in a suffix chain should write directly into the target local: {:?}",
+            proto.code
+        );
+
+        let values = lua
+            .exec(
+                "suffix_local_target_run",
+                br#"
+                local t = { a = { b = 7 } }
+                t[1] = { [1] = 42 }
+                function t:step(k) return self[k] end
+                local x = 1
+                x = t[x][x]
+                local y = 0
+                y = t.a.b
+                local z = 1
+                z = t:step(z)[z]
+                local w = 1
+                w = t:step(w)
+                return x, y, z, w[1]
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            values,
+            vec![
+                crate::Value::Number(42.0),
+                crate::Value::Number(7.0),
+                crate::Value::Number(42.0),
+                crate::Value::Number(42.0),
+            ]
+        );
     }
 }
