@@ -472,4 +472,54 @@ mod tests {
             assert_eq!(vm.memory(), before, "{stress:?}");
         }
     }
+
+    #[test]
+    fn preloaded_and_host_seeded_coroutines_refund_after_the_thread_slot_is_swept() {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [17, 19],
+                random: 0,
+            },
+        )
+        .unwrap();
+        lua.set_gc_stress(GcStress::Incremental);
+        let entry = lua.function("entry", Arc::new(|_, _| Ok(0))).unwrap();
+        lua.pin(entry).unwrap();
+        let vm = lua.vm();
+        let preloaded = vm.create_thread(entry).unwrap();
+        let empty = vm.new_empty_thread().unwrap();
+        let trailing = vm.new_empty_thread().unwrap();
+        for thread in [preloaded, empty, trailing] {
+            vm.pin(thread.into()).unwrap();
+        }
+
+        vm.gc_start().unwrap();
+        for _ in 0..8192 {
+            if vm.is_thread_swept(empty.0.to_local()) {
+                break;
+            }
+            vm.gc_advance(1).unwrap();
+        }
+        assert!(vm.is_thread_swept(preloaded.0.to_local()));
+        assert!(vm.is_thread_swept(empty.0.to_local()));
+        assert!(!vm.is_thread_swept(trailing.0.to_local()));
+
+        let before = vm.gc_kept + vm.heap.swept_delta;
+        assert!(matches!(
+            vm.resume_thread(preloaded, None, &[]),
+            Ok(ResumeOutcome::Returned(_))
+        ));
+        assert_eq!(
+            vm.gc_kept + vm.heap.swept_delta,
+            before - INITIAL_STACK_BYTES
+        );
+        let before = vm.gc_kept + vm.heap.swept_delta;
+        assert!(matches!(
+            vm.resume_thread(empty, Some(entry), &[]),
+            Ok(ResumeOutcome::Returned(_))
+        ));
+        assert_eq!(vm.gc_kept + vm.heap.swept_delta, before);
+        vm.gc_complete().unwrap();
+    }
 }
