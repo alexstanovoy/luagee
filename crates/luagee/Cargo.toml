@@ -24,6 +24,10 @@ name = "lua"
 required-features = ["fs"]
 
 [[example]]
+name = "bench_latency"
+required-features = ["fs"]
+
+[[example]]
 name = "embed"
 crate-type = ["cdylib"]
 
