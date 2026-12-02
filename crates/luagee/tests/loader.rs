@@ -55,3 +55,13 @@ fn a_file_past_the_bound_is_not_found() {
     assert_eq!(load(&base.join("root"), "big", 1024), None);
     assert!(load(&base.join("root"), "big", 4096).is_some());
 }
+
+#[test]
+fn max_bytes_u64_max_reads_full_module_without_overflow_or_wrap() {
+    let base = folder("u64_max");
+    std::fs::write(base.join("root/hello.lua"), b"return 12345").expect("hello.lua");
+    assert_eq!(
+        load(&base.join("root"), "hello", u64::MAX).as_deref(),
+        Some(&b"return 12345"[..])
+    );
+}

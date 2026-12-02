@@ -9,7 +9,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here/crates/luagee/src"
 allowed='any|f64|borrow|boxed|cell|char|cmp|collections|convert|error|fmt|hash|iter|marker|mem|num|ops|option|result|slice|str|string|sync|vec'
-files_only='fs|io|path'
+files_only='fs|io|os|path'
 bad=0
 report() { echo "wasm_audit: $1"; bad=1; }
 # Test modules (`tests.rs`) are no part of the library.
