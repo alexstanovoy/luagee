@@ -60,70 +60,41 @@ fn open_leaf(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn unix_open_flags() -> Option<i32> {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000)
-        Some(0x20000 | 0x0800)
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        // Linux UAPI asm/fcntl.h overrides these two asm-generic flags independently.
+        let nofollow = if cfg!(any(
             target_arch = "arm",
             target_arch = "aarch64",
+            target_arch = "m68k",
             target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000)
-        Some(0x10000 | 0x0800)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
+            target_arch = "powerpc64",
+        )) {
+            1 << 15
+        } else {
+            1 << 17
+        };
+        let nonblock = if cfg!(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+        )) {
+            1 << 7
+        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            1 << 14
+        } else {
+            1 << 11
+        };
+        Some(nofollow | nonblock)
+    } else if cfg!(any(
+        target_vendor = "apple",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        target_os = "dragonfly",
+    )) {
         Some(0x0100 | 0x0004)
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
+    } else {
         None
     }
 }
@@ -132,4 +103,19 @@ impl Loader for FolderLoader {
     fn load(&mut self, module: &ModuleName) -> Option<Vec<u8>> {
         self.read(module).ok().flatten()
     }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+#[test]
+fn leaf_flags_match_linux_arm_and_powerpc_uapi() {
+    assert_eq!(unix_open_flags(), Some(0o100000 | 0o4000));
 }
