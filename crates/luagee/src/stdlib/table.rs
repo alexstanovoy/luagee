@@ -19,39 +19,71 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
             ("sort", sort),
         ],
     )?;
-    // LuaJIT 2.1's extension modules: `require "table.new"` and `require "table.clear"` give the function and put it
-    // in `table`, through package.preload as in LuaJIT.
+    register_preloads(vm, library)?;
+    Ok(library)
+}
+
+/// Registers lazy `package.preload["table.*"]` extension loaders when `package.preload` is present.
+pub(super) fn register_preloads(vm: &mut Vm, library: LocalHandle) -> Result<(), LuaError> {
+    // LuaJIT 2.1 / OpenResty extension modules: `require "table.new"`, `"table.clear"`, `"table.nkeys"`,
+    // `"table.isempty"`, `"table.isarray"`, `"table.clone"` return the function and attach it to `table`,
+    // registered lazily through `package.preload` so unused extensions keep cold-start memory tiny.
     if let SlotVal::Table(package) = vm.get_field(vm.loaded, "package")? {
         if let SlotVal::Table(preload) = vm.get_field(package, "preload")? {
-            for (module, name, f) in [
-                ("table.new", "new", new as super::Native),
-                ("table.clear", "clear", clear),
+            let lib_uv = vec![SlotVal::Table(library)];
+            for (module, loader_fn) in [
+                ("table.new", load_new as super::Native),
+                ("table.clear", load_clear),
+                ("table.nkeys", load_nkeys),
+                ("table.isempty", load_isempty),
+                ("table.isarray", load_isarray),
+                ("table.clone", load_clone),
             ] {
-                let function = vm.native(name, f, Vec::new())?;
-                let field = vm.new_string_slot(name.as_bytes())?;
-                let loader = vm.native(
-                    module,
-                    extension,
-                    vec![SlotVal::Table(library), field, function],
-                )?;
+                let loader = vm.native(module, loader_fn, lib_uv.clone())?;
                 vm.set_field(preload, module, loader)?;
             }
         }
     }
-    Ok(library)
+    Ok(())
 }
 
-/// The loader of an extension module: puts its function in `table` and returns it.
-fn extension(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (SlotVal::Table(library), field, function) = (
-        vm.native_upvalue(args, 0),
-        vm.native_upvalue(args, 1),
-        vm.native_upvalue(args, 2),
-    ) else {
+/// Instantiates a lazy table extension on `require`, attaches it to `table`, and returns it.
+fn load_extension(
+    vm: &mut Vm,
+    args: Args,
+    name: &'static str,
+    f: super::Native,
+) -> Result<usize, LuaError> {
+    let SlotVal::Table(library) = vm.native_upvalue(args, 0) else {
         unreachable!("an extension loader is made with the table library")
     };
-    vm.raw_set_checked(library, field, function)?;
+    let function = vm.native(name, f, Vec::new())?;
+    vm.set_field(library, name, function)?;
     vm.results_slots(&[function])
+}
+
+fn load_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "new", new)
+}
+
+fn load_clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "clear", clear)
+}
+
+fn load_nkeys(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "nkeys", nkeys)
+}
+
+fn load_isempty(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "isempty", isempty)
+}
+
+fn load_isarray(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "isarray", isarray)
+}
+
+fn load_clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    load_extension(vm, args, "clone", clone)
 }
 
 /// The most array items or other keys `table.new` reserves room for: its sizes are hints, and a script must not make
@@ -76,6 +108,58 @@ fn clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.heap.weak_modes_dirty = true;
     }
     Ok(0)
+}
+
+/// `table.nkeys(t)`: total number of non-nil keys (array + hash) in `t`.
+fn nkeys(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let t = vm.check_table_local(args, 0)?;
+    let per_fuel = crate::vm::VALUES_PER_FUEL;
+    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let Some((count, visited)) = vm.heap.table(t).nkeys(affordable) else {
+        return Err(vm.heap.fuel.exhaust());
+    };
+    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.results_slots(&[SlotVal::Number(count as f64)])
+}
+
+/// `table.isempty(t)`: `true` iff `t` has zero non-nil keys.
+fn isempty(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let t = vm.check_table_local(args, 0)?;
+    let per_fuel = crate::vm::VALUES_PER_FUEL;
+    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let Some((empty, visited)) = vm.heap.table(t).is_empty_bounded(affordable) else {
+        return Err(vm.heap.fuel.exhaust());
+    };
+    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.results_slots(&[SlotVal::Boolean(empty)])
+}
+
+/// `table.isarray(t)`: `true` iff `t` is empty or contains only contiguous positive integer keys `1..=n`.
+fn isarray(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let t = vm.check_table_local(args, 0)?;
+    let per_fuel = crate::vm::VALUES_PER_FUEL;
+    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let Some((array, visited)) = vm.heap.table(t).is_array_bounded(affordable) else {
+        return Err(vm.heap.fuel.exhaust());
+    };
+    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.results_slots(&[SlotVal::Boolean(array)])
+}
+
+/// `table.clone(t)`: shallow copy of `t` (array + hash entries, no metatable).
+fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let t = vm.check_table_local(args, 0)?;
+    let per_fuel = crate::vm::VALUES_PER_FUEL;
+    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable) else {
+        return Err(vm.heap.fuel.exhaust());
+    };
+    vm.charge_fuel((visited / per_fuel) as u64)?;
+    let copy_work = array_end.saturating_add(live_hash);
+    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + (copy_work / per_fuel) as u64)?;
+    crate::work::visit(crate::work::Work::Slots, copy_work);
+    let cloned = vm.heap.clone_table(t, array_end, live_hash)?;
+    vm.results_slots(&[SlotVal::Table(cloned)])
 }
 
 fn get(vm: &Vm, t: LocalHandle, i: i64) -> SlotVal {

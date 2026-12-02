@@ -565,6 +565,142 @@ impl Table {
         }
         Some((most, visited))
     }
+
+    /// Counts live entries (array + hash), looking at no more than `limit` slots.
+    /// Returns `(count, visited)` or `None` when `limit` is exhausted.
+    pub(crate) fn nkeys(&self, limit: usize) -> Option<(usize, usize)> {
+        let mut visited = 0usize;
+        let mut count = 0usize;
+        for value in &self.array {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !value.is_nil() {
+                count += 1;
+            }
+        }
+        for entry in &self.entries {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !entry.value.is_nil() {
+                count += 1;
+            }
+        }
+        Some((count, visited))
+    }
+
+    /// Whether the table has zero live entries, looking at no more than `limit` slots.
+    /// Returns `(is_empty, visited)` or `None` when `limit` is exhausted.
+    pub(crate) fn is_empty_bounded(&self, limit: usize) -> Option<(bool, usize)> {
+        let mut visited = 0usize;
+        for value in &self.array {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !value.is_nil() {
+                return Some((false, visited));
+            }
+        }
+        for entry in &self.entries {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !entry.value.is_nil() {
+                return Some((false, visited));
+            }
+        }
+        Some((true, visited))
+    }
+
+    /// Whether the table is empty or contains only contiguous positive integer keys `1..=n`,
+    /// looking at no more than `limit` slots. Returns `(is_array, visited)` or `None` when `limit` is exhausted.
+    ///
+    /// Because `Table::append` always migrates contiguous integer keys `L+1, L+2, ...` from `entries` into `array`,
+    /// any live entry in `entries` implies either a non-positive-integer key or a hole at `L+1`.
+    pub(crate) fn is_array_bounded(&self, limit: usize) -> Option<(bool, usize)> {
+        let mut visited = 0usize;
+        for entry in &self.entries {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !entry.value.is_nil() {
+                return Some((false, visited));
+            }
+        }
+        let mut seen_nil = false;
+        for value in &self.array {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if value.is_nil() {
+                seen_nil = true;
+            } else if seen_nil {
+                return Some((false, visited));
+            }
+        }
+        Some((true, visited))
+    }
+
+    /// Computes `(array_end, live_hash, visited)` for cloning or serializing, bounded by `limit` inspected slots.
+    pub(crate) fn live_shape(&self, limit: usize) -> Option<(usize, usize, usize)> {
+        let mut visited = 0usize;
+        let mut array_end = 0usize;
+        for (i, value) in self.array.iter().enumerate().rev() {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !value.is_nil() {
+                array_end = i + 1;
+                break;
+            }
+        }
+        let mut live_hash = 0usize;
+        for entry in &self.entries {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            crate::work::visit(crate::work::Work::Slots, 1);
+            if !entry.value.is_nil() {
+                live_hash += 1;
+            }
+        }
+        Some((array_end, live_hash, visited))
+    }
+
+    /// Creates a shallow copy with exact planned capacity `(array_end, live_hash)`, preserving insertion order and
+    /// hashes, without copying the metatable.
+    pub(crate) fn clone_compact(&self, array_end: usize, live_hash: usize) -> Table {
+        let mut dst = Table::with_capacity(array_end, live_hash);
+        if array_end > 0 {
+            dst.array.extend_from_slice(&self.array[..array_end]);
+        }
+        if live_hash > 0 {
+            for entry in &self.entries {
+                if !entry.value.is_nil() {
+                    let slot = dst.entries.len();
+                    dst.entries.push(*entry);
+                    dst.place(slot);
+                }
+            }
+        }
+        dst
+    }
 }
 
 /// The slice is already bounded by the available scan fuel. Skip four empty slots at a time.

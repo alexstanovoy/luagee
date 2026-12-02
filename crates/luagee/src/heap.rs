@@ -1426,6 +1426,47 @@ impl Heap {
         )
     }
 
+    /// Shallow-clones table `src` into a fresh table with exact planned storage `(array_end, live_hash)` and no
+    /// metatable, maintaining GC marking and sweep-delta invariants.
+    pub(crate) fn clone_table(
+        &mut self,
+        src: LocalHandle,
+        array_end: usize,
+        live_hash: usize,
+    ) -> Result<LocalHandle, LuaError> {
+        let bytes = Table::planned_bytes(array_end, live_hash)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let ceiling = self.ceiling();
+        let before = self.memory;
+        self.tables
+            .reserve(&mut self.memory, ceiling, bytes, TABLE_SIZE, &mut self.fuel)?;
+        let charged = self.memory - before;
+        let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+        debug_assert_eq!(
+            cloned.bytes(),
+            bytes,
+            "a cloned table holds the storage planned for it"
+        );
+        let id = self.tables.insert(cloned);
+        if self.phase == Phase::Sweeping {
+            if self.tables.is_sweep_done() {
+                self.swept_delta = self
+                    .swept_delta
+                    .saturating_add(charged.saturating_sub(TABLE_SIZE));
+            } else if (id.index() as usize) < self.tables.swept_cursor() {
+                self.swept_delta = self.swept_delta.saturating_add(bytes);
+            }
+        }
+        if self.phase == Phase::Marking {
+            if self.tables.force_gray(id) {
+                self.gray.push(SlotVal::Table(id));
+                self.weak_dirty = true;
+            }
+            self.count_gray();
+        }
+        Ok(id)
+    }
+
     pub(crate) fn new_function(&mut self, function: Function) -> Result<LocalHandle, LuaError> {
         let size = function.bytes();
         self.alloc_function(size, |_| function)
