@@ -926,12 +926,13 @@ fn selective_stdlib_openers_and_auxlib_extras() {
         assert_eq!(luaopen_debug(L), 1);
         assert_eq!(luaopen_package(L), 1);
         assert_eq!(luaopen_bit(L), 1);
+        assert_eq!(luaopen_utf8(L), 1);
         lua_settop(L, 0);
 
         assert_eq!(
             dostring(
                 L,
-                c"return string.upper('ok'), table.concat({'a','b'}, '-'), bit.bxor(5, 3), type(debug.traceback)"
+                c"return string.upper('ok'), table.concat({'a','b'}, '-'), bit.bxor(5, 3), type(debug.traceback), utf8.len(utf8.char(65, 0x20AC, 0x1F600)), require('table.nkeys')({a=1,b=2}), #require('string.buffer').new():put('hi')"
             ),
             LUA_OK
         );
@@ -939,6 +940,9 @@ fn selective_stdlib_openers_and_auxlib_extras() {
         assert_eq!(cstr(lua_tolstring(L, 2, ptr::null_mut())), "a-b");
         assert_eq!(lua_tointeger(L, 3), 6);
         assert_eq!(cstr(lua_tolstring(L, 4, ptr::null_mut())), "function");
+        assert_eq!(lua_tointeger(L, 5), 3);
+        assert_eq!(lua_tointeger(L, 6), 2);
+        assert_eq!(lua_tointeger(L, 7), 2);
         lua_settop(L, 0);
 
         // `luaL_openlib` with shared upvalue + dotted module path

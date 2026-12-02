@@ -19,11 +19,11 @@
 //!   calling Lua, the pattern matcher) is bounded: at the default limits no script makes it use 1 MiB of native stack,
 //!   so it runs on wasm's default stacks, on one thread;
 //! - table keys hash with a seeded SipHash a script never sees, so no script can make its keys collide;
-//! - no IO, no OS, no FFI, no JIT, no bytecode: `load`, `loadstring` and `dofile` take source text only; there is no
-//!   `string.dump`, `newproxy`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a `getinfo` that tells
-//!   a function's source and lines;
-//! - `require` and `dofile` name a module, never a path: [`ModuleName`] admits only names that stay inside the script
-//!   folder, and the host reads it;
+//! - no IO, no OS, no FFI, no JIT, no bytecode: `load`, `loadstring`, `loadfile` and `dofile` take source text only;
+//!   there is no `string.dump`, `newproxy`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a
+//!   `getinfo` that tells a function's source and lines;
+//! - `require`, `loadfile` and `dofile` name a module, never a path: [`ModuleName`] admits only names that stay inside
+//!   the script folder, and the host reads it;
 //! - an error inside a script ends that call with an [`Error`]; it never panics the host, and the interpreter runs
 //!   the next call.
 //!
@@ -31,8 +31,10 @@
 //!
 //! LuaJIT 2.1's, checked against LuaJIT on a conformance corpus (`tests/conformance`) and by random
 //! programs (`tools/lua_diff`): its numbers (literals and `tonumber` with `0x` floats, `0b`, `inf`, `nan`; `%.14g`
-//! printing), its library extensions (`goto`, `bit`, `string.rep`'s separator, 64-bit `%d`/`%x`, `table.getn`,
-//! `foreach`, `maxn`, `table.new`, `table.clear`, `coroutine.isyieldable`), its error messages, and a coroutine yielding through `pcall`. Where
+//! printing), its library extensions (`goto`, `bit`, `string.buffer`, `string.rep`'s separator, 64-bit `%d`/`%x`,
+//! `table.getn`, `foreach`, `maxn`, `table.new`, `table.clear`, `table.nkeys`, `table.isempty`, `table.isarray`,
+//! `table.clone`, `package.loaders`, `coroutine.isyieldable`, plus the conflict-free `utf8` library), its error
+//! messages, and a coroutine yielding through `pcall`. Where
 //! it differs: a coroutine cannot yield inside a metamethod or a library callback (a `table.sort` comparator, a
 //! `gsub` function), as in Lua 5.1; `__gc` has no effect (nothing is finalized), while weak tables (`__mode`) use
 //! deterministic ephemeron semantics for weak keys; and the syntax that only recent LuaJIT builds accept (`//`, `&`,

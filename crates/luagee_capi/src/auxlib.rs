@@ -103,6 +103,11 @@ pub unsafe extern "C-unwind" fn luaopen_bit(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_bit)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn luaopen_utf8(L: *mut lua_State) -> c_int {
+    open_single_lib(L, Vm::open_utf8)
+}
+
 fn open_single_lib(
     L: *mut lua_State,
     opener: fn(&mut Vm) -> Result<luagee::TableId, luagee::LuaError>,
@@ -137,6 +142,7 @@ pub unsafe extern "C-unwind" fn luaL_openlibs(L: *mut lua_State) {
         let _ = luaopen_math(L);
         let _ = luaopen_debug(L);
         let _ = luaopen_bit(L);
+        let _ = luaopen_utf8(L);
         lua_settop(L, top);
     }
 }

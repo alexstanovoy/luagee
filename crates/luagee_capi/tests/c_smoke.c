@@ -129,12 +129,32 @@ static void test_core_c_integration(void) {
     assert(L != NULL);
     luaL_openlibs(L);
 
-    /* Sandbox check: no io/os */
-    assert(luaL_dostring(L, "return io, os, _VERSION") == LUA_OK);
+    /* Sandbox check: no io/os, utf8 & string.buffer & table extensions available */
+    assert(luaL_dostring(L,
+        "local sb = require('string.buffer')\n"
+        "local nkeys = require('table.nkeys')\n"
+        "local b = sb.new():put('hi', 42)\n"
+        "return io, os, _VERSION, utf8.len(utf8.char(0x41, 0x20AC, 0x1F600)), nkeys({a=1, 10}), b:tostring()\n"
+    ) == LUA_OK);
     assert(lua_isnil(L, 1));
     assert(lua_isnil(L, 2));
     assert(strcmp(lua_tostring(L, 3), "Lua 5.1") == 0);
+    assert(lua_tointeger(L, 4) == 3);
+    assert(lua_tointeger(L, 5) == 2);
+    assert(strcmp(lua_tostring(L, 6), "hi42") == 0);
     lua_settop(L, 0);
+
+    /* Explicit selective luaopen_utf8 on a fresh state */
+    {
+        lua_State *Lu = luaL_newstate();
+        assert(Lu != NULL);
+        assert(luaopen_utf8(Lu) == 1);
+        assert(lua_istable(Lu, -1));
+        lua_pop(Lu, 1);
+        assert(luaL_dostring(Lu, "return utf8.codepoint(utf8.char(0x20AC))") == LUA_OK);
+        assert(lua_tointeger(Lu, -1) == 0x20AC);
+        lua_close(Lu);
+    }
 
     /* Register Vec2 metatable and library */
     assert(luaL_newmetatable(L, VEC2_MT) == 1);

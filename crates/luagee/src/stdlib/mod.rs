@@ -10,6 +10,7 @@ mod math;
 mod pattern;
 mod string;
 mod table;
+mod utf8;
 
 use std::sync::Arc;
 
@@ -50,6 +51,10 @@ pub(crate) fn open_bit(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
 
 pub(crate) fn open_coroutine(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     coroutine::open(vm)
+}
+
+pub(crate) fn open_utf8(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    utf8::open(vm)
 }
 
 pub(crate) type Native = fn(&mut Vm, Args) -> Result<usize, LuaError>;
@@ -101,6 +106,7 @@ pub(crate) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     bit::open(vm)?;
     coroutine::open(vm)?;
     debug::open(vm)?;
+    utf8::open(vm)?;
     Ok(())
 }
 

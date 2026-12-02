@@ -18,6 +18,7 @@ extern "C" {
 #define LUA_DBLIBNAME   "debug"
 #define LUA_LOADLIBNAME "package"
 #define LUA_BITLIBNAME  "bit"
+#define LUA_UTF8LIBNAME "utf8"
 
 LUALIB_API int  luaopen_base(lua_State *L);
 LUALIB_API int  luaopen_table(lua_State *L);
@@ -26,6 +27,7 @@ LUALIB_API int  luaopen_math(lua_State *L);
 LUALIB_API int  luaopen_debug(lua_State *L);
 LUALIB_API int  luaopen_package(lua_State *L);
 LUALIB_API int  luaopen_bit(lua_State *L);
+LUALIB_API int  luaopen_utf8(lua_State *L);
 
 /* Open all sandboxed standard libraries */
 LUALIB_API void luaL_openlibs(lua_State *L);

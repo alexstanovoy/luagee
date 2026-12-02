@@ -114,7 +114,7 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 | **Load, Call, Coroutines, GC, Errors** | `lua_load`, `lua_call`, `lua_pcall`, `lua_cpcall`, `lua_yield`, `lua_resume`, `lua_status`, `lua_gc`, `lua_getgccount`, `lua_error` |
 | **Debug & Upvalues** | `lua_getstack`, `lua_getinfo`, `lua_getupvalue`, `lua_setupvalue`, `lua_upvalueindex(i)` |
 | **Auxlib (`lauxlib.h`)** | `luaL_loadbuffer`, `luaL_loadstring`, `luaL_loadfile`, `luaL_dostring`, `luaL_dofile`, `luaL_ref`, `luaL_unref`, `luaL_newmetatable`, `luaL_getmetatable`, `luaL_checkudata`, `luaL_checklstring`, `luaL_checkstring`, `luaL_optlstring`, `luaL_optstring`, `luaL_checknumber`, `luaL_optnumber`, `luaL_checkinteger`, `luaL_optinteger`, `luaL_checkint`, `luaL_optint`, `luaL_checklong`, `luaL_optlong`, `luaL_checkstack`, `luaL_checktype`, `luaL_checkany`, `luaL_checkoption`, `luaL_argcheck`, `luaL_argerror`, `luaL_typerror`, `luaL_typename`, `luaL_where`, `luaL_error` (`luagee_laux_error_str`), `luaL_register`, `luaL_openlib`, `luaL_findtable`, `luaL_getmetafield`, `luaL_callmeta`, `luaL_gsub`, `luaL_opt`, `luaL_buffinit`, `luaL_prepbuffer`, `luaL_addlstring`, `luaL_addstring`, `luaL_addchar`, `luaL_addvalue`, `luaL_addsize`, `luaL_pushresult` |
-| **Sandboxed Stdlib (`lualib.h`)** | `luaL_openlibs`, `luaopen_base`, `luaopen_table`, `luaopen_string`, `luaopen_math`, `luaopen_debug`, `luaopen_package`, `luaopen_bit` |
+| **Sandboxed Stdlib (`lualib.h`)** | `luaL_openlibs`, `luaopen_base`, `luaopen_table`, `luaopen_string`, `luaopen_math`, `luaopen_debug`, `luaopen_package`, `luaopen_bit`, `luaopen_utf8` |
 
 ### Notable Sandbox & Dialect Notes
 

@@ -594,6 +594,11 @@ impl Vm {
         crate::stdlib::open_coroutine(self).map(|id| self.to_table_id(id))
     }
 
+    /// Opens the conflict-free `utf8` standard library.
+    pub fn open_utf8(&mut self) -> Result<TableId, LuaError> {
+        crate::stdlib::open_utf8(self).map(|id| self.to_table_id(id))
+    }
+
     // --- tables, metamethods, comparisons, concatenation -----------------------------------------------------
 
     /// Creates an empty table pre-sized for `array` sequential entries and `hash` hash entries.

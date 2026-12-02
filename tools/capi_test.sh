@@ -46,7 +46,7 @@ required_symbols=(
     lua_getallocf lua_setallocf
     lua_getstack lua_getinfo lua_getupvalue lua_setupvalue
     luaL_newstate luaL_openlibs
-    luaopen_base luaopen_table luaopen_string luaopen_math luaopen_debug luaopen_package luaopen_bit
+    luaopen_base luaopen_table luaopen_string luaopen_math luaopen_debug luaopen_package luaopen_bit luaopen_utf8
     luaL_loadbuffer luaL_loadstring luaL_loadfile
     luaL_ref luaL_unref luaL_newmetatable luaL_checkudata
     luaL_checklstring luaL_optlstring luaL_checknumber luaL_optnumber
