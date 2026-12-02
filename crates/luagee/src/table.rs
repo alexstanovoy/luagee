@@ -217,6 +217,20 @@ impl Table {
         None
     }
 
+    /// Returns `true` when `key` is definitely absent (or nil) in the hash part without probing past bucket 0.
+    #[inline(always)]
+    pub(crate) fn lacks_string_fast(&self, key: LocalHandle, hash: u64) -> bool {
+        if self.index.is_empty() {
+            return true;
+        }
+        let slot = self.index[(hash as usize) & (self.index.len() - 1)];
+        if slot == 0 {
+            return true;
+        }
+        let entry = &self.entries[slot as usize - 1];
+        matches!(entry.key, SlotVal::String(k) if k == key) && entry.value.is_nil()
+    }
+
     /// The value at the integer key `i`, without metamethods.
     #[inline]
     pub(crate) fn get_int(&self, i: i64, hasher: &KeyHasher) -> SlotVal {

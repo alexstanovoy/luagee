@@ -266,6 +266,99 @@ impl Vm {
             }
         };
         let start = self.stack.len() - produced;
+        self.finish_native_op(slot, start, produced, want)
+    }
+
+    /// Direct `Op::Call` fast path for a `NativeFn::Host`: caches the host `Arc`, validates host
+    /// errors/results, and fuses result placement + caller frame top restoration in one stack pass.
+    /// Returns `Ok(true)` when the host yielded.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_host_op(
+        &mut self,
+        function: LocalHandle,
+        slot: usize,
+        count: usize,
+        want: i32,
+        site: CallSite,
+        host_cache: Option<
+            &mut [Option<std::sync::Arc<crate::heap::HostFn>>; super::HOST_CACHE_LEN],
+        >,
+    ) -> Result<bool, LuaError> {
+        let Function::Native {
+            function: NativeFn::Host(f),
+            ..
+        } = self.heap.functions.get(function)
+        else {
+            unreachable!("a host native")
+        };
+        let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
+        let cached_host = if let Some(cache) = host_cache {
+            let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
+            if !matches!(&cache[hslot], Some(cached) if std::sync::Arc::ptr_eq(cached, f)) {
+                super::RunCache::store_host(&mut cache[hslot], f);
+            }
+            cache[hslot].as_deref()
+        } else {
+            owned_host = Some(std::sync::Arc::clone(f));
+            None
+        };
+        let host = cached_host
+            .or(owned_host.as_deref())
+            .expect("host callback");
+        let serial = self
+            .next_serial
+            .checked_add(1)
+            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
+        self.next_serial = serial;
+        let previous_native_depth = self.native_depth;
+        self.enter_native()?;
+        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
+        let previous_host_depth = self.host_depth;
+        self.host_depth += 1;
+        let caller = std::mem::replace(&mut self.call_site, site);
+        self.stack.truncate(slot + 1 + count);
+        let args = Args {
+            owner: self.owner,
+            serial,
+            base: slot + 1,
+            count,
+        };
+        let result_start = self.stack.len();
+        let result = self.unwind_scope(|vm| host(vm, args));
+        let result = match result {
+            Err(LuaError::Runtime(thrown)) => self
+                .validate(thrown.value)
+                .and(Err(LuaError::Runtime(thrown))),
+            other => other,
+        };
+        self.native_depth = previous_native_depth;
+        self.call_site = caller;
+        self.active_serial = previous_serial;
+        self.host_depth = previous_host_depth;
+        let produced = match result {
+            Ok(results) => results,
+            Err(error) => {
+                self.yielding = false;
+                return Err(error);
+            }
+        };
+        if produced > self.stack.len().saturating_sub(result_start) {
+            self.yielding = false;
+            return Err(self.error("invalid host result count"));
+        }
+        let start = self.stack.len() - produced;
+        self.finish_native_op(slot, start, produced, want)
+    }
+
+    #[inline(always)]
+    fn finish_native_op(
+        &mut self,
+        slot: usize,
+        start: usize,
+        produced: usize,
+        want: i32,
+    ) -> Result<bool, LuaError> {
         if self.yielding {
             self.stack.copy_within(start.., slot);
             self.stack.truncate(slot + produced);
