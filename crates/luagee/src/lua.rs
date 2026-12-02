@@ -54,6 +54,7 @@ impl Drop for CallScope<'_> {
         self.vm.frames.clear();
         self.vm.native_depth = 0;
         self.vm.host_depth = 0;
+        self.vm.finalizer_depth = 0;
         self.vm.active_serial = 0;
         self.vm.call_site = crate::vm::CallSite::None;
         self.vm.yielding = false;
@@ -266,7 +267,7 @@ impl Lua {
             Err(LuaError::Limit(Limit::Memory)) => {
                 vm.scripts_loaded = saved_scripts;
                 vm.modules_loaded = saved_modules;
-                vm.unmetered(|vm| vm.unwind_scope(|vm| vm.collect()))
+                vm.unmetered(|vm| vm.unwind_scope(Vm::collect_without_finalizers))
                     .and_then(|()| vm.unmetered(attempt))
             }
             other => other,
@@ -707,13 +708,72 @@ impl Lua {
         self.vm.heap.memory
     }
 
-    /// Runs a whole collection now, outside any call's fuel at top level (or under the active budget inside a callback),
-    /// and sets the threshold of the next one from what is alive.
+    /// Runs a whole collection now, outside any call's fuel for mark/sweep at top level (or under the active budget
+    /// inside a callback), and sets the threshold of the next one from what is alive. Any pending userdata `__gc`
+    /// finalizers run deterministically in reverse creation order under the active call and tick fuel budgets.
     /// A host that builds a large heap with host calls (they run no instruction, so the collector gets no point to
     /// start at) calls it once after its setup: otherwise the first metered call starts the collection and pays for
-    /// tracing the whole heap. It fails only when what is alive is over the memory cap.
+    /// tracing the whole heap.
     pub fn collect(&mut self) -> Result<(), Error> {
-        self.setup_or_metered(Vm::gc_collect)
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(Vm::gc_collect)
+                .map_err(|e| to_error(Some(vm), e));
+        }
+        self.host_op(Vm::gc_collect_without_finalizers)?;
+        if !self.vm.heap.finalizers.is_empty() {
+            let (budget, limit) = self.prepare_call_fuel();
+            self.run_with_budget(budget, limit, true, Vm::run_pending_finalizers)
+                .0?;
+        }
+        Ok(())
+    }
+
+    /// Runs any currently queued userdata `__gc` finalizers in reverse creation order under the active call and
+    /// tick fuel budgets.
+    pub fn run_finalizers(&mut self) -> Result<(), Error> {
+        if self.vm.host_depth > 0 {
+            self.ensure_active()?;
+            let vm = &mut self.vm;
+            return vm
+                .reentrant_op(Vm::run_pending_finalizers)
+                .map_err(|e| to_error(Some(vm), e));
+        }
+        if self.vm.heap.finalizers.is_empty() {
+            return self.ensure_active();
+        }
+        let (budget, limit) = self.prepare_call_fuel();
+        self.run_with_budget(budget, limit, true, Vm::run_pending_finalizers)
+            .0
+    }
+
+    /// Explicitly runs `__gc` finalizers for all remaining unfinalized userdata (and any pending finalizers)
+    /// in strict reverse creation order, matching Lua 5.1 `lua_close` semantics under bounded fuel
+    /// (`Limits::fuel_per_call`). Runtime errors inside individual finalizers are caught and ignored so all
+    /// remaining finalizers still execute; hitting a hard limit (`FuelPerCall` or `Memory`) stops teardown cleanly.
+    ///
+    /// Dropping [`Lua`] without calling `close` still drops every userdata's Rust payload (`Box<dyn Any>`) safely
+    /// without invoking Lua/host `__gc` callbacks during `Drop`.
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.ensure_active()?;
+        if self.vm.host_depth > 0 {
+            return Err(Error::Runtime {
+                message: "cannot close interpreter inside an active host callback".to_owned(),
+                traceback: Vec::new(),
+            });
+        }
+        // Finish any interrupted GC cycle so no arena holds condemned objects before close finalizers run.
+        if self.vm.heap.phase != crate::heap::Phase::Idle {
+            match self.host_op(Vm::gc_collect_without_finalizers) {
+                Ok(()) | Err(Error::Limit(Limit::Memory)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let budget = self.vm.limits.fuel_per_call;
+        self.run_with_budget(budget, Limit::FuelPerCall, false, Vm::close_finalizers)
+            .0
     }
 
     /// A test mode of the collector: collect far more often than needed, so that a value the collector fails to see

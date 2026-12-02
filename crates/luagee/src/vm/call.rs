@@ -66,7 +66,7 @@ impl Vm {
     }
 
     /// `call_value`, a native callee being called as `site` says.
-    fn call_value_as(
+    pub(super) fn call_value_as(
         &mut self,
         slot: usize,
         count: usize,
@@ -119,7 +119,7 @@ impl Vm {
         }
     }
 
-    fn enter_native(&mut self) -> Result<(), LuaError> {
+    pub(super) fn enter_native(&mut self) -> Result<(), LuaError> {
         self.native_depth += 1;
         if self.native_depth > MAX_NATIVE_DEPTH {
             self.native_depth -= 1;

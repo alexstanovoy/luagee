@@ -45,21 +45,30 @@ pub fn survives_with(
         ran = lua.call(after, &[]);
         if !matches!(
             ran,
-            Err(Error::Limit(Limit::FuelPerCall | Limit::FuelPerTick))
+            Err(Error::Limit(Limit::FuelPerCall | Limit::FuelPerTick) | Error::Runtime { .. })
         ) {
             break;
         }
     }
     match ran {
         Ok(values) if values.len() == 1 => {}
-        Err(Error::Limit(Limit::Memory)) => {}
+        // Untrusted input may fill the memory cap or leave hostile `__gc` finalizers that throw
+        // or hit sandbox limits when collection runs during the probe (e.g. under GcStress::Full).
+        Err(Error::Limit(_) | Error::Runtime { .. }) if lua.memory() <= ceiling => {}
         other => return Err(format!("the interpreter broke: {other:?}")),
     }
+    lua.begin_tick();
     match lua.collect() {
         Ok(()) if lua.memory() > FUZZ_LIMITS.memory => {
             Err(format!("a collection left {} bytes", lua.memory()))
         }
-        Ok(()) | Err(Error::Limit(Limit::Memory)) => Ok(()),
-        Err(error) => Err(format!("a collection failed: {error:?}")),
+        Ok(()) => Ok(()),
+        // Collection runs any pending userdata `__gc` finalizers from untrusted input under the
+        // sandbox's fuel, memory, and recursion limits; bounded runtime/limit exits are valid.
+        Err(Error::Limit(_) | Error::Runtime { .. }) if lua.memory() <= ceiling => Ok(()),
+        Err(error) => Err(format!(
+            "a collection failed: {error:?} (memory={})",
+            lua.memory()
+        )),
     }
 }

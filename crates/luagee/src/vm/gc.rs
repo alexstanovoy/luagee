@@ -13,9 +13,11 @@ use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
 use crate::proto::Proto;
 use crate::table::{Table, WeakMode};
-use crate::value::{SLOT_BYTES, SlotVal};
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
-use super::{FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm};
+use super::{
+    CallSite, FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm,
+};
 
 macro_rules! match_arena {
     ($vm:expr, $arena:ident => $body:expr, done => $done:expr) => {
@@ -73,6 +75,25 @@ impl SweepArena {
             SweepArena::Threads | SweepArena::Done => SweepArena::Done,
         }
     }
+}
+
+/// Resumable stage inside `gc_end_marking`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AtomicStage {
+    /// Root re-scan, gray drain, weak-mode reconciliation, and pre-finalizer ephemeron convergence.
+    Mark,
+    /// Walking `Heap::udata_head` in reverse creation order to stage dead userdata with `__gc`.
+    SeparateFinalizers { cursor: Option<u32> },
+    /// Committing `Heap::staged_finalizers[next..]` in fuel-bounded slices before remarking.
+    CommitFinalizers {
+        next: usize,
+        gray_len: usize,
+        committed: bool,
+    },
+    /// Tracing newly committed finalizers (and their metatables/envs) plus re-converging ephemerons.
+    RemarkFinalizers,
+    /// Clearing dead weak entries before transitioning to `Phase::Sweeping`.
+    ClearWeak,
 }
 
 /// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
@@ -141,13 +162,17 @@ impl Vm {
         self.gc_requested = true;
         self.gc_threshold = 0;
     }
-
     /// The collector's point between two instructions: a step of the collection under way, else the start of one
     /// when memory reached the threshold. A requested collection, a stress mode or memory past the cap run whole
     /// collections now. Fails when, after a collection, what is alive is still over the cap.
     #[inline]
     pub(crate) fn gc_point(&mut self) -> Result<(), LuaError> {
         if self.gc_requested || self.gc_stress == GcStress::Full {
+            // Inside a running finalizer, stress collections still verify roots/barriers without preempting
+            // the current finalizer with other queued finalizers (keeping execution order identical across stress modes).
+            if self.finalizer_depth > 0 && !self.gc_requested {
+                return self.collect_without_finalizers();
+            }
             return self.collect();
         }
         if self.heap.phase == Phase::Idle {
@@ -159,14 +184,22 @@ impl Vm {
         // Past the cap, finish now rather than let allocation outrun the collection.
         if self.heap.memory > self.heap.cap {
             self.gc_shrink = true;
-            return self.gc_complete();
+            self.gc_complete()?;
+        } else {
+            self.gc_advance(self.gc_stress.step())?;
         }
-        self.gc_advance(self.gc_stress.step())
+        if self.heap.phase == Phase::Idle
+            && self.finalizer_depth == 0
+            && !self.heap.finalizers.is_empty()
+        {
+            self.run_finalizers()?;
+        }
+        Ok(())
     }
 
-    /// A whole collection now: the one under way finished, then a new one from the start (the host's `collect`,
-    /// `collectgarbage("collect")`).
-    pub(crate) fn collect(&mut self) -> Result<(), LuaError> {
+    /// A whole mark-and-sweep collection without executing pending `__gc` finalizers (used for unmetered
+    /// OOM recovery during compilation/host setup and top-level host setup before metered finalizers).
+    pub(crate) fn collect_without_finalizers(&mut self) -> Result<(), LuaError> {
         self.gc_requested = false;
         self.gc_shrink = true;
         // If an interrupted cycle ends over the cap because it had marked objects that are now unreachable
@@ -178,6 +211,13 @@ impl Vm {
         self.gc_shrink = true;
         self.gc_start()?;
         self.gc_complete()
+    }
+
+    /// A whole collection now: the one under way finished, then a new one from the start, then all pending
+    /// `__gc` finalizers (the host's `collect`, `collectgarbage("collect")`).
+    pub(crate) fn collect(&mut self) -> Result<(), LuaError> {
+        self.collect_without_finalizers()?;
+        self.run_finalizers()
     }
 
     /// Runs the collection under way to its end.
@@ -202,7 +242,11 @@ impl Vm {
         match self.heap.phase {
             Phase::Idle => Ok(()),
             Phase::Marking => {
-                if self.trace_gray(budget)? {
+                // During `CommitFinalizers`, committed finalizers sit in `heap.gray` waiting for the entire
+                // staged batch to finish committing before `RemarkFinalizers` traces their metatables.
+                if matches!(self.gc_atomic_stage, AtomicStage::CommitFinalizers { .. })
+                    || self.trace_gray(budget)?
+                {
                     self.gc_end_marking()
                 } else {
                     Ok(())
@@ -229,6 +273,7 @@ impl Vm {
             + self.pinned.len()
             + self.temp_roots.len()
             + self.root_slots.len()
+            + self.heap.finalizers.len()
             + 2 * self.frames.len()
             + fixed.len()
             + registry.len();
@@ -247,6 +292,11 @@ impl Vm {
         for slot in &self.root_slots {
             if let super::RootSlot::Occupied(value) = *slot {
                 marked_any |= self.heap.gray_value(value);
+            }
+        }
+        for idx in 0..self.heap.finalizers.len() {
+            if let Some(id) = self.heap.finalizers.get(idx) {
+                marked_any |= self.heap.gray_value(SlotVal::Userdata(id));
             }
         }
         marked_any |= Self::push_frames(&self.frames, &mut self.heap);
@@ -277,8 +327,10 @@ impl Vm {
         self.gc_epoch += 1;
         self.gc_protos = 0;
         self.gc_threshold = 0;
+        self.gc_atomic_stage = AtomicStage::Mark;
         self.gc_ephemeron = None;
         self.gc_weak_clear = None;
+        self.heap.staged_finalizers.clear();
         self.heap.gray.clear();
         self.heap.weak.clear();
         self.heap.weak_dirty = false;
@@ -459,10 +511,11 @@ impl Vm {
     }
 
     /// The end of marking: re-scans roots, drains gray objects, reconciles weak tables whose `__mode` changed
-    /// mid-marking, converges ephemerons (`__mode = "k"`) to a deterministic fixed point, and atomically clears all
-    /// dead weak entries BEFORE transitioning to `Phase::Sweeping` (so no condemned object can ever be read from a
-    /// weak table during sweeping). Out of fuel on the way, marking stays unfinished with resumable cursors and the
-    /// next point resumes cleanly.
+    /// mid-marking, converges ephemerons (`__mode = "k"`) to a deterministic fixed point, separates unreachable
+    /// userdata with `__gc` in reverse creation order, remarks everything transitively reachable from them (and
+    /// re-converges ephemerons so weak-keyed side tables remain intact during `__gc`), and atomically clears all
+    /// dead weak entries BEFORE transitioning to `Phase::Sweeping`. Out of fuel on the way, marking stays unfinished
+    /// with resumable stage/cursors and the next point resumes cleanly.
     fn gc_end_marking(&mut self) -> Result<(), LuaError> {
         let marked_roots = self.push_roots()?;
         let pending_gray = !self.heap.gray.is_empty() || self.heap.partial.is_some();
@@ -470,15 +523,120 @@ impl Vm {
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
             self.heap.weak_dirty = false;
+            match self.gc_atomic_stage {
+                AtomicStage::Mark => {}
+                AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
+                    // Any entries already committed in earlier slices remain rooted in `heap.finalizers` and
+                    // unlinked from `udata_head`; discard uncommitted staged entries and re-mark cleanly.
+                    self.heap.staged_finalizers.clear();
+                    self.gc_atomic_stage = AtomicStage::Mark;
+                }
+                AtomicStage::RemarkFinalizers | AtomicStage::ClearWeak => {
+                    // Finalizers for this cycle were already committed; re-drain gray, reconcile weak modes,
+                    // re-converge ephemerons, and restart weak clearing from the beginning.
+                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+                }
+            }
         } else if pending_gray {
             // An external write barrier (or interrupted ephemeron `trace_gray`) left gray work pending:
             // never resume `clear_weak_tables` past earlier weak lists, and force at least one more full
             // ephemeron pass once `trace_gray` finishes draining.
-            self.gc_weak_clear = None;
-            if let Some(cursor) = &mut self.gc_ephemeron {
-                cursor.progress = true;
+            match self.gc_atomic_stage {
+                AtomicStage::Mark => {
+                    self.gc_weak_clear = None;
+                    if let Some(cursor) = &mut self.gc_ephemeron {
+                        cursor.progress = true;
+                    }
+                }
+                AtomicStage::SeparateFinalizers { .. } => {
+                    self.gc_weak_clear = None;
+                    self.heap.staged_finalizers.clear();
+                    self.gc_ephemeron = None;
+                    self.gc_atomic_stage = AtomicStage::Mark;
+                }
+                AtomicStage::CommitFinalizers { gray_len, .. } => {
+                    // `CommitFinalizers` itself grays each committed userdata; only an external write barrier
+                    // (growing `heap.gray` beyond `gray_len` or leaving a `partial` cursor) requires restarting.
+                    if self.heap.gray.len() != gray_len || self.heap.partial.is_some() {
+                        self.gc_weak_clear = None;
+                        self.heap.staged_finalizers.clear();
+                        self.gc_ephemeron = None;
+                        self.gc_atomic_stage = AtomicStage::Mark;
+                    }
+                }
+                AtomicStage::RemarkFinalizers | AtomicStage::ClearWeak => {
+                    self.gc_weak_clear = None;
+                    if let Some(cursor) = &mut self.gc_ephemeron {
+                        cursor.progress = true;
+                    }
+                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+                }
             }
         }
+
+        if self.gc_atomic_stage == AtomicStage::Mark {
+            self.drain_gray_and_reconcile_weak()?;
+            self.converge_ephemerons()?;
+            if self.heap.udata_head.is_some() {
+                self.heap.staged_finalizers.clear();
+                self.gc_atomic_stage = AtomicStage::SeparateFinalizers {
+                    cursor: self.heap.udata_head,
+                };
+            } else {
+                self.gc_atomic_stage = AtomicStage::ClearWeak;
+            }
+        }
+
+        if let AtomicStage::SeparateFinalizers { cursor } = self.gc_atomic_stage {
+            if self.separate_finalizers(cursor)? {
+                self.gc_atomic_stage = AtomicStage::CommitFinalizers {
+                    next: 0,
+                    gray_len: self.heap.gray.len(),
+                    committed: false,
+                };
+            } else {
+                self.gc_atomic_stage = AtomicStage::ClearWeak;
+            }
+        }
+
+        if let AtomicStage::CommitFinalizers {
+            next, committed, ..
+        } = self.gc_atomic_stage
+        {
+            if self.commit_staged_finalizers(next, committed)? {
+                self.gc_ephemeron = None;
+                self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+            } else {
+                self.gc_atomic_stage = AtomicStage::ClearWeak;
+            }
+        }
+
+        if self.gc_atomic_stage == AtomicStage::RemarkFinalizers {
+            self.drain_gray_and_reconcile_weak()?;
+            self.converge_ephemerons()?;
+            self.gc_atomic_stage = AtomicStage::ClearWeak;
+        }
+
+        debug_assert_eq!(self.gc_atomic_stage, AtomicStage::ClearWeak);
+        self.clear_weak_tables()?;
+        // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
+        self.gc_atomic_stage = AtomicStage::Mark;
+        self.gc_ephemeron = None;
+        self.gc_weak_clear = None;
+        self.heap.weak_dirty = false;
+        self.heap.weak_modes_dirty = false;
+        self.heap.staged_finalizers.release();
+        self.heap.gray.release();
+        self.heap.weak.release();
+        self.heap.phase = Phase::Sweeping;
+        self.gc_arena = SweepArena::Strings;
+        self.gc_kept = 0;
+        self.heap.swept_delta = 0;
+        Ok(())
+    }
+
+    /// Drains all gray objects and reconciles any weak tables whose `__mode` changed mid-marking.
+    fn drain_gray_and_reconcile_weak(&mut self) -> Result<(), LuaError> {
         loop {
             let done = self.trace_gray(usize::MAX)?;
             assert!(done, "an unbounded trace ends with no gray value left");
@@ -492,22 +650,60 @@ impl Vm {
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
         }
-        if self.gc_weak_clear.is_none() {
-            self.converge_ephemerons()?;
-        }
-        self.clear_weak_tables()?;
-        // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
-        self.gc_ephemeron = None;
-        self.gc_weak_clear = None;
-        self.heap.weak_dirty = false;
-        self.heap.weak_modes_dirty = false;
-        self.heap.gray.release();
-        self.heap.weak.release();
-        self.heap.phase = Phase::Sweeping;
-        self.gc_arena = SweepArena::Strings;
-        self.gc_kept = 0;
-        self.heap.swept_delta = 0;
         Ok(())
+    }
+
+    /// Walks live unfinalized userdata in reverse creation order (`udata_head` -> tail), staging unreachable
+    /// userdata with non-nil `__gc` before committing them into `Heap::finalizers`.
+    /// Returns `true` iff at least one finalizable userdata was staged.
+    fn separate_finalizers(&mut self, mut cursor: Option<u32>) -> Result<bool, LuaError> {
+        let mut walked = 0usize;
+        while let Some(idx) = cursor {
+            if self.payable_work(walked) == 0 {
+                self.gc_atomic_stage = AtomicStage::SeparateFinalizers { cursor: Some(idx) };
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, 1);
+            crate::work::visit(crate::work::Work::Collector, 1);
+            let next = self.heap.userdata_next(idx);
+            if !self.heap.userdata_index_is_marked(idx) && self.heap.has_gc_metamethod(idx) {
+                let id = self.heap.userdata.id_at(idx);
+                self.heap.staged_finalizers.push(id);
+            }
+            cursor = next;
+        }
+        self.heap.count_gray();
+        Ok(!self.heap.staged_finalizers.is_empty())
+    }
+
+    /// Commits `Heap::staged_finalizers[next..]` in fuel-bounded slices, unlinking each still-unreachable
+    /// userdata from `udata_head`, marking it `finalized = true`, appending it to `Heap::finalizers`, and graying it.
+    fn commit_staged_finalizers(
+        &mut self,
+        mut next: usize,
+        mut committed: bool,
+    ) -> Result<bool, LuaError> {
+        let total = self.heap.staged_finalizers.len();
+        let mut walked = 0usize;
+        while next < total {
+            let remaining = total - next;
+            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
+            if step == 0 {
+                self.gc_atomic_stage = AtomicStage::CommitFinalizers {
+                    next,
+                    gray_len: self.heap.gray.len(),
+                    committed,
+                };
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, step);
+            crate::work::visit(crate::work::Work::Collector, step);
+            committed |= self.heap.commit_staged_finalizers_range(next, next + step);
+            next += step;
+        }
+        self.heap.staged_finalizers.clear();
+        self.heap.count_gray();
+        Ok(committed)
     }
 
     /// Re-checks the current `__mode` of every weak table registered during marking when metatables or `__mode`
@@ -643,7 +839,7 @@ impl Vm {
                 if value.is_nil() {
                     continue;
                 }
-                if self.heap.is_weak_alive(key) {
+                if self.heap.is_weak_key_alive(key) {
                     if let SlotVal::String(ks) = key {
                         self.heap.strings.mark_black(ks);
                     }
@@ -760,7 +956,7 @@ impl Vm {
                     if value.is_nil() {
                         continue;
                     }
-                    if !self.heap.is_weak_alive(value) {
+                    if !self.heap.is_weak_value_alive(value) {
                         self.heap.tables.get_mut(table_id).clear_array_slot(idx);
                     } else if let SlotVal::String(s) = value {
                         self.heap.strings.mark_black(s);
@@ -771,7 +967,7 @@ impl Vm {
                     WeakMode::Keys => {
                         for idx in cursor.slot_index..end {
                             let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if !value.is_nil() && !self.heap.is_weak_alive(key) {
+                            if !value.is_nil() && !self.heap.is_weak_key_alive(key) {
                                 self.heap
                                     .tables
                                     .get_mut(table_id)
@@ -785,7 +981,7 @@ impl Vm {
                             if value.is_nil() {
                                 continue;
                             }
-                            if !self.heap.is_weak_alive(value) {
+                            if !self.heap.is_weak_value_alive(value) {
                                 self.heap
                                     .tables
                                     .get_mut(table_id)
@@ -801,8 +997,8 @@ impl Vm {
                             if value.is_nil() {
                                 continue;
                             }
-                            let k_alive = self.heap.is_weak_alive(key);
-                            let v_alive = self.heap.is_weak_alive(value);
+                            let k_alive = self.heap.is_weak_key_alive(key);
+                            let v_alive = self.heap.is_weak_value_alive(value);
                             if !k_alive || !v_alive {
                                 let key_marked = match key {
                                     SlotVal::String(s) => self.heap.strings.is_marked(s),
@@ -861,10 +1057,7 @@ impl Vm {
                 SweepArena::Cells => heap
                     .cells
                     .sweep(step, |_| crate::heap::CELL_SIZE, |_, _| ()),
-                SweepArena::Userdata => {
-                    heap.userdata
-                        .sweep(step, |u| crate::heap::USERDATA_SIZE + u.bytes, |_, _| ())
-                }
+                SweepArena::Userdata => heap.sweep_userdata(step),
                 SweepArena::Threads => {
                     let current = self.current.index() as usize;
                     let running_bytes = THREAD_BYTES
@@ -957,6 +1150,8 @@ impl Vm {
                 heap.threads.end_sweep(THREAD_BYTES)
                     + heap.gray.bytes()
                     + heap.weak.bytes()
+                    + heap.finalizers.bytes()
+                    + heap.staged_finalizers.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
                     + self.root_slots.capacity() * super::ROOT_SLOT_BYTES
@@ -990,6 +1185,173 @@ impl Vm {
             return Err(LuaError::Limit(Limit::Memory));
         }
         Ok(())
+    }
+
+    // --- userdata `__gc` finalization ------------------------------------------------------------------------
+
+    /// Drains all committed pending `__gc` finalizers in reverse creation order under the active fuel and
+    /// recursion limits. Propagates Lua runtime errors (matching PUC Lua 5.1) while keeping any remaining
+    /// finalizers safely rooted for subsequent collections.
+    pub(crate) fn run_finalizers(&mut self) -> Result<(), LuaError> {
+        if self.heap.finalizers.is_empty() {
+            return Ok(());
+        }
+        self.check_active()?;
+        if self.heap.phase != Phase::Idle {
+            return Ok(());
+        }
+        let guard = FinalizerGuard::enter(self)?;
+        while guard.vm.invoke_next_finalizer()? {}
+        guard.vm.release_empty_finalizers();
+        Ok(())
+    }
+
+    /// Runs at most one committed pending `__gc` finalizer (for `gc_step`). Returns `true` iff no pending
+    /// finalizers remain afterwards.
+    pub(crate) fn run_one_finalizer(&mut self) -> Result<bool, LuaError> {
+        if self.heap.finalizers.is_empty() {
+            return Ok(true);
+        }
+        self.check_active()?;
+        if self.heap.phase != Phase::Idle {
+            return Ok(false);
+        }
+        let guard = FinalizerGuard::enter(self)?;
+        let _ = guard.vm.invoke_next_finalizer()?;
+        guard.vm.release_empty_finalizers();
+        Ok(guard.vm.heap.finalizers.is_empty())
+    }
+
+    /// Runs all remaining unfinalized userdata `__gc` finalizers during state teardown (`Lua::close` / `lua_close`),
+    /// in strict reverse creation order, catching and ignoring Lua runtime errors so remaining finalizers still run,
+    /// while strictly enforcing fuel and pass bounds (`MAX_CLOSE_PASSES`) so hostile finalizers cannot hang teardown.
+    pub(crate) fn close_finalizers(&mut self) -> Result<(), LuaError> {
+        const MAX_CLOSE_PASSES: usize = 10;
+        self.check_active()?;
+        self.gc_requested = false;
+        for _ in 0..MAX_CLOSE_PASSES {
+            self.separate_all_unfinalized_for_close()?;
+            if self.heap.finalizers.is_empty() {
+                break;
+            }
+            self.run_finalizers_protected()?;
+        }
+        self.release_empty_finalizers();
+        Ok(())
+    }
+
+    /// Moves all currently live unfinalized userdata with non-nil `__gc` from `udata_head` into `finalizers`
+    /// in reverse creation order, paying collector fuel per userdata inspected.
+    fn separate_all_unfinalized_for_close(&mut self) -> Result<(), LuaError> {
+        let mut cursor = self.heap.udata_head;
+        let mut walked = 0usize;
+        while let Some(idx) = cursor {
+            if self.payable_work(walked) == 0 {
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, 1);
+            crate::work::visit(crate::work::Work::Collector, 1);
+            let next = self.heap.userdata_next(idx);
+            self.heap.separate_one_for_close(idx);
+            cursor = next;
+        }
+        Ok(())
+    }
+
+    /// Drains `self.heap.finalizers` with each finalizer wrapped in `protect` (ignoring runtime errors,
+    /// propagating `LuaError::Limit`).
+    fn run_finalizers_protected(&mut self) -> Result<(), LuaError> {
+        if self.heap.finalizers.is_empty() {
+            return Ok(());
+        }
+        let guard = FinalizerGuard::enter(self)?;
+        loop {
+            let saved_top = guard.vm.top;
+            let saved_site = guard.vm.call_site;
+            match guard.vm.protect(Vm::invoke_next_finalizer)? {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    guard.vm.top = saved_top;
+                    guard.vm.call_site = saved_site;
+                }
+            }
+        }
+        guard.vm.release_empty_finalizers();
+        Ok(())
+    }
+
+    /// Looks up the current `__gc` metamethod on `ud`'s metatable (fresh at invocation time, matching Lua 5.1 / LuaJIT).
+    fn finalizer_metamethod(&self, ud: LocalHandle) -> SlotVal {
+        match self.heap.userdata.get(ud).metatable {
+            Some(mt) => self.heap.raw_get(mt, SlotVal::String(self.names.gc)),
+            None => SlotVal::Nil,
+        }
+    }
+
+    /// Pops and executes the next non-nil `__gc` finalizer from `self.heap.finalizers`.
+    /// Returns `Ok(true)` if a finalizer was invoked, `Ok(false)` if the queue became empty.
+    fn invoke_next_finalizer(&mut self) -> Result<bool, LuaError> {
+        let mut skipped = 0usize;
+        let (tm, ud, saved_slot) = loop {
+            let Some(&ud) = self.heap.finalizers.front() else {
+                return Ok(false);
+            };
+            let tm = self.finalizer_metamethod(ud);
+            if tm.is_nil() {
+                if self.payable_work(skipped) == 0 {
+                    return Err(self.out_of_fuel());
+                }
+                self.pay_work(&mut skipped, 1);
+                crate::work::visit(crate::work::Work::Collector, 1);
+                let _ = self.heap.finalizers.pop_front();
+                continue;
+            }
+            // Charge entry fuel and reserve stack space BEFORE popping `ud` so fuel/memory exhaustion
+            // before invocation leaves `ud` safely rooted at the front of `finalizers`.
+            self.charge_fuel(4)?;
+            crate::work::visit(crate::work::Work::Steps, 4);
+            let saved_slot = self.stack.len();
+            self.reserve_stack(saved_slot + 2)?;
+            let ud = self
+                .heap
+                .finalizers
+                .pop_front()
+                .expect("checked front above");
+            break (tm, ud, saved_slot);
+        };
+        let saved_top = self.top;
+        let saved_frames = self.frames.len();
+        let saved_site = self.call_site;
+        self.stack.push(tm);
+        self.stack.push(SlotVal::Userdata(ud));
+        let result = self.call_value_as(saved_slot, 1, CallSite::Native);
+        self.call_site = saved_site;
+        match result {
+            Ok(_) => {
+                self.stack.truncate(saved_slot);
+                self.top = saved_top;
+                if self.yielding {
+                    self.yielding = false;
+                    return Err(self.error("attempt to yield across a C-call boundary"));
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                if self.frames.len() == saved_frames {
+                    self.stack.truncate(saved_slot);
+                    self.top = saved_top;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn release_empty_finalizers(&mut self) {
+        if self.heap.finalizers.is_empty() && self.heap.phase != Phase::Sweeping {
+            let released = self.heap.finalizers.release_bytes();
+            self.heap.memory = self.heap.memory.saturating_sub(released);
+        }
     }
 
     /// Marks one value `Black` and grays what it refers to; returns the work it was (0 for a value already `Black`).
@@ -1167,5 +1529,50 @@ impl Vm {
             work += 1 + proto.constants.len();
         }
         work
+    }
+}
+
+/// RAII scope guarding `native_depth`, `finalizer_depth`, and fuel clamping during `__gc` finalizer execution.
+struct FinalizerGuard<'a> {
+    vm: &'a mut Vm,
+    prev_native_depth: u32,
+    prev_finalizer_depth: u32,
+    restored_fuel: Option<(u64, Limit)>,
+}
+
+impl<'a> FinalizerGuard<'a> {
+    fn enter(vm: &'a mut Vm) -> Result<Self, LuaError> {
+        let prev_native_depth = vm.native_depth;
+        vm.enter_native()?;
+        let prev_finalizer_depth = vm.finalizer_depth;
+        vm.finalizer_depth += 1;
+        // Defense in depth: never allow script `__gc` code to execute with `u64::MAX` unmetered fuel.
+        let restored_fuel = if vm.unmetered_depth > 0 {
+            let prev = (vm.heap.fuel.left, vm.heap.fuel.limit);
+            vm.heap.fuel.left = vm.limits.fuel_per_call;
+            vm.heap.fuel.limit = Limit::FuelPerCall;
+            Some(prev)
+        } else {
+            None
+        };
+        Ok(Self {
+            vm,
+            prev_native_depth,
+            prev_finalizer_depth,
+            restored_fuel,
+        })
+    }
+}
+
+impl Drop for FinalizerGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.native_depth = self.prev_native_depth;
+        self.vm.finalizer_depth = self.prev_finalizer_depth;
+        if let Some((fuel, limit)) = self.restored_fuel {
+            if !self.vm.retired {
+                self.vm.heap.fuel.left = fuel;
+                self.vm.heap.fuel.limit = limit;
+            }
+        }
     }
 }

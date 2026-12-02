@@ -5,6 +5,7 @@
 //! sweeps these arenas; a freed slot's index is reused.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::fuel::Fuel;
@@ -624,12 +625,22 @@ impl Function {
     }
 }
 
+/// Sentinel index indicating the absence of a link in the intrusive unfinalized-userdata list.
+pub(crate) const NO_LINK: u32 = u32::MAX;
+
 /// A userdata object.
 pub(crate) struct Userdata {
     pub(crate) bytes: usize,
     pub(crate) data: Box<dyn Any + Send>,
     pub(crate) metatable: Option<LocalHandle>,
     pub(crate) env: Option<LocalHandle>,
+    /// Previous (newer) slot index in `Heap`'s intrusive unfinalized-userdata list, or [`NO_LINK`].
+    pub(crate) prev: u32,
+    /// Next (older) slot index in `Heap`'s intrusive unfinalized-userdata list, or [`NO_LINK`].
+    pub(crate) next: u32,
+    /// Whether this userdata has already been separated for `__gc` finalization (never finalized twice;
+    /// weak-value tables clear finalized userdata).
+    pub(crate) finalized: bool,
 }
 
 impl std::fmt::Debug for Userdata {
@@ -670,6 +681,14 @@ pub(crate) struct Heap {
     pub(crate) weak_modes_dirty: bool,
     /// Interned `"__mode"` string handle for O(1) detection of metatable `__mode` writes.
     mode_name: Option<LocalHandle>,
+    /// Interned `"__gc"` string handle for O(1) finalizer lookup during separation.
+    gc_name: Option<LocalHandle>,
+    /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
+    pub(crate) udata_head: Option<u32>,
+    /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
+    pub(crate) finalizers: FinalizerQueue,
+    /// Temporary list staging dead finalizable userdata during `AtomicStage::SeparateFinalizers` before commit.
+    pub(crate) staged_finalizers: StagedFinalizers,
     /// The running call's fuel, which the heap's own work spends too.
     pub(crate) fuel: Fuel,
     /// The object marking is tracing a piece at a time, if any.
@@ -797,6 +816,10 @@ impl Gray {
         self.values.is_empty()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
     pub(crate) fn last(&self) -> Option<&SlotVal> {
         self.values.last()
     }
@@ -821,6 +844,103 @@ impl Gray {
     }
 }
 
+/// Pending userdata awaiting `__gc` finalization, stored in deterministic execution order.
+/// Its backing capacity is counted in `Heap::memory` via `Heap::count_gray` and `SweepArena::Threads`.
+#[derive(Debug, Default)]
+pub(crate) struct FinalizerQueue {
+    items: VecDeque<LocalHandle>,
+    grown: usize,
+}
+
+impl FinalizerQueue {
+    pub(crate) fn push_back(&mut self, id: LocalHandle) {
+        if self.items.len() == self.items.capacity() {
+            let before = self.items.capacity();
+            self.items.reserve(1);
+            self.grown = self.grown.saturating_add(
+                (self.items.capacity() - before).saturating_mul(LOCAL_HANDLE_BYTES),
+            );
+        }
+        self.items.push_back(id);
+    }
+
+    pub(crate) fn front(&self) -> Option<&LocalHandle> {
+        self.items.front()
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<LocalHandle> {
+        self.items.pop_front()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<LocalHandle> {
+        self.items.get(index).copied()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Releases the buffer of an empty queue, returning the previously counted bytes.
+    pub(crate) fn release_bytes(&mut self) -> usize {
+        debug_assert!(
+            self.items.is_empty(),
+            "only an empty finalizer queue is released"
+        );
+        let released = self.bytes();
+        self.items = VecDeque::new();
+        released
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.items.capacity() * LOCAL_HANDLE_BYTES
+    }
+}
+
+/// Temporary staging list for dead finalizable userdata collected during `SeparateFinalizers` before atomic commit.
+/// Storage is counted in `Heap::memory` and released before sweeping.
+#[derive(Debug, Default)]
+pub(crate) struct StagedFinalizers {
+    items: Vec<LocalHandle>,
+    grown: usize,
+}
+
+impl StagedFinalizers {
+    pub(crate) fn push(&mut self, id: LocalHandle) {
+        if self.items.len() == self.items.capacity() {
+            let before = self.items.capacity();
+            self.items.reserve(1);
+            self.grown = self.grown.saturating_add(
+                (self.items.capacity() - before).saturating_mul(LOCAL_HANDLE_BYTES),
+            );
+        }
+        self.items.push(id);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.items = Vec::new();
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.items.capacity() * LOCAL_HANDLE_BYTES
+    }
+}
+
 /// Where the collector is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -842,7 +962,7 @@ pub(crate) const FUNCTION_SIZE: usize = 72;
 /// The counted size of a cell.
 pub(crate) const CELL_SIZE: usize = 24;
 /// The counted size of a userdata object (its host data is the host's).
-pub(crate) const USERDATA_SIZE: usize = 48;
+pub(crate) const USERDATA_SIZE: usize = 64;
 /// The counted size of a table object beyond its parts.
 pub(crate) const TABLE_SIZE: usize = 96;
 
@@ -926,6 +1046,10 @@ impl Heap {
             weak_dirty: false,
             weak_modes_dirty: false,
             mode_name: None,
+            gc_name: None,
+            udata_head: None,
+            finalizers: FinalizerQueue::default(),
+            staged_finalizers: StagedFinalizers::default(),
             fuel: Fuel {
                 left: u64::MAX,
                 limit: crate::Limit::FuelPerCall,
@@ -956,6 +1080,10 @@ impl Heap {
             weak_dirty: false,
             weak_modes_dirty: false,
             mode_name: None,
+            gc_name: None,
+            udata_head: None,
+            finalizers: FinalizerQueue::default(),
+            staged_finalizers: StagedFinalizers::default(),
             fuel: Fuel {
                 left: 0,
                 limit: crate::Limit::FuelPerCall,
@@ -1024,6 +1152,11 @@ impl Heap {
         self.mode_name = Some(mode);
     }
 
+    /// Registers the interned `"__gc"` handle once `Names` is initialized.
+    pub(crate) fn set_gc_name(&mut self, gc: LocalHandle) {
+        self.gc_name = Some(gc);
+    }
+
     /// The current [`WeakMode`] of table `t` from its metatable's `"__mode"` field (O(1) via `Table::meta_mode`).
     #[inline]
     pub(crate) fn weak_mode(&self, t: LocalHandle) -> WeakMode {
@@ -1033,11 +1166,12 @@ impl Heap {
         }
     }
 
-    /// Whether `value` is alive under weak-table semantics at the end of marking:
-    /// primitives (`nil`, `boolean`, `number`) and interned strings (`string`) have value semantics and are never
-    /// collected as weak keys or weak values; collectable objects are alive iff marked (`Gray` or `Black`).
+    /// Whether `value` is alive as a weak KEY (`__mode` containing `'k'`) at the end of marking:
+    /// primitives and interned strings have value semantics and are never collected; collectable objects are alive
+    /// iff marked (`Gray` or `Black`). Finalizable userdata remain alive as weak keys while marked for finalization
+    /// so their `__gc` finalizers can inspect weak-keyed side tables.
     #[inline]
-    pub(crate) fn is_weak_alive(&self, value: SlotVal) -> bool {
+    pub(crate) fn is_weak_key_alive(&self, value: SlotVal) -> bool {
         match value {
             SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::String(_) => true,
             SlotVal::Table(t) => self.tables.is_marked(t),
@@ -1045,6 +1179,17 @@ impl Heap {
             SlotVal::Userdata(u) => self.userdata.is_marked(u),
             SlotVal::Thread(t) => self.threads.is_marked(t),
             SlotVal::Cell(c) => self.cells.is_marked(c),
+        }
+    }
+
+    /// Whether `value` is alive as a weak VALUE (`__mode` containing `'v'`) at the end of marking:
+    /// same as [`is_weak_key_alive`](Self::is_weak_key_alive), except finalized userdata are always cleared from
+    /// weak values (matching Lua 5.1 `iscleared` and LuaJIT `gc_mayclear`).
+    #[inline]
+    pub(crate) fn is_weak_value_alive(&self, value: SlotVal) -> bool {
+        match value {
+            SlotVal::Userdata(u) => self.userdata.is_marked(u) && !self.userdata.get(u).finalized,
+            other => self.is_weak_key_alive(other),
         }
     }
 
@@ -1139,12 +1284,15 @@ impl Heap {
         }
     }
 
-    /// Counts what the collector's worklists (`gray` and `weak`) grew by. They grow with paid work (a store, a trace),
-    /// so the count may pass the ceiling: the next check of the cap then collects or refuses.
+    /// Counts what the collector's worklists (`gray`, `weak`, `finalizers`, `staged_finalizers`) grew by.
+    /// They grow with paid work (a store, a trace, separation), so the count may pass the ceiling: the next
+    /// check of the cap then collects or refuses.
     #[inline]
     pub(crate) fn count_gray(&mut self) {
         let grown = std::mem::take(&mut self.gray.grown)
-            .saturating_add(std::mem::take(&mut self.weak.grown));
+            .saturating_add(std::mem::take(&mut self.weak.grown))
+            .saturating_add(std::mem::take(&mut self.finalizers.grown))
+            .saturating_add(std::mem::take(&mut self.staged_finalizers.grown));
         self.memory = self.memory.saturating_add(grown);
     }
 
@@ -1255,6 +1403,156 @@ impl Heap {
         }
         intern[hole] = 0;
         *interned -= 1;
+    }
+
+    /// Sweeps up to `budget` userdata slots, unlinking any freed unfinalized userdata from the intrusive
+    /// creation-order list in O(1); as `Arena::sweep`.
+    pub(crate) fn sweep_userdata(&mut self, budget: usize) -> (usize, usize) {
+        let start = self.userdata.swept;
+        assert!(
+            start <= self.userdata.slots.len(),
+            "a sweep runs only during a collection"
+        );
+        let end = start.saturating_add(budget).min(self.userdata.slots.len());
+        let mut kept = 0usize;
+        for i in start..end {
+            let freed = {
+                let slot = &mut self.userdata.slots[i];
+                debug_assert_ne!(
+                    slot.color,
+                    Color::Gray,
+                    "marking finishes with no gray objects before sweeping"
+                );
+                if std::mem::replace(&mut slot.color, Color::White) != Color::White {
+                    kept += slot
+                        .object
+                        .as_ref()
+                        .map_or(0, |ud| USERDATA_SIZE + ud.bytes);
+                    None
+                } else if let Some(ud) = slot.object.take() {
+                    self.userdata.objects -= 1;
+                    if slot.generation < u32::MAX {
+                        self.userdata.free.push(i as u32);
+                    }
+                    Some(ud)
+                } else {
+                    None
+                }
+            };
+            if let Some(ud) = freed {
+                if !ud.finalized {
+                    self.unlink_freed_userdata_links(i as u32, ud.prev, ud.next);
+                }
+                drop(ud);
+            }
+        }
+        self.userdata.swept = end;
+        (kept, end - start)
+    }
+
+    /// Patches neighbor links after a freed unfinalized userdata slot `idx` was already removed from `self.userdata`.
+    fn unlink_freed_userdata_links(&mut self, idx: u32, prev: u32, next: u32) {
+        if prev != NO_LINK {
+            self.userdata.slots[prev as usize]
+                .object
+                .as_mut()
+                .expect("prev link points to a live userdata")
+                .next = next;
+        } else {
+            debug_assert_eq!(self.udata_head, Some(idx), "head link matches udata_head");
+            self.udata_head = (next != NO_LINK).then_some(next);
+        }
+        if next != NO_LINK {
+            self.userdata.slots[next as usize]
+                .object
+                .as_mut()
+                .expect("next link points to a live userdata")
+                .prev = prev;
+        }
+    }
+
+    /// Unlinks live unfinalized userdata slot `idx` from the intrusive unfinalized-userdata list in O(1).
+    pub(crate) fn unlink_unfinalized_userdata(&mut self, idx: u32) {
+        let (prev, next) = {
+            let ud = self.userdata.slots[idx as usize]
+                .object
+                .as_mut()
+                .expect("unlinking a live userdata");
+            debug_assert!(
+                !ud.finalized,
+                "only unfinalized userdata live in udata_unfinalized"
+            );
+            let prev = std::mem::replace(&mut ud.prev, NO_LINK);
+            let next = std::mem::replace(&mut ud.next, NO_LINK);
+            (prev, next)
+        };
+        self.unlink_freed_userdata_links(idx, prev, next);
+    }
+
+    /// The next (older) slot index after `idx` in `udata_unfinalized`, or `None` at the tail.
+    #[inline]
+    pub(crate) fn userdata_next(&self, idx: u32) -> Option<u32> {
+        let next = self.userdata.slots[idx as usize]
+            .object
+            .as_ref()
+            .expect("udata_unfinalized points to live userdata")
+            .next;
+        (next != NO_LINK).then_some(next)
+    }
+
+    /// Whether the live userdata slot at `idx` has been marked (`Gray` or `Black`).
+    #[inline]
+    pub(crate) fn userdata_index_is_marked(&self, idx: u32) -> bool {
+        self.userdata.slots[idx as usize].color != Color::White
+    }
+
+    /// Whether the live userdata at slot `idx` has a metatable with a non-nil `__gc` field.
+    #[inline]
+    pub(crate) fn has_gc_metamethod(&self, idx: u32) -> bool {
+        let Some(gc_name) = self.gc_name else {
+            return false;
+        };
+        let Some(mt) = self.userdata.slots[idx as usize]
+            .object
+            .as_ref()
+            .and_then(|ud| ud.metatable)
+        else {
+            return false;
+        };
+        !self.raw_get(mt, SlotVal::String(gc_name)).is_nil()
+    }
+
+    /// Commits `staged_finalizers[start..end]`: for each entry that is still unmarked, unfinalized, and has `__gc`,
+    /// unlinks it from `udata_unfinalized`, marks `finalized = true`, appends it to `finalizers` (preserving reverse
+    /// creation order), and grays it for remarking. Returns `true` iff at least one finalizer was committed.
+    pub(crate) fn commit_staged_finalizers_range(&mut self, start: usize, end: usize) -> bool {
+        let mut committed = false;
+        for i in start..end {
+            let id = self.staged_finalizers.items[i];
+            if !self.userdata.is_marked(id)
+                && !self.userdata.get(id).finalized
+                && self.has_gc_metamethod(id.index())
+            {
+                self.unlink_unfinalized_userdata(id.index());
+                self.userdata.get_mut(id).finalized = true;
+                self.finalizers.push_back(id);
+                self.gray_value(SlotVal::Userdata(id));
+                committed = true;
+            }
+        }
+        self.count_gray();
+        committed
+    }
+
+    /// Separates one live unfinalized userdata during `Lua::close` / `lua_close` if it has a non-nil `__gc` field.
+    pub(crate) fn separate_one_for_close(&mut self, idx: u32) {
+        if self.has_gc_metamethod(idx) {
+            let id = self.userdata.id_at(idx);
+            self.unlink_unfinalized_userdata(idx);
+            self.userdata.get_mut(id).finalized = true;
+            self.finalizers.push_back(id);
+            self.count_gray();
+        }
     }
 
     /// Sweeps up to `budget` string slots, taking the freed strings out of the index; as `Arena::sweep`.
@@ -1575,8 +1873,23 @@ impl Heap {
                 metatable,
                 env: None,
                 bytes,
+                prev: NO_LINK,
+                next: NO_LINK,
+                finalized: false,
             },
         )?;
+        // Prepend to the intrusive unfinalized list so walking from `udata_head` visits newest-first (LIFO).
+        let idx = id.index();
+        let old_head = self.udata_head;
+        self.userdata.get_mut(id).next = old_head.unwrap_or(NO_LINK);
+        if let Some(old) = old_head {
+            self.userdata.slots[old as usize]
+                .object
+                .as_mut()
+                .expect("udata_head points to a live userdata")
+                .prev = idx;
+        }
+        self.udata_head = Some(idx);
         if let Some(mt) = metatable {
             self.barrier(SlotVal::Table(mt));
         }

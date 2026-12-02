@@ -22,7 +22,7 @@ use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
 
 #[cfg(test)]
 use gc::TRACE_PIECE;
-use gc::{EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
+use gc::{AtomicStage, EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
 
 /// How deeply native functions may nest Lua calls ("C stack overflow" past it), as Lua 5.1's C calls do.
 /// Mixed nesting, parsing and pattern matching are checked on a 1 MiB native stack, and under wasmtime with a
@@ -345,6 +345,7 @@ pub(crate) struct Names {
     pub(crate) metatable: LocalHandle,
     pub(crate) mode: LocalHandle,
     pub(crate) name: LocalHandle,
+    pub(crate) gc: LocalHandle,
 }
 
 impl Names {
@@ -370,6 +371,7 @@ impl Names {
             metatable: intern("__metatable")?,
             mode: intern("__mode")?,
             name: intern("__name")?,
+            gc: intern("__gc")?,
         })
     }
 
@@ -395,10 +397,11 @@ impl Names {
             metatable: dummy,
             mode: dummy,
             name: dummy,
+            gc: dummy,
         }
     }
 
-    pub(super) fn all(&self) -> [LocalHandle; 19] {
+    pub(super) fn all(&self) -> [LocalHandle; 20] {
         [
             self.index,
             self.newindex,
@@ -419,6 +422,7 @@ impl Names {
             self.metatable,
             self.mode,
             self.name,
+            self.gc,
         ]
     }
 }
@@ -503,6 +507,10 @@ pub struct Vm {
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
     pub(crate) host_depth: u32,
+    /// Depth of active `__gc` finalizer invocations (prevents automatic GC steps from preempting a running finalizer).
+    pub(crate) finalizer_depth: u32,
+    /// Depth of active `Vm::unmetered` scopes (guards finalizer execution from ever running with `u64::MAX` fuel).
+    pub(crate) unmetered_depth: u32,
     pub(crate) active_serial: u64,
     next_serial: u64,
     /// How the running native was called.
@@ -518,6 +526,8 @@ pub struct Vm {
     gc_kept: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
+    /// Current stage inside `gc_end_marking` (atomic mark end, finalizer separation, remark, weak clear).
+    gc_atomic_stage: AtomicStage,
     /// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
     gc_ephemeron: Option<EphemeronCursor>,
     /// Resumable cursor for weak-table clearing inside `gc_end_marking`.
@@ -738,11 +748,13 @@ impl Vm {
         }
         impl Drop for FuelGuard<'_> {
             fn drop(&mut self) {
+                self.vm.unmetered_depth = self.vm.unmetered_depth.saturating_sub(1);
                 if !self.vm.retired {
                     self.vm.heap.fuel.left = self.fuel;
                 }
             }
         }
+        self.unmetered_depth += 1;
         let fuel = std::mem::replace(&mut self.heap.fuel.left, u64::MAX);
         let guard = FuelGuard { vm: self, fuel };
         f(guard.vm)
@@ -780,6 +792,7 @@ impl Vm {
         let mut heap = Heap::new(limits.memory, keys.hash, owner);
         let names = Names::new(&mut heap)?;
         heap.set_mode_name(names.mode);
+        heap.set_gc_name(names.gc);
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let main = heap.threads.insert(ThreadState::new());
@@ -808,6 +821,8 @@ impl Vm {
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,
             host_depth: 0,
+            finalizer_depth: 0,
+            unmetered_depth: 0,
             active_serial: 0,
             next_serial: 0,
             call_site: CallSite::None,
@@ -819,6 +834,7 @@ impl Vm {
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
+            gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
             gc_weak_clear: None,
             gc_stress: GcStress::Off,
@@ -858,6 +874,8 @@ impl Vm {
             tick_fuel: 0,
             native_depth: 0,
             host_depth: 0,
+            finalizer_depth: 0,
+            unmetered_depth: 0,
             active_serial: 0,
             next_serial: 0,
             call_site: CallSite::None,
@@ -869,6 +887,7 @@ impl Vm {
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
+            gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
             gc_weak_clear: None,
             gc_stress: GcStress::Off,

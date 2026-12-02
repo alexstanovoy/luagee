@@ -1111,7 +1111,7 @@ impl Vm {
             Err(LuaError::Limit(Limit::Memory)) if self.host_depth == 0 => {
                 self.scripts_loaded = saved_scripts;
                 self.modules_loaded = saved_modules;
-                self.unwind_scope(Vm::collect)?;
+                self.unwind_scope(Vm::collect_without_finalizers)?;
                 attempt(self)?
             }
             other => other?,
@@ -1274,14 +1274,57 @@ impl Vm {
         })
     }
 
-    /// Runs a full garbage collection cycle.
+    /// Runs a full garbage collection cycle, including all pending userdata `__gc` finalizers.
     pub fn gc_collect(&mut self) -> Result<(), LuaError> {
         self.check_active()?;
-        self.unwind_scope(|vm| vm.collect())
+        self.unwind_scope(Vm::collect)
     }
 
-    /// Advances incremental garbage collection by `budget` units; returns `true` when a cycle finishes.
+    /// Runs a full mark-and-sweep cycle without executing pending userdata `__gc` finalizers.
+    /// Useful for OOM recovery during host setup or separating unmetered mark/sweep from metered finalizers.
+    pub fn gc_collect_without_finalizers(&mut self) -> Result<(), LuaError> {
+        self.check_active()?;
+        self.unwind_scope(Vm::collect_without_finalizers)
+    }
+
+    /// Whether any userdata `__gc` finalizers are currently queued and waiting to run.
+    #[must_use]
+    pub fn has_pending_finalizers(&self) -> bool {
+        !self.heap.finalizers.is_empty()
+    }
+
+    /// Executes all currently queued userdata `__gc` finalizers in reverse creation order under active limits.
+    pub fn run_pending_finalizers(&mut self) -> Result<(), LuaError> {
+        self.check_active()?;
+        self.unwind_scope(Vm::run_finalizers)
+    }
+
+    /// Executes at most one currently queued userdata `__gc` finalizer; returns `true` when the queue is empty.
+    pub fn run_one_pending_finalizer(&mut self) -> Result<bool, LuaError> {
+        self.check_active()?;
+        self.unwind_scope(Vm::run_one_finalizer)
+    }
+
+    /// Advances incremental garbage collection by `budget` units (or runs one pending finalizer after sweep);
+    /// returns `true` when a cycle finishes with no pending finalizers left.
     pub fn gc_step(&mut self, budget: usize) -> Result<bool, LuaError> {
+        self.check_active()?;
+        self.unwind_scope(|vm| {
+            if vm.heap.phase == Phase::Idle && !vm.heap.finalizers.is_empty() {
+                return vm.run_one_finalizer();
+            }
+            if vm.heap.phase == Phase::Idle {
+                vm.gc_start()?;
+            }
+            vm.gc_advance(budget.max(1))?;
+            Ok(vm.heap.phase == Phase::Idle && vm.heap.finalizers.is_empty())
+        })
+    }
+
+    /// Advances incremental mark/sweep by `budget` units without running pending finalizers;
+    /// returns `true` when the mark/sweep phase reaches `Idle`.
+    pub fn gc_step_without_finalizers(&mut self, budget: usize) -> Result<bool, LuaError> {
+        self.check_active()?;
         self.unwind_scope(|vm| {
             if vm.heap.phase == Phase::Idle {
                 vm.gc_start()?;

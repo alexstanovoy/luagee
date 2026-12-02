@@ -20,8 +20,8 @@
 //!   so it runs on wasm's default stacks, on one thread;
 //! - table keys hash with a seeded SipHash a script never sees, so no script can make its keys collide;
 //! - no IO, no OS, no FFI, no JIT, no bytecode: `load`, `loadstring`, `loadfile` and `dofile` take source text only;
-//!   there is no `string.dump`, `newproxy`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a
-//!   `getinfo` that tells a function's source and lines;
+//!   there is no `string.dump`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a `getinfo` that tells
+//!   a function's source and lines;
 //! - `require`, `loadfile` and `dofile` name a module, never a path: [`ModuleName`] admits only names that stay inside
 //!   the script folder, and the host reads it;
 //! - an error inside a script ends that call with an [`Error`]; it never panics the host, and the interpreter runs
@@ -36,9 +36,9 @@
 //! `table.clone`, `package.loaders`, `coroutine.isyieldable`, plus the conflict-free `utf8` library), its error
 //! messages, and a coroutine yielding through `pcall`. Where
 //! it differs: a coroutine cannot yield inside a metamethod or a library callback (a `table.sort` comparator, a
-//! `gsub` function), as in Lua 5.1; `__gc` has no effect (nothing is finalized), while weak tables (`__mode`) use
-//! deterministic ephemeron semantics for weak keys; and the syntax that only recent LuaJIT builds accept (`//`, `&`,
-//! `<<`, `!=`, `+=`) does not parse.
+//! `gsub` function), as in Lua 5.1; userdata `__gc` finalizers run deterministically in reverse creation order under
+//! fuel and memory bounds, while weak tables (`__mode`) use deterministic ephemeron semantics for weak keys; and the
+//! syntax that only recent LuaJIT builds accept (`//`, `&`, `<<`, `!=`, `+=`) does not parse.
 //!
 //! # Determinism
 //!
