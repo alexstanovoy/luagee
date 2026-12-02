@@ -1981,3 +1981,89 @@ fn lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe() {
         "expected recursive panic diagnostic: {stderr_rethrow}"
     );
 }
+
+#[test]
+fn pushfstring_and_lerror_abi_format_and_bounds() {
+    unsafe {
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut lim);
+        lim.string_length = 128;
+        lim.memory = 256 * 1024;
+
+        let L = luagee_newstate_with_limits(&lim, ptr::null());
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+
+        // Exact Lua number formatting (`%f` -> `"42"`, NOT `"42.000000"`), `%d`, `%c`, `%%`, `%s(NULL)`, `%n` inert.
+        let mut written: c_int = 0;
+        let s = lua_pushfstring(
+            L,
+            c"f=%f d=%d c=%c pct=%% null=%s lit=%n%x%5.2f tail%".as_ptr(),
+            42.0_f64,
+            -9_i32,
+            b'Z' as c_int,
+            ptr::null::<c_char>(),
+            ptr::addr_of_mut!(written),
+        );
+        assert_eq!(written, 0, "%n must never write memory");
+        assert_eq!(
+            cstr(s),
+            "f=42 d=-9 c=Z pct=% null=(null) lit=%n%x%5.2f tail%"
+        );
+        lua_settop(L, 0);
+
+        // `Limits::string_length` enforced cleanly in `lua_pushfstring` (catches overflow via `lua_cpcall`).
+        unsafe extern "C-unwind" fn push_too_long(L: *mut lua_State) -> c_int {
+            let big = vec![b'x'; 200];
+            let mut cbig = big;
+            cbig.push(0);
+            unsafe {
+                let _ = lua_pushfstring(L, c"%s".as_ptr(), cbig.as_ptr().cast::<c_char>());
+            }
+            0
+        }
+        assert_eq!(lua_cpcall(L, Some(push_too_long), ptr::null_mut()), LUA_ERRRUN);
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("string length overflow"));
+        lua_settop(L, 0);
+
+        // `Limits::memory` enforced cleanly in `lua_pushfstring` (when string_length > memory).
+        lim.string_length = 1024 * 1024;
+        assert_eq!(luagee_set_limits(L, &lim), 0);
+        unsafe extern "C-unwind" fn push_over_mem(L: *mut lua_State) -> c_int {
+            let mut big = vec![b'm'; 400_000];
+            big.push(0);
+            unsafe {
+                let _ = lua_pushfstring(L, c"%s".as_ptr(), big.as_ptr().cast::<c_char>());
+            }
+            0
+        }
+        assert_eq!(lua_cpcall(L, Some(push_over_mem), ptr::null_mut()), LUA_ERRMEM);
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "not enough memory"
+        );
+        lua_settop(L, 0);
+
+        // `luaL_error` formats >4 KiB message without truncation and uses Lua `%f` formatting.
+        unsafe extern "C-unwind" fn raise_long_err(L: *mut lua_State) -> c_int {
+            let mut big = vec![b'e'; 9_999];
+            big.push(0);
+            unsafe {
+                luaL_error(
+                    L,
+                    c"val=%f:%s".as_ptr(),
+                    42.0_f64,
+                    big.as_ptr().cast::<c_char>(),
+                )
+            }
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(raise_long_err), ptr::null_mut()),
+            LUA_ERRRUN
+        );
+        let mut len: usize = 0;
+        let ptr_err = lua_tolstring(L, -1, &mut len);
+        assert!(len >= 9_999 + 7, "expected >= 10006 bytes, got {len}");
+        assert!(cstr(ptr_err).contains("val=42:eeee"));
+    }
+}

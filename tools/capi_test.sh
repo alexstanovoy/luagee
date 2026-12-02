@@ -36,6 +36,7 @@ required_symbols=(
     lua_tonumber lua_tointeger lua_toboolean lua_tolstring lua_objlen
     lua_tocfunction lua_touserdata lua_tothread lua_topointer
     lua_pushnil lua_pushnumber lua_pushinteger lua_pushlstring lua_pushstring
+    lua_pushvfstring lua_pushfstring
     lua_pushcclosure lua_pushboolean lua_pushlightuserdata lua_pushthread
     luagee_pushfstring_str
     lua_gettable lua_getfield lua_rawget lua_rawgeti lua_createtable lua_newuserdata
@@ -51,7 +52,7 @@ required_symbols=(
     luaL_ref luaL_unref luaL_newmetatable luaL_checkudata
     luaL_checklstring luaL_optlstring luaL_checknumber luaL_optnumber
     luaL_checkinteger luaL_optinteger luaL_checkstack luaL_checktype luaL_checkany luaL_checkoption
-    luaL_argerror luaL_typerror luaL_where luagee_laux_error_str
+    luaL_argerror luaL_typerror luaL_where luaL_error luagee_laux_error_str
     luaL_register luaL_openlib luaL_findtable luaL_getmetafield luaL_callmeta luaL_gsub
     luaL_buffinit luaL_prepbuffer luaL_addlstring luaL_addstring luaL_addchar luaL_addvalue luaL_pushresult
     luagee_default_limits luagee_newstate_with_limits luagee_set_limits luagee_get_limits
@@ -71,6 +72,21 @@ echo "capi_test: verified ${#required_symbols[@]} exported C symbols in $(basena
 cc_bin=${CC:-cc}
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/luagee-capi-smoke.XXXXXX")
 trap 'rm -rf -- "$tmpdir"' EXIT
+
+# Verify public headers compile cleanly under strict C89 (-std=c89 -pedantic -Wall -Wextra -Werror).
+cat > "$tmpdir/c89_headers.c" <<'EOF'
+#include "luaconf.h"
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "luagee_capi.h"
+int luagee_c89_header_check(void) {
+    lua_Hook hook = (lua_Hook)0;
+    (void)hook;
+    return LUA_VERSION_NUM + LUA_MASKCALL + LUA_MASKRET + LUA_MASKLINE + LUA_MASKCOUNT;
+}
+EOF
+"$cc_bin" -std=c89 -pedantic -Wall -Wextra -Werror -fsyntax-only -I"$include_dir" "$tmpdir/c89_headers.c"
 
 for exc_flag in -fno-exceptions -fexceptions; do
     # Dynamic link (.so)

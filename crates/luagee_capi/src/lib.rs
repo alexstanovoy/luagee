@@ -14,10 +14,12 @@
 mod api;
 mod auxlib;
 mod ext;
+mod fmt;
 mod state;
 mod types;
 
 pub use api::*;
 pub use auxlib::*;
 pub use ext::*;
+pub use fmt::{lua_pushfstring, luaL_error};
 pub use types::*;

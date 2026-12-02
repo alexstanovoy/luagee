@@ -1,5 +1,18 @@
 /*
- * lua.h — Lua 5.1 C-API header for luagee_capi.
+ * lua.h -- Lua 5.1 C-API header for luagee_capi (strict C89 / C++ compatible).
+ *
+ * Error propagation contract (`extern "C-unwind"`):
+ *   `lua_error` and `luaL_error` never return; instead of C `longjmp` (which is UB over Rust frames),
+ *   they unwind via the platform unwind ABI (`extern "C-unwind"`) to the nearest `lua_pcall`,
+ *   `lua_cpcall`, `lua_load`, or Lua `pcall` boundary. C/C++ callbacks requiring local cleanup
+ *   across `lua_error` should compile with `-fexceptions` or guard calls with `lua_pcall`/`lua_cpcall`.
+ *   Unprotected errors invoke any `lua_atpanic` handler and abort cleanly.
+ *
+ * Intentionally omitted sandbox APIs:
+ *   `lua_dump` (no bytecode emission or loading; source-only execution), `lua_sethook` /
+ *   `lua_gethook` / `lua_gethookmask` / `lua_gethookcount` / `lua_getlocal` / `lua_setlocal`
+ *   (use `luagee_capi.h` fuel/memory limits instead), `luaopen_io` / `luaopen_os` / dynamic C-DLL
+ *   loading in `package`.
  */
 
 #ifndef lua_h
@@ -109,39 +122,12 @@ LUA_API void           lua_pushnumber(lua_State *L, lua_Number n);
 LUA_API void           lua_pushinteger(lua_State *L, lua_Integer n);
 LUA_API void           lua_pushlstring(lua_State *L, const char *s, size_t l);
 LUA_API void           lua_pushstring(lua_State *L, const char *s);
+LUA_API const char    *lua_pushvfstring(lua_State *L, const char *fmt, va_list argp);
+LUA_API const char    *lua_pushfstring(lua_State *L, const char *fmt, ...);
 LUA_API void           lua_pushcclosure(lua_State *L, lua_CFunction fn, int n);
 LUA_API void           lua_pushboolean(lua_State *L, int b);
 LUA_API void           lua_pushlightuserdata(lua_State *L, void *p);
 LUA_API int            lua_pushthread(lua_State *L);
-
-/* Non-variadic helper used by inline lua_pushvfstring / lua_pushfstring */
-LUA_API const char    *luagee_pushfstring_str(lua_State *L, const char *s, size_t len);
-
-static inline const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list argp) {
-    char buf[4096];
-    int n;
-    if (!fmt) {
-        lua_pushnil(L);
-        return NULL;
-    }
-    n = vsnprintf(buf, sizeof(buf), fmt, argp);
-    if (n < 0) {
-        return luagee_pushfstring_str(L, "", 0);
-    }
-    if ((size_t)n >= sizeof(buf)) {
-        n = (int)(sizeof(buf) - 1);
-    }
-    return luagee_pushfstring_str(L, buf, (size_t)n);
-}
-
-static inline const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
-    const char *res;
-    va_list argp;
-    va_start(argp, fmt);
-    res = lua_pushvfstring(L, fmt, argp);
-    va_end(argp);
-    return res;
-}
 
 /* Get functions (Lua -> stack) */
 LUA_API void           lua_gettable(lua_State *L, int idx);
@@ -198,7 +184,18 @@ LUA_API void           lua_setallocf(lua_State *L, lua_Alloc f, void *ud);
 #define LUA_HOOKCOUNT       3
 #define LUA_HOOKTAILRET     4
 
-typedef struct lua_Debug {
+/* Event masks */
+#define LUA_MASKCALL        (1 << LUA_HOOKCALL)
+#define LUA_MASKRET         (1 << LUA_HOOKRET)
+#define LUA_MASKLINE        (1 << LUA_HOOKLINE)
+#define LUA_MASKCOUNT       (1 << LUA_HOOKCOUNT)
+
+typedef struct lua_Debug lua_Debug;
+
+/* Functions to be called by the debugger in specific events */
+typedef void (*lua_Hook)(lua_State *L, lua_Debug *ar);
+
+struct lua_Debug {
     int event;
     const char *name;
     const char *namewhat;
@@ -211,7 +208,7 @@ typedef struct lua_Debug {
     char short_src[LUA_IDSIZE];
     /* private part */
     int i_ci;
-} lua_Debug;
+};
 
 LUA_API int            lua_getstack(lua_State *L, int level, lua_Debug *ar);
 LUA_API int            lua_getinfo(lua_State *L, const char *what, lua_Debug *ar);

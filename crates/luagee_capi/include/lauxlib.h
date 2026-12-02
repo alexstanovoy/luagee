@@ -1,5 +1,5 @@
 /*
- * lauxlib.h — Lua 5.1 auxiliary library header for luagee_capi.
+ * lauxlib.h -- Lua 5.1 auxiliary library header for luagee_capi (strict C89 / C++ compatible).
  */
 
 #ifndef lauxlib_h
@@ -48,24 +48,7 @@ LUALIB_API int         luaL_newmetatable(lua_State *L, const char *tname);
 LUALIB_API void       *luaL_checkudata(lua_State *L, int ud, const char *tname);
 
 LUALIB_API void        luaL_where(lua_State *L, int lvl);
-LUALIB_API int         luagee_laux_error_str(lua_State *L, const char *msg);
-
-static inline int luaL_error(lua_State *L, const char *fmt, ...) {
-    char buf[4096];
-    va_list argp;
-    int n;
-    if (!fmt) {
-        return luagee_laux_error_str(L, "");
-    }
-    buf[0] = '\0';
-    va_start(argp, fmt);
-    n = vsnprintf(buf, sizeof(buf), fmt, argp);
-    va_end(argp);
-    if (n < 0) {
-        buf[0] = '\0';
-    }
-    return luagee_laux_error_str(L, buf);
-}
+LUALIB_API int         luaL_error(lua_State *L, const char *fmt, ...);
 
 LUALIB_API int         luaL_checkoption(lua_State *L, int narg, const char *def, const char *const lst[]);
 

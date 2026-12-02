@@ -112,7 +112,7 @@ static int vec2_index(lua_State *L) {
 
 static int vec2_tostring(lua_State *L) {
     Vec2 *v = (Vec2 *)luaL_checkudata(L, 1, VEC2_MT);
-    lua_pushfstring(L, "Vec2(%.1f, %.1f)", v->x, v->y);
+    lua_pushfstring(L, "Vec2(%f, %f)", v->x, v->y);
     return 1;
 }
 
@@ -248,7 +248,7 @@ static void test_core_c_integration(void) {
     assert(lua_tonumber(L, 1) == 4.0);
     assert(lua_tonumber(L, 2) == 6.0);
     assert(lua_tonumber(L, 3) == 52.0);
-    assert(strcmp(lua_tostring(L, 4), "Vec2(4.0, 6.0)") == 0);
+    assert(strcmp(lua_tostring(L, 4), "Vec2(4, 6)") == 0);
     assert(lua_tointeger(L, 5) == 15);
     assert(lua_tointeger(L, 6) == 22);
     lua_settop(L, 0);
@@ -469,10 +469,77 @@ static void test_userdata_gc_and_lua_close(void) {
     lua_close(LH);
 }
 
+static const char *call_pushvfstring_helper(lua_State *L, const char *fmt, ...) {
+    va_list ap;
+    const char *res;
+    va_start(ap, fmt);
+    res = lua_pushvfstring(L, fmt, ap);
+    va_end(ap);
+    return res;
+}
+
+static int c_throw_long_lerror(lua_State *L) {
+    char big[10000];
+    memset(big, 'b', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    return luaL_error(L, "long:%f:%s", 42.0, big);
+}
+
+static void test_varargs_formatting_abi(void) {
+    lua_State *L = luaL_newstate();
+    assert(L != NULL);
+
+    /* Lua 5.1 %f formatting (42 not 42.000000), %d, %c, %%, %s(NULL), %p */
+    assert(strcmp(lua_pushfstring(L, "%f", 42.0), "42") == 0);
+    assert(strcmp(lua_pushfstring(L, "%f", 0.1), "0.1") == 0);
+    assert(strcmp(lua_pushfstring(L, "%d <%c> 100%% [%s]", -7, 'A', (const char *)NULL),
+                  "-7 <A> 100% [(null)]") == 0);
+    {
+        int marker = 0;
+        const char *ps = lua_pushfstring(L, "%p|%p", (void *)NULL, (void *)&marker);
+        assert(strncmp(ps, "(nil)|0x", 8) == 0);
+    }
+
+    /* Security: %n must NEVER write memory, unsupported specifiers emit literally */
+    {
+        int written = 0;
+        const char *s = lua_pushfstring(L, "hello%n world %x %5.2f trailing%", &written);
+        assert(written == 0);
+        assert(strcmp(s, "hello%n world %x %5.2f trailing%") == 0);
+    }
+
+    /* Direct lua_pushvfstring call */
+    assert(strcmp(call_pushvfstring_helper(L, "vf:%s=%f", "pi", 3.5), "vf:pi=3.5") == 0);
+
+    /* No 4 KiB truncation on lua_pushfstring or luaL_error */
+    {
+        char big[10000];
+        memset(big, 'a', sizeof(big) - 1);
+        big[sizeof(big) - 1] = '\0';
+        size_t len = 0;
+        lua_pushfstring(L, "%s", big);
+        const char *out = lua_tolstring(L, -1, &len);
+        assert(len == 9999);
+        assert(out[0] == 'a' && out[9998] == 'a' && out[9999] == '\0');
+    }
+    lua_settop(L, 0);
+
+    lua_pushcfunction(L, c_throw_long_lerror);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    {
+        size_t len = 0;
+        const char *err = lua_tolstring(L, -1, &len);
+        assert(len >= 9999 + 8);
+        assert(strstr(err, "long:42:bbbb") != NULL);
+    }
+    lua_close(L);
+}
+
 int main(void) {
     test_core_c_integration();
     test_limits_and_determinism();
     test_userdata_gc_and_lua_close();
+    test_varargs_formatting_abi();
     printf("c_smoke: ALL TESTS PASSED\n");
     return 0;
 }
