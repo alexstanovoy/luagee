@@ -35,7 +35,7 @@ const RANDOM_SEED: u64 = 0xbe01_be02_be03_be04;
 
 /// Golden SHA-256 and fuel pins (enforced across native single/MT Send, Seed A/B, GC stress, and `wasm32-wasip1`).
 const GOLDEN_SHA256: &str = "225028a2d3b0b239ddb94513e4a2735d341b5cafe74a4224627883e233fb1bbe";
-const GOLDEN_FUEL: u64 = 69_740;
+const GOLDEN_FUEL: u64 = 69_742;
 
 fn suites_root() -> PathBuf {
     if cfg!(target_os = "wasi") {

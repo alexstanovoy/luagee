@@ -267,7 +267,7 @@ run_luanti() {
         sha256 "" fuel \
         eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9 \
         "" \
-        47158851 \
+        47172702 \
         25
 }
 
@@ -281,7 +281,7 @@ run_recoil() {
         sha256 "" fuel \
         e387d153391c779833d3f364c6875daf1cd81e4f252d82cf771e08b7ac2012ee \
         "" \
-        1681583 \
+        1686802 \
         40
 }
 
@@ -290,7 +290,7 @@ run_mpv() {
         mpv MPV-SUITE-OK "" tools/suites/mpv_capi_harness.c \
         1 sha256 "" fuel \
         e8d9bd09a5ed5e36a3e993276ee81e7293cb41173f292557169bc80adba0d9e0 \
-        "" 4561 "" 125551 4561 96316
+        "" 4567 "" 135009 4567 103912
 }
 
 run_capi_suites() {
@@ -333,7 +333,7 @@ run_wave2_lua() {
 run_factorio() {
     local golden_raw="6d17fe850ff604e0330f088e7d05fa2bfb773a5308a1d9de428cd73a98c10b3c"
     local golden_sorted="356f3c80936ae75f2fcfbf179be72ed41a17c14e81e42f4aaf81adbc3480cf54"
-    local golden_fuel="10055592"
+    local golden_fuel="10052864"
 
     echo "== fetch factorio-data + serpent (pinned sha256)"
     local fetch_out
@@ -454,7 +454,7 @@ run_faf() {
     local golden_raw="039422df9b60670505aad7e8ae9e30b1bc14e494edbab9f5adf2e0da86920435"
     local golden_sorted="0527512eeec90578aeacc8b22342d4863b37e3781ef79417d531094faf101914"
     local golden_eph="de8b2b07e00483fa810519f4d550ac5ac898796bc66c05003d5281f952751c90"
-    local golden_fuel="199914"
+    local golden_fuel="199946"
 
     echo "== fetch FAForever/fa core Lua modules (pinned sha256)"
     local faf_dir

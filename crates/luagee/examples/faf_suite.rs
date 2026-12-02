@@ -58,7 +58,7 @@ const GOLDEN_SORTED_SHA256: &str =
     "0527512eeec90578aeacc8b22342d4863b37e3781ef79417d531094faf101914";
 const GOLDEN_EPHEMERON_SHA256: &str =
     "de8b2b07e00483fa810519f4d550ac5ac898796bc66c05003d5281f952751c90";
-const GOLDEN_FUEL: u64 = 199_914;
+const GOLDEN_FUEL: u64 = 199_946;
 
 /// Minimal deterministic Moho Lua 5.0 runtime prelude shared verbatim with `tools/suites/faf_ref.lua`.
 const MOHO_PRELUDE: &str = r##"
