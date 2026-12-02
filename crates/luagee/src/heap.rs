@@ -683,6 +683,10 @@ pub(crate) struct Heap {
     mode_name: Option<LocalHandle>,
     /// Interned `"__gc"` string handle for O(1) finalizer lookup during separation.
     gc_name: Option<LocalHandle>,
+    /// Whether any table in this heap has ever had a non-nil `"__gc"` entry written to it.
+    /// Allows GC cycles and `Lua::close` to skip `udata_head` walks completely (zero fuel, zero pointer chasing)
+    /// when host/script userdata do not use `__gc` finalizers.
+    pub(crate) has_any_gc: bool,
     /// Whether any table's `"__gc"` field or a userdata's metatable was attached during `Phase::Marking`
     /// (requires re-checking `udata_head` if `gc_end_marking` paused past `AtomicStage::Mark`).
     pub(crate) gc_finalizers_dirty: bool,
@@ -1058,6 +1062,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
             finalizers: FinalizerQueue::default(),
@@ -1093,6 +1098,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
             finalizers: FinalizerQueue::default(),
@@ -1982,10 +1988,13 @@ impl Heap {
         key: SlotVal,
         value: SlotVal,
     ) -> Result<Option<usize>, LuaError> {
-        let updating_mode = matches!(
-            (key, self.mode_name),
-            (SlotVal::String(k), Some(mode)) if k == mode
-        );
+        let (updating_mode, updating_gc) = match key {
+            SlotVal::String(k) => (
+                Some(k) == self.mode_name,
+                !value.is_nil() && Some(k) == self.gc_name,
+            ),
+            _ => (false, false),
+        };
         let new_meta_mode = if updating_mode {
             match value {
                 SlotVal::String(s) => {
@@ -2003,13 +2012,8 @@ impl Heap {
             _ => WriteHash::Ready(self.key_hash(key)),
         };
         let hasher = self.hasher;
-        let mut mark_weak_dirty = false;
-        let mut mark_gc_dirty = false;
-        if self.phase == Phase::Marking {
-            mark_weak_dirty = updating_mode || self.weak_mode(t) != WeakMode::Strong;
-            mark_gc_dirty = !value.is_nil()
-                && matches!((key, self.gc_name), (SlotVal::String(k), Some(gc)) if k == gc);
-        }
+        let mark_weak_dirty = self.phase == Phase::Marking
+            && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
         self.barrier(key);
         self.barrier(value);
         let ceiling = self.ceiling();
@@ -2049,8 +2053,11 @@ impl Heap {
         if mark_weak_dirty {
             self.weak_dirty = true;
         }
-        if mark_gc_dirty {
-            self.gc_finalizers_dirty = true;
+        if updating_gc {
+            self.has_any_gc = true;
+            if self.phase == Phase::Marking {
+                self.gc_finalizers_dirty = true;
+            }
         }
         Ok(slot)
     }

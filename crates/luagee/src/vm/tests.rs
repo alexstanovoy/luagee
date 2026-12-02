@@ -2941,3 +2941,76 @@ fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizer
         );
     }
 }
+
+#[test]
+fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_attachment() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+
+    // 1. Allocate 500 live userdata without ever writing `"__gc"` to any table.
+    lua.exec(
+        "alloc_ud",
+        br#"
+        live_proxies = {}
+        local seed = newproxy(true)
+        late_mt = getmetatable(seed)
+        live_proxies[1] = seed
+        for i = 2, 500 do
+            live_proxies[i] = newproxy(seed)
+        end
+        "#,
+    )
+    .expect("alloc_ud");
+    assert!(
+        !lua.vm().heap.has_any_gc,
+        "has_any_gc must stay false until a non-nil __gc field is written"
+    );
+
+    // Complete a metered collection and verify `SeparateFinalizers` was skipped (zero extra fuel).
+    let fuel_without_gc = {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        while vm.heap.phase != Phase::Idle {
+            assert!(
+                !matches!(
+                    vm.gc_atomic_stage,
+                    super::AtomicStage::SeparateFinalizers { .. }
+                ),
+                "SeparateFinalizers must be skipped when has_any_gc is false"
+            );
+            vm.gc_advance(usize::MAX).expect("gc_advance");
+        }
+        100_000 - vm.heap.fuel.left
+    };
+
+    // 2. Late-attach `late_mt.__gc` after those 500 userdata were already created: `has_any_gc`
+    //    flips to true and dropping `live_proxies` finalizes all 500 in reverse creation order.
+    lua.exec(
+        "attach_late",
+        br#"
+        late_count = 0
+        late_mt.__gc = function() late_count = late_count + 1 end
+        "#,
+    )
+    .expect("attach_late");
+    assert!(lua.vm().heap.has_any_gc);
+
+    let fuel_with_gc = {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        vm.gc_complete().expect("gc_complete");
+        100_000 - vm.heap.fuel.left
+    };
+    // Walking 500 live userdata in `SeparateFinalizers` costs 500/4 = 125 collector fuel units.
+    assert!(
+        fuel_with_gc >= fuel_without_gc + 100,
+        "fast path must save SeparateFinalizers walk fuel (without={fuel_without_gc}, with={fuel_with_gc})"
+    );
+
+    lua.exec("drop_all", b"live_proxies = nil; collectgarbage()")
+        .expect("drop_all");
+    let count = lua.exec("check", b"return late_count").expect("check");
+    assert_eq!(count, vec![Value::Number(500.0)]);
+}

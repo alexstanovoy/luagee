@@ -583,7 +583,7 @@ impl Vm {
         if self.gc_atomic_stage == AtomicStage::Mark {
             self.drain_gray_and_reconcile_weak()?;
             self.converge_ephemerons()?;
-            if self.heap.udata_head.is_some() {
+            if self.heap.has_any_gc && self.heap.udata_head.is_some() {
                 self.heap.staged_finalizers.clear();
                 self.gc_atomic_stage = AtomicStage::SeparateFinalizers {
                     cursor: self.heap.udata_head,
@@ -1268,6 +1268,9 @@ impl Vm {
             Phase::Idle,
             "close separation must not run while condemned objects or marking cursors exist"
         );
+        if !self.heap.has_any_gc {
+            return Ok(());
+        }
         let mut cursor = self.heap.udata_head;
         let mut walked = 0usize;
         while let Some(idx) = cursor {
