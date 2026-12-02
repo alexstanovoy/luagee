@@ -131,6 +131,7 @@ pub const LUAGEE_MATH_DETERMINISTIC: c_int = 1;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct luagee_Limits {
+    pub struct_size: u32,
     pub fuel_per_call: u64,
     pub fuel_per_tick: u64,
     pub memory: usize,

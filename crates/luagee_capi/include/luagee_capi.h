@@ -1,5 +1,17 @@
 /*
- * luagee_capi.h — luagee-specific sandbox, fuel, memory, and determinism controls for C/C++/C#/Go hosts.
+ * luagee_capi.h -- luagee-specific sandbox, fuel, memory, and determinism controls for C/C++/C#/Go hosts.
+ *
+ * ABI versioning contract:
+ *   `luagee_Limits.struct_size` MUST be set to `(uint32_t)sizeof(luagee_Limits)` (automatically
+ *   initialized by `luagee_default_limits`) before passing a `luagee_Limits *` to
+ *   `luagee_newstate_with_limits`, `luagee_set_limits`, or `luagee_get_limits`. Calls with a
+ *   mismatched `struct_size` are rejected cleanly (returning NULL or non-zero).
+ *
+ * Error propagation & sandbox notes:
+ *   Error-raising Lua C-API functions (`lua_error`, `luaL_error`, etc.) unwind via the platform
+ *   `extern "C-unwind"` ABI rather than C `longjmp`; see `lua.h` for details. Bytecode emission/loading
+ *   (`lua_dump`, `\x1bLua` chunks), debug hooks (`lua_sethook`), and host OS/IO libraries (`luaopen_io`,
+ *   `luaopen_os`) are intentionally omitted in favor of the deterministic sandbox controls below.
  */
 
 #ifndef luagee_capi_h
@@ -18,6 +30,7 @@ extern "C" {
 #define LUAGEE_MATH_DETERMINISTIC 1
 
 typedef struct luagee_Limits {
+    uint32_t struct_size; /* Must equal sizeof(luagee_Limits); set by luagee_default_limits(). */
     uint64_t fuel_per_call;
     uint64_t fuel_per_tick;
     size_t   memory;
@@ -38,17 +51,22 @@ typedef struct luagee_Keys {
     uint64_t random_seed;
 } luagee_Keys;
 
-/* Fill `out` with luagee_capi defaults (Limits::DEFAULT with LUAGEE_MATH_DETERMINISTIC). */
+/* Fill `out` with luagee_capi defaults (setting `out->struct_size = sizeof(luagee_Limits)`,
+ * Limits::DEFAULT, and LUAGEE_MATH_DETERMINISTIC). */
 LUA_API void       luagee_default_limits(luagee_Limits *out);
 
 /* Create a new Lua state with explicit limits (NULL -> defaults) and keys (NULL -> deterministic defaults).
- * Returns NULL if limits are invalid or state creation fails. */
+ * When `limits` is non-NULL, `limits->struct_size` must equal `sizeof(luagee_Limits)`.
+ * Returns NULL if limits are invalid, `struct_size` mismatches, or state creation fails. */
 LUA_API lua_State *luagee_newstate_with_limits(const luagee_Limits *limits, const luagee_Keys *keys);
 
-/* Update limits on an existing state. Returns 0 on success, non-zero if L/limits is NULL or limits are invalid. */
+/* Update limits on an existing state. `limits->struct_size` must equal `sizeof(luagee_Limits)`.
+ * Returns 0 on success, non-zero if L/limits is NULL, `struct_size` mismatches, or limits are invalid. */
 LUA_API int        luagee_set_limits(lua_State *L, const luagee_Limits *limits);
 
-/* Copy current limits into `out`. Returns 0 on success, non-zero if L or out is NULL. */
+/* Copy current limits into `out`. Caller must initialize `out->struct_size = sizeof(luagee_Limits)`
+ * (e.g. via `luagee_default_limits(out)`). Returns 0 on success, non-zero if L/out is NULL or
+ * `out->struct_size` mismatches. */
 LUA_API int        luagee_get_limits(lua_State *L, luagee_Limits *out);
 
 /* Update table/string SipHash keys and math.random seed. Returns 0 on success, non-zero if L or keys is NULL. */

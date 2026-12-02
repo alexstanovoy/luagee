@@ -20,10 +20,10 @@ cargo build --release -p luagee_capi
 Headers live in `crates/luagee_capi/include/`:
 
 - `luaconf.h` — Lua 5.1 ABI types (`double`, `ptrdiff_t`, `LUA_IDSIZE 60`, `LUAL_BUFFERSIZE 8192`)
-- `lua.h` — Core Lua 5.1 C-API (`LUA_VERSION_NUM 501`) + standard macros + inline `lua_pushfstring` / `lua_pushvfstring`
-- `lauxlib.h` — Auxiliary library (`luaL_*`, `luaL_Buffer`, standard macros, inline `luaL_error`)
+- `lua.h` — Core Lua 5.1 C-API (`LUA_VERSION_NUM 501`, strict C89 compatible) + standard macros + exported `lua_pushfstring` / `lua_pushvfstring`
+- `lauxlib.h` — Auxiliary library (`luaL_*`, `luaL_Buffer`, standard macros, exported `luaL_error`, strict C89 compatible)
 - `lualib.h` — Sandboxed standard library openers (`luaL_openlibs`, `luaopen_*`)
-- `luagee_capi.h` — `luagee`-specific sandbox limits, keys, fuel, and memory controls
+- `luagee_capi.h` — `luagee`-specific sandbox limits (`struct_size`-versioned `luagee_Limits`), keys, fuel, and memory controls
 
 ### Dynamic linking (`libluagee_capi.so`)
 
@@ -91,10 +91,10 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 
 | Symbol | Purpose |
 |---|---|
-| `luagee_default_limits(out)` | Populates `luagee_Limits` with `Limits::DEFAULT` and `LUAGEE_MATH_DETERMINISTIC`. |
-| `luagee_newstate_with_limits(limits, keys)` | Creates a new `lua_State` with explicit limits and SipHash / PRNG keys (`NULL` selects defaults). |
-| `luagee_set_limits(L, limits)` | Validates and updates fuel, memory, depth, source, and `math_mode` limits on a live state. |
-| `luagee_get_limits(L, out)` | Reads the current limits into `out`. |
+| `luagee_default_limits(out)` | Populates `luagee_Limits` (`struct_size = sizeof(luagee_Limits)`) with `Limits::DEFAULT` and `LUAGEE_MATH_DETERMINISTIC`. |
+| `luagee_newstate_with_limits(limits, keys)` | Creates a new `lua_State` with explicit `struct_size`-validated limits and SipHash / PRNG keys (`NULL` selects defaults). |
+| `luagee_set_limits(L, limits)` | Validates `struct_size` and updates fuel, memory, depth, source, and `math_mode` limits on a live state. |
+| `luagee_get_limits(L, out)` | Validates `out->struct_size` and reads the current limits into `out`. |
 | `luagee_set_keys(L, keys)` | Updates `math.random` seed and re-keys SipHash in place across all live strings and tables. |
 | `luagee_memory_used(L)` | Returns interpreter-accounted heap memory in bytes. |
 | `luagee_fuel_used(L)` | Returns fuel units spent in the current tick (including in-progress callbacks). |
@@ -109,11 +109,11 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 | **Lifecycle** | `lua_newstate`, `luaL_newstate`, `lua_close`, `lua_newthread`, `lua_atpanic`, `lua_getallocf`, `lua_setallocf`, `lua_open` |
 | **Stack** | `lua_gettop`, `lua_settop`, `lua_pushvalue`, `lua_remove`, `lua_insert`, `lua_replace`, `lua_checkstack`, `lua_xmove`, `lua_pop` |
 | **Access & Predicates** | `lua_type`, `lua_typename`, `lua_isnumber`, `lua_isstring`, `lua_iscfunction`, `lua_isuserdata`, `lua_isfunction`, `lua_istable`, `lua_islightuserdata`, `lua_isnil`, `lua_isboolean`, `lua_isthread`, `lua_isnone`, `lua_isnoneornil`, `lua_equal`, `lua_rawequal`, `lua_lessthan`, `lua_tonumber`, `lua_tointeger`, `lua_toboolean`, `lua_tolstring`, `lua_tostring`, `lua_objlen`, `lua_strlen`, `lua_tocfunction`, `lua_touserdata`, `lua_tothread`, `lua_topointer` |
-| **Push** | `lua_pushnil`, `lua_pushnumber`, `lua_pushinteger`, `lua_pushlstring`, `lua_pushstring`, `lua_pushliteral`, `lua_pushcclosure`, `lua_pushcfunction`, `lua_pushboolean`, `lua_pushlightuserdata`, `lua_pushthread`, `lua_pushfstring` / `lua_pushvfstring` (`luagee_pushfstring_str`) |
+| **Push** | `lua_pushnil`, `lua_pushnumber`, `lua_pushinteger`, `lua_pushlstring`, `lua_pushstring`, `lua_pushliteral`, `lua_pushcclosure`, `lua_pushcfunction`, `lua_pushboolean`, `lua_pushlightuserdata`, `lua_pushthread`, `lua_pushfstring`, `lua_pushvfstring` |
 | **Tables, Userdata, Metatables & Env** | `lua_gettable`, `lua_getfield`, `lua_getglobal`, `lua_rawget`, `lua_rawgeti`, `lua_createtable`, `lua_newtable`, `lua_newuserdata`, `lua_getmetatable`, `lua_getfenv`, `lua_settable`, `lua_setfield`, `lua_setglobal`, `lua_rawset`, `lua_rawseti`, `lua_setmetatable`, `lua_setfenv`, `lua_next`, `lua_concat`, `lua_register`, `lua_getregistry` |
 | **Load, Call, Coroutines, GC, Errors** | `lua_load`, `lua_call`, `lua_pcall`, `lua_cpcall`, `lua_yield`, `lua_resume`, `lua_status`, `lua_gc`, `lua_getgccount`, `lua_error` |
 | **Debug & Upvalues** | `lua_getstack`, `lua_getinfo`, `lua_getupvalue`, `lua_setupvalue`, `lua_upvalueindex(i)` |
-| **Auxlib (`lauxlib.h`)** | `luaL_loadbuffer`, `luaL_loadstring`, `luaL_loadfile`, `luaL_dostring`, `luaL_dofile`, `luaL_ref`, `luaL_unref`, `luaL_newmetatable`, `luaL_getmetatable`, `luaL_checkudata`, `luaL_checklstring`, `luaL_checkstring`, `luaL_optlstring`, `luaL_optstring`, `luaL_checknumber`, `luaL_optnumber`, `luaL_checkinteger`, `luaL_optinteger`, `luaL_checkint`, `luaL_optint`, `luaL_checklong`, `luaL_optlong`, `luaL_checkstack`, `luaL_checktype`, `luaL_checkany`, `luaL_checkoption`, `luaL_argcheck`, `luaL_argerror`, `luaL_typerror`, `luaL_typename`, `luaL_where`, `luaL_error` (`luagee_laux_error_str`), `luaL_register`, `luaL_openlib`, `luaL_findtable`, `luaL_getmetafield`, `luaL_callmeta`, `luaL_gsub`, `luaL_opt`, `luaL_buffinit`, `luaL_prepbuffer`, `luaL_addlstring`, `luaL_addstring`, `luaL_addchar`, `luaL_addvalue`, `luaL_addsize`, `luaL_pushresult` |
+| **Auxlib (`lauxlib.h`)** | `luaL_loadbuffer`, `luaL_loadstring`, `luaL_loadfile`, `luaL_dostring`, `luaL_dofile`, `luaL_ref`, `luaL_unref`, `luaL_newmetatable`, `luaL_getmetatable`, `luaL_checkudata`, `luaL_checklstring`, `luaL_checkstring`, `luaL_optlstring`, `luaL_optstring`, `luaL_checknumber`, `luaL_optnumber`, `luaL_checkinteger`, `luaL_optinteger`, `luaL_checkint`, `luaL_optint`, `luaL_checklong`, `luaL_optlong`, `luaL_checkstack`, `luaL_checktype`, `luaL_checkany`, `luaL_checkoption`, `luaL_argcheck`, `luaL_argerror`, `luaL_typerror`, `luaL_typename`, `luaL_where`, `luaL_error`, `luaL_register`, `luaL_openlib`, `luaL_findtable`, `luaL_getmetafield`, `luaL_callmeta`, `luaL_gsub`, `luaL_opt`, `luaL_buffinit`, `luaL_prepbuffer`, `luaL_addlstring`, `luaL_addstring`, `luaL_addchar`, `luaL_addvalue`, `luaL_addsize`, `luaL_pushresult` |
 | **Sandboxed Stdlib (`lualib.h`)** | `luaL_openlibs`, `luaopen_base`, `luaopen_table`, `luaopen_string`, `luaopen_math`, `luaopen_debug`, `luaopen_package`, `luaopen_bit`, `luaopen_utf8` |
 
 ### Notable Sandbox & Dialect Notes

@@ -535,11 +535,251 @@ static void test_varargs_formatting_abi(void) {
     lua_close(L);
 }
 
+static int c_close_in_cpcall(lua_State *L) {
+    lua_close(L);
+    lua_pushinteger(L, 42);
+    return 0;
+}
+
+static const char *c_close_in_reader(lua_State *L, void *ud, size_t *sz) {
+    int *done = (int *)ud;
+    if (*done) {
+        *sz = 0;
+        return NULL;
+    }
+    *done = 1;
+    lua_close(L);
+    *sz = 8;
+    return "return 1";
+}
+
+static int c_noop_fn(lua_State *L) {
+    (void)L;
+    return 0;
+}
+
+static int c_cpcall_rec(lua_State *L) {
+    int *depth = (int *)lua_touserdata(L, 1);
+    (*depth)++;
+    if (*depth < 10000) {
+        int st = lua_cpcall(L, c_cpcall_rec, depth);
+        if (st != LUA_OK) {
+            return lua_error(L);
+        }
+    }
+    return 0;
+}
+
+static int c_yield_in_cpcall_inner(lua_State *L) {
+    lua_pushstring(L, "payload");
+    return lua_yield(L, 1);
+}
+
+static int c_run_cpcall_yield(lua_State *L) {
+    int st = lua_cpcall(L, c_yield_in_cpcall_inner, NULL);
+    lua_pushinteger(L, st);
+    return lua_gettop(L);
+}
+
+static int c_checkstring_settop(lua_State *L) {
+    const char *s = luaL_checkstring(L, 1);
+    lua_settop(L, 0);
+    lua_pushinteger(L, (lua_Integer)strlen(s));
+    return 1;
+}
+
+static int c_co_prune_body(lua_State *L) {
+    int i;
+    for (i = 0; i < 300; i++) {
+        (void)lua_newthread(L);
+        lua_pop(L, 1);
+    }
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    for (i = 0; i < 300; i++) {
+        (void)lua_newthread(L);
+        lua_pop(L, 1);
+    }
+    lua_pushstring(L, "co ok");
+    return 1;
+}
+
+static int c_openlib_huge_nup(lua_State *L) {
+    static const luaL_Reg regs[] = {
+        { "pwned_global", c_noop_fn },
+        { NULL, NULL }
+    };
+    lua_newtable(L);
+    luaL_openlib(L, NULL, regs, 10000);
+    return 0;
+}
+
+static int c_err_boom(lua_State *L) {
+    lua_pushstring(L, "boom");
+    return lua_error(L);
+}
+
+static void test_phase2_capi_regressions(void) {
+    lua_State *L = luaL_newstate();
+    assert(L != NULL);
+    luaL_openlibs(L);
+
+    /* P0-3: reentrant lua_close inside lua_cpcall and lua_load reader must not UAF */
+    assert(lua_cpcall(L, c_close_in_cpcall, NULL) == LUA_OK);
+    {
+        int done = 0;
+        assert(lua_load(L, c_close_in_reader, &done, "=r") == LUA_OK);
+        assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        assert(lua_tointeger(L, -1) == 1);
+        lua_settop(L, 0);
+    }
+
+    /* P0-5: bounded nresults and native C-call depth + P1-12 yield in cpcall */
+    lua_pushcfunction(L, c_noop_fn);
+    assert(lua_pcall(L, 0, 500000, 0) == LUA_ERRMEM);
+    assert(lua_gettop(L) == 1);
+    lua_settop(L, 0);
+
+    {
+        int depth = 0;
+        assert(lua_cpcall(L, c_cpcall_rec, &depth) == LUA_ERRRUN);
+        assert(depth <= 200);
+        assert(strstr(lua_tostring(L, -1), "C stack overflow") != NULL);
+        lua_settop(L, 0);
+    }
+
+    lua_register(L, "run_cpcall_yield", c_run_cpcall_yield);
+    assert(luaL_dostring(L,
+        "local co = coroutine.create(function() return run_cpcall_yield() end)\n"
+        "local ok, err, st = coroutine.resume(co)\n"
+        "assert(ok == true and st == 2)\n"
+        "assert(tostring(err):find('attempt to yield across metamethod/C-call boundary', 1, true))\n"
+        "assert(coroutine.status(co) == 'dead')\n"
+    ) == LUA_OK);
+
+    /* P0-6 + ASan: tolstring lifetime across pop/settop/remove, findtable copy, active thread prune */
+    assert(luaL_dostring(L, "cfg = { name = string.rep('x', 40) .. 'END' }") == LUA_OK);
+    lua_getglobal(L, "cfg");
+    lua_getfield(L, -1, "name");
+    {
+        const char *s = lua_tostring(L, -1);
+        lua_pop(L, 2);
+        assert(strlen(s) == 43);
+        assert(strcmp(s + 40, "END") == 0);
+    }
+
+    lua_register(L, "checkstring_settop", c_checkstring_settop);
+    assert(luaL_dostring(L,
+        "local s = string.rep('y', 64); assert(checkstring_settop(s) == 64)"
+    ) == LUA_OK);
+
+    lua_pushstring(L, "below");
+    lua_pushstring(L, "keepme-0123456789");
+    {
+        const char *keep = lua_tostring(L, -1);
+        lua_remove(L, 1);
+        lua_insert(L, 1);
+        lua_settop(L, 1000);
+        lua_settop(L, 1);
+        assert(strcmp(keep, "keepme-0123456789") == 0);
+        lua_settop(L, 0);
+    }
+
+    lua_pushstring(L, "csmoke.nested.mod");
+    assert(luaL_findtable(L, LUA_GLOBALSINDEX, lua_tostring(L, -1), 0) == NULL);
+    lua_settop(L, 0);
+
+    {
+        lua_State *co = lua_newthread(L);
+        lua_pop(L, 1);
+        lua_pushcfunction(co, c_co_prune_body);
+        assert(lua_resume(co, 0) == LUA_OK);
+        assert(strcmp(lua_tostring(co, -1), "co ok") == 0);
+    }
+
+    /* P1-12: openlib nup cap, abs_index bounds, registry._LOADED == package.loaded, pcall nil errfunc */
+    assert(lua_cpcall(L, c_openlib_huge_nup, NULL) == LUA_ERRRUN);
+    assert(strstr(lua_tostring(L, -1), "too many upvalues") != NULL);
+    lua_getglobal(L, "pwned_global");
+    assert(lua_isnil(L, -1));
+    lua_settop(L, 0);
+
+    lua_newtable(L);
+    lua_pushstring(L, "secret_val");
+    assert(luaL_ref(L, -5) == LUA_NOREF);
+    lua_rawgeti(L, 1, 1);
+    assert(lua_isnil(L, -1));
+    lua_settop(L, 0);
+
+    {
+        static const luaL_Reg myregs[] = { { "ping", c_noop_fn }, { NULL, NULL } };
+        luaL_register(L, "csmoke_mod", myregs);
+        lua_pop(L, 1);
+        assert(luaL_dostring(L,
+            "local m = require('csmoke_mod')\n"
+            "assert(m == csmoke_mod and package.loaded.csmoke_mod == csmoke_mod)\n"
+        ) == LUA_OK);
+        lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
+        lua_getglobal(L, "package");
+        lua_getfield(L, -1, "loaded");
+        assert(lua_rawequal(L, -1, -3) == 1);
+        lua_settop(L, 0);
+    }
+
+    lua_pushnil(L);
+    lua_pushcfunction(L, c_err_boom);
+    assert(lua_pcall(L, 0, 0, 1) == LUA_ERRERR);
+    assert(strcmp(lua_tostring(L, -1), "error in error handling") == 0);
+    lua_settop(L, 0);
+
+    lua_pushnumber(L, 3.0);
+    lua_pushcfunction(L, c_err_boom);
+    assert(lua_pcall(L, 0, 0, 1) == LUA_ERRERR);
+    assert(strcmp(lua_tostring(L, -1), "error in error handling") == 0);
+    lua_settop(L, 0);
+
+    /* P2: pushcclosure(NULL, 2) stack balance + luagee_Limits.struct_size ABI check */
+    lua_pushinteger(L, 11);
+    lua_pushinteger(L, 22);
+    lua_pushcclosure(L, NULL, 2);
+    assert(lua_gettop(L) == 1);
+    assert(lua_isnil(L, -1));
+    lua_settop(L, 0);
+
+    {
+        luagee_Limits bad;
+        memset(&bad, 0, sizeof(bad));
+        assert(luagee_get_limits(L, &bad) != 0);
+        assert(luagee_set_limits(L, &bad) != 0);
+        assert(luagee_newstate_with_limits(&bad, NULL) == NULL);
+
+        luagee_default_limits(&bad);
+        assert(bad.struct_size == (uint32_t)sizeof(luagee_Limits));
+        assert(luagee_get_limits(L, &bad) == 0);
+        assert(luagee_set_limits(L, &bad) == 0);
+
+        bad.struct_size -= 4u;
+        assert(luagee_get_limits(L, &bad) != 0);
+        assert(luagee_set_limits(L, &bad) != 0);
+        assert(luagee_newstate_with_limits(&bad, NULL) == NULL);
+    }
+
+    /* Header masks & lua_Hook typedef compile check */
+    {
+        int masks = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
+        lua_Hook hook = NULL;
+        assert(masks == 15);
+        assert(hook == NULL);
+    }
+
+    lua_close(L);
+}
+
 int main(void) {
     test_core_c_integration();
     test_limits_and_determinism();
     test_userdata_gc_and_lua_close();
     test_varargs_formatting_abi();
+    test_phase2_capi_regressions();
     printf("c_smoke: ALL TESTS PASSED\n");
     return 0;
 }

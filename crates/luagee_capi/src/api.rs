@@ -615,6 +615,33 @@ pub unsafe extern "C" fn lua_tothread(L: *mut lua_State, idx: c_int) -> *mut lua
     shared.thread_state_ptr(target_tid)
 }
 
+/// Compresses a 64-bit `Vm::value_identity` (`(tag << 60) ^ ((gen << 32) | index)`) into a
+/// non-zero 32-bit pointer token preserving the kind tag in the top 3 bits (`1..=5`), the
+/// 29-bit arena slot index, and mixing generation bits so even index `0` (`_G`) is non-NULL
+/// and tables/functions never collide on 32-bit targets.
+#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
+#[inline]
+const fn identity_to_u32(id: u64) -> u32 {
+    let tag = ((id >> 60) & 0x7) as u32;
+    let generation = ((id >> 32) & 0x0fff_ffff) as u32;
+    let index = (id & 0x1fff_ffff) as u32;
+    let payload = index ^ (generation.wrapping_sub(1).wrapping_mul(0x0100_0193) & 0x1fff_ffff);
+    let out = (tag << 29) | payload;
+    if out == 0 { 1 } else { out }
+}
+
+#[inline]
+fn identity_to_ptr(id: u64) -> *const c_void {
+    #[cfg(target_pointer_width = "64")]
+    {
+        (id as usize) as *const c_void
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        (identity_to_u32(id) as usize) as *const c_void
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_topointer(L: *mut lua_State, idx: c_int) -> *const c_void {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
@@ -636,7 +663,7 @@ pub unsafe extern "C" fn lua_topointer(L: *mut lua_State, idx: c_int) -> *const 
             .cast_const(),
         Value::Table(_) | Value::Function(_) => shared
             .with_vm_ref(|vm| vm.value_identity(val))
-            .map_or(core::ptr::null(), |id| (id as usize) as *const c_void),
+            .map_or(core::ptr::null(), identity_to_ptr),
         _ => core::ptr::null(),
     }
 }
@@ -740,6 +767,8 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
     };
     let Some(c_fn) = func else {
         let tid = thread_id_of(st, shared);
+        let nup = n.max(0) as usize;
+        let _ = shared.pop_n_values(tid, nup);
         let _ = shared.push_value(tid, Value::Nil);
         return;
     };
@@ -2240,5 +2269,34 @@ pub unsafe extern "C-unwind" fn lua_setupvalue(
         c"".as_ptr()
     } else {
         shared.cache_frame_cstr(tid, name.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::identity_to_u32;
+
+    #[test]
+    fn identity_to_u32_is_nonzero_and_distinct_for_globals_tables_and_functions() {
+        // `_G` has tag=2 (Table), gen=1, index=0 -> 0x2000_0001_0000_0000 (low 32 bits are 0!).
+        let globals_id = (2u64 << 60) ^ (1u64 << 32);
+        let table1_id = (2u64 << 60) ^ ((1u64 << 32) | 1);
+        let table0_gen2_id = (2u64 << 60) ^ (2u64 << 32);
+        let func0_id = (3u64 << 60) ^ (1u64 << 32);
+        let func1_id = (3u64 << 60) ^ ((1u64 << 32) | 1);
+
+        let g = identity_to_u32(globals_id);
+        let t1 = identity_to_u32(table1_id);
+        let t0g2 = identity_to_u32(table0_gen2_id);
+        let f0 = identity_to_u32(func0_id);
+        let f1 = identity_to_u32(func1_id);
+
+        assert_ne!(g, 0, "_G must never truncate to NULL on 32-bit targets");
+        assert_ne!(g, t1);
+        assert_ne!(g, t0g2);
+        assert_ne!(g, f0);
+        assert_ne!(f0, 0);
+        assert_ne!(f0, f1);
+        assert_ne!(identity_to_u32(0), 0);
     }
 }

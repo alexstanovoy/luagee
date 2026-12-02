@@ -1052,7 +1052,9 @@ fn limits_roundtrip_and_inflight_fuel_tracking() {
         luaL_openlibs(L);
 
         let mut lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut lim);
         assert_eq!(luagee_get_limits(L, &mut lim), 0);
+        assert_eq!(lim.struct_size, core::mem::size_of::<luagee_Limits>() as u32);
         assert_eq!(lim.math_mode, LUAGEE_MATH_DETERMINISTIC);
 
         // Invalid memory limit (< 64 KiB) must be rejected cleanly.
@@ -1089,6 +1091,7 @@ fn limits_roundtrip_and_inflight_fuel_tracking() {
             "the new tick must discard the finished call's larger fuel budget"
         );
         let mut readback: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut readback);
         assert_eq!(luagee_get_limits(L, &mut readback), 0);
         assert_eq!(readback.math_mode, LUAGEE_MATH_NATIVE);
         assert_eq!(dostring(L, c"return math.sin(1.0)"), LUA_OK);
@@ -2523,6 +2526,63 @@ fn p1_conformance_openlib_abs_index_loaded_limit_msgs_and_pcall_errfunc() {
             let Lt = luagee_newstate_with_limits(&lim_tiny, ptr::null());
             assert!(!Lt.is_null());
             let _gt = StateGuard(Lt);
+        }
+    }
+}
+
+#[test]
+fn p2_pushcclosure_null_topointer_and_limits_struct_size_abi() {
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. `lua_pushcclosure(L, NULL, n)` pops the `n` upvalues cleanly and pushes `nil`.
+        lua_pushinteger(L, 11);
+        lua_pushinteger(L, 22);
+        lua_pushcclosure(L, None, 2);
+        assert_eq!(lua_gettop(L), 1);
+        assert_eq!(lua_type(L, -1), LUA_TNIL);
+        lua_settop(L, 0);
+
+        // 2. `lua_topointer` on `_G`, fresh table, and C function are non-NULL and pairwise distinct.
+        lua_pushvalue(L, LUA_GLOBALSINDEX);
+        let p_g = lua_topointer(L, -1);
+        lua_createtable(L, 0, 0);
+        let p_t = lua_topointer(L, -1);
+        unsafe extern "C-unwind" fn id_fn(_L: *mut lua_State) -> c_int {
+            0
+        }
+        lua_pushcclosure(L, Some(id_fn), 0);
+        let p_f = lua_topointer(L, -1);
+        assert!(!p_g.is_null());
+        assert!(!p_t.is_null());
+        assert!(!p_f.is_null());
+        assert_ne!(p_g, p_t);
+        assert_ne!(p_g, p_f);
+        assert_ne!(p_t, p_f);
+        lua_settop(L, 0);
+
+        // 3. `luagee_Limits.struct_size` ABI validation on default, newstate, set_limits, and get_limits.
+        let expected_size = core::mem::size_of::<luagee_Limits>() as u32;
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        assert_ne!(luagee_get_limits(L, &mut lim), 0);
+        assert_ne!(luagee_set_limits(L, &lim), 0);
+        assert!(luagee_newstate_with_limits(&lim, ptr::null()).is_null());
+
+        luagee_default_limits(&mut lim);
+        assert_eq!(lim.struct_size, expected_size);
+        assert_eq!(luagee_get_limits(L, &mut lim), 0);
+        assert_eq!(luagee_set_limits(L, &lim), 0);
+
+        // Truncated or oversized `struct_size` must be rejected by all three entry points.
+        for bad_sz in [0u32, expected_size - 4, expected_size + 8] {
+            let mut bad = lim;
+            bad.struct_size = bad_sz;
+            assert_ne!(luagee_get_limits(L, &mut bad), 0);
+            assert_ne!(luagee_set_limits(L, &bad), 0);
+            assert!(luagee_newstate_with_limits(&bad, ptr::null()).is_null());
         }
     }
 }

@@ -8,8 +8,11 @@ use crate::api::lua_State;
 use crate::state::{DEFAULT_KEYS, create_state, default_limits, state_ref};
 use crate::types::{LUAGEE_MATH_DETERMINISTIC, LUAGEE_MATH_NATIVE, luagee_Keys, luagee_Limits};
 
+const LIMITS_STRUCT_SIZE: u32 = core::mem::size_of::<luagee_Limits>() as u32;
+
 fn limits_to_c(limits: Limits) -> luagee_Limits {
     luagee_Limits {
+        struct_size: LIMITS_STRUCT_SIZE,
         fuel_per_call: limits.fuel_per_call,
         fuel_per_tick: limits.fuel_per_tick,
         memory: limits.memory,
@@ -29,6 +32,9 @@ fn limits_to_c(limits: Limits) -> luagee_Limits {
 }
 
 fn limits_from_c(c: &luagee_Limits) -> Option<Limits> {
+    if c.struct_size != LIMITS_STRUCT_SIZE {
+        return None;
+    }
     let math_mode = match c.math_mode {
         LUAGEE_MATH_NATIVE => MathMode::Native,
         LUAGEE_MATH_DETERMINISTIC => MathMode::Deterministic,
@@ -122,12 +128,15 @@ pub unsafe extern "C" fn luagee_get_limits(L: *mut lua_State, out: *mut luagee_L
     if out.is_null() {
         return -1;
     }
-    // SAFETY: Caller passes valid `L` and writable `out`.
+    // SAFETY: Caller passes valid `L` and initialized `out` with `out->struct_size == sizeof(luagee_Limits)`.
+    if unsafe { (*out).struct_size } != LIMITS_STRUCT_SIZE {
+        return -1;
+    }
     let Some((_, shared)) = (unsafe { state_ref(L) }) else {
         return -1;
     };
     let lim = shared.with_vm_ref(Vm::limits);
-    // SAFETY: Checked `out` is non-null.
+    // SAFETY: Checked `out` is non-null and matches `LIMITS_STRUCT_SIZE`.
     unsafe { *out = limits_to_c(lim) };
     0
 }

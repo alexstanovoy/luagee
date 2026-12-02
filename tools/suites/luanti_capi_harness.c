@@ -299,6 +299,7 @@ static lua_State *create_luanti_state(LuantiHost *h, capi_run_mode mode) {
 #ifdef HARNESS_LUAGEE
     /* serialize_spec's fuzzing loop invokes loadstring() > 1,100 times via core.deserialize(). */
     luagee_Limits lim;
+    luagee_default_limits(&lim);
     CAPI_CHECK(luagee_get_limits(L, &lim) == 0);
     lim.module_count = 8192u;
     CAPI_CHECK(luagee_set_limits(L, &lim) == 0);
