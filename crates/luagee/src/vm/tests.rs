@@ -1339,8 +1339,7 @@ fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
     lua.set_env(dead_fn, dead_fn_env).expect("set dead fn env");
 
     // 4. Condemned cell.
-    let dead_cell_local = lua.vm().heap.new_cell(SlotVal::Number(42.0)).expect("cell");
-    let dead_cell = lua.vm().to_value(SlotVal::Cell(dead_cell_local));
+    let dead_cell = lua.vm().heap.new_cell(SlotVal::Number(42.0)).expect("cell");
 
     // 5. Condemned userdata with dedicated metatable.
     let dead_ud_meta = lua.vm().new_table().expect("dead ud meta");
@@ -1421,9 +1420,13 @@ fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
 
     // Phase 4: SweepArena::Cells.
     sweep_until_arena(&mut lua, super::SweepArena::Cells);
+    let vm = lua.vm_ref();
     assert!(
-        lua.vm().validate(dead_cell).is_err(),
-        "validate must reject condemned cell"
+        vm.heap
+            .cells
+            .try_get(dead_cell.with_owner(vm.owner), vm.heap.phase)
+            .is_none(),
+        "the cell arena must reject a condemned handle"
     );
 
     // Phase 5: SweepArena::Userdata (metatable already freed!).
