@@ -222,10 +222,7 @@ fn string_literal_length_limit_accepts_exact_bound_and_rejects_one_more() {
 
     for (name, script) in [
         ("short_over", &b"return \"0123456789abcdefg\""[..]),
-        (
-            "short_unicode_over",
-            &b"return \"0123456789abcde\\u{10000}\""[..],
-        ),
+        ("unicode_over", &b"return \"0123456789abcde\\u{10000}\""[..]),
         ("long_over", &b"return [[0123456789abcdefg]]"[..]),
     ] {
         let err = lua.exec(name, script).expect_err(name);
