@@ -244,6 +244,12 @@ pub(crate) enum Op {
         a: u8,
         offset: i32,
     },
+    /// Generic `for` iterator call: invokes `R[a](R[a + 1], R[a + 2])` into `R[a + 3..a + 3 + results]`,
+    /// specializing builtin `next` and `ipairs` without stack copies or native call framing.
+    ForEachCall {
+        a: u8,
+        results: u8,
+    },
     /// The generic `for`'s test after its call: if `R[a + 3]` is not nil, `R[a + 2] = R[a + 3]` and jump.
     ForEachLoop {
         a: u8,

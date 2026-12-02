@@ -44,10 +44,16 @@ fn register_base_functions(vm: &mut Vm, globals: LocalHandle) -> Result<(), LuaE
         vm.register_resumable(globals, name, builtin)?;
     }
     let next_fn = vm.native("next", next, Vec::new())?;
+    if let SlotVal::Function(id) = next_fn {
+        vm.next_fn = Some(id);
+    }
     vm.set_field(globals, "next", next_fn)?;
     let pairs_fn = vm.native("pairs", pairs, vec![next_fn])?;
     vm.set_field(globals, "pairs", pairs_fn)?;
     let step = vm.native("ipairs_aux", ipairs_step, Vec::new())?;
+    if let SlotVal::Function(id) = step {
+        vm.ipairs_fn = Some(id);
+    }
     let ipairs = vm.native("ipairs", ipairs, vec![step])?;
     vm.set_field(globals, "ipairs", ipairs)?;
     vm.set_field(globals, "_G", SlotVal::Table(globals))?;

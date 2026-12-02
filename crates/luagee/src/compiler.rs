@@ -1044,22 +1044,9 @@ impl Compiler<'_> {
         self.f().line = call_line;
         let f = self.alloc(3)?;
         self.set_free(u32::from(f));
-        self.emit(Op::Move {
-            a: base + 3,
-            b: base,
-        });
-        self.emit(Op::Move {
-            a: base + 4,
-            b: base + 1,
-        });
-        self.emit(Op::Move {
-            a: base + 5,
-            b: base + 2,
-        });
-        self.emit(Op::Call {
-            func: base + 3,
-            args: 3,
-            results: names.len() as u8 + 1,
+        self.emit(Op::ForEachCall {
+            a: base,
+            results: names.len() as u8,
         });
         let back = self.emit(Op::ForEachLoop { a: base, offset: 0 });
         self.patch(back, body_start);

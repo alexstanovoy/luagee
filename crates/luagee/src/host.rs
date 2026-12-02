@@ -1016,7 +1016,7 @@ impl Vm {
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default();
                 self.heap.set_lua_upvalue(local, index, slot);
-                self.uv_cache_dirty = true;
+                self.frame_cache_dirty = true;
                 Ok(Some(name))
             }
             Function::Native { .. } => {

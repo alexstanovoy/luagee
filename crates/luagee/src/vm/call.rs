@@ -226,6 +226,88 @@ impl Vm {
         self.error(format!("attempt to call a {} value", value.type_name()))
     }
 
+    /// Fast path for calling a stdlib `NativeFn::Builtin` directly from `Op::Call`, skipping
+    /// double arena lookup, host `Arc` caching, host-only validation, and redundant stack resizing.
+    /// Returns `Ok(true)` when the builtin yielded (e.g. `coroutine.yield`).
+    #[inline(never)]
+    pub(super) fn call_builtin_op(
+        &mut self,
+        f: fn(&mut Vm, Args) -> Result<usize, LuaError>,
+        slot: usize,
+        count: usize,
+        want: i32,
+        site: CallSite,
+    ) -> Result<bool, LuaError> {
+        let serial = self
+            .next_serial
+            .checked_add(1)
+            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
+        self.next_serial = serial;
+        let previous_native_depth = self.native_depth;
+        self.enter_native()?;
+        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
+        let caller = std::mem::replace(&mut self.call_site, site);
+        self.stack.truncate(slot + 1 + count);
+        let args = Args {
+            owner: self.owner,
+            serial,
+            base: slot + 1,
+            count,
+        };
+        let result = self.unwind_scope(|vm| f(vm, args));
+        self.native_depth = previous_native_depth;
+        self.call_site = caller;
+        self.active_serial = previous_serial;
+        let produced = match result {
+            Ok(results) => results,
+            Err(error) => {
+                self.yielding = false;
+                return Err(error);
+            }
+        };
+        let start = self.stack.len() - produced;
+        if self.yielding {
+            self.stack.copy_within(start.., slot);
+            self.stack.truncate(slot + produced);
+            self.top = slot + produced;
+            return Ok(true);
+        }
+        if produced >= VALUES_PER_FUEL {
+            self.charge_fuel((produced / VALUES_PER_FUEL) as u64)?;
+        }
+        let kept = if want < 0 {
+            produced
+        } else {
+            produced.min(want as usize)
+        };
+        if kept == 1 {
+            self.stack[slot] = self.stack[start];
+        } else if kept > 1 {
+            self.stack.copy_within(start..start + kept, slot);
+        }
+        let result_top = if want < 0 {
+            slot + produced
+        } else {
+            slot + want as usize
+        };
+        let caller_top = self
+            .frames
+            .last()
+            .map_or(result_top, |fr| fr.base + usize::from(fr.registers));
+        let target_len = caller_top.max(result_top);
+        if self.stack.len() >= target_len {
+            if slot + kept < target_len {
+                self.stack[slot + kept..target_len].fill(SlotVal::Nil);
+            }
+            self.stack.truncate(target_len);
+        } else {
+            self.stack.truncate(slot + kept);
+            self.set_stack(target_len)?;
+        }
+        self.top = result_top;
+        Ok(false)
+    }
+
     /// Calls a native function at `slot` with `count` arguments; moves its results to `slot`.
     pub(super) fn call_native(
         &mut self,

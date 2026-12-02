@@ -147,6 +147,12 @@ struct Slot<T> {
 const _: () =
     assert!(std::mem::size_of::<Slot<crate::vm::ThreadState>>() <= crate::vm::THREAD_BYTES);
 
+#[cold]
+#[inline(never)]
+fn stale_internal_handle() -> ! {
+    panic!("a live internal handle");
+}
+
 /// Objects of one kind, addressed by index.
 #[derive(Debug)]
 pub(crate) struct Arena<T> {
@@ -333,26 +339,34 @@ impl<T> Arena<T> {
     #[inline(always)]
     pub(crate) fn get(&self, id: LocalHandle) -> &T {
         let slot = &self.slots[id.index() as usize];
-        assert_eq!(slot.generation, id.generation(), "a live internal handle");
-        slot.object.as_ref().expect("a live internal handle")
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
+        match slot.object.as_ref() {
+            Some(object) => object,
+            None => stale_internal_handle(),
+        }
     }
 
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, id: LocalHandle) -> &mut T {
         let slot = &mut self.slots[id.index() as usize];
-        assert_eq!(slot.generation, id.generation(), "a live internal handle");
-        slot.object.as_mut().expect("a live internal handle")
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
+        match slot.object.as_mut() {
+            Some(object) => object,
+            None => stale_internal_handle(),
+        }
     }
 
     /// Whether an internal live handle has been reached (`Gray` or `Black`).
     #[inline]
     pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
         let slot = &self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal handle has a live generation"
-        );
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
         slot.color != Color::White
     }
 
@@ -360,11 +374,9 @@ impl<T> Arena<T> {
     #[inline]
     pub(crate) fn is_black(&self, id: LocalHandle) -> bool {
         let slot = &self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal handle has a live generation"
-        );
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
         slot.color == Color::Black
     }
 
@@ -372,11 +384,9 @@ impl<T> Arena<T> {
     #[inline]
     pub(crate) fn mark_gray(&mut self, id: LocalHandle) -> bool {
         let slot = &mut self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal mark has a live generation"
-        );
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
         if slot.color == Color::White {
             slot.color = Color::Gray;
             true
@@ -390,11 +400,9 @@ impl<T> Arena<T> {
     #[inline]
     pub(crate) fn force_gray(&mut self, id: LocalHandle) -> bool {
         let slot = &mut self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal regray has a live generation"
-        );
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
         std::mem::replace(&mut slot.color, Color::Gray) != Color::Gray
     }
 
@@ -402,11 +410,9 @@ impl<T> Arena<T> {
     #[inline]
     pub(crate) fn mark_black(&mut self, id: LocalHandle) -> bool {
         let slot = &mut self.slots[id.index() as usize];
-        assert_eq!(
-            slot.generation,
-            id.generation(),
-            "an internal mark has a live generation"
-        );
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
         std::mem::replace(&mut slot.color, Color::Black) != Color::Black
     }
 

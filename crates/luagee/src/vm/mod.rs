@@ -622,8 +622,11 @@ pub struct Vm {
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
     pub(crate) run_cache: Option<Box<RunCache>>,
-    /// Set by `set_upvalue` so `Vm::run` refreshes its inline upvalue cache on return from host calls.
-    pub(crate) uv_cache_dirty: bool,
+    /// Cached handles of the builtin `next` and `ipairs_aux` functions (matched by generation-safe `LocalHandle`).
+    pub(crate) next_fn: Option<LocalHandle>,
+    pub(crate) ipairs_fn: Option<LocalHandle>,
+    /// Set by `set_upvalue` / `set_function_env` so `Vm::run` refreshes its inline upvalue & env caches.
+    pub(crate) frame_cache_dirty: bool,
 }
 
 /// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
@@ -1031,7 +1034,9 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
-            uv_cache_dirty: false,
+            next_fn: None,
+            ipairs_fn: None,
+            frame_cache_dirty: false,
         })
     }
 
@@ -1090,7 +1095,9 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
-            uv_cache_dirty: false,
+            next_fn: None,
+            ipairs_fn: None,
+            frame_cache_dirty: false,
         }
     }
 
@@ -1904,6 +1911,7 @@ impl Vm {
             crate::heap::Function::Native { .. } => return false,
         }
         self.heap.barrier(SlotVal::Table(table));
+        self.frame_cache_dirty = true;
         true
     }
 
