@@ -1,0 +1,13 @@
+pad_call	1	nil
+pad_vararg	7	nil
+elseif_no_else	1
+params	200	true	11	nil
+params	201	false	true
+params	251	false	true
+goto_scope	true	true
+expr_multi	1	129	130
+expr_pad	1	129	nil
+expr_offset_multi	99	nil
+repeat_return	16	16
+weak_eq	nil	nil
+parallel_keys	10	20	30	40	nil	nil	2

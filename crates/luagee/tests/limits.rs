@@ -315,3 +315,188 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
         Ok(vec![luagee::Value::Number(258.0)])
     );
 }
+
+#[test]
+fn compiler_syntax_depth_accepts_exact_bound_and_reports_overflow_line() {
+    let mut lua = Lua::new(Limits::DEFAULT.with_syntax_depth(3), KEYS).expect("lua");
+    // Field chains loop in the parser (depth 2) and recurse in the compiler up to 2 * syntax_depth = 6.
+    lua.load("compiler_depth_exact", b"\n\nreturn a.b.b.b")
+        .expect("depth 6 must fit within 2 * syntax_depth(3)");
+    let err = lua
+        .load("compiler_depth_over", b"\n\nreturn a.b.b.b.b")
+        .expect_err("depth 7 must exceed 2 * syntax_depth(3)");
+    assert!(
+        matches!(err, Error::Syntax { line: 3, ref message, .. } if message.contains("chunk has too many syntax levels")),
+        "expected compiler syntax depth error on line 3, got {err:?}"
+    );
+}
+
+#[test]
+fn compiler_register_and_expr_list_bounds_enforced_precisely() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+
+    // Exact 250-register call (1 function register + 249 arguments) succeeds; 250 arguments fails.
+    let make_call = |args: usize| {
+        let mut src = String::from("return (function(...) return select('#', ...) end)(");
+        for i in 0..args {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push('1');
+        }
+        src.push(')');
+        src
+    };
+    assert_eq!(
+        lua.exec("regs_exact", make_call(249).as_bytes()),
+        Ok(vec![luagee::Value::Number(249.0)])
+    );
+    let err = lua
+        .load("regs_over", make_call(250).as_bytes())
+        .expect_err("251 registers must fail");
+    assert!(
+        matches!(err, Error::Syntax { ref message, .. } if message.contains("function or expression too complex")),
+        "expected complexity error, got {err:?}"
+    );
+
+    // Multi-value expr_list at exact register ceiling (200 locals + 50 globals = 250) succeeds.
+    let locals_200 = (1..=200)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let globals_50 = (1..=50)
+        .map(|i| format!("g{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let exact_multi =
+        format!("local {locals_200}; {globals_50} = (function() return 7 end)(); return g1, g50");
+    assert_eq!(
+        lua.exec("expr_list_exact_250", exact_multi.as_bytes()),
+        Ok(vec![luagee::Value::Number(7.0), luagee::Value::Nil])
+    );
+
+    // Past 250 registers with wanted < 255 must report complexity before inspecting `...` outside vararg.
+    let globals_51 = (1..=51)
+        .map(|i| format!("g{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let over_non_vararg = format!("local function f() local {locals_200}; {globals_51} = ... end");
+    let err = lua
+        .load("expr_list_over_before_vararg", over_non_vararg.as_bytes())
+        .expect_err("251-register expr_list must fail complexity check first");
+    assert!(
+        matches!(err, Error::Syntax { ref message, .. } if message.contains("function or expression too complex")),
+        "expected complexity error before vararg check, got {err:?}"
+    );
+
+    // Extra trailing `...` past `count` at register 250 must still allocate its discarded slot and fail.
+    let locals_199 = (1..=199)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let targets_25 = (1..=25)
+        .map(|i| format!("t[{i}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values_25 = (1..=25)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let extra_dots_at_250 =
+        format!("local {locals_199}; local t = {{}}; {targets_25} = {values_25}, ...");
+    let err = lua
+        .load("expr_list_extra_dots", extra_dots_at_250.as_bytes())
+        .expect_err("extra trailing vararg past 250 registers must fail");
+    assert!(
+        matches!(err, Error::Syntax { ref message, .. } if message.contains("function or expression too complex")),
+        "expected complexity error for extra trailing vararg, got {err:?}"
+    );
+}
+
+#[test]
+fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
+    let measure = |source: &[u8], intern: Option<&[u8]>| {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+        if let Some(s) = intern {
+            let _ = lua.string(s).expect("intern");
+        }
+        let before = lua.memory();
+        lua.load("const_mem", source).expect("load");
+        lua.memory() - before
+    };
+
+    // Constant index 0 (`t.a`) allocates an inline field cache slot (+4 bytes over `t[1]`).
+    let index_num = measure(b"local t = {}; return t[1]", Some(b"a"));
+    let index_field0 = measure(b"local t = {}; return t.a", Some(b"a"));
+    assert_eq!(index_field0 - index_num, 4);
+
+    // Repeated nil and boolean constants in RK position are deduplicated in the constant pool.
+    let once = measure(
+        b"local x; if x == nil and x == true and x == false then end",
+        None,
+    );
+    let twice = measure(
+        b"local x; if x == nil and x == nil and x == true and x == true and x == false and x == false then end",
+        None,
+    );
+    // Three extra `Eq + Jump` pairs (3 * 2 * 12 = 72 bytes) and zero extra constants.
+    assert_eq!(twice - once, 72);
+
+    // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (48 bytes less than 3 numbers).
+    let lits = measure(b"return nil, true, false", None);
+    let nums = measure(b"return 1, 2, 3", None);
+    assert_eq!(nums - lits, 48);
+}
+
+#[test]
+fn compiler_goto_propagation_and_control_flow_fuel_accounting() {
+    // Propagating a 16-byte goto label across one block charges `1 + 16 / 8 = 3` compile fuel.
+    let compile_fuel = |source: &[u8]| -> u64 {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+        let runner = lua
+            .load(
+                "compile_runner",
+                b"local s = ...; return assert(loadstring(s)) ~= nil",
+            )
+            .expect("load runner");
+        let text = lua.string(source).expect("string");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(runner, &[text]).expect("run compile");
+        assert_eq!(out, vec![luagee::Value::Boolean(true)]);
+        before - lua.tick_fuel_left()
+    };
+    let same_block = b"do do goto aaaaaaaaaaaaaaaa ::aaaaaaaaaaaaaaaa:: end end";
+    let cross_one = b"do do goto aaaaaaaaaaaaaaaa end ::aaaaaaaaaaaaaaaa:: end";
+    assert_eq!(same_block.len(), cross_one.len());
+    assert_eq!(compile_fuel(cross_one) - compile_fuel(same_block), 3);
+
+    // Control-flow and condition compilation avoid redundant instructions at runtime.
+    let run_fuel = |source: &[u8]| -> u64 {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+        let func = lua.load("fuel_case", source).expect("load");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(func, &[]).expect("call");
+        before - lua.tick_fuel_left()
+    };
+    let empty = run_fuel(b"");
+    assert_eq!(run_fuel(b"if true then end"), empty);
+    assert_eq!(run_fuel(b"if false then return 1 end"), empty + 1);
+    assert_eq!(
+        run_fuel(b"local x = false; if not x then end"),
+        run_fuel(b"local x = true; if x then end")
+    );
+    assert_eq!(
+        run_fuel(b"local a, b = 1, 2; if (a < b) then end"),
+        run_fuel(b"local a, b = 1, 2; if a < b then end")
+    );
+    assert_eq!(
+        run_fuel(b"local a, b = true, true; if a and b then end"),
+        run_fuel(b"local a, b = true, true; if a then if b then end end")
+    );
+    assert_eq!(
+        run_fuel(b"for i = 2, 1 do end"),
+        run_fuel(b"local a, b, c = 2, 1, 1") + 1
+    );
+}
