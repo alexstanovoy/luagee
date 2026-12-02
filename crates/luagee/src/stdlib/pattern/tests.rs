@@ -3,20 +3,20 @@ use crate::Limit;
 
 #[test]
 fn set_matching_spends_fuel_for_both_scans_even_at_a_nonzero_pattern_offset() {
-    let pattern = b"xx[abcdefghijklmn]";
+    let pattern = b"xxxxxxxx[abcdefghijklmn]";
     // One step, one fuel to find the closing bracket, one fuel to scan the set.
     let mut miss = Matcher::new(b"z", pattern, 1, 3, Limit::FuelPerCall);
-    assert!(matches!(miss.run(0, 2), Ok(None)));
+    assert!(matches!(miss.run(0, 8), Ok(None)));
     assert_eq!(miss.fuel, 0);
 
     // A successful item also pays for the step at the end of the pattern.
     let mut hit = Matcher::new(b"a", pattern, 1, 4, Limit::FuelPerCall);
-    assert!(matches!(hit.run(0, 2), Ok(Some(1))));
+    assert!(matches!(hit.run(0, 8), Ok(Some(1))));
     assert_eq!(hit.fuel, 0);
 
     let mut unpaid = Matcher::new(b"z", pattern, 1, 2, Limit::FuelPerCall);
     assert!(matches!(
-        unpaid.run(0, 2),
+        unpaid.run(0, 8),
         Err(PatternError::Limit(Limit::FuelPerCall))
     ));
     assert_eq!(unpaid.fuel, 0);
@@ -24,17 +24,17 @@ fn set_matching_spends_fuel_for_both_scans_even_at_a_nonzero_pattern_offset() {
 
 #[test]
 fn a_truncated_set_reports_the_fuel_limit_and_a_paid_scan_reports_the_syntax_error() {
-    let pattern = b"xx[abcdefghijklmnopqrstuvwxyz01234";
+    let pattern = b"xxxxxxxx[abcdefghijklmnopqrstuvwxyz01234";
     let mut truncated = Matcher::new(b"a", pattern, 1, 2, Limit::FuelPerTick);
     assert!(matches!(
-        truncated.run(0, 2),
+        truncated.run(0, 8),
         Err(PatternError::Limit(Limit::FuelPerTick))
     ));
     assert_eq!(truncated.fuel, 0);
 
     let mut malformed = Matcher::new(b"a", pattern, 1, 5, Limit::FuelPerTick);
     assert!(matches!(
-        malformed.run(0, 2),
+        malformed.run(0, 8),
         Err(PatternError::Message("malformed pattern (missing ']')"))
     ));
     assert_eq!(malformed.fuel, 2);
