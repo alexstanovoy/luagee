@@ -1,32 +1,99 @@
-# Comparing release builds
+# Pre-AOT benchmark platform
 
-Build each revision's `lua` example with `cargo build --release --example lua`.
-Run comparisons while the machine is otherwise quiet, on the same CPUs. This tool
-does not reserve CPUs or stop other work; use your host's resource scheduler.
+Run the entire platform from the repository root. Use a quiet host or your
+scheduler's CPU reservation for measurements. The runner builds release
+artifacts, prepares inputs, then runs one measured process at a time on one
+logical CPU where affinity is available.
 
 ```sh
-python3 tools/bench/bench.py --runs 5 --warmups 1 --output temp/samples.json \
-  --candidate before=/path/to/before/target/release/examples/lua --source before=/path/to/before \
-  --candidate after=/path/to/after/target/release/examples/lua --source after=/path/to/after
+python3 -I tools/bench/bench.py --suite all --fetch --warmup 2 --runs 9 \
+  --engines luagee,luajit-interp,luajit-jit,lua51 --json-out temp/pre-aot.json
 ```
 
-Each round reverses interpreter order. Every run must finish without diagnostics
-and print the exact adjacent `.out` file; the imported kernels print their computed
-checksum. A failed run atomically publishes a failed status, replacing any stale successful report. The JSON records
-all warmup and measured samples, medians and minimum/maximum, source revisions and
-committed tree hashes, dirty status/diff hashes and untracked content hashes, executable/kernel/output hashes, compiler version, machine
-and CPU affinity. Keep the JSON beside the build logs; a compiler version identifies
-the harness host, while executable hashes and separate build logs identify the builds.
-Only consume reports whose status is passed. Format and commit each source tree before building and measuring; preserve build logs and check its tree hash in the report.
+On a fresh checkout, `--suite micro` builds and runs luagee offline with
+Python, Cargo, Rust, and a C11 compiler on Linux and macOS. With no `--engines`, the runner also uses reference
+executables already present in `temp/ref/`. An explicitly selected engine
+must be available. `--fetch` uses the checksum-verified reference and
+external suite fetchers. `--no-build` uses the existing release Rust
+artifacts in `${CARGO_TARGET_DIR:-target}`. The host profile compiles the
+shared C driver before sampling. Set `CC` to select the C compiler. All three C drivers link their respective static Lua
+libraries using their respective headers.
 
-Fuel and memory are raised for throughput measurements (2^40 and 512 MiB);
-accounting remains enabled. These are not default-limit latency measurements.
-Each process has a deadline. Only run trusted, reviewed workloads and executables;
-the tool is not a process sandbox. `--kernels DIRECTORY` selects a smaller set.
+| Suite | Workloads |
+|---|---|
+| `micro` | Original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, and Wave A libraries |
+| `host` | The same Lua callback and table/userdata scripts through native Rust and the Send mlua facade, plus 500,000 protected C → Lua → C round trips |
+| `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, and Valkey scripting |
+| `all` | All three suites |
 
-Without candidates, the runner uses this checkout's `target/release/examples/lua`
-and optional `PUC_LUA` and `LUAJIT` references. The latter runs with `-joff`.
-`--wasm COMMAND` and a positional run count support `tools/wasm.sh`.
+PUC Lua 5.1.5 runs the portable micro kernels and C driver. Pinned LuaJIT
+adds `bit`, `string.buffer`, `table.new`, `table.clear`, Factorio, and FAF.
+`utf8` and the `table.clone` / `table.nkeys` / `table.isarray` kernel require
+luagee with the pinned references. Kividb runs with one active worker and
+moves the existing Lua states, userdata, and registry handles to that
+worker. Bevy runs the 50 scripts and ECS scenario once through the facade.
+Valkey runs the 178 cases in 579 API and compatibility-mode combinations.
+Without `--fetch`, unavailable external inputs are shown as skips. The
+Dellingr kernels retain their MIT notice and per-file provenance.
 
-The `dellingr` folder has its own complete MIT notice and per-file provenance.
-Its queue repetition count is reduced to keep repeated measurements short.
+Every warmup and measured sample must match its adjacent `.out` or the
+canonical SHA-256 pin. The Factorio and FAF LuaJIT drivers serialize the
+same canonical payload that the native drivers hash. The native FAF side
+also checks the raw iteration and ephemeron digests. Valkey hashes its
+transcript of command replies and completed cases. Host and micro checks
+compare exact bytes. A failure exits nonzero and atomically replaces any
+previous success report at the requested path.
+
+Samples are fresh processes and include startup, compilation, and teardown
+of the workload. JIT warmup occurs inside each LuaJIT process. The external
+warmup rounds prime host caches and are excluded from statistics. Each
+round reverses engine order and `--cpu` chooses the measurement CPU from
+the caller's allowed affinity. The runner raises the standalone luagee
+CLI fuel and memory ceilings to 2⁴⁰ fuel and 512 MiB. Peak memory is the
+operating system's process high-water RSS in bytes, including the host
+driver. A small C launcher on Linux and macOS records wall time and RSS
+for the workload process from fork through exit. Mfuel/s divides measured
+fuel by median wall time.
+
+The schema-versioned JSON records the checkout and executable hashes,
+machine and compiler details, selected engines and skips, input and
+output hashes, all samples, medians, inclusive interquartile ranges,
+extrema, fuel, peak RSS, per-workload ratios, and geometric means over
+available pairs. Ratios in a measurement report are elapsed times in
+numerator/denominator order. Read
+[the captured baseline](../../docs/bench_baseline_pre_aot.md) for the
+pre-AOT results.
+
+```sh
+python3 -I tools/bench/bench.py --compare temp/pre-aot.json temp/candidate.json \
+  --fail-on-regression 10
+```
+
+A/B time change is `(candidate / baseline - 1) × 100`. Speedup is
+`baseline / candidate`. A positive time change is a regression, and the
+threshold is inclusive. Output digest mismatches always fail. The
+regression gate also rejects missing baseline pairs and changed workload
+inputs. Added pairs are displayed and excluded from the geometric mean
+until they have a baseline.
+
+To compare standalone interpreters from two checkouts, keep their release
+executables and source trees and use the micro profile. Use
+`--kernels DIRECTORY` for a subset with a colocated `.out` for each Lua file.
+The `--source` values supply provenance for each candidate.
+
+```sh
+python3 -I tools/bench/bench.py --candidate before=../before/target/release/examples/lua \
+  --source before=../before --candidate after=../after/target/release/examples/lua \
+  --source after=../after --json-out temp/standalone.json
+```
+
+## Optional bota arena
+
+Pass `--bota-arena path/to/arena.json` with the macro or all profile. The
+manifest supplies `binary`, `args`, and the golden `sha256`, with paths
+resolved from the manifest directory. Use a release `bota_arena` executable
+and fixed local script packs, seed, map, and tick cap. Each run's SHA-256 is
+computed over the `match` JSON object serialized with sorted keys and
+compact separators, using Python's default ASCII escaping. The optional
+hook uses the provided executable's embedded runtime. Keep the fixture
+and its digest under your own version control.

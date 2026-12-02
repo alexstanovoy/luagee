@@ -29,7 +29,7 @@ fetch() { # url file sha256
     fi
 }
 
-jobs=$(( $(nproc) / 4 > 0 ? $(nproc) / 4 : 1 ))
+jobs=${CARGO_BUILD_JOBS:-$(( $(nproc) / 4 > 0 ? $(nproc) / 4 : 1 ))}
 if [ ! -x luajit/src/luajit ]; then
     fetch "https://github.com/LuaJIT/LuaJIT/archive/$luajit_commit.tar.gz" luajit.tar.gz "$luajit_sha256"
     rm -rf luajit "LuaJIT-$luajit_commit"
