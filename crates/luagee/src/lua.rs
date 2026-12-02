@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::heap::Function;
+use crate::heap::{Function, LuaUpvalues};
 use crate::parser::ParseError;
 use crate::value::{LocalHandle, SlotVal, TableId, ThreadId, Value};
 use crate::vm::{LuaError, PcallOutcome, PrintSink, ResumeOutcome, Thrown, Vm};
@@ -99,7 +99,7 @@ pub(crate) fn compile_chunk(
     };
     let function = Function::Lua {
         proto,
-        upvalues: Box::new([]),
+        upvalues: LuaUpvalues::Empty,
         env: vm.thread_env(vm.current),
     };
     let id = match vm.heap.new_function(function) {

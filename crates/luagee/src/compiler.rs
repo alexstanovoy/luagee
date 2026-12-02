@@ -14,7 +14,7 @@ use crate::Limit;
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
-use crate::parser::{ParseError, ParsedChunk};
+use crate::parser::{CaptureMode, ParseError, ParsedChunk};
 use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal};
 use crate::work::{self, Work};
@@ -125,7 +125,7 @@ impl<T> ScopeIndex<T> {
 struct LocalVar {
     name: Name,
     register: u8,
-    captured: bool,
+    capture: CaptureMode,
     /// Its entry in the function's debug list.
     info: usize,
 }
@@ -161,8 +161,8 @@ struct FunctionState {
     booleans: [Option<u32>; 2],
     protos: Vec<Arc<Proto>>,
     captures: Vec<Capture>,
-    /// The index of each upvalue by its name (the proto lists the names by index).
-    upvalue_indices: BTreeMap<Name, u8>,
+    /// The index and cell-ness of each upvalue by its name (the proto lists the names by index).
+    upvalue_indices: BTreeMap<Name, (u8, bool)>,
     locals: Vec<LocalVar>,
     infos: Vec<LocalInfo>,
     blocks: Vec<BlockState>,
@@ -203,7 +203,7 @@ impl FunctionState {
 
 enum Var {
     Local(u8, bool),
-    Upvalue(u8),
+    Upvalue(u8, bool),
     Global(u32),
 }
 
@@ -232,7 +232,7 @@ struct Compiler<'h> {
     /// The active locals of all `functions`: the function that declared each (its index) and its place in that
     /// function's `locals`.
     scope: ScopeIndex<(usize, usize)>,
-    captured: Vec<bool>,
+    captured: Vec<CaptureMode>,
     declared: usize,
     chunk: Arc<str>,
     source: LocalHandle,
@@ -245,10 +245,10 @@ struct Compiler<'h> {
 }
 
 /// The names of a function's upvalues, by index.
-fn upvalue_names(indices: BTreeMap<Name, u8>) -> Vec<Name> {
+fn upvalue_names(indices: BTreeMap<Name, (u8, bool)>) -> Vec<Name> {
     let mut named: Vec<(u8, Name)> = indices
         .into_iter()
-        .map(|(name, index)| (index, name))
+        .map(|(name, (index, _))| (index, name))
         .collect();
     named.sort_unstable_by_key(|&(index, _)| index);
     named.into_iter().map(|(_, name)| name).collect()
@@ -487,7 +487,7 @@ impl Compiler<'_> {
     }
 
     fn declare_local(&mut self, name: Name, register: u8) -> Compile<bool> {
-        let captured = self.captured[self.declared];
+        let capture = self.captured[self.declared];
         self.declared += 1;
         if self.f().locals.len() >= MAX_LOCALS {
             return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
@@ -505,14 +505,15 @@ impl Compiler<'_> {
         f.locals.push(LocalVar {
             name: name.clone(),
             register,
-            captured,
+            capture,
             info,
         });
         self.scope.declare(&name, (function, position));
-        if captured {
+        let is_cell = capture == CaptureMode::Cell;
+        if is_cell {
             self.emit(Op::NewCell { a: register });
         }
-        Ok(captured)
+        Ok(is_cell)
     }
 
     fn resolve(&mut self, name: &Name) -> Compile<Var> {
@@ -521,10 +522,16 @@ impl Compiler<'_> {
         match self.scope.innermost(name).copied() {
             Some((function, position)) if function == current => {
                 let local = &self.functions[current].locals[position];
-                Ok(Var::Local(local.register, local.captured))
+                Ok(Var::Local(
+                    local.register,
+                    local.capture == CaptureMode::Cell,
+                ))
             }
             // A local of an enclosing function: this function holds it as an upvalue, through the ones between.
-            Some((owner, _)) => Ok(Var::Upvalue(self.upvalue(current, owner, name)?)),
+            Some((owner, _)) => {
+                let (idx, is_cell) = self.upvalue(current, owner, name)?;
+                Ok(Var::Upvalue(idx, is_cell))
+            }
             None => Ok(Var::Global(self.string_constant(name)?)),
         }
     }
@@ -534,31 +541,43 @@ impl Compiler<'_> {
         self.heap.fuel.spend(fuel).map_err(ParseError::from_limit)
     }
 
-    /// The index of `function`'s upvalue for `name`, a local of the function `owner` above it, made (and made in the
-    /// functions between) if it is the first use. Steps up only through functions that do not hold it yet, each of
-    /// which gains an upvalue, so the work is bounded by the upvalue limit and not by the source.
-    fn upvalue(&mut self, function: usize, owner: usize, name: &Name) -> Compile<u8> {
+    /// The index and cell-ness of `function`'s upvalue for `name`, a local of the function `owner` above it, made
+    /// (and made in the functions between) if it is the first use.
+    fn upvalue(&mut self, function: usize, owner: usize, name: &Name) -> Compile<(u8, bool)> {
         assert!(
             owner < function,
             "an upvalue comes from an enclosing function"
         );
-        if let Some(&index) = self.functions[function].upvalue_indices.get(name) {
-            return Ok(index);
+        if let Some(&entry) = self.functions[function].upvalue_indices.get(name) {
+            return Ok(entry);
         }
         let parent = function - 1;
-        let capture = if owner == parent {
+        let (capture, is_cell) = if owner == parent {
             let (_, position) = *self
                 .scope
                 .innermost(name)
                 .expect("the owner's local is active");
             let local = &self.functions[parent].locals[position];
-            assert!(
-                local.captured,
+            assert_ne!(
+                local.capture,
+                CaptureMode::None,
                 "the resolver marks every local a nested function uses"
             );
-            Capture::Register(local.register)
+            let is_cell = local.capture == CaptureMode::Cell;
+            let cap = if is_cell {
+                Capture::CellReg(local.register)
+            } else {
+                Capture::ValueReg(local.register)
+            };
+            (cap, is_cell)
         } else {
-            Capture::Upvalue(self.upvalue(parent, owner, name)?)
+            let (parent_idx, is_cell) = self.upvalue(parent, owner, name)?;
+            let cap = if is_cell {
+                Capture::CellUpval(parent_idx)
+            } else {
+                Capture::ValueUpval(parent_idx)
+            };
+            (cap, is_cell)
         };
         if self.functions[function].captures.len() >= self.max_upvalues {
             return Err(self.limit(function, self.max_upvalues, "upvalues"));
@@ -569,8 +588,8 @@ impl Compiler<'_> {
         f.captures.push(capture);
         let index = u8::try_from(f.captures.len() - 1)
             .expect("the limit is a u8, so every index below it fits");
-        f.upvalue_indices.insert(name.clone(), index);
-        Ok(index)
+        f.upvalue_indices.insert(name.clone(), (index, is_cell));
+        Ok((index, is_cell))
     }
 
     // --- functions and blocks --------------------------------------------------------------------------------
@@ -842,7 +861,7 @@ impl Compiler<'_> {
                 self.f().line = body.line;
                 let register = self.alloc(1)?;
                 // A recursive function's cell must start empty even when this register held another local.
-                if self.captured[self.declared] {
+                if self.captured[self.declared] == CaptureMode::Cell {
                     self.emit(Op::LoadNil {
                         a: register,
                         count: 0,
@@ -1063,7 +1082,8 @@ impl Compiler<'_> {
                     b: source,
                 });
             }
-            Var::Upvalue(upvalue) => {
+            Var::Upvalue(upvalue, is_cell) => {
+                debug_assert!(is_cell, "assigned upvalues are always cells");
                 self.emit(Op::SetUpvalue { upvalue, b: source });
             }
             Var::Global(k) => {
@@ -1460,8 +1480,11 @@ impl Compiler<'_> {
                         cell: register,
                     });
                 }
-                Var::Upvalue(upvalue) => {
+                Var::Upvalue(upvalue, true) => {
                     self.emit(Op::GetUpvalue { a: reg, upvalue });
+                }
+                Var::Upvalue(upvalue, false) => {
+                    self.emit(Op::GetUpvalueVal { a: reg, upvalue });
                 }
                 Var::Global(k) => {
                     self.emit_get_global(reg, k);

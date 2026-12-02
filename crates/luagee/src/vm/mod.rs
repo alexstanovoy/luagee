@@ -618,6 +618,8 @@ pub struct Vm {
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
     pub(crate) run_cache: Option<Box<RunCache>>,
+    /// Set by `set_upvalue` so `Vm::run` refreshes its inline upvalue cache on return from host calls.
+    pub(crate) uv_cache_dirty: bool,
 }
 
 /// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
@@ -1024,6 +1026,7 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
+            uv_cache_dirty: false,
         })
     }
 
@@ -1082,6 +1085,7 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
+            uv_cache_dirty: false,
         }
     }
 
@@ -1169,9 +1173,9 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub(crate) fn frame_upvalues(&self, function: LocalHandle) -> &[LocalHandle] {
+    pub(crate) fn frame_upvalues(&self, function: LocalHandle) -> &[SlotVal] {
         match self.heap.functions.get(function) {
-            crate::heap::Function::Lua { upvalues, .. } => upvalues,
+            crate::heap::Function::Lua { upvalues, .. } => upvalues.as_slice(),
             crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
         }
     }

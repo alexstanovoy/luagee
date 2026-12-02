@@ -35,13 +35,25 @@ impl From<SyntaxError> for ParseError {
 
 type Parse<T> = Result<T, ParseError>;
 
-/// Tracks which local declarations a nested function captures, in exact compiler declaration order.
+/// How a local declaration is captured by nested functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureMode {
+    /// Never referenced by a nested function.
+    None,
+    /// Captured by a nested function, but never reassigned after initialization: captured by value (no `Cell`).
+    Value,
+    /// Captured and reassigned (or recursive `local function`): lives in a shared mutable `Cell`.
+    Cell,
+}
+
+/// Tracks which local declarations a nested function captures and whether they are mutated, in compiler declaration order.
 struct CaptureTracker {
     /// Per active function, its open blocks of declared names.
     functions: Vec<Vec<Vec<Name>>>,
     /// Active declarations: `(function_index, declaration_id)`.
     scope: ScopeIndex<(usize, usize)>,
     captured: Vec<bool>,
+    mutated: Vec<bool>,
 }
 
 impl CaptureTracker {
@@ -50,12 +62,14 @@ impl CaptureTracker {
             functions: vec![vec![Vec::new()]],
             scope: ScopeIndex::new(),
             captured: Vec::new(),
+            mutated: Vec::new(),
         }
     }
 
-    fn declare(&mut self, name: &Name) {
+    fn declare(&mut self, name: &Name) -> usize {
         let id = self.captured.len();
         self.captured.push(false);
+        self.mutated.push(false);
         let function = self.functions.len() - 1;
         self.scope.declare(name, (function, id));
         self.functions
@@ -64,6 +78,15 @@ impl CaptureTracker {
             .last_mut()
             .expect("a block")
             .push(name.clone());
+        id
+    }
+
+    fn is_captured(&self, id: usize) -> bool {
+        self.captured[id]
+    }
+
+    fn mark_mutated(&mut self, id: usize) {
+        self.mutated[id] = true;
     }
 
     fn begin_block(&mut self) {
@@ -106,6 +129,24 @@ impl CaptureTracker {
             }
         }
     }
+
+    fn mutate(&mut self, name: &Name) {
+        if let Some(&(_, id)) = self.scope.innermost(name) {
+            self.mutated[id] = true;
+        }
+    }
+
+    fn into_modes(self) -> Vec<CaptureMode> {
+        self.captured
+            .into_iter()
+            .zip(self.mutated)
+            .map(|(cap, mut_)| match (cap, mut_) {
+                (false, _) => CaptureMode::None,
+                (true, false) => CaptureMode::Value,
+                (true, true) => CaptureMode::Cell,
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct Parser<'a, 'f> {
@@ -138,8 +179,8 @@ pub(crate) const TOKEN_FUEL: u64 = 8;
 
 pub(crate) struct ParsedChunk {
     pub(crate) block: Block,
-    /// Capture flags in compiler declaration order.
-    pub(crate) captured: Vec<bool>,
+    /// Capture modes in compiler declaration order.
+    pub(crate) captured: Vec<CaptureMode>,
     pub(crate) end_line: u32,
 }
 
@@ -175,7 +216,7 @@ pub(crate) fn parse(
     }
     Ok(ParsedChunk {
         block,
-        captured: parser.captures.captured,
+        captured: parser.captures.into_modes(),
         end_line: parser.line,
     })
 }
@@ -433,6 +474,9 @@ impl Parser<'_, '_> {
                     };
                 }
                 let body = self.function_body(method, line)?;
+                if let ExprKind::Name(name) = &target.kind {
+                    self.captures.mutate(name);
+                }
                 let value = Expr {
                     kind: ExprKind::Function(Box::new(body)),
                     line,
@@ -448,8 +492,12 @@ impl Parser<'_, '_> {
                 if self.token == Token::Function {
                     self.advance()?;
                     let name = self.name()?;
-                    self.captures.declare(&name);
+                    let id = self.captures.declare(&name);
                     let body = self.function_body(false, line)?;
+                    if self.captures.is_captured(id) {
+                        // A self-referential local function captures its binding before assignment.
+                        self.captures.mark_mutated(id);
+                    }
                     return Ok(Statement::LocalFunction {
                         name,
                         body: Box::new(body),
@@ -603,6 +651,11 @@ impl Parser<'_, '_> {
             targets.push(self.suffixed_expr()?);
         }
         self.expect(Token::Assign, "=")?;
+        for target in &targets {
+            if let ExprKind::Name(name) = &target.kind {
+                self.captures.mutate(name);
+            }
+        }
         let values = self.expr_list()?;
         Ok(Statement::Assign {
             targets,

@@ -1695,11 +1695,11 @@ impl Vm {
                         let proto = (proto.visited.load(Ordering::Relaxed) != self.gc_epoch)
                             .then(|| proto.clone());
                         for i in 0..len {
-                            let c = match heap.functions.get(f) {
-                                Function::Lua { upvalues, .. } => upvalues[i],
+                            let uv = match heap.functions.get(f) {
+                                Function::Lua { upvalues, .. } => upvalues.as_slice()[i],
                                 Function::Native { .. } => unreachable!("checked Lua"),
                             };
-                            heap.gray_value(SlotVal::Cell(c));
+                            heap.gray_value(uv);
                         }
                         heap.gray_value(SlotVal::Table(env));
                         let proto_work = if let Some(proto) = proto {

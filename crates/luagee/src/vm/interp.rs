@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::heap::{Function, NativeFn, ResumableBuiltin};
+use crate::heap::{Function, LuaUpvalues, NativeFn, ResumableBuiltin};
 use crate::number;
 use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
@@ -826,7 +826,7 @@ impl Vm {
         let mut fallback_proto: Option<Arc<Proto>> = None;
         let mut cur_func: Option<LocalHandle> = None;
         let mut proto_slot = 0usize;
-        let mut uv_inline = [self.globals; 4];
+        let mut uv_inline = [SlotVal::Nil; 4];
         let mut state = RunState {
             fuel: self.heap.fuel.left,
             need_gc: self.heap.memory >= self.gc_threshold,
@@ -866,9 +866,10 @@ impl Vm {
                 else {
                     unreachable!("a Lua frame")
                 };
-                if !next_upvalues.is_empty() {
-                    let n = next_upvalues.len().min(4);
-                    uv_inline[..n].copy_from_slice(&next_upvalues[..n]);
+                let uv_slice = next_upvalues.as_slice();
+                if !uv_slice.is_empty() {
+                    let n = uv_slice.len().min(4);
+                    uv_inline[..n].copy_from_slice(&uv_slice[..n]);
                 }
                 if let Some(cache) = proto_cache.as_deref_mut() {
                     let slot = proto_cache_slot(next_proto);
@@ -1016,19 +1017,34 @@ impl Vm {
                     }
                     Op::GetUpvalue { a, upvalue } => {
                         let idx = usize::from(upvalue);
-                        let cell = if idx < 4 {
+                        let uv = if idx < 4 {
                             uv_inline[idx]
                         } else {
                             self.frame_upvalues(frame_func)[idx]
                         };
+                        let SlotVal::Cell(cell) = uv else {
+                            unreachable!("a cell upvalue")
+                        };
                         self.stack[base + usize::from(a)] = *self.heap.cells.get(cell);
                     }
-                    Op::SetUpvalue { upvalue, b } => {
+                    Op::GetUpvalueVal { a, upvalue } => {
                         let idx = usize::from(upvalue);
-                        let cell = if idx < 4 {
+                        let val = if idx < 4 {
                             uv_inline[idx]
                         } else {
                             self.frame_upvalues(frame_func)[idx]
+                        };
+                        self.stack[base + usize::from(a)] = val;
+                    }
+                    Op::SetUpvalue { upvalue, b } => {
+                        let idx = usize::from(upvalue);
+                        let uv = if idx < 4 {
+                            uv_inline[idx]
+                        } else {
+                            self.frame_upvalues(frame_func)[idx]
+                        };
+                        let SlotVal::Cell(cell) = uv else {
+                            unreachable!("a cell upvalue")
                         };
                         self.heap.set_cell(cell, self.stack[base + usize::from(b)]);
                     }
@@ -1441,6 +1457,11 @@ impl Vm {
                                 }
                                 loc!(self.place_results(slot, produced, slot, want), pc);
                                 loc!(self.restore_frame_top(), pc);
+                                if self.uv_cache_dirty {
+                                    self.uv_cache_dirty = false;
+                                    cur_func = None;
+                                    continue 'frame;
+                                }
                             }
                         }
                     }
@@ -1679,20 +1700,23 @@ impl Vm {
         self.heap.new_lua_function(captures, |functions| {
             crate::work::visit(crate::work::Work::Cells, captures);
             let parent_upvalues = match functions.get(function) {
-                Function::Lua { upvalues, .. } => upvalues.as_ref(),
+                Function::Lua { upvalues, .. } => upvalues.as_slice(),
                 Function::Native { .. } => unreachable!("a Lua frame"),
             };
-            let upvalues: Box<[LocalHandle]> = child
-                .captures
-                .iter()
-                .map(|capture| match *capture {
-                    Capture::Register(r) => match stack[base + usize::from(r)] {
-                        SlotVal::Cell(cell) => cell,
-                        other => unreachable!("a captured local lives in a cell, found {other:?}"),
-                    },
-                    Capture::Upvalue(u) => parent_upvalues[usize::from(u)],
-                })
-                .collect();
+            let resolve = |capture: Capture| match capture {
+                Capture::CellReg(r) => match stack[base + usize::from(r)] {
+                    v @ SlotVal::Cell(_) => v,
+                    other => unreachable!("a captured local lives in a cell, found {other:?}"),
+                },
+                Capture::ValueReg(r) => stack[base + usize::from(r)],
+                Capture::CellUpval(u) | Capture::ValueUpval(u) => parent_upvalues[usize::from(u)],
+            };
+            let upvalues = match child.captures.as_slice() {
+                [] => LuaUpvalues::Empty,
+                [c0] => LuaUpvalues::One(resolve(*c0)),
+                [c0, c1] => LuaUpvalues::Two([resolve(*c0), resolve(*c1)]),
+                cs => LuaUpvalues::Heap(cs.iter().map(|&c| resolve(c)).collect()),
+            };
             Function::Lua {
                 proto: child,
                 upvalues,
@@ -1826,7 +1850,9 @@ impl Vm {
                             })
                             .flatten();
                     }
-                    Op::GetUpvalue { a, upvalue } if a == register => {
+                    Op::GetUpvalue { a, upvalue } | Op::GetUpvalueVal { a, upvalue }
+                        if a == register =>
+                    {
                         return proto
                             .upvalue_names
                             .get(usize::from(upvalue))

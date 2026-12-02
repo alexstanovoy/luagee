@@ -65,6 +65,11 @@ pub(crate) enum Op {
         a: u8,
         upvalue: u8,
     },
+    /// `R[a] = upvalues[upvalue]` directly (immutable value-captured upvalue, no cell dereference).
+    GetUpvalueVal {
+        a: u8,
+        upvalue: u8,
+    },
     SetUpvalue {
         upvalue: u8,
         b: u8,
@@ -264,12 +269,13 @@ pub(crate) enum Op {
 const OP_BYTES: usize = 8;
 const _: () = assert!(std::mem::size_of::<Op>() == OP_BYTES);
 
-/// Where a new closure finds an upvalue: a cell in the creating function's register, or the creating function's own
-/// upvalue.
+/// Where a new closure finds an upvalue: a cell or direct value in the creating function's register or upvalues.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Capture {
-    Register(u8),
-    Upvalue(u8),
+    CellReg(u8),
+    CellUpval(u8),
+    ValueReg(u8),
+    ValueUpval(u8),
 }
 
 /// A local variable's name and where it lives, for error messages.

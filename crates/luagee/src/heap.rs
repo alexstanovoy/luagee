@@ -644,12 +644,65 @@ impl std::fmt::Debug for NativeFn {
     }
 }
 
+/// Upvalues of a Lua closure: `SlotVal::Cell` for mutable captures, direct values for immutable ones.
+/// Up to two upvalues live inline inside [`Function`] without a separate heap allocation.
+#[derive(Clone, Debug)]
+pub(crate) enum LuaUpvalues {
+    Empty,
+    One(SlotVal),
+    Two([SlotVal; 2]),
+    Heap(Box<[SlotVal]>),
+}
+
+impl LuaUpvalues {
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[SlotVal] {
+        match self {
+            LuaUpvalues::Empty => &[],
+            LuaUpvalues::One(v) => std::slice::from_ref(v),
+            LuaUpvalues::Two(vs) => vs,
+            LuaUpvalues::Heap(vs) => vs,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [SlotVal] {
+        match self {
+            LuaUpvalues::Empty => &mut [],
+            LuaUpvalues::One(v) => std::slice::from_mut(v),
+            LuaUpvalues::Two(vs) => vs,
+            LuaUpvalues::Heap(vs) => vs,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, LuaUpvalues::Empty)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> Option<&SlotVal> {
+        self.as_slice().get(index)
+    }
+
+    /// Out-of-line counted bytes beyond [`FUNCTION_SIZE`].
+    #[inline(always)]
+    pub(crate) const fn extra_bytes(count: usize) -> usize {
+        if count <= 2 { 0 } else { count * SLOT_BYTES }
+    }
+}
+
 /// A function object.
 #[derive(Debug)]
 pub(crate) enum Function {
     Lua {
         proto: Arc<Proto>,
-        upvalues: Box<[LocalHandle]>,
+        upvalues: LuaUpvalues,
         env: LocalHandle,
     },
     Native {
@@ -663,7 +716,7 @@ impl Function {
     pub(crate) fn bytes(&self) -> usize {
         FUNCTION_SIZE
             + match self {
-                Function::Lua { upvalues, .. } => upvalues.len() * LOCAL_HANDLE_BYTES,
+                Function::Lua { upvalues, .. } => LuaUpvalues::extra_bytes(upvalues.len()),
                 Function::Native { upvalues, .. } => upvalues.len() * SLOT_BYTES,
             }
     }
@@ -1810,6 +1863,31 @@ impl Heap {
         self.userdata.get_mut(id).env = Some(env);
     }
 
+    /// Sets a Lua function's upvalue at `index` (behind the barrier), writing through a `Cell` when mutable
+    /// or updating the direct slot for an immutable capture; false if out of bounds or not Lua.
+    pub(crate) fn set_lua_upvalue(
+        &mut self,
+        id: LocalHandle,
+        index: usize,
+        value: SlotVal,
+    ) -> bool {
+        self.barrier(value);
+        match self.functions.get_mut(id) {
+            Function::Lua { upvalues, .. } => {
+                let Some(slot) = upvalues.as_mut_slice().get_mut(index) else {
+                    return false;
+                };
+                if let SlotVal::Cell(cell) = *slot {
+                    *self.cells.get_mut(cell) = value;
+                } else {
+                    *slot = value;
+                }
+                true
+            }
+            Function::Native { .. } => false,
+        }
+    }
+
     /// Sets a native function's upvalue at `index` (behind the barrier); false if out of bounds or not native.
     pub(crate) fn set_native_upvalue(
         &mut self,
@@ -1951,7 +2029,7 @@ impl Heap {
         upvalue_count: usize,
         build: impl FnOnce(&Arena<Function>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
-        let size = FUNCTION_SIZE + upvalue_count * LOCAL_HANDLE_BYTES;
+        let size = FUNCTION_SIZE + LuaUpvalues::extra_bytes(upvalue_count);
         self.alloc_function(size, |functions| {
             let function = build(functions);
             assert!(

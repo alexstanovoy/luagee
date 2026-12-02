@@ -990,7 +990,7 @@ fn a_store_into_a_traced_cell_keeps_the_value_stored() {
     let Function::Lua { upvalues, .. } = vm.heap.functions.get(id.0.to_local()) else {
         panic!("a Lua function")
     };
-    let cell = SlotVal::Cell(upvalues[0]);
+    let cell = upvalues.as_slice()[0];
     vm.trace(SlotVal::from_validated(f));
     vm.trace(cell);
     moved_then_checked(lua, "f(t[1]) t[1] = nil", "assert(f()[1] == 1)");
@@ -4696,4 +4696,136 @@ fn paused_proto_parent_stack_is_counted_until_tracing_finishes() {
         vm.trace_gray(1).unwrap();
     }
     assert_eq!(vm.heap.memory, before);
+}
+
+#[test]
+fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
+    let script = br#"
+        -- Pure immutable captures (1, 2, and >2 upvalues) allocate zero cells.
+        local function make_immutable()
+            local t = {10, 20}
+            local s = "tag"
+            local c = 5
+            local f1 = function() return t[1] end
+            local f2 = function() return t[2] + c end
+            local f3 = function() return s .. ":" .. (t[1] + t[2] + c) end
+            return f1, f2, f3
+        end
+        local f1, f2, f3 = make_immutable()
+        assert(f1() == 10 and f2() == 25 and f3() == "tag:35")
+
+        -- Non-recursive local function, recursive local function, and mutual recursion.
+        local function helper(v) return v * 2 end
+        local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end
+        local even
+        local function odd(n) return n > 0 and even(n - 1) end
+        function even(n) return n == 0 or odd(n - 1) end
+        local function wrap(x) return helper(x) + fact(x) end
+        assert(wrap(4) == 8 + 24)
+        assert(even(6) and not odd(6) and odd(5))
+
+        -- Numeric and generic for-loop captures produce independent per-iteration values.
+        local num_fns = {}
+        for i = 1, 5 do
+            local x = {i * 10}
+            num_fns[i] = function() return i + x[1] end
+        end
+        for i = 1, 5 do
+            assert(num_fns[i]() == i * 11)
+        end
+
+        local gen_fns = {}
+        local src = {a = 1, b = 2, c = 3}
+        for k, v in pairs(src) do
+            gen_fns[k] = function() return k .. "=" .. v end
+        end
+        assert(gen_fns.a() == "a=1" and gen_fns.b() == "b=2" and gen_fns.c() == "c=3")
+
+        -- Backward goto over a captured immutable local produces distinct bindings per pass.
+        local goto_fns = {}
+        local n = 0
+        ::again::
+        n = n + 1
+        local snap = n * 100
+        goto_fns[n] = function() return snap end
+        if n < 3 then goto again end
+        assert(goto_fns[1]() == 100 and goto_fns[2]() == 200 and goto_fns[3]() == 300)
+
+        -- Mixed mutable + immutable multi-level nested capture.
+        local base = 100
+        local acc = 0
+        local function outer()
+            local factor = 3
+            return function(delta)
+                acc = acc + delta
+                return base + acc * factor
+            end
+        end
+        local step = outer()
+        assert(step(2) == 106 and step(5) == 121)
+    "#;
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = Lua::new(
+            Limits::DEFAULT
+                .with_fuel_per_call(1 << 24)
+                .with_fuel_per_tick(1 << 24),
+            Keys {
+                hash: [11, 22],
+                random: 33,
+            },
+        )
+        .expect("lua");
+        lua.set_gc_stress(stress);
+        lua.exec("value_uv", script).expect("script succeeds");
+    }
+
+    // Pure immutable closure allocates zero cells.
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let before_cells = lua.vm().heap.cells.live();
+    let f = lua
+        .exec(
+            "no_cells",
+            b"local a, b = 10, 20; return function() return a + b end",
+        )
+        .expect("exec")[0];
+    assert_eq!(
+        lua.vm().heap.cells.live(),
+        before_cells,
+        "immutable value-captured closure must not allocate cells"
+    );
+    assert_eq!(
+        lua.vm().get_upvalue(f, 0),
+        Some(("a".to_owned(), Value::Number(10.0)))
+    );
+    assert_eq!(
+        lua.vm()
+            .set_upvalue(f, 0, Value::Number(40.0))
+            .expect("set"),
+        Some("a".to_owned())
+    );
+    assert_eq!(lua.call(f, &[]).expect("call"), vec![Value::Number(60.0)]);
+
+    // Host set_upvalue mutating the currently executing frame's value-captured upvalue invalidates uv_inline.
+    let mutate = std::sync::Arc::new(|vm: &mut crate::Vm, args: crate::Args| {
+        let target = vm.arg(args, 0);
+        let new_val = vm.arg(args, 1);
+        vm.set_upvalue(target, 0, new_val)?;
+        Ok(0)
+    });
+    let host_fn = lua.function("mutate_uv", mutate).expect("host fn");
+    lua.set_global("mutate_uv", host_fn).expect("set global");
+    let out = lua
+        .exec(
+            "active_uv_mutate",
+            b"local x = 1; local f; f = function() local a = x; mutate_uv(f, 99); return a, x end; return f()",
+        )
+        .expect("active mutate");
+    assert_eq!(out, vec![Value::Number(1.0), Value::Number(99.0)]);
 }

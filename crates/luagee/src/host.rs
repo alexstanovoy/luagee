@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::heap::{Function, NativeFn, Phase};
+use crate::heap::{Function, LuaUpvalues, NativeFn, Phase};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{DebugInfo, PcallOutcome, ResumeOutcome, ThreadStatus, ThreadStatusKind};
 use crate::{
@@ -176,7 +176,7 @@ impl Vm {
         let env = self.thread_env(self.current);
         let new_id = self.heap.new_lua_function(0, |_| Function::Lua {
             proto,
-            upvalues: Box::new([]),
+            upvalues: LuaUpvalues::Empty,
             env,
         })?;
         // Ensure the source chunk's prototype constants stay traced if the template becomes unreachable mid-marking.
@@ -969,8 +969,11 @@ impl Vm {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                let cell = *upvalues.get(index)?;
-                let val = *self.heap.cells.get(cell);
+                let raw = *upvalues.get(index)?;
+                let val = match raw {
+                    SlotVal::Cell(cell) => *self.heap.cells.get(cell),
+                    direct => direct,
+                };
                 let name = proto
                     .upvalue_names
                     .get(index)
@@ -1004,15 +1007,16 @@ impl Vm {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                let Some(&cell) = upvalues.get(index) else {
+                if upvalues.get(index).is_none() {
                     return Ok(None);
-                };
+                }
                 let name = proto
                     .upvalue_names
                     .get(index)
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default();
-                self.heap.set_cell(cell, slot);
+                self.heap.set_lua_upvalue(local, index, slot);
+                self.uv_cache_dirty = true;
                 Ok(Some(name))
             }
             Function::Native { .. } => {
