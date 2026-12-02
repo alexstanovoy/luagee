@@ -1726,8 +1726,16 @@ impl Vm {
             _ => false,
         };
         if can_fast_sync {
-            let (result, subs) = gsub_sync(self, &source, &pattern, replacement, max, anchored)
-                .map_err(|e| self.locate_for_site(e, site))?;
+            let (result, subs) = gsub_sync(
+                self,
+                source_id,
+                &source,
+                &pattern,
+                replacement,
+                max,
+                anchored,
+            )
+            .map_err(|e| self.locate_for_site(e, site))?;
             self.finish_builtin_results(slot, &[result, SlotVal::Number(subs as f64)], want)?;
             return Ok(Trampoline::Drive);
         }
@@ -2001,7 +2009,7 @@ impl Vm {
                 }
                 match replacement {
                     SlotVal::Table(t) => {
-                        let key = capture_value(self, &source, &m.captures, 0, pos, end)
+                        let key = capture_value(self, &source, m.captures(), 0, pos, end)
                             .map_err(|e| self.locate_for_site(e, site))?;
                         match self
                             .resolve_index_step(SlotVal::Table(t), key)
@@ -2039,16 +2047,16 @@ impl Vm {
                         }
                     }
                     SlotVal::Function(_) => {
-                        let cap_count = if m.captures.is_empty() {
+                        let cap_count = if m.captures().is_empty() {
                             1
                         } else {
-                            m.captures.len()
+                            m.captures().len()
                         };
                         self.set_stack(call_slot)?;
                         self.reserve_stack(call_slot + 1 + cap_count)?;
                         self.stack.push(replacement);
                         for ci in 0..cap_count {
-                            let v = capture_value(self, &source, &m.captures, ci, pos, end)
+                            let v = capture_value(self, &source, m.captures(), ci, pos, end)
                                 .map_err(|e| self.locate_for_site(e, site))?;
                             self.stack.push(v);
                         }

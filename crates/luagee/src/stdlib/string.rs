@@ -2,7 +2,7 @@
 //! and bounded by the longest string a script may build. No `string.dump`.
 
 use super::base::MAX_RESULTS;
-use super::pattern::{Capture, Matcher, is_plain};
+use super::pattern::{Capture, CaptureBuf, FirstItem, Matcher, is_plain};
 use crate::heap::{Function, ResumableBuiltin};
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
@@ -81,41 +81,69 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_arc(args, 0)?;
-    let start = position(check_index(vm, args, 1)?, s.len()).max(1);
-    let end = position(opt_index(vm, args, 2, -1)?, s.len()).min(s.len() as i64);
+    let s_id = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s_id).len();
+    let start = position(check_index(vm, args, 1)?, len).max(1);
+    let end = position(opt_index(vm, args, 2, -1)?, len).min(len as i64);
     if start > end {
         return vm.push_string(b"");
     }
-    let slice = &s[start as usize - 1..end as usize];
-    charge_copy(vm, slice.len())?;
-    vm.push_string(slice)
+    let slice_len = (end - start + 1) as usize;
+    charge_copy(vm, slice_len)?;
+    if start == 1 && end as usize == len {
+        return vm.results_slots(&[SlotVal::String(s_id)]);
+    }
+    let s = vm.heap.string_arc(s_id);
+    vm.push_string(&s[start as usize - 1..end as usize])
+}
+
+fn map_case(
+    vm: &mut Vm,
+    args: Args,
+    needs_change: fn(&u8) -> bool,
+    map_byte: fn(&u8) -> u8,
+) -> Result<usize, LuaError> {
+    let s = vm.check_string_local(args, 0)?;
+    let len = vm.heap.string(s).len();
+    charge_copy(vm, len)?;
+    if !vm.heap.string(s).iter().any(needs_change) {
+        return vm.results_slots(&[SlotVal::String(s)]);
+    }
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, src) in buf[..len].iter_mut().zip(vm.heap.string(s)) {
+            *dst = map_byte(src);
+        }
+        return vm.push_string(&buf[..len]);
+    }
+    vm.with_transient(len, |vm| {
+        let out: Vec<u8> = vm.heap.string(s).iter().map(map_byte).collect();
+        vm.push_string(&out)
+    })
 }
 
 fn upper(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_local(args, 0)?;
-    let len = vm.heap.string(s).len();
-    charge_copy(vm, len)?;
-    vm.with_transient(len, |vm| {
-        let out = vm.heap.string(s).to_ascii_uppercase();
-        vm.push_string(&out)
-    })
+    map_case(vm, args, u8::is_ascii_lowercase, u8::to_ascii_uppercase)
 }
 
 fn lower(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let s = vm.check_string_local(args, 0)?;
-    let len = vm.heap.string(s).len();
-    charge_copy(vm, len)?;
-    vm.with_transient(len, |vm| {
-        let out = vm.heap.string(s).to_ascii_lowercase();
-        vm.push_string(&out)
-    })
+    map_case(vm, args, u8::is_ascii_uppercase, u8::to_ascii_lowercase)
 }
 
 fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
+    if len <= 1 {
+        return vm.results_slots(&[SlotVal::String(s)]);
+    }
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf[..len].iter_mut().zip(vm.heap.string(s).iter().rev()) {
+            *dst = src;
+        }
+        return vm.push_string(&buf[..len]);
+    }
     vm.with_transient(len, |vm| {
         let mut reversed = vm.heap.string(s).to_vec();
         reversed.reverse();
@@ -213,12 +241,24 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
     if needle.len() > haystack.len() {
         return Ok(None);
     }
-    let scratch = needle
-        .len()
-        .checked_mul(8)
-        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-    let _guard = vm.heap.reserve_transient(scratch)?;
-    let mut failure = vec![0usize; needle.len()];
+    if needle.len() == 1 {
+        let b = needle[0];
+        return Ok(haystack.iter().position(|&c| c == b));
+    }
+    let mut stack_failure = [0usize; 32];
+    let mut heap_failure;
+    let _guard;
+    let failure: &mut [usize] = if needle.len() <= stack_failure.len() {
+        &mut stack_failure[..needle.len()]
+    } else {
+        let scratch = needle
+            .len()
+            .checked_mul(8)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        _guard = vm.heap.reserve_transient(scratch)?;
+        heap_failure = vec![0usize; needle.len()];
+        &mut heap_failure
+    };
     let mut k = 0;
     for i in 1..needle.len() {
         while k > 0 && needle[i] != needle[k] {
@@ -246,32 +286,47 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
 
 // --- patterns ------------------------------------------------------------------------------------------------
 
+/// Interns a slice of an existing heap string without cloning its `Arc` when short.
+fn slice_string_slot(
+    vm: &mut Vm,
+    source_id: LocalHandle,
+    start: usize,
+    len: usize,
+) -> Result<SlotVal, LuaError> {
+    if len == 0 {
+        return vm.new_string_slot(b"");
+    }
+    if len <= 64 {
+        let mut buf = [0u8; 64];
+        buf[..len].copy_from_slice(&vm.heap.string(source_id)[start..start + len]);
+        return vm.new_string_slot(&buf[..len]);
+    }
+    let arc = vm.heap.string_arc(source_id);
+    vm.new_string_slot(&arc[start..start + len])
+}
+
 /// The value of capture `i` (or the whole match when the pattern has none).
 pub(crate) fn capture_value(
     vm: &mut Vm,
     source: &[u8],
-    captures: &[Capture],
+    captures: &CaptureBuf,
     i: usize,
     start: usize,
     end: usize,
 ) -> Result<SlotVal, LuaError> {
-    if i >= captures.len() {
-        if i == 0 {
-            return vm.new_string_slot(&source[start..end]);
-        }
-        return Err(vm.error("invalid capture index"));
-    }
-    match captures[i] {
-        Capture::Span(s, l) => vm.new_string_slot(&source[s..s + l]),
-        Capture::Position(p) => Ok(SlotVal::Number((p + 1) as f64)),
-        Capture::Unfinished(_) => Err(vm.error("unfinished capture")),
+    match captures.get(i) {
+        None if i == 0 => vm.new_string_slot(&source[start..end]),
+        None => Err(vm.error("invalid capture index")),
+        Some(Capture::Span(s, l)) => vm.new_string_slot(&source[s..s + l]),
+        Some(Capture::Position(p)) => Ok(SlotVal::Number((p + 1) as f64)),
+        Some(Capture::Unfinished(_)) => Err(vm.error("unfinished capture")),
     }
 }
 
-fn push_captures(
+fn push_captures_from_id(
     vm: &mut Vm,
-    source: &[u8],
-    captures: &[Capture],
+    source_id: LocalHandle,
+    captures: &CaptureBuf,
     start: usize,
     end: usize,
     whole: bool,
@@ -282,7 +337,13 @@ fn push_captures(
         captures.len()
     };
     for i in 0..count {
-        let value = capture_value(vm, source, captures, i, start, end)?;
+        let value = match captures.get(i) {
+            None if i == 0 => slice_string_slot(vm, source_id, start, end - start)?,
+            None => return Err(vm.error("invalid capture index")),
+            Some(Capture::Span(s, l)) => slice_string_slot(vm, source_id, s, l)?,
+            Some(Capture::Position(p)) => SlotVal::Number((p + 1) as f64),
+            Some(Capture::Unfinished(_)) => return Err(vm.error("unfinished capture")),
+        };
         vm.push(value)?;
     }
     Ok(count)
@@ -298,71 +359,136 @@ pub(crate) fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Match
     )
 }
 
-fn find_match(
-    vm: &mut Vm,
-    source: &[u8],
-    pattern: &[u8],
+fn run_find(
+    m: &mut Matcher<'_>,
     init: usize,
     anchored: bool,
     check_captures: bool,
-) -> Result<Option<(usize, usize, Vec<Capture>)>, LuaError> {
-    let p = usize::from(anchored);
-    let mut m = matcher(vm, source, pattern);
-    let mut s = init;
-    let outcome = loop {
-        if s > source.len() {
-            break Ok(None);
+) -> Result<Option<(usize, usize)>, super::pattern::PatternError> {
+    if anchored {
+        let Some(end) = m.run(init, 1)? else {
+            return Ok(None);
+        };
+        if check_captures {
+            m.check_captures()?;
         }
-        match m.run(s, p) {
-            Ok(Some(end)) => break Ok(Some((s, end))),
-            Ok(None) if anchored => break Ok(None),
-            Ok(None) => s += 1,
-            Err(e) => break Err(e),
+        return Ok(Some((init, end)));
+    }
+    let outcome = match m.prepare_unanchored()? {
+        FirstItem::ExactSingle(pred) => {
+            m.clear_captures();
+            if let Some(hit) = m.skip_to(init, pred)? {
+                m.spend_step()?;
+                Some((hit, hit + 1))
+            } else {
+                None
+            }
+        }
+        FirstItem::Prefix(pred) => {
+            let mut s = init;
+            loop {
+                let Some(hit) = m.skip_to(s, pred)? else {
+                    break None;
+                };
+                if let Some(end) = m.run(hit, 0)? {
+                    break Some((hit, end));
+                }
+                s = hit + 1;
+            }
+        }
+        FirstItem::None => {
+            let mut s = init;
+            loop {
+                if s > m.source.len() {
+                    break None;
+                }
+                if let Some(end) = m.run(s, 0)? {
+                    break Some((s, end));
+                }
+                s += 1;
+            }
         }
     };
-    vm.heap.fuel.left = m.fuel;
-    let Some((start, end)) = outcome.map_err(|e| e.into_lua(vm))? else {
+    let Some((start, end)) = outcome else {
         return Ok(None);
     };
     if check_captures {
-        m.check_captures().map_err(|e| e.into_lua(vm))?;
+        m.check_captures()?;
     }
-    Ok(Some((start, end, m.captures)))
+    Ok(Some((start, end)))
+}
+
+fn find_with_ids(
+    vm: &mut Vm,
+    source_id: LocalHandle,
+    pattern_id: LocalHandle,
+    init: usize,
+    anchored: bool,
+    check_captures: bool,
+) -> Result<Option<(usize, usize, CaptureBuf)>, LuaError> {
+    let (outcome, fuel_left, captures) = {
+        let mut m = matcher(vm, vm.heap.string(source_id), vm.heap.string(pattern_id));
+        let outcome = run_find(&mut m, init, anchored, check_captures);
+        let fuel_left = m.fuel;
+        let captures = matches!(outcome, Ok(Some(_))).then(|| m.take_captures());
+        (outcome, fuel_left, captures)
+    };
+    vm.heap.fuel.left = fuel_left;
+    let Some((start, end)) = outcome.map_err(|e| e.into_lua(vm))? else {
+        return Ok(None);
+    };
+    Ok(Some((start, end, captures.expect("captures on match"))))
 }
 
 fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
-    let source = vm.check_string_arc(args, 0)?;
-    let pattern = vm.check_string_arc(args, 1)?;
+    let source_id = vm.check_string_local(args, 0)?;
+    let pattern_id = vm.check_string_local(args, 1)?;
+    let source_len = vm.heap.string(source_id).len();
     // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
-    let init = (position(opt_index(vm, args, 2, 1)?, source.len()).max(1) - 1)
-        .min(source.len() as i64) as usize;
+    let init = (position(opt_index(vm, args, 2, 1)?, source_len).max(1) - 1).min(source_len as i64)
+        as usize;
     let plain = vm.arg_slot(args, 3).is_truthy();
+    let pat_len = vm.heap.string(pattern_id).len();
     if find && !plain {
         // Whether the pattern is plain is a scan of it: paid first.
-        vm.charge_fuel(pattern.len() as u64 / 16)?;
+        vm.charge_fuel(pat_len as u64 / 16)?;
     }
-    if find && (plain || is_plain(&pattern)) {
-        vm.charge_fuel((source.len().saturating_sub(init) + pattern.len()) as u64 / 16)?;
-        let found = search(vm, &source[init..], &pattern)?;
+    if find && (plain || is_plain(vm.heap.string(pattern_id))) {
+        vm.charge_fuel((source_len.saturating_sub(init) + pat_len) as u64 / 16)?;
+        let found = if pat_len == 0 {
+            Some(0)
+        } else if pat_len > source_len.saturating_sub(init) {
+            None
+        } else if pat_len == 1 {
+            let b = vm.heap.string(pattern_id)[0];
+            vm.heap.string(source_id)[init..]
+                .iter()
+                .position(|&c| c == b)
+        } else {
+            let source = vm.heap.string_arc(source_id);
+            let pattern = vm.heap.string_arc(pattern_id);
+            search(vm, &source[init..], &pattern)?
+        };
         return match found {
             Some(at) => vm.results_slots(&[
                 SlotVal::Number((init + at + 1) as f64),
-                SlotVal::Number((init + at + pattern.len()) as f64),
+                SlotVal::Number((init + at + pat_len) as f64),
             ]),
             None => vm.results_slots(&[SlotVal::Nil]),
         };
     }
-    let anchored = pattern.first() == Some(&b'^');
-    let Some((start, end, captures)) = find_match(vm, &source, &pattern, init, anchored, true)?
+    let anchored = vm.heap.string(pattern_id).first() == Some(&b'^');
+    let Some((start, end, captures)) =
+        find_with_ids(vm, source_id, pattern_id, init, anchored, true)?
     else {
         return vm.results_slots(&[SlotVal::Nil]);
     };
     if find {
         vm.push(SlotVal::Number((start + 1) as f64))?;
         vm.push(SlotVal::Number(end as f64))?;
-        Ok(2 + push_captures(vm, &source, &captures, start, end, false)?)
+        Ok(2 + push_captures_from_id(vm, source_id, &captures, start, end, false)?)
     } else {
-        push_captures(vm, &source, &captures, start, end, true)
+        push_captures_from_id(vm, source_id, &captures, start, end, true)
     }
 }
 
@@ -375,26 +501,25 @@ fn match_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::String(source) = vm.native_upvalue(args, 0) else {
+    let SlotVal::String(source_id) = vm.native_upvalue(args, 0) else {
         unreachable!("gmatch keeps its string")
     };
-    let SlotVal::String(pattern) = vm.native_upvalue(args, 1) else {
+    let SlotVal::String(pattern_id) = vm.native_upvalue(args, 1) else {
         unreachable!("gmatch keeps its pattern")
     };
     let SlotVal::Number(at) = vm.native_upvalue(args, 2) else {
         unreachable!("gmatch keeps its position")
     };
-    let source = vm.heap.string_arc(source);
-    let pattern = vm.heap.string_arc(pattern);
     let Some((start, end, captures)) =
-        find_match(vm, &source, &pattern, at as usize, false, false)?
+        find_with_ids(vm, source_id, pattern_id, at as usize, false, false)?
     else {
-        set_upvalue(vm, args, 2, SlotVal::Number((source.len() + 1) as f64));
+        let end_pos = (vm.heap.string(source_id).len() + 1) as f64;
+        set_upvalue(vm, args, 2, SlotVal::Number(end_pos));
         return Ok(0);
     };
     let next = if end == start { end + 1 } else { end };
     set_upvalue(vm, args, 2, SlotVal::Number(next as f64));
-    push_captures(vm, &source, &captures, start, end, true)
+    push_captures_from_id(vm, source_id, &captures, start, end, true)
 }
 
 fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: SlotVal) {
@@ -425,85 +550,183 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 /// so no Lua callback or metamethod can ever execute.
 pub(crate) fn gsub_sync(
     vm: &mut Vm,
+    source_id: LocalHandle,
     source: &[u8],
     pattern: &[u8],
     replacement: SlotVal,
     max: i64,
     anchored: bool,
 ) -> Result<(SlotVal, i64), LuaError> {
+    if max <= 0 {
+        return Ok((SlotVal::String(source_id), 0));
+    }
     let p = usize::from(anchored);
+    let repl_str = match replacement {
+        SlotVal::String(r) => {
+            let arc = vm.heap.string_arc(r);
+            let has_pct = arc.contains(&b'%');
+            Some((arc, has_pct))
+        }
+        _ => None,
+    };
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
         let mut m = matcher(vm, source, pattern);
-        let mut s = 0;
+        let first = if anchored {
+            FirstItem::None
+        } else {
+            let res = m.prepare_unanchored();
+            vm.heap.fuel.left = m.fuel;
+            res.map_err(|e| e.into_lua(vm))?
+        };
+        let mut s = 0usize;
+        let mut last_copied = 0usize;
         let mut count = 0i64;
         while count < max {
-            m.fuel = vm.heap.fuel.left;
-            let outcome = m.run(s, p);
-            vm.heap.fuel.left = m.fuel;
-            let end = outcome.map_err(|e| e.into_lua(vm))?;
+            let end = match first {
+                FirstItem::ExactSingle(pred) => {
+                    m.clear_captures();
+                    m.fuel = vm.heap.fuel.left;
+                    let hit = m.skip_to(s, pred);
+                    vm.heap.fuel.left = m.fuel;
+                    let Some(hit) = hit.map_err(|e| e.into_lua(vm))? else {
+                        break;
+                    };
+                    s = hit;
+                    Some(hit + 1)
+                }
+                FirstItem::Prefix(pred) => {
+                    m.fuel = vm.heap.fuel.left;
+                    let hit = m.skip_to(s, pred);
+                    vm.heap.fuel.left = m.fuel;
+                    let Some(hit) = hit.map_err(|e| e.into_lua(vm))? else {
+                        break;
+                    };
+                    s = hit;
+                    m.fuel = vm.heap.fuel.left;
+                    let outcome = m.run(s, 0);
+                    vm.heap.fuel.left = m.fuel;
+                    outcome.map_err(|e| e.into_lua(vm))?
+                }
+                FirstItem::None => {
+                    m.fuel = vm.heap.fuel.left;
+                    let outcome = m.run(s, p);
+                    vm.heap.fuel.left = m.fuel;
+                    outcome.map_err(|e| e.into_lua(vm))?
+                }
+            };
             if let Some(end) = end {
+                if s > last_copied {
+                    out.extend(vm, &source[last_copied..s])?;
+                }
                 count += 1;
-                add_value_sync(vm, out, source, &m.captures, s, end, replacement)?;
-            }
-            match end {
-                Some(end) if end > s => s = end,
-                _ if s < source.len() => {
+                add_value_sync(
+                    vm,
+                    out,
+                    source,
+                    m.captures(),
+                    s,
+                    end,
+                    replacement,
+                    repl_str.as_ref(),
+                )?;
+                if end > s {
+                    s = end;
+                    last_copied = end;
+                } else if s < source.len() {
                     out.push(vm, source[s])?;
                     s += 1;
+                    last_copied = s;
+                } else {
+                    last_copied = source.len();
+                    break;
                 }
-                _ => break,
+            } else if s < source.len() {
+                s += 1;
+            } else {
+                break;
             }
             vm.charge_fuel(1)?;
             if anchored {
                 break;
             }
         }
-        out.extend(vm, &source[s.min(source.len())..])?;
+        if count == 0 {
+            return Ok((SlotVal::String(source_id), 0));
+        }
+        if last_copied < source.len() {
+            out.extend(vm, &source[last_copied..])?;
+        }
         let result = vm.new_string_slot(out.as_slice())?;
         Ok((result, count))
     })
 }
 
+fn push_capture_to_buf(
+    vm: &mut Vm,
+    out: &mut VmBuf,
+    source: &[u8],
+    captures: &CaptureBuf,
+    index: usize,
+    start: usize,
+    end: usize,
+) -> Result<(), LuaError> {
+    if index == 0 {
+        return out.extend(vm, &source[start..end]);
+    }
+    let i = index - 1;
+    match captures.get(i) {
+        None if i == 0 => out.extend(vm, &source[start..end]),
+        None => Err(vm.error("invalid capture index")),
+        Some(Capture::Span(s, l)) => out.extend(vm, &source[s..s + l]),
+        Some(Capture::Position(p)) => out.extend_number(vm, (p + 1) as f64),
+        Some(Capture::Unfinished(_)) => Err(vm.error("unfinished capture")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_value_sync(
     vm: &mut Vm,
     out: &mut VmBuf,
     source: &[u8],
-    captures: &[Capture],
+    captures: &CaptureBuf,
     start: usize,
     end: usize,
     replacement: SlotVal,
+    repl_str: Option<&(std::sync::Arc<[u8]>, bool)>,
 ) -> Result<(), LuaError> {
-    let value = match replacement {
-        SlotVal::String(r) => {
-            let r = vm.heap.string_arc(r);
-            vm.charge_fuel(r.len() as u64 / 4)?;
-            let mut i = 0;
-            while i < r.len() {
-                let c = r[i];
-                i += 1;
-                if c != b'%' {
-                    out.push(vm, c)?;
-                    continue;
-                }
-                // A `%` that ends the replacement stands for the NUL that ends C's string, as in LuaJIT.
-                let d = r.get(i).copied().unwrap_or(0);
-                i += 1;
-                if d.is_ascii_digit() {
-                    let index = usize::from(d - b'0');
-                    if index == 0 {
-                        out.extend(vm, &source[start..end])?;
-                    } else {
-                        let value = capture_value(vm, source, captures, index - 1, start, end)?;
-                        out.extend_value(vm, value)?;
-                    }
-                } else {
-                    out.push(vm, d)?;
-                }
-            }
-            return Ok(());
+    if let Some((r, has_pct)) = repl_str {
+        vm.charge_fuel(r.len() as u64 / 4)?;
+        if !*has_pct {
+            return out.extend(vm, r);
         }
+        let mut i = 0usize;
+        while let Some(rel) = r[i..].iter().position(|&b| b == b'%') {
+            if rel > 0 {
+                out.extend(vm, &r[i..i + rel])?;
+            }
+            i += rel + 1;
+            // A `%` that ends the replacement stands for the NUL that ends C's string, as in LuaJIT.
+            let d = if i < r.len() {
+                let b = r[i];
+                i += 1;
+                b
+            } else {
+                0
+            };
+            if d.is_ascii_digit() {
+                push_capture_to_buf(vm, out, source, captures, usize::from(d - b'0'), start, end)?;
+            } else {
+                out.push(vm, d)?;
+            }
+        }
+        if i < r.len() {
+            out.extend(vm, &r[i..])?;
+        }
+        return Ok(());
+    }
+    let value = match replacement {
         SlotVal::Table(t) => {
             let key = capture_value(vm, source, captures, 0, start, end)?;
             vm.index(SlotVal::Table(t), key)?

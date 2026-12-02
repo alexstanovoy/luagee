@@ -93,3 +93,40 @@ fn incomplete_captures_and_balanced_items_report_specific_errors() {
         Err(PatternError::Message("unbalanced pattern"))
     ));
 }
+
+#[test]
+fn prefilter_capture_overflow_and_trailing_percent_gsub_match_lua_5_1() {
+    let mut lua = crate::Lua::new(
+        crate::Limits::DEFAULT,
+        crate::Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    lua.exec(
+        "pattern_edge_cases",
+        br#"
+            -- Position capture at pattern start must not be treated as literal '(' by prefilter.
+            local p1, cap, p2 = string.match("hello world", "()(%w+)()")
+            assert(p1 == 1 and cap == "hello" and p2 == 6)
+
+            -- Trailing '%' in gsub replacement stands for NUL byte without out-of-bounds slice.
+            local out, n = string.gsub("ab", "a", "%")
+            assert(out == "\0b" and n == 1)
+
+            -- >8 captures spill cleanly out of the inline capture buffer.
+            local c1,c2,c3,c4,c5,c6,c7,c8,c9,c10 = string.match(
+                "abcdefghij",
+                "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)"
+            )
+            assert(c1=="a" and c8=="h" and c9=="i" and c10=="j")
+
+            -- Character set ranges spanning 64-bit word boundaries and negated classes.
+            assert(string.match("123?@AZ[`az{\255", "[?-\255]+") == "?@AZ[`az{\255")
+            assert(string.match("  \t\nabc", "[^%s]+") == "abc")
+            assert(string.gsub("abc", "[x]", "y") == "abc")
+        "#,
+    )
+    .expect("pattern edge cases pass");
+}

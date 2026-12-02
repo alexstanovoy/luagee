@@ -30,10 +30,86 @@ impl PatternError {
     }
 }
 
+/// Inline buffer for up to 8 pattern captures; spills to a heap box only when a pattern uses 9..=32 captures.
+const INLINE_CAPTURES: usize = 8;
+
+#[derive(Clone)]
+pub(crate) struct CaptureBuf {
+    inline: [Capture; INLINE_CAPTURES],
+    extra: Option<Box<[Capture; MAX_CAPTURES - INLINE_CAPTURES]>>,
+    len: usize,
+}
+
+impl CaptureBuf {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            inline: [Capture::Position(0); INLINE_CAPTURES],
+            extra: None,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> Option<Capture> {
+        if index >= self.len {
+            return None;
+        }
+        if index < INLINE_CAPTURES {
+            Some(self.inline[index])
+        } else {
+            Some(self.extra.as_ref().expect("extra captures")[index - INLINE_CAPTURES])
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, cap: Capture) {
+        let i = self.len;
+        if i < INLINE_CAPTURES {
+            self.inline[i] = cap;
+        } else {
+            let extra = self.extra.get_or_insert_with(|| {
+                Box::new([Capture::Position(0); MAX_CAPTURES - INLINE_CAPTURES])
+            });
+            extra[i - INLINE_CAPTURES] = cap;
+        }
+        self.len = i + 1;
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) {
+        self.len -= 1;
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, cap: Capture) {
+        if index < INLINE_CAPTURES {
+            self.inline[index] = cap;
+        } else {
+            self.extra.as_mut().expect("extra captures")[index - INLINE_CAPTURES] = cap;
+        }
+    }
+}
+
 pub(crate) struct Matcher<'a> {
     pub(crate) source: &'a [u8],
     pattern: &'a [u8],
-    pub(crate) captures: Vec<Capture>,
+    captures: CaptureBuf,
     depth: u32,
     max_depth: u32,
     pub(crate) fuel: u64,
@@ -41,6 +117,175 @@ pub(crate) struct Matcher<'a> {
 }
 
 type Step = Result<Option<usize>, PatternError>;
+
+const CLASS_NEG: u16 = 1 << 15;
+const CLASS_LETTERS: [u8; 11] = *b"acdglpsuwxz";
+
+const CLASS_BITS: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let c = i as u8;
+        let flags = [
+            c.is_ascii_alphabetic(),
+            c.is_ascii_control(),
+            c.is_ascii_digit(),
+            c.is_ascii_graphic(),
+            c.is_ascii_lowercase(),
+            c.is_ascii_punctuation(),
+            matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
+            c.is_ascii_uppercase(),
+            c.is_ascii_alphanumeric(),
+            c.is_ascii_hexdigit(),
+            c == 0,
+        ];
+        let mut bits = 0u16;
+        let mut k = 0usize;
+        while k < flags.len() {
+            if flags[k] {
+                bits |= 1u16 << k;
+            }
+            k += 1;
+        }
+        table[i] = bits;
+        i += 1;
+    }
+    table
+};
+
+const CLASS_SPEC: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut k = 0usize;
+    while k < CLASS_LETTERS.len() {
+        let lower = CLASS_LETTERS[k];
+        let bit = 1u16 << k;
+        table[lower as usize] = bit;
+        table[lower.to_ascii_uppercase() as usize] = bit | CLASS_NEG;
+        k += 1;
+    }
+    table
+};
+
+const CLASS_SET: [[u64; 4]; 11] = {
+    let mut sets = [[0u64; 4]; 11];
+    let mut k = 0usize;
+    while k < 11 {
+        let mask = 1u16 << k;
+        let mut c = 0usize;
+        while c < 256 {
+            if (CLASS_BITS[c] & mask) != 0 {
+                sets[k][c >> 6] |= 1u64 << (c & 63);
+            }
+            c += 1;
+        }
+        k += 1;
+    }
+    sets
+};
+
+/// Compiled 256-bit character set for `[...]` items.
+#[derive(Clone, Copy)]
+pub(crate) struct CharSet([u64; 4]);
+
+impl CharSet {
+    #[inline(always)]
+    pub(crate) fn contains(&self, c: u8) -> bool {
+        (self.0[usize::from(c >> 6)] & (1u64 << (c & 63))) != 0
+    }
+
+    fn compile(pattern: &[u8], p: usize, end: usize) -> Self {
+        let mut i = p + 1;
+        let mut negate = false;
+        if pattern[i] == b'^' {
+            negate = true;
+            i += 1;
+        }
+        let last = end - 1;
+        let mut bits = [0u64; 4];
+        while i < last {
+            crate::work::visit(crate::work::Work::Bytes, 1);
+            if pattern[i] == b'%' {
+                i += 1;
+                let class = pattern[i];
+                let spec = CLASS_SPEC[usize::from(class)];
+                if spec == 0 {
+                    bits[usize::from(class >> 6)] |= 1u64 << (class & 63);
+                } else {
+                    let words = CLASS_SET[(spec & !CLASS_NEG).trailing_zeros() as usize];
+                    if (spec & CLASS_NEG) != 0 {
+                        for w in 0..4 {
+                            bits[w] |= !words[w];
+                        }
+                    } else {
+                        for w in 0..4 {
+                            bits[w] |= words[w];
+                        }
+                    }
+                }
+                i += 1;
+            } else if pattern.get(i + 1) == Some(&b'-') && i + 2 < last {
+                let lo = pattern[i];
+                let hi = pattern[i + 2];
+                if lo <= hi {
+                    let lo_word = usize::from(lo >> 6);
+                    let hi_word = usize::from(hi >> 6);
+                    let lo_mask = !0u64 << (lo & 63);
+                    let hi_mask = !0u64 >> (63 - (hi & 63));
+                    if lo_word == hi_word {
+                        bits[lo_word] |= lo_mask & hi_mask;
+                    } else {
+                        bits[lo_word] |= lo_mask;
+                        bits[lo_word + 1..hi_word].fill(!0u64);
+                        bits[hi_word] |= hi_mask;
+                    }
+                }
+                i += 3;
+            } else {
+                let b = pattern[i];
+                bits[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                i += 1;
+            }
+        }
+        if negate {
+            for w in &mut bits {
+                *w = !*w;
+            }
+        }
+        CharSet(bits)
+    }
+}
+
+/// Precompiled single-byte matcher for repeated items (`*`, `+`, `-`) and unanchored prefiltering.
+#[derive(Clone, Copy)]
+pub(crate) enum ItemPred {
+    Any,
+    Byte(u8),
+    Class(u16),
+    Set(CharSet),
+}
+
+impl ItemPred {
+    #[inline(always)]
+    pub(crate) fn matches(&self, c: u8) -> bool {
+        match *self {
+            ItemPred::Any => true,
+            ItemPred::Byte(b) => c == b,
+            ItemPred::Class(spec) => {
+                ((CLASS_BITS[usize::from(c)] & (spec & !CLASS_NEG)) != 0)
+                    ^ ((spec & CLASS_NEG) != 0)
+            }
+            ItemPred::Set(set) => set.contains(c),
+        }
+    }
+}
+
+/// Fast prefilter derived from the leading mandatory item of an unanchored pattern.
+#[derive(Clone, Copy)]
+pub(crate) enum FirstItem {
+    None,
+    Prefix(ItemPred),
+    ExactSingle(ItemPred),
+}
 
 fn class_end(pattern: &[u8], mut p: usize) -> Result<usize, PatternError> {
     let c = pattern[p];
@@ -77,25 +322,13 @@ fn class_end(pattern: &[u8], mut p: usize) -> Result<usize, PatternError> {
     Ok(p)
 }
 
+#[inline(always)]
 fn single_class(c: u8, class: u8) -> bool {
-    let matched = match class.to_ascii_lowercase() {
-        b'a' => c.is_ascii_alphabetic(),
-        b'c' => c.is_ascii_control(),
-        b'd' => c.is_ascii_digit(),
-        b'g' => c.is_ascii_graphic(),
-        b'l' => c.is_ascii_lowercase(),
-        b'p' => c.is_ascii_punctuation(),
-        b's' => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
-        b'u' => c.is_ascii_uppercase(),
-        b'w' => c.is_ascii_alphanumeric(),
-        b'x' => c.is_ascii_hexdigit(),
-        b'z' => c == 0,
-        _ => return class == c,
-    };
-    if class.is_ascii_uppercase() {
-        !matched
+    let spec = CLASS_SPEC[usize::from(class)];
+    if spec == 0 {
+        c == class
     } else {
-        matched
+        ((CLASS_BITS[usize::from(c)] & (spec & !CLASS_NEG)) != 0) ^ ((spec & CLASS_NEG) != 0)
     }
 }
 
@@ -152,12 +385,27 @@ impl<'a> Matcher<'a> {
         Matcher {
             source,
             pattern,
-            captures: Vec::new(),
+            captures: CaptureBuf::new(),
             depth: 0,
             max_depth,
             fuel,
             fuel_limit,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn captures(&self) -> &CaptureBuf {
+        &self.captures
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_captures(&mut self) -> CaptureBuf {
+        std::mem::replace(&mut self.captures, CaptureBuf::new())
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_captures(&mut self) {
+        self.captures.clear();
     }
 
     fn spend_many(&mut self, amount: u64) -> Result<(), PatternError> {
@@ -215,6 +463,121 @@ impl<'a> Matcher<'a> {
             self.spend_many(((end - p) / 16) as u64)?;
         }
         Ok(single_match(c, self.pattern, p, end))
+    }
+
+    /// Compiles `pattern[p..end]` into an [`ItemPred`], paying the set scan fuel once for `[...]`.
+    fn compile_item(&mut self, p: usize, end: usize) -> Result<ItemPred, PatternError> {
+        match self.pattern[p] {
+            b'.' => Ok(ItemPred::Any),
+            b'%' => {
+                let class = self.pattern[p + 1];
+                let spec = CLASS_SPEC[usize::from(class)];
+                if spec == 0 {
+                    Ok(ItemPred::Byte(class))
+                } else {
+                    Ok(ItemPred::Class(spec))
+                }
+            }
+            b'[' => {
+                self.spend_many(((end - p) / 16) as u64)?;
+                Ok(ItemPred::Set(CharSet::compile(self.pattern, p, end)))
+            }
+            other => Ok(ItemPred::Byte(other)),
+        }
+    }
+
+    /// Precompiles the leading mandatory item of an unanchored pattern so search loops can skip non-matching bytes.
+    pub(crate) fn prepare_unanchored(&mut self) -> Result<FirstItem, PatternError> {
+        if self.pattern.is_empty() || self.max_depth == 0 {
+            return Ok(FirstItem::None);
+        }
+        let mut p = 0usize;
+        let mut peeled = 0u32;
+        while self.pattern.get(p) == Some(&b'(')
+            && self.pattern.get(p + 1) != Some(&b')')
+            && peeled < 4
+            && peeled + 2 <= self.max_depth
+        {
+            p += 1;
+            peeled += 1;
+        }
+        if p >= self.pattern.len() {
+            return Ok(FirstItem::None);
+        }
+        match self.pattern[p] {
+            b'(' | b')' => return Ok(FirstItem::None),
+            b'$' if p + 1 == self.pattern.len() => return Ok(FirstItem::None),
+            b'%' => match self.pattern.get(p + 1) {
+                None | Some(b'b' | b'f') => return Ok(FirstItem::None),
+                Some(d) if d.is_ascii_digit() => return Ok(FirstItem::None),
+                _ => {}
+            },
+            _ => {}
+        }
+        let end = self.item_end(p)?;
+        if matches!(self.pattern.get(end), Some(b'*' | b'?' | b'-')) {
+            return Ok(FirstItem::None);
+        }
+        let pred = self.compile_item(p, end)?;
+        if peeled == 0 && end == self.pattern.len() {
+            Ok(FirstItem::ExactSingle(pred))
+        } else if matches!(pred, ItemPred::Any) {
+            Ok(FirstItem::None)
+        } else {
+            Ok(FirstItem::Prefix(pred))
+        }
+    }
+
+    /// Advances from `s` to the first source byte matching `pred`, paying 1 fuel per skipped byte.
+    pub(crate) fn skip_to(
+        &mut self,
+        s: usize,
+        pred: ItemPred,
+    ) -> Result<Option<usize>, PatternError> {
+        if s >= self.source.len() {
+            return Ok(None);
+        }
+        let rest = &self.source[s..];
+        let max_steps = usize::try_from(self.fuel).unwrap_or(usize::MAX);
+        let scan_len = rest.len().min(max_steps);
+        let pos = match pred {
+            ItemPred::Any => (scan_len > 0).then_some(0),
+            ItemPred::Byte(b) => rest[..scan_len].iter().position(|&c| c == b),
+            ItemPred::Class(spec) => {
+                let neg = (spec & CLASS_NEG) != 0;
+                let mask = spec & !CLASS_NEG;
+                rest[..scan_len]
+                    .iter()
+                    .position(|&c| ((CLASS_BITS[usize::from(c)] & mask) != 0) ^ neg)
+            }
+            ItemPred::Set(set) => rest[..scan_len].iter().position(|&c| set.contains(c)),
+        };
+        match pos {
+            Some(offset) => {
+                if offset > 0 {
+                    self.fuel -= offset as u64;
+                    crate::work::visit(crate::work::Work::Steps, offset);
+                }
+                Ok(Some(s + offset))
+            }
+            None => {
+                if scan_len > 0 {
+                    self.fuel -= scan_len as u64;
+                    crate::work::visit(crate::work::Work::Steps, scan_len);
+                }
+                if scan_len < rest.len() {
+                    Err(PatternError::Limit(self.fuel_limit))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Consumes 1 fuel step (used by callers running an `ExactSingle` fast path).
+    #[inline]
+    pub(crate) fn spend_step(&mut self) -> Result<(), PatternError> {
+        self.spend()
     }
 
     /// Tries to match the pattern from `p` against the source from `s`; the end of the match, if any.
@@ -286,28 +649,32 @@ impl<'a> Matcher<'a> {
                 _ => {}
             }
             let end = self.item_end(p)?;
-            let current = self.source.get(s).copied();
-            let matched = self.item_matches(current, p, end)?;
             match self.pattern.get(end) {
+                Some(b'*') => {
+                    let pred = self.compile_item(p, end)?;
+                    return self.max_expand(s, pred, end + 1);
+                }
+                Some(b'+') => {
+                    let pred = self.compile_item(p, end)?;
+                    return if self.source.get(s).is_some_and(|&c| pred.matches(c)) {
+                        self.max_expand(s + 1, pred, end + 1)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Some(b'-') => return self.min_expand(s, p, end),
                 Some(b'?') => {
-                    if matched {
+                    let current = self.source.get(s).copied();
+                    if self.item_matches(current, p, end)? {
                         if let Some(result) = self.do_match(s + 1, end + 1)? {
                             return Ok(Some(result));
                         }
                     }
                     p = end + 1;
                 }
-                Some(b'*') => return self.max_expand(s, p, end),
-                Some(b'+') => {
-                    return if matched {
-                        self.max_expand(s + 1, p, end)
-                    } else {
-                        Ok(None)
-                    };
-                }
-                Some(b'-') => return self.min_expand(s, p, end),
                 _ => {
-                    if !matched {
+                    let current = self.source.get(s).copied();
+                    if !self.item_matches(current, p, end)? {
                         return Ok(None);
                     }
                     s += 1;
@@ -317,14 +684,42 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn max_expand(&mut self, s: usize, p: usize, end: usize) -> Step {
-        let mut count = 0;
-        while self.item_matches(self.source.get(s + count).copied(), p, end)? {
-            self.spend()?;
-            count += 1;
+    fn max_expand(&mut self, s: usize, pred: ItemPred, next_p: usize) -> Step {
+        let rest = &self.source[s..];
+        let max_steps = usize::try_from(self.fuel).unwrap_or(usize::MAX);
+        let scan_len = rest.len().min(max_steps);
+        let mut count = 0usize;
+        match pred {
+            ItemPred::Any => count = scan_len,
+            ItemPred::Byte(b) => {
+                while count < scan_len && rest[count] == b {
+                    count += 1;
+                }
+            }
+            ItemPred::Class(spec) => {
+                let neg = (spec & CLASS_NEG) != 0;
+                let mask = spec & !CLASS_NEG;
+                while count < scan_len
+                    && (((CLASS_BITS[usize::from(rest[count])] & mask) != 0) ^ neg)
+                {
+                    count += 1;
+                }
+            }
+            ItemPred::Set(set) => {
+                while count < scan_len && set.contains(rest[count]) {
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.fuel -= count as u64;
+            crate::work::visit(crate::work::Work::Steps, count);
+        }
+        if count == max_steps && count < rest.len() && pred.matches(rest[count]) {
+            return Err(PatternError::Limit(self.fuel_limit));
         }
         loop {
-            if let Some(result) = self.do_match(s + count, end + 1)? {
+            if let Some(result) = self.do_match(s + count, next_p)? {
                 return Ok(Some(result));
             }
             if count == 0 {
@@ -335,16 +730,18 @@ impl<'a> Matcher<'a> {
     }
 
     fn min_expand(&mut self, mut s: usize, p: usize, end: usize) -> Step {
-        loop {
-            if let Some(result) = self.do_match(s, end + 1)? {
+        let next_p = end + 1;
+        if let Some(result) = self.do_match(s, next_p)? {
+            return Ok(Some(result));
+        }
+        let pred = self.compile_item(p, end)?;
+        while self.source.get(s).is_some_and(|&c| pred.matches(c)) {
+            s += 1;
+            if let Some(result) = self.do_match(s, next_p)? {
                 return Ok(Some(result));
             }
-            if self.item_matches(self.source.get(s).copied(), p, end)? {
-                s += 1;
-            } else {
-                return Ok(None);
-            }
         }
+        Ok(None)
     }
 
     fn start_capture(&mut self, s: usize, p: usize, position: bool) -> Step {
@@ -364,20 +761,23 @@ impl<'a> Matcher<'a> {
     }
 
     fn end_capture(&mut self, s: usize, p: usize) -> Step {
-        let Some(open) = self
-            .captures
-            .iter()
-            .rposition(|c| matches!(c, Capture::Unfinished(_)))
-        else {
+        let mut open = None;
+        for i in (0..self.captures.len()).rev() {
+            if matches!(self.captures.get(i), Some(Capture::Unfinished(_))) {
+                open = Some(i);
+                break;
+            }
+        }
+        let Some(open) = open else {
             return Err(PatternError::Message("invalid pattern capture"));
         };
-        let Capture::Unfinished(start) = self.captures[open] else {
+        let Some(Capture::Unfinished(start)) = self.captures.get(open) else {
             unreachable!()
         };
-        self.captures[open] = Capture::Span(start, s - start);
+        self.captures.set(open, Capture::Span(start, s - start));
         let result = self.do_match(s, p)?;
         if result.is_none() {
-            self.captures[open] = Capture::Unfinished(start);
+            self.captures.set(open, Capture::Unfinished(start));
         }
         Ok(result)
     }
@@ -410,11 +810,7 @@ impl<'a> Matcher<'a> {
 
     fn match_capture(&mut self, s: usize, digit: u8) -> Step {
         let index = usize::from(digit - b'0');
-        let (start, length) = match index
-            .checked_sub(1)
-            .and_then(|i| self.captures.get(i))
-            .copied()
-        {
+        let (start, length) = match index.checked_sub(1).and_then(|i| self.captures.get(i)) {
             Some(Capture::Span(start, length)) => (start, length),
             Some(Capture::Position(_)) => return Ok(None),
             _ => return Err(PatternError::Message("invalid capture index")),
@@ -434,12 +830,10 @@ impl<'a> Matcher<'a> {
 
     /// Checks no capture is left open after a match.
     pub(crate) fn check_captures(&self) -> Result<(), PatternError> {
-        if self
-            .captures
-            .iter()
-            .any(|c| matches!(c, Capture::Unfinished(_)))
-        {
-            return Err(PatternError::Message("unfinished capture"));
+        for i in 0..self.captures.len() {
+            if matches!(self.captures.get(i), Some(Capture::Unfinished(_))) {
+                return Err(PatternError::Message("unfinished capture"));
+            }
         }
         Ok(())
     }

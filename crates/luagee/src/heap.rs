@@ -787,6 +787,8 @@ pub(crate) struct Heap {
     mode_name: Option<LocalHandle>,
     /// Interned `"__gc"` string handle for O(1) finalizer lookup during separation.
     gc_name: Option<LocalHandle>,
+    /// Interned `""` empty string handle (always rooted by `Vm::names`) for O(1) empty-string interning.
+    empty_string: Option<LocalHandle>,
     /// Whether any table in this heap has ever had a non-nil `"__gc"` entry written to it.
     /// Allows GC cycles and `Lua::close` to skip `udata_head` walks completely (zero fuel, zero pointer chasing)
     /// when host/script userdata do not use `__gc` finalizers.
@@ -1233,6 +1235,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            empty_string: None,
             has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
@@ -1271,6 +1274,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            empty_string: None,
             has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
@@ -1349,6 +1353,11 @@ impl Heap {
     /// Registers the interned `"__gc"` handle once `Names` is initialized.
     pub(crate) fn set_gc_name(&mut self, gc: LocalHandle) {
         self.gc_name = Some(gc);
+    }
+
+    /// Registers the interned `""` handle once `Names` is initialized.
+    pub(crate) fn set_empty_string(&mut self, empty: LocalHandle) {
+        self.empty_string = Some(empty);
     }
 
     /// The current [`WeakMode`] of table `t` from its metatable's `"__mode"` field (O(1) via `Table::meta_mode`).
@@ -1517,6 +1526,11 @@ impl Heap {
 
     /// The interned string with these bytes, made if needed.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<LocalHandle, LuaError> {
+        if bytes.is_empty() {
+            if let Some(id) = self.empty_string {
+                return Ok(id);
+            }
+        }
         let hash = self.hasher.bytes(bytes);
         let mask = self.intern.len() - 1;
         let mut slot = home(hash) & mask;

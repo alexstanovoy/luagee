@@ -416,6 +416,7 @@ pub(crate) struct Names {
     pub(crate) mode: LocalHandle,
     pub(crate) name: LocalHandle,
     pub(crate) gc: LocalHandle,
+    pub(crate) empty: LocalHandle,
 }
 
 impl Names {
@@ -442,6 +443,7 @@ impl Names {
             mode: intern("__mode")?,
             name: intern("__name")?,
             gc: intern("__gc")?,
+            empty: intern("")?,
         })
     }
 
@@ -468,10 +470,11 @@ impl Names {
             mode: dummy,
             name: dummy,
             gc: dummy,
+            empty: dummy,
         }
     }
 
-    pub(super) fn all(&self) -> [LocalHandle; 20] {
+    pub(super) fn all(&self) -> [LocalHandle; 21] {
         [
             self.index,
             self.newindex,
@@ -493,6 +496,7 @@ impl Names {
             self.mode,
             self.name,
             self.gc,
+            self.empty,
         ]
     }
 }
@@ -969,6 +973,7 @@ impl Vm {
         let names = Names::new(&mut heap)?;
         heap.set_mode_name(names.mode);
         heap.set_gc_name(names.gc);
+        heap.set_empty_string(names.empty);
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let main = heap.threads.insert(ThreadState::new());
