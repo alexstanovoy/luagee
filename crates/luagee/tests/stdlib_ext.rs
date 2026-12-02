@@ -452,6 +452,38 @@ fn collectgarbage_step_is_synchronous_and_returns_the_completion_flag() {
 }
 
 #[test]
+fn collectgarbage_accepts_compatibility_options() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let expected_count = lua.memory() as u64 / 1024;
+    let results = lua
+        .exec(
+            "collectgarbage_options",
+            br#"
+            return collectgarbage("count"), collectgarbage("stop"),
+                   collectgarbage("restart"), collectgarbage("setpause", 50),
+                   collectgarbage("setstepmul", 150)
+            "#,
+        )
+        .expect("recognized collectgarbage options");
+    let [Value::Number(count), rest @ ..] = results.as_slice() else {
+        panic!("expected a memory count, got {results:?}");
+    };
+    assert!(
+        *count >= expected_count as f64,
+        "memory reporting is in KiB"
+    );
+    assert_eq!(
+        rest,
+        [
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Number(200.0),
+            Value::Number(200.0)
+        ]
+    );
+}
+
+#[test]
 fn package_loaders_protocol_custom_searchers_and_cycles() {
     let (loader, _) = map_loader(&[
         ("from_host", b"return 'host:' .. (...)"),
@@ -516,6 +548,15 @@ fn package_loaders_protocol_custom_searchers_and_cycles() {
             assert(require("virtual:demo") == "custom:virtual:demo")
             -- Cached in package.loaded:
             assert(package.loaded["virtual:demo"] == "custom:virtual:demo")
+
+            -- A loader with no return value keeps its explicit cache entry or caches true.
+            local explicit = {}
+            package.preload.explicit_cache = function(name) package.loaded[name] = explicit end
+            assert(require("explicit_cache") == explicit)
+            local calls = 0
+            package.preload.side_effect = function() calls = calls + 1 end
+            assert(require("side_effect") == true)
+            assert(require("side_effect") == true and calls == 1)
 
             -- Circular require raises cleanly and clears sentinel for recovery:
             local ok_cyc, err_cyc = pcall(require, "cyc_a")

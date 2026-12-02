@@ -868,6 +868,11 @@ fn sandbox_limits_fuel_memory_and_determinism() {
         let rc = dostring(L1, c"pcall(function() while true do end end)");
         assert_eq!(rc, LUA_ERRRUN);
         assert!(cstr(lua_tolstring(L1, -1, ptr::null_mut())).contains("fuel"));
+        assert_eq!(
+            luagee_fuel_used(L1),
+            lim.fuel_per_call,
+            "the finished call's fuel must be counted once"
+        );
         lua_settop(L1, 0);
 
         // Memory limit returns `LUA_ERRMEM` with "not enough memory" and does not crash host!
@@ -1711,7 +1716,15 @@ fn capi_gc_step_drains_pending_finalizers_without_restarting_gc_cycles() {
         }
 
         // Advance `LUA_GCSTEP(1)` until the sweep finishes and the first finalizer runs.
-        let mut sweep_steps = 0usize;
+        let fuel_before = luagee_fuel_used(L);
+        assert_eq!(lua_gc(L, LUA_GCSTEP, 1), 0);
+        assert_eq!(
+            luagee_fuel_used(L),
+            fuel_before,
+            "host GC work is unmetered"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        let mut sweep_steps = 1usize;
         while fired.load(Ordering::SeqCst) == 0 {
             let done = lua_gc(L, LUA_GCSTEP, 1);
             assert_eq!(done, 0, "cycle cannot be done while 10 finalizers remain");
