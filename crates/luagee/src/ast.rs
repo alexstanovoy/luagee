@@ -136,6 +136,15 @@ pub(crate) enum Field {
 }
 
 impl Expr {
+    pub(crate) fn suffix_receiver(&self) -> Option<&Expr> {
+        match &self.kind {
+            ExprKind::Index(receiver, _)
+            | ExprKind::Call(receiver, _)
+            | ExprKind::Method(receiver, ..) => Some(receiver),
+            _ => None,
+        }
+    }
+
     /// Whether the expression can give several values (a call or `...` not in parentheses).
     pub(crate) fn is_multi(&self) -> bool {
         matches!(

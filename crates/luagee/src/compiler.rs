@@ -1247,26 +1247,35 @@ impl Compiler<'_> {
             }
             ExprKind::Method(object, name, args) => {
                 let object = self.expr_to_any(object)?;
-                self.set_free(base);
-                let a = self.alloc(2)?;
-                let k = self.string_constant(name)?;
-                if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
-                    self.emit(Op::SelfField {
-                        a,
-                        object,
-                        k: k16,
-                        cache,
-                    });
-                } else {
-                    let key = self.rk_constant(k)?;
-                    self.emit(Op::SelfMethod { a, object, key });
-                }
-                self.set_free(base + 2);
+                self.method_setup(base, object, name)?;
                 args
             }
             _ => unreachable!("a call"),
         };
-        self.f().line = e.line;
+        self.call_arguments(base, args, e.line)
+    }
+
+    fn method_setup(&mut self, base: u32, object: u8, name: &[u8]) -> Compile<()> {
+        self.set_free(base);
+        let a = self.alloc(2)?;
+        let k = self.string_constant(name)?;
+        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+            self.emit(Op::SelfField {
+                a,
+                object,
+                k: k16,
+                cache,
+            });
+        } else {
+            let key = self.rk_constant(k)?;
+            self.emit(Op::SelfMethod { a, object, key });
+        }
+        self.set_free(base + 2);
+        Ok(())
+    }
+
+    fn call_arguments(&mut self, base: u32, args: &[Expr], line: u32) -> Compile<u8> {
+        self.f().line = line;
         let open = args.last().is_some_and(Expr::is_multi);
         let field = if open {
             self.expr_list_open(args)?;
@@ -1277,7 +1286,7 @@ impl Compiler<'_> {
             }
             (self.free() - base) as u8
         };
-        self.f().line = e.line;
+        self.f().line = line;
         Ok(field)
     }
 
@@ -1406,6 +1415,14 @@ impl Compiler<'_> {
             self.leave();
             return Ok(());
         }
+        if e.suffix_receiver()
+            .is_some_and(|receiver| receiver.suffix_receiver().is_some())
+        {
+            self.suffix_chain_to_reg(e, reg)?;
+            self.set_free(saved);
+            self.leave();
+            return Ok(());
+        }
         match &e.kind {
             ExprKind::Dots | ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Table(_)
                 if self.needs_temp(reg) =>
@@ -1489,6 +1506,54 @@ impl Compiler<'_> {
         }
         self.set_free(saved);
         self.leave();
+        Ok(())
+    }
+
+    /// Compiles a flat chain in source order with one register for the successive results. Each suffix owns only
+    /// the scratch space for its own key or arguments. The caller handles open results of a final call separately.
+    fn suffix_chain_to_reg(&mut self, e: &Expr, reg: u8) -> Compile<()> {
+        let mut suffixes = Vec::new();
+        let mut first = e;
+        while let Some(prefix) = first
+            .suffix_receiver()
+            .filter(|prefix| prefix.suffix_receiver().is_some())
+        {
+            suffixes.push(first);
+            first = prefix;
+        }
+        let result = if self.needs_temp(reg) {
+            self.alloc(1)?
+        } else {
+            reg
+        };
+        self.expr_to_reg(first, result)?;
+        let base = u32::from(result);
+        for suffix in suffixes.into_iter().rev() {
+            self.f().line = suffix.line;
+            match &suffix.kind {
+                ExprKind::Index(_, key) => {
+                    let key = self.expr_to_rk(key)?;
+                    self.f().line = suffix.line;
+                    self.emit_get_table(result, result, key);
+                }
+                ExprKind::Call(_, args) | ExprKind::Method(_, _, args) => {
+                    if let ExprKind::Method(_, name, _) = &suffix.kind {
+                        self.method_setup(base, result, name)?;
+                    }
+                    let args = self.call_arguments(base, args, suffix.line)?;
+                    self.emit(Op::Call {
+                        func: result,
+                        args,
+                        results: Want::Fixed(1).encode(),
+                    });
+                }
+                _ => unreachable!("a suffix"),
+            }
+            self.set_free(base + 1);
+        }
+        if result != reg {
+            self.emit(Op::Move { a: reg, b: result });
+        }
         Ok(())
     }
 

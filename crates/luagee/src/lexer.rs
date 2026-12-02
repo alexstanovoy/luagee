@@ -110,15 +110,18 @@ fn is_name(c: u8) -> bool {
 
 impl<'a> Lexer<'a> {
     pub(crate) fn new(source: &'a [u8], max_string: usize) -> Lexer<'a> {
-        // A first line starting with "#!" (a shebang) is skipped, as LuaJIT skips it.
-        let at = if source.starts_with(b"#!") {
-            source
-                .iter()
-                .position(|&c| c == b'\n')
-                .unwrap_or(source.len())
+        // LuaJIT skips a leading UTF-8 BOM before looking for a shebang.
+        let mut at = if source.starts_with(b"\xef\xbb\xbf") {
+            3
         } else {
             0
         };
+        if source[at..].starts_with(b"#!") {
+            at += source[at..]
+                .iter()
+                .position(|&c| matches!(c, b'\n' | b'\r'))
+                .unwrap_or(source.len() - at);
+        }
         Lexer {
             source,
             at,

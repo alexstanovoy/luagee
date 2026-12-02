@@ -254,6 +254,85 @@ fn identifier_length_limit_counts_bytes_before_interning() {
 }
 
 #[test]
+fn flat_field_chain_reuses_registers() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let fields = ".a".repeat(255);
+    let source = format!("local t = {{}}; t.a = t; t{fields}.n = 42; return t{fields}.n");
+    assert_eq!(
+        lua.exec("flat_fields", source.as_bytes()),
+        Ok(vec![luagee::Value::Number(42.0)])
+    );
+}
+
+#[test]
+fn flat_call_chain_uses_only_the_last_calls_multiple_results() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let calls = "()".repeat(405);
+    let source = format!("local function f() return f, 42 end; return f{calls}");
+    assert!(matches!(
+        lua.exec("flat_calls", source.as_bytes()).as_deref(),
+        Ok([luagee::Value::Function(_), luagee::Value::Number(42.0)])
+    ));
+}
+
+#[test]
+fn shebang_ends_at_a_lua_newline_and_counts_one_line() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    for newline in ["\r", "\n", "\r\n", "\n\r"] {
+        let source = format!("#!/usr/bin/luajit{newline}return 42");
+        assert_eq!(
+            lua.exec("shebang", source.as_bytes()),
+            Ok(vec![luagee::Value::Number(42.0)])
+        );
+        let source = format!("#!/usr/bin/luajit{newline}return )");
+        assert!(matches!(
+            lua.load("shebang", source.as_bytes()),
+            Err(Error::Syntax { line: 2, .. })
+        ));
+    }
+}
+
+#[test]
+fn leading_utf8_bom_is_skipped_before_code_or_shebang() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    for source in [
+        &b"\xef\xbb\xbfreturn 42"[..],
+        &b"\xef\xbb\xbf#!/usr/bin/luajit\rreturn 42"[..],
+    ] {
+        assert_eq!(
+            lua.exec("bom", source),
+            Ok(vec![luagee::Value::Number(42.0)])
+        );
+    }
+}
+
+#[test]
+fn unicode_escape_rejects_codepoints_beyond_unicode() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let value = lua.exec("unicode", br#"return "\u{10ffff}""#).unwrap()[0];
+    assert_eq!(lua.bytes(value), Some(&b"\xf4\x8f\xbf\xbf"[..]));
+    assert!(matches!(
+        lua.load("unicode", br#"return "\u{110000}""#),
+        Err(Error::Syntax { line: 1, .. })
+    ));
+}
+
+#[test]
+fn hex_exponents_keep_the_luajit_scanner_bound() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let source = format!("return 0x0.{}1p1048572", "0".repeat(262_142));
+    assert_eq!(
+        lua.exec("hex_fraction", source.as_bytes()),
+        Ok(vec![luagee::Value::Number(1.0)])
+    );
+    let source = format!("return 0x0.{}1p1200004", "0".repeat(300_000));
+    assert!(matches!(
+        lua.load("hex_fraction", source.as_bytes()),
+        Err(Error::Syntax { line: 1, message, .. }) if message.contains("malformed number")
+    ));
+}
+
+#[test]
 fn parser_memory_budget_charges_each_ast_node_even_without_names() {
     let mut lua = Lua::new(Limits::DEFAULT.with_memory(96_000), KEYS).expect("lua");
     let mut source = String::from("return 1");
@@ -334,17 +413,42 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
 }
 
 #[test]
-fn compiler_syntax_depth_accepts_exact_bound_and_reports_overflow_line() {
+fn flat_suffixes_do_not_count_as_syntax_nesting() {
     let mut lua = Lua::new(Limits::DEFAULT.with_syntax_depth(3), KEYS).expect("lua");
-    // Field chains loop in the parser (depth 2) and recurse in the compiler up to 2 * syntax_depth = 6.
-    lua.load("compiler_depth_exact", b"\n\nreturn a.b.b.b")
-        .expect("depth 6 must fit within 2 * syntax_depth(3)");
-    let err = lua
-        .load("compiler_depth_over", b"\n\nreturn a.b.b.b.b")
-        .expect_err("depth 7 must exceed 2 * syntax_depth(3)");
-    assert!(
-        matches!(err, Error::Syntax { line: 3, ref message, .. } if message.contains("chunk has too many syntax levels")),
-        "expected compiler syntax depth error on line 3, got {err:?}"
+    let source = format!("return a{}", ".b".repeat(255));
+    lua.load("compiler_depth", source.as_bytes())
+        .expect("flat field reads fit in shallow syntax");
+}
+
+#[test]
+fn mixed_suffix_chain_preserves_receivers_and_argument_order() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let suffixes = ":step(3)[key()]".repeat(210);
+    let source = format!(
+        r#"
+        local t, calls, keys = {{}}, 0, 0
+        t.a = t
+        function t:step(n)
+            assert(self == t and calls == keys and n == 3)
+            calls = calls + 1
+            return self, "unused"
+        end
+        local function key()
+            assert(calls == keys + 1)
+            keys = keys + 1
+            return "a"
+        end
+        return t{suffixes} == t, calls, keys
+    "#
+    );
+    use luagee::Value;
+    assert_eq!(
+        lua.exec("mixed_suffixes", source.as_bytes()),
+        Ok(vec![
+            Value::Boolean(true),
+            Value::Number(210.0),
+            Value::Number(210.0)
+        ])
     );
 }
 
