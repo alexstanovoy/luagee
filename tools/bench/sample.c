@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -18,7 +19,14 @@ int main(int argc, char **argv)
     if (argc < 3) {
         return 2;
     }
-    int output = atoi(argv[1]);
+    char *endptr = NULL;
+    errno = 0;
+    long fd = strtol(argv[1], &endptr, 10);
+    if (errno != 0 || endptr == argv[1] || *endptr != '\0' || fd < 0 || fd > INT_MAX) {
+        fprintf(stderr, "invalid sample descriptor: %s\n", argv[1]);
+        return 2;
+    }
+    int output = (int)fd;
     if (fcntl(output, F_SETFD, FD_CLOEXEC) < 0) {
         perror("set sample descriptor");
         return 1;

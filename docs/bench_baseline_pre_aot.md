@@ -1,8 +1,9 @@
 # Pre-AOT benchmark baseline
 
 The three runtime source trees (`luagee`, `luagee_mlua`, and
-`luagee_capi`) match `67b289c` byte for byte. Release binaries were built
-with the benchmark entry points at runner revision `8b26cef`. The capture
+`luagee_capi`) match `67b289c` (unchanged through `97b3008`) byte for byte.
+Release binaries were built with the benchmark entry points and runner
+introduced alongside this baseline. The capture
 started at 2026-12-02 07:59:47 UTC. The host was an AMD Ryzen 9 9950X3D 16-Core Processor
 running Linux `7.2.12+deb14-amd64`. The scheduler reserved one CCD
 and measurements used logical CPU 12. The Rust compiler was

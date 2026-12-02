@@ -74,7 +74,10 @@ int main(int argc, char **argv)
     lua_close(state);
     return 0;
 fail:
-    fprintf(stderr, "C API Lua error: %s\n", lua_tostring(state, -1));
+    {
+        const char *err = lua_tostring(state, -1);
+        fprintf(stderr, "C API Lua error: %s\n", err ? err : "(non-string error)");
+    }
     lua_close(state);
     return 1;
 }
