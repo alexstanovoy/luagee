@@ -219,6 +219,166 @@ fn free_and_set_refund_memory_including_during_incremental_gc() {
 }
 
 #[test]
+fn buffer_capacity_tracks_compaction_growth_and_copy_on_write() {
+    let mut lua = lua();
+    lua.exec(
+        "buffer_capacity",
+        br#"
+        local buffer = require("string.buffer")
+        local function bytes() return collectgarbage("count") * 1024 end
+        local chunk = string.rep("a", 32)
+        local suffix = string.rep("b", 38)
+        local ok, err = pcall(buffer.new, 0x7fffff01)
+        assert(not ok and err:find("number out of range", 1, true))
+        local empty = buffer.new()
+        local hinted = buffer.new(0x7fffff00)
+        local small = buffer.new(1)
+        local cow = buffer.new():set(chunk)
+        local unused = buffer.new()
+
+        local full = bytes()
+        cow:put(unused)
+        assert(bytes() == full)
+        hinted:free()
+        assert(full - bytes() == 4096)
+        full = bytes()
+        small:free()
+        assert(full - bytes() == 32)
+
+        full = bytes()
+        empty:put("")
+        assert(full == bytes())
+        empty:put(chunk)
+        assert(bytes() - full == 32)
+
+        -- Four bytes consumed qualifies for in-place compaction at capacity 32.
+        full = bytes()
+        empty:skip(4):put("bcde")
+        assert(bytes() == full)
+        assert(empty:tostring() == chunk:sub(5) .. "bcde")
+
+        -- A single consumed byte leaves too little slack, so the next write grows.
+        full = bytes()
+        empty:skip(1):put("f")
+        assert(bytes() - full == 32)
+        assert(empty:tostring() == chunk:sub(6) .. "bcdef")
+
+        full = bytes()
+        empty:set(chunk)
+        assert(full - bytes() == 64)
+        full = bytes()
+        empty:skip(1):put("g")
+        assert(bytes() - full == 32)
+        assert(empty:tostring() == chunk:sub(2) .. "g")
+
+        hinted:put(chunk):skip(10)
+        full = bytes()
+        hinted:put(suffix)
+        assert(bytes() - full == 32)
+        assert(hinted:tostring() == chunk:sub(11) .. suffix)
+        "#,
+    )
+    .expect("deterministic backing accounting");
+}
+
+#[test]
+fn buffer_copy_and_concat_read_only_the_unconsumed_bytes() {
+    let mut lua = lua();
+    lua.exec(
+        "buffer_copy",
+        br#"
+        local buffer = require("string.buffer")
+        local owned = buffer.new():put("skip", string.rep("a", 4096), "tail"):skip(4)
+        local cow = buffer.new():set("skipTAIL"):skip(4)
+        local empty = buffer.new()
+        local copy = buffer.new():put(owned, cow, empty)
+        assert(copy:tostring() == string.rep("a", 4096) .. "tailTAIL")
+        assert(cow .. empty == "TAIL")
+        assert(empty .. cow == "TAIL")
+        assert(owned:get(4096) == string.rep("a", 4096))
+        assert(owned .. cow == "tailTAIL")
+        assert(cow:get() == "TAIL")
+        assert(cow:get() == "")
+        cow:put("fresh")
+        assert(cow:tostring() == "fresh")
+
+        local proxy = newproxy(true)
+        getmetatable(proxy).__tostring = function() return "from userdata" end
+        assert(empty:put(proxy):get() == "from userdata")
+        local ok, err = pcall(empty.put, proxy, "bad receiver")
+        assert(not ok and err:find("buffer expected", 1, true))
+        ok, err = pcall(empty.put, empty, {})
+        assert(not ok and err:find("string/number/__tostring expected, got table", 1, true))
+        ok, err = pcall(function() return {} .. empty end)
+        assert(not ok and err:find("attempt to concatenate a table value", 1, true))
+        "#,
+    )
+    .expect("copies preserve cursor and receiver semantics");
+}
+
+#[test]
+fn buffer_bulk_put_and_fully_drained_owned_buffers_charge_only_for_live_bytes() {
+    let mut lua = lua();
+    let inputs = lua
+        .exec(
+            "buffer_copy_fuel",
+            br#"
+            local buffer = require("string.buffer")
+            local text = string.rep("x", 32)
+            local owned = buffer.new():put(text)
+            local cow = buffer.new():set(text)
+            local from_owned, from_cow = buffer.new(), buffer.new()
+            local drained_by_skip = buffer.new():put(text):skip(#text)
+            local drained_by_get = buffer.new():put(text)
+            drained_by_get:get(#text)
+            local drained_by_decode = buffer.new():put("\x3f" .. string.rep("d", 31))
+            assert(#drained_by_decode:decode() == 31)
+            return from_owned.put, from_owned, owned, from_cow, cow, text,
+                buffer.new(32), drained_by_skip, drained_by_get, drained_by_decode
+            "#,
+        )
+        .expect("buffers and methods");
+    let mut fuel = |dest, source| {
+        let (result, spent) = lua.call_with_budget(
+            inputs[0],
+            &[dest, source],
+            10_000,
+            Limit::FuelPerCall,
+            false,
+        );
+        assert_eq!(result, Ok(vec![dest]));
+        spent
+    };
+    assert_eq!(fuel(inputs[1], inputs[2]), fuel(inputs[3], inputs[4]));
+    let empty = fuel(inputs[6], inputs[5]);
+    assert_eq!(fuel(inputs[7], inputs[5]), empty);
+    assert_eq!(fuel(inputs[8], inputs[5]), empty);
+    assert_eq!(fuel(inputs[9], inputs[5]), empty);
+}
+
+#[test]
+fn buffer_wire_ignores_deleted_keys_and_trailing_array_holes() {
+    let mut lua = lua();
+    lua.exec(
+        "buffer_wire_shape",
+        br#"
+        local buffer = require("string.buffer")
+        local source = { true, false, true, gone = true, keep = false }
+        source[2] = nil
+        source[3] = nil
+        source.gone = nil
+        assert(buffer.encode(source) == "\x0d\x02\x01\x02\x24keep\x01")
+
+        local stream = buffer.new({ dict = {}, metatable = {} })
+        assert(stream:encode({ x = true }):get() == "\x09\x01\x21x\x02")
+        local zero_based = buffer.decode("\x0b\x02\x01\x01\x02\x22ok\x02")
+        assert(zero_based[0] == false and zero_based[1] == true and zero_based.ok == true)
+        "#,
+    )
+    .expect("wire shape follows live keys");
+}
+
+#[test]
 fn encode_decode_all_types_streaming_dict_metatable_and_golden_luajit_wire_vectors() {
     let mut lua = lua();
     let out = lua

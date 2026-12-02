@@ -1229,3 +1229,6 @@ fn serialize_get(
         other => Err(vm.error(format!("cannot deserialize tag 0x{other:02x}"))),
     }
 }
+
+#[cfg(test)]
+mod tests;

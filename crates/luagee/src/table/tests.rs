@@ -15,6 +15,63 @@ use crate::heap::KeyHasher;
 use crate::value::SlotVal;
 
 #[test]
+fn extension_scans_respect_exact_slot_budgets_and_skip_tombstones() {
+    let mut table = Table::default();
+    let hasher = KeyHasher::new([1, 2]);
+    for (key, value) in [
+        (1.0, SlotVal::Boolean(false)),
+        (2.0, SlotVal::Boolean(true)),
+        (3.0, SlotVal::Boolean(true)),
+        (-1.0, SlotVal::Boolean(true)),
+        (-2.0, SlotVal::Boolean(true)),
+        (3.0, SlotVal::Nil),
+        (-2.0, SlotVal::Nil),
+    ] {
+        table
+            .set(
+                SlotVal::Number(key),
+                || hasher.number(key),
+                value,
+                &hasher,
+                &mut |_, _| Ok(()),
+            )
+            .expect("table write");
+    }
+
+    assert_eq!(table.nkeys(2), None);
+    assert_eq!(table.nkeys(4), None);
+    assert_eq!(table.nkeys(5), Some((3, 5)));
+    assert_eq!(table.is_empty_bounded(0), None);
+    assert_eq!(table.is_empty_bounded(1), Some((false, 1)));
+    assert_eq!(table.is_array_bounded(0), None);
+    assert_eq!(table.is_array_bounded(1), Some((false, 1)));
+    assert_eq!(table.live_shape(1), None);
+    assert_eq!(table.live_shape(3), None);
+    assert_eq!(table.live_shape(4), Some((2, 1, 4)));
+
+    let cloned = table.clone_compact(2, 1);
+    assert_eq!(
+        cloned.array(),
+        &[SlotVal::Boolean(false), SlotVal::Boolean(true)]
+    );
+    assert_eq!(cloned.entry_count(), 1);
+    assert_eq!(
+        cloned.entry(0),
+        (SlotVal::Number(-1.0), SlotVal::Boolean(true))
+    );
+
+    table.clear_existing(SlotVal::Number(-1.0), hasher.number(-1.0));
+    assert_eq!(table.is_array_bounded(4), None);
+    assert_eq!(table.is_array_bounded(5), Some((true, 5)));
+    table.clear_existing(SlotVal::Number(1.0), hasher.number(1.0));
+    assert_eq!(table.is_empty_bounded(1), None);
+    assert_eq!(table.is_empty_bounded(2), Some((false, 2)));
+    table.clear_existing(SlotVal::Number(2.0), hasher.number(2.0));
+    assert_eq!(table.is_empty_bounded(4), None);
+    assert_eq!(table.is_empty_bounded(5), Some((true, 5)));
+}
+
+#[test]
 fn dense_array_writes_do_not_evaluate_the_hash() {
     let mut table = Table::default();
     let hasher = KeyHasher::new([1, 2]);
