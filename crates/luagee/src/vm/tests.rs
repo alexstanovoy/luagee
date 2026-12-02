@@ -7,6 +7,172 @@ use crate::value::SlotVal;
 use crate::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 
 #[test]
+fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() {
+    use std::sync::{Arc, Mutex};
+
+    for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+        // Case 1: direct host resume where `copy_values` fails at the memory ceiling while
+        // a `StringGsub` continuation holds both `cont_extra > 0` and a pending missing read.
+        let mut lua = fresh_gc_lua();
+        lua.set_gc_stress(stress);
+        let accounting = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&accounting);
+        let yield_at_ceiling = lua
+            .function(
+                "yield_at_ceiling",
+                Arc::new(move |vm, _| {
+                    let produced = vm.yield_results(&[Value::Number(1.0)])?;
+                    assert!(
+                        vm.cont_extra > 0,
+                        "substitution has charged continuation storage"
+                    );
+                    let memory = vm.memory();
+                    let reservation = vm.heap.ceiling() - memory;
+                    vm.heap.add_transient(reservation)?;
+                    *capture.lock().unwrap() = Some((reservation, memory, vm.stack_charged));
+                    Ok(produced)
+                }),
+            )
+            .unwrap();
+        lua.set_global("yield_at_ceiling", yield_at_ceiling)
+            .unwrap();
+        let values = lua
+            .exec(
+                "yield_copy_limit",
+                br#"
+                local replacement = setmetatable({first = 'replacement'}, {__index = function()
+                    return (yield_at_ceiling())
+                end})
+                return function() return string.gsub('first second', '%a+', replacement) end,
+                    replacement
+                "#,
+            )
+            .unwrap();
+        let Value::Table(watched) = values[1] else {
+            panic!("expected the replacement table");
+        };
+        let thread = lua.create_thread(values[0]).unwrap();
+        lua.pin(Value::Thread(thread)).unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&reads);
+        lua.vm()
+            .observe_missing_reads(
+                &[watched],
+                Some(Arc::new(move |table, key| {
+                    capture.lock().unwrap().push((table, key.to_vec()));
+                })),
+            )
+            .unwrap();
+
+        let (outcome, _) = lua.resume_thread(thread, None, &[]);
+        let (reservation, memory, stack_charged) = accounting.lock().unwrap().unwrap();
+        let vm = lua.vm();
+        vm.heap.release_transient(reservation);
+        assert!(
+            matches!(outcome, Err(Error::Limit(Limit::Memory))),
+            "{stress:?}"
+        );
+        assert_eq!(vm.memory(), memory - stack_charged, "{stress:?}");
+        let dead = vm.heap.threads.get(thread.0.to_local());
+        assert_eq!((dead.charged, dead.cont_extra), (0, 0));
+        assert!(dead.conts.is_empty() && dead.pending.is_none());
+        assert_eq!(
+            vm.thread_status(thread),
+            Some(crate::ThreadStatusKind::Error)
+        );
+
+        lua.collect().unwrap();
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [(watched, b"second".to_vec())],
+            "{stress:?}"
+        );
+
+        // Case 2: nested `coroutine.resume` from an outer watched `__index` lookup must report
+        // the dying child's pending read and then the outer resumer's read, each exactly once.
+        let mut lua = fresh_gc_lua();
+        lua.set_gc_stress(stress);
+        let reserved = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&reserved);
+        let yield_at_ceiling = lua
+            .function(
+                "yield_at_ceiling",
+                Arc::new(move |vm, _| {
+                    let produced = vm.yield_results(&[Value::Number(1.0)])?;
+                    let reservation = vm.heap.ceiling() - vm.memory();
+                    vm.heap.add_transient(reservation)?;
+                    *capture.lock().unwrap() = Some(reservation);
+                    Ok(produced)
+                }),
+            )
+            .unwrap();
+        lua.set_global("yield_at_ceiling", yield_at_ceiling)
+            .unwrap();
+        let values = lua
+            .exec(
+                "nested_yield_copy_limit",
+                br#"
+                local replacement = setmetatable({first = 'replacement'}, {__index = function()
+                    return (yield_at_ceiling())
+                end})
+                local child = coroutine.create(function()
+                    return string.gsub('first second', '%a+', replacement)
+                end)
+                setmetatable(_G, {__index = function()
+                    return coroutine.resume(child)
+                end})
+                return function() return ParentMissing end, replacement, child
+                "#,
+            )
+            .unwrap();
+        let Value::Table(watched) = values[1] else {
+            panic!("expected the replacement table");
+        };
+        let Value::Thread(child) = values[2] else {
+            panic!("expected the child coroutine");
+        };
+        lua.pin(values[0]).unwrap();
+        lua.pin(Value::Thread(child)).unwrap();
+        let globals = lua.globals();
+        let nested_reads = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&nested_reads);
+        lua.vm()
+            .observe_missing_reads(
+                &[globals, watched],
+                Some(Arc::new(move |table, key| {
+                    capture.lock().unwrap().push((table, key.to_vec()));
+                })),
+            )
+            .unwrap();
+
+        let outcome = lua.call(values[0], &[]);
+        let reservation = reserved.lock().unwrap().unwrap();
+        let vm = lua.vm();
+        vm.heap.release_transient(reservation);
+        assert!(
+            matches!(outcome, Err(Error::Limit(Limit::Memory))),
+            "nested {stress:?}"
+        );
+        let dead = vm.heap.threads.get(child.0.to_local());
+        assert_eq!((dead.charged, dead.cont_extra), (0, 0));
+        assert!(dead.conts.is_empty() && dead.pending.is_none());
+        assert_eq!(
+            vm.thread_status(child),
+            Some(crate::ThreadStatusKind::Error)
+        );
+        lua.collect().unwrap();
+        assert_eq!(
+            *nested_reads.lock().unwrap(),
+            [
+                (watched, b"second".to_vec()),
+                (globals, b"ParentMissing".to_vec()),
+            ],
+            "nested {stress:?}"
+        );
+    }
+}
+
+#[test]
 fn gc_charges_for_the_pending_gsub_lookup_key() {
     use std::sync::Arc;
 

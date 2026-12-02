@@ -169,6 +169,7 @@ impl Vm {
                 match copy_values(self, start..self.stack.len(), false) {
                     Ok(values) => (Ok(Ok(values)), ThreadStatus::Suspended),
                     Err(limit) => {
+                        self.report_unwound_missing(0);
                         self.release_dead_stack();
                         self.heap.threads.get_mut(co).errored = true;
                         (Err(limit), ThreadStatus::Dead)
