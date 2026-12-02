@@ -2047,6 +2047,7 @@ impl Heap {
             }
             Ok(())
         };
+        let old_array_len = self.tables.get(t).array().len();
         let slot = self.tables.get_mut(t).set(
             key,
             || match hash {
@@ -2057,6 +2058,22 @@ impl Heap {
             &hasher,
             &mut budget,
         )?;
+        if self.phase == Phase::Marking {
+            let new_array_len = self.tables.get(t).array().len();
+            if new_array_len > old_array_len + 1 {
+                let mut grayed = false;
+                for idx in (old_array_len + 1)..new_array_len {
+                    let migrated = self.tables.get(t).array()[idx];
+                    if migrated.is_gc_object() && self.gray_value(migrated) {
+                        grayed = true;
+                    }
+                }
+                if grayed {
+                    self.weak_dirty = true;
+                }
+                self.count_gray();
+            }
+        }
         if updating_mode {
             self.tables.get_mut(t).meta_mode = new_meta_mode;
             if self.phase == Phase::Marking {

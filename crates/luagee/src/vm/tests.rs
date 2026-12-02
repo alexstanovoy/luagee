@@ -4180,3 +4180,111 @@ fn finalizer_guard_clamps_only_unmetered_calls_and_restores_fuel() {
         }
     }
 }
+
+#[test]
+fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() {
+    // 1. Black weak-key table migrates unmarked hash entries into array via Table::append.
+    // 2. Partial::Table mid-array cursor migrates unmarked hash entries past old_array_len.
+    // 3. Mode flip "k" -> "v" -> "k" before reconcile_weak_modes still barriers migrated entries.
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.exec(
+        "setup",
+        b"
+        mt_flip = { __mode = 'k' }
+        w_black = setmetatable({}, { __mode = 'k' })
+        w_black[2] = { tag = 'black_2' }
+        w_black[3] = { tag = 'black_3' }
+
+        w_partial = setmetatable({}, { __mode = 'k' })
+        for i = 1, 200 do w_partial[i] = i end
+        w_partial[202] = { tag = 'partial_202' }
+
+        w_flip = setmetatable({}, mt_flip)
+        w_flip[2] = { tag = 'flip_2' }
+        ",
+    )
+    .expect("setup");
+
+    let w_black = match lua.global("w_black").unwrap() {
+        Value::Table(t) => t.0.to_local(),
+        other => panic!("expected table, got {other:?}"),
+    };
+    let w_partial = match lua.global("w_partial").unwrap() {
+        Value::Table(t) => t.0.to_local(),
+        other => panic!("expected table, got {other:?}"),
+    };
+    let w_flip = match lua.global("w_flip").unwrap() {
+        Value::Table(t) => t.0.to_local(),
+        other => panic!("expected table, got {other:?}"),
+    };
+    let mt_flip = match lua.global("mt_flip").unwrap() {
+        Value::Table(t) => t.0.to_local(),
+        other => panic!("expected table, got {other:?}"),
+    };
+
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        // Trace w_black and w_flip directly to Black while their hash entries remain White.
+        vm.trace(SlotVal::Table(w_black));
+        vm.trace(SlotVal::Table(w_flip));
+        // Trace w_partial into a Partial::Table mid-array cursor (array: Some(100)).
+        vm.trace(SlotVal::Table(w_partial));
+        assert!(matches!(
+            vm.heap.partial,
+            Some(Partial::Table {
+                id,
+                array: Some(200),
+                ..
+            }) if id == w_partial
+        ));
+        let done = vm.trace_gray(100).expect("partial array trace");
+        assert!(!done);
+        assert!(matches!(
+            vm.heap.partial,
+            Some(Partial::Table {
+                id,
+                array: Some(from),
+                ..
+            }) if id == w_partial && from < 200
+        ));
+
+        // Migrate w_black[2..=3] into array while w_black is Black.
+        vm.heap
+            .raw_set_budgeted(w_black, SlotVal::Number(1.0), SlotVal::Boolean(true))
+            .expect("migrate w_black");
+        // Migrate w_partial[202] into array while w_partial is Partial::Table mid-array.
+        vm.heap
+            .raw_set_budgeted(w_partial, SlotVal::Number(201.0), SlotVal::Boolean(true))
+            .expect("migrate w_partial");
+        // Mode-flip "k" -> "v" -> "k" around w_flip migration before reconcile_weak_modes.
+        let mode_key = SlotVal::String(vm.names.mode);
+        let v_str = SlotVal::String(vm.heap.intern(b"v").expect("v"));
+        let k_str = SlotVal::String(vm.heap.intern(b"k").expect("k"));
+        vm.heap
+            .raw_set_budgeted(mt_flip, mode_key, v_str)
+            .expect("flip to v");
+        vm.heap
+            .raw_set_budgeted(w_flip, SlotVal::Number(1.0), SlotVal::Boolean(true))
+            .expect("migrate w_flip");
+        vm.heap
+            .raw_set_budgeted(mt_flip, mode_key, k_str)
+            .expect("flip back to k");
+
+        vm.gc_complete().expect("gc_complete");
+    }
+
+    let check = lua
+        .exec(
+            "check",
+            b"return w_black[2].tag, w_black[3].tag, w_partial[202].tag, w_flip[2].tag",
+        )
+        .expect("check migrated values");
+    assert_eq!(check.len(), 4);
+    assert_eq!(lua.bytes(check[0]), Some(b"black_2".as_slice()));
+    assert_eq!(lua.bytes(check[1]), Some(b"black_3".as_slice()));
+    assert_eq!(lua.bytes(check[2]), Some(b"partial_202".as_slice()));
+    assert_eq!(lua.bytes(check[3]), Some(b"flip_2".as_slice()));
+}

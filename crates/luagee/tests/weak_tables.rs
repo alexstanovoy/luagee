@@ -583,3 +583,63 @@ fn non_string_and_extra_mode_characters_and_self_metatable_follow_lua_rules() {
         .expect("mode edge cases");
     assert_eq!(out, vec![Value::Boolean(true)]);
 }
+
+#[test]
+fn weak_key_table_append_migration_barriers_values_under_gc() {
+    for (stress, anchors, tables, fillers) in [
+        (GcStress::Off, 2000, 300, 6000),
+        (GcStress::Incremental, 120, 40, 300),
+        (GcStress::Full, 40, 20, 80),
+    ] {
+        let script = format!(
+            "
+            local anchor = {{}}
+            for i = 1, {anchors} do
+                anchor[i] = {{ i, i + 1, i + 2, i + 3 }}
+            end
+            collectgarbage('collect')
+            local base_kb = collectgarbage('count')
+            local ws = {{}}
+            for j = 1, {tables} do
+                local w = setmetatable({{}}, {{ __mode = 'k' }})
+                w[2] = {{ x = j }}
+                w[3] = {{ y = j * 2 }}
+                ws[j] = w
+            end
+            _G.ws = ws
+            local idx, filler, started_at = 1, {{}}, nil
+            for i = 1, {fillers} do
+                filler[i] = {{ i, i + 1, i + 2, i + 3 }}
+                if collectgarbage('count') >= base_kb * 2 and not started_at then
+                    started_at = i
+                end
+                if started_at and idx <= {tables} and (i - started_at) >= 1 then
+                    ws[idx][1] = 'migrate'
+                    idx = idx + 1
+                end
+            end
+            while idx <= {tables} do
+                ws[idx][1] = 'migrate'
+                idx = idx + 1
+            end
+            collectgarbage('collect')
+            for j = 1, {tables} do
+                assert(ws[j][1] == 'migrate')
+                assert(ws[j][2].x == j)
+                assert(ws[j][3].y == j * 2)
+            end
+            return true
+            "
+        );
+        let mut lua = new_lua(
+            Limits::DEFAULT
+                .with_fuel_per_call(50_000_000)
+                .with_fuel_per_tick(50_000_000),
+        );
+        lua.set_gc_stress(stress);
+        let out = lua
+            .exec("weak_append_barrier", script.as_bytes())
+            .expect("no gc uaf");
+        assert_eq!(out, vec![Value::Boolean(true)], "stress={stress:?}");
+    }
+}
