@@ -2,12 +2,13 @@
 # Extended external test suites (kept outside the offline `cargo test` merge gate because they download
 # large or non-MIT external corpora into gitignored `temp/suites/`).
 #
-#   tools/extended_suites.sh            run all extended suites (currently: factorio)
+#   tools/extended_suites.sh            run all extended suites (factorio, faf)
 #   tools/extended_suites.sh factorio   run the Factorio data-stage suite (131K+ LOC) and verify 4 hard invariants:
 #                                         1. Hash-key independence (Keys::hash A vs B -> bit-identical pairs() SHA-256 & fuel)
 #                                         2. Cross-platform WASM determinism (native x86-64 vs wasm32-wasip1 under wasmtime)
 #                                         3. GC determinism (GcStress::Off vs GcStress::Incremental -> bit-identical SHA-256)
 #                                         4. Reference Lua equivalence (sorted data.raw SHA-256 & counts vs LuaJIT -joff)
+#   tools/extended_suites.sh faf        run the SupCom FAF core Lua suite (FAForever/fa) and verify 4 hard invariants + golden SHA-256 pins
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here"
@@ -123,12 +124,100 @@ run_factorio() {
     echo "FACTORIO-SUITE-OK (raw_pairs_sha256=$native_raw_sha sorted_sha256=$native_sorted_sha categories=$native_cats prototypes=$native_protos)"
 }
 
+run_faf() {
+    local golden_raw="039422df9b60670505aad7e8ae9e30b1bc14e494edbab9f5adf2e0da86920435"
+    local golden_sorted="0527512eeec90578aeacc8b22342d4863b37e3781ef79417d531094faf101914"
+    local golden_eph="de8b2b07e00483fa810519f4d550ac5ac898796bc66c05003d5281f952751c90"
+    local golden_fuel="200599"
+
+    echo "== fetch FAForever/fa core Lua modules (pinned sha256)"
+    local faf_dir
+    faf_dir=$(tools/suites/fetch_faf.sh)
+
+    echo "== build native faf_suite (test-release)"
+    cargo build --locked --profile test-release -p luagee --example faf_suite
+    local native_bin=${CARGO_TARGET_DIR:-target}/test-release/examples/faf_suite
+
+    echo "== native: hash-key independence (seed A vs seed B) + GcStress::Incremental + golden pins"
+    local native_out
+    native_out=$("$native_bin" --verify-all "$faf_dir")
+    printf '%s\n' "$native_out"
+
+    local seed_a_line seed_b_line gc_line
+    seed_a_line=$(printf '%s\n' "$native_out" | grep '^native-seed-A:')
+    seed_b_line=$(printf '%s\n' "$native_out" | grep '^native-seed-B:')
+    gc_line=$(printf '%s\n' "$native_out" | grep '^native-gc-stress-inc:')
+
+    local native_raw_sha native_sorted_sha native_eph_sha native_fuel
+    native_raw_sha=$(extract_field "$seed_a_line" raw_pairs_sha256)
+    native_sorted_sha=$(extract_field "$seed_a_line" sorted_sha256)
+    native_eph_sha=$(extract_field "$seed_a_line" ephemeron_sha256)
+    native_fuel=$(extract_field "$seed_a_line" fuel)
+
+    [ "$native_raw_sha" = "$golden_raw" ] || { echo "FAIL: FAF raw_pairs_sha256 ($native_raw_sha) != golden ($golden_raw)" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$golden_sorted" ] || { echo "FAIL: FAF sorted_sha256 ($native_sorted_sha) != golden ($golden_sorted)" >&2; exit 1; }
+    [ "$native_eph_sha" = "$golden_eph" ] || { echo "FAIL: FAF ephemeron_sha256 ($native_eph_sha) != golden ($golden_eph)" >&2; exit 1; }
+    [ "$native_fuel" = "$golden_fuel" ] || { echo "FAIL: FAF fuel ($native_fuel) != golden ($golden_fuel)" >&2; exit 1; }
+    [ "$native_raw_sha" = "$(extract_field "$seed_b_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF hash-key A != B" >&2; exit 1; }
+    [ "$native_raw_sha" = "$(extract_field "$gc_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF GcStress::Off != Incremental" >&2; exit 1; }
+
+    echo "== wasm32-wasip1: build & run faf_suite under pinned wasmtime"
+    local target=wasm32-wasip1
+    rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+    local wasmtime_bin=$here/temp/wasm-tools/v50.0.1/wasmtime-v50.0.1-x86_64-linux/wasmtime
+    if [ ! -x "$wasmtime_bin" ]; then
+        tools/wasm.sh deterministic >/dev/null
+    fi
+    cargo rustc --locked --profile test-release -p luagee --example faf_suite --target "$target" -- \
+        -C link-arg=-zstack-size=$((512 << 10))
+    local wasm_bin=${CARGO_TARGET_DIR:-target}/$target/test-release/examples/faf_suite.wasm
+    local wasm_out
+    wasm_out=$("$wasmtime_bin" run -W max-wasm-stack=$((448 << 10)) -W timeout=600s \
+        --dir "$here/temp/suites::/suites" \
+        "$wasm_bin" /suites/faf)
+    printf '%s\n' "$wasm_out"
+
+    [ "$native_raw_sha" = "$(extract_field "$wasm_out" raw_pairs_sha256)" ] || { echo "FAIL: FAF native != wasm raw_pairs_sha256" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$(extract_field "$wasm_out" sorted_sha256)" ] || { echo "FAIL: FAF native != wasm sorted_sha256" >&2; exit 1; }
+    [ "$native_eph_sha" = "$(extract_field "$wasm_out" ephemeron_sha256)" ] || { echo "FAIL: FAF native != wasm ephemeron_sha256" >&2; exit 1; }
+    [ "$native_fuel" = "$(extract_field "$wasm_out" fuel)" ] || { echo "FAIL: FAF native != wasm fuel" >&2; exit 1; }
+
+    echo "== reference LuaJIT (-joff): verify sorted FAF_SIM_RESULT SHA-256"
+    local ref_out
+    ref_out=$(tools/ref/build.sh)
+    mapfile -t refs <<< "$ref_out"
+    local luajit_bin=${refs[0]}
+    local ref_meta_file
+    ref_meta_file=$(mktemp)
+    trap 'rm -f -- "${ref_meta_file:-}"' RETURN
+    local ref_sorted_sha
+    ref_sorted_sha=$("$luajit_bin" -joff tools/suites/faf_ref.lua "$faf_dir" \
+        2>"$ref_meta_file" | sha256sum | awk '{print $1}')
+    local ref_meta
+    ref_meta=$(cat "$ref_meta_file")
+    echo "ref-luajit-joff: sorted_sha256=$ref_sorted_sha $ref_meta"
+
+    if [ "$native_sorted_sha" != "$ref_sorted_sha" ]; then
+        echo "FAIL: FAF sorted_sha256 mismatch: luagee ($native_sorted_sha) != ref LuaJIT ($ref_sorted_sha)" >&2
+        exit 1
+    fi
+
+    echo "FAF-SUITE-OK (raw_pairs_sha256=$native_raw_sha sorted_sha256=$native_sorted_sha ephemeron_sha256=$native_eph_sha fuel=$native_fuel)"
+}
+
 case "${1:-all}" in
-all|factorio)
+all)
+    run_factorio
+    run_faf
+    ;;
+factorio)
     run_factorio
     ;;
+faf)
+    run_faf
+    ;;
 *)
-    sed -n '2,12p' "$0"
+    sed -n '2,13p' "$0"
     exit 2
     ;;
 esac

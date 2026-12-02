@@ -35,6 +35,10 @@ required-features = ["fs"]
 name = "factorio_suite"
 required-features = ["fs"]
 
+[[example]]
+name = "faf_suite"
+required-features = ["fs"]
+
 [[test]]
 name = "corpus"
 required-features = ["fs"]
