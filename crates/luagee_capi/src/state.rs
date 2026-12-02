@@ -23,6 +23,80 @@ use crate::types::{
 /// (matching `luagee::vm::MAX_NATIVE_DEPTH`).
 pub(crate) const MAX_C_CALL_DEPTH: u32 = 200;
 
+/// Maximum upvalues per C closure (matching Lua 5.1's `u8` upvalue count limit).
+pub(crate) const MAX_C_UPVALUES: c_int = 255;
+
+/// Pre-interned, permanently rooted error strings so limit exhaustion and error-handler failures
+/// inside callbacks always report the true error without allocating or spending fuel.
+pub(crate) struct LimitStrings {
+    pub(crate) memory: Value,
+    pub(crate) fuel_per_call: Value,
+    pub(crate) fuel_per_tick: Value,
+    pub(crate) module_size: Value,
+    pub(crate) scripts_size: Value,
+    pub(crate) module_count: Value,
+    pub(crate) fallback: Value,
+    pub(crate) err_in_err: Value,
+}
+
+impl LimitStrings {
+    fn intern_all(vm: &mut Vm) -> Result<Self, LuaError> {
+        let intern = |vm: &mut Vm, full: &[u8], short: &[u8]| -> Result<Value, LuaError> {
+            let bytes = if full.len() <= vm.limits().string_length {
+                full
+            } else {
+                short
+            };
+            let v = vm.new_string(bytes)?;
+            let _ = vm.alloc_root(v)?;
+            Ok(v)
+        };
+        Ok(Self {
+            memory: intern(vm, b"not enough memory", b"out of memory")?,
+            fuel_per_call: intern(
+                vm,
+                Limit::FuelPerCall.to_string().as_bytes(),
+                b"call fuel limit",
+            )?,
+            fuel_per_tick: intern(
+                vm,
+                Limit::FuelPerTick.to_string().as_bytes(),
+                b"tick fuel limit",
+            )?,
+            module_size: intern(
+                vm,
+                Limit::ModuleSize.to_string().as_bytes(),
+                b"module too big",
+            )?,
+            scripts_size: intern(
+                vm,
+                Limit::ScriptsSize.to_string().as_bytes(),
+                b"scripts too big",
+            )?,
+            module_count: intern(
+                vm,
+                Limit::ModuleCount.to_string().as_bytes(),
+                b"module limit",
+            )?,
+            fallback: intern(vm, b"execution limit exceeded", b"limit exceeded")?,
+            err_in_err: intern(vm, b"error in error handling", b"handler error")?,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn for_limit(&self, limit: Limit) -> Value {
+        match limit {
+            Limit::Memory => self.memory,
+            Limit::FuelPerCall => self.fuel_per_call,
+            Limit::FuelPerTick => self.fuel_per_tick,
+            Limit::ModuleSize => self.module_size,
+            Limit::ScriptsSize => self.scripts_size,
+            Limit::ModuleCount => self.module_count,
+            _ => self.fallback,
+        }
+    }
+}
+
 /// Small stack headroom above `LUAI_MAXSTACK` reserved exclusively for pushing error/limit diagnostics
 /// (matching Lua 5.1's `EXTRA_STACK`).
 const EXTRA_STACK: usize = 16;
@@ -361,8 +435,8 @@ pub(crate) struct SharedState {
     pub(crate) main_state: Cell<*mut lua_State>,
     /// Registry table (`LUA_REGISTRYINDEX`), permanently rooted via `registry_root`.
     pub(crate) registry: TableId,
-    /// Pre-interned `"not enough memory"` string, permanently rooted so `LUA_ERRMEM` never needs allocation.
-    pub(crate) oom_str: Value,
+    /// Pre-interned, permanently rooted limit & error-handler diagnostic strings.
+    pub(crate) limit_strs: LimitStrings,
     /// Optional panic handler registered via `lua_atpanic`.
     pub(crate) panicf: Cell<Option<lua_CFunction>>,
     /// Optional user allocator stored for `lua_getallocf`/`lua_setallocf`.
@@ -534,11 +608,10 @@ pub(crate) fn create_state(
         let main_thread = vm.main_thread();
         let registry = vm.new_table()?;
         let _reg_root = vm.alloc_root(Value::Table(registry))?;
-        let oom_str = vm.new_string(b"not enough memory")?;
-        let _oom_root = vm.alloc_root(oom_str)?;
-        Ok((main_thread, registry, oom_str))
+        let limit_strs = LimitStrings::intern_all(vm)?;
+        Ok((main_thread, registry, limit_strs))
     });
-    let Ok((main_thread, registry, oom_str)) = setup else {
+    let Ok((main_thread, registry, limit_strs)) = setup else {
         return core::ptr::null_mut();
     };
 
@@ -557,7 +630,7 @@ pub(crate) fn create_state(
         main_thread,
         main_state: Cell::new(core::ptr::null_mut()),
         registry,
-        oom_str,
+        limit_strs,
         panicf: Cell::new(None),
         allocf: Cell::new(allocf),
         alloc_ud: Cell::new(alloc_ud),
@@ -868,7 +941,7 @@ impl SharedState {
                 Err(err) => {
                     let msg = lua
                         .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.oom_str);
+                        .unwrap_or(self.limit_strs.memory);
                     Ok(luagee::PcallOutcome::Err(msg))
                 }
             }
@@ -907,7 +980,7 @@ impl SharedState {
                 Err(err) => {
                     let msg = lua
                         .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.oom_str);
+                        .unwrap_or(self.limit_strs.memory);
                     Ok(luagee::ResumeOutcome::Error(msg))
                 }
             }
@@ -986,41 +1059,40 @@ impl SharedState {
         Ok(())
     }
 
-    /// Pushes `self.oom_str` without needing any new root allocation (since `oom_str` is permanently rooted),
-    /// using reserved `EXTRA_STACK` headroom so error reporting never fails on a full stack.
-    pub(crate) fn push_oom_string(&self, tid: ThreadId) {
+    /// Pushes a permanently rooted static `Value` without needing any new root allocation, VM allocation,
+    /// or fuel, using reserved `EXTRA_STACK` headroom so error reporting never fails on a full stack.
+    pub(crate) fn push_rooted_static(&self, tid: ThreadId, val: Value) {
         let mut stacks = self.stacks.borrow_mut();
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         if stack.slots.len() < LUAI_MAXSTACK + EXTRA_STACK {
             stack.slots.push(StackSlot {
-                value: self.oom_str,
+                value: val,
                 root: None,
             });
             drop(stacks);
             self.add_cstack_slots(1);
         } else if let Some(last) = stack.slots.last_mut() {
             let old_root = last.root.take();
-            last.value = self.oom_str;
+            last.value = val;
             drop(stacks);
             self.unroot_slot(old_root);
         }
     }
 
-    /// Pushes an error string for `Limit` onto thread `tid`'s stack (falling back to `oom_str` if memory is full).
+    /// Pushes `"not enough memory"` without allocating or spending fuel.
+    pub(crate) fn push_oom_string(&self, tid: ThreadId) {
+        self.push_rooted_static(tid, self.limit_strs.memory);
+    }
+
+    /// Pushes `"error in error handling"` without allocating or spending fuel.
+    pub(crate) fn push_err_in_err(&self, tid: ThreadId) {
+        self.push_rooted_static(tid, self.limit_strs.err_in_err);
+    }
+
+    /// Pushes the pre-interned diagnostic string for `limit` onto thread `tid`'s stack
+    /// without allocating or spending fuel (so fuel exhaustion never misreports OOM).
     pub(crate) fn push_limit_message(&self, tid: ThreadId, limit: Limit) {
-        if matches!(limit, Limit::Memory) {
-            self.push_oom_string(tid);
-            return;
-        }
-        let msg = limit.to_string();
-        match self.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
-            Ok(v) => {
-                if self.push_value(tid, v).is_err() {
-                    self.push_oom_string(tid);
-                }
-            }
-            Err(_) => self.push_oom_string(tid),
-        }
+        self.push_rooted_static(tid, self.limit_strs.for_limit(limit));
     }
 
     /// Pops top value from thread `tid`'s current frame, freeing its root slot.

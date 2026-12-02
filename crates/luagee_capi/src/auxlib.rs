@@ -13,24 +13,35 @@ use crate::api::{
     lua_settop, lua_tointeger, lua_tolstring, lua_tonumber, lua_touserdata, lua_type, lua_typename,
 };
 use crate::state::{
-    DEFAULT_KEYS, create_state, cstr_bytes, default_limits, raise_vm_error, state_ref, thread_id_of,
+    DEFAULT_KEYS, MAX_C_UPVALUES, create_state, cstr_bytes, default_limits, raise_vm_error,
+    state_ref, thread_id_of,
 };
 use crate::types::{
-    LUA_ERRFILE, LUA_ERRMEM, LUA_GLOBALSINDEX, LUA_REFNIL, LUA_REGISTRYINDEX, LUA_TNIL, LUA_TNONE,
-    LUA_TTABLE, LUA_TUSERDATA, LUAI_MAXSTACK, LUAL_BUFFERSIZE, lua_Integer, lua_Number,
-    luaL_Buffer, luaL_Reg,
+    LUA_ERRFILE, LUA_ERRMEM, LUA_GLOBALSINDEX, LUA_NOREF, LUA_REFNIL, LUA_REGISTRYINDEX, LUA_TNIL,
+    LUA_TNONE, LUA_TTABLE, LUA_TUSERDATA, LUAL_BUFFERSIZE, lua_Integer, lua_Number, luaL_Buffer,
+    luaL_Reg,
 };
 
 const FREELIST_REF: c_int = 0;
 
-/// Converts a stack index to an absolute positive index (leaving pseudo-indices unchanged).
+/// Converts a relative negative stack index to an absolute positive index, leaving positive indices
+/// and pseudo-indices (`<= LUA_REGISTRYINDEX`) unchanged. Out-of-range negative indices and `0`
+/// return `0` (`LUA_TNONE` / invalid index) so they can never alias live stack slots.
 #[inline]
 unsafe fn abs_index(L: *mut lua_State, idx: c_int) -> c_int {
     if idx > 0 || idx <= LUA_REGISTRYINDEX {
         idx
-    } else {
+    } else if idx < 0 {
         // SAFETY: Caller passes a valid `lua_State *`.
-        unsafe { lua_gettop(L) + idx + 1 }
+        let top = unsafe { lua_gettop(L) };
+        let offset = idx.unsigned_abs();
+        if top >= 0 && offset <= (top as u32) {
+            (top as u32 - offset + 1) as c_int
+        } else {
+            0
+        }
+    } else {
+        0
     }
 }
 
@@ -75,7 +86,38 @@ pub unsafe extern "C-unwind" fn luaopen_base(L: *mut lua_State) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_package(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_package)
+    // SAFETY: Caller passes a valid `lua_State *` (or null).
+    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
+        return 0;
+    };
+    let tid = thread_id_of(st, shared);
+    let tbl = match shared.with_vm_host(|vm| {
+        let pkg = vm.open_package()?;
+        if let Value::Table(pkg_loaded) = vm.raw_get_field(pkg, b"loaded")? {
+            // If `luaL_register` / `luaL_openlib` created a `_LOADED` table before `luaopen_package`,
+            // migrate its entries into `package.loaded` before aliasing `registry["_LOADED"]` directly.
+            if let Value::Table(prev_loaded) = vm.raw_get_field(shared.registry, b"_LOADED")?
+                && prev_loaded != pkg_loaded
+            {
+                let mut k = Value::Nil;
+                while let Some((nk, nv)) = vm.raw_next(prev_loaded, k)? {
+                    if matches!(vm.raw_get(pkg_loaded, nk)?, Value::Nil) {
+                        vm.raw_set(pkg_loaded, nk, nv)?;
+                    }
+                    k = nk;
+                }
+            }
+            vm.raw_set_field(shared.registry, b"_LOADED", Value::Table(pkg_loaded))?;
+        }
+        Ok(pkg)
+    }) {
+        Ok(t) => t,
+        Err(err) => raise_vm_error(L, err),
+    };
+    if let Err(err) = shared.push_value(tid, Value::Table(tbl)) {
+        raise_vm_error(L, err);
+    }
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -498,6 +540,10 @@ pub unsafe extern "C-unwind" fn luaL_ref(L: *mut lua_State, t: c_int) -> c_int {
         if top_type == LUA_TNONE {
             return LUA_REFNIL;
         }
+        if t == 0 {
+            lua_pop(L, 1);
+            return LUA_NOREF;
+        }
         if top_type == LUA_TNIL {
             lua_pop(L, 1);
             return LUA_REFNIL;
@@ -528,6 +574,9 @@ pub unsafe extern "C-unwind" fn luaL_unref(L: *mut lua_State, t: c_int, r: c_int
             return;
         }
         let t = abs_index(L, t);
+        if t == 0 {
+            return;
+        }
         lua_rawgeti(L, t, FREELIST_REF);
         lua_rawseti(L, t, r);
         lua_pushinteger(L, r as lua_Integer);
@@ -601,7 +650,7 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
             return;
         }
         let nup = nup.max(0);
-        if (nup as usize) > LUAI_MAXSTACK {
+        if nup > MAX_C_UPVALUES {
             luagee_laux_error_str(L, c"too many upvalues".as_ptr());
         }
         if !libname.is_null() {
@@ -634,6 +683,10 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
             lua_insert(L, -(nup + 1));
         }
 
+        // Compute the absolute stack index of the target table BEFORE pushing upvalues so
+        // `lua_setfield` can never collide with pseudo-indices (`LUA_GLOBALSINDEX`, etc.).
+        let tbl_idx = abs_index(L, -(nup + 1));
+        luaL_checkstack(L, nup, c"too many upvalues".as_ptr());
         if !l.is_null() {
             let mut p = l;
             while !(*p).name.is_null() {
@@ -641,7 +694,7 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
                     lua_pushvalue(L, -nup);
                 }
                 lua_pushcclosure(L, (*p).func, nup);
-                lua_setfield(L, -(nup + 2), (*p).name);
+                lua_setfield(L, tbl_idx, (*p).name);
                 p = p.add(1);
             }
         }

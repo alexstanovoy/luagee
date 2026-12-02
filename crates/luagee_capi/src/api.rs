@@ -7,9 +7,9 @@ use luagee::{Limit, LuaError, PcallOutcome, ResumeOutcome, ThreadStatusKind, Val
 
 use crate::state::{
     CCallGuard, CFrame, DEFAULT_KEYS, FullUserdata, LightUserdata, LuaLimitRaise, LuaRaise,
-    MAX_C_CALL_DEPTH, ProtectedGuard, StackSlot, ThreadCStack, check_stack_capacity, close_state,
-    compute_thread_status, create_state, cstr_bytes, default_limits, limit_to_status,
-    raise_top_error, raise_vm_error, state_ref, thread_id_of,
+    MAX_C_CALL_DEPTH, MAX_C_UPVALUES, ProtectedGuard, StackSlot, ThreadCStack,
+    check_stack_capacity, close_state, compute_thread_status, create_state, cstr_bytes,
+    default_limits, limit_to_status, raise_top_error, raise_vm_error, state_ref, thread_id_of,
 };
 use crate::types::{
     LUA_ENVIRONINDEX, LUA_ERRERR, LUA_ERRMEM, LUA_ERRRUN, LUA_ERRSYNTAX, LUA_GCCOLLECT,
@@ -744,6 +744,12 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
         return;
     };
     let tid = thread_id_of(st, shared);
+    if n > MAX_C_UPVALUES {
+        let err = shared
+            .with_vm_host(|vm| Err::<(), _>(vm.error("too many upvalues")))
+            .unwrap_err();
+        raise_vm_error(L, err);
+    }
     let nup = n.max(0) as usize;
     // Read upvalues while still rooted on the C-stack so `with_vm_alloc` may safely collect if near cap.
     let user_upvalues: Vec<Value> = shared.peek_top_n(tid, nup);
@@ -1220,15 +1226,45 @@ pub unsafe extern "C" fn lua_pcall(
         return LUA_ERRRUN;
     }
     let tid = thread_id_of(st, shared);
-    let handler = if errfunc != 0 {
-        shared.get_index(tid, errfunc).unwrap_or(Value::Nil)
+    let (handler, nil_errfunc) = if errfunc != 0 {
+        match shared.get_index(tid, errfunc) {
+            Some(v) if !matches!(v, Value::Nil) => (v, false),
+            _ => (Value::Nil, true),
+        }
     } else {
-        Value::Nil
+        (Value::Nil, false)
     };
     let n = nargs as usize;
     let want = n.saturating_add(1);
     let mut peeked = shared.peek_top_n(tid, want);
     if peeked.is_empty() {
+        if nil_errfunc {
+            shared.push_err_in_err(tid);
+            return LUA_ERRERR;
+        }
+        if !matches!(handler, Value::Nil) {
+            return match shared.do_pcall(Value::Nil, &[], handler) {
+                Ok(PcallOutcome::Ok(_)) => LUA_OK,
+                Ok(PcallOutcome::Err(err_val)) => {
+                    if shared.push_value(tid, err_val).is_err() {
+                        shared.push_oom_string(tid);
+                        return LUA_ERRMEM;
+                    }
+                    LUA_ERRRUN
+                }
+                Ok(PcallOutcome::HandlerErr(err_val)) => {
+                    if shared.push_value(tid, err_val).is_err() {
+                        shared.push_oom_string(tid);
+                        return LUA_ERRMEM;
+                    }
+                    LUA_ERRERR
+                }
+                Err(limit) => {
+                    shared.push_limit_message(tid, limit);
+                    limit_to_status(limit)
+                }
+            };
+        }
         if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"attempt to call a nil value")) {
             let _ = shared.push_value(tid, msg);
         }
@@ -1247,6 +1283,12 @@ pub unsafe extern "C" fn lua_pcall(
                 return limit_to_status(limit);
             }
             LUA_OK
+        }
+        Ok(PcallOutcome::Err(_)) if nil_errfunc => {
+            // Per Lua 5.1, `errfunc != 0` pointing to `nil` (or an invalid slot) triggers an error
+            // in error handling (`LUA_ERRERR`, `"error in error handling"`).
+            shared.push_err_in_err(tid);
+            LUA_ERRERR
         }
         Ok(PcallOutcome::Err(err_val)) => {
             if shared.push_value(tid, err_val).is_err() {

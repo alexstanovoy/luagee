@@ -2327,3 +2327,202 @@ fn tolstring_lifetime_findtable_copy_and_safe_thread_pruning() {
         assert_eq!(cstr(lua_tolstring(co, -1, ptr::null_mut())), "co_ok");
     }
 }
+
+#[test]
+fn p1_conformance_openlib_abs_index_loaded_limit_msgs_and_pcall_errfunc() {
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. `luaL_openlib` caps `nup <= 255` and never collides with `LUA_GLOBALSINDEX`.
+        unsafe extern "C-unwind" fn dummy_fn(_L: *mut lua_State) -> c_int {
+            0
+        }
+        unsafe extern "C-unwind" fn openlib_huge_nup(L: *mut lua_State) -> c_int {
+            let regs = [
+                luaL_Reg {
+                    name: c"pwned_global".as_ptr(),
+                    func: Some(dummy_fn),
+                },
+                luaL_Reg {
+                    name: ptr::null(),
+                    func: None,
+                },
+            ];
+            unsafe {
+                lua_createtable(L, 0, 0);
+                luaL_openlib(L, ptr::null(), regs.as_ptr(), 10_000);
+            }
+            0
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(openlib_huge_nup), ptr::null_mut()),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("too many upvalues"));
+        lua_getfield(L, LUA_GLOBALSINDEX, c"pwned_global".as_ptr());
+        assert_eq!(lua_type(L, -1), LUA_TNIL);
+        lua_settop(L, 0);
+
+        // Also check `lua_pushcclosure` rejects `n > 255`.
+        unsafe extern "C-unwind" fn closure_huge_nup(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_pushcclosure(L, Some(dummy_fn), 256);
+            }
+            0
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(closure_huge_nup), ptr::null_mut()),
+            LUA_ERRRUN
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("too many upvalues"));
+        lua_settop(L, 0);
+
+        // 2. `abs_index`: out-of-range negative index `-5` with `top == 2` must NOT alias slot 1.
+        lua_createtable(L, 0, 0);
+        lua_pushstring(L, c"secret_val".as_ptr());
+        let bad_ref = luaL_ref(L, -5);
+        assert_eq!(bad_ref, LUA_NOREF);
+        lua_rawgeti(L, 1, 1);
+        assert_eq!(lua_type(L, -1), LUA_TNIL);
+        lua_settop(L, 0);
+
+        // 3. `registry["_LOADED"]` is bound directly to `package.loaded` so `luaL_register` works with `require`.
+        let mylib_regs = [
+            luaL_Reg {
+                name: c"ping".as_ptr(),
+                func: Some(dummy_fn),
+            },
+            luaL_Reg {
+                name: ptr::null(),
+                func: None,
+            },
+        ];
+        luaL_register(L, c"mylib".as_ptr(), mylib_regs.as_ptr());
+        lua_settop(L, -2);
+        assert_eq!(
+            dostring(
+                L,
+                c"local m = require('mylib'); assert(type(m) == 'table' and m == mylib and package.loaded.mylib == mylib)"
+            ),
+            LUA_OK
+        );
+        lua_getfield(L, LUA_REGISTRYINDEX, c"_LOADED".as_ptr());
+        lua_getfield(L, LUA_GLOBALSINDEX, c"package".as_ptr());
+        lua_getfield(L, -1, c"loaded".as_ptr());
+        assert_eq!(lua_rawequal(L, -1, -3), 1);
+        lua_settop(L, 0);
+
+        // Also verify order: `luaL_register` BEFORE `luaopen_package` migrates into `package.loaded`!
+        {
+            let L2 = luaL_newstate();
+            assert!(!L2.is_null());
+            let _g2 = StateGuard(L2);
+            luaL_register(L2, c"earlymod".as_ptr(), mylib_regs.as_ptr());
+            lua_settop(L2, 0);
+            luaL_openlibs(L2);
+            assert_eq!(
+                dostring(
+                    L2,
+                    c"local m = require('earlymod'); assert(type(m) == 'table' and m == earlymod and package.loaded.earlymod == earlymod)"
+                ),
+                LUA_OK
+            );
+            lua_getfield(L2, LUA_REGISTRYINDEX, c"_LOADED".as_ptr());
+            lua_getfield(L2, LUA_GLOBALSINDEX, c"package".as_ptr());
+            lua_getfield(L2, -1, c"loaded".as_ptr());
+            assert_eq!(lua_rawequal(L2, -1, -3), 1);
+        }
+
+        // 4. `lua_pcall` with `errfunc != 0` pointing to `nil` or non-callable returns `LUA_ERRERR`
+        //    with `"error in error handling"` (while succeeding calls with `nil` errfunc still return `LUA_OK`).
+        unsafe extern "C-unwind" fn err_cfn(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_pushstring(L, c"boom".as_ptr());
+                lua_error(L)
+            }
+        }
+        lua_pushnil(L);
+        lua_pushcclosure(L, Some(err_cfn), 0);
+        assert_eq!(lua_pcall(L, 0, 0, 1), LUA_ERRERR);
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "error in error handling"
+        );
+        lua_settop(L, 0);
+
+        lua_pushnumber(L, 3.0);
+        lua_pushcclosure(L, Some(err_cfn), 0);
+        assert_eq!(lua_pcall(L, 0, 0, 1), LUA_ERRERR);
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "error in error handling"
+        );
+        lua_settop(L, 0);
+
+        // Non-erroring call with `errfunc` pointing to `nil` succeeds normally (`LUA_OK`).
+        lua_pushnil(L);
+        lua_pushcclosure(L, Some(dummy_fn), 0);
+        assert_eq!(lua_pcall(L, 0, 0, 1), LUA_OK);
+        lua_settop(L, 0);
+
+        // 5. Fuel exhaustion inside a C callback reports the fuel limit message, NOT `"not enough memory"`!
+        {
+            let mut lim: luagee_Limits = core::mem::zeroed();
+            luagee_default_limits(&mut lim);
+            lim.fuel_per_call = 500;
+            lim.fuel_per_tick = 500;
+            let Lf = luagee_newstate_with_limits(&lim, ptr::null());
+            assert!(!Lf.is_null());
+            let _gf = StateGuard(Lf);
+            luaL_openlibs(Lf);
+
+            unsafe extern "C-unwind" fn burn_fuel_in_c(L: *mut lua_State) -> c_int {
+                unsafe {
+                    luaL_loadstring(L, c"local x = 0; for i = 1, 100000 do x = x + i end".as_ptr());
+                    let st = lua_pcall(L, 0, 0, 0);
+                    assert_eq!(st, LUA_ERRRUN);
+                    let inner_msg = cstr(lua_tolstring(L, -1, ptr::null_mut()));
+                    assert!(
+                        inner_msg.contains("fuel"),
+                        "inner pcall on 0 fuel must report fuel limit, got: {inner_msg:?}"
+                    );
+                    assert_ne!(inner_msg, "not enough memory");
+                    lua_pushinteger(L, st as lua_Integer);
+                    2
+                }
+            }
+            lua_pushcclosure(Lf, Some(burn_fuel_in_c), 0);
+            lua_setfield(Lf, LUA_GLOBALSINDEX, c"burn_fuel_in_c".as_ptr());
+
+            // Calling `burn_fuel_in_c` via `lua_pcall`: inner `lua_pcall` hits `Limit::FuelPerCall`,
+            // pushes the pre-interned fuel diagnostic string (NOT `"not enough memory"`!), and returns it.
+            lua_getfield(Lf, LUA_GLOBALSINDEX, c"burn_fuel_in_c".as_ptr());
+            let outer_st = lua_pcall(Lf, 0, 2, 0);
+            assert!(
+                outer_st == LUA_OK || outer_st == LUA_ERRRUN,
+                "unexpected status {outer_st}"
+            );
+            let msg = if outer_st == LUA_OK {
+                cstr(lua_tolstring(Lf, -2, ptr::null_mut()))
+            } else {
+                cstr(lua_tolstring(Lf, -1, ptr::null_mut()))
+            };
+            assert!(
+                msg.contains("fuel"),
+                "expected fuel limit message, got: {msg:?}"
+            );
+            assert_ne!(msg, "not enough memory");
+
+            // Also verify tiny `string_length = 16` still creates states cleanly using short fallbacks.
+            let mut lim_tiny: luagee_Limits = core::mem::zeroed();
+            luagee_default_limits(&mut lim_tiny);
+            lim_tiny.string_length = 16;
+            let Lt = luagee_newstate_with_limits(&lim_tiny, ptr::null());
+            assert!(!Lt.is_null());
+            let _gt = StateGuard(Lt);
+        }
+    }
+}
