@@ -423,6 +423,75 @@ fn package_loaders_protocol_custom_searchers_and_cycles() {
         )
         .expect("runs");
     assert_eq!(out, vec![Value::Boolean(true)]);
+
+    // Hostile package.loaders: unbounded diagnostic concatenation respects string_length and memory limits.
+    let mut sl_lua = Lua::new(
+        Limits::DEFAULT
+            .with_string_length(256)
+            .with_memory(128 << 10),
+        KEYS,
+    )
+    .expect("lua");
+    let out = sl_lua
+        .exec(
+            "loaders_string_overflow",
+            br#"
+            local chunk = string.rep("x", 100)
+            package.loaders = {
+                function() return chunk end,
+                function() return chunk end,
+                function() return chunk end,
+            }
+            local ok, err = pcall(require, "missing")
+            assert(not ok and tostring(err):find("string length overflow", 1, true), tostring(err))
+            return true
+            "#,
+        )
+        .expect("runs");
+    assert_eq!(out, vec![Value::Boolean(true)]);
+
+    // Hostile package.loaders: not-found message assembly must keep transient memory accounted
+    // while interning the error string (no double-copy untracked peak beyond the memory cap).
+    let mut mem_lua = Lua::new(
+        Limits::DEFAULT
+            .with_memory(256 << 10)
+            .with_string_length(256 << 10),
+        KEYS,
+    )
+    .expect("lua");
+    let err = mem_lua.exec(
+        "loaders_not_found_transient_mem",
+        br#"
+        -- Reserve ~160 KiB in a diagnostic string: peak (existing string + transient detail + interned error)
+        -- exceeds the 256 KiB cap's 320 KiB ceiling if transient stays tracked through interning.
+        local big = string.rep("E", 110000)
+        package.loaders = { function() return big end }
+        return pcall(require, "missing_big")
+        "#,
+    );
+    assert_eq!(err, Err(Error::Limit(Limit::Memory)));
+
+    // Empty package.loaders at MIN_STRING_LENGTH still formats the standard not-found error cleanly.
+    let mut min_sl = Lua::new(
+        Limits::DEFAULT.with_string_length(Limits::MIN_STRING_LENGTH),
+        KEYS,
+    )
+    .expect("lua");
+    let out = min_sl
+        .exec(
+            "min_sl_require",
+            br#"
+            package.loaders = {}
+            return pcall(require, "m")
+            "#,
+        )
+        .expect("runs");
+    assert_eq!(out[0], Value::Boolean(false));
+    let msg = std::str::from_utf8(min_sl.bytes(out[1]).expect("err string")).expect("utf8");
+    assert!(
+        msg.contains("module 'm' not found:"),
+        "unexpected message at MIN_STRING_LENGTH: {msg}"
+    );
 }
 
 #[test]

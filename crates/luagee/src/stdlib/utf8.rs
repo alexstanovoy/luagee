@@ -124,12 +124,12 @@ fn utf8_char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn codes(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let aux = vm.native_upvalue(args, 0);
-    vm.results_slots(&[aux, SlotVal::String(s), SlotVal::Number(0.0)])
+    vm.results_slots(&[aux, SlotVal::String(s), SlotVal::Nil])
 }
 
 fn codes_aux(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
-    let raw_n = vm.check_integer(args, 1)?;
+    let raw_n = vm.opt_integer(args, 1, 0)?;
     let len = s.len();
     let idx = if raw_n <= 0 {
         0usize

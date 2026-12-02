@@ -870,13 +870,23 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     vm.push_root(SlotVal::Table(loaders))?;
     let mut found = SlotVal::Nil;
-    let not_found_detail = vm.with_buf(|vm, detail| {
+    let not_found = vm.with_buf(|vm, detail| {
         let mut index = 1i64;
         loop {
             vm.charge_fuel(1)?;
             let searcher = vm.heap.tables.get(loaders).get_int(index, &vm.heap.hasher);
             if searcher == SlotVal::Nil {
-                return Ok(Some(detail.take_bytes()));
+                let prefix = format!("module '{}' not found:", crate::shown(vm.heap.string(name)));
+                let prefix_len = prefix.len();
+                let mut message = detail.take_bytes();
+                let total = prefix_len.saturating_add(message.len());
+                vm.charge_fuel((total / 16) as u64)?;
+                crate::work::visit(crate::work::Work::Bytes, total);
+                vm.heap.add_transient(prefix_len)?;
+                message.splice(0..0, prefix.into_bytes());
+                let err = vm.error(message);
+                vm.heap.release_transient(prefix_len);
+                return Ok(Some(err));
             }
             let result = vm.call_meta(searcher, &[SlotVal::String(name)])?;
             match result {
@@ -892,12 +902,8 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             index = index.saturating_add(1);
         }
     })?;
-    if let Some(detail) = not_found_detail {
-        vm.charge_fuel((detail.len() / 16) as u64)?;
-        let mut message =
-            format!("module '{}' not found:", crate::shown(vm.heap.string(name))).into_bytes();
-        message.extend_from_slice(&detail);
-        return Err(vm.error(message));
+    if let Some(err) = not_found {
+        return Err(err);
     }
     vm.push_root(found)?;
     // While a module runs, its entry is a sentinel (the loaded table itself), so a cycle is an error.

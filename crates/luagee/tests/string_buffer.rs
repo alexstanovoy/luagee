@@ -76,9 +76,23 @@ fn put_putf_get_set_reset_free_skip_tostring_len_concat() {
             assert(b2:tostring() == "hello 42 1.5!7")
             assert(#b == 12)
 
-            -- self-put matches LuaJIT 2.1 error
+            -- self-put matches LuaJIT 2.1 error (direct and via __tostring metamethod)
             local ok_self, err_self = pcall(function() b:put(b) end)
             assert(not ok_self and err_self:find("cannot put buffer into itself", 1, true), tostring(err_self))
+            local self_ts = setmetatable({}, { __tostring = function() return b end })
+            local ok_self_ts, err_self_ts = pcall(function() b:put(self_ts) end)
+            assert(not ok_self_ts and err_self_ts:find("cannot put buffer into itself", 1, true), tostring(err_self_ts))
+
+            -- hostile __tostring mutating target buffer mid-put (free / set / put)
+            local mut_buf = buffer.new():put("old")
+            local mut_ts = setmetatable({}, {
+                __tostring = function()
+                    mut_buf:free():set("cow:")
+                    return "appended"
+                end,
+            })
+            mut_buf:put(mut_ts, "!")
+            assert(mut_buf:tostring() == "cow:appended!")
 
             -- bad __tostring retry does not loop
             local bad_ts = setmetatable({}, { __tostring = function(x) return x end })
@@ -514,12 +528,23 @@ fn hostile_corrupt_decode_oom_fuel_and_cycles_never_panic_or_leak() {
             expect_err(function() bd:set(from_hex("0f 09")):decode() end, "cannot deserialize dictionary index 10")
             expect_err(function() bd:set(from_hex("0f ff ff ff ff ff")):decode() end, "cannot deserialize dictionary index 4294967296")
             expect_err(function() bd:set(from_hex("0e 01 08")):decode() end, "cannot deserialize dictionary index 2")
-            -- Duplicate hash key in crafted payload: { ["a"]=1, ["a"]=2 }
+            -- Duplicate hash key in crafted payload: { ["a"]=1, ["a"]=2 } and { [0.0]=1, [-0.0]=2 }
             expect_err(function() buffer.decode(from_hex("09 02 21 61 06 01 00 00 00 21 61 06 02 00 00 00")) end, "duplicate table key")
+            expect_err(function() buffer.decode(from_hex("09 02 07 00 00 00 00 00 00 00 00 02 07 00 00 00 00 00 00 00 80 02")) end, "duplicate table key")
             -- Nil hash key in crafted payload:
             expect_err(function() buffer.decode(from_hex("09 01 00 01")) end, "table index is nil")
             -- NaN hash key in crafted payload:
             expect_err(function() buffer.decode(from_hex("09 01 07 00 00 00 00 00 00 f8 7f 01")) end, "table index is NaN")
+            -- Non-canonical NaN payloads decode and re-encode identically (zero NaN-payload leakage):
+            local nan1 = buffer.decode(from_hex("07 bc 9a 78 56 34 12 f8 7f"))
+            local nan2 = buffer.decode(from_hex("07 01 00 00 00 00 00 f8 ff"))
+            assert(nan1 ~= nan1 and nan2 ~= nan2)
+            assert(buffer.encode(nan1) == buffer.encode(nan2))
+            assert(buffer.encode(nan1) == from_hex("07 00 00 00 00 00 00 f8 7f"))
+            -- Boundary empty/1-slot array tags (0x0c 0x00, 0x0c 0x01, 0x0a 0x01 0x00):
+            assert(next(buffer.decode(from_hex("0c 00"))) == nil)
+            assert(next(buffer.decode(from_hex("0c 01"))) == nil)
+            assert(next(buffer.decode(from_hex("0a 01 00"))) == nil)
             -- Deep nesting > 100 on decode:
             expect_err(function() buffer.decode(string.rep("\x0c\x02", 101) .. "\x00") end, "too deep to serialize")
 

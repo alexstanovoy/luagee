@@ -110,10 +110,20 @@ fn utf8_full_api_edge_cases_and_malformed_sequences() {
             end
             assert(table.concat(ps, ",") == "1,2,4,7,11")
             assert(cs[1] == 0x41 and cs[2] == 0xE9 and cs[3] == 0x20AC and cs[4] == 0x1F600 and cs[5] == 0x42)
-            -- Stateless iterator function reused across calls:
-            local f1 = utf8.codes("a")
+            -- Stateless iterator function reused across calls and Lua 5.3 nil initial state:
+            local f1, s1, init1 = utf8.codes(sample)
             local f2 = utf8.codes("b")
-            assert(f1 == f2)
+            assert(f1 == f2 and s1 == sample and init1 == nil, "utf8.codes must return (iter, s, nil)")
+            local p1, cp1 = f1(s1, init1)
+            assert(p1 == 1 and cp1 == 0x41)
+            local p1_noarg, cp1_noarg = f1(s1)
+            assert(p1_noarg == 1 and cp1_noarg == 0x41)
+            local p1_zero, cp1_zero = f1(s1, 0)
+            assert(p1_zero == 1 and cp1_zero == 0x41)
+            local p1_neg, cp1_neg = f1(s1, -5)
+            assert(p1_neg == 1 and cp1_neg == 0x41)
+            local p2, cp2 = f1(s1, p1)
+            assert(p2 == 2 and cp2 == 0xE9)
             -- Stray continuation byte after valid ASCII MUST raise "invalid UTF-8 code":
             local ok_cont, err_cont = pcall(function()
                 for _ in utf8.codes("a\x80b") do end
@@ -149,6 +159,22 @@ fn utf8_full_api_edge_cases_and_malformed_sequences() {
             assert(not ok_off and err_off:find("initial position is a continuation byte", 1, true), tostring(err_off))
             assert(not pcall(utf8.offset, sample, 1, 0))
             assert(not pcall(utf8.offset, sample, 1, 13))
+            -- Non-finite / huge integer boundary positions never panic or overflow:
+            assert(utf8.offset(sample, math.huge) == nil)
+            assert(utf8.offset(sample, -math.huge) == nil)
+            assert(utf8.offset(sample, 0 / 0) == 1)
+            assert(not pcall(utf8.offset, sample, 1, math.huge))
+            assert(not pcall(utf8.offset, sample, 1, -math.huge))
+            assert(not pcall(utf8.offset, sample, 1, 0 / 0))
+            assert(utf8.len(sample, 1, -math.huge) == 0)
+            assert(not pcall(utf8.len, sample, -math.huge, 1))
+            assert(not pcall(utf8.len, sample, 1, math.huge))
+            assert(select("#", utf8.codepoint(sample, 1, -math.huge)) == 0)
+            assert(not pcall(utf8.codepoint, sample, -math.huge, 1))
+            assert(not pcall(utf8.codepoint, sample, 1, math.huge))
+            assert(select("#", f1(s1, math.huge)) == 0)
+            local pn, cn = f1(s1, -math.huge)
+            assert(pn == 1 and cn == 0x41)
             return true
             "##
             .as_bytes(),
