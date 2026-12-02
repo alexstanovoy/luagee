@@ -83,3 +83,57 @@ fn missing_read_registration_is_bounded_and_validates_table_ownership() {
     )
     .unwrap();
 }
+
+#[test]
+fn gsub_observes_replacement_table_misses() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .unwrap();
+    let table = lua.globals();
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&names);
+    lua.vm()
+        .observe_missing_reads(
+            &[table],
+            Some(Arc::new(move |_, key| {
+                observed.lock().unwrap().push(key.to_vec());
+            })),
+        )
+        .unwrap();
+
+    lua.exec(
+        "=observed_gsub",
+        br#"
+        local replacement = _G
+        assert(string.gsub("PlainMissing", "%w+", replacement) == "PlainMissing")
+        setmetatable(replacement, {__index = function(_, key)
+            if key == "Found" then return "value" end
+            return coroutine.yield(key)
+        end})
+        assert(string.gsub("Found", "%w+", replacement) == "value")
+        local thread = coroutine.create(function()
+            return string.gsub("YieldMissing", "%w+", replacement)
+        end)
+        local ok, key = coroutine.resume(thread)
+        assert(ok and key == "YieldMissing")
+        ok, key = coroutine.resume(thread)
+        assert(ok and key == "YieldMissing")
+        setmetatable(replacement, {__index = function() error("lookup failed") end})
+        assert(not pcall(string.gsub, "ErrorMissing", "%w+", replacement))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        *names.lock().unwrap(),
+        [
+            b"PlainMissing".to_vec(),
+            b"YieldMissing".to_vec(),
+            b"ErrorMissing".to_vec(),
+        ]
+    );
+}

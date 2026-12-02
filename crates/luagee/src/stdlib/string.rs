@@ -493,7 +493,7 @@ fn add_value_sync(
         }
         SlotVal::Table(t) => {
             let key = capture_value(vm, source, captures, 0, start, end)?;
-            vm.heap.raw_get(t, key)
+            vm.index(SlotVal::Table(t), key)?
         }
         _ => unreachable!("gsub_sync handles only string and metatable-free table replacements"),
     };

@@ -6,8 +6,6 @@
 //! never on the native Rust call stack. Every stored GC value is traced by both `Vm::push_roots` and
 //! `Vm::trace(SlotVal::Thread)`, and every extra heap allocation is accounted against `Limits::memory`.
 
-use std::sync::Arc;
-
 use crate::Limit;
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
@@ -182,9 +180,9 @@ pub(crate) struct GsubCont {
     pub(crate) site: CallSite,
     pub(crate) source_id: LocalHandle,
     pub(crate) pattern_id: LocalHandle,
-    pub(crate) source: Arc<[u8]>,
-    pub(crate) pattern: Arc<[u8]>,
     pub(crate) replacement: SlotVal,
+    /// A string key used by a pending replacement lookup, and its watched namespace, if any.
+    pub(crate) index_key: Option<(LocalHandle, Option<LocalHandle>)>,
     pub(crate) max: i64,
     pub(crate) anchored: bool,
     pub(crate) pos: usize,
@@ -197,13 +195,13 @@ pub(crate) struct GsubCont {
 }
 
 impl Continuation {
-    /// GC-traceable values held inside this continuation (at most 3 roots per entry).
+    /// GC-traceable values held inside this continuation. Observed namespaces are weak handles.
     #[inline]
-    pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 3] {
+    pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 4] {
         match &self.kind {
-            ContKind::Protect { handler, .. } => [Some(*handler), None, None],
+            ContKind::Protect { handler, .. } => [Some(*handler), None, None, None],
             ContKind::MetaAssign { missing, .. } => {
-                [missing.map(|(_, k)| SlotVal::String(k)), None, None]
+                [missing.map(|(_, k)| SlotVal::String(k)), None, None, None]
             }
             ContKind::MetaSelf {
                 receiver, missing, ..
@@ -211,26 +209,35 @@ impl Continuation {
                 Some(*receiver),
                 missing.map(|(_, k)| SlotVal::String(k)),
                 None,
+                None,
             ],
             ContKind::MetaDiscard { .. }
             | ContKind::MetaCompare { .. }
-            | ContKind::MetaConcat { .. } => [None, None, None],
+            | ContKind::MetaConcat { .. } => [None, None, None, None],
             ContKind::TableMove(m) => [
                 Some(SlotVal::Table(m.source)),
                 Some(SlotVal::Table(m.destination)),
                 None,
+                None,
             ],
-            ContKind::TableForeach(f) => [Some(SlotVal::Table(f.table)), Some(f.func), Some(f.key)],
-            ContKind::TableForeachi(f) => [Some(SlotVal::Table(f.table)), Some(f.func), None],
+            ContKind::TableForeach(f) => [
+                Some(SlotVal::Table(f.table)),
+                Some(f.func),
+                Some(f.key),
+                None,
+            ],
+            ContKind::TableForeachi(f) => [Some(SlotVal::Table(f.table)), Some(f.func), None, None],
             ContKind::TableSort(s) => [
                 Some(SlotVal::Table(s.table)),
                 Some(s.comparator),
                 Some(s.pivot),
+                None,
             ],
             ContKind::StringGsub(g) => [
                 Some(SlotVal::String(g.source_id)),
                 Some(SlotVal::String(g.pattern_id)),
                 Some(g.replacement),
+                g.index_key.map(|(key, _)| SlotVal::String(key)),
             ],
         }
     }
@@ -263,6 +270,7 @@ impl ContKind {
     pub(crate) fn report_missing_on_error(&self, vm: &Vm) {
         let missing = match self {
             ContKind::MetaAssign { missing, .. } | ContKind::MetaSelf { missing, .. } => *missing,
+            ContKind::StringGsub(g) => g.index_key.and_then(|(key, table)| Some((table?, key))),
             _ => None,
         };
         if let Some((table, key)) = missing {
@@ -1665,9 +1673,8 @@ impl Vm {
             site,
             source_id,
             pattern_id,
-            source,
-            pattern,
             replacement,
+            index_key: None,
             max,
             anchored,
             pos: 0,
@@ -1762,7 +1769,7 @@ impl Vm {
     fn gsub_append_replacement(
         &mut self,
         value: SlotVal,
-        source: &Arc<[u8]>,
+        source: &[u8],
         start: usize,
         end: usize,
         site: CallSite,
@@ -1805,7 +1812,7 @@ impl Vm {
             Some(Continuation {
                 kind: ContKind::StringGsub(g),
                 ..
-            }) => (g.site, Arc::clone(&g.source), g.pos),
+            }) => (g.site, self.heap.string_arc(g.source_id), g.pos),
             _ => unreachable!("expected StringGsub continuation"),
         };
         let tail_start = pos.min(source.len());
@@ -1851,8 +1858,8 @@ impl Vm {
                 ..
             }) => (
                 g.site,
-                Arc::clone(&g.source),
-                Arc::clone(&g.pattern),
+                self.heap.string_arc(g.source_id),
+                self.heap.string_arc(g.pattern_id),
                 g.replacement,
                 g.max,
                 g.anchored,
@@ -1866,6 +1873,19 @@ impl Vm {
 
         if has_result {
             let value = self.stack[call_slot];
+            let Some(Continuation {
+                kind: ContKind::StringGsub(g),
+                ..
+            }) = self.conts.last_mut()
+            else {
+                unreachable!("expected StringGsub continuation");
+            };
+            let index_key = g.index_key.take();
+            if let Some((key, watched)) = index_key {
+                if value.is_nil() {
+                    self.report_missing(watched, SlotVal::String(key));
+                }
+            }
             self.gsub_append_replacement(value, &source, pos, match_end, site)?;
             let mut done = false;
             if match_end > pos {
@@ -1922,12 +1942,26 @@ impl Vm {
                             .resolve_index_step(SlotVal::Table(t), key)
                             .map_err(|e| self.locate_for_site(e, site))?
                         {
-                            IndexStep::Value(val, _) => {
+                            IndexStep::Value(val, watched) => {
+                                self.report_missing(watched, key);
                                 self.gsub_append_replacement(val, &source, pos, end, site)?;
                             }
                             IndexStep::Call {
-                                handler, object, ..
+                                handler,
+                                object,
+                                missing,
                             } => {
+                                if let SlotVal::String(key) = key {
+                                    self.heap.barrier(SlotVal::String(key));
+                                    let Some(Continuation {
+                                        kind: ContKind::StringGsub(g),
+                                        ..
+                                    }) = self.conts.last_mut()
+                                    else {
+                                        unreachable!("expected StringGsub continuation");
+                                    };
+                                    g.index_key = Some((key, missing.map(|(table, _)| table)));
+                                }
                                 self.stage_call(call_slot, handler, &[object, key])?;
                                 return Ok(Trampoline::Dispatch {
                                     slot: call_slot,
