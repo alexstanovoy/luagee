@@ -452,3 +452,6 @@ pub(crate) fn is_plain(pattern: &[u8]) -> bool {
         b"^$*+?.([%-".contains(c)
     })
 }
+
+#[cfg(test)]
+mod tests;

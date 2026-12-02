@@ -1,0 +1,6 @@
+print(string.match("qz", "^q[a-cz]$"))
+print(string.match("q!", "^q[^a-cz]$"))
+print(string.match("abab!", "^(ab)%1!$"))
+print(string.match("abab?", "^(ab)%1!$"))
+print(string.match("ab", "^a+ab$"))
+print(string.match("aaab", "^a+ab$"))

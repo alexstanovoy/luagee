@@ -1,0 +1,95 @@
+use super::{Matcher, PatternError};
+use crate::Limit;
+
+#[test]
+fn set_matching_spends_fuel_for_both_scans_even_at_a_nonzero_pattern_offset() {
+    let pattern = b"xx[abcdefghijklmn]";
+    // One step, one fuel to find the closing bracket, one fuel to scan the set.
+    let mut miss = Matcher::new(b"z", pattern, 1, 3, Limit::FuelPerCall);
+    assert!(matches!(miss.run(0, 2), Ok(None)));
+    assert_eq!(miss.fuel, 0);
+
+    // A successful item also pays for the step at the end of the pattern.
+    let mut hit = Matcher::new(b"a", pattern, 1, 4, Limit::FuelPerCall);
+    assert!(matches!(hit.run(0, 2), Ok(Some(1))));
+    assert_eq!(hit.fuel, 0);
+
+    let mut unpaid = Matcher::new(b"z", pattern, 1, 2, Limit::FuelPerCall);
+    assert!(matches!(
+        unpaid.run(0, 2),
+        Err(PatternError::Limit(Limit::FuelPerCall))
+    ));
+    assert_eq!(unpaid.fuel, 0);
+}
+
+#[test]
+fn a_truncated_set_reports_the_fuel_limit_and_a_paid_scan_reports_the_syntax_error() {
+    let pattern = b"xx[abcdefghijklmnopqrstuvwxyz01234";
+    let mut truncated = Matcher::new(b"a", pattern, 1, 2, Limit::FuelPerTick);
+    assert!(matches!(
+        truncated.run(0, 2),
+        Err(PatternError::Limit(Limit::FuelPerTick))
+    ));
+    assert_eq!(truncated.fuel, 0);
+
+    let mut malformed = Matcher::new(b"a", pattern, 1, 5, Limit::FuelPerTick);
+    assert!(matches!(
+        malformed.run(0, 2),
+        Err(PatternError::Message("malformed pattern (missing ']')"))
+    ));
+    assert_eq!(malformed.fuel, 2);
+}
+
+#[test]
+fn a_failed_greedy_branch_releases_depth_for_its_next_attempt() {
+    let mut matcher = Matcher::new(b"aab", b"a*ab", 2, 16, Limit::FuelPerCall);
+    assert!(matches!(matcher.run(0, 0), Ok(Some(3))));
+
+    let mut too_shallow = Matcher::new(b"aab", b"a*ab", 1, 16, Limit::FuelPerCall);
+    assert!(matches!(
+        too_shallow.run(0, 0),
+        Err(PatternError::Message("pattern too complex"))
+    ));
+}
+
+#[test]
+fn backreference_comparison_is_charged_even_when_the_bytes_differ() {
+    let pattern = b"(abcdefghijklmnop)%1";
+    let mut hit = Matcher::new(
+        b"abcdefghijklmnopabcdefghijklmnop",
+        pattern,
+        4,
+        22,
+        Limit::FuelPerCall,
+    );
+    assert!(matches!(hit.run(0, 0), Ok(Some(32))));
+    assert_eq!(hit.fuel, 0);
+
+    let source = b"abcdefghijklmnopabcdefghijklmnox";
+    let mut miss = Matcher::new(source, pattern, 4, 21, Limit::FuelPerCall);
+    assert!(matches!(miss.run(0, 0), Ok(None)));
+    assert_eq!(miss.fuel, 0);
+
+    let mut unpaid = Matcher::new(source, pattern, 4, 20, Limit::FuelPerCall);
+    assert!(matches!(
+        unpaid.run(0, 0),
+        Err(PatternError::Limit(Limit::FuelPerCall))
+    ));
+    assert_eq!(unpaid.fuel, 0);
+}
+
+#[test]
+fn incomplete_captures_and_balanced_items_report_specific_errors() {
+    let mut unfinished = Matcher::new(b"ab", b"(ab", 4, 16, Limit::FuelPerCall);
+    assert!(matches!(unfinished.run(0, 0), Ok(Some(2))));
+    assert!(matches!(
+        unfinished.check_captures(),
+        Err(PatternError::Message("unfinished capture"))
+    ));
+
+    let mut unbalanced = Matcher::new(b"(x)", b"%b(", 4, 16, Limit::FuelPerCall);
+    assert!(matches!(
+        unbalanced.run(0, 0),
+        Err(PatternError::Message("unbalanced pattern"))
+    ));
+}
