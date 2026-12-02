@@ -322,9 +322,9 @@ impl Lua {
                 "RegistryKey belongs to a different Lua state".to_owned(),
             ));
         }
-        let slot = key.handle().take_slot();
+        // A busy VM must leave the slot with the key so its Drop can queue the release.
         self.inner
-            .with_lua(|lua| self.inner.free_slot_now(lua, slot))
+            .with_lua(|lua| self.inner.free_slot_now(lua, key.handle().take_slot()))
     }
 
     /// Returns the memory currently accounted for by the `luagee` interpreter, in bytes.

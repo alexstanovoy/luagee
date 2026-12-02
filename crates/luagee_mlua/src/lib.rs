@@ -231,4 +231,32 @@ mod tests {
         assert_eq!(off, inc);
         Ok(())
     }
+
+    #[test]
+    fn registry_removal_while_vm_is_busy_releases_the_consumed_key() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let lua = Lua::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let userdata = lua.create_any_userdata(DropProbe(Arc::clone(&dropped)))?;
+        let key = lua.create_registry_value(userdata)?;
+        lua.inner().with_lua_reentrant(|_| {
+            assert!(matches!(
+                lua.remove_registry_value(key),
+                Err(Error::RuntimeError(message)) if message.contains("currently busy")
+            ));
+            Ok(())
+        })?;
+        lua.gc_collect()?;
+        assert!(dropped.load(Ordering::Relaxed));
+        Ok(())
+    }
 }
