@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
 use std::sync::TryLockError;
 
 use luagee::GcStress;

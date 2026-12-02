@@ -29,6 +29,7 @@ use crate::sync::Condvar;
 use crate::sync::ThreadId;
 use crate::sync::Weak;
 use crate::sync::current_thread_id;
+use crate::userdata::UserDataMetatable;
 
 /// Deterministic default keys used by [`Lua::new`] and [`Lua::new_with_limits`].
 pub(crate) const DEFAULT_KEYS: Keys = Keys {
@@ -73,7 +74,7 @@ pub(crate) struct LuaInner {
     slots: Mutex<SlotAllocator>,
     pending_free: Mutex<Vec<u32>>,
     pub(crate) app_data: RwLock<AppDataMap>,
-    userdata_metas: Mutex<BTreeMap<TypeId, TableId>>,
+    userdata_metas: Mutex<BTreeMap<TypeId, Option<UserDataMetatable>>>,
     pub(crate) any_userdata_meta: TableId,
 }
 
@@ -142,23 +143,25 @@ impl Drop for HandleRef {
     }
 }
 
-/// Returns a checked-out VM and releases its owner after the last nested operation.
-struct CheckoutGuard<'a> {
+/// Reserves the VM for its thread and optionally holds the VM during an operation.
+struct VmGuard<'a> {
     inner: &'a LuaInner,
     lua: Option<luagee::Lua>,
 }
 
-impl CheckoutGuard<'_> {
+impl VmGuard<'_> {
     fn lua_mut(&mut self) -> &mut luagee::Lua {
         self.lua.as_mut().expect("checked-out Lua is present")
     }
 }
 
-impl Drop for CheckoutGuard<'_> {
+impl Drop for VmGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert!(state.lua.is_none());
-        state.lua = self.lua.take();
+        if let Some(lua) = self.lua.take() {
+            debug_assert!(state.lua.is_none());
+            state.lua = Some(lua);
+        }
         state.depth -= 1;
         if state.depth == 0 {
             state.owner = None;
@@ -199,7 +202,7 @@ impl Drop for CheckinGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             // Unwinding out of a Rust callback: remove the checked-in Lua so the outer
-            // CheckoutGuard will install the retired shell cleanly.
+            // VM guard will install the retired shell cleanly.
             let lua = self
                 .inner
                 .vm
@@ -208,6 +211,25 @@ impl Drop for CheckinGuard<'_> {
                 .lua
                 .take();
             drop(lua);
+        }
+    }
+}
+
+/// A failed or panicking builder must leave the type available for another attempt.
+struct MetatableBuild<'a> {
+    inner: &'a LuaInner,
+    type_id: TypeId,
+    committed: bool,
+}
+
+impl Drop for MetatableBuild<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.inner
+                .userdata_metas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.type_id);
         }
     }
 }
@@ -289,12 +311,12 @@ impl LuaInner {
 
     /// Waits for exclusive use of the VM, or reenters on the thread already borrowing it.
     pub(crate) fn with_lua<R>(&self, f: impl FnOnce(&mut luagee::Lua) -> Result<R>) -> Result<R> {
-        let mut checkout = self.checkout()?;
+        let mut checkout = self.acquire_vm(true)?;
         self.drain_free(checkout.lua_mut());
         f(checkout.lua_mut())
     }
 
-    fn checkout(&self) -> Result<CheckoutGuard<'_>> {
+    fn acquire_vm(&self, checkout: bool) -> Result<VmGuard<'_>> {
         let thread = current_thread_id();
         let mut state = self.vm.lock().unwrap_or_else(|e| e.into_inner());
         while state.owner.is_some_and(|owner| owner != thread) {
@@ -307,17 +329,16 @@ impl LuaInner {
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        let Some(lua) = state.lua.take() else {
-            return Err(Error::RuntimeError(
-                "Lua state is currently busy in a host hook without reentrancy".to_owned(),
-            ));
+        let lua = if checkout {
+            Some(state.lua.take().ok_or_else(|| {
+                Error::runtime("Lua state is currently busy in a host hook without reentrancy")
+            })?)
+        } else {
+            None
         };
         state.owner = Some(thread);
         state.depth += 1;
-        Ok(CheckoutGuard {
-            inner: self,
-            lua: Some(lua),
-        })
+        Ok(VmGuard { inner: self, lua })
     }
 
     pub(crate) fn pin_value(
@@ -445,20 +466,42 @@ impl LuaInner {
         }
     }
 
-    pub(crate) fn cached_userdata_meta(&self, type_id: TypeId) -> Option<TableId> {
-        let map = self
-            .userdata_metas
+    pub(crate) fn userdata_metatable(
+        &self,
+        type_id: TypeId,
+        build: impl FnOnce() -> Result<UserDataMetatable>,
+    ) -> Result<TableId> {
+        // Reserve VM ownership across the whole builder. Its host code can reenter Lua
+        // without holding either the VM mutex or the cache mutex.
+        let _owner = self.acquire_vm(false)?;
+        {
+            let mut metas = self
+                .userdata_metas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match metas.get(&type_id) {
+                Some(Some(meta)) => return Ok(meta.table_id()),
+                Some(None) => {
+                    return Err(Error::runtime("recursive userdata metatable registration"));
+                }
+                None => {
+                    metas.insert(type_id, None);
+                }
+            }
+        }
+        let mut registration = MetatableBuild {
+            inner: self,
+            type_id,
+            committed: false,
+        };
+        let meta = build()?;
+        let id = meta.table_id();
+        self.userdata_metas
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.get(&type_id).copied()
-    }
-
-    pub(crate) fn cache_userdata_meta(&self, type_id: TypeId, meta: TableId) {
-        let mut map = self
-            .userdata_metas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(type_id, meta);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(type_id, Some(meta));
+        registration.committed = true;
+        Ok(id)
     }
 
     /// Wraps a Rust callback into a `luagee::HostFunction` with safe deadlock-free reentrancy.

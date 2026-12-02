@@ -364,6 +364,19 @@ type FieldGetterBox = Arc<dyn Fn(&Lua, AnyUserData) -> Result<Value> + Send + Sy
 type FieldSetterBox = Arc<dyn Fn(&Lua, AnyUserData, Value) -> Result<()> + Send + Sync>;
 type ValueBuilderBox = Box<dyn FnOnce(&Lua) -> Result<Value>>;
 
+pub(crate) struct UserDataMetatable {
+    table: Table,
+    // Host callbacks capture raw IDs. These handles keep their objects live for as long as
+    // the metatable is cached, and drop together if the builder fails.
+    _callback_roots: Vec<Value>,
+}
+
+impl UserDataMetatable {
+    pub(crate) fn table_id(&self) -> TableId {
+        self.table.table_id()
+    }
+}
+
 pub(crate) struct UserDataRegistry<T> {
     fields: BTreeMap<String, ValueBuilderBox>,
     field_getters: BTreeMap<String, FieldGetterBox>,
@@ -388,11 +401,11 @@ impl<T: UserData> UserDataRegistry<T> {
     }
 
     pub(crate) fn build_metatable(lua: &Lua) -> Result<TableId> {
-        let type_id = TypeId::of::<T>();
-        if let Some(existing) = lua.inner().cached_userdata_meta(type_id) {
-            return Ok(existing);
-        }
+        lua.inner()
+            .userdata_metatable(TypeId::of::<T>(), || Self::create_metatable(lua))
+    }
 
+    fn create_metatable(lua: &Lua) -> Result<UserDataMetatable> {
         let mut reg = Self::new();
         T::add_fields(&mut reg);
         T::add_methods(&mut reg);
@@ -433,11 +446,7 @@ impl<T: UserData> UserDataRegistry<T> {
             mt.raw_set(meta.name(), func)?;
         }
 
-        // Collect any auxiliary Lua values referenced by `__index`/`__newindex` closures so they can be
-        // pinned inside `luagee` and captured only by `Copy` handle IDs (never `Arc<LuaInner>`, which would
-        // form a reference cycle preventing the VM from being dropped).
-        let mut extra_pins: Vec<luagee::Value> = Vec::new();
-        let mut keep_alive: Vec<Value> = Vec::new();
+        let mut callback_roots = Vec::new();
 
         // Configure `__index`.
         if reg.field_getters.is_empty() && custom_index.is_none() && custom_index_field.is_none() {
@@ -445,14 +454,12 @@ impl<T: UserData> UserDataRegistry<T> {
         } else {
             let getters = Arc::new(reg.field_getters);
             let methods_id = methods_table.table_id();
-            extra_pins.push(luagee::Value::Table(methods_id));
-            keep_alive.push(Value::Table(methods_table));
+            callback_roots.push(Value::Table(methods_table));
             let fallback_raw = match custom_index_field {
                 Some(builder) => {
                     let fb = builder(lua)?;
                     let raw = lua.inner().to_luagee_value(&fb)?;
-                    extra_pins.push(raw);
-                    keep_alive.push(fb);
+                    callback_roots.push(fb);
                     Some(raw)
                 }
                 None => None,
@@ -529,8 +536,7 @@ impl<T: UserData> UserDataRegistry<T> {
                 Some(builder) => {
                     let fb = builder(lua)?;
                     let raw = lua.inner().to_luagee_value(&fb)?;
-                    extra_pins.push(raw);
-                    keep_alive.push(fb);
+                    callback_roots.push(fb);
                     Some(raw)
                 }
                 None => None,
@@ -579,17 +585,10 @@ impl<T: UserData> UserDataRegistry<T> {
             mt.raw_set("__newindex", newindex_fn)?;
         }
 
-        let mt_id = mt.table_id();
-        lua.inner().with_lua(|raw_lua| {
-            raw_lua.pin(luagee::Value::Table(mt_id))?;
-            for pin_val in &extra_pins {
-                raw_lua.pin(*pin_val)?;
-            }
-            Ok(())
-        })?;
-        drop(keep_alive);
-        lua.inner().cache_userdata_meta(type_id, mt_id);
-        Ok(mt_id)
+        Ok(UserDataMetatable {
+            table: mt,
+            _callback_roots: callback_roots,
+        })
     }
 }
 

@@ -1,9 +1,14 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crate::{Error, Function, GcStress, Limit, Limits, Lua, ModuleName, Result};
+use crate::userdata::UserDataRegistry;
+use crate::{
+    Error, Function, GcStress, Limit, Limits, Lua, MetaMethod, ModuleName, Result, UserData,
+    UserDataFields,
+};
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 const STRESS_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Incremental, GcStress::Full];
@@ -193,5 +198,137 @@ fn reflection_reports_memory_limit_when_pinning_fails() -> Result<()> {
             "{operation}: {result:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn concurrent_userdata_creation_builds_one_metatable() -> Result<()> {
+    type Pause = Box<dyn Fn() + Send + Sync>;
+
+    struct Registration {
+        calls: AtomicUsize,
+        pause: Mutex<Option<Pause>>,
+    }
+
+    struct Concurrent;
+    impl UserData for Concurrent {
+        fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+            fields.add_meta_field_with(MetaMethod::Index, |lua| {
+                let registry = lua.app_data_ref::<Registration>().unwrap();
+                registry.calls.fetch_add(1, Ordering::Relaxed);
+                let pause = registry.pause.lock().unwrap().take();
+                if let Some(pause) = pause {
+                    pause();
+                }
+                lua.create_table()
+            });
+        }
+    }
+
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let (pause, inside_vm, leave) = wait_inside_vm();
+        lua.set_app_data(Registration {
+            calls: AtomicUsize::new(0),
+            pause: Mutex::new(Some(Box::new(pause))),
+        });
+        let (first, second) = contend(
+            &lua,
+            inside_vm,
+            leave,
+            || lua.create_userdata(Concurrent),
+            || lua.create_userdata(Concurrent),
+        );
+        assert_eq!(
+            lua.app_data_ref::<Registration>()
+                .unwrap()
+                .calls
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(first?.metatable()?, second?.metatable()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn userdata_metatable_registration_needs_no_partial_raw_pins() -> Result<()> {
+    struct DropWatch(Arc<AtomicBool>);
+    impl Drop for DropWatch {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    struct Probe;
+    impl UserData for Probe {
+        fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+            fields.add_meta_field_with(MetaMethod::Index, |lua| {
+                if lua.app_data_ref::<bool>().is_some_and(|oom| *oom) {
+                    return lua.create_table_with_capacity(usize::MAX, 0);
+                }
+                lua.create_table()
+            });
+            fields.add_meta_field_with(MetaMethod::ToString, |lua| {
+                let dropped = Arc::clone(&lua.app_data_ref::<Arc<AtomicBool>>().unwrap());
+                let watch = DropWatch(dropped);
+                lua.create_function(move |_, ()| {
+                    let _ = &watch;
+                    Ok("probe")
+                })
+            });
+        }
+    }
+
+    // The two permanent facade pins are already present. Put the raw root vector one or three
+    // entries away from doubling, without changing its capacity or the cost of metatable setup.
+    let setup = |remaining| -> Result<Lua> {
+        let lua = Lua::new();
+        lua.set_app_data(Arc::new(AtomicBool::new(false)));
+        lua.inner().with_lua(|raw| {
+            for _ in 2..4096 - remaining {
+                raw.pin(luagee::Value::Nil)?;
+            }
+            Ok(())
+        })?;
+        Ok(lua)
+    };
+    let reference = setup(3)?;
+    UserDataRegistry::<Probe>::build_metatable(&reference)?;
+    let cap = reference.used_memory() + 1024;
+
+    let lua = setup(1)?;
+    lua.inner()
+        .with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT.with_memory(cap))?))?;
+    let result = UserDataRegistry::<Probe>::build_metatable(&lua);
+    if matches!(result, Err(Error::Limit(Limit::Memory))) {
+        lua.inner()
+            .with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT)?))?;
+        lua.gc_collect()?;
+        assert!(
+            lua.app_data_ref::<Arc<AtomicBool>>()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            "the first pin leaked the metatable after a later pin hit the memory cap"
+        );
+    }
+    result?;
+
+    let retry = setup(1)?;
+    retry.set_app_data(true);
+    assert!(matches!(
+        UserDataRegistry::<Probe>::build_metatable(&retry),
+        Err(Error::Limit(Limit::Memory))
+    ));
+    retry.gc_collect()?;
+    assert!(
+        retry
+            .app_data_ref::<Arc<AtomicBool>>()
+            .unwrap()
+            .load(Ordering::Relaxed)
+    );
+    retry.remove_app_data::<bool>();
+    UserDataRegistry::<Probe>::build_metatable(&retry)?;
     Ok(())
 }
