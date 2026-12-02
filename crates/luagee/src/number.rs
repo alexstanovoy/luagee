@@ -436,7 +436,7 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
     let mut mantissa = 0u128;
     let mut exponent = 0i64;
     let mut sticky = false;
-    let mut digits = 0;
+    let mut has_digits = false;
     let mut at = 0;
     let mut fraction = false;
     while let Some(&c) = text.get(at) {
@@ -448,7 +448,7 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
         let Some(value) = (c as char).to_digit(16) else {
             break;
         };
-        digits += 1;
+        has_digits = true;
         if mantissa >> 116 == 0 {
             mantissa = (mantissa << 4) | u128::from(value);
             if fraction {
@@ -462,7 +462,7 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
         }
         at += 1;
     }
-    if digits == 0 {
+    if !has_digits {
         return None;
     }
     if matches!(text.get(at), Some(b'p' | b'P')) {
