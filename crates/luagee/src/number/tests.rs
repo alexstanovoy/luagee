@@ -296,6 +296,33 @@ fn number_scanner_accepts_signed_forms_and_requires_complete_digits() {
 }
 
 #[test]
+fn number_scanner_bounds_the_fraction_after_trimming_trailing_zeroes() {
+    let leading_zeroes = "0".repeat((1 << 20) - 2);
+    for (prefix, value) in [("0.", 0.0), ("1.", 1.0), ("0x.", 0.0), ("0x1.", 1.0)] {
+        for (tail, expected) in [
+            ("1", Some(value)),
+            ("10", Some(value)),
+            ("01", None),
+            ("00", Some(value)),
+        ] {
+            let text = format!("{prefix}{leading_zeroes}{tail}");
+            assert_eq!(super::parse(text.as_bytes()), expected, "{prefix}…{tail}");
+        }
+    }
+    for (prefix, tail, expected) in [
+        ("0.", "01e1048575", None),
+        ("0x.", "01p1048575", None),
+        ("0x.", "0f", None),
+        ("0x.", "f0", Some(0.0)),
+    ] {
+        let text = format!("{prefix}{leading_zeroes}{tail}");
+        assert_eq!(super::parse(text.as_bytes()), expected, "{prefix}…{tail}");
+    }
+    let hex_cancel = format!("0x.{}1p1048572", "0".repeat(262_142));
+    assert_eq!(super::parse(hex_cancel.as_bytes()), Some(1.0));
+}
+
+#[test]
 fn hex_scanner_rounds_at_subnormal_normal_and_overflow_boundaries() {
     for (text, bits) in [
         ("0x1p-1074", 1),

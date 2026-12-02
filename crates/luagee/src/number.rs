@@ -338,11 +338,14 @@ pub fn to_bit(number: f64) -> i32 {
     shifted.to_bits() as u32 as i32
 }
 
+const MAX_EXPONENT: i64 = 1 << 20;
+
 /// Reads a number as LuaJIT's scanner does (`tonumber`, string coercion in arithmetic, the lexer).
 ///
 /// Optional surrounding whitespace and sign; decimal digits with an optional fraction and exponent; `0x` hexadecimal
 /// with an optional fraction and binary exponent (`0x1.8p3`); `0b` binary integers; `inf`, `infinity` and `nan` in any
-/// case. Exponent magnitudes must be below 2^20. Anything else, including an empty string, is `None`.
+/// case. Exponent magnitudes and the fractional digit count after trimming trailing zeroes must be below 2^20.
+/// Anything else, including an empty string, is `None`.
 /// Results are rounded once, to nearest, ties to even.
 #[must_use]
 pub fn parse(text: &[u8]) -> Option<f64> {
@@ -392,7 +395,11 @@ fn parse_decimal(text: &[u8]) -> Option<f64> {
     let mut mantissa = digits(&mut at);
     if text.get(at) == Some(&b'.') {
         at += 1;
+        let start = at;
         mantissa |= digits(&mut at);
+        if fraction_exceeds_limit(&text[start..at]) {
+            return None;
+        }
     }
     if !mantissa {
         return None;
@@ -434,11 +441,11 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
     let mut sticky = false;
     let mut has_digits = false;
     let mut at = 0;
-    let mut fraction = false;
+    let mut fraction_start = None;
     while let Some(&c) = text.get(at) {
-        if c == b'.' && !fraction {
-            fraction = true;
+        if c == b'.' && fraction_start.is_none() {
             at += 1;
+            fraction_start = Some(at);
             continue;
         }
         let Some(value) = (c as char).to_digit(16) else {
@@ -447,18 +454,18 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
         has_digits = true;
         if mantissa >> 116 == 0 {
             mantissa = (mantissa << 4) | u128::from(value);
-            if fraction {
+            if fraction_start.is_some() {
                 exponent -= 4;
             }
         } else {
             sticky |= value != 0;
-            if !fraction {
+            if fraction_start.is_none() {
                 exponent += 4;
             }
         }
         at += 1;
     }
-    if !has_digits {
+    if !has_digits || fraction_start.is_some_and(|start| fraction_exceeds_limit(&text[start..at])) {
         return None;
     }
     if matches!(text.get(at), Some(b'p' | b'P')) {
@@ -469,6 +476,12 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
         return None;
     }
     Some(scale(mantissa, sticky, exponent))
+}
+
+fn fraction_exceeds_limit(digits: &[u8]) -> bool {
+    digits
+        .get(MAX_EXPONENT as usize - 1..)
+        .is_some_and(|tail| tail.iter().any(|&digit| digit != b'0'))
 }
 
 fn parse_exponent(text: &[u8], at: &mut usize) -> Option<i64> {
@@ -487,7 +500,7 @@ fn parse_exponent(text: &[u8], at: &mut usize) -> Option<i64> {
     let mut power = 0i64;
     while let Some(&digit) = text.get(*at).filter(|c| c.is_ascii_digit()) {
         power = power * 10 + i64::from(digit - b'0');
-        if power >= 1 << 20 {
+        if power >= MAX_EXPONENT {
             return None;
         }
         *at += 1;
