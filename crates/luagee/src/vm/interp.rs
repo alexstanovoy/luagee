@@ -2011,3 +2011,85 @@ impl Vm {
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GcStress, Keys, Limits, Lua, vm::FRAME_BOUNDARY};
+
+    #[test]
+    fn captured_local_function_starts_with_nil_and_releases_the_previous_cells_value() {
+        let mut observations = Vec::new();
+        for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT,
+                Keys {
+                    hash: [17, 19],
+                    random: 0,
+                },
+            )
+            .unwrap();
+            let weak = lua
+                .exec(
+                    "setup",
+                    br#"
+                weak = setmetatable({}, { __mode = 'v' })
+                function make() local t = {}; weak[1] = t; return t end
+                return weak
+            "#,
+                )
+                .unwrap()[0];
+            let Value::Table(weak) = weak else {
+                panic!("weak table")
+            };
+            let Value::Function(function) = lua
+                .load(
+                    "reuse",
+                    br#"
+                do
+                    local old = make()
+                    if false then return function() return old end end
+                end
+                local function recurse() return recurse end
+            "#,
+                )
+                .unwrap()
+            else {
+                panic!("Lua function")
+            };
+            lua.set_gc_stress(stress);
+            let vm = lua.vm();
+            let function = function.0.to_local();
+            let Function::Lua { proto, .. } = vm.heap.functions.get_mut(function) else {
+                unreachable!()
+            };
+            let code = &mut Arc::get_mut(proto).unwrap().code;
+            let closure = code
+                .iter()
+                .rposition(|op| matches!(op, Op::Closure { .. }))
+                .unwrap();
+            let Op::NewCell { a } = code[closure - 1] else {
+                panic!("captured local declaration")
+            };
+            // Stop just before the closure is built, while the fresh cell's initial value is live.
+            code[closure] = Op::Return { first: a, count: 2 };
+            vm.push(SlotVal::Function(function)).unwrap();
+            vm.push_frame(function, 0, 0, 1, FRAME_BOUNDARY).unwrap();
+            assert!(matches!(vm.execute(), Ok(Exec::Returned)));
+            let SlotVal::Cell(cell) = vm.stack[0] else {
+                panic!("captured register must be a cell")
+            };
+            let initial = *vm.heap.cells.get(cell);
+            vm.collect().unwrap();
+            let remaining = vm.raw_get_i(weak, 1).unwrap();
+            observations.push((stress, initial, remaining));
+        }
+        for (stress, initial, remaining) in observations {
+            assert_eq!(
+                (initial, remaining),
+                (SlotVal::Nil, Value::Nil),
+                "{stress:?}"
+            );
+        }
+    }
+}

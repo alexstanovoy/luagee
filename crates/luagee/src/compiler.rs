@@ -837,6 +837,13 @@ impl Compiler<'_> {
             Statement::LocalFunction { name, body } => {
                 self.f().line = body.line;
                 let register = self.alloc(1)?;
+                // A recursive function's cell must start empty even when this register held another local.
+                if self.captured[self.declared] {
+                    self.emit(Op::LoadNil {
+                        a: register,
+                        count: 0,
+                    });
+                }
                 let captured = self.declare_local(name.clone(), register)?;
                 if captured {
                     let temp = self.alloc(1)?;
