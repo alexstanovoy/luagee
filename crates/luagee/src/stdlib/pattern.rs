@@ -410,12 +410,14 @@ impl<'a> Matcher<'a> {
 
     fn match_capture(&mut self, s: usize, digit: u8) -> Step {
         let index = usize::from(digit - b'0');
-        let Some(Capture::Span(start, length)) = index
+        let (start, length) = match index
             .checked_sub(1)
             .and_then(|i| self.captures.get(i))
             .copied()
-        else {
-            return Err(PatternError::Message("invalid capture index"));
+        {
+            Some(Capture::Span(start, length)) => (start, length),
+            Some(Capture::Position(_)) => return Ok(None),
+            _ => return Err(PatternError::Message("invalid capture index")),
         };
         let end = s + length;
         if end > self.source.len() {
