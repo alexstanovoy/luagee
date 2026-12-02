@@ -266,8 +266,28 @@ fn number_scanner_accepts_signed_forms_and_requires_complete_digits() {
         );
     }
     for text in [
-        "", " \t\n", "+", ".", ".e1", "1e", "1e+", "1.0more", "1.2.3", "1\0", "0b", "0b102",
-        "0b10.1", "0x", "0x.p1", "0x1p", "0x1p-", "0x1p2z", "0x1.2.3", "0x1 p2",
+        "",
+        " \t\n",
+        "+",
+        ".",
+        ".e1",
+        "1e",
+        "1e+",
+        "1.0more",
+        "1.2.3",
+        "1\0",
+        "0b",
+        "0b102",
+        "0b10.1",
+        "0x",
+        "0x.p1",
+        "0x1p",
+        "0x1p-",
+        "0x1p2z",
+        "0x1.2.3",
+        "0x1 p2",
+        "0x1p999999999999999999999",
+        "-0x1p-999999999999999999999",
     ] {
         assert_eq!(super::parse(text.as_bytes()), None, "{text:?}");
     }
@@ -285,8 +305,8 @@ fn hex_scanner_rounds_at_subnormal_normal_and_overflow_boundaries() {
         ("0x1.fffffffffffffp+1023", f64::MAX.to_bits()),
         ("0x1.fffffffffffff8p1023", f64::INFINITY.to_bits()),
         ("0x1p1024", f64::INFINITY.to_bits()),
-        ("0x1p999999999999999999999", f64::INFINITY.to_bits()),
-        ("-0x1p-999999999999999999999", (-0.0_f64).to_bits()),
+        ("0x1p1048575", f64::INFINITY.to_bits()),
+        ("-0x1p-1048575", (-0.0_f64).to_bits()),
     ] {
         assert_eq!(
             super::parse(text.as_bytes()).map(f64::to_bits),

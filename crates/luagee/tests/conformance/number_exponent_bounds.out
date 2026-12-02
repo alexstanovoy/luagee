@@ -1,0 +1,8 @@
+1e1048575	inf	inf
+1e1048576	nil	nil
+1e-1048576	nil	nil
+0x1p+1048575	inf	inf
+0x1p+1048576	nil	nil
+-0x1p-1048576	nil	nil
+1e000001048575	inf	inf
+0x0p1048576	nil	nil

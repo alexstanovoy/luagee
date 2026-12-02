@@ -342,7 +342,8 @@ pub fn to_bit(number: f64) -> i32 {
 ///
 /// Optional surrounding whitespace and sign; decimal digits with an optional fraction and exponent; `0x` hexadecimal
 /// with an optional fraction and binary exponent (`0x1.8p3`); `0b` binary integers; `inf`, `infinity` and `nan` in any
-/// case. Anything else, including an empty string, is `None`. Results are rounded once, to nearest, ties to even.
+/// case. Exponent magnitudes must be below 2^20. Anything else, including an empty string, is `None`.
+/// Results are rounded once, to nearest, ties to even.
 #[must_use]
 pub fn parse(text: &[u8]) -> Option<f64> {
     let text = trim(text);
@@ -386,24 +387,19 @@ fn parse_decimal(text: &[u8]) -> Option<f64> {
         while text.get(*at).is_some_and(u8::is_ascii_digit) {
             *at += 1;
         }
-        *at - start
+        *at != start
     };
     let mut mantissa = digits(&mut at);
     if text.get(at) == Some(&b'.') {
         at += 1;
-        mantissa += digits(&mut at);
+        mantissa |= digits(&mut at);
     }
-    if mantissa == 0 {
+    if !mantissa {
         return None;
     }
     if matches!(text.get(at), Some(b'e' | b'E')) {
         at += 1;
-        if matches!(text.get(at), Some(b'+' | b'-')) {
-            at += 1;
-        }
-        if digits(&mut at) == 0 {
-            return None;
-        }
+        parse_exponent(text, &mut at)?;
     }
     if at != text.len() {
         return None;
@@ -467,32 +463,36 @@ fn parse_hex(text: &[u8]) -> Option<f64> {
     }
     if matches!(text.get(at), Some(b'p' | b'P')) {
         at += 1;
-        let negative = match text.get(at) {
-            Some(b'-') => {
-                at += 1;
-                true
-            }
-            Some(b'+') => {
-                at += 1;
-                false
-            }
-            _ => false,
-        };
-        let start = at;
-        let mut power = 0i64;
-        while let Some(c) = text.get(at).filter(|c| c.is_ascii_digit()) {
-            power = (power * 10 + i64::from(c - b'0')).min(1 << 20);
-            at += 1;
-        }
-        if at == start {
-            return None;
-        }
-        exponent += if negative { -power } else { power };
+        exponent += parse_exponent(text, &mut at)?;
     }
     if at != text.len() {
         return None;
     }
     Some(scale(mantissa, sticky, exponent))
+}
+
+fn parse_exponent(text: &[u8], at: &mut usize) -> Option<i64> {
+    let negative = match text.get(*at) {
+        Some(b'-') => {
+            *at += 1;
+            true
+        }
+        Some(b'+') => {
+            *at += 1;
+            false
+        }
+        _ => false,
+    };
+    let start = *at;
+    let mut power = 0i64;
+    while let Some(&digit) = text.get(*at).filter(|c| c.is_ascii_digit()) {
+        power = power * 10 + i64::from(digit - b'0');
+        if power >= 1 << 20 {
+            return None;
+        }
+        *at += 1;
+    }
+    (*at != start).then_some(if negative { -power } else { power })
 }
 
 /// `mantissa * 2^exponent`, rounded once to nearest with ties to even; `sticky` says nonzero bits were dropped below
