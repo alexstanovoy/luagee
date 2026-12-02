@@ -783,11 +783,7 @@ impl SharedState {
         if extra == 0 {
             return Ok(());
         }
-        let cur = self
-            .stacks
-            .borrow()
-            .get(&tid)
-            .map_or(0, |s| s.slots.len());
+        let cur = self.stacks.borrow().get(&tid).map_or(0, |s| s.slots.len());
         if cur
             .checked_add(extra)
             .is_none_or(|total| total > LUAI_MAXSTACK)
@@ -1038,11 +1034,7 @@ impl SharedState {
     ///
     /// Roots `value` BEFORE any GC-capable memory check so an unrooted handle can never be collected.
     pub(crate) fn push_value(&self, tid: ThreadId, value: Value) -> Result<(), LuaError> {
-        let cur = self
-            .stacks
-            .borrow()
-            .get(&tid)
-            .map_or(0, |s| s.slots.len());
+        let cur = self.stacks.borrow().get(&tid).map_or(0, |s| s.slots.len());
         if cur >= LUAI_MAXSTACK {
             return Err(LuaError::Limit(Limit::Memory));
         }

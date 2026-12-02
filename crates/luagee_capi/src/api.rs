@@ -100,9 +100,7 @@ pub unsafe extern "C" fn lua_settop(L: *mut lua_State, idx: c_int) {
             top.saturating_add(1).saturating_sub(pop)
         };
         let cur_len = stack.slots.len();
-        let desired_len = base
-            .saturating_add(new_top)
-            .min(LUAI_MAXSTACK.max(cur_len));
+        let desired_len = base.saturating_add(new_top).min(LUAI_MAXSTACK.max(cur_len));
         if desired_len < cur_len {
             (stack.slots.drain(desired_len..).collect(), 0)
         } else {

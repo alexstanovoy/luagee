@@ -1054,7 +1054,10 @@ fn limits_roundtrip_and_inflight_fuel_tracking() {
         let mut lim: luagee_Limits = core::mem::zeroed();
         luagee_default_limits(&mut lim);
         assert_eq!(luagee_get_limits(L, &mut lim), 0);
-        assert_eq!(lim.struct_size, core::mem::size_of::<luagee_Limits>() as u32);
+        assert_eq!(
+            lim.struct_size,
+            core::mem::size_of::<luagee_Limits>() as u32
+        );
         assert_eq!(lim.math_mode, LUAGEE_MATH_DETERMINISTIC);
 
         // Invalid memory limit (< 64 KiB) must be rejected cleanly.
@@ -1872,7 +1875,7 @@ fn capi_yield_through_metamethods_and_reject_across_c_callback() {
 
 #[test]
 fn lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe() {
-    // Subprocess helper mode for `unprotected_panic` abort tests (no `#[ignore]`).
+    // Subprocess helper mode for `unprotected_panic` abort tests.
     if let Ok(mode) = std::env::var("LUAGEE_CAPI_PANIC_SUBTEST") {
         unsafe extern "C-unwind" fn closing_panic(L: *mut lua_State) -> c_int {
             unsafe { lua_close(L) };
@@ -1905,7 +1908,10 @@ fn lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe() {
     unsafe {
         let L = luaL_newstate();
         assert!(!L.is_null());
-        assert_eq!(lua_cpcall(L, Some(close_in_cpcall), ptr::null_mut()), LUA_OK);
+        assert_eq!(
+            lua_cpcall(L, Some(close_in_cpcall), ptr::null_mut()),
+            LUA_OK
+        );
         assert_eq!(dostring(L, c"return 1 + 2"), LUA_OK);
         assert_eq!(lua_tointeger(L, -1), 3);
         lua_close(L);
@@ -2025,7 +2031,10 @@ fn pushfstring_and_lerror_abi_format_and_bounds() {
             }
             0
         }
-        assert_eq!(lua_cpcall(L, Some(push_too_long), ptr::null_mut()), LUA_ERRRUN);
+        assert_eq!(
+            lua_cpcall(L, Some(push_too_long), ptr::null_mut()),
+            LUA_ERRRUN
+        );
         assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("string length overflow"));
         lua_settop(L, 0);
 
@@ -2040,7 +2049,10 @@ fn pushfstring_and_lerror_abi_format_and_bounds() {
             }
             0
         }
-        assert_eq!(lua_cpcall(L, Some(push_over_mem), ptr::null_mut()), LUA_ERRMEM);
+        assert_eq!(
+            lua_cpcall(L, Some(push_over_mem), ptr::null_mut()),
+            LUA_ERRMEM
+        );
         assert_eq!(
             cstr(lua_tolstring(L, -1, ptr::null_mut())),
             "not enough memory"
@@ -2103,7 +2115,10 @@ fn bounded_stack_memory_native_depth_and_yield_in_cpcall() {
 
         // 3. `lua_settop(L, 100_000)` is bounded by both `LUAI_MAXSTACK` and `Limits::memory`.
         lua_settop(L, 100_000);
-        assert!(lua_gettop(L) < 20_000, "settop must respect 256 KiB memory cap");
+        assert!(
+            lua_gettop(L) < 20_000,
+            "settop must respect 256 KiB memory cap"
+        );
         lua_settop(L, 0);
 
         // 4. Unbounded `lua_cpcall` recursion stops cleanly at `MAX_C_CALL_DEPTH` (200) with C stack overflow.
@@ -2119,7 +2134,11 @@ fn bounded_stack_memory_native_depth_and_yield_in_cpcall() {
             0
         }
         let mut depth: u32 = 0;
-        let st = lua_cpcall(L, Some(cpcall_recurse), ptr::addr_of_mut!(depth).cast::<c_void>());
+        let st = lua_cpcall(
+            L,
+            Some(cpcall_recurse),
+            ptr::addr_of_mut!(depth).cast::<c_void>(),
+        );
         assert_eq!(st, LUA_ERRRUN);
         assert!(
             depth <= 200,
@@ -2255,7 +2274,10 @@ fn tolstring_lifetime_findtable_copy_and_safe_thread_pruning() {
         lua_pushcclosure(L, Some(checkstring_then_settop), 0);
         lua_setfield(L, LUA_GLOBALSINDEX, c"check_settop".as_ptr());
         assert_eq!(
-            dostring(L, c"local s = string.rep('y', 64); assert(check_settop(s) == 64)"),
+            dostring(
+                L,
+                c"local s = string.rep('y', 64); assert(check_settop(s) == 64)"
+            ),
             LUA_OK
         );
 
@@ -2484,7 +2506,10 @@ fn p1_conformance_openlib_abs_index_loaded_limit_msgs_and_pcall_errfunc() {
 
             unsafe extern "C-unwind" fn burn_fuel_in_c(L: *mut lua_State) -> c_int {
                 unsafe {
-                    luaL_loadstring(L, c"local x = 0; for i = 1, 100000 do x = x + i end".as_ptr());
+                    luaL_loadstring(
+                        L,
+                        c"local x = 0; for i = 1, 100000 do x = x + i end".as_ptr(),
+                    );
                     let st = lua_pcall(L, 0, 0, 0);
                     assert_eq!(st, LUA_ERRRUN);
                     let inner_msg = cstr(lua_tolstring(L, -1, ptr::null_mut()));
