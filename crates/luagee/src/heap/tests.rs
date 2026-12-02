@@ -823,12 +823,34 @@ fn userdata_sweep_reuses_the_penultimate_generation_and_retires_the_last() {
 #[test]
 fn close_queue_orders_userdata_across_four_billion_allocations() {
     let mut heap = Heap::new(1 << 20, [1, 2], 1);
-    heap.udata_seq = (u32::MAX - 1).into();
+    heap.udata_seq = u32::MAX - 1;
     let older = heap.new_userdata(Box::new(()), None).unwrap();
+    let fuel = heap.fuel.left;
+    heap.fuel.left = 0;
+    assert!(matches!(
+        heap.new_userdata(Box::new(()), None),
+        Err(crate::LuaError::Limit(Limit::FuelPerCall))
+    ));
+    heap.fuel.left = fuel;
+    let cap = heap.cap;
+    heap.cap = 0;
+    assert!(matches!(
+        heap.new_userdata(Box::new(()), None),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert_eq!(heap.udata_seq, u32::MAX);
+    assert_eq!(heap.transient, 0);
+    heap.cap = cap;
     let newer = heap.new_userdata(Box::new(()), None).unwrap();
     heap.finalizers.push_back(older);
     heap.finalizers.push_back(newer);
     heap.finalizers.sort_by_reverse_creation(&heap.userdata);
     assert_eq!(heap.finalizers.get(0), Some(newer));
     assert_eq!(heap.finalizers.get(1), Some(older));
+}
+
+#[cfg(target_arch = "wasm32")]
+#[test]
+fn userdata_slot_preserves_wasm_layout() {
+    assert_eq!(std::mem::size_of::<super::Slot<super::Userdata>>(), 48);
 }

@@ -682,9 +682,8 @@ pub(crate) struct Userdata {
     pub(crate) prev: u32,
     /// Next (older) slot index in `Heap`'s intrusive unfinalized-userdata list, or [`NO_LINK`].
     pub(crate) next: u32,
-    /// Across all slots, the 32-bit indices and non-repeating 32-bit generations allow fewer than
-    /// 2^64 successful allocations. This sequence therefore never wraps.
-    created_seq: u64,
+    /// Creation rank. Live ranks are compacted together before the allocation counter wraps.
+    created_seq: u32,
 }
 
 impl Userdata {
@@ -745,7 +744,7 @@ pub(crate) struct Heap {
     /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
     pub(crate) udata_head: Option<u32>,
     /// Monotonic userdata creation counter for preserving strict reverse creation order across `Lua::close`.
-    udata_seq: u64,
+    udata_seq: u32,
     /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
     pub(crate) finalizers: FinalizerQueue,
     /// Temporary list staging dead finalizable userdata during `AtomicStage::SeparateFinalizers` before commit.
@@ -1330,7 +1329,9 @@ impl Heap {
     #[inline]
     pub(crate) fn is_weak_value_alive(&self, value: SlotVal) -> bool {
         match value {
-            SlotVal::Userdata(u) => self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index()),
+            SlotVal::Userdata(u) => {
+                self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index())
+            }
             other => self.is_weak_key_alive(other),
         }
     }
@@ -2030,6 +2031,9 @@ impl Heap {
         let size = bytes
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        if self.udata_seq == u32::MAX {
+            self.compact_userdata_ranks()?;
+        }
         let ceiling = self.ceiling();
         let seq = self.udata_seq + 1;
         let id = alloc_in_arena(
@@ -2066,6 +2070,42 @@ impl Heap {
             self.barrier(SlotVal::Table(mt));
         }
         Ok(id)
+    }
+
+    /// After four billion creations, reclaim ranks left by collected userdata. Prepay the scan,
+    /// sort and scratch buffer before changing any live rank, so a failed allocation can retry.
+    #[cold]
+    fn compact_userdata_ranks(&mut self) -> Result<(), LuaError> {
+        let live = self.userdata.objects;
+        let count = u32::try_from(live)
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let work = self.userdata.slots.len() as u64
+            + u64::from(count) * u64::from(1 + u32::BITS - count.leading_zeros());
+        self.fuel
+            .spend(1 + work / crate::vm::GC_OBJECTS_PER_FUEL as u64)?;
+        let bytes = live
+            .checked_mul(std::mem::size_of::<(u32, u32)>())
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let guard = self.reserve_transient(bytes)?;
+        let slots = &mut guard.heap.userdata.slots;
+        let mut order = Vec::with_capacity(live);
+        for (idx, slot) in slots.iter().enumerate() {
+            if let Some(ud) = &slot.object {
+                order.push((ud.created_seq, idx as u32));
+            }
+        }
+        order.sort_unstable();
+        for (rank, (_, idx)) in order.into_iter().enumerate() {
+            slots[idx as usize]
+                .object
+                .as_mut()
+                .expect("live userdata")
+                .created_seq = rank as u32 + 1;
+        }
+        guard.heap.udata_seq = count;
+        Ok(())
     }
 
     /// The hash of a table key (not nil, not NaN).
