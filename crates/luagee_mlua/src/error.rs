@@ -228,11 +228,15 @@ impl Error {
     /// Extracts an uncatchable [`Limit`] if this error (or a wrapped cause) represents one.
     #[must_use]
     pub fn limit(&self) -> Option<Limit> {
-        match self {
-            Error::Limit(limit) => Some(*limit),
-            Error::MemoryError(_) => Some(Limit::Memory),
-            Error::CallbackError { cause, .. } | Error::BadArgument { cause, .. } => cause.limit(),
-            _ => None,
+        let mut error = self;
+        loop {
+            error = match error {
+                Error::Limit(limit) => return Some(*limit),
+                Error::MemoryError(_) => return Some(Limit::Memory),
+                Error::CallbackError { cause, .. } | Error::BadArgument { cause, .. } => cause,
+                Error::ExternalError(cause) => cause.downcast_ref::<Self>()?,
+                _ => return None,
+            };
         }
     }
 

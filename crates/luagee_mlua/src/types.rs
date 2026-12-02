@@ -297,7 +297,7 @@ impl Table {
     pub fn pairs<K: FromLua, V: FromLua>(&self) -> TablePairs<'_, K, V> {
         TablePairs {
             table: self,
-            key: Some(Value::Nil),
+            key: Some(PairKey::Value(Value::Nil)),
             _marker: PhantomData,
         }
     }
@@ -394,10 +394,16 @@ impl fmt::Debug for Table {
     }
 }
 
+enum PairKey {
+    Value(Value),
+    // Decoding structured errors for Rust loses the identity needed by Lua's `next`.
+    ErrorObject(Arc<HandleRef>),
+}
+
 /// Deterministic insertion-order iterator returned by [`Table::pairs`].
 pub struct TablePairs<'a, K, V> {
     table: &'a Table,
-    key: Option<Value>,
+    key: Option<PairKey>,
     _marker: PhantomData<(K, V)>,
 }
 
@@ -411,7 +417,11 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
             Err(err) => return Some(Err(err)),
         };
         let inner = lua_handle.inner();
-        let raw_key = match inner.to_luagee_value(&current_key) {
+        let raw = match &current_key {
+            PairKey::Value(key) => inner.to_luagee_value(key),
+            PairKey::ErrorObject(handle) => Ok(handle.value),
+        };
+        let raw_key = match raw {
             Ok(k) => k,
             Err(e) => return Some(Err(e)),
         };
@@ -428,14 +438,19 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
                 Some((rk, rv)) => {
                     let k = inner.wrap_vm_value(lua, rk)?;
                     let v = inner.wrap_vm_value(lua, rv)?;
-                    Ok(Some((k, v)))
+                    let next_key = if matches!(k, Value::Error(_)) {
+                        PairKey::ErrorObject(inner.pin_value(lua, rk)?)
+                    } else {
+                        PairKey::Value(k.clone())
+                    };
+                    Ok(Some((next_key, k, v)))
                 }
                 None => Ok(None),
             }
         });
         match stepped {
-            Ok(Some((k_val, v_val))) => {
-                self.key = Some(k_val.clone());
+            Ok(Some((next_key, k_val, v_val))) => {
+                self.key = Some(next_key);
                 Some(
                     K::from_lua(k_val, &lua_handle)
                         .and_then(|key| V::from_lua(v_val, &lua_handle).map(|value| (key, value))),

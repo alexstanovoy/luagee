@@ -83,6 +83,33 @@ fn userdata_and_app_data_captures_release_on_lua_drop() -> Result<()> {
 }
 
 #[test]
+fn live_userdata_borrows_keep_payloads_alive_after_lua_drops() -> Result<()> {
+    let lua = Lua::new();
+    let owner_dropped = Arc::new(AtomicBool::new(false));
+    let shared_dropped = Arc::new(AtomicBool::new(false));
+    let exclusive_dropped = Arc::new(AtomicBool::new(false));
+    lua.set_app_data(DropWatch(Arc::clone(&owner_dropped)));
+    let shared = lua.create_any_userdata((DropWatch(Arc::clone(&shared_dropped)), 1u8))?;
+    let exclusive = lua.create_any_userdata((DropWatch(Arc::clone(&exclusive_dropped)), 2u8))?;
+    let read = shared.borrow::<(DropWatch, u8)>()?;
+    let mut write = exclusive.borrow_mut::<(DropWatch, u8)>()?;
+
+    drop(lua);
+    assert!(owner_dropped.load(Ordering::Relaxed));
+    assert_eq!(read.1, 1);
+    write.1 += 1;
+    assert_eq!(write.1, 3);
+    assert!(!shared_dropped.load(Ordering::Relaxed));
+    assert!(!exclusive_dropped.load(Ordering::Relaxed));
+
+    drop(read);
+    drop(write);
+    assert!(shared_dropped.load(Ordering::Relaxed));
+    assert!(exclusive_dropped.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[test]
 fn table_emptiness_reports_active_scan_fuel_limit() -> Result<()> {
     let lua = Lua::new_with_limits(Limits::DEFAULT.with_fuel_per_call(64))?;
     let table = lua.create_sequence_from(1..=512)?;
@@ -132,26 +159,31 @@ fn pairs_converts_value_only_after_key_succeeds() -> Result<()> {
 #[test]
 fn callback_memory_error_is_uncatchable_even_as_a_cause() -> Result<()> {
     let lua = Lua::new();
-    let oom = lua.create_function(|_, wrap: bool| -> Result<()> {
-        let cause = Error::MemoryError("allocation refused".to_owned());
-        if wrap {
-            return Err(Error::BadArgument {
+    let oom = lua.create_function(|_, wrapper: u8| -> Result<()> {
+        let memory = Error::MemoryError("allocation refused".to_owned());
+        Err(match wrapper {
+            0 => memory,
+            1 => Error::BadArgument {
                 to: Some("oom".to_owned()),
                 pos: 1,
                 name: None,
-                cause: Arc::new(cause),
-            });
-        }
-        Err(cause)
+                cause: Arc::new(memory),
+            },
+            2 => Error::CallbackError {
+                traceback: String::new(),
+                cause: Arc::new(memory),
+            },
+            _ => Error::external(memory),
+        })
     })?;
     let protected = lua
         .load("local f, wrap = ...; return pcall(f, wrap)")
         .into_function()?;
-    for wrap in [false, true] {
-        let result = protected.call::<(bool, String)>((oom.clone(), wrap));
+    for wrapper in 0..4u8 {
+        let result = protected.call::<(bool, String)>((oom.clone(), wrapper));
         assert!(
             matches!(result, Err(Error::Limit(Limit::Memory))),
-            "{result:?}"
+            "wrapper {wrapper}: {result:?}"
         );
     }
     Ok(())
@@ -271,6 +303,27 @@ fn app_data_borrows_are_independent_by_type() {
     assert_eq!(lua.remove_app_data::<String>().as_deref(), Some("updated"));
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn app_data_recovers_after_rejecting_borrows_of_the_same_type() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let lua = Lua::new();
+    lua.set_app_data(42u32);
+    let shared = lua.app_data_ref::<u32>().unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| lua.app_data_mut::<u32>())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| lua.set_app_data(0u32))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| lua.remove_app_data::<u32>())).is_err());
+    assert_eq!(*shared, 42);
+    drop(shared);
+
+    let mut exclusive = lua.app_data_mut::<u32>().unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| lua.app_data_ref::<u32>())).is_err());
+    *exclusive += 1;
+    drop(exclusive);
+    assert_eq!(lua.remove_app_data::<u32>(), Some(43));
+}
+
 #[test]
 fn chunk_names_preserve_explicit_source_markers() -> Result<()> {
     let lua = Lua::new();
@@ -380,7 +433,10 @@ fn structured_callback_errors_survive_pcall_rethrow_and_gc() -> Result<()> {
             })?,
         )?;
         let (ok, text, caught): (bool, String, Value) = lua
-            .load("local ok, e = pcall(fail); saved = e; return ok, tostring(e), e")
+            .load(
+                "local ok, e = pcall(fail); assert(getmetatable(e) == false); \
+                 saved = e; return ok, tostring(e), e",
+            )
             .eval()?;
         assert!(!ok);
         assert!(text.contains("callback failed externally"));
@@ -399,6 +455,37 @@ fn structured_callback_errors_survive_pcall_rethrow_and_gc() -> Result<()> {
         lua.globals().set("saved", Value::Nil)?;
         lua.gc_collect()?;
         assert!(dropped.load(Ordering::Relaxed));
+    }
+    Ok(())
+}
+
+#[test]
+fn pairs_keeps_iterating_after_a_structured_error_key() -> Result<()> {
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let fail =
+            lua.create_function(|_, ()| -> Result<()> { Err(Error::CoroutineUnresumable) })?;
+        let table: Table = lua
+            .load(
+                "local _, err = pcall(...); saved_error = err; \
+                 local t = setmetatable({}, {__mode = 'k'}); \
+                 t[err] = 1; t.tail = 2; return t",
+            )
+            .into_function()?
+            .call(fail)?;
+        let mut entries = table.pairs::<Value, u8>();
+        let (key, value) = entries.next().expect("error key")?;
+        assert!(
+            matches!(key, Value::Error(error) if matches!(*error, Error::CoroutineUnresumable))
+        );
+        assert_eq!(value, 1);
+        lua.globals().raw_set("saved_error", Value::Nil)?;
+        lua.gc_collect()?;
+        let (key, value) = entries.next().expect("second key")?;
+        assert_eq!(String::from_lua(key, &lua)?, "tail");
+        assert_eq!(value, 2);
+        assert!(entries.next().is_none());
     }
     Ok(())
 }

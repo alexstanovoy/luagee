@@ -151,6 +151,45 @@ fn busy_vm_tick_refill_waits_and_applies() -> Result<()> {
 }
 
 #[test]
+fn poisoned_vm_mutex_still_releases_waiters() -> Result<()> {
+    let lua = Lua::new();
+    let poisoned = catch_unwind(AssertUnwindSafe(|| {
+        let _state = lua.inner().vm.lock().unwrap();
+        panic!("poison the ownership mutex");
+    }));
+    assert!(poisoned.is_err());
+    let observed = during_print(&lua, || lua.used_memory())?;
+    assert!(observed > 0);
+    Ok(())
+}
+
+#[test]
+fn same_thread_vm_reentry_from_print_and_loader_reports_busy() -> Result<()> {
+    let lua = Lua::new();
+    let globals = lua.globals();
+    let from_print = globals.clone();
+    lua.set_print(Box::new(move |_| {
+        assert!(matches!(
+            from_print.raw_get::<_, i64>(1),
+            Err(Error::RuntimeError(message)) if message.contains("busy in a host hook")
+        ));
+    }));
+    lua.set_loader(move |_: &ModuleName| {
+        assert!(matches!(
+            globals.raw_get::<_, i64>(1),
+            Err(Error::RuntimeError(message)) if message.contains("busy in a host hook")
+        ));
+        Some(b"return 42".to_vec())
+    });
+    let nested = lua.create_function(|lua, ()| {
+        lua.load("print('ready'); return require('answer')")
+            .eval::<i64>()
+    })?;
+    assert_eq!(nested.call::<i64>(())?, 42);
+    Ok(())
+}
+
+#[test]
 fn busy_vm_loader_and_print_updates_wait_and_apply() -> Result<()> {
     let lua = Lua::new();
     during_print(&lua, || {
