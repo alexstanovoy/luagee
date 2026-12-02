@@ -49,6 +49,35 @@ fn completed_comparison_does_not_root_its_discarded_result() {
     run_capture(Limits::DEFAULT, KEYS_A, GcStress::Full, source).unwrap();
 }
 
+#[test]
+fn sort_preserves_comparison_operands_when_the_callback_mutates_the_table() {
+    let source = r#"
+        local values = {2, 1}
+        local thread = coroutine.create(function()
+            table.sort(values, function(a, b)
+                coroutine.yield(a, b)
+                return a < b
+            end)
+        end)
+        local ok, a, b = coroutine.resume(thread)
+        assert(ok and a == 1 and b == 2)
+        values[1], values[2] = 88, 99
+        assert(coroutine.resume(thread))
+        assert(values[1] == 1 and values[2] == 2, "swap lost the compared values")
+
+        values = {1, 2, 3}
+        local comparisons = 0
+        table.sort(values, function(a, b)
+            comparisons = comparisons + 1
+            if comparisons == 2 then values[2] = 100 end
+            if comparisons == 3 then assert(a == 3 and b == 2, "middle value was reread") end
+            return a < b
+        end)
+        assert(comparisons == 3 and values[2] == 100)
+    "#;
+    run_capture(Limits::DEFAULT, KEYS_A, GcStress::Full, source).unwrap();
+}
+
 fn run_capture(
     limits: Limits,
     keys: Keys,

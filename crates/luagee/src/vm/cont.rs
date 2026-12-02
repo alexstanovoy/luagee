@@ -13,7 +13,7 @@ use crate::proto::Op;
 use crate::stdlib::string::{capture_value, gsub_sync, matcher};
 use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
-    swap as tbl_swap,
+    set as tbl_set, swap as tbl_swap,
 };
 use crate::value::{LocalHandle, SlotVal};
 
@@ -28,6 +28,7 @@ const TABLE_MOVE_CONT_BYTES: usize = 96;
 const SORT_CONT_BYTES: usize = 160;
 const GSUB_CONT_BYTES: usize = 192;
 const SORT_RANGE_BYTES: usize = 16;
+const SORT_SAVED_SLOTS: usize = 3;
 const MIN_GSUB_CAP: usize = 32;
 
 const _: () = assert!(std::mem::size_of::<Continuation>() <= CONT_BYTES);
@@ -1079,10 +1080,16 @@ impl Vm {
         // spilling seamlessly to `SortCont` only if an element triggers `__lt`.
         if comparator.is_nil() {
             if let Some(spilled) = self.sort_default_fast(slot, want, site, table, n)? {
+                let scan_left = match spilled.cont.phase {
+                    SortPhase::AfterScanRight => tbl_get(self, table, spilled.cont.i),
+                    _ => SlotVal::Nil,
+                };
                 self.push_cont(Continuation {
                     depth: self.frames.len(),
                     kind: ContKind::TableSort(spilled.cont),
                 })?;
+                self.save_sort_operands(spilled.call_slot, spilled.lhs, spilled.rhs)?;
+                self.stack[spilled.call_slot - 1] = scan_left;
                 self.stage_call(
                     spilled.call_slot,
                     spilled.handler,
@@ -1099,7 +1106,7 @@ impl Vm {
             self.finish_builtin_results(slot, &[], want)?;
             return Ok(Trampoline::Drive);
         }
-        let call_slot = self.scratch_call_slot(slot);
+        let call_slot = self.scratch_call_slot(slot) + SORT_SAVED_SLOTS;
         let cont = Box::new(SortCont {
             slot,
             want,
@@ -1162,7 +1169,7 @@ impl Vm {
     ) -> Result<Option<SpilledSort>, LuaError> {
         let mut ranges: Vec<(i64, i64)> = Vec::new();
         let (mut low, mut high) = (1i64, n);
-        let call_slot = self.scratch_call_slot(slot);
+        let call_slot = self.scratch_call_slot(slot) + SORT_SAVED_SLOTS;
         let make_spill = |low: i64,
                           high: i64,
                           i: i64,
@@ -1411,6 +1418,19 @@ impl Vm {
         Ok(())
     }
 
+    fn save_sort_operands(
+        &mut self,
+        call_slot: usize,
+        left: SlotVal,
+        right: SlotVal,
+    ) -> Result<(), LuaError> {
+        // The callback may mutate the table and reuse its own argument registers.
+        self.set_stack(call_slot)?;
+        self.stack[call_slot - 3] = left;
+        self.stack[call_slot - 2] = right;
+        Ok(())
+    }
+
     #[inline(never)]
     fn step_sort(&mut self, mut has_result: bool) -> Result<Trampoline, LuaError> {
         loop {
@@ -1447,11 +1467,15 @@ impl Vm {
                 ),
                 _ => unreachable!("expected TableSort continuation"),
             };
-            let cmp_res = if has_result {
+            let (cmp_res, left, right) = if has_result {
                 has_result = false;
-                self.stack[call_slot].is_truthy()
+                (
+                    self.stack[call_slot].is_truthy(),
+                    self.stack[call_slot - 3],
+                    self.stack[call_slot - 2],
+                )
             } else {
-                false
+                (false, SlotVal::Nil, SlotVal::Nil)
             };
 
             let mut enter_partition = false;
@@ -1478,7 +1502,8 @@ impl Vm {
                 }
                 SortPhase::AfterLowHigh => {
                     if cmp_res {
-                        tbl_swap(self, table, low, high)?;
+                        tbl_set(self, table, low, left)?;
+                        tbl_set(self, table, high, right)?;
                     }
                     if high - low == 1 {
                         low = high;
@@ -1492,18 +1517,19 @@ impl Vm {
                 SortPhase::AfterMidLow => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        tbl_swap(self, table, middle, low)?;
+                        tbl_set(self, table, middle, right)?;
+                        tbl_set(self, table, low, left)?;
                         enter_partition = true;
                         None
                     } else {
-                        let (a, b) = (tbl_get(self, table, high), tbl_get(self, table, middle));
-                        Some((SortPhase::AfterHighMid, a, b))
+                        Some((SortPhase::AfterHighMid, tbl_get(self, table, high), left))
                     }
                 }
                 SortPhase::AfterHighMid => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        tbl_swap(self, table, middle, high)?;
+                        tbl_set(self, table, middle, left)?;
+                        tbl_set(self, table, high, right)?;
                     }
                     enter_partition = true;
                     None
@@ -1518,6 +1544,7 @@ impl Vm {
                         let v = tbl_get(self, table, i);
                         Some((SortPhase::AfterScanLeft, v, pivot))
                     } else {
+                        self.stack[call_slot - 1] = left;
                         j -= 1;
                         let v = tbl_get(self, table, j);
                         Some((SortPhase::AfterScanRight, pivot, v))
@@ -1533,6 +1560,7 @@ impl Vm {
                         let v = tbl_get(self, table, j);
                         Some((SortPhase::AfterScanRight, pivot, v))
                     } else if j < i {
+                        self.stack[call_slot - 1] = SlotVal::Nil;
                         tbl_swap(self, table, high - 1, i)?;
                         if i - low < high - i {
                             self.sort_push_range(i + 1, high)?;
@@ -1543,7 +1571,10 @@ impl Vm {
                         }
                         None
                     } else {
-                        tbl_swap(self, table, i, j)?;
+                        let scanned_left = self.stack[call_slot - 1];
+                        self.stack[call_slot - 1] = SlotVal::Nil;
+                        tbl_set(self, table, i, right)?;
+                        tbl_set(self, table, j, scanned_left)?;
                         i += 1;
                         let v = tbl_get(self, table, i);
                         Some((SortPhase::AfterScanLeft, v, pivot))
@@ -1598,6 +1629,7 @@ impl Vm {
                 s.phase = next_phase;
             }
 
+            self.save_sort_operands(call_slot, lhs, rhs)?;
             let callee = if comparator.is_nil() {
                 match self
                     .sort_primitive_lt(lhs, rhs)
