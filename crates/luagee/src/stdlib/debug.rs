@@ -68,15 +68,17 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
     };
-    let info = vm.allocate_table(0, 6)?;
-    let (source, short, what, defined) = match function.map(|f| vm.heap.functions.get(f)) {
+    let info = vm.allocate_table(0, 7)?;
+    let (source, short, what, defined, end_line) = match function.map(|f| vm.heap.functions.get(f))
+    {
         Some(Function::Lua { proto, .. }) => (
             SlotVal::String(proto.source),
             Some(proto.chunk.clone()),
             if proto.line == 0 { "main" } else { "Lua" },
             f64::from(proto.line),
+            f64::from(proto.end_line),
         ),
-        _ => (vm.new_string_slot(b"=[C]")?, None, "C", -1.0),
+        _ => (vm.new_string_slot(b"=[C]")?, None, "C", -1.0, -1.0),
     };
     vm.set_field(info, "source", source)?;
     let short = vm.new_string_slot(short.as_deref().unwrap_or("[C]").as_bytes())?;
@@ -84,6 +86,7 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let what = vm.new_string_slot(what.as_bytes())?;
     vm.set_field(info, "what", what)?;
     vm.set_field(info, "linedefined", SlotVal::Number(defined))?;
+    vm.set_field(info, "lastlinedefined", SlotVal::Number(end_line))?;
     vm.set_field(
         info,
         "currentline",

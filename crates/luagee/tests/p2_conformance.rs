@@ -12,6 +12,28 @@ fn new_lua() -> Lua {
 }
 
 #[test]
+fn debug_getinfo_reports_definition_end_lines() {
+    let mut lua = new_lua();
+    let output = lua
+        .exec(
+            "lines",
+            br#"
+        local function lines(f)
+            local info = debug.getinfo(f, 'S')
+            return info.linedefined, info.lastlinedefined
+        end
+        local main = assert(loadstring('return function()\nreturn 42\nend\n\n', '@meta'))
+        local main_start, main_end = lines(main)
+        local nested_start, nested_end = lines(main())
+        local native_start, native_end = lines(assert)
+        return main_start, main_end, nested_start, nested_end, native_start, native_end
+    "#,
+        )
+        .unwrap();
+    assert_eq!(output, [0.0, 5.0, 1.0, 3.0, -1.0, -1.0].map(Value::Number));
+}
+
+#[test]
 fn tailcall_to_resumable_builtins_pops_caller_frame() {
     let mut lua = new_lua();
     let out = lua

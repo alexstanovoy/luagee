@@ -260,6 +260,8 @@ pub struct DebugInfo {
     pub short_src: String,
     /// Line where function is defined (`0` for main chunk, `-1` for C).
     pub linedefined: i32,
+    /// Line of the function's closing `end`, the chunk's end of input, or `-1` for C.
+    pub lastlinedefined: i32,
     /// Current executing line (`-1` if unavailable).
     pub currentline: i32,
     /// Number of upvalues.

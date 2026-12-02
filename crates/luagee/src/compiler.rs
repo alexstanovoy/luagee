@@ -14,7 +14,7 @@ use crate::Limit;
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
-use crate::parser::ParseError;
+use crate::parser::{ParseError, ParsedChunk};
 use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal};
 use crate::work::{self, Work};
@@ -34,8 +34,7 @@ pub(super) const CAPTURE_FUEL: u64 = 4;
 
 /// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
 pub(crate) fn compile(
-    block: &Block,
-    captured: Vec<bool>,
+    parsed: ParsedChunk,
     chunk: Arc<str>,
     source: LocalHandle,
     heap: &mut Heap,
@@ -46,7 +45,7 @@ pub(crate) fn compile(
         heap,
         functions: Vec::new(),
         scope: ScopeIndex::new(),
-        captured,
+        captured: parsed.captured,
         declared: 0,
         chunk,
         source,
@@ -55,7 +54,7 @@ pub(crate) fn compile(
         max_upvalues: usize::from(max_upvalues),
         charged_protos: 0,
     };
-    match compiler.function_proto(&[], true, block, 0, 0) {
+    match compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line) {
         Ok(proto) => {
             debug_assert_eq!(
                 compiler.declared,
@@ -594,7 +593,7 @@ impl Compiler<'_> {
             self.declare_local(param.clone(), first + i as u8)?;
         }
         self.block(body, false, false)?;
-        self.f().line = end_line;
+        self.f().line = if line == 0 { 0 } else { end_line };
         self.emit(Op::Return { first: 0, count: 1 });
         // The parameters are in no block: they end with the function.
         let f = self.functions.last().expect("the function being compiled");
@@ -620,6 +619,7 @@ impl Compiler<'_> {
             chunk: self.chunk.clone(),
             source: self.source,
             line,
+            end_line,
             visited: AtomicU64::new(0),
         };
         let bytes = proto.bytes();
@@ -1894,7 +1894,10 @@ mod tests {
         };
         let last_cached = u32::from(u16::MAX);
         let long = last_cached + 1;
-        compiler.f().constants.resize(long as usize, SlotVal::Number(0.0));
+        compiler
+            .f()
+            .constants
+            .resize(long as usize, SlotVal::Number(0.0));
         compiler.emit_get_global(0, last_cached);
         compiler.emit_get_global(0, long);
         compiler.emit_set_global(0, long);

@@ -136,14 +136,21 @@ const NODE: usize = 64;
 /// dearest source in `examples/compile_price.rs` within the ~35 ns a fuel the audit allows.
 pub(crate) const TOKEN_FUEL: u64 = 8;
 
-/// Parses a chunk, returning its syntax tree and per-declaration capture flags in compiler declaration order.
+pub(crate) struct ParsedChunk {
+    pub(crate) block: Block,
+    /// Capture flags in compiler declaration order.
+    pub(crate) captured: Vec<bool>,
+    pub(crate) end_line: u32,
+}
+
+/// Parses a chunk and resolves the locals captured by nested functions.
 pub(crate) fn parse(
     source: &[u8],
     max_depth: u32,
     max_string: usize,
     budget: usize,
     fuel: &mut Fuel,
-) -> Parse<(Block, Vec<bool>)> {
+) -> Parse<ParsedChunk> {
     let mut lexer = Lexer::new(source, max_string);
     let token = read_token(&mut lexer, fuel)?;
     let line = lexer.line;
@@ -166,7 +173,11 @@ pub(crate) fn parse(
     if parser.token != Token::Eof {
         return Err(parser.error_near("'<eof>' expected"));
     }
-    Ok((block, parser.captures.captured))
+    Ok(ParsedChunk {
+        block,
+        captured: parser.captures.captured,
+        end_line: parser.line,
+    })
 }
 
 /// The next token, its price paid before the lexer reads it: a source that the call cannot pay for stops being read

@@ -2130,19 +2130,21 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
         }
     };
 
-    let (what, source, short_src, linedefined, currentline, nups, func) = match &info {
-        Some(info) => (
-            info.what,
-            info.source.as_str(),
-            info.short_src.as_str(),
-            info.linedefined,
-            info.currentline,
-            info.nups,
-            info.func,
-        ),
-        None if anonymous_native => ("C", "=[C]", "[C]", -1, -1, 0, None),
-        None => return 0,
-    };
+    let (what, source, short_src, linedefined, lastlinedefined, currentline, nups, func) =
+        match &info {
+            Some(info) => (
+                info.what,
+                info.source.as_str(),
+                info.short_src.as_str(),
+                info.linedefined,
+                info.lastlinedefined,
+                info.currentline,
+                info.nups,
+                info.func,
+            ),
+            None if anonymous_native => ("C", "=[C]", "[C]", -1, -1, -1, 0, None),
+            None => return 0,
+        };
 
     // C closures reserve internal slot 0 for their environment table.
     let nups = match func {
@@ -2168,7 +2170,7 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
                     (*ar).what = what_c.as_ptr().cast::<c_char>();
                     (*ar).source = src_ptr;
                     (*ar).linedefined = linedefined;
-                    (*ar).lastlinedefined = linedefined;
+                    (*ar).lastlinedefined = lastlinedefined;
                     let dst = &mut (*ar).short_src;
                     dst.fill(0);
                     let src_bytes = short_src.as_bytes();

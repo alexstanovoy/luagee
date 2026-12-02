@@ -304,6 +304,7 @@ pub(crate) struct Proto {
     /// collector keeps it with the function.
     pub(crate) source: LocalHandle,
     pub(crate) line: u32,
+    pub(crate) end_line: u32,
     /// The collector's mark: the collection that last visited this function's constants.
     pub(crate) visited: AtomicU64,
 }
