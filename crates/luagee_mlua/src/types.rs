@@ -1,7 +1,6 @@
 //! Handle types: `LuaString`, `Table`, `Function`, `Thread`, `RegistryKey`, and `AppData` guards.
 
 use std::any::Any;
-use std::any::TypeId;
 use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
@@ -10,8 +9,6 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
-use std::sync::RwLockReadGuard;
-use std::sync::RwLockWriteGuard;
 
 use luagee::ResumeOutcome;
 use luagee::TableId;
@@ -26,7 +23,8 @@ use crate::IntoLuaMulti;
 use crate::MultiValue;
 use crate::Result;
 use crate::Value;
-use crate::state::AppDataMap;
+use crate::data::DataRef;
+use crate::data::DataRefMut;
 use crate::state::HandleRef;
 
 // --- LuaString -----------------------------------------------------------------------------------
@@ -712,79 +710,40 @@ impl fmt::Debug for RegistryKey {
 // --- AppData guards ------------------------------------------------------------------------------
 
 /// Shared borrow guard for host application data stored via [`crate::Lua::set_app_data`].
-pub struct AppDataRef<'a, T: Any + 'static> {
-    guard: RwLockReadGuard<'a, AppDataMap>,
-    _marker: PhantomData<&'a T>,
-}
+pub struct AppDataRef<'a, T: Any>(pub(crate) DataRef<'a, T>);
 
-impl<'a, T: Any + 'static> AppDataRef<'a, T> {
-    pub(crate) fn new(guard: RwLockReadGuard<'a, AppDataMap>) -> Option<Self> {
-        guard
-            .get(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_ref::<T>())?;
-        Some(Self {
-            guard,
-            _marker: PhantomData,
-        })
-    }
-}
-
-impl<T: Any + 'static> Deref for AppDataRef<'_, T> {
+impl<T: Any> Deref for AppDataRef<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .get(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_ref::<T>())
-            .expect("app_data type verified on guard construction")
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
-impl<T: Any + fmt::Debug + 'static> fmt::Debug for AppDataRef<'_, T> {
+impl<T: Any + fmt::Debug> fmt::Debug for AppDataRef<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 
 /// Exclusive mutable borrow guard for host application data stored via [`crate::Lua::set_app_data`].
-pub struct AppDataRefMut<'a, T: Any + 'static> {
-    guard: RwLockWriteGuard<'a, AppDataMap>,
-    _marker: PhantomData<&'a mut T>,
-}
+pub struct AppDataRefMut<'a, T: Any>(pub(crate) DataRefMut<'a, T>);
 
-impl<'a, T: Any + 'static> AppDataRefMut<'a, T> {
-    pub(crate) fn new(guard: RwLockWriteGuard<'a, AppDataMap>) -> Option<Self> {
-        guard
-            .get(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_ref::<T>())?;
-        Some(Self {
-            guard,
-            _marker: PhantomData,
-        })
-    }
-}
-
-impl<T: Any + 'static> Deref for AppDataRefMut<'_, T> {
+impl<T: Any> Deref for AppDataRefMut<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .get(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_ref::<T>())
-            .expect("app_data type verified on guard construction")
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
-impl<T: Any + 'static> DerefMut for AppDataRefMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard
-            .get_mut(&TypeId::of::<T>())
-            .and_then(|v| v.downcast_mut::<T>())
-            .expect("app_data type verified on guard construction")
+impl<T: Any> DerefMut for AppDataRefMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
-impl<T: Any + fmt::Debug + 'static> fmt::Debug for AppDataRefMut<'_, T> {
+impl<T: Any + fmt::Debug> fmt::Debug for AppDataRefMut<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }

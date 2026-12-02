@@ -253,3 +253,19 @@ fn foreign_userdata_round_trips_through_rust_under_gc_stress() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn app_data_borrows_are_independent_by_type() {
+    let lua = Lua::new();
+    lua.set_app_data(42u32);
+    lua.set_app_data(String::from("draft"));
+    let shared = lua.app_data_ref::<u32>().unwrap();
+    let mut text = lua.app_data_mut::<String>().unwrap();
+    assert_eq!(*shared, 42);
+    *text = String::from("updated");
+    assert!(lua.app_data_ref::<bool>().is_none());
+    lua.set_app_data(true);
+    assert_eq!(lua.remove_app_data::<bool>(), Some(true));
+    drop(text);
+    assert_eq!(lua.remove_app_data::<String>().as_deref(), Some("updated"));
+}

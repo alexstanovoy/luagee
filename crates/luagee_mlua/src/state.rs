@@ -1,11 +1,9 @@
 //! Shared safe reentrant VM state, O(1) registry slot pinning, and app_data storage.
 
-use std::any::Any;
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -51,8 +49,6 @@ impl SlotAllocator {
     }
 }
 
-pub(crate) type AppDataMap = BTreeMap<TypeId, Box<dyn Any + Send + Sync>>;
-
 struct VmState {
     lua: Option<luagee::Lua>,
     owner: Option<ThreadId>,
@@ -73,7 +69,7 @@ pub(crate) struct LuaInner {
     pub(crate) globals_table: TableId,
     slots: Mutex<SlotAllocator>,
     pending_free: Mutex<Vec<u32>>,
-    pub(crate) app_data: RwLock<AppDataMap>,
+    pub(crate) app_data: Mutex<BTreeMap<TypeId, Arc<DataSlot>>>,
     userdata_metas: Mutex<BTreeMap<TypeId, Option<UserDataMetatable>>>,
     pub(crate) any_userdata_meta: TableId,
 }
@@ -259,7 +255,7 @@ impl LuaInner {
             globals_table,
             slots: Mutex::new(SlotAllocator::new()),
             pending_free: Mutex::new(Vec::new()),
-            app_data: RwLock::new(BTreeMap::new()),
+            app_data: Mutex::new(BTreeMap::new()),
             userdata_metas: Mutex::new(BTreeMap::new()),
             any_userdata_meta,
         }))

@@ -359,57 +359,79 @@ impl Lua {
     }
 
     /// Inserts typed host application data, returning any previously stored value of type `T`.
-    pub fn set_app_data<T: Any + Send + Sync + 'static>(&self, data: T) -> Option<T> {
-        let mut guard = match self.inner.app_data.try_write() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
-                panic!("cannot call set_app_data while app_data is borrowed")
-            }
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+    ///
+    /// Panics if data of type `T` is currently borrowed.
+    pub fn set_app_data<T: Any + Send + Sync>(&self, data: T) -> Option<T> {
+        let data = Arc::new(DataSlot::new(data));
+        let type_id = TypeId::of::<T>();
+        let mut map = self
+            .inner
+            .app_data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = match map.get(&type_id) {
+            Some(slot) => slot.take::<T>().unwrap_or_else(|_| {
+                panic!("cannot call set_app_data while this app_data type is borrowed")
+            }),
+            None => None,
         };
-        guard
-            .insert(TypeId::of::<T>(), Box::new(data))
-            .and_then(|old| old.downcast::<T>().ok().map(|b| *b))
+        map.insert(type_id, data);
+        previous
     }
 
     /// Immutably borrows host application data of type `T`, if present.
+    ///
+    /// Panics if data of type `T` is currently mutably borrowed.
     #[must_use]
-    pub fn app_data_ref<T: Any + 'static>(&self) -> Option<AppDataRef<'_, T>> {
-        let guard = match self.inner.app_data.try_read() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
-                panic!("cannot call app_data_ref while app_data is mutably borrowed")
-            }
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        AppDataRef::new(guard)
+    pub fn app_data_ref<T: Any>(&self) -> Option<AppDataRef<'_, T>> {
+        let borrow = self
+            .inner
+            .app_data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&TypeId::of::<T>())?
+            .read();
+        borrow
+            .unwrap_or_else(|_| {
+                panic!("cannot call app_data_ref while this app_data type is mutably borrowed")
+            })
+            .map(AppDataRef)
     }
 
     /// Mutably borrows host application data of type `T`, if present.
+    ///
+    /// Panics if data of type `T` is currently borrowed.
     #[must_use]
-    pub fn app_data_mut<T: Any + 'static>(&self) -> Option<AppDataRefMut<'_, T>> {
-        let guard = match self.inner.app_data.try_write() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
-                panic!("cannot call app_data_mut while app_data is already borrowed")
-            }
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        AppDataRefMut::new(guard)
+    pub fn app_data_mut<T: Any>(&self) -> Option<AppDataRefMut<'_, T>> {
+        let borrow = self
+            .inner
+            .app_data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&TypeId::of::<T>())?
+            .write();
+        borrow
+            .unwrap_or_else(|_| {
+                panic!("cannot call app_data_mut while this app_data type is borrowed")
+            })
+            .map(AppDataRefMut)
     }
 
     /// Removes and returns host application data of type `T`, if present.
-    pub fn remove_app_data<T: Any + 'static>(&self) -> Option<T> {
-        let mut guard = match self.inner.app_data.try_write() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
-                panic!("cannot call remove_app_data while app_data is borrowed")
-            }
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        guard
-            .remove(&TypeId::of::<T>())
-            .and_then(|old| old.downcast::<T>().ok().map(|b| *b))
+    ///
+    /// Panics if data of type `T` is currently borrowed.
+    pub fn remove_app_data<T: Any>(&self) -> Option<T> {
+        let type_id = TypeId::of::<T>();
+        let mut map = self
+            .inner
+            .app_data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let value = map.get(&type_id)?.take::<T>().unwrap_or_else(|_| {
+            panic!("cannot call remove_app_data while this app_data type is borrowed")
+        });
+        map.remove(&type_id);
+        value
     }
 
     /// Converts a Rust value into a [`Value`].
