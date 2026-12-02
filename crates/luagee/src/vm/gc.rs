@@ -6,12 +6,10 @@
 //! call's fuel; the next point goes on from there. Memory is recounted from what the sweep kept, plus what was
 //! charged in already-swept arenas/slots while it ran.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase};
-use crate::proto::Proto;
 use crate::table::{Table, WeakMode};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
@@ -373,10 +371,11 @@ impl Vm {
         let mut traced = 0usize;
         let done = loop {
             let room = budget.min(affordable).saturating_sub(traced);
-            if let Some(partial) = self.heap.partial {
+            if self.heap.partial.is_some() {
                 if room == 0 {
                     break false;
                 }
+                let partial = self.heap.partial.take().expect("checked Some");
                 traced += self.trace_piece(partial, room.min(TRACE_PIECE));
                 continue;
             }
@@ -501,6 +500,77 @@ impl Vm {
                 }
                 heap.partial = (from > 0).then_some(Partial::Thread { id, stack: from });
                 end - from
+            }
+            Partial::Proto {
+                mut proto,
+                mut const_idx,
+                mut child_idx,
+                mut parents,
+            } => {
+                let epoch = self.gc_epoch;
+                let mut work = 0usize;
+                let mut paused = false;
+                loop {
+                    if const_idx < proto.constants.len() {
+                        let budget_left = room.saturating_sub(work);
+                        if budget_left == 0 {
+                            paused = true;
+                            break;
+                        }
+                        let remaining = proto.constants.len() - const_idx;
+                        let step = remaining.min(budget_left);
+                        for &constant in &proto.constants[const_idx..const_idx + step] {
+                            self.heap.gray_value(constant);
+                        }
+                        const_idx += step;
+                        work += step;
+                        if const_idx < proto.constants.len() {
+                            paused = true;
+                            break;
+                        }
+                    }
+                    if child_idx < proto.protos.len() {
+                        if work >= room {
+                            paused = true;
+                            break;
+                        }
+                        let child = proto.protos[child_idx].clone();
+                        child_idx += 1;
+                        if child.visited.load(Ordering::Relaxed) == epoch {
+                            work += 1;
+                            continue;
+                        }
+                        child.visited.store(epoch, Ordering::Relaxed);
+                        self.gc_protos += child.bytes();
+                        self.heap.gray_value(SlotVal::String(child.source));
+                        work += 1;
+                        if !child.constants.is_empty() || !child.protos.is_empty() {
+                            if child_idx < proto.protos.len() {
+                                parents.push((proto, child_idx));
+                            }
+                            proto = child;
+                            const_idx = 0;
+                            child_idx = 0;
+                        }
+                        continue;
+                    }
+                    if let Some((parent, next_child)) = parents.pop() {
+                        const_idx = parent.constants.len();
+                        proto = parent;
+                        child_idx = next_child;
+                    } else {
+                        break;
+                    }
+                }
+                if paused {
+                    self.heap.partial = Some(Partial::Proto {
+                        proto,
+                        const_idx,
+                        child_idx,
+                        parents,
+                    });
+                }
+                work
             }
         };
         crate::work::visit(crate::work::Work::Collector, work);
@@ -1483,7 +1553,22 @@ impl Vm {
                             heap.gray_value(SlotVal::Cell(c));
                         }
                         heap.gray_value(SlotVal::Table(env));
-                        let proto_work = proto.map_or(0, |p| self.trace_proto(p));
+                        let proto_work = if let Some(proto) = proto {
+                            proto.visited.store(self.gc_epoch, Ordering::Relaxed);
+                            self.gc_protos += proto.bytes();
+                            heap.gray_value(SlotVal::String(proto.source));
+                            if !proto.constants.is_empty() || !proto.protos.is_empty() {
+                                heap.partial = Some(Partial::Proto {
+                                    proto,
+                                    const_idx: 0,
+                                    child_idx: 0,
+                                    parents: Vec::new(),
+                                });
+                            }
+                            1
+                        } else {
+                            0
+                        };
                         1 + len + proto_work
                     }
                     Function::Native { upvalues, .. } => {
@@ -1567,27 +1652,6 @@ impl Vm {
             }
             SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => 0,
         }
-    }
-
-    /// Grays a function's constants and its nested functions' (once per collection); returns the work.
-    fn trace_proto(&mut self, proto: Arc<Proto>) -> usize {
-        let epoch = self.gc_epoch;
-        let mut protos = vec![proto];
-        let mut work = 0;
-        while let Some(proto) = protos.pop() {
-            if proto.visited.load(Ordering::Relaxed) == epoch {
-                continue;
-            }
-            proto.visited.store(epoch, Ordering::Relaxed);
-            self.gc_protos += proto.bytes();
-            for &constant in &proto.constants {
-                self.heap.gray_value(constant);
-            }
-            self.heap.gray_value(SlotVal::String(proto.source));
-            protos.extend(proto.protos.iter().cloned());
-            work += 1 + proto.constants.len();
-        }
-        work
     }
 }
 

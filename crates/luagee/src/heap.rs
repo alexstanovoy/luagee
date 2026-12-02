@@ -732,7 +732,7 @@ impl Drop for TransientGuard<'_> {
 /// What is left to trace of an object marking traces a piece at a time, so that no object, however large, is traced
 /// past what the fuel pays for. The order keeps every value found though the script runs between two pieces: a write
 /// grays what it writes, and the pieces left only ever hold values the object held when marking reached it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Partial {
     /// A table: its hash entries below `entries`, from the last down (a rebuild only moves an entry down), then its
     /// array values below `array`. The array's length is read when the entries are done, so that a value moved from
@@ -745,6 +745,14 @@ pub(crate) enum Partial {
     },
     /// A suspended coroutine: its stack values below `stack`. A coroutine that runs is traced again when it stops.
     Thread { id: LocalHandle, stack: usize },
+    /// A compiled prototype tree: constants from `const_idx`, then child `protos` from `child_idx`, with an
+    /// iterative DFS parent stack bounded by `Limits::syntax_depth`.
+    Proto {
+        proto: Arc<crate::proto::Proto>,
+        const_idx: usize,
+        child_idx: usize,
+        parents: Vec<(Arc<crate::proto::Proto>, usize)>,
+    },
 }
 
 /// Weak tables registered during `Phase::Marking`, partitioned by their traced [`WeakMode`] in deterministic

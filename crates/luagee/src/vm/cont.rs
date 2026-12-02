@@ -751,6 +751,11 @@ impl Vm {
                 vm.check_any_slot(args, 0)?;
                 vm.check_callback(args, 1)
             })?;
+            let shifted = count.saturating_sub(2);
+            if shifted >= super::VALUES_PER_FUEL {
+                self.charge_fuel((shifted / super::VALUES_PER_FUEL) as u64)?;
+            }
+            crate::work::visit(crate::work::Work::Steps, shifted);
             self.stack.remove(slot + 2)
         } else {
             if count == 0 {

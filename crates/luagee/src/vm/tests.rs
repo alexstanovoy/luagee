@@ -741,8 +741,8 @@ fn half_traced(count: usize) -> Lua {
     let vm = lua.vm();
     vm.gc_start().expect("marking starts");
     for _ in 0..1_000_000 {
-        if matches!(vm.heap.partial, Some(Partial::Table { entries, .. })
-            if entries < count / 2 && entries > count / 4)
+        if matches!(&vm.heap.partial, Some(Partial::Table { entries, .. })
+            if *entries < count / 2 && *entries > count / 4)
         {
             return lua;
         }
@@ -818,7 +818,7 @@ fn a_coroutine_traced_before_it_runs_is_traced_again_when_it_stops() {
     let vm = lua.vm();
     vm.gc_start().expect("marking starts");
     vm.trace(SlotVal::from_validated(co));
-    while let Some(Partial::Thread { .. }) = vm.heap.partial {
+    while let Some(Partial::Thread { .. }) = &vm.heap.partial {
         vm.trace_gray(1).expect("traces the coroutine");
     }
     assert_eq!(vm.heap.phase, Phase::Marking);
@@ -1094,13 +1094,13 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
     let vm = lua.vm();
     let mut gap = None;
     for _ in 0..1_000_000 {
-        match vm.heap.partial {
+        match &vm.heap.partial {
             Some(Partial::Table {
                 id,
                 array: Some(from),
                 ..
-            }) if id == u && from < 15_000 => {
-                gap = Some(20_000 - from);
+            }) if *id == u && *from < 15_000 => {
+                gap = Some(20_000 - *from);
                 break;
             }
             _ => {
@@ -4233,22 +4233,22 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
         // Trace w_partial into a Partial::Table mid-array cursor (array: Some(100)).
         vm.trace(SlotVal::Table(w_partial));
         assert!(matches!(
-            vm.heap.partial,
+            &vm.heap.partial,
             Some(Partial::Table {
                 id,
                 array: Some(200),
                 ..
-            }) if id == w_partial
+            }) if *id == w_partial
         ));
         let done = vm.trace_gray(100).expect("partial array trace");
         assert!(!done);
         assert!(matches!(
-            vm.heap.partial,
+            &vm.heap.partial,
             Some(Partial::Table {
                 id,
                 array: Some(from),
                 ..
-            }) if id == w_partial && from < 200
+            }) if *id == w_partial && *from < 200
         ));
 
         // Migrate w_black[2..=3] into array while w_black is Black.
@@ -4287,4 +4287,75 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
     assert_eq!(lua.bytes(check[1]), Some(b"black_3".as_slice()));
     assert_eq!(lua.bytes(check[2]), Some(b"partial_202".as_slice()));
     assert_eq!(lua.bytes(check[3]), Some(b"flip_2".as_slice()));
+}
+
+#[test]
+fn trace_proto_is_incremental_across_small_fuel_budgets() {
+    let mut src = String::from("return function()\n  local t = {");
+    for i in 0..4_000 {
+        src.push_str(&format!("'k_{i}',"));
+    }
+    src.push_str("}\n  local fns = {");
+    for i in 0..40 {
+        src.push_str(&format!("function() return 'child_{i}' end,"));
+    }
+    src.push_str("}\n  return t[1], t[4000], fns[1](), fns[40]()\nend");
+
+    let mut lua = fresh_gc_lua();
+    let maker = lua.load("big_proto", src.as_bytes()).expect("load");
+    let big_fn = lua.call(maker, &[]).expect("make fn")[0];
+    lua.set_global("big_fn", big_fn).expect("set global");
+    let big_fn_local = match big_fn {
+        Value::Function(f) => f.0.to_local(),
+        other => panic!("expected function, got {other:?}"),
+    };
+
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        // Directly trace `big_fn` to stage `Partial::Proto`, then drive `trace_gray` with only 10 fuel.
+        assert!(vm.heap.partial.is_none());
+        let _ = vm.trace(SlotVal::Function(big_fn_local));
+        assert!(
+            matches!(&vm.heap.partial, Some(Partial::Proto { .. })),
+            "trace(Function) must stage Partial::Proto for large proto"
+        );
+
+        vm.heap.fuel.left = 10;
+        let res = vm.trace_gray(usize::MAX);
+        assert!(
+            matches!(res, Err(crate::LuaError::Limit(Limit::FuelPerCall))),
+            "expected FuelPerCall, got {res:?}"
+        );
+        assert!(
+            matches!(
+                &vm.heap.partial,
+                Some(Partial::Proto { const_idx, .. }) if *const_idx > 0 && *const_idx < 200
+            ),
+            "trace_proto must pause incrementally via Partial::Proto on 10-fuel budget instead of walking all 4,000 constants"
+        );
+
+        // Resume in small 20-fuel steps until Partial::Proto completes, then finish GC cleanly.
+        let mut steps = 0usize;
+        while matches!(&vm.heap.partial, Some(Partial::Proto { .. })) {
+            vm.heap.fuel.left = 20;
+            let _ = vm.trace_gray(usize::MAX);
+            steps += 1;
+            assert!(steps < 500, "incremental Partial::Proto must make progress");
+        }
+        assert!(
+            steps >= 10,
+            "expected multiple incremental steps for 4,000 constants, got {steps}"
+        );
+        vm.heap.fuel.left = 200_000;
+        vm.gc_complete().expect("gc_complete");
+    }
+
+    let check = lua.exec("verify", b"return big_fn()").expect("verify");
+    assert_eq!(check.len(), 4);
+    assert_eq!(lua.bytes(check[0]), Some(b"k_0".as_slice()));
+    assert_eq!(lua.bytes(check[1]), Some(b"k_3999".as_slice()));
+    assert_eq!(lua.bytes(check[2]), Some(b"child_0".as_slice()));
+    assert_eq!(lua.bytes(check[3]), Some(b"child_39".as_slice()));
 }

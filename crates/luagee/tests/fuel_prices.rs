@@ -515,3 +515,45 @@ fn string_constant_intern_growth_reports_fuel_limit_not_memory() {
     }
     assert!(saw_fuel_limit && saw_success);
 }
+
+#[test]
+fn xpcall_charges_shift_fuel_proportional_to_forwarded_args() {
+    let mut lua = interpreter(1 << 40);
+    lua.exec(
+        "setup",
+        b"
+        local function noop() end
+        local function handler(e) return e end
+        function bench_pcall(...)
+            for i = 1, 200 do
+                pcall(noop, ...)
+            end
+        end
+        function bench_xpcall(...)
+            for i = 1, 200 do
+                xpcall(noop, handler, ...)
+            end
+        end
+        ",
+    )
+    .expect("setup");
+    let bench_p = lua.global("bench_pcall").expect("bench_pcall");
+    let bench_x = lua.global("bench_xpcall").expect("bench_xpcall");
+    let args = arguments(1_000);
+
+    lua.begin_tick();
+    let before_p = lua.tick_fuel_left();
+    lua.call(bench_p, &args).expect("pcall bench");
+    let spent_p = before_p - lua.tick_fuel_left();
+
+    lua.begin_tick();
+    let before_x = lua.tick_fuel_left();
+    lua.call(bench_x, &args).expect("xpcall bench");
+    let spent_x = before_x - lua.tick_fuel_left();
+
+    // 200 calls * (1000 shifted slots / 8 VALUES_PER_FUEL) = 25_000 shift fuel.
+    assert!(
+        spent_x >= spent_p + 20_000,
+        "xpcall must charge O(count) stack.remove shift fuel: xpcall={spent_x}, pcall={spent_p}"
+    );
+}
