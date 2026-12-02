@@ -71,10 +71,15 @@ fn grows_to_the_exact_size_when_doubling_exceeds_the_memory_ceiling() {
     assert_eq!(buf_ref(vm, id).charged_cap, 33);
     assert_eq!(vm.heap.memory, memory + 1);
 
+    vm.heap.release_transient(2);
+    buf_prepare_write(vm, id, 34).expect("one extra byte fits with headroom");
+    assert_eq!(buf_ref(vm, id).charged_cap, 34);
+    assert_eq!(vm.heap.memory, memory + 2);
+
     vm.heap.release_transient(33);
-    buf_prepare_write(vm, id, 34).expect("doubling fits exactly");
-    assert_eq!(buf_ref(vm, id).charged_cap, 66);
-    assert_eq!(vm.heap.memory, memory + 34);
+    buf_prepare_write(vm, id, 35).expect("doubling fits exactly");
+    assert_eq!(buf_ref(vm, id).charged_cap, 68);
+    assert_eq!(vm.heap.memory, memory + 36);
 }
 
 #[test]
