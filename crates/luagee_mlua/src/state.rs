@@ -463,3 +463,40 @@ impl LuaInner {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckinGuard, Lua, Ordering, Result};
+
+    #[test]
+    fn registry_removal_clears_the_slot_before_returning() -> Result<()> {
+        let lua = Lua::new();
+        let key = lua.create_registry_value(42)?;
+        let slot = key.handle().slot.load(Ordering::Relaxed);
+        lua.remove_registry_value(key)?;
+
+        // Inspect the VM directly because the next facade call would drain the dropped keys.
+        let inner = lua.inner();
+        let mut vm = inner.vm.lock().unwrap();
+        let raw = vm.as_mut().unwrap();
+        let value =
+            raw.raw_get_unmetered(inner.registry_table, luagee::Value::Number(slot.into()))?;
+        assert_eq!(value, luagee::Value::Nil);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_checkin_guard_releases_the_loaned_vm_before_checkout_ends() -> Result<()> {
+        let lua = Lua::new();
+        let inner = lua.inner();
+        inner.with_lua_reentrant(|raw| {
+            raw.vm().with_owned(|owned| {
+                let checkin = CheckinGuard::install(inner, owned);
+                assert!(inner.vm.lock().unwrap().is_some());
+                drop(checkin);
+                assert!(inner.vm.lock().unwrap().is_none());
+                (None, Ok(()))
+            })
+        })
+    }
+}
