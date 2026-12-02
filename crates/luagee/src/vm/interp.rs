@@ -211,13 +211,12 @@ impl Vm {
             };
             return Err(self.locate(err, Some(pc)));
         }
-        let call_slot = self.meta_call_slot();
         self.invoke_metamethod_cont(
             handler,
             &[x, y],
             Self::arith_event_name(op),
             ContKind::MetaAssign {
-                call_slot,
+                top: self.top,
                 dst,
                 missing: None,
             },
@@ -254,13 +253,12 @@ impl Vm {
             let err = self.name_error(err, proto, pc - 1, reg);
             return Err(self.locate(err, Some(pc)));
         }
-        let call_slot = self.meta_call_slot();
         self.invoke_metamethod_cont(
             handler,
             &[val, val],
             "__unm",
             ContKind::MetaAssign {
-                call_slot,
+                top: self.top,
                 dst,
                 missing: None,
             },
@@ -289,13 +287,12 @@ impl Vm {
             let err = self.name_error(err, proto, pc - 1, reg);
             return Err(self.locate(err, Some(pc)));
         }
-        let call_slot = self.meta_call_slot();
         self.invoke_metamethod_cont(
             handler,
             &[val, SlotVal::Nil],
             "__len",
             ContKind::MetaAssign {
-                call_slot,
+                top: self.top,
                 dst,
                 missing: None,
             },
@@ -401,13 +398,12 @@ impl Vm {
             return Ok(None);
         }
         save_pc!(self, pc);
-        let call_slot = self.meta_call_slot();
         self.invoke_metamethod_cont(
             first,
             &[x, y],
             "__eq",
             ContKind::MetaCompare {
-                call_slot,
+                top: self.top,
                 invert: false,
             },
             1,
@@ -435,13 +431,12 @@ impl Vm {
             let err = self.compare_error(x, y);
             return Err(self.locate(err, Some(pc)));
         }
-        let call_slot = self.meta_call_slot();
         self.invoke_metamethod_cont(
             handler,
             &[x, y],
             "__lt",
             ContKind::MetaCompare {
-                call_slot,
+                top: self.top,
                 invert: false,
             },
             1,
@@ -464,7 +459,6 @@ impl Vm {
             return Ok(Ok(self.heap.string(sx) <= self.heap.string(sy)));
         }
         save_pc!(self, pc);
-        let call_slot = self.meta_call_slot();
         let handler = self.order_handler(x, y, self.names.le);
         if !handler.is_nil() {
             return self
@@ -473,7 +467,7 @@ impl Vm {
                     &[x, y],
                     "__le",
                     ContKind::MetaCompare {
-                        call_slot,
+                        top: self.top,
                         invert: false,
                     },
                     1,
@@ -489,7 +483,7 @@ impl Vm {
                     &[y, x],
                     "__lt",
                     ContKind::MetaCompare {
-                        call_slot,
+                        top: self.top,
                         invert: true,
                     },
                     1,
@@ -677,16 +671,15 @@ impl Vm {
                 object,
                 missing,
             } => {
-                let call_slot = self.meta_call_slot();
                 let kind = match self_receiver {
                     Some(receiver) => ContKind::MetaSelf {
-                        call_slot,
+                        top: self.top,
                         dst,
                         receiver,
                         missing,
                     },
                     None => ContKind::MetaAssign {
-                        call_slot,
+                        top: self.top,
                         dst,
                         missing,
                     },
@@ -765,7 +758,7 @@ impl Vm {
                     handler,
                     &[object, key, value],
                     "__newindex",
-                    ContKind::MetaDiscard,
+                    ContKind::MetaDiscard { top: self.top },
                     0,
                 )
                 .map_err(|e| self.locate(e, Some(pc))),
@@ -797,7 +790,7 @@ impl Vm {
                 handler,
                 &[object, key, value],
                 "__newindex",
-                ContKind::MetaDiscard,
+                ContKind::MetaDiscard { top: self.top },
                 0,
             ) {
                 Ok(step) => Ok(step),

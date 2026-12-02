@@ -23,6 +23,32 @@ const KEYS_C: Keys = Keys {
     random: 0x0bad_f00d_cafe_babe,
 };
 
+#[test]
+fn completed_comparison_does_not_root_its_discarded_result() {
+    let source = r#"
+        local observed = setmetatable({}, {__mode = "v"})
+        local mt = {__eq = function()
+            coroutine.yield("compare")
+            local result = {}
+            observed[1] = result
+            return result
+        end}
+        local a, b = setmetatable({}, mt), setmetatable({}, mt)
+        local thread = coroutine.create(function()
+            if a == b then
+                local allocation = {}
+                return observed[1] == nil
+            end
+            return false
+        end)
+        local ok, value = coroutine.resume(thread)
+        assert(ok and value == "compare")
+        ok, value = coroutine.resume(thread)
+        assert(ok and value, "discarded comparison result survived collection")
+    "#;
+    run_capture(Limits::DEFAULT, KEYS_A, GcStress::Full, source).unwrap();
+}
+
 fn run_capture(
     limits: Limits,
     keys: Keys,

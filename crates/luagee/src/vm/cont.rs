@@ -77,25 +77,25 @@ pub(crate) enum ContKind {
     },
     /// Metamethod returning 1 value stored into `caller.base + dst` (`__add`..`__pow`, `__unm`, `__len`, `__index`).
     MetaAssign {
-        call_slot: usize,
+        top: usize,
         dst: u8,
         /// Optional `(watched_table, key_string)` for `TableReads` missing-read observation on `__index`.
         missing: Option<(LocalHandle, LocalHandle)>,
     },
     /// `Op::SelfField` / `Op::SelfMethod` `__index` returning method into `dst` and saving `receiver` into `dst + 1`.
     MetaSelf {
-        call_slot: usize,
+        top: usize,
         dst: u8,
         receiver: SlotVal,
         missing: Option<(LocalHandle, LocalHandle)>,
     },
     /// `__newindex` metamethod whose return value is discarded.
-    MetaDiscard,
+    MetaDiscard { top: usize },
     /// Comparison metamethod (`__eq`, `__lt`, `__le`, or negated `__lt(b, a)` fallback for `<=`).
-    MetaCompare { call_slot: usize, invert: bool },
+    MetaCompare { top: usize, invert: bool },
     /// Multi-operand `Op::Concat` mid-chain waiting on `__concat(R[current], accumulated)`.
     MetaConcat {
-        call_slot: usize,
+        top: usize,
         dst: u8,
         first: u8,
         current: u8,
@@ -212,9 +212,9 @@ impl Continuation {
                 missing.map(|(_, k)| SlotVal::String(k)),
                 None,
             ],
-            ContKind::MetaDiscard | ContKind::MetaCompare { .. } | ContKind::MetaConcat { .. } => {
-                [None, None, None]
-            }
+            ContKind::MetaDiscard { .. }
+            | ContKind::MetaCompare { .. }
+            | ContKind::MetaConcat { .. } => [None, None, None],
             ContKind::TableMove(m) => [
                 Some(SlotVal::Table(m.source)),
                 Some(SlotVal::Table(m.destination)),
@@ -242,7 +242,7 @@ impl Continuation {
             ContKind::Protect { .. }
             | ContKind::MetaAssign { .. }
             | ContKind::MetaSelf { .. }
-            | ContKind::MetaDiscard
+            | ContKind::MetaDiscard { .. }
             | ContKind::MetaCompare { .. }
             | ContKind::MetaConcat { .. } => 0,
             ContKind::TableMove(_) => TABLE_MOVE_CONT_BYTES,
@@ -514,12 +514,9 @@ impl Vm {
 
     /// Applies a single-shot metamethod continuation (`MetaAssign`, `MetaSelf`, `MetaDiscard`, `MetaCompare`).
     fn apply_simple_meta_cont(&mut self, kind: ContKind) -> Result<(), LuaError> {
-        match kind {
-            ContKind::MetaAssign {
-                call_slot,
-                dst,
-                missing,
-            } => {
+        let call_slot = self.meta_call_slot();
+        let top = match kind {
+            ContKind::MetaAssign { top, dst, missing } => {
                 let value = self.stack[call_slot];
                 if let Some((table, key)) = missing {
                     if value.is_nil() {
@@ -528,10 +525,10 @@ impl Vm {
                 }
                 let caller = *self.frames.last().expect("caller frame");
                 self.stack[caller.base + usize::from(dst)] = value;
-                self.restore_frame_top()
+                top
             }
             ContKind::MetaSelf {
-                call_slot,
+                top,
                 dst,
                 receiver,
                 missing,
@@ -545,16 +542,16 @@ impl Vm {
                 let caller = *self.frames.last().expect("caller frame");
                 self.stack[caller.base + usize::from(dst) + 1] = receiver;
                 self.stack[caller.base + usize::from(dst)] = method;
-                self.restore_frame_top()
+                top
             }
-            ContKind::MetaDiscard => self.restore_frame_top(),
-            ContKind::MetaCompare { call_slot, invert } => {
+            ContKind::MetaDiscard { top } => top,
+            ContKind::MetaCompare { top, invert } => {
                 let mut truth = self.stack[call_slot].is_truthy();
                 if invert {
                     truth = !truth;
                 }
                 let caller = *self.frames.last().expect("caller frame");
-                let (b, c, expect, clear, new_pc) = {
+                let (b, c, clear, new_pc) = {
                     let proto = self.frame_proto(caller.function);
                     let (b, c, expect, clear) = match proto.code[caller.pc - 1] {
                         Op::Eq {
@@ -578,9 +575,8 @@ impl Vm {
                         _ => unreachable!("MetaCompare always resumes after Eq/Lt/Le"),
                     };
                     let new_pc = Self::follow_jump(&proto.code, caller.pc, truth == expect);
-                    (b, c, expect, clear, new_pc)
+                    (b, c, clear, new_pc)
                 };
-                let _ = expect;
                 if clear & 1 != 0 {
                     self.stack[caller.base + usize::from(b.0)] = SlotVal::Nil;
                 }
@@ -588,10 +584,13 @@ impl Vm {
                     self.stack[caller.base + usize::from(c.0)] = SlotVal::Nil;
                 }
                 self.frames.last_mut().expect("caller frame").pc = new_pc;
-                self.restore_frame_top()
+                top
             }
             _ => unreachable!("not a simple meta continuation"),
-        }
+        };
+        self.stack.truncate(call_slot);
+        self.top = top;
+        Ok(())
     }
 
     /// Runs `Op::Concat { a: dst, first, last }` from `(current, accumulated)`, pushing `MetaConcat` whenever
@@ -605,7 +604,7 @@ impl Vm {
         current: u8,
         accumulated: SlotVal,
     ) -> Result<CallStep, LuaError> {
-        let next = self.step_concat(dst, first, current, accumulated)?;
+        let next = self.step_concat(dst, first, current, accumulated, self.top)?;
         Ok(self.run_trampoline(next)?.into_call_step())
     }
 
@@ -617,6 +616,7 @@ impl Vm {
         first: u8,
         mut current: u8,
         mut accumulated: SlotVal,
+        top: usize,
     ) -> Result<Trampoline, LuaError> {
         let caller = *self.frames.last().expect("caller frame");
         let base = caller.base;
@@ -662,7 +662,7 @@ impl Vm {
                 self.push_cont(Continuation {
                     depth: self.frames.len(),
                     kind: ContKind::MetaConcat {
-                        call_slot,
+                        top,
                         dst,
                         first,
                         current: next_current,
@@ -679,6 +679,8 @@ impl Vm {
             }
         }
         self.stack[base + usize::from(dst)] = accumulated;
+        self.stack.truncate(call_slot);
+        self.top = top;
         Ok(Trampoline::Drive)
     }
 
@@ -2215,7 +2217,7 @@ impl Vm {
                         }
                         ContKind::MetaAssign { .. }
                         | ContKind::MetaSelf { .. }
-                        | ContKind::MetaDiscard
+                        | ContKind::MetaDiscard { .. }
                         | ContKind::MetaCompare { .. } => {
                             let cont = self.pop_cont().expect("checked non-empty");
                             self.apply_simple_meta_cont(cont.kind)?;
@@ -2225,7 +2227,7 @@ impl Vm {
                             let Some(Continuation {
                                 kind:
                                     ContKind::MetaConcat {
-                                        call_slot,
+                                        top,
                                         dst,
                                         first,
                                         current,
@@ -2235,8 +2237,8 @@ impl Vm {
                             else {
                                 unreachable!()
                             };
-                            let accumulated = self.stack[call_slot];
-                            self.step_concat(dst, first, current, accumulated)?
+                            let accumulated = self.stack[self.meta_call_slot()];
+                            self.step_concat(dst, first, current, accumulated, top)?
                         }
                         ContKind::TableMove(_) => self.finish_table_move_cont()?,
                         ContKind::TableForeach(_) => self.step_foreach(true)?,
