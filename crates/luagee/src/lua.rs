@@ -769,11 +769,16 @@ impl Lua {
                 traceback: Vec::new(),
             });
         }
-        // Finish any interrupted GC cycle so no arena holds condemned objects before close finalizers run.
-        if self.vm.heap.phase != crate::heap::Phase::Idle {
-            match self.host_op(Vm::gc_collect_without_finalizers) {
-                Ok(()) | Err(Error::Limit(Limit::Memory)) => {}
-                Err(err) => return Err(err),
+        // Abort marking without separating dead-only finalizers (preserving strict reverse creation order),
+        // or finish any active sweep so no arena holds condemned objects before close finalizers run.
+        match self.vm.heap.phase {
+            crate::heap::Phase::Idle => {}
+            crate::heap::Phase::Marking => self.vm.abort_marking_for_close(),
+            crate::heap::Phase::Sweeping => {
+                match self.host_op(|vm| vm.unwind_scope(Vm::gc_complete)) {
+                    Ok(()) | Err(Error::Limit(Limit::Memory)) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
         let budget = self.vm.limits.fuel_per_call;

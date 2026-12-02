@@ -3499,7 +3499,8 @@ fn gc_resumes_fuel_sliced_finalizer_separation_and_commit_in_lifo_order() {
                 Err(crate::LuaError::Limit(Limit::FuelPerCall)) => match vm.gc_atomic_stage {
                     super::AtomicStage::SeparateFinalizers { .. } => saw_separate = true,
                     super::AtomicStage::CommitFinalizers { .. } => saw_commit = true,
-                    super::AtomicStage::RemarkFinalizers | super::AtomicStage::ClearWeak => {
+                    super::AtomicStage::RemarkFinalizers { .. }
+                    | super::AtomicStage::ClearWeak => {
                         saw_remark_or_clear = true;
                     }
                     super::AtomicStage::Mark => {}
@@ -4358,4 +4359,289 @@ fn trace_proto_is_incremental_across_small_fuel_budgets() {
     assert_eq!(lua.bytes(check[1]), Some(b"k_3999".as_slice()));
     assert_eq!(lua.bytes(check[2]), Some(b"child_0".as_slice()));
     assert_eq!(lua.bytes(check[3]), Some(b"child_39".as_slice()));
+}
+
+#[test]
+fn commit_finalizers_interrupted_mid_batch_preserves_older_finalizer() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"
+        fin_log = {}
+        weak_poke = setmetatable({}, { __mode = 'v' })
+        local u_old = newproxy(true)
+        getmetatable(u_old).__gc = function()
+            fin_log[#fin_log + 1] = 'u_old'
+        end
+        local filler_mt = { __gc = function() end }
+        local base_filler = newproxy(true)
+        getmetatable(base_filler).__gc = filler_mt.__gc
+        for i = 1, 200 do
+            local _ = newproxy(base_filler)
+        end
+        base_filler = nil
+        local u_new = newproxy(true)
+        local mt_new = getmetatable(u_new)
+        mt_new.keep_old = u_old
+        mt_new.__gc = function()
+            fin_log[#fin_log + 1] = 'u_new'
+        end
+        u_old = nil
+        u_new = nil
+        ",
+    )
+    .expect("setup");
+
+    let weak_poke = match lua.global("weak_poke").unwrap() {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+
+    let paused = {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        let mut hit = false;
+        for _ in 0..50_000 {
+            if vm.heap.phase != Phase::Marking {
+                break;
+            }
+            vm.heap.fuel.left = 26;
+            match vm.gc_advance(usize::MAX) {
+                Ok(()) => {}
+                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
+                    if matches!(
+                        vm.gc_atomic_stage,
+                        super::AtomicStage::CommitFinalizers { next, .. } if next > 0
+                    ) {
+                        hit = true;
+                        break;
+                    }
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        hit
+    };
+    assert!(paused, "must pause mid-CommitFinalizers with next > 0");
+
+    // Mutate a weak table during the pause so `gc_end_marking` sees `weak_dirty` and restarts Mark.
+    lua.raw_set_unmetered(weak_poke, Value::Number(1.0), Value::Number(42.0))
+        .expect("poke weak table");
+
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 500_000;
+        vm.gc_complete().expect("gc_complete");
+    }
+    lua.run_finalizers().expect("run_finalizers");
+
+    let out = lua
+        .exec("check", b"return table.concat(fin_log, ',')")
+        .expect("check");
+    assert_eq!(
+        lua.bytes(out[0]),
+        Some(b"u_new,u_old".as_slice()),
+        "older finalizer must not be dropped when CommitFinalizers is interrupted mid-batch"
+    );
+}
+
+#[test]
+fn clear_weak_interrupted_mid_batch_does_not_expose_torn_snapshot() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"
+        w1 = setmetatable({}, { __mode = 'v' })
+        w2 = setmetatable({}, { __mode = 'v' })
+        do
+            local x = { tag = 'shared_target' }
+            w1[1] = x
+            for i = 2, 120 do
+                w1[i] = { i }
+            end
+            w2[1] = x
+        end
+        ",
+    )
+    .expect("setup");
+
+    let w1 = match lua.global("w1").unwrap() {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+    let w2 = match lua.global("w2").unwrap() {
+        Value::Table(t) => t,
+        other => panic!("expected table, got {other:?}"),
+    };
+
+    let paused = {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        vm.gc_start().expect("gc_start");
+        let mut hit = false;
+        for _ in 0..50_000 {
+            if vm.heap.phase != Phase::Marking {
+                break;
+            }
+            vm.heap.fuel.left = 10;
+            match vm.gc_advance(usize::MAX) {
+                Ok(()) => {}
+                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
+                    if vm.gc_atomic_stage == super::AtomicStage::ClearWeak
+                        && vm.gc_weak_clear.is_some_and(|c| {
+                            c.list > 1 || c.table_index > 0 || c.slot_index > 1
+                        })
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        hit
+    };
+    assert!(paused, "must pause mid-ClearWeak after scanning w1[1]");
+
+    // Mid-GC snapshot must never be torn: w1[1] and w2[1] must agree.
+    let mid_w1 = lua.raw_get_unmetered(w1, Value::Number(1.0)).expect("w1[1]");
+    let mid_w2 = lua.raw_get_unmetered(w2, Value::Number(1.0)).expect("w2[1]");
+    assert_eq!(
+        mid_w1, mid_w2,
+        "mid-ClearWeak snapshot must not be torn between w1[1] and w2[1]"
+    );
+    assert!(matches!(mid_w1, Value::Table(_)));
+
+    // Rescuing x mid-ClearWeak must keep x consistently in BOTH w1[1] and w2[1] after GC finishes.
+    lua.set_global("rescued", mid_w2).expect("root rescued");
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 500_000;
+        vm.gc_complete().expect("gc_complete");
+    }
+    let after = lua
+        .exec(
+            "check",
+            b"return rescued.tag, w1[1] == rescued, w2[1] == rescued",
+        )
+        .expect("check");
+    assert_eq!(lua.bytes(after[0]), Some(b"shared_target".as_slice()));
+    assert_eq!(after[1], Value::Boolean(true), "w1[1] must keep rescued target");
+    assert_eq!(after[2], Value::Boolean(true), "w2[1] must keep rescued target");
+}
+
+#[test]
+fn lua_close_preserves_reverse_creation_order_during_incremental_gc() {
+    for mode in ["idle", "marking", "sweeping"] {
+        let mut lua = fresh_gc_lua();
+        lua.exec(
+            "setup",
+            b"
+            close_order = {}
+            do
+                local u1 = newproxy(true)
+                getmetatable(u1).__gc = function()
+                    close_order[#close_order + 1] = 'u1_older'
+                end
+            end
+            u2_keep = newproxy(true)
+            getmetatable(u2_keep).__gc = function()
+                close_order[#close_order + 1] = 'u2_newer'
+            end
+            ",
+        )
+        .expect("setup");
+
+        match mode {
+            "idle" => {}
+            "marking" => {
+                let vm = lua.vm();
+                vm.heap.fuel.left = 100_000;
+                vm.gc_start().expect("gc_start");
+                vm.gc_advance(32).expect("partial marking");
+                assert_eq!(vm.heap.phase, Phase::Marking);
+            }
+            "sweeping" => {
+                let vm = lua.vm();
+                vm.heap.fuel.left = 100_000;
+                vm.gc_start().expect("gc_start");
+                while vm.heap.phase == Phase::Marking {
+                    vm.gc_advance(64).expect("finish marking");
+                }
+                assert_eq!(vm.heap.phase, Phase::Sweeping);
+            }
+            _ => unreachable!(),
+        }
+
+        lua.close().expect("close");
+        let out = lua
+            .exec("check", b"return table.concat(close_order, ',')")
+            .expect("check");
+        assert_eq!(
+            lua.bytes(out[0]),
+            Some(b"u2_newer,u1_older".as_slice()),
+            "Lua::close() must run in strict reverse creation order from phase={mode}"
+        );
+    }
+}
+
+#[test]
+fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_saturates() {
+    // 1. Heap::intern must never revive an unpinned condemned StrId with the same generation.
+    let mut lua = fresh_gc_lua();
+    let dead_str = lua
+        .string(b"condemned_sweep_revival_probe_unique")
+        .expect("intern");
+    assert_eq!(
+        lua.bytes(dead_str),
+        Some(b"condemned_sweep_revival_probe_unique".as_slice())
+    );
+    {
+        let vm = lua.vm();
+        vm.heap.fuel.left = 200_000;
+        vm.gc_start().expect("gc_start");
+        while vm.heap.phase == Phase::Marking {
+            vm.gc_advance(256).expect("mark");
+        }
+        assert_eq!(vm.heap.phase, Phase::Sweeping);
+        // Strings sweep has not reached `dead_str` yet; it is condemned so `bytes()` must be None.
+        assert_eq!(vm.bytes(dead_str), None);
+        // Re-interning the same bytes during SweepArena::Strings must allocate a new generation/slot,
+        // NOT revive `dead_str`.
+        let fresh_str = vm
+            .new_string(b"condemned_sweep_revival_probe_unique")
+            .expect("re-intern");
+        assert_ne!(fresh_str, dead_str, "condemned StrId must not be reused with same generation");
+        assert_eq!(
+            vm.bytes(dead_str),
+            None,
+            "condemned StrId must stay dead after re-interning identical bytes"
+        );
+        assert_eq!(
+            vm.bytes(fresh_str),
+            Some(b"condemned_sweep_revival_probe_unique".as_slice())
+        );
+        vm.pin(fresh_str).expect("pin fresh");
+        vm.gc_complete().expect("gc_complete");
+        assert_eq!(vm.bytes(dead_str), None);
+        assert_eq!(
+            vm.bytes(fresh_str),
+            Some(b"condemned_sweep_revival_probe_unique".as_slice())
+        );
+    }
+
+    // 2. Vm::next_threshold must use saturating arithmetic when Limits::memory == usize::MAX.
+    let mut max_lua = Lua::new(
+        Limits::DEFAULT.with_memory(usize::MAX),
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("usize::MAX limits");
+    let vm = max_lua.vm();
+    assert_eq!(vm.next_threshold(usize::MAX), usize::MAX);
+    assert_eq!(vm.next_threshold(usize::MAX - 10), usize::MAX);
+    assert_eq!(vm.next_threshold((usize::MAX / 2) + 100), usize::MAX);
 }

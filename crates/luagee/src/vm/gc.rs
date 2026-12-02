@@ -9,7 +9,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::Limit;
-use crate::heap::{Function, Heap, Partial, Phase};
+use crate::heap::{Function, Heap, Partial, Phase, StagedWeakClear};
 use crate::table::{Table, WeakMode};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
@@ -84,14 +84,10 @@ pub(super) enum AtomicStage {
     /// Walking `Heap::udata_head` in reverse creation order to stage dead userdata with `__gc`.
     SeparateFinalizers { cursor: Option<u32> },
     /// Committing `Heap::staged_finalizers[next..]` in fuel-bounded slices before remarking.
-    CommitFinalizers {
-        next: usize,
-        gray_len: usize,
-        committed: bool,
-    },
-    /// Tracing newly committed finalizers (and their metatables/envs) plus re-converging ephemerons.
-    RemarkFinalizers,
-    /// Clearing dead weak entries before transitioning to `Phase::Sweeping`.
+    CommitFinalizers { next: usize },
+    /// Graying newly committed finalizers from `gray_next..`, tracing their metatables/envs, and re-converging ephemerons.
+    RemarkFinalizers { gray_next: usize },
+    /// Staging dead weak entries before atomically applying them on transition to `Phase::Sweeping`.
     ClearWeak,
 }
 
@@ -263,11 +259,12 @@ impl Vm {
             Some(SlotVal::Thread(self.main)),
             Some(SlotVal::Thread(self.current)),
         ];
+        let root_finalizers_len = self.gc_commit_base.unwrap_or(self.heap.finalizers.len());
         let roots = self.stack.len()
             + self.pinned.len()
             + self.temp_roots.len()
             + self.root_slots.len()
-            + self.heap.finalizers.len()
+            + root_finalizers_len
             + 2 * self.frames.len()
             + self.conts.iter().map(Continuation::gc_work).sum::<usize>()
             + fixed.len()
@@ -289,7 +286,7 @@ impl Vm {
                 marked_any |= self.heap.gray_value(value);
             }
         }
-        for idx in 0..self.heap.finalizers.len() {
+        for idx in 0..root_finalizers_len {
             if let Some(id) = self.heap.finalizers.get(idx) {
                 marked_any |= self.heap.gray_value(SlotVal::Userdata(id));
             }
@@ -334,7 +331,9 @@ impl Vm {
         self.gc_atomic_stage = AtomicStage::Mark;
         self.gc_ephemeron = None;
         self.gc_weak_clear = None;
+        self.gc_commit_base = None;
         self.heap.staged_finalizers.clear();
+        self.heap.staged_weak_clears.clear();
         self.heap.gray.clear();
         self.heap.weak.clear();
         self.heap.weak_dirty = false;
@@ -358,10 +357,49 @@ impl Vm {
     /// Collect again when memory doubles (at least a megabyte later), never past the cap; at once under stress.
     pub(crate) fn next_threshold(&self, live: usize) -> usize {
         if self.gc_stress == GcStress::Off {
-            (live * 2).max(live + MIN_THRESHOLD).min(self.heap.cap)
+            live.saturating_mul(2)
+                .max(live.saturating_add(MIN_THRESHOLD))
+                .min(self.heap.cap)
         } else {
             0
         }
+    }
+
+    /// Aborts an in-progress `Phase::Marking` cycle during `Lua::close()` without separating dead-only finalizers
+    /// or sweeping any arenas, keeping unfinalized userdata in strict reverse creation order.
+    pub(crate) fn abort_marking_for_close(&mut self) {
+        debug_assert_eq!(self.heap.phase, Phase::Marking);
+        self.heap.strings.abort_marking();
+        self.heap.tables.abort_marking();
+        self.heap.functions.abort_marking();
+        self.heap.cells.abort_marking();
+        self.heap.userdata.abort_marking();
+        self.heap.threads.abort_marking();
+        self.heap.count_gray();
+        let released = self.heap.gray.bytes()
+            + self.heap.weak.bytes()
+            + self.heap.staged_finalizers.bytes()
+            + self.heap.staged_weak_clears.bytes();
+        self.heap.gray.clear();
+        self.heap.gray.release();
+        self.heap.weak.clear();
+        self.heap.weak.release();
+        self.heap.staged_finalizers.clear();
+        self.heap.staged_finalizers.release();
+        self.heap.staged_weak_clears.clear();
+        self.heap.staged_weak_clears.release();
+        self.heap.memory = self.heap.memory.saturating_sub(released);
+        self.heap.partial = None;
+        self.heap.weak_dirty = false;
+        self.heap.weak_modes_dirty = false;
+        self.heap.gc_finalizers_dirty = false;
+        self.heap.swept_delta = 0;
+        self.gc_atomic_stage = AtomicStage::Mark;
+        self.gc_ephemeron = None;
+        self.gc_weak_clear = None;
+        self.gc_commit_base = None;
+        self.heap.phase = Phase::Idle;
+        self.gc_threshold = self.next_threshold(self.heap.memory);
     }
 
     /// Traces gray values until none is left (true) or `budget` work is done (false), paying fuel as it goes: no work
@@ -603,25 +641,35 @@ impl Vm {
             // over remaining unfinalized userdata in `udata_head` before clearing weak tables.
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
+            self.heap.staged_weak_clears.clear();
             self.heap.weak_dirty = false;
             self.heap.staged_finalizers.clear();
+            if matches!(
+                self.gc_atomic_stage,
+                AtomicStage::RemarkFinalizers { .. } | AtomicStage::ClearWeak
+            ) {
+                self.gc_commit_base = None;
+            }
             self.gc_atomic_stage = AtomicStage::Mark;
         } else if marked_roots || self.heap.weak_dirty {
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
+            self.heap.staged_weak_clears.clear();
             self.heap.weak_dirty = false;
             match self.gc_atomic_stage {
                 AtomicStage::Mark => {}
                 AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
-                    // Any entries already committed in earlier slices remain rooted in `heap.finalizers` and
-                    // unlinked from `udata_head`; discard uncommitted staged entries and re-mark cleanly.
+                    // Any entries already committed in earlier slices sit ungrayed in `heap.finalizers[base..]`
+                    // (excluded from `push_roots` by `gc_commit_base`); discard uncommitted staged entries and
+                    // re-mark cleanly without tracing `u_new`'s metatable before `u_old` is separated.
                     self.heap.staged_finalizers.clear();
                     self.gc_atomic_stage = AtomicStage::Mark;
                 }
-                AtomicStage::RemarkFinalizers | AtomicStage::ClearWeak => {
-                    // Finalizers for this cycle were already committed; re-drain gray, reconcile weak modes,
-                    // re-converge ephemerons, and restart weak clearing from the beginning.
-                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+                AtomicStage::RemarkFinalizers { .. } => {}
+                AtomicStage::ClearWeak => {
+                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers {
+                        gray_next: self.heap.finalizers.len(),
+                    };
                 }
             }
         } else if pending_gray {
@@ -631,32 +679,34 @@ impl Vm {
             match self.gc_atomic_stage {
                 AtomicStage::Mark => {
                     self.gc_weak_clear = None;
+                    self.heap.staged_weak_clears.clear();
                     if let Some(cursor) = &mut self.gc_ephemeron {
                         cursor.progress = true;
                     }
                 }
-                AtomicStage::SeparateFinalizers { .. } => {
+                AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
                     self.gc_weak_clear = None;
+                    self.heap.staged_weak_clears.clear();
                     self.heap.staged_finalizers.clear();
                     self.gc_ephemeron = None;
                     self.gc_atomic_stage = AtomicStage::Mark;
                 }
-                AtomicStage::CommitFinalizers { gray_len, .. } => {
-                    // `CommitFinalizers` itself grays each committed userdata; only an external write barrier
-                    // (growing `heap.gray` beyond `gray_len` or leaving a `partial` cursor) requires restarting.
-                    if self.heap.gray.len() != gray_len || self.heap.partial.is_some() {
-                        self.gc_weak_clear = None;
-                        self.heap.staged_finalizers.clear();
-                        self.gc_ephemeron = None;
-                        self.gc_atomic_stage = AtomicStage::Mark;
-                    }
-                }
-                AtomicStage::RemarkFinalizers | AtomicStage::ClearWeak => {
+                AtomicStage::RemarkFinalizers { .. } => {
                     self.gc_weak_clear = None;
+                    self.heap.staged_weak_clears.clear();
                     if let Some(cursor) = &mut self.gc_ephemeron {
                         cursor.progress = true;
                     }
-                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+                }
+                AtomicStage::ClearWeak => {
+                    self.gc_weak_clear = None;
+                    self.heap.staged_weak_clears.clear();
+                    if let Some(cursor) = &mut self.gc_ephemeron {
+                        cursor.progress = true;
+                    }
+                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers {
+                        gray_next: self.heap.finalizers.len(),
+                    };
                 }
             }
         }
@@ -669,36 +719,49 @@ impl Vm {
                 self.gc_atomic_stage = AtomicStage::SeparateFinalizers {
                     cursor: self.heap.udata_head,
                 };
+            } else if let Some(base) = self
+                .gc_commit_base
+                .filter(|&b| b < self.heap.finalizers.len())
+            {
+                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
             } else {
+                self.gc_commit_base = None;
                 self.gc_atomic_stage = AtomicStage::ClearWeak;
             }
         }
 
         if let AtomicStage::SeparateFinalizers { cursor } = self.gc_atomic_stage {
             if self.separate_finalizers(cursor)? {
-                self.gc_atomic_stage = AtomicStage::CommitFinalizers {
-                    next: 0,
-                    gray_len: self.heap.gray.len(),
-                    committed: false,
-                };
+                self.gc_commit_base.get_or_insert(self.heap.finalizers.len());
+                self.gc_atomic_stage = AtomicStage::CommitFinalizers { next: 0 };
+            } else if let Some(base) = self
+                .gc_commit_base
+                .filter(|&b| b < self.heap.finalizers.len())
+            {
+                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
             } else {
+                self.gc_commit_base = None;
                 self.gc_atomic_stage = AtomicStage::ClearWeak;
             }
         }
 
-        if let AtomicStage::CommitFinalizers {
-            next, committed, ..
-        } = self.gc_atomic_stage
-        {
-            if self.commit_staged_finalizers(next, committed)? {
+        if let AtomicStage::CommitFinalizers { next } = self.gc_atomic_stage {
+            self.commit_staged_finalizers(next)?;
+            if let Some(base) = self
+                .gc_commit_base
+                .filter(|&b| b < self.heap.finalizers.len())
+            {
                 self.gc_ephemeron = None;
-                self.gc_atomic_stage = AtomicStage::RemarkFinalizers;
+                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
             } else {
+                self.gc_commit_base = None;
                 self.gc_atomic_stage = AtomicStage::ClearWeak;
             }
         }
 
-        if self.gc_atomic_stage == AtomicStage::RemarkFinalizers {
+        if let AtomicStage::RemarkFinalizers { gray_next } = self.gc_atomic_stage {
+            self.gray_committed_finalizers(gray_next)?;
+            self.gc_commit_base = None;
             self.drain_gray_and_reconcile_weak()?;
             self.converge_ephemerons()?;
             self.gc_atomic_stage = AtomicStage::ClearWeak;
@@ -706,14 +769,17 @@ impl Vm {
 
         debug_assert_eq!(self.gc_atomic_stage, AtomicStage::ClearWeak);
         self.clear_weak_tables()?;
+        self.heap.apply_staged_weak_clears();
         // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
         self.gc_atomic_stage = AtomicStage::Mark;
         self.gc_ephemeron = None;
         self.gc_weak_clear = None;
+        self.gc_commit_base = None;
         self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
         self.heap.gc_finalizers_dirty = false;
         self.heap.staged_finalizers.release();
+        self.heap.staged_weak_clears.release();
         self.heap.gray.release();
         self.heap.weak.release();
         self.heap.phase = Phase::Sweeping;
@@ -737,6 +803,7 @@ impl Vm {
             }
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
+            self.heap.staged_weak_clears.clear();
         }
         Ok(())
     }
@@ -766,33 +833,52 @@ impl Vm {
     }
 
     /// Commits `Heap::staged_finalizers[next..]` in fuel-bounded slices, unlinking each still-unreachable
-    /// userdata from `udata_head`, marking it `finalized = true`, appending it to `Heap::finalizers`, and graying it.
-    fn commit_staged_finalizers(
-        &mut self,
-        mut next: usize,
-        mut committed: bool,
-    ) -> Result<bool, LuaError> {
+    /// userdata from `udata_head`, marking it `finalized = true`, and appending it to `Heap::finalizers`.
+    fn commit_staged_finalizers(&mut self, mut next: usize) -> Result<(), LuaError> {
         let total = self.heap.staged_finalizers.len();
         let mut walked = 0usize;
         while next < total {
             let remaining = total - next;
             let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
             if step == 0 {
-                self.gc_atomic_stage = AtomicStage::CommitFinalizers {
-                    next,
-                    gray_len: self.heap.gray.len(),
-                    committed,
-                };
+                self.gc_atomic_stage = AtomicStage::CommitFinalizers { next };
                 return Err(self.out_of_fuel());
             }
             self.pay_work(&mut walked, step);
             crate::work::visit(crate::work::Work::Collector, step);
-            committed |= self.heap.commit_staged_finalizers_range(next, next + step);
+            let _ = self.heap.commit_staged_finalizers_range(next, next + step);
             next += step;
         }
         self.heap.staged_finalizers.clear();
         self.heap.count_gray();
-        Ok(committed)
+        Ok(())
+    }
+
+    /// Grays all finalizers committed in this cycle (`Heap::finalizers[gray_next..]`) in fuel-bounded slices
+    /// once the entire separation batch has finished committing.
+    fn gray_committed_finalizers(&mut self, mut gray_next: usize) -> Result<(), LuaError> {
+        let total = self.heap.finalizers.len();
+        let mut walked = 0usize;
+        while gray_next < total {
+            let remaining = total - gray_next;
+            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
+            if step == 0 {
+                self.heap.count_gray();
+                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next };
+                return Err(self.out_of_fuel());
+            }
+            self.pay_work(&mut walked, step);
+            crate::work::visit(crate::work::Work::Collector, step);
+            for idx in gray_next..gray_next + step {
+                if let Some(id) = self.heap.finalizers.get(idx) {
+                    self.heap.gray_value(SlotVal::Userdata(id));
+                }
+            }
+            gray_next += step;
+        }
+        self.heap.count_gray();
+        self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: total };
+        Ok(())
     }
 
     /// Re-checks the current `__mode` of every weak table registered during marking when metatables or `__mode`
@@ -1046,7 +1132,11 @@ impl Vm {
                         continue;
                     }
                     if !self.heap.is_weak_value_alive(value) {
-                        self.heap.tables.get_mut(table_id).clear_array_slot(idx);
+                        self.heap.staged_weak_clears.push(StagedWeakClear {
+                            table: table_id,
+                            index: idx as u32,
+                            flags: 0,
+                        });
                     } else if let SlotVal::String(s) = value {
                         self.heap.strings.mark_black(s);
                     }
@@ -1057,10 +1147,11 @@ impl Vm {
                         for idx in cursor.slot_index..end {
                             let (key, value) = self.heap.tables.get(table_id).entry(idx);
                             if !value.is_nil() && !self.heap.is_weak_key_alive(key) {
-                                self.heap
-                                    .tables
-                                    .get_mut(table_id)
-                                    .clear_weak_entry(idx, true);
+                                self.heap.staged_weak_clears.push(StagedWeakClear {
+                                    table: table_id,
+                                    index: idx as u32,
+                                    flags: 1 | 2,
+                                });
                             }
                         }
                     }
@@ -1071,10 +1162,11 @@ impl Vm {
                                 continue;
                             }
                             if !self.heap.is_weak_value_alive(value) {
-                                self.heap
-                                    .tables
-                                    .get_mut(table_id)
-                                    .clear_weak_entry(idx, false);
+                                self.heap.staged_weak_clears.push(StagedWeakClear {
+                                    table: table_id,
+                                    index: idx as u32,
+                                    flags: 1,
+                                });
                             } else if let SlotVal::String(s) = value {
                                 self.heap.strings.mark_black(s);
                             }
@@ -1093,10 +1185,11 @@ impl Vm {
                                     SlotVal::String(s) => self.heap.strings.is_marked(s),
                                     _ => k_alive,
                                 };
-                                self.heap
-                                    .tables
-                                    .get_mut(table_id)
-                                    .clear_weak_entry(idx, !key_marked);
+                                self.heap.staged_weak_clears.push(StagedWeakClear {
+                                    table: table_id,
+                                    index: idx as u32,
+                                    flags: 1 | if !key_marked { 2 } else { 0 },
+                                });
                             } else {
                                 if let SlotVal::String(s) = key {
                                     self.heap.strings.mark_black(s);
@@ -1110,6 +1203,7 @@ impl Vm {
                     WeakMode::Strong => unreachable!("strong tables are not in weak lists"),
                 }
             }
+            self.heap.count_gray();
             cursor.slot_index = end;
         }
     }
@@ -1259,6 +1353,7 @@ impl Vm {
                     + heap.weak.bytes()
                     + heap.finalizers.bytes()
                     + heap.staged_finalizers.bytes()
+                    + heap.staged_weak_clears.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
                     + self.root_slots.capacity() * super::ROOT_SLOT_BYTES
@@ -1337,16 +1432,27 @@ impl Vm {
         self.check_active()?;
         self.gc_requested = false;
         for _ in 0..MAX_CLOSE_PASSES {
-            // An earlier pass's finalizer may have started an incremental GC cycle, leaving
-            // `Phase::Sweeping` (with condemned White userdata still in `udata_head`) or
-            // `Phase::Marking` (with active atomic cursors). Finish it before separating.
-            if self.heap.phase != Phase::Idle {
-                match self.gc_complete() {
+            // An earlier pass's finalizer may have started an incremental GC cycle:
+            // abort `Phase::Marking` without separating dead-only finalizers, or finish `Phase::Sweeping`
+            // so no condemned objects remain before close separation.
+            match self.heap.phase {
+                Phase::Idle => {}
+                Phase::Marking => self.abort_marking_for_close(),
+                Phase::Sweeping => match self.gc_complete() {
                     Ok(()) | Err(LuaError::Limit(Limit::Memory)) => {}
                     Err(other) => return Err(other),
-                }
+                },
             }
+            let had_pending = !self.heap.finalizers.is_empty();
             self.separate_all_unfinalized_for_close()?;
+            if had_pending && self.heap.finalizers.len() > 1 {
+                let n = self.heap.finalizers.len();
+                let work = n.saturating_mul(usize::BITS as usize - n.leading_zeros() as usize);
+                self.charge_fuel((work / GC_OBJECTS_PER_FUEL) as u64)?;
+                self.heap
+                    .finalizers
+                    .sort_by_reverse_creation(&self.heap.userdata);
+            }
             if self.heap.finalizers.is_empty() {
                 break;
             }

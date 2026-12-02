@@ -284,6 +284,29 @@ impl<T> Arena<T> {
         phase == Phase::Sweeping && index >= swept && color == Color::White
     }
 
+    /// Whether an internal live handle is condemned during `Phase::Sweeping`.
+    #[inline]
+    pub(crate) fn is_condemned_local(&self, id: LocalHandle, phase: Phase) -> bool {
+        let index = id.index() as usize;
+        Self::is_condemned(self.swept, index, self.slots[index].color, phase)
+    }
+
+    /// Immediately frees a condemned slot before sweep reaches it (retiring exhausted generations) and returns its
+    /// evicted object. Sweep will later visit the empty `White` slot as a no-op.
+    pub(crate) fn evict_condemned(&mut self, id: LocalHandle) -> T {
+        let index = id.index() as usize;
+        let slot = &mut self.slots[index];
+        debug_assert_eq!(slot.generation, id.generation());
+        debug_assert_eq!(slot.color, Color::White);
+        debug_assert!(index >= self.swept);
+        let object = slot.object.take().expect("condemned slot holds object");
+        self.objects -= 1;
+        if slot.generation < u32::MAX {
+            self.free.push(index as u32);
+        }
+        object
+    }
+
     pub(crate) fn try_get(&self, id: Handle, phase: Phase) -> Option<&T> {
         (id.owner == self.owner).then_some(())?;
         let index = id.index() as usize;
@@ -398,6 +421,14 @@ impl<T> Arena<T> {
     /// A collection starts: from now on, objects are born marked until the sweep passes them.
     pub(crate) fn begin_collection(&mut self) {
         self.swept = 0;
+    }
+
+    /// Aborts an in-progress `Phase::Marking` cycle without sweeping any objects, resetting all marks to `White`.
+    pub(crate) fn abort_marking(&mut self) {
+        for slot in &mut self.slots {
+            slot.color = Color::White;
+        }
+        self.swept = usize::MAX;
     }
 
     /// Sweeps up to `budget` slots on from where the sweep got: frees each unmarked object (handing it to `freed`)
@@ -651,6 +682,8 @@ pub(crate) struct Userdata {
     pub(crate) prev: u32,
     /// Next (older) slot index in `Heap`'s intrusive unfinalized-userdata list, or [`NO_LINK`].
     pub(crate) next: u32,
+    /// Monotonic creation sequence number (fits in existing padding; zero byte increase in `Slot<Userdata>`).
+    pub(crate) created_seq: u32,
     /// Whether this userdata has already been separated for `__gc` finalization (never finalized twice;
     /// weak-value tables clear finalized userdata).
     pub(crate) finalized: bool,
@@ -705,10 +738,14 @@ pub(crate) struct Heap {
     pub(crate) gc_finalizers_dirty: bool,
     /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
     pub(crate) udata_head: Option<u32>,
+    /// Monotonic userdata creation counter for preserving strict reverse creation order across `Lua::close`.
+    udata_seq: u32,
     /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
     pub(crate) finalizers: FinalizerQueue,
     /// Temporary list staging dead finalizable userdata during `AtomicStage::SeparateFinalizers` before commit.
     pub(crate) staged_finalizers: StagedFinalizers,
+    /// Temporary list staging dead weak-table edits during `AtomicStage::ClearWeak` before atomic commit.
+    pub(crate) staged_weak_clears: StagedWeakClears,
     /// The running call's fuel, which the heap's own work spends too.
     pub(crate) fuel: Fuel,
     /// The object marking is tracing a piece at a time, if any.
@@ -844,10 +881,6 @@ impl Gray {
         self.values.is_empty()
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
-    }
-
     pub(crate) fn last(&self) -> Option<&SlotVal> {
         self.values.last()
     }
@@ -930,6 +963,16 @@ impl FinalizerQueue {
     pub(crate) fn bytes(&self) -> usize {
         self.items.capacity() * LOCAL_HANDLE_BYTES
     }
+
+    /// Restores strict reverse creation order when `Lua::close` merges already-pending and newly-separated finalizers.
+    pub(crate) fn sort_by_reverse_creation(&mut self, userdata: &Arena<Userdata>) {
+        self.items.make_contiguous().sort_by(|&a, &b| {
+            userdata
+                .get(b)
+                .created_seq
+                .cmp(&userdata.get(a).created_seq)
+        });
+    }
 }
 
 /// Temporary staging list for dead finalizable userdata collected during `SeparateFinalizers` before atomic commit.
@@ -974,6 +1017,55 @@ impl StagedFinalizers {
 
     pub(crate) fn bytes(&self) -> usize {
         self.items.capacity() * LOCAL_HANDLE_BYTES
+    }
+}
+
+/// One staged dead weak-table slot edit collected during `AtomicStage::ClearWeak` and applied atomically before sweep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagedWeakClear {
+    pub(crate) table: LocalHandle,
+    pub(crate) index: u32,
+    /// Bit 0: `in_entries`, bit 1: `clear_key`.
+    pub(crate) flags: u8,
+}
+
+const STAGED_WEAK_CLEAR_BYTES: usize = 16;
+const _: () = assert!(std::mem::size_of::<StagedWeakClear>() <= STAGED_WEAK_CLEAR_BYTES);
+
+/// Temporary staging list for dead weak-table clears collected during `AtomicStage::ClearWeak` so interrupted
+/// weak clearing never exposes a torn snapshot between weak tables.
+#[derive(Debug, Default)]
+pub(crate) struct StagedWeakClears {
+    items: Vec<StagedWeakClear>,
+    grown: usize,
+}
+
+impl StagedWeakClears {
+    pub(crate) fn push(&mut self, clear: StagedWeakClear) {
+        if self.items.len() == self.items.capacity() {
+            let before = self.items.capacity();
+            self.items.reserve(1);
+            self.grown = self.grown.saturating_add(
+                (self.items.capacity() - before).saturating_mul(STAGED_WEAK_CLEAR_BYTES),
+            );
+        }
+        self.items.push(clear);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub(crate) fn release(&mut self) {
+        debug_assert_eq!(
+            self.grown, 0,
+            "staged weak clear growth must be counted before release"
+        );
+        self.items = Vec::new();
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.items.capacity() * STAGED_WEAK_CLEAR_BYTES
     }
 }
 
@@ -1086,8 +1178,10 @@ impl Heap {
             has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
+            udata_seq: 0,
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
+            staged_weak_clears: StagedWeakClears::default(),
             fuel: Fuel {
                 left: u64::MAX,
                 limit: crate::Limit::FuelPerCall,
@@ -1122,8 +1216,10 @@ impl Heap {
             has_any_gc: false,
             gc_finalizers_dirty: false,
             udata_head: None,
+            udata_seq: 0,
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
+            staged_weak_clears: StagedWeakClears::default(),
             fuel: Fuel {
                 left: 0,
                 limit: crate::Limit::FuelPerCall,
@@ -1332,7 +1428,8 @@ impl Heap {
         let grown = std::mem::take(&mut self.gray.grown)
             .saturating_add(std::mem::take(&mut self.weak.grown))
             .saturating_add(std::mem::take(&mut self.finalizers.grown))
-            .saturating_add(std::mem::take(&mut self.staged_finalizers.grown));
+            .saturating_add(std::mem::take(&mut self.staged_finalizers.grown))
+            .saturating_add(std::mem::take(&mut self.staged_weak_clears.grown));
         self.memory = self.memory.saturating_add(grown);
     }
 
@@ -1366,6 +1463,19 @@ impl Heap {
                 let id = self.strings.id_at(entry as u32 - 1);
                 let s = self.strings.get(id);
                 if s.hash == hash && *s.bytes == *bytes {
+                    if self.strings.is_condemned_local(id, self.phase) {
+                        let evicted = self.strings.evict_condemned(id);
+                        Self::unintern(
+                            &mut self.intern,
+                            &mut self.interned,
+                            id.index(),
+                            evicted.hash,
+                        );
+                        self.memory = self
+                            .memory
+                            .saturating_sub(STRING_OVERHEAD + evicted.bytes.len());
+                        break;
+                    }
                     self.strings.keep(id);
                     return Ok(id);
                 }
@@ -1563,8 +1673,9 @@ impl Heap {
     }
 
     /// Commits `staged_finalizers[start..end]`: for each entry that is still unmarked, unfinalized, and has `__gc`,
-    /// unlinks it from `udata_unfinalized`, marks `finalized = true`, appends it to `finalizers` (preserving reverse
-    /// creation order), and grays it for remarking. Returns `true` iff at least one finalizer was committed.
+    /// unlinks it from `udata_unfinalized`, marks `finalized = true`, and appends it to `finalizers` (preserving
+    /// reverse creation order). Graying is deferred until `AtomicStage::RemarkFinalizers` once the entire batch has
+    /// committed so interrupted batches never trace newer finalizers before older ones are separated.
     pub(crate) fn commit_staged_finalizers_range(&mut self, start: usize, end: usize) -> bool {
         let mut committed = false;
         for i in start..end {
@@ -1576,12 +1687,24 @@ impl Heap {
                 self.unlink_unfinalized_userdata(id.index());
                 self.userdata.get_mut(id).finalized = true;
                 self.finalizers.push_back(id);
-                self.gray_value(SlotVal::Userdata(id));
                 committed = true;
             }
         }
         self.count_gray();
         committed
+    }
+
+    /// Atomically applies all staged dead weak-table clears collected during `AtomicStage::ClearWeak`.
+    pub(crate) fn apply_staged_weak_clears(&mut self) {
+        for clear in self.staged_weak_clears.items.drain(..) {
+            let idx = clear.index as usize;
+            let table = self.tables.get_mut(clear.table);
+            if clear.flags & 1 == 0 {
+                table.clear_array_slot(idx);
+            } else {
+                table.clear_weak_entry(idx, clear.flags & 2 != 0);
+            }
+        }
     }
 
     /// Separates one live unfinalized userdata during `Lua::close` / `lua_close` if it has a non-nil `__gc` field.
@@ -1904,6 +2027,7 @@ impl Heap {
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
+        let seq = self.udata_seq.wrapping_add(1);
         let id = alloc_in_arena(
             &mut self.userdata,
             &mut self.memory,
@@ -1918,9 +2042,11 @@ impl Heap {
                 bytes,
                 prev: NO_LINK,
                 next: NO_LINK,
+                created_seq: seq,
                 finalized: false,
             },
         )?;
+        self.udata_seq = seq;
         // Prepend to the intrusive unfinalized list so walking from `udata_head` visits newest-first (LIFO).
         let idx = id.index();
         let old_head = self.udata_head;

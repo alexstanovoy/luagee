@@ -558,6 +558,9 @@ pub struct Vm {
     gc_ephemeron: Option<EphemeronCursor>,
     /// Resumable cursor for weak-table clearing inside `gc_end_marking`.
     gc_weak_clear: Option<WeakClearCursor>,
+    /// Starting index in `heap.finalizers` of the current cycle's unremarked committed batch (excluded from `push_roots`
+    /// until `AtomicStage::RemarkFinalizers` grays the complete batch).
+    gc_commit_base: Option<usize>,
     /// A test mode that collects far more often than needed, to find a root or a barrier missing.
     pub(crate) gc_stress: GcStress,
     pub(crate) cont_extra: usize,
@@ -965,6 +968,7 @@ impl Vm {
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
             gc_weak_clear: None,
+            gc_commit_base: None,
             gc_stress: GcStress::Off,
             cont_extra: 0,
             exec_frame_base: 0,
@@ -1023,6 +1027,7 @@ impl Vm {
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
             gc_weak_clear: None,
+            gc_commit_base: None,
             gc_stress: GcStress::Off,
             cont_extra: 0,
             exec_frame_base: 0,
