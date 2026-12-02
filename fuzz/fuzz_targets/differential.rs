@@ -36,9 +36,11 @@ fuzz_target!(|data: &[u8]| {
     if ours.printed == theirs && ours_succeeded == succeeded {
         return;
     }
-    if let Some(reason) = known_difference(&ours.printed, &theirs) {
-        let _ = reason;
-        return;
+    if ours_succeeded == succeeded {
+        if let Some(reason) = known_difference(&source, &ours.printed, &theirs) {
+            let _ = reason;
+            return;
+        }
     }
     panic!(
         "luagee and the reference differ\n--- source\n{source}\n--- luagee ({})\n{}\n--- reference (succeeded: {succeeded})\n{}",
@@ -79,6 +81,6 @@ fn reference(source: &str) -> (Vec<u8>, bool) {
 }
 
 /// The differences that are luagee's documented choices (`docs/differences.md`, "Known differences from LuaJIT"), by name.
-fn known_difference(_ours: &[u8], _theirs: &[u8]) -> Option<&'static str> {
-    None
+fn known_difference(source: &str, ours: &[u8], theirs: &[u8]) -> Option<&'static str> {
+    luagee_fuzz::known_differential_difference(source, ours, theirs)
 }

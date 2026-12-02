@@ -196,3 +196,109 @@ fn check_interpreter(mut lua: Lua, source: &[u8], repetitions: usize) {
     })
     .unwrap_or_else(|err| panic!("{err}"));
 }
+
+/// Known documented differences between `luagee` and the reference LuaJIT 2.1 interpreter
+/// (`docs/differences.md`, "Known differences from LuaJIT").
+pub fn known_differential_difference(
+    source: &str,
+    ours: &[u8],
+    theirs: &[u8],
+) -> Option<&'static str> {
+    // LuaJIT's `lj_ffh_coroutine_wrap_err` passes wrapped string errors as C strings (`const char *`)
+    // to `lj_err_callermsg`, truncating at the first NUL byte. PUC Lua 5.1 and `luagee` preserve
+    // embedded NUL bytes in wrapped string errors.
+    if source.contains("coroutine.wrap") && only_differs_by_wrapped_error_nul(ours, theirs) {
+        return Some("LuaJIT coroutine.wrap truncates wrapped string errors at NUL");
+    }
+    None
+}
+
+fn only_differs_by_wrapped_error_nul(ours: &[u8], theirs: &[u8]) -> bool {
+    let mut ours_lines = ours.split(|&b| b == b'\n');
+    let mut theirs_lines = theirs.split(|&b| b == b'\n');
+    let mut saw_diff = false;
+    loop {
+        match (ours_lines.next(), theirs_lines.next()) {
+            (Some(o), Some(t)) => {
+                if o == t {
+                    continue;
+                }
+                if !o.starts_with(b"false ") {
+                    return false;
+                }
+                let Some(nul) = o.iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                if &o[..nul] != t {
+                    return false;
+                }
+                saw_diff = true;
+            }
+            (None, None) => return saw_diff,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::known_differential_difference;
+
+    #[test]
+    fn matches_wrapped_coroutine_nul_truncation() {
+        let src = "local co = coroutine.wrap(function() error(\"\\0z\") end)\nout(pcall(co))\n";
+        let ours = b"220\nfalse stdin:357: \x00z\n0 1 2\n";
+        let theirs = b"220\nfalse stdin:357: \n0 1 2\n";
+        assert!(known_differential_difference(src, ours, theirs).is_some());
+
+        let ours_prefix = b"false stdin:10: abc\x00z\n";
+        let theirs_prefix = b"false stdin:10: abc\n";
+        assert!(known_differential_difference(src, ours_prefix, theirs_prefix).is_some());
+    }
+
+    #[test]
+    fn rejects_unrelated_differences() {
+        let wrap_src = "coroutine.wrap(function() end)";
+        let plain_src = "error(\"\\0z\")";
+        // Missing coroutine.wrap in source.
+        assert!(
+            known_differential_difference(
+                plain_src,
+                b"false stdin:1: \x00z\n",
+                b"false stdin:1: \n"
+            )
+            .is_none()
+        );
+        // Identical output is not a difference.
+        assert!(known_differential_difference(wrap_src, b"ok\n", b"ok\n").is_none());
+        // Mismatch before the NUL byte.
+        assert!(
+            known_differential_difference(
+                wrap_src,
+                b"false stdin:358: \x00z\n",
+                b"false stdin:357: \n"
+            )
+            .is_none()
+        );
+        // Non-error line with embedded NUL.
+        assert!(known_differential_difference(wrap_src, b"true \x00z\n", b"true \n").is_none());
+        // Different line counts.
+        assert!(
+            known_differential_difference(
+                wrap_src,
+                b"false stdin:1: \x00z\nextra\n",
+                b"false stdin:1: \n"
+            )
+            .is_none()
+        );
+        // Non-NUL mismatch on another line.
+        assert!(
+            known_differential_difference(
+                wrap_src,
+                b"1\nfalse stdin:1: \x00z\n",
+                b"2\nfalse stdin:1: \n"
+            )
+            .is_none()
+        );
+    }
+}

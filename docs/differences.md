@@ -59,3 +59,6 @@ differs from PUC Lua or Luau, and the differences above.
   native function has no position. A message handler written in Lua has no room to run for a stack overflow, so
   `xpcall` returns "error in error handling" there.
 - The length of a table with holes is a border, as Lua promises, but not always the one LuaJIT picks.
+- `coroutine.wrap` preserves embedded NUL bytes (and prefixes numeric error objects with the caller's position) when
+  propagating errors, as in PUC Lua 5.1; LuaJIT's `lj_ffh_coroutine_wrap_err` formats wrapped string errors as C strings
+  and truncates them at the first NUL byte.
