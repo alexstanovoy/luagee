@@ -49,8 +49,8 @@ const RANDOM_SEED: u64 = 0x6b69_7669_6462_0001;
 
 /// Pinned golden hashes verified across single-thread, multi-thread `Send`, Seed A/B, GcStress::Incremental, and `wasm32-wasip1`.
 const GOLDEN_TRANSCRIPT_SHA256: &str =
-    "fed3efdfc2e8384b60f1ab796eafda3eb7f6696e2777948ed550b7a193fc79e9";
-const GOLDEN_FUEL: u64 = 20_631;
+    "15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41";
+const GOLDEN_FUEL: u64 = 20_706;
 
 // =================================================================================================
 // Runtime Parser for Upstream `temp/suites/kividb/tests/{luascripting,parallel_scripts}.rs`
@@ -2540,15 +2540,23 @@ fn run_suite(
         let lib = find_lit(parsed, "test_function_load_and_fcall", "#!lua")?;
         let loaded = host.function_load(lib, false);
         record("fn_load", &loaded);
-        assert!(matches!(loaded, Resp::Bulk(_)));
+        assert_eq!(loaded, Resp::Bulk(b"mylib".to_vec()));
         let dup = host.function_load(lib, false);
         assert!(matches!(dup, Resp::Error(_)));
         let rep = host.function_load(lib, true);
         assert_eq!(rep, loaded);
+        let myfn_r = host.fcall("myfn", &[], &["hello"], false);
+        assert_eq!(myfn_r, Resp::Bulk(b"hello".to_vec()));
+        record("fn_fcall", &myfn_r);
         feature_cases_passed += 1;
 
+        host.cmd(&[b"SET", b"mykey", b"myvalue"]);
         let keys_lib = find_lit(parsed, "test_function_keys_and_argv", "#!lua")?;
-        let _ = host.function_load(keys_lib, true);
+        let klib_r = host.function_load(keys_lib, true);
+        assert_eq!(klib_r, Resp::Bulk(b"klib".to_vec()));
+        let getkey_r = host.fcall("getkey", &["mykey"], &[], false);
+        assert_eq!(getkey_r, Resp::Bulk(b"myvalue".to_vec()));
+        record("fn_keys_argv", &getkey_r);
         feature_cases_passed += 1;
 
         let flags_lib = find_lit(parsed, "test_function_flags", "#!lua")?;
@@ -2576,12 +2584,14 @@ fn run_suite(
         let sha = host
             .script_load(sc)
             .map_err(|e| format!("script_load: {e:?}"))?;
+        assert_eq!(sha.len(), 40);
         let exists = host.script_exists(&[&sha, "0000000000000000000000000000000000000000"]);
         assert_eq!(
             exists,
             Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)])
         );
         let r = host.evalsha(&sha, &[], &[], false);
+        assert_eq!(r, Resp::Bulk(b"loaded".to_vec()));
         record("evalsha", &r);
         let miss = host.evalsha("0000000000000000000000000000000000000000", &[], &[], false);
         assert!(matches!(miss, Resp::Error(ref m) if m.starts_with("NOSCRIPT")));
@@ -2605,6 +2615,10 @@ fn run_suite(
     {
         let sc = find_lit(parsed, "test_redis_sha1hex", "sha1hex")?;
         let r = host.eval(sc, &[], &[], false);
+        assert_eq!(
+            r,
+            Resp::Bulk(b"da39a3ee5e6b4b0d3255bfef95601890afd80709".to_vec())
+        );
         record("sha1hex", &r);
         feature_cases_passed += 1;
     }
@@ -2618,6 +2632,7 @@ fn run_suite(
         assert!(matches!(err, Resp::Error(_)));
         let allow_sc = find_lit(parsed, "test_eval_ro_allows_read_commands", "GET")?;
         let ok = host.eval(allow_sc, &[], &[], true);
+        assert_eq!(ok, Resp::Bulk(b"ro_val".to_vec()));
         record("eval_ro", &ok);
         feature_cases_passed += 2;
     }
@@ -2720,6 +2735,11 @@ fn run_suite(
             let src = parsed.parallel_consts.get(name).unwrap();
             let sha = sha1_hex(src.as_bytes());
             let reply = h.evalsha(&sha, keys, argv, false);
+            if let Resp::Error(ref msg) = reply {
+                return Err(format!(
+                    "shard {shard_id} step {label} ({name}) returned error: {msg}"
+                ));
+            }
             out.extend_from_slice(format!("P:{shard_id}:{label}:").as_bytes());
             reply.encode_wire(false, &mut out);
             // Exercise ShardHandle UserData method inside Lua on the worker thread too!

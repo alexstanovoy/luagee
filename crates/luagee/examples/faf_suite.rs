@@ -1320,6 +1320,7 @@ fn main() -> ExitCode {
     print_summary("native-seed-B", &run_b);
 
     if run_a.raw_pairs_sha256 != run_b.raw_pairs_sha256
+        || run_a.sorted_sha256 != run_b.sorted_sha256
         || run_a.ephemeron_sha256 != run_b.ephemeron_sha256
     {
         eprintln!("faf_suite: HASH-KEY INDEPENDENCE FAILED");
@@ -1343,6 +1344,7 @@ fn main() -> ExitCode {
     print_summary("native-gc-stress-inc", &run_gc);
 
     if run_a.raw_pairs_sha256 != run_gc.raw_pairs_sha256
+        || run_a.sorted_sha256 != run_gc.sorted_sha256
         || run_a.ephemeron_sha256 != run_gc.ephemeron_sha256
     {
         eprintln!("faf_suite: GC STRESS DETERMINISM FAILED");

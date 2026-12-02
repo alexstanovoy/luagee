@@ -14,6 +14,15 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here"
 
+CLEANUP_FILES=()
+cleanup_tmp() {
+    local f
+    for f in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
+        [ -n "$f" ] && rm -f -- "$f"
+    done
+}
+trap cleanup_tmp EXIT
+
 extract_field() { # line key
     local line=$1 key=$2
     printf '%s\n' "$line" | tr ' ' '\n' | sed -n "s/^${key}=//p" | head -n 1
@@ -52,14 +61,20 @@ run_factorio() {
     native_protos=$(extract_field "$seed_a_line" prototypes)
     native_fuel=$(extract_field "$seed_a_line" fuel)
 
-    local seed_b_sha gc_sha
+    local seed_b_sha seed_b_sorted seed_b_fuel gc_sha gc_sorted
     seed_b_sha=$(extract_field "$seed_b_line" raw_pairs_sha256)
+    seed_b_sorted=$(extract_field "$seed_b_line" sorted_sha256)
+    seed_b_fuel=$(extract_field "$seed_b_line" fuel)
     gc_sha=$(extract_field "$gc_line" raw_pairs_sha256)
+    gc_sorted=$(extract_field "$gc_line" sorted_sha256)
     [ "$native_raw_sha" = "$golden_raw" ] || { echo "FAIL: Factorio raw_pairs_sha256 ($native_raw_sha) != golden ($golden_raw)" >&2; exit 1; }
     [ "$native_sorted_sha" = "$golden_sorted" ] || { echo "FAIL: Factorio sorted_sha256 ($native_sorted_sha) != golden ($golden_sorted)" >&2; exit 1; }
     [ "$native_fuel" = "$golden_fuel" ] || { echo "FAIL: Factorio fuel ($native_fuel) != golden ($golden_fuel)" >&2; exit 1; }
-    [ "$native_raw_sha" = "$seed_b_sha" ] || { echo "FAIL: hash-key A != B"; exit 1; }
-    [ "$native_raw_sha" = "$gc_sha" ] || { echo "FAIL: GcStress::Off != GcStress::Incremental"; exit 1; }
+    [ "$native_raw_sha" = "$seed_b_sha" ] || { echo "FAIL: Factorio hash-key A != B raw_pairs_sha256" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$seed_b_sorted" ] || { echo "FAIL: Factorio hash-key A != B sorted_sha256" >&2; exit 1; }
+    [ "$native_fuel" = "$seed_b_fuel" ] || { echo "FAIL: Factorio hash-key A != B fuel" >&2; exit 1; }
+    [ "$native_raw_sha" = "$gc_sha" ] || { echo "FAIL: Factorio GcStress::Off != Incremental raw_pairs_sha256" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$gc_sorted" ] || { echo "FAIL: Factorio GcStress::Off != Incremental sorted_sha256" >&2; exit 1; }
 
     echo "== wasm32-wasip1: build & run factorio_suite under pinned wasmtime"
     local target=wasm32-wasip1
@@ -108,12 +123,13 @@ run_factorio() {
     local luajit_bin=${refs[0]}
     local ref_meta_file
     ref_meta_file=$(mktemp)
-    trap 'rm -f -- "${ref_meta_file:-}"' RETURN
+    CLEANUP_FILES+=("$ref_meta_file")
     local ref_sorted_sha
     ref_sorted_sha=$("$luajit_bin" -joff tools/suites/factorio_ref.lua "$factorio_dir" "$serpent_file" \
         2>"$ref_meta_file" | sha256sum | awk '{print $1}')
     local ref_meta
     ref_meta=$(cat "$ref_meta_file")
+    rm -f -- "$ref_meta_file"
     echo "ref-luajit-joff: sorted_sha256=$ref_sorted_sha $ref_meta"
 
     local ref_cats ref_protos
@@ -166,8 +182,13 @@ run_faf() {
     [ "$native_sorted_sha" = "$golden_sorted" ] || { echo "FAIL: FAF sorted_sha256 ($native_sorted_sha) != golden ($golden_sorted)" >&2; exit 1; }
     [ "$native_eph_sha" = "$golden_eph" ] || { echo "FAIL: FAF ephemeron_sha256 ($native_eph_sha) != golden ($golden_eph)" >&2; exit 1; }
     [ "$native_fuel" = "$golden_fuel" ] || { echo "FAIL: FAF fuel ($native_fuel) != golden ($golden_fuel)" >&2; exit 1; }
-    [ "$native_raw_sha" = "$(extract_field "$seed_b_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF hash-key A != B" >&2; exit 1; }
-    [ "$native_raw_sha" = "$(extract_field "$gc_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF GcStress::Off != Incremental" >&2; exit 1; }
+    [ "$native_raw_sha" = "$(extract_field "$seed_b_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF hash-key A != B raw_pairs_sha256" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$(extract_field "$seed_b_line" sorted_sha256)" ] || { echo "FAIL: FAF hash-key A != B sorted_sha256" >&2; exit 1; }
+    [ "$native_eph_sha" = "$(extract_field "$seed_b_line" ephemeron_sha256)" ] || { echo "FAIL: FAF hash-key A != B ephemeron_sha256" >&2; exit 1; }
+    [ "$native_fuel" = "$(extract_field "$seed_b_line" fuel)" ] || { echo "FAIL: FAF hash-key A != B fuel" >&2; exit 1; }
+    [ "$native_raw_sha" = "$(extract_field "$gc_line" raw_pairs_sha256)" ] || { echo "FAIL: FAF GcStress::Off != Incremental raw_pairs_sha256" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$(extract_field "$gc_line" sorted_sha256)" ] || { echo "FAIL: FAF GcStress::Off != Incremental sorted_sha256" >&2; exit 1; }
+    [ "$native_eph_sha" = "$(extract_field "$gc_line" ephemeron_sha256)" ] || { echo "FAIL: FAF GcStress::Off != Incremental ephemeron_sha256" >&2; exit 1; }
 
     echo "== wasm32-wasip1: build & run faf_suite under pinned wasmtime"
     local target=wasm32-wasip1
@@ -197,12 +218,13 @@ run_faf() {
     local luajit_bin=${refs[0]}
     local ref_meta_file
     ref_meta_file=$(mktemp)
-    trap 'rm -f -- "${ref_meta_file:-}"' RETURN
+    CLEANUP_FILES+=("$ref_meta_file")
     local ref_sorted_sha
     ref_sorted_sha=$("$luajit_bin" -joff tools/suites/faf_ref.lua "$faf_dir" \
         2>"$ref_meta_file" | sha256sum | awk '{print $1}')
     local ref_meta
     ref_meta=$(cat "$ref_meta_file")
+    rm -f -- "$ref_meta_file"
     echo "ref-luajit-joff: sorted_sha256=$ref_sorted_sha $ref_meta"
 
     if [ "$native_sorted_sha" != "$ref_sorted_sha" ]; then
@@ -214,8 +236,8 @@ run_faf() {
 }
 
 run_kividb() {
-    local golden_sha="fed3efdfc2e8384b60f1ab796eafda3eb7f6696e2777948ed550b7a193fc79e9"
-    local golden_fuel="20631"
+    local golden_sha="15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41"
+    local golden_fuel="20706"
 
     echo "== fetch kividbio/kividb Lua scripting & parallel-scripts tests (pinned sha256)"
     local kivi_dir
@@ -242,8 +264,10 @@ run_kividb() {
 
     [ "$single_sha" = "$golden_sha" ] || { echo "FAIL: kividb sha256 ($single_sha) != golden ($golden_sha)" >&2; exit 1; }
     [ "$single_fuel" = "$golden_fuel" ] || { echo "FAIL: kividb fuel ($single_fuel) != golden ($golden_fuel)" >&2; exit 1; }
-    [ "$single_sha" = "$(extract_field "$mt_a_line" transcript_sha256)" ] || { echo "FAIL: kividb single != multi-thread Send" >&2; exit 1; }
-    [ "$single_sha" = "$(extract_field "$mt_b_line" transcript_sha256)" ] || { echo "FAIL: kividb hash-key A != B" >&2; exit 1; }
+    [ "$single_sha" = "$(extract_field "$mt_a_line" transcript_sha256)" ] || { echo "FAIL: kividb single != multi-thread Send sha256" >&2; exit 1; }
+    [ "$single_fuel" = "$(extract_field "$mt_a_line" fuel)" ] || { echo "FAIL: kividb single != multi-thread Send fuel" >&2; exit 1; }
+    [ "$single_sha" = "$(extract_field "$mt_b_line" transcript_sha256)" ] || { echo "FAIL: kividb hash-key A != B sha256" >&2; exit 1; }
+    [ "$single_fuel" = "$(extract_field "$mt_b_line" fuel)" ] || { echo "FAIL: kividb hash-key A != B fuel" >&2; exit 1; }
     [ "$single_sha" = "$(extract_field "$gc_line" transcript_sha256)" ] || { echo "FAIL: kividb GcStress::Off != Incremental" >&2; exit 1; }
 
     echo "== wasm32-wasip1: build & run kividb_suite under pinned wasmtime"

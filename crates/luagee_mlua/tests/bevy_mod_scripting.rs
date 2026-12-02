@@ -1985,7 +1985,7 @@ fn flush_queued_observers(world: &Arc<Mutex<EcsWorld>>, fuel: &mut u64) -> LuaRe
 // Running All 50 Vendored Upstream `bevy_mod_scripting` Scripts + Multi-Script `Send` ECS Simulation
 // =================================================================================================
 
-/// Single-script upstream BMS fixtures (all 46 standalone scripts).
+/// Single-script upstream BMS fixtures (all 45 standalone scripts).
 const STANDALONE_BMS_SCRIPTS: &[&str] = &[
     "add/vec3.lua",
     "sub/vec3.lua",
