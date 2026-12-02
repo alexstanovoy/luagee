@@ -269,3 +269,83 @@ fn app_data_borrows_are_independent_by_type() {
     drop(text);
     assert_eq!(lua.remove_app_data::<String>().as_deref(), Some("updated"));
 }
+
+#[test]
+fn chunk_names_preserve_explicit_source_markers() -> Result<()> {
+    let lua = Lua::new();
+    for (given, source, short) in [
+        ("@foo.lua", "@foo.lua", "foo.lua"),
+        ("=example", "=example", "example"),
+        ("plain.lua", "@plain.lua", "plain.lua"),
+    ] {
+        let names = lua
+            .load("local d = debug.getinfo(1); return d.source, d.short_src")
+            .set_name(given)
+            .eval::<(String, String)>()?;
+        assert_eq!(names, (source.to_owned(), short.to_owned()));
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_and_number_equality_is_exact_and_symmetric() {
+    assert_eq!(Value::Integer(42), Value::Number(42.0));
+    assert_eq!(Value::Number(-0.0), Value::Integer(0));
+    assert_ne!(Value::Number(f64::NAN), Value::Number(f64::NAN));
+    assert_ne!(Value::Number(f64::NAN), Value::Integer(0));
+    assert_ne!(
+        Value::Integer((1i64 << 53) + 1),
+        Value::Number((1i64 << 53) as f64)
+    );
+    assert_ne!(Value::Integer(i64::MAX), Value::Number(i64::MAX as f64));
+}
+
+#[test]
+fn inexact_integer_is_rejected_at_the_vm_boundary() -> Result<()> {
+    let lua = Lua::new();
+    let identity = lua.load("return ...").into_function()?;
+    assert_eq!(lua.unpack::<i64>(lua.pack(i64::MAX)?)?, i64::MAX);
+    assert_eq!(identity.call::<i64>(i64::MIN)?, i64::MIN);
+    let error = identity.call::<i64>(i64::MAX).unwrap_err();
+    assert!(
+        matches!(error, Error::ToLuaConversionError { .. }),
+        "{error:?}"
+    );
+    assert!(matches!(
+        identity.call::<Value>(Value::Integer((1i64 << 53) + 1)),
+        Err(Error::ToLuaConversionError { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn wide_integers_round_trip_when_representable_and_reject_overflow() -> Result<()> {
+    let lua = Lua::new();
+    let identity = lua.load("return ...").into_function()?;
+    assert_eq!(identity.call::<i128>(1i128 << 100)?, 1i128 << 100);
+    assert_eq!(identity.call::<i128>(i128::MIN)?, i128::MIN);
+    assert_eq!(identity.call::<u128>(1u128 << 127)?, 1u128 << 127);
+    assert_eq!(
+        lua.unpack::<i128>(lua.pack(i128::MAX.to_string())?)?,
+        i128::MAX
+    );
+    assert_eq!(
+        lua.unpack::<u128>(lua.pack(u128::MAX.to_string())?)?,
+        u128::MAX
+    );
+    assert!(
+        lua.unpack::<i128>(lua.pack("-170141183460469231731687303715884105729")?)
+            .is_err()
+    );
+    assert!(lua.unpack::<i128>(Value::Number(i128::MAX as f64)).is_err());
+    assert!(lua.unpack::<u128>(Value::Number(u128::MAX as f64)).is_err());
+    assert!(matches!(
+        identity.call::<Value>(i128::MAX),
+        Err(Error::ToLuaConversionError { .. })
+    ));
+    assert!(matches!(
+        identity.call::<Value>(u128::MAX),
+        Err(Error::ToLuaConversionError { .. })
+    ));
+    Ok(())
+}

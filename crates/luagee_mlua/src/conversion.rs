@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use crate::AnyUserData;
 use crate::Error;
@@ -64,6 +65,41 @@ pub(crate) fn f64_to_u64_exact(n: f64) -> Option<u64> {
     }
     let u = n as u64;
     if (u as f64) == n { Some(u) } else { None }
+}
+
+fn f64_to_i128_exact(n: f64) -> Option<i128> {
+    // The rounded MAX is 2^127, one above the representable integer range.
+    if !(i128::MIN as f64..i128::MAX as f64).contains(&n) {
+        return None;
+    }
+    let integer = n as i128;
+    (integer as f64 == n).then_some(integer)
+}
+
+fn f64_to_u128_exact(n: f64) -> Option<u128> {
+    // The rounded MAX is 2^128, one above the representable integer range.
+    if !(0.0..u128::MAX as f64).contains(&n) {
+        return None;
+    }
+    let integer = n as u128;
+    (integer as f64 == n).then_some(integer)
+}
+
+pub(crate) fn exact_integer_number(integer: i64) -> Result<f64> {
+    let number = integer as f64;
+    if f64_to_i64_exact(number) == Some(integer) {
+        Ok(number)
+    } else {
+        Err(integer_precision_error("i64"))
+    }
+}
+
+fn integer_precision_error(from: &'static str) -> Error {
+    Error::to_lua_conversion(
+        from,
+        "number",
+        Some("integer is not exactly representable by a Lua number".to_owned()),
+    )
 }
 
 // --- Value & handle identity conversions ---------------------------------------------------------
@@ -232,68 +268,58 @@ impl IntoLua for AnyUserData {
 
 // --- Numeric conversions -------------------------------------------------------------------------
 
-fn value_to_i64(value: &Value, target: &'static str) -> Result<i64> {
+fn parse_integer_text<T: FromStr>(
+    string: &LuaString,
+    from_number: impl FnOnce(f64) -> Option<T>,
+) -> Option<T> {
+    if let Ok(text) = string.to_str() {
+        let text = text.trim();
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            // Decimal integers must be parsed directly, including rejection on overflow.
+            if digits.bytes().all(|byte| byte == b'0') {
+                return "0".parse().ok();
+            }
+            return text.parse().ok();
+        }
+    }
+    luagee::number::parse(string.as_bytes()).and_then(from_number)
+}
+
+fn value_to_integer<T: FromStr>(
+    value: &Value,
+    target: &'static str,
+    from_integer: impl FnOnce(i64) -> Option<T>,
+    from_number: impl FnOnce(f64) -> Option<T>,
+) -> Result<T> {
     match value {
-        Value::Integer(i) => Ok(*i),
-        Value::Number(n) => f64_to_i64_exact(*n).ok_or_else(|| {
+        Value::Integer(i) => from_integer(*i).ok_or_else(|| {
+            Error::from_lua_conversion("integer", target, Some("out of range".to_owned()))
+        }),
+        Value::Number(n) => from_number(*n).ok_or_else(|| {
             Error::from_lua_conversion(
                 "number",
                 target,
                 Some("number is not an exact integer in range".to_owned()),
             )
         }),
-        Value::String(s) => {
-            if let Ok(text) = s.to_str() {
-                if let Ok(i) = text.trim().parse::<i64>() {
-                    return Ok(i);
-                }
-            }
-            if let Some(n) = luagee::number::parse(s.as_bytes()) {
-                if let Some(i) = f64_to_i64_exact(n) {
-                    return Ok(i);
-                }
-            }
-            Err(Error::from_lua_conversion(
+        Value::String(s) => parse_integer_text(s, from_number).ok_or_else(|| {
+            Error::from_lua_conversion(
                 "string",
                 target,
                 Some("failed to parse string as integer".to_owned()),
-            ))
-        }
+            )
+        }),
         other => Err(Error::from_lua_conversion(other.type_name(), target, None)),
     }
 }
 
+fn value_to_i64(value: &Value, target: &'static str) -> Result<i64> {
+    value_to_integer(value, target, Some, f64_to_i64_exact)
+}
+
 fn value_to_u64(value: &Value, target: &'static str) -> Result<u64> {
-    match value {
-        Value::Integer(i) => u64::try_from(*i).map_err(|_| {
-            Error::from_lua_conversion("integer", target, Some("out of range".to_owned()))
-        }),
-        Value::Number(n) => f64_to_u64_exact(*n).ok_or_else(|| {
-            Error::from_lua_conversion(
-                "number",
-                target,
-                Some("number is not an exact unsigned integer in range".to_owned()),
-            )
-        }),
-        Value::String(s) => {
-            if let Ok(text) = s.to_str() {
-                if let Ok(u) = text.trim().parse::<u64>() {
-                    return Ok(u);
-                }
-            }
-            if let Some(n) = luagee::number::parse(s.as_bytes()) {
-                if let Some(u) = f64_to_u64_exact(n) {
-                    return Ok(u);
-                }
-            }
-            Err(Error::from_lua_conversion(
-                "string",
-                target,
-                Some("failed to parse string as integer".to_owned()),
-            ))
-        }
-        other => Err(Error::from_lua_conversion(other.type_name(), target, None)),
-    }
+    value_to_integer(value, target, |i| u64::try_from(i).ok(), f64_to_u64_exact)
 }
 
 macro_rules! impl_signed_int {
@@ -344,8 +370,7 @@ impl IntoLua for isize {
 
 impl FromLua for i128 {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
-        let i = value_to_i64(&value, "i128")?;
-        Ok(i128::from(i))
+        value_to_integer(&value, "i128", |i| Some(i128::from(i)), f64_to_i128_exact)
     }
 }
 
@@ -354,7 +379,12 @@ impl IntoLua for i128 {
         if let Ok(i) = i64::try_from(self) {
             Ok(Value::Integer(i))
         } else {
-            Ok(Value::Number(self as f64))
+            let number = self as f64;
+            if f64_to_i128_exact(number) == Some(self) {
+                Ok(Value::Number(number))
+            } else {
+                Err(integer_precision_error("i128"))
+            }
         }
     }
 }
@@ -392,20 +422,10 @@ impl FromLua for u64 {
     }
 }
 
-impl IntoLua for u64 {
-    fn into_lua(self, _lua: &Lua) -> Result<Value> {
-        if let Ok(i) = i64::try_from(self) {
-            Ok(Value::Integer(i))
-        } else {
-            Ok(Value::Number(self as f64))
-        }
-    }
-}
-
 impl FromLua for usize {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
-        let u = value_to_u64(&value, "usize")?;
-        usize::try_from(u).map_err(|_| {
+        let integer = value_to_u64(&value, "usize")?;
+        usize::try_from(integer).map_err(|_| {
             Error::from_lua_conversion(
                 value.type_name(),
                 "usize",
@@ -415,32 +435,38 @@ impl FromLua for usize {
     }
 }
 
-impl IntoLua for usize {
-    fn into_lua(self, _lua: &Lua) -> Result<Value> {
-        if let Ok(i) = i64::try_from(self) {
-            Ok(Value::Integer(i))
-        } else {
-            Ok(Value::Number(self as f64))
-        }
-    }
-}
-
 impl FromLua for u128 {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
-        let u = value_to_u64(&value, "u128")?;
-        Ok(u128::from(u))
+        value_to_integer(
+            &value,
+            "u128",
+            |i| u128::try_from(i).ok(),
+            f64_to_u128_exact,
+        )
     }
 }
 
-impl IntoLua for u128 {
-    fn into_lua(self, _lua: &Lua) -> Result<Value> {
-        if let Ok(i) = i64::try_from(self) {
-            Ok(Value::Integer(i))
-        } else {
-            Ok(Value::Number(self as f64))
-        }
-    }
+macro_rules! impl_unsigned_wide_into_lua {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoLua for $ty {
+                fn into_lua(self, _lua: &Lua) -> Result<Value> {
+                    if let Ok(integer) = i64::try_from(self) {
+                        return Ok(Value::Integer(integer));
+                    }
+                    let number = self as f64;
+                    if f64_to_u128_exact(number) == Some(self as u128) {
+                        Ok(Value::Number(number))
+                    } else {
+                        Err(integer_precision_error(stringify!($ty)))
+                    }
+                }
+            }
+        )*
+    };
 }
+
+impl_unsigned_wide_into_lua!(usize, u64, u128);
 
 impl FromLua for f64 {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {

@@ -539,7 +539,8 @@ pub struct Chunk<'a> {
 }
 
 impl Chunk<'_> {
-    /// Sets the chunk name reported in syntax errors and tracebacks.
+    /// Sets the chunk name reported in syntax errors and tracebacks. A leading `@` or `=`
+    /// selects the Lua file-name or literal-name convention.
     #[must_use]
     pub fn set_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
@@ -558,7 +559,20 @@ impl Chunk<'_> {
         let name = self.name.as_deref().unwrap_or("chunk");
         let source = self.source.as_ref();
         let func = self.lua.inner().with_lua(|lua| {
-            let val = lua.load(name, source)?;
+            let val = if name.starts_with(['@', '=']) {
+                let compiled = if lua.in_callback() {
+                    let vm = lua.vm();
+                    // Apply the name's allocation costs under the active callback budget.
+                    vm.new_string(name.as_bytes())
+                        .and_then(|_| vm.load_chunk(name, source))
+                        .map_err(|err| Error::from_lua_error(vm, err))?
+                } else {
+                    lua.with_host_op(|vm| vm.load_chunk(name, source))?
+                };
+                compiled.map_err(Error::syntax)?
+            } else {
+                lua.load(name, source)?
+            };
             let handle = self.lua.inner().pin_value(lua, val)?;
             Ok(Function::from_handle(handle))
         })?;

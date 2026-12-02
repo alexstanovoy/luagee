@@ -127,16 +127,18 @@ impl Error {
         }
     }
 
+    pub(crate) fn syntax(message: String) -> Self {
+        let incomplete_input = message.ends_with("near '<eof>'");
+        Error::SyntaxError {
+            message,
+            incomplete_input,
+        }
+    }
+
     /// Converts a `luagee::Error` into a `luagee_mlua::Error`.
     pub(crate) fn from_luagee(err: luagee::Error) -> Self {
         match err {
-            luagee::Error::Syntax { message, .. } => {
-                let incomplete_input = message.ends_with("near '<eof>'");
-                Error::SyntaxError {
-                    message,
-                    incomplete_input,
-                }
-            }
+            luagee::Error::Syntax { message, .. } => Self::syntax(message),
             luagee::Error::Runtime { message, traceback } => {
                 if traceback.is_empty() {
                     Error::RuntimeError(message)

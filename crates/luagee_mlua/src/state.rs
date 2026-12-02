@@ -22,6 +22,7 @@ use crate::Result;
 use crate::Table;
 use crate::Thread;
 use crate::Value;
+use crate::conversion::exact_integer_number;
 use crate::data::DataSlot;
 use crate::sync::Condvar;
 use crate::sync::ThreadId;
@@ -451,7 +452,7 @@ impl LuaInner {
         match value {
             Value::Nil => Ok(luagee::Value::Nil),
             Value::Boolean(b) => Ok(luagee::Value::Boolean(*b)),
-            Value::Integer(i) => Ok(luagee::Value::Number(*i as f64)),
+            Value::Integer(i) => exact_integer_number(*i).map(luagee::Value::Number),
             Value::Number(n) => Ok(luagee::Value::Number(*n)),
             Value::String(s) => check_owner(s.handle()),
             Value::Table(t) => check_owner(t.handle()),
