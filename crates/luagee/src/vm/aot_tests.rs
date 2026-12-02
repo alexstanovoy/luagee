@@ -84,6 +84,27 @@ fn shared_template_links_constants_and_caches_in_each_vm() {
     assert_ne!(right.caches[0].load(Ordering::Relaxed), u32::MAX);
 }
 
+#[test]
+fn linked_literals_respect_the_receiving_vms_string_limit() {
+    let mut compiler = Lua::new(Limits::DEFAULT, KEYS).unwrap();
+    let template = compile_template(
+        &mut compiler,
+        b"return function() return 'a string longer than sixteen bytes' end",
+        "shared",
+    );
+    let mut receiver = Lua::new(
+        Limits::DEFAULT.with_string_length(Limits::MIN_STRING_LENGTH),
+        KEYS,
+    )
+    .unwrap();
+    let vm = receiver.vm();
+    let source = vm.heap.intern(b"@shared").unwrap();
+    let Err(LuaError::Runtime(thrown)) = vm.instantiate_template(template, source) else {
+        panic!("linking must refuse the oversized literal in the nested function");
+    };
+    assert_eq!(vm.bytes(thrown.value), Some(&b"string length overflow"[..]));
+}
+
 static ENTERED: AtomicUsize = AtomicUsize::new(0);
 
 fn compile_prefix(vm: &mut Vm, mut pc: usize) -> Result<AotStep, LuaError> {

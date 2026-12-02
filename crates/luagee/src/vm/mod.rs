@@ -1201,6 +1201,9 @@ impl Vm {
     ) -> Result<SlotVal, LuaError> {
         use crate::heap::Function;
 
+        if template.max_literal_bytes > self.limits.string_length {
+            return Err(self.string_overflow());
+        }
         let bytes = template.tree_bytes;
         self.heap.charge(bytes)?;
         let result = ProtoInstance::link(template, &mut self.heap, source).and_then(|proto| {

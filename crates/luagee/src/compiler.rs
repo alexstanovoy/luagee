@@ -147,7 +147,7 @@ struct FunctionState {
     code: Vec<Op>,
     lines: Vec<u32>,
     constants: Vec<SlotVal>,
-    cache_count: usize,
+    cache_count: u32,
     numbers: BTreeMap<u64, u32>,
     strings: BTreeMap<LocalHandle, u32>,
     nil: Option<u32>,
@@ -610,27 +610,27 @@ impl Compiler<'_> {
             end_line,
             bytes: 0,
             tree_bytes: 0,
+            max_literal_bytes: 0,
             aot: None,
         };
-        let literal_bytes = f
-            .constants
-            .iter()
-            .map(|value| match *value {
-                SlotVal::String(s) => self.heap.string(s).len(),
-                _ => 0,
-            })
-            .sum();
+        let mut literal_bytes = 0;
+        for &constant in &f.constants {
+            if let SlotVal::String(string) = constant {
+                let bytes = self.heap.string(string).len();
+                literal_bytes += bytes;
+                proto.max_literal_bytes = proto.max_literal_bytes.max(bytes);
+            }
+        }
         proto.bytes = proto.storage_bytes(f.constants.len(), literal_bytes);
         self.heap
             .charge(proto.bytes)
             .map_err(ParseError::from_limit)?;
         self.charged_protos += proto.bytes;
-        proto.tree_bytes = proto.bytes
-            + proto
-                .children
-                .iter()
-                .map(|child| child.tree_bytes)
-                .sum::<usize>();
+        proto.tree_bytes = proto.bytes;
+        for child in &proto.children {
+            proto.tree_bytes += child.tree_bytes;
+            proto.max_literal_bytes = proto.max_literal_bytes.max(child.max_literal_bytes);
+        }
         proto.raw_constants = f
             .constants
             .into_iter()

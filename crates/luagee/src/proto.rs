@@ -310,9 +310,10 @@ pub(crate) struct ProtoTemplate {
     pub(crate) chunk: Arc<str>,
     pub(crate) start_line: u32,
     pub(crate) end_line: u32,
-    pub(crate) cache_count: usize,
+    pub(crate) cache_count: u32,
     pub(crate) bytes: usize,
     pub(crate) tree_bytes: usize,
+    pub(crate) max_literal_bytes: usize,
     pub(crate) aot: Option<AotEntry>,
 }
 
@@ -358,7 +359,7 @@ impl ProtoTemplate {
         PROTO_OVERHEAD
             + self.code.len() * OP_BYTES
             + self.lines.len() * 4
-            + self.cache_count * 4
+            + self.cache_count as usize * 4
             + constants * (RAW_CONSTANT_BYTES + SLOT_BYTES)
             + literal_bytes
             + self.children.len() * 2 * LOCAL_HANDLE_BYTES
