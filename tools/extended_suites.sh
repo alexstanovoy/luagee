@@ -2,7 +2,8 @@
 # Extended external test suites (kept outside the offline `cargo test` merge gate because they download
 # large or non-MIT external corpora into gitignored `temp/suites/`).
 #
-#   tools/extended_suites.sh            run all extended suites (factorio, faf, kividb)
+#   tools/extended_suites.sh            run all 7 extended suites (factorio, faf, kividb, openra, aergo, luanti, recoil)
+#   tools/extended_suites.sh all        same as above
 #   tools/extended_suites.sh factorio   run the Factorio data-stage suite (131K+ LOC) and verify 4 hard invariants:
 #                                         1. Hash-key independence (Keys::hash A vs B -> bit-identical pairs() SHA-256 & fuel)
 #                                         2. Cross-platform WASM determinism (native x86-64 vs wasm32-wasip1 under wasmtime)
@@ -10,6 +11,11 @@
 #                                         4. Reference Lua equivalence (sorted data.raw SHA-256 & counts vs LuaJIT -joff)
 #   tools/extended_suites.sh faf        run the SupCom FAF core Lua suite (FAForever/fa) and verify 4 hard invariants + golden SHA-256 pins
 #   tools/extended_suites.sh kividb     run the kividb Lua scripting & parallel-scripts suite over luagee_mlua + Send + golden SHA-256 pins
+#   tools/extended_suites.sh capi       run all 4 C-API external suites (openra, aergo, luanti, recoil)
+#   tools/extended_suites.sh openra     run OpenRA campaign/mission C-API suite (GPL-3.0 fetched, pinned SHA-256)
+#   tools/extended_suites.sh aergo      run Aergo smart-contract C-API suite (MIT fetched, utf8 + fuel + __gc)
+#   tools/extended_suites.sh luanti     run Luanti builtin/common busted C-API suite (LGPL-2.1 fetched, 137 specs)
+#   tools/extended_suites.sh recoil     run RecoilEngine (SpringRTS) C-API suite (GPL-2.0 fetched, newproxy+__gc)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here"
@@ -18,7 +24,7 @@ CLEANUP_FILES=()
 cleanup_tmp() {
     local f
     for f in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
-        [ -n "$f" ] && rm -f -- "$f"
+        [ -n "$f" ] && rm -rf -- "$f"
     done
 }
 trap cleanup_tmp EXIT
@@ -26,6 +32,224 @@ trap cleanup_tmp EXIT
 extract_field() { # line key
     local line=$1 key=$2
     printf '%s\n' "$line" | tr ' ' '\n' | sed -n "s/^${key}=//p" | head -n 1
+}
+
+assert_eq() { # label actual expected
+    if [ "$2" != "$3" ]; then
+        echo "FAIL: $1 mismatch: got '$2', expected '$3'" >&2
+        exit 1
+    fi
+}
+
+capi_built=0
+capi_libdir=
+ref_built=0
+ref_luajit_dir=
+ref_lua51_dir=
+
+ensure_capi_built() {
+    if [ "$capi_built" = 1 ]; then
+        return 0
+    fi
+    echo "== build luagee_capi (release cdylib + staticlib)"
+    cargo build --locked --release -p luagee_capi
+    local target_dir=${CARGO_TARGET_DIR:-$here/target}
+    capi_libdir="$target_dir/release"
+    [ -f "$capi_libdir/libluagee_capi.so" ] || { echo "missing $capi_libdir/libluagee_capi.so" >&2; exit 1; }
+    [ -f "$capi_libdir/libluagee_capi.a" ]  || { echo "missing $capi_libdir/libluagee_capi.a" >&2; exit 1; }
+    capi_built=1
+}
+
+ensure_ref_built() {
+    if [ "$ref_built" = 1 ]; then
+        return 0
+    fi
+    echo "== build reference interpreters (LuaJIT 2.1 + PUC Lua 5.1.5)"
+    tools/ref/build.sh >/dev/null
+    ref_luajit_dir="$here/temp/ref/luajit/src"
+    ref_lua51_dir="$here/temp/ref/lua-5.1.5/src"
+    [ -f "$ref_luajit_dir/libluajit.a" ] || { echo "missing $ref_luajit_dir/libluajit.a" >&2; exit 1; }
+    [ -f "$ref_lua51_dir/liblua.a" ]     || { echo "missing $ref_lua51_dir/liblua.a" >&2; exit 1; }
+    ref_built=1
+}
+
+# Compile & run a C11 C-API harness under GCC (.so + .a), Clang (.so + .a), ref LuaJIT (-joff),
+# and optionally ref PUC Lua 5.1.5, verifying pinned golden SHA-256, exact fuel, and __gc counts.
+run_capi_suite_generic() {
+    local suite_name=$1
+    local banner=$2
+    local fetch_script=$3
+    local harness_src=$4
+    local check_lua51=$5      # 1 or 0
+    local sha_key=$6          # e.g. sha256 or common_sha256
+    local full_sha_key=$7     # e.g. "" or full_sha256
+    local fuel_key=$8         # e.g. fuel or full_fuel
+    local pin_sha=$9
+    local pin_full_sha=${10}
+    local pin_fuel=${11}
+    local pin_gc=${12}
+
+    ensure_capi_built
+    ensure_ref_built
+
+    echo "== [$suite_name] fetch pinned upstream Lua corpus (SHA-256 verified)"
+    local fetched_dir
+    fetched_dir=$("$fetch_script")
+    local suite_dir="temp/suites/$suite_name"
+    assert_eq "$suite_name fetched path" "$fetched_dir" "$here/$suite_dir"
+
+    local tmpdir
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/luagee-suite-${suite_name}.XXXXXX")
+    CLEANUP_FILES+=("$tmpdir")
+
+    local inc="$here/crates/luagee_capi/include"
+    local suites_inc="$here/tools/suites"
+
+    for compiler in gcc clang; do
+        command -v "$compiler" >/dev/null 2>&1 || {
+            echo "FAIL: required C compiler '$compiler' not found in PATH" >&2
+            exit 1
+        }
+        for link_kind in so a; do
+            local bin="$tmpdir/${suite_name}_${compiler}_${link_kind}"
+            if [ "$link_kind" = "so" ]; then
+                "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_LUAGEE=1 \
+                    -I"$inc" -I"$suites_inc" "$harness_src" \
+                    -L"$capi_libdir" -Wl,-rpath,"$capi_libdir" -lluagee_capi -lm \
+                    -o "$bin"
+            else
+                "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_LUAGEE=1 \
+                    -I"$inc" -I"$suites_inc" "$harness_src" \
+                    "$capi_libdir/libluagee_capi.a" -lpthread -ldl -lm \
+                    -o "$bin"
+            fi
+            echo "== [$suite_name] run luagee_capi ($compiler .$link_kind)"
+            local out
+            out=$("$bin" "$suite_dir")
+            printf '%s\n' "$out"
+
+            local line_a line_b line_gc
+            line_a=$(printf '%s\n' "$out" | grep '^seed-A:')
+            line_b=$(printf '%s\n' "$out" | grep '^seed-B:')
+            line_gc=$(printf '%s\n' "$out" | grep '^gc-stress:')
+
+            local sha_a sha_b sha_gc fuel_a fuel_b gc_a gc_b gc_gc
+            sha_a=$(extract_field "$line_a" "$sha_key")
+            sha_b=$(extract_field "$line_b" "$sha_key")
+            sha_gc=$(extract_field "$line_gc" "$sha_key")
+            fuel_a=$(extract_field "$line_a" "$fuel_key")
+            fuel_b=$(extract_field "$line_b" "$fuel_key")
+            gc_a=$(extract_field "$line_a" udata_gc)
+            gc_b=$(extract_field "$line_b" udata_gc)
+            gc_gc=$(extract_field "$line_gc" udata_gc)
+
+            assert_eq "$suite_name/$compiler.$link_kind seed-A $sha_key" "$sha_a" "$pin_sha"
+            assert_eq "$suite_name/$compiler.$link_kind seed-B $sha_key" "$sha_b" "$pin_sha"
+            assert_eq "$suite_name/$compiler.$link_kind gc-stress $sha_key" "$sha_gc" "$pin_sha"
+            assert_eq "$suite_name/$compiler.$link_kind seed-A $fuel_key" "$fuel_a" "$pin_fuel"
+            assert_eq "$suite_name/$compiler.$link_kind seed-B $fuel_key" "$fuel_b" "$pin_fuel"
+            assert_eq "$suite_name/$compiler.$link_kind seed-A udata_gc" "$gc_a" "$pin_gc"
+            assert_eq "$suite_name/$compiler.$link_kind seed-B udata_gc" "$gc_b" "$pin_gc"
+            assert_eq "$suite_name/$compiler.$link_kind gc-stress udata_gc" "$gc_gc" "$pin_gc"
+
+            if [ -n "$full_sha_key" ]; then
+                local f_a f_b f_gc
+                f_a=$(extract_field "$line_a" "$full_sha_key")
+                f_b=$(extract_field "$line_b" "$full_sha_key")
+                f_gc=$(extract_field "$line_gc" "$full_sha_key")
+                assert_eq "$suite_name/$compiler.$link_kind seed-A $full_sha_key" "$f_a" "$pin_full_sha"
+                assert_eq "$suite_name/$compiler.$link_kind seed-B $full_sha_key" "$f_b" "$pin_full_sha"
+                assert_eq "$suite_name/$compiler.$link_kind gc-stress $full_sha_key" "$f_gc" "$pin_full_sha"
+            fi
+        done
+    done
+
+    # Cross-check against reference LuaJIT 2.1 (-joff) linked to the exact same C harness!
+    local ref_lj_bin="$tmpdir/${suite_name}_ref_luajit"
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_REF_LUAJIT=1 \
+        -I"$ref_luajit_dir" -I"$suites_inc" "$harness_src" \
+        "$ref_luajit_dir/libluajit.a" -ldl -lm \
+        -o "$ref_lj_bin"
+    echo "== [$suite_name] run reference LuaJIT 2.1 (-joff)"
+    local ref_lj_out ref_lj_sha
+    ref_lj_out=$("$ref_lj_bin" "$suite_dir")
+    printf '%s\n' "$ref_lj_out"
+    ref_lj_sha=$(extract_field "$ref_lj_out" "$sha_key")
+    assert_eq "$suite_name/ref-luajit-joff $sha_key" "$ref_lj_sha" "$pin_sha"
+
+    # Cross-check against reference PUC Lua 5.1.5 when suite does not require LuaJIT bit lib
+    if [ "$check_lua51" = "1" ]; then
+        local ref_51_bin="$tmpdir/${suite_name}_ref_lua51"
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_REF_LUA51=1 \
+            -I"$ref_lua51_dir" -I"$suites_inc" "$harness_src" \
+            "$ref_lua51_dir/liblua.a" -ldl -lm \
+            -o "$ref_51_bin"
+        echo "== [$suite_name] run reference PUC Lua 5.1.5"
+        local ref_51_out ref_51_sha
+        ref_51_out=$("$ref_51_bin" "$suite_dir")
+        printf '%s\n' "$ref_51_out"
+        ref_51_sha=$(extract_field "$ref_51_out" "$sha_key")
+        assert_eq "$suite_name/ref-lua51 $sha_key" "$ref_51_sha" "$pin_sha"
+    fi
+
+    rm -rf -- "$tmpdir"
+    echo "$banner (sha256=$pin_sha fuel=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+}
+
+run_openra() {
+    run_capi_suite_generic \
+        openra \
+        OPENRA-SUITE-OK \
+        tools/suites/fetch_openra.sh \
+        tools/suites/openra_capi_harness.c \
+        1 \
+        sha256 "" fuel \
+        2e922667f3b548b5e0202806cce437cdac5ee2dcdc62f1e242a32ecf82908082 \
+        "" \
+        470247 \
+        597
+}
+
+run_aergo() {
+    run_capi_suite_generic \
+        aergo \
+        AERGO-SUITE-OK \
+        tools/suites/fetch_aergo.sh \
+        tools/suites/aergo_capi_harness.c \
+        0 \
+        common_sha256 full_sha256 full_fuel \
+        14cd0766e97ce337758c6b8293729a4823f656cd2e0ae2821a8606108bd041b0 \
+        744e30d6143a9b5d0dd8dc58dab2afef0c94b540af69a039890fc14b04f874be \
+        22824629 \
+        45
+}
+
+run_luanti() {
+    run_capi_suite_generic \
+        luanti \
+        LUANTI-SUITE-OK \
+        tools/suites/fetch_luanti.sh \
+        tools/suites/luanti_capi_harness.c \
+        1 \
+        sha256 "" fuel \
+        eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9 \
+        "" \
+        47163161 \
+        25
+}
+
+run_recoil() {
+    run_capi_suite_generic \
+        recoil \
+        RECOIL-SUITE-OK \
+        tools/suites/fetch_recoil.sh \
+        tools/suites/recoil_capi_harness.c \
+        1 \
+        sha256 "" fuel \
+        e387d153391c779833d3f364c6875daf1cd81e4f252d82cf771e08b7ac2012ee \
+        "" \
+        2005405 \
+        40
 }
 
 run_factorio() {
@@ -297,6 +521,10 @@ all)
     run_factorio
     run_faf
     run_kividb
+    run_openra
+    run_aergo
+    run_luanti
+    run_recoil
     ;;
 factorio)
     run_factorio
@@ -307,8 +535,26 @@ faf)
 kividb)
     run_kividb
     ;;
+capi)
+    run_openra
+    run_aergo
+    run_luanti
+    run_recoil
+    ;;
+openra)
+    run_openra
+    ;;
+aergo)
+    run_aergo
+    ;;
+luanti)
+    run_luanti
+    ;;
+recoil)
+    run_recoil
+    ;;
 *)
-    sed -n '2,14p' "$0"
+    sed -n '2,18p' "$0"
     exit 2
     ;;
 esac
