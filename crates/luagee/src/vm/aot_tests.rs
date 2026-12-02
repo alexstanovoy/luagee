@@ -105,6 +105,25 @@ fn linked_literals_respect_the_receiving_vms_string_limit() {
     assert_eq!(vm.bytes(thrown.value), Some(&b"string length overflow"[..]));
 }
 
+#[test]
+fn failed_template_reservation_keeps_the_existing_memory_charge() {
+    let mut compiler = Lua::new(Limits::DEFAULT, KEYS).unwrap();
+    let template = compile_template(&mut compiler, b"return 42", "shared");
+    let mut receiver = Lua::new(Limits::DEFAULT.with_memory(usize::MAX), KEYS).unwrap();
+    let vm = receiver.vm();
+    let source = vm.heap.intern(b"@shared").unwrap();
+    vm.userdata((), None, 0).unwrap();
+    let amount = usize::MAX - vm.memory() - crate::heap::USERDATA_SIZE - 64;
+    vm.userdata((), None, amount).unwrap();
+    let before = vm.memory();
+    assert_eq!(before, usize::MAX - 64);
+    assert!(matches!(
+        vm.instantiate_template(template, source),
+        Err(LuaError::Limit(Limit::Memory))
+    ));
+    assert_eq!(vm.memory(), before);
+}
+
 static ENTERED: AtomicUsize = AtomicUsize::new(0);
 
 fn compile_prefix(vm: &mut Vm, mut pc: usize) -> Result<AotStep, LuaError> {

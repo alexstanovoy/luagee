@@ -1449,7 +1449,10 @@ impl Heap {
     /// Counts `bytes` more, failing when that crosses the ceiling.
     #[inline]
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), LuaError> {
-        let total = self.memory.saturating_add(bytes);
+        let total = self
+            .memory
+            .checked_add(bytes)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         if total > self.ceiling() {
             return Err(LuaError::Limit(crate::Limit::Memory));
         }
