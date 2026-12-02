@@ -18,6 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -883,6 +884,15 @@ fn the_valkey_scripting_tests_pass() {
 
 /// Valkey's `tests/unit/scripting.tcl` run through a pure-Rust deterministic mock host on `luagee`.
 pub fn valkey_scripting() {
+    run_valkey(false);
+}
+
+#[cfg(not(test))]
+pub fn valkey_benchmark() {
+    run_valkey(true);
+}
+
+fn run_valkey(benchmark: bool) {
     let skips = Skips::of(VALKEY);
     let mut tally = Tally::default();
     let source = std::fs::read_to_string(suites().join(VALKEY).join("scripting.tcl"))
@@ -895,6 +905,7 @@ pub fn valkey_scripting() {
         passed_names: BTreeSet<String>,
         failed_names: BTreeSet<String>,
         total_passed_runs: usize,
+        transcript: Option<Vec<u8>>,
     }
 
     impl valkey::tcl::TestObserver for Observer<'_> {
@@ -915,9 +926,21 @@ pub fn valkey_scripting() {
             }
         }
 
-        fn record_pass(&mut self, name: &str, _mode: &str) {
+        fn record_pass(&mut self, name: &str, mode: &str, result: &str) {
             self.total_passed_runs += 1;
             self.passed_names.insert(name.to_owned());
+            if let Some(out) = &mut self.transcript {
+                writeln!(out, "case {name:?} {mode:?} {result:?}").expect("write transcript");
+            }
+        }
+
+        fn record_reply(&mut self, reply: &valkey::resp::RespValue) {
+            if let Some(out) = &mut self.transcript {
+                for line in valkey::resp::to_raw_lines(reply, 3) {
+                    out.extend_from_slice(&line);
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
         }
 
         fn record_fail(&mut self, name: &str, mode: &str, error: &str) {
@@ -935,7 +958,9 @@ pub fn valkey_scripting() {
     }
 
     let began = Instant::now();
-    valkey::verify_host_contracts();
+    if !benchmark {
+        valkey::verify_host_contracts();
+    }
     let mut observer = Observer {
         skips: &skips,
         tally: &mut tally,
@@ -943,23 +968,37 @@ pub fn valkey_scripting() {
         passed_names: BTreeSet::new(),
         failed_names: BTreeSet::new(),
         total_passed_runs: 0,
+        transcript: benchmark.then(Vec::new),
     };
-    if let Err(err) = valkey::tcl::run_scripting_tcl(&source, &mut observer) {
-        observer
-            .tally
-            .problems
-            .push(format!("{VALKEY}/scripting.tcl: TCL runner error: {err}"));
-    }
+    let fuel = match valkey::tcl::run_scripting_tcl(&source, &mut observer) {
+        Ok(fuel) => fuel,
+        Err(err) => {
+            observer
+                .tally
+                .problems
+                .push(format!("{VALKEY}/scripting.tcl: TCL runner error: {err}"));
+            0
+        }
+    };
     let elapsed = began.elapsed();
     let unique_passed = observer
         .passed_names
         .difference(&observer.failed_names)
         .count();
     let total_runs = observer.total_passed_runs;
+    let transcript = observer.transcript;
     tally.passed = unique_passed;
-    println!(
-        "  {VALKEY}/scripting.tcl: {unique_passed} unique cases ({total_runs} mode runs) passed ({:.2} s)",
-        elapsed.as_secs_f32()
-    );
+    if let Some(transcript) = transcript {
+        println!("{unique_passed} cases, {total_runs} runs");
+        std::io::stdout()
+            .write_all(&transcript)
+            .expect("write Valkey transcript");
+        eprintln!("fuel={fuel}");
+    } else {
+        println!(
+            "  {VALKEY}/scripting.tcl: {unique_passed} unique cases ({total_runs} mode runs) passed ({:.2} s)",
+            elapsed.as_secs_f32()
+        );
+    }
     tally.report(VALKEY, "cases", &skips);
 }

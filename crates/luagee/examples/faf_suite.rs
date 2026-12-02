@@ -28,7 +28,7 @@
 //!   4. Reference LuaJIT `-joff` equivalence (`sorted_sha256` matches `tools/suites/faf_ref.lua`)
 //!
 //! Usage:
-//!   faf_suite [--hash-key H0,H1] [--gc-stress off|incremental|full] [--verify-all] <faf-dir>
+//!   faf_suite [--hash-key H0,H1] [--gc-stress off|incremental|full] [--verify-all | --bench] <faf-dir>
 
 #![forbid(unsafe_code)]
 
@@ -1224,6 +1224,7 @@ fn main() -> ExitCode {
     let mut hash_key = DEFAULT_HASH_A;
     let mut gc_stress = GcStress::Off;
     let mut verify_all = false;
+    let mut benchmark = false;
     let mut positional = Vec::new();
 
     let mut i = 0;
@@ -1258,6 +1259,7 @@ fn main() -> ExitCode {
                 }
             }
             "--verify-all" => verify_all = true,
+            "--bench" => benchmark = true,
             arg if arg.starts_with("--") => {
                 eprintln!("faf_suite: unknown option {arg}");
                 return ExitCode::FAILURE;
@@ -1267,9 +1269,9 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if positional.len() != 1 {
+    if positional.len() != 1 || (verify_all && benchmark) {
         eprintln!(
-            "usage: faf_suite [--hash-key H0,H1] [--gc-stress off|incremental|full] [--verify-all] <faf-dir>"
+            "usage: faf_suite [--hash-key H0,H1] [--gc-stress off|incremental|full] [--verify-all | --bench] <faf-dir>"
         );
         return ExitCode::FAILURE;
     }
@@ -1284,7 +1286,7 @@ fn main() -> ExitCode {
                     "native"
                 };
                 print_summary(tag, &summary);
-                if let Err(e) = check_golden(&summary, gc_stress == GcStress::Off) {
+                if let Err(e) = check_golden(&summary, !benchmark && gc_stress == GcStress::Off) {
                     eprintln!("faf_suite: {e}");
                     return ExitCode::FAILURE;
                 }

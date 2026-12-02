@@ -185,6 +185,7 @@ struct RegisteredFn {
 /// The Valkey scripting engine wrapping a `luagee::Lua` VM and shared `KvState`.
 pub struct ValkeyEngine {
     pub lua: Lua,
+    pub call_fuel: u64,
     pub kv: Arc<Mutex<KvState>>,
     real_g: TableId,
     proxy_g: TableId,
@@ -215,7 +216,8 @@ impl ValkeyEngine {
     /// Rebuilds the underlying `luagee::Lua` VM (used by `SCRIPT FLUSH` and `CONFIG SET lua-enable-insecure-api`).
     pub fn reset_vm(&mut self) -> Result<(), Error> {
         let kv = Arc::clone(&self.kv);
-        let rebuilt = Self::build(kv, self.limits, self.keys)?;
+        let mut rebuilt = Self::build(kv, self.limits, self.keys)?;
+        rebuilt.call_fuel = self.call_fuel;
         *self = rebuilt;
         Ok(())
     }
@@ -300,6 +302,7 @@ impl ValkeyEngine {
 
         Ok(Self {
             lua,
+            call_fuel: 0,
             kv,
             real_g,
             proxy_g,
@@ -566,7 +569,9 @@ impl ValkeyEngine {
                 self.lua.set_env(chunk, self.proxy_g)?;
                 *self.pending_regs.lock().unwrap() = Some(Vec::new());
                 self.lua.begin_tick();
+                let before = self.lua.tick_fuel_left();
                 let load_res = self.lua.call(chunk, &[]);
+                self.call_fuel += before - self.lua.tick_fuel_left();
                 let regs = self.pending_regs.lock().unwrap().take().unwrap_or_default();
                 if let Err(err) = load_res {
                     for r in regs {
@@ -718,7 +723,9 @@ impl ValkeyEngine {
         call_args.extend_from_slice(extra_args);
 
         self.lua.begin_tick();
+        let before = self.lua.tick_fuel_left();
         let call_res = self.lua.call(self.runner, &call_args);
+        self.call_fuel += before - self.lua.tick_fuel_left();
 
         let counted_inner = {
             let mut kv = self.kv.lock().unwrap();

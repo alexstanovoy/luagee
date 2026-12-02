@@ -60,9 +60,13 @@ fn main() {
             .map(|n| n.to_string_lossy())
             .unwrap_or_default()
     );
+    let before = lua.tick_fuel_left();
     if let Err(error) = lua.exec(&chunk, &source) {
         std::io::stdout().flush().expect("flush stdout");
         eprintln!("lua: {error}");
         std::process::exit(1);
+    }
+    if std::env::var_os("LUAGEE_BENCH_STATS").is_some() {
+        eprintln!("fuel={}", before - lua.tick_fuel_left());
     }
 }

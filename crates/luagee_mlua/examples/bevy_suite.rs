@@ -7,5 +7,9 @@
 mod bevy_mod_scripting;
 
 fn main() {
-    bevy_mod_scripting::contracts();
+    if std::env::args().nth(1).as_deref() == Some("--bench") {
+        bevy_mod_scripting::benchmark();
+    } else {
+        bevy_mod_scripting::contracts();
+    }
 }

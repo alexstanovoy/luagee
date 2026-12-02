@@ -21,7 +21,8 @@ pub enum TestAction {
 /// Callback interface connecting the TCL runner to `tests/suites.rs`'s `Skips` and `Tally`.
 pub trait TestObserver {
     fn decide(&mut self, name: &str) -> TestAction;
-    fn record_pass(&mut self, name: &str, mode: &str);
+    fn record_pass(&mut self, name: &str, mode: &str, result: &str);
+    fn record_reply(&mut self, _reply: &RespValue) {}
     fn record_fail(&mut self, name: &str, mode: &str, error: &str);
     fn record_skip_pass(&mut self, name: &str, line: usize, mode: &str);
 }
@@ -52,17 +53,19 @@ impl ServerSlot {
 }
 
 /// Runs Valkey's `scripting.tcl` verbatim against fresh in-memory `ValkeyEngine` instances.
-pub fn run_scripting_tcl(source: &str, observer: &mut dyn TestObserver) -> Result<(), String> {
+pub fn run_scripting_tcl(source: &str, observer: &mut dyn TestObserver) -> Result<u64, String> {
     let mut runner = TclRunner {
         vars: BTreeMap::new(),
         servers: Vec::new(),
         observer,
+        call_fuel: 0,
+        record_replies: false,
     };
     runner.vars.insert("log_req_res".to_owned(), "0".to_owned());
     runner.vars.insert("denytags".to_owned(), String::new());
     runner.vars.insert("force_resp3".to_owned(), "0".to_owned());
     match runner.eval_script(source) {
-        EvalFlow::Ok(_) | EvalFlow::Return(_) => Ok(()),
+        EvalFlow::Ok(_) | EvalFlow::Return(_) => Ok(runner.call_fuel),
         EvalFlow::Err(e) => Err(e),
         EvalFlow::Break => Err("unexpected break at top level".to_owned()),
         EvalFlow::Continue => Err("unexpected continue at top level".to_owned()),
@@ -73,6 +76,8 @@ struct TclRunner<'a> {
     vars: BTreeMap<String, String>,
     servers: Vec<ServerSlot>,
     observer: &'a mut dyn TestObserver,
+    call_fuel: u64,
+    record_replies: bool,
 }
 
 impl TclRunner<'_> {
@@ -628,7 +633,11 @@ impl TclRunner<'_> {
             return EvalFlow::Ok(String::new());
         }
         let mode = self.mode_label();
-        let outcome = match self.eval_script(body) {
+        let previous =
+            std::mem::replace(&mut self.record_replies, matches!(action, TestAction::Run));
+        let flow = self.eval_script(body);
+        self.record_replies = previous;
+        let outcome = match flow {
             EvalFlow::Ok(actual) | EvalFlow::Return(actual) => {
                 if let Some(exp) = expected {
                     let matched = actual == *exp
@@ -637,12 +646,12 @@ impl TclRunner<'_> {
                             &tcl_string_to_bytes(&actual),
                         );
                     if matched {
-                        Ok(())
+                        Ok(actual)
                     } else {
                         Err(format!("expected {exp:?}, got {actual:?}"))
                     }
                 } else {
-                    Ok(())
+                    Ok(actual)
                 }
             }
             EvalFlow::Err(e) => Err(e),
@@ -660,9 +669,9 @@ impl TclRunner<'_> {
         }
 
         match (action, outcome) {
-            (TestAction::Run, Ok(())) => self.observer.record_pass(name, &mode),
+            (TestAction::Run, Ok(result)) => self.observer.record_pass(name, &mode, &result),
             (TestAction::Run, Err(err)) => self.observer.record_fail(name, &mode, &err),
-            (TestAction::Skip(line), Ok(())) => self.observer.record_skip_pass(name, line, &mode),
+            (TestAction::Skip(line), Ok(_)) => self.observer.record_skip_pass(name, line, &mode),
             (TestAction::Skip(_), Err(_)) => {}
             (TestAction::Omit, _) => unreachable!(),
         }
@@ -723,10 +732,15 @@ impl TclRunner<'_> {
 
     fn run_server_cmd(&mut self, offset: isize, raw_args: &[Vec<u8>]) -> Result<String, String> {
         let srv = self.server_mut(offset)?;
-        let reply = srv
-            .engine
-            .execute(raw_args)
-            .map_err(|e| format!("ERR {e}"))?;
+        let before = srv.engine.call_fuel;
+        let reply = srv.engine.execute(raw_args);
+        let spent = srv.engine.call_fuel - before;
+        self.call_fuel += spent;
+        let reply = reply.map_err(|e| format!("ERR {e}"))?;
+        if self.record_replies {
+            self.observer.record_reply(&reply);
+        }
+        let srv = self.server_mut(offset)?;
         let (readraw, client_resp) = {
             let kv = srv.engine.kv.lock().unwrap();
             (kv.readraw, kv.client_resp)

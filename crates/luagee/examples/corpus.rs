@@ -33,6 +33,10 @@ fn main() -> ExitCode {
         suites::valkey_scripting();
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("valkey-bench") {
+        suites::valkey_benchmark();
+        return ExitCode::SUCCESS;
+    }
     if std::env::args().nth(1).as_deref() == Some("host-api") {
         host_api::contracts();
         host_api_safety::contracts();

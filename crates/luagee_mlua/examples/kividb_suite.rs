@@ -22,7 +22,7 @@
 //!   - Native x86-64 vs `wasm32-wasip1` (single-threaded WASI under `wasmtime`) -> bit-identical SHA-256 & fuel
 //!
 //! Usage:
-//!   kividb_suite [--verify-all] <kividb-dir>
+//!   kividb_suite [--verify-all | --bench] <kividb-dir>
 
 #![forbid(unsafe_code)]
 #![allow(clippy::float_arithmetic)]
@@ -2428,11 +2428,18 @@ fn find_lit<'a>(parsed: &'a ParsedKividb, fn_name: &str, needle: &str) -> Result
         .ok_or_else(|| format!("missing script containing {needle:?} in {fn_name}"))
 }
 
+#[derive(Clone, Copy)]
+enum ShardExecution {
+    Local,
+    Send,
+    Parallel,
+}
+
 fn run_suite(
     parsed: &ParsedKividb,
     hash: [u64; 2],
     gc_stress: GcStress,
-    multithreaded: bool,
+    execution: ShardExecution,
 ) -> Result<SuiteSummary, String> {
     let began = Instant::now();
     let mut hasher = Sha256::new();
@@ -2667,7 +2674,7 @@ fn run_suite(
     // ---------------------------------------------------------------------------------------------
     // Part 3: Real `parallel_scripts.rs` Lua scripts executed across 4 hash-tag shards via `Send`!
     //         Migrates live `luagee_mlua::Lua` instances + `RegistryKey` caches + `ShardHandle`
-    //         `UserData` across OS threads when `multithreaded == true` (single-threaded on WASI).
+    //         `UserData` across OS threads in the threaded modes (single-threaded on WASI).
     // ---------------------------------------------------------------------------------------------
     let parallel_names = [
         "SETS_A_KEY",
@@ -2787,25 +2794,34 @@ fn run_suite(
         Ok((shard_id, out, h.fuel_spent))
     };
 
-    let mut shard_outputs: Vec<(usize, Vec<u8>, u64)> =
-        if multithreaded && !cfg!(target_arch = "wasm32") {
-            // Migrate each live `KiviHost` (`luagee_mlua::Lua` + `RegistryKey` + `UserData`) onto its own OS thread!
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = shards
-                    .into_iter()
-                    .map(|shard| scope.spawn(move || run_shard(shard)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|jh| jh.join().expect("shard worker thread did not panic"))
-                    .collect::<Result<Vec<_>, String>>()
-            })?
-        } else {
-            shards
+    let mut shard_outputs: Vec<(usize, Vec<u8>, u64)> = match execution {
+        ShardExecution::Send if !cfg!(target_arch = "wasm32") => std::thread::scope(|scope| {
+            // Migrate the live hosts and their pinned handles with one active worker.
+            scope
+                .spawn(move || {
+                    shards
+                        .into_iter()
+                        .map(run_shard)
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .join()
+                .expect("shard worker thread did not panic")
+        })?,
+        ShardExecution::Parallel if !cfg!(target_arch = "wasm32") => std::thread::scope(|scope| {
+            let handles: Vec<_> = shards
                 .into_iter()
-                .map(run_shard)
-                .collect::<Result<Vec<_>, String>>()?
-        };
+                .map(|shard| scope.spawn(move || run_shard(shard)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|jh| jh.join().expect("shard worker thread did not panic"))
+                .collect::<Result<Vec<_>, String>>()
+        })?,
+        _ => shards
+            .into_iter()
+            .map(run_shard)
+            .collect::<Result<Vec<_>, String>>()?,
+    };
 
     // Sort by shard_id for deterministic transcript hashing independent of OS thread scheduling.
     shard_outputs.sort_by_key(|(id, _, _)| *id);
@@ -2859,10 +2875,13 @@ fn print_summary(label: &str, s: &SuiteSummary) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut verify_all = false;
+    let mut benchmark = false;
     let mut positional = Vec::new();
     for a in args {
         if a == "--verify-all" {
             verify_all = true;
+        } else if a == "--bench" {
+            benchmark = true;
         } else if a.starts_with("--") {
             eprintln!("kividb_suite: unknown option {a}");
             return ExitCode::FAILURE;
@@ -2870,8 +2889,8 @@ fn main() -> ExitCode {
             positional.push(a);
         }
     }
-    if positional.len() != 1 {
-        eprintln!("usage: kividb_suite [--verify-all] <kividb-dir>");
+    if positional.len() != 1 || (verify_all && benchmark) {
+        eprintln!("usage: kividb_suite [--verify-all | --bench] <kividb-dir>");
         return ExitCode::FAILURE;
     }
 
@@ -2884,7 +2903,12 @@ fn main() -> ExitCode {
     };
 
     if !verify_all {
-        match run_suite(&parsed, HASH_A, GcStress::Off, false) {
+        let execution = if benchmark {
+            ShardExecution::Send
+        } else {
+            ShardExecution::Local
+        };
+        match run_suite(&parsed, HASH_A, GcStress::Off, execution) {
             Ok(s) => {
                 let tag = if cfg!(target_os = "wasi") {
                     "wasm32-wasip1"
@@ -2892,7 +2916,7 @@ fn main() -> ExitCode {
                     "native"
                 };
                 print_summary(tag, &s);
-                if let Err(e) = check_golden(&s, true) {
+                if let Err(e) = check_golden(&s, !benchmark) {
                     eprintln!("kividb_suite: {e}");
                     return ExitCode::FAILURE;
                 }
@@ -2905,7 +2929,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let single = match run_suite(&parsed, HASH_A, GcStress::Off, false) {
+    let single = match run_suite(&parsed, HASH_A, GcStress::Off, ShardExecution::Local) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kividb_suite: single-thread seed A failed: {e}");
@@ -2918,7 +2942,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let threaded = match run_suite(&parsed, HASH_A, GcStress::Off, true) {
+    let threaded = match run_suite(&parsed, HASH_A, GcStress::Off, ShardExecution::Parallel) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kividb_suite: multi-thread Send failed: {e}");
@@ -2933,7 +2957,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let seed_b = match run_suite(&parsed, HASH_B, GcStress::Off, true) {
+    let seed_b = match run_suite(&parsed, HASH_B, GcStress::Off, ShardExecution::Parallel) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kividb_suite: seed B failed: {e}");
@@ -2948,7 +2972,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let gc_inc = match run_suite(&parsed, HASH_A, GcStress::Incremental, false) {
+    let gc_inc = match run_suite(
+        &parsed,
+        HASH_A,
+        GcStress::Incremental,
+        ShardExecution::Local,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kividb_suite: GcStress::Incremental failed: {e}");

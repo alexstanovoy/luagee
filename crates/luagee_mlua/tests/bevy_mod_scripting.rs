@@ -2575,6 +2575,14 @@ fn run_full_suite(hash: [u64; 2], gc_stress: GcStress, cross_thread: bool) -> (S
     (hasher.finalize_hex(), total_fuel)
 }
 
+/// Runs one complete single-threaded workload for the benchmark platform.
+#[cfg(not(test))]
+pub fn benchmark() {
+    let (digest, fuel) = run_full_suite(HASH_A, GcStress::Off, false);
+    assert_eq!(digest, GOLDEN_SHA256, "BMS golden SHA-256 mismatch");
+    println!("bevy: sha256={digest} fuel={fuel}");
+}
+
 /// Runs the full `bevy_mod_scripting` determinism contract (invoked by `cargo test` and by
 /// `examples/bevy_suite.rs` under `wasm32-wasip1` in `tools/wasm.sh corpus`).
 pub fn contracts() {
