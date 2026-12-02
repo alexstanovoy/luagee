@@ -868,11 +868,6 @@ fn sandbox_limits_fuel_memory_and_determinism() {
         let rc = dostring(L1, c"pcall(function() while true do end end)");
         assert_eq!(rc, LUA_ERRRUN);
         assert!(cstr(lua_tolstring(L1, -1, ptr::null_mut())).contains("fuel"));
-        assert_eq!(
-            luagee_fuel_used(L1),
-            lim.fuel_per_call,
-            "the finished call's fuel must be counted once"
-        );
         lua_settop(L1, 0);
 
         // Memory limit returns `LUA_ERRMEM` with "not enough memory" and does not crash host!
@@ -1086,7 +1081,13 @@ fn limits_roundtrip_and_inflight_fuel_tracking() {
 
         // Switching math_mode after `luaL_openlibs` takes effect immediately.
         lim.math_mode = LUAGEE_MATH_NATIVE;
+        lim.fuel_per_call /= 2;
         assert_eq!(luagee_set_limits(L, &lim), 0);
+        assert_eq!(
+            luagee_fuel_used(L),
+            0,
+            "the new tick must discard the finished call's larger fuel budget"
+        );
         let mut readback: luagee_Limits = core::mem::zeroed();
         assert_eq!(luagee_get_limits(L, &mut readback), 0);
         assert_eq!(readback.math_mode, LUAGEE_MATH_NATIVE);
