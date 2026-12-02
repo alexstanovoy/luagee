@@ -24,6 +24,9 @@ use crate::Result;
 use crate::Table;
 use crate::Thread;
 use crate::Value;
+use crate::sync::Condvar;
+use crate::sync::ThreadId;
+use crate::sync::current_thread_id;
 
 /// Deterministic default keys used by [`Lua::new`] and [`Lua::new_with_limits`].
 pub(crate) const DEFAULT_KEYS: Keys = Keys {
@@ -53,17 +56,22 @@ impl SlotAllocator {
 
 pub(crate) type AppDataMap = BTreeMap<TypeId, Box<dyn Any + Send + Sync>>;
 
+struct VmState {
+    lua: Option<luagee::Lua>,
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
 /// Shared interior state of a [`Lua`] instance.
 ///
-/// Reentrancy works completely safely without `unsafe` or deadlocks:
-/// - Non-reentrant operations (raw table access, allocations, memory queries) briefly lock `vm`.
-/// - Reentrant operations (`call`, `__index`, `__newindex`, `__len`, `resume`, `collect`) check
-///   `luagee::Lua` out of `vm` (replacing it with `None`) and unlock `vm` before running Lua.
-/// - When Lua calls a host callback, the callback trampoline uses `luagee::Vm::with_owned` to
-///   check the active `luagee::Lua` back into `vm` for the duration of the Rust callback, then
-///   moves it back into `*vm` before returning to Lua.
+/// A checkout grants the current thread exclusive use of the VM until the outermost guard drops.
+/// During a Rust callback, `Vm::with_owned` lends the VM back to its owner for nested checkouts.
 pub(crate) struct LuaInner {
-    vm: Mutex<Option<luagee::Lua>>,
+    vm: Mutex<VmState>,
+    available: Condvar,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    wait_observer: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub(crate) limits: Limits,
     pub(crate) registry_table: TableId,
     pub(crate) globals_table: TableId,
     slots: Mutex<SlotAllocator>,
@@ -108,20 +116,13 @@ impl Drop for HandleRef {
     }
 }
 
-/// RAII guard holding a checked-out `luagee::Lua` during a reentrant Lua operation.
+/// Returns a checked-out VM and releases its owner after the last nested operation.
 struct CheckoutGuard<'a> {
     inner: &'a LuaInner,
     lua: Option<luagee::Lua>,
 }
 
-impl<'a> CheckoutGuard<'a> {
-    fn new(inner: &'a LuaInner, lua: luagee::Lua) -> Self {
-        Self {
-            inner,
-            lua: Some(lua),
-        }
-    }
-
+impl CheckoutGuard<'_> {
     fn lua_mut(&mut self) -> &mut luagee::Lua {
         self.lua.as_mut().expect("checked-out Lua is present")
     }
@@ -129,9 +130,13 @@ impl<'a> CheckoutGuard<'a> {
 
 impl Drop for CheckoutGuard<'_> {
     fn drop(&mut self) {
-        if let Some(lua) = self.lua.take() {
-            let mut slot = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(lua);
+        let mut state = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(state.lua.is_none());
+        state.lua = self.lua.take();
+        state.depth -= 1;
+        if state.depth == 0 {
+            state.owner = None;
+            self.inner.available.notify_all();
         }
     }
 }
@@ -146,8 +151,10 @@ struct CheckinGuard<'a> {
 impl<'a> CheckinGuard<'a> {
     fn install(inner: &'a LuaInner, lua: luagee::Lua) -> Self {
         {
-            let mut slot = inner.vm.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(lua);
+            let mut state = inner.vm.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert!(state.owner == Some(current_thread_id()));
+            debug_assert!(state.lua.is_none());
+            state.lua = Some(lua);
         }
         Self {
             inner,
@@ -155,10 +162,10 @@ impl<'a> CheckinGuard<'a> {
         }
     }
 
-    fn take_back(mut self) -> Option<luagee::Lua> {
+    fn take_back(mut self) -> luagee::Lua {
         self.active = false;
-        let mut slot = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
-        slot.take()
+        let mut state = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
+        state.lua.take().expect("callback's VM was checked in")
     }
 }
 
@@ -167,8 +174,14 @@ impl Drop for CheckinGuard<'_> {
         if self.active {
             // Unwinding out of a Rust callback: remove the checked-in Lua so the outer
             // CheckoutGuard will install the retired shell cleanly.
-            let mut slot = self.inner.vm.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = slot.take();
+            let lua = self
+                .inner
+                .vm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lua
+                .take();
+            drop(lua);
         }
     }
 }
@@ -185,7 +198,15 @@ impl LuaInner {
         lua.pin(luagee::Value::Table(any_userdata_meta))?;
         lua.collect()?;
         Ok(Arc::new(Self {
-            vm: Mutex::new(Some(lua)),
+            vm: Mutex::new(VmState {
+                lua: Some(lua),
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            wait_observer: Mutex::new(None),
+            limits,
             registry_table,
             globals_table,
             slots: Mutex::new(SlotAllocator::new()),
@@ -240,35 +261,37 @@ impl LuaInner {
         Ok(())
     }
 
-    /// Runs a non-reentrant operation that cannot invoke Lua code or host callbacks.
+    /// Waits for exclusive use of the VM, or reenters on the thread already borrowing it.
     pub(crate) fn with_lua<R>(&self, f: impl FnOnce(&mut luagee::Lua) -> Result<R>) -> Result<R> {
-        let mut guard = self.vm.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(lua) = guard.as_mut() else {
-            return Err(Error::RuntimeError(
-                "Lua state is currently busy on another thread".to_owned(),
-            ));
-        };
-        self.drain_free(lua);
-        f(lua)
+        let mut checkout = self.checkout()?;
+        self.drain_free(checkout.lua_mut());
+        f(checkout.lua_mut())
     }
 
-    /// Runs a potentially reentrant operation (`call`, `__index`, `__newindex`, `__len`, `resume`, `collect`).
-    pub(crate) fn with_lua_reentrant<R>(
-        &self,
-        f: impl FnOnce(&mut luagee::Lua) -> Result<R>,
-    ) -> Result<R> {
-        let lua = {
-            let mut guard = self.vm.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(mut lua) = guard.take() else {
-                return Err(Error::RuntimeError(
-                    "Lua state is currently busy on another thread".to_owned(),
-                ));
-            };
-            self.drain_free(&mut lua);
-            lua
+    fn checkout(&self) -> Result<CheckoutGuard<'_>> {
+        let thread = current_thread_id();
+        let mut state = self.vm.lock().unwrap_or_else(|e| e.into_inner());
+        while state.owner.is_some_and(|owner| owner != thread) {
+            #[cfg(all(test, not(target_family = "wasm")))]
+            if let Some(observer) = &*self.wait_observer.lock().unwrap() {
+                observer();
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        let Some(lua) = state.lua.take() else {
+            return Err(Error::RuntimeError(
+                "Lua state is currently busy in a host hook without reentrancy".to_owned(),
+            ));
         };
-        let mut checkout = CheckoutGuard::new(self, lua);
-        f(checkout.lua_mut())
+        state.owner = Some(thread);
+        state.depth += 1;
+        Ok(CheckoutGuard {
+            inner: self,
+            lua: Some(lua),
+        })
     }
 
     pub(crate) fn pin_value(
@@ -433,14 +456,7 @@ impl LuaInner {
                 let checkin = CheckinGuard::install(&inner, owned_lua);
                 let lua_handle = Lua::from_inner(Arc::clone(&inner));
                 let result = callback(&lua_handle, mv);
-                let Some(mut owned_lua) = checkin.take_back() else {
-                    return (
-                        None,
-                        Err(Error::RuntimeError(
-                            "Lua state was not restored after callback".to_owned(),
-                        )),
-                    );
-                };
+                let mut owned_lua = checkin.take_back();
                 let returned = match result {
                     Ok(results) => {
                         let raw_results = results
@@ -464,6 +480,10 @@ impl LuaInner {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "state/tests.rs"]
+mod concurrency_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{CheckinGuard, Lua, Ordering, Result};
@@ -478,7 +498,7 @@ mod tests {
         // Inspect the VM directly because the next facade call would drain the dropped keys.
         let inner = lua.inner();
         let mut vm = inner.vm.lock().unwrap();
-        let raw = vm.as_mut().unwrap();
+        let raw = vm.lua.as_mut().unwrap();
         let value =
             raw.raw_get_unmetered(inner.registry_table, luagee::Value::Number(slot.into()))?;
         assert_eq!(value, luagee::Value::Nil);
@@ -489,12 +509,12 @@ mod tests {
     fn dropping_checkin_guard_releases_the_loaned_vm_before_checkout_ends() -> Result<()> {
         let lua = Lua::new();
         let inner = lua.inner();
-        inner.with_lua_reentrant(|raw| {
+        inner.with_lua(|raw| {
             raw.vm().with_owned(|owned| {
                 let checkin = CheckinGuard::install(inner, owned);
-                assert!(inner.vm.lock().unwrap().is_some());
+                assert!(inner.vm.lock().unwrap().lua.is_some());
                 drop(checkin);
-                assert!(inner.vm.lock().unwrap().is_none());
+                assert!(inner.vm.lock().unwrap().lua.is_none());
                 (None, Ok(()))
             })
         })

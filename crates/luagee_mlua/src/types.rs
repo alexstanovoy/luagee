@@ -177,7 +177,7 @@ impl Table {
         let raw_key = self.handle.inner.to_luagee_value(&key_val)?;
         let table_val = self.handle.value;
         let id = self.table_id();
-        let out = self.handle.inner.with_lua_reentrant(|lua| {
+        let out = self.handle.inner.with_lua(|lua| {
             let raw = if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_get_unmetered(id, raw_key)?
             } else {
@@ -197,7 +197,7 @@ impl Table {
         let raw_val = self.handle.inner.to_luagee_value(&val_val)?;
         let table_val = self.handle.value;
         let id = self.table_id();
-        self.handle.inner.with_lua_reentrant(|lua| {
+        self.handle.inner.with_lua(|lua| {
             if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_set_unmetered(id, raw_key, raw_val)?;
             } else {
@@ -260,7 +260,7 @@ impl Table {
     pub fn len(&self) -> Result<i64> {
         let table_val = self.handle.value;
         let lua_handle = self.lua_handle();
-        let len_val = self.handle.inner.with_lua_reentrant(|lua| {
+        let len_val = self.handle.inner.with_lua(|lua| {
             let raw = lua.len(table_val)?;
             self.handle.inner.from_luagee_value(lua, raw)
         })?;
@@ -528,7 +528,7 @@ impl Function {
             raw_args.push(self.handle.inner.to_luagee_value(v)?);
         }
         let func_val = self.handle.value;
-        let results = self.handle.inner.with_lua_reentrant(|lua| {
+        let results = self.handle.inner.with_lua(|lua| {
             let raw_out = lua.call(func_val, &raw_args)?;
             let mut out = MultiValue::with_capacity(raw_out.len());
             for raw in raw_out {
@@ -647,7 +647,7 @@ impl Thread {
             raw_args.push(self.handle.inner.to_luagee_value(v)?);
         }
         let tid = self.thread_id();
-        let results = self.handle.inner.with_lua_reentrant(|lua| {
+        let results = self.handle.inner.with_lua(|lua| {
             match lua.vm_ref().thread_status(tid) {
                 Some(ThreadStatusKind::Fresh | ThreadStatusKind::Suspended) => {}
                 _ => return Err(Error::CoroutineUnresumable),

@@ -28,6 +28,8 @@ mod conversion;
 mod error;
 mod lua;
 mod state;
+#[path = "../platform/sync.rs"]
+mod sync;
 mod types;
 mod userdata;
 
@@ -248,7 +250,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let userdata = lua.create_any_userdata(DropProbe(Arc::clone(&dropped)))?;
         let key = lua.create_registry_value(userdata)?;
-        lua.inner().with_lua_reentrant(|_| {
+        lua.inner().with_lua(|_| {
             assert!(matches!(
                 lua.remove_registry_value(key),
                 Err(Error::RuntimeError(message)) if message.contains("currently busy")

@@ -38,6 +38,11 @@ use crate::state::UserdataEnvelope;
 use crate::userdata::UserDataRegistry;
 
 /// Safe, unconditionally `Send + Sync`, reentrant `mlua`-style handle to a `luagee` Lua 5.1 VM.
+///
+/// VM operations wait for the thread running Lua to finish. Rust functions and userdata
+/// callbacks registered through this facade can reenter Lua on the same thread. Reentry from
+/// host hooks such as a loader or print sink returns a busy error for fallible VM operations
+/// and panics for infallible VM controls and queries.
 #[derive(Clone)]
 pub struct Lua {
     inner: Arc<LuaInner>,
@@ -92,25 +97,24 @@ impl Lua {
     /// Returns the sandbox [`Limits`] configured for this interpreter.
     #[must_use]
     pub fn limits(&self) -> Limits {
-        self.inner
-            .with_lua(|lua| Ok(lua.limits()))
-            .unwrap_or(Limits::DEFAULT)
+        self.with_vm(|lua| {
+            if lua.vm_ref().is_retired() {
+                self.inner.limits
+            } else {
+                lua.limits()
+            }
+        })
     }
 
     /// Refills the per-tick fuel budget (`Limits::fuel_per_tick`).
     pub fn begin_tick(&self) {
-        let _ = self.inner.with_lua(|lua| {
-            lua.begin_tick();
-            Ok(())
-        });
+        self.with_vm(luagee::Lua::begin_tick);
     }
 
     /// Returns the remaining fuel in the current tick budget.
     #[must_use]
     pub fn tick_fuel_left(&self) -> u64 {
-        self.inner
-            .with_lua(|lua| Ok(lua.tick_fuel_left()))
-            .unwrap_or(0)
+        self.with_vm(|lua| lua.tick_fuel_left())
     }
 
     /// Returns a handle to the Lua globals table (`_G`).
@@ -322,7 +326,7 @@ impl Lua {
                 "RegistryKey belongs to a different Lua state".to_owned(),
             ));
         }
-        // A busy VM must leave the slot with the key so its Drop can queue the release.
+        // Leave the slot with the key until checkout succeeds so its Drop can queue the release.
         self.inner
             .with_lua(|lua| self.inner.free_slot_now(lua, key.handle().take_slot()))
     }
@@ -330,12 +334,12 @@ impl Lua {
     /// Returns the memory currently accounted for by the `luagee` interpreter, in bytes.
     #[must_use]
     pub fn used_memory(&self) -> usize {
-        self.inner.with_lua(|lua| Ok(lua.memory())).unwrap_or(0)
+        self.with_vm(|lua| lua.memory())
     }
 
     /// Drains dropped handle pins and runs a full garbage collection cycle.
     pub fn gc_collect(&self) -> Result<()> {
-        self.inner.with_lua_reentrant(|lua| {
+        self.inner.with_lua(|lua| {
             self.inner.drain_free(lua);
             lua.collect()?;
             Ok(())
@@ -344,10 +348,7 @@ impl Lua {
 
     /// Configures deterministic GC stress testing mode (`Off`, `Incremental`, or `Full`).
     pub fn set_gc_stress(&self, stress: GcStress) {
-        let _ = self.inner.with_lua(|lua| {
-            lua.set_gc_stress(stress);
-            Ok(())
-        });
+        self.with_vm(|lua| lua.set_gc_stress(stress));
     }
 
     /// Inserts typed host application data, returning any previously stored value of type `T`.
@@ -426,18 +427,18 @@ impl Lua {
 
     /// Sets the module [`Loader`] used by Lua `require` and `dofile`.
     pub fn set_loader(&self, loader: impl Loader + 'static) {
-        let _ = self.inner.with_lua(|lua| {
-            lua.set_loader(loader);
-            Ok(())
-        });
+        self.with_vm(|lua| lua.set_loader(loader));
     }
 
     /// Sets the host sink receiving output from Lua `print`.
     pub fn set_print(&self, sink: PrintSink) {
-        let _ = self.inner.with_lua(|lua| {
-            lua.set_print(sink);
-            Ok(())
-        });
+        self.with_vm(|lua| lua.set_print(sink));
+    }
+
+    fn with_vm<R>(&self, f: impl FnOnce(&mut luagee::Lua) -> R) -> R {
+        self.inner
+            .with_lua(|lua| Ok(f(lua)))
+            .expect("VM access requires a reentrant host callback")
     }
 }
 
