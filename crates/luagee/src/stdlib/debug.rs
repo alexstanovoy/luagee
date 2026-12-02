@@ -74,8 +74,8 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         Some(Function::Lua { proto, .. }) => (
             SlotVal::String(proto.source),
             Some(proto.chunk.clone()),
-            if proto.line == 0 { "main" } else { "Lua" },
-            f64::from(proto.line),
+            if proto.start_line == 0 { "main" } else { "Lua" },
+            f64::from(proto.start_line),
             f64::from(proto.end_line),
         ),
         _ => (vm.new_string_slot(b"=[C]")?, None, "C", -1.0, -1.0),

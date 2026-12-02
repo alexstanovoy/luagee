@@ -83,10 +83,9 @@ pub(crate) fn compile_chunk(
         }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
-    let (proto, charged_protos) = match crate::compiler::compile(
+    let template = match crate::compiler::compile(
         parsed,
         chunk.into(),
-        name,
         &mut vm.heap,
         vm.limits.syntax_depth,
         vm.limits.function_upvalues,
@@ -97,20 +96,7 @@ pub(crate) fn compile_chunk(
         }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
     };
-    let function = Function::Lua {
-        proto,
-        upvalues: Box::new([]),
-        env: vm.thread_env(vm.current),
-    };
-    let id = match vm.heap.new_function(function) {
-        Ok(id) => id,
-        Err(error) => {
-            vm.heap.memory = vm.heap.memory.saturating_sub(charged_protos);
-            return Err(error);
-        }
-    };
-    vm.heap.record_swept_delta(charged_protos);
-    Ok(Ok(SlotVal::Function(id)))
+    Ok(Ok(vm.instantiate_template(template, name)?))
 }
 
 impl Lua {

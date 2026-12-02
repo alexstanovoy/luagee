@@ -1052,7 +1052,7 @@ impl Vm {
             .map_or(-1, |l| l as i32);
         let source = String::from_utf8_lossy(self.heap.string(proto.source)).into_owned();
         let short_src = proto.chunk.to_string();
-        let what = if proto.line == 0 { "main" } else { "Lua" };
+        let what = if proto.start_line == 0 { "main" } else { "Lua" };
         let nups = match self.heap.functions.get(frame.function) {
             Function::Lua { upvalues, .. } => upvalues.len(),
             Function::Native { upvalues, .. } => upvalues.len(),
@@ -1061,7 +1061,7 @@ impl Vm {
             what,
             source,
             short_src,
-            linedefined: proto.line as i32,
+            linedefined: proto.start_line as i32,
             lastlinedefined: proto.end_line as i32,
             currentline: line,
             nups,
@@ -1084,10 +1084,10 @@ impl Vm {
             } => {
                 let source = String::from_utf8_lossy(self.heap.string(proto.source)).into_owned();
                 Some(DebugInfo {
-                    what: if proto.line == 0 { "main" } else { "Lua" },
+                    what: if proto.start_line == 0 { "main" } else { "Lua" },
                     source,
                     short_src: proto.chunk.to_string(),
-                    linedefined: proto.line as i32,
+                    linedefined: proto.start_line as i32,
                     lastlinedefined: proto.end_line as i32,
                     currentline: -1,
                     nups: upvalues.len(),

@@ -5,13 +5,13 @@ use std::sync::atomic::Ordering;
 
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
+use crate::proto::{ArithOp, Capture, Op, ProtoInstance, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
 use super::{
-    ALLOCATION_FUEL, CallSite, Exec, Frame, LuaError, PROTO_CACHE_LEN, Pending, RunCache,
-    Traceback, VALUES_PER_FUEL, Vm,
+    ALLOCATION_FUEL, AotEntry, AotStep, CallSite, Exec, Frame, LuaError, PROTO_CACHE_LEN, Pending,
+    RunCache, Traceback, VALUES_PER_FUEL, Vm,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -29,7 +29,7 @@ struct RunState {
 }
 
 #[inline(always)]
-fn proto_cache_slot(proto: &Arc<Proto>) -> usize {
+fn proto_cache_slot(proto: &Arc<ProtoInstance>) -> usize {
     let addr = Arc::as_ptr(proto) as usize;
     ((addr >> 7) ^ (addr >> 13)) & (PROTO_CACHE_LEN - 1)
 }
@@ -169,7 +169,7 @@ impl Vm {
     #[inline(never)]
     fn arith_slow_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         op: ArithOp,
         dst: u8,
@@ -229,7 +229,7 @@ impl Vm {
     #[inline(never)]
     fn negate_slow_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         dst: u8,
         reg: u8,
@@ -271,7 +271,7 @@ impl Vm {
     #[inline(never)]
     fn length_slow_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         dst: u8,
         reg: u8,
@@ -549,7 +549,7 @@ impl Vm {
     #[inline(always)]
     fn try_get_field_fast(
         &self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         t: LocalHandle,
         key: SlotVal,
         cache: u16,
@@ -597,7 +597,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn get_field_miss_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         t: LocalHandle,
         key: SlotVal,
@@ -629,7 +629,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn index_named_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         object: SlotVal,
         key: SlotVal,
@@ -693,7 +693,7 @@ impl Vm {
     #[inline(always)]
     fn try_set_field_fast(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         t: LocalHandle,
         key: SlotVal,
         value: SlotVal,
@@ -731,7 +731,7 @@ impl Vm {
         key: SlotVal,
         value: SlotVal,
         pc: usize,
-        cache: Option<(&Proto, u16)>,
+        cache: Option<(&ProtoInstance, u16)>,
     ) -> Result<CallStep, LuaError> {
         if self.heap.table(t).metatable.is_none() {
             let written = self
@@ -769,7 +769,7 @@ impl Vm {
     #[inline(never)]
     fn set_index_named_cont(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         object: SlotVal,
         key: SlotVal,
@@ -817,13 +817,28 @@ impl Vm {
 
     // --- dispatch loop ---------------------------------------------------------------------------------------
 
+    #[cold]
+    #[inline(never)]
+    fn enter_aot(
+        &mut self,
+        entry: AotEntry,
+        pc: usize,
+        state: &mut RunState,
+    ) -> Result<AotStep, LuaError> {
+        self.heap.fuel.left = state.fuel;
+        let step = entry(self, pc)?;
+        state.fuel = self.heap.fuel.left;
+        state.need_gc = self.heap.memory >= self.gc_threshold;
+        Ok(step)
+    }
+
     /// The loop itself.
     pub(super) fn run(&mut self, cache: Option<&mut RunCache>) -> Result<Exec, LuaError> {
         let (mut proto_cache, mut host_cache) = match cache {
             Some(c) => (Some(&mut c.protos), Some(&mut c.hosts)),
             None => (None, None),
         };
-        let mut fallback_proto: Option<Arc<Proto>> = None;
+        let mut fallback_proto: Option<Arc<ProtoInstance>> = None;
         let mut cur_func: Option<LocalHandle> = None;
         let mut proto_slot = 0usize;
         let mut uv_inline = [self.globals; 4];
@@ -854,7 +869,7 @@ impl Vm {
             }};
         }
         'frame: loop {
-            let frame = *self.frames.last().expect("a running frame");
+            let mut frame = *self.frames.last().expect("a running frame");
             let frame_func = frame.function;
             if cur_func != Some(frame_func) {
                 cur_func = Some(frame_func);
@@ -881,11 +896,21 @@ impl Vm {
                     RunCache::store_proto(&mut fallback_proto, next_proto);
                 }
             }
-            let proto: &Proto = if let Some(cache) = proto_cache.as_deref() {
+            let proto: &ProtoInstance = if let Some(cache) = proto_cache.as_deref() {
                 cache[proto_slot].as_deref().expect("cached proto")
             } else {
                 fallback_proto.as_deref().expect("fallback proto")
             };
+            if let Some(entry) = proto.template.aot {
+                match self.enter_aot(entry, frame.pc, &mut state)? {
+                    AotStep::Interpret => {
+                        frame = *self.frames.last().expect("a running frame");
+                        debug_assert_eq!(frame.function, frame_func);
+                    }
+                    AotStep::Continue => continue 'frame,
+                    AotStep::Exit(exit) => return Ok(exit),
+                }
+            }
             let base = frame.base;
             let mut pc = frame.pc;
             let code = &proto.code[..];
@@ -1662,7 +1687,11 @@ impl Vm {
 
     // Closure construction does not reenter execution; keep its temporaries off recursive execution frames.
     #[inline(never)]
-    fn create_closure(&mut self, base: usize, child: Arc<Proto>) -> Result<LocalHandle, LuaError> {
+    fn create_closure(
+        &mut self,
+        base: usize,
+        child: Arc<ProtoInstance>,
+    ) -> Result<LocalHandle, LuaError> {
         self.charge_fuel(ALLOCATION_FUEL + (child.captures.len() / VALUES_PER_FUEL) as u64)?;
         let env = self.running_env();
         let function = self.frames.last().expect("a running frame").function;
@@ -1706,7 +1735,7 @@ impl Vm {
 
     /// The operand value of an `Rk`.
     #[inline(always)]
-    fn rk(&self, proto: &Proto, base: usize, rk: Rk) -> SlotVal {
+    fn rk(&self, proto: &ProtoInstance, base: usize, rk: Rk) -> SlotVal {
         if rk.0 >= Rk::CONSTANT {
             proto.constants[usize::from(rk.0 - Rk::CONSTANT)]
         } else {
@@ -1730,7 +1759,7 @@ impl Vm {
     /// What a register held at an instruction, as Lua's messages name it (`("local", "a")`, `("global", "x")`, ...).
     pub(crate) fn describe_register(
         &mut self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         register: u8,
     ) -> Option<(&'static str, Vec<u8>)> {
@@ -1753,7 +1782,7 @@ impl Vm {
     /// `describe_register`'s scan; `afford(units)` counts work about to be done, false when it is not paid for.
     fn scan_register(
         &self,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         register: u8,
         afford: &dyn Fn(usize) -> bool,
@@ -1911,7 +1940,7 @@ impl Vm {
     pub(super) fn name_error(
         &mut self,
         error: LuaError,
-        proto: &Proto,
+        proto: &ProtoInstance,
         pc: usize,
         register: u8,
     ) -> LuaError {
@@ -2063,7 +2092,8 @@ mod tests {
             let Function::Lua { proto, .. } = vm.heap.functions.get_mut(function) else {
                 unreachable!()
             };
-            let code = &mut Arc::get_mut(proto).unwrap().code;
+            let proto = Arc::get_mut(proto).unwrap();
+            let code = &mut Arc::get_mut(&mut proto.template).unwrap().code;
             let closure = code
                 .iter()
                 .rposition(|op| matches!(op, Op::Closure { .. }))

@@ -19,7 +19,7 @@ use crate::Limit;
 use crate::Limits;
 use crate::heap::{Heap, Phase};
 use crate::number;
-use crate::proto::Proto;
+use crate::proto::{ProtoInstance, ProtoTemplate};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
 
 use cont::{CONT_BYTES, Continuation};
@@ -128,7 +128,7 @@ const _: () = assert!(std::mem::size_of::<LuaError>() <= 16);
 /// turned into text only when the error reaches the host (most errors are caught and never shown).
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct Traceback(Vec<(Arc<Proto>, usize)>);
+pub struct Traceback(Vec<(Arc<ProtoTemplate>, usize)>);
 
 impl Traceback {
     /// `chunk:line` per frame, innermost first.
@@ -394,6 +394,22 @@ pub(crate) enum Exec {
     Yielded,
 }
 
+/// A compiled entry operates on a spilled Lua frame and its saved bytecode position.
+pub(crate) type AotEntry = fn(&mut Vm, usize) -> Result<AotStep, LuaError>;
+
+#[allow(
+    dead_code,
+    reason = "compiled entries are injected in tests until the AOT backend lands"
+)]
+pub(crate) enum AotStep {
+    /// Resume interpreting the same frame at its saved `pc`.
+    Interpret,
+    /// Resume dispatch with the current top frame (after a call or return).
+    Continue,
+    /// Return from the current execution boundary or suspend it at a yield.
+    Exit(Exec),
+}
+
 /// The metamethod names, interned once.
 pub(crate) struct Names {
     pub(crate) index: LocalHandle,
@@ -506,7 +522,7 @@ pub(crate) const HOST_CACHE_LEN: usize = 64;
 /// Heap-allocated per-VM dispatch cache avoiding `Arc` refcount traffic on hot Lua/host calls
 /// without bloating recursive `Vm::run` stack frames.
 pub(crate) struct RunCache {
-    pub(crate) protos: [Option<Arc<Proto>>; PROTO_CACHE_LEN],
+    pub(crate) protos: [Option<Arc<ProtoInstance>>; PROTO_CACHE_LEN],
     pub(crate) hosts: [Option<Arc<crate::heap::HostFn>>; HOST_CACHE_LEN],
     pub(crate) epoch: u64,
 }
@@ -532,7 +548,7 @@ impl RunCache {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn store_proto(slot: &mut Option<Arc<Proto>>, proto: &Arc<Proto>) {
+    pub(crate) fn store_proto(slot: &mut Option<Arc<ProtoInstance>>, proto: &Arc<ProtoInstance>) {
         *slot = Some(Arc::clone(proto));
     }
 
@@ -1151,13 +1167,13 @@ impl Vm {
     }
 
     /// `chunk:line` of a frame's current instruction.
-    fn position(proto: &Proto, pc: usize) -> String {
-        let line = proto.lines.get(pc).copied().unwrap_or(proto.line);
+    fn position(proto: &ProtoTemplate, pc: usize) -> String {
+        let line = proto.lines.get(pc).copied().unwrap_or(proto.start_line);
         format!("{}:{}", proto.chunk, line)
     }
 
     #[inline(always)]
-    pub(crate) fn frame_proto(&self, function: LocalHandle) -> &Arc<Proto> {
+    pub(crate) fn frame_proto(&self, function: LocalHandle) -> &Arc<ProtoInstance> {
         match self.heap.functions.get(function) {
             crate::heap::Function::Lua { proto, .. } => proto,
             crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
@@ -1169,6 +1185,35 @@ impl Vm {
         match self.heap.functions.get(function) {
             crate::heap::Function::Lua { upvalues, .. } => upvalues,
             crate::heap::Function::Native { .. } => unreachable!("a Lua frame"),
+        }
+    }
+
+    /// Links a VM-independent chunk and installs a closure in the current thread's environment.
+    pub(crate) fn instantiate_template(
+        &mut self,
+        template: Arc<ProtoTemplate>,
+        source: LocalHandle,
+    ) -> Result<SlotVal, LuaError> {
+        use crate::heap::Function;
+
+        let bytes = template.tree_bytes;
+        self.heap.charge(bytes)?;
+        let result = ProtoInstance::link(template, &mut self.heap, source).and_then(|proto| {
+            self.heap.new_function(Function::Lua {
+                proto,
+                upvalues: Box::new([]),
+                env: self.thread_env(self.current),
+            })
+        });
+        match result {
+            Ok(id) => {
+                self.heap.record_swept_delta(bytes);
+                Ok(SlotVal::Function(id))
+            }
+            Err(error) => {
+                self.heap.memory -= bytes;
+                Err(error)
+            }
         }
     }
 
@@ -1502,10 +1547,10 @@ impl Vm {
                 text.extend(self, &name)?;
                 text.push(self, b'\'')
             }
-            None if proto.line == 0 => text.extend(self, b"in main chunk"),
+            None if proto.start_line == 0 => text.extend(self, b"in main chunk"),
             None => text.extend(
                 self,
-                format!("in function <{}:{}>", proto.chunk, proto.line).as_bytes(),
+                format!("in function <{}:{}>", proto.chunk, proto.start_line).as_bytes(),
             ),
         }
     }
@@ -1553,7 +1598,12 @@ impl Vm {
                 .iter()
                 .rev()
                 .take(TRACEBACK_FRAMES)
-                .map(|f| (self.frame_proto(f.function).clone(), f.pc.saturating_sub(1)))
+                .map(|f| {
+                    (
+                        self.frame_proto(f.function).template.clone(),
+                        f.pc.saturating_sub(1),
+                    )
+                })
                 .collect(),
         )
     }
