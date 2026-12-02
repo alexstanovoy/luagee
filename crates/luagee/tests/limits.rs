@@ -203,3 +203,115 @@ fn pcall_and_xpcall_catch_stack_overflow_in_ordinary_and_tail_position() {
         .expect_err("fuel limit must escape pcall");
     assert_eq!(err, Error::Limit(Limit::FuelPerCall));
 }
+
+#[test]
+fn string_literal_length_limit_accepts_exact_bound_and_rejects_one_more() {
+    let limits = Limits::DEFAULT.with_string_length(Limits::MIN_STRING_LENGTH);
+    let mut lua = Lua::new(limits, KEYS).expect("lua");
+    let exact = b"0123456789abcdef";
+    assert_eq!(exact.len(), Limits::MIN_STRING_LENGTH);
+
+    for (name, script) in [
+        ("short_exact", &b"return \"0123456789abcdef\""[..]),
+        ("long_exact", &b"return [[0123456789abcdef]]"[..]),
+    ] {
+        let out = lua.exec(name, script).expect(name);
+        assert_eq!(out.len(), 1, "{name}");
+        assert_eq!(lua.bytes(out[0]).expect(name), exact, "{name}");
+    }
+
+    for (name, script) in [
+        ("short_over", &b"return \"0123456789abcdefg\""[..]),
+        (
+            "short_unicode_over",
+            &b"return \"0123456789abcde\\u{10000}\""[..],
+        ),
+        ("long_over", &b"return [[0123456789abcdefg]]"[..]),
+    ] {
+        let err = lua.exec(name, script).expect_err(name);
+        assert!(
+            matches!(err, Error::Syntax { ref message, .. } if message.contains("string too long")),
+            "{name}: expected string too long, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn parser_memory_budget_charges_each_ast_node_even_without_names() {
+    let mut lua = Lua::new(Limits::DEFAULT.with_memory(96_000), KEYS).expect("lua");
+    let mut source = String::from("return 1");
+    for _ in 0..800 {
+        source.push_str("+1");
+    }
+    let err = lua
+        .load("many_nodes", source.as_bytes())
+        .expect_err("800 binary nodes must exceed parser AST memory budget");
+    assert_eq!(err, Error::Limit(Limit::Memory));
+}
+
+#[test]
+fn parser_syntax_depth_accepts_exact_bound_and_reports_overflow_line() {
+    let mut lua = Lua::new(Limits::DEFAULT.with_syntax_depth(3), KEYS).expect("lua");
+    assert_eq!(
+        lua.exec("exact_depth", b"\n\nreturn (1)"),
+        Ok(vec![luagee::Value::Number(1.0)])
+    );
+    let err = lua
+        .load("over_depth", b"\n\nreturn ((1))")
+        .expect_err("depth 4 must exceed syntax_depth(3)");
+    assert!(
+        matches!(err, Error::Syntax { line: 3, ref message, .. } if message.contains("chunk has too many syntax levels")),
+        "expected syntax depth error on line 3, got {err:?}"
+    );
+
+    let mut zero = Lua::new(Limits::DEFAULT.with_syntax_depth(0), KEYS).expect("lua");
+    let err = zero
+        .load("zero_depth", b"return 1")
+        .expect_err("syntax_depth(0) must reject every chunk");
+    assert!(
+        matches!(err, Error::Syntax { line: 1, ref message, .. } if message.contains("chunk has too many syntax levels")),
+        "expected syntax depth error on line 1, got {err:?}"
+    );
+}
+
+#[test]
+fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants() {
+    let mut decls = Vec::new();
+    for i in 1..=10 {
+        decls.push(format!("upvalue_name_{i:03}"));
+    }
+    let locals = decls.join(", ");
+    let without_captures =
+        format!("local {locals}; return function() return 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 end");
+    let with_captures = format!("local {locals}; return function() return {locals} end");
+
+    let measure = |source: &str| {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+        let before = lua.memory();
+        lua.load("proto_mem", source.as_bytes()).expect("load");
+        lua.memory() - before
+    };
+    let base_delta = measure(&without_captures);
+    let captured_delta = measure(&with_captures);
+    // Difference: +10 outer NewCell ops (10 * 12) - 1 inner constant (16) + 10 captures (10 * 2)
+    // + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 444 bytes.
+    assert_eq!(captured_delta - base_delta, 444);
+
+    // Constant index 256 (257th constant) fits in Rk without allocating a scratch register at register 250.
+    let mut source = String::from(
+        "local function sink(...) return select(246, ...) end\nlocal x = 1\nlocal _ = 2",
+    );
+    for n in 3..=256 {
+        source.push_str(&format!(" + {n}"));
+    }
+    source.push_str("\nreturn sink(");
+    for _ in 0..245 {
+        source.push_str("1, ");
+    }
+    source.push_str("x + 257)\n");
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    assert_eq!(
+        lua.exec("rk_high_constant", source.as_bytes()),
+        Ok(vec![luagee::Value::Number(258.0)])
+    );
+}

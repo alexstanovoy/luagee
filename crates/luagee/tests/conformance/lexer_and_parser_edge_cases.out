@@ -1,0 +1,8 @@
+long_delim	true	true
+eof_escape	true	true
+bad_escape	true	true
+unicode_no_brace	true	true
+unicode_empty	true	true
+unicode_unclosed	true	true
+0	0	0.05	0
+15
