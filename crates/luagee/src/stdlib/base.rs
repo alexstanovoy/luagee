@@ -566,64 +566,81 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     let mut prepaid = 0u64;
     let mut uncharged = 0usize;
-    // A string is shared, not copied; a reader's pieces are read into `read`.
+    // A string is shared, not copied; a reader's pieces are read into `read`, whose capacity is reserved as transient.
     let mut read = Vec::new();
-    let (shared, source_name) = match chunk {
-        SlotVal::String(_) | SlotVal::Number(_) => {
-            let text = vm.check_string_local(args, 0)?;
-            (Some(vm.heap.string_arc(text)), Some(text))
-        }
-        SlotVal::Function(_) => {
-            let source = &mut read;
-            loop {
-                // An error in the reader is load's failure, as in LuaJIT: nil and the error.
-                let piece = match vm.protect(|vm| vm.call_meta(chunk, &[]))? {
-                    Ok(piece) => piece,
-                    Err(error) => return vm.results_slots(&[SlotVal::Nil, error]),
-                };
-                match piece {
-                    SlotVal::Nil => break,
-                    SlotVal::String(s) => {
-                        let bytes = vm.heap.string(s);
-                        if bytes.is_empty() {
-                            break;
+    let mut reserved = 0usize;
+    let load_result = (|| -> Result<usize, LuaError> {
+        let (shared, source_name) = match chunk {
+            SlotVal::String(_) | SlotVal::Number(_) => {
+                let text = vm.check_string_local(args, 0)?;
+                (Some(vm.heap.string_arc(text)), Some(text))
+            }
+            SlotVal::Function(_) => {
+                let source = &mut read;
+                loop {
+                    // An error in the reader is load's failure, as in LuaJIT: nil and the error.
+                    let piece = match vm.protect(|vm| vm.call_meta(chunk, &[]))? {
+                        Ok(piece) => piece,
+                        Err(error) => return vm.results_slots(&[SlotVal::Nil, error]),
+                    };
+                    match piece {
+                        SlotVal::Nil => break,
+                        SlotVal::String(s) => {
+                            let piece_len = vm.heap.string(s).len();
+                            if piece_len == 0 {
+                                break;
+                            }
+                            let needed = source.len().saturating_add(piece_len);
+                            if needed > vm.limits.module_size {
+                                return Err(LuaError::Limit(Limit::ModuleSize));
+                            }
+                            // A piece is paid at the compile price before it is copied: a reader that then fails has
+                            // paid for what it read, and the compile charges only the rest.
+                            let acc = uncharged.saturating_add(piece_len);
+                            let price = (acc / 4) as u64;
+                            crate::work::visit(crate::work::Work::Bytes, piece_len);
+                            if price > 0 {
+                                vm.charge_fuel(price)?;
+                                prepaid = prepaid.saturating_add(price);
+                            }
+                            uncharged = acc % 4;
+                            if needed > source.capacity() {
+                                let new_cap = needed
+                                    .max(source.capacity().saturating_mul(2))
+                                    .max(64)
+                                    .min(vm.limits.module_size);
+                                let growth = new_cap - source.capacity();
+                                vm.heap.add_transient(growth)?;
+                                reserved = reserved.saturating_add(growth);
+                                source.reserve_exact(new_cap - source.len());
+                            }
+                            source.extend_from_slice(vm.heap.string(s));
                         }
-                        if source.len().saturating_add(bytes.len()) > vm.limits.module_size {
-                            return Err(LuaError::Limit(Limit::ModuleSize));
+                        _ => {
+                            let mut message = vm.where_(1);
+                            message.extend_from_slice(b"reader function must return a string");
+                            let message = vm.new_string_slot(&message)?;
+                            return vm.results_slots(&[SlotVal::Nil, message]);
                         }
-                        // A piece is paid at the compile price before it is copied: a reader that then fails has
-                        // paid for what it read, and the compile charges only the rest.
-                        let acc = uncharged.saturating_add(bytes.len());
-                        let price = (acc / 4) as u64;
-                        crate::work::visit(crate::work::Work::Bytes, bytes.len());
-                        if price > 0 {
-                            vm.charge_fuel(price)?;
-                            prepaid = prepaid.saturating_add(price);
-                        }
-                        uncharged = acc % 4;
-                        source.extend_from_slice(vm.heap.string(s));
-                    }
-                    _ => {
-                        let mut message = vm.where_(1);
-                        message.extend_from_slice(b"reader function must return a string");
-                        let message = vm.new_string_slot(&message)?;
-                        return vm.results_slots(&[SlotVal::Nil, message]);
                     }
                 }
+                (None, None)
             }
-            (None, None)
-        }
-        _ => return Err(vm.arg_type_error(args, 0, "function")),
-    };
-    let source = shared.as_deref().unwrap_or(&read);
-    // Without a name, a string chunk is named by its source, as in Lua, and a reader's chunk is "=(load)".
-    let name = match (given, source_name) {
-        (Some(name), _) | (None, Some(name)) => name,
-        (None, None) => vm.heap.intern(b"=(load)")?,
-    };
-    let shown = chunk_id(vm.heap.string(name));
-    let compiled = compile(&mut vm, source, name, &shown, prepaid)?;
-    loaded_result(&mut vm, compiled)
+            _ => return Err(vm.arg_type_error(args, 0, "function")),
+        };
+        let source = shared.as_deref().unwrap_or(&read);
+        // Without a name, a string chunk is named by its source, as in Lua, and a reader's chunk is "=(load)".
+        let name = match (given, source_name) {
+            (Some(name), _) | (None, Some(name)) => name,
+            (None, None) => vm.heap.intern(b"=(load)")?,
+        };
+        let shown = chunk_id(vm.heap.string(name));
+        let compiled = compile(&mut vm, source, name, &shown, prepaid)?;
+        loaded_result(&mut vm, compiled)
+    })();
+    drop(read);
+    vm.heap.release_transient(reserved);
+    load_result
 }
 
 /// Validates `name` as a [`ModuleName`] and reads its source through the host's loader.
@@ -664,18 +681,24 @@ fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
 }
 
 fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, LuaError> {
-    let source = read_module(vm, name)?;
-    let raw = std::str::from_utf8(name).expect("read_module validated UTF-8");
-    let chunk = format!("@{raw}");
-    let source_name = vm.heap.intern(chunk.as_bytes())?;
-    let function = match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
-        Ok(function) => function,
-        Err((_, message)) => {
-            return Err(vm.error(format!(
-                "error loading module '{}':\n\t{message}",
-                crate::shown(name)
-            )));
-        }
+    let function = {
+        let source = read_module(vm, name)?;
+        let source_bytes = source.capacity();
+        vm.with_transient(source_bytes, |vm| {
+            let raw = std::str::from_utf8(name).expect("read_module validated UTF-8");
+            let chunk = format!("@{raw}");
+            if chunk.len() > vm.limits.string_length {
+                return Err(vm.string_overflow());
+            }
+            let source_name = vm.heap.intern(chunk.as_bytes())?;
+            match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
+                Ok(function) => Ok(function),
+                Err((_, message)) => Err(vm.error(format!(
+                    "error loading module '{}':\n\t{message}",
+                    crate::shown(name)
+                ))),
+            }
+        })?
     };
     let slot = vm.stack.len();
     vm.push(function)?;
@@ -721,17 +744,24 @@ fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let raw = std::str::from_utf8(&name_bytes).expect("read_module_source validated UTF-8");
     let chunk = format!("@{raw}");
-    let source_name = vm.heap.intern(chunk.as_bytes())?;
-    let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::String(source_name))?;
-    let compiled = compile(
-        &mut vm,
-        &source,
-        source_name,
-        &chunk_id(chunk.as_bytes()),
-        0,
-    )?;
-    loaded_result(&mut vm, compiled)
+    if chunk.len() > vm.limits.string_length {
+        return Err(vm.string_overflow());
+    }
+    let source_bytes = source.capacity();
+    let compiled = vm.with_transient(source_bytes, |vm| {
+        let source_name = vm.heap.intern(chunk.as_bytes())?;
+        let mut vm = vm.root_guard();
+        vm.push_root(SlotVal::String(source_name))?;
+        compile(
+            &mut vm,
+            &source,
+            source_name,
+            &chunk_id(chunk.as_bytes()),
+            0,
+        )
+    })?;
+    drop(source);
+    loaded_result(vm, compiled)
 }
 
 fn dofile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -796,16 +826,24 @@ fn loader_host(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let raw = std::str::from_utf8(&path).expect("read_module_source validated UTF-8");
     let chunk = format!("@{raw}");
-    let source_name = vm.heap.intern(chunk.as_bytes())?;
-    let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::String(source_name))?;
-    match compile(
-        &mut vm,
-        &source,
-        source_name,
-        &chunk_id(chunk.as_bytes()),
-        0,
-    )? {
+    if chunk.len() > vm.limits.string_length {
+        return Err(vm.string_overflow());
+    }
+    let source_bytes = source.capacity();
+    let compiled = vm.with_transient(source_bytes, |vm| {
+        let source_name = vm.heap.intern(chunk.as_bytes())?;
+        let mut vm = vm.root_guard();
+        vm.push_root(SlotVal::String(source_name))?;
+        compile(
+            &mut vm,
+            &source,
+            source_name,
+            &chunk_id(chunk.as_bytes()),
+            0,
+        )
+    })?;
+    drop(source);
+    match compiled {
         Ok(function) => vm.results_slots(&[function]),
         Err((_, message)) => Err(vm.error(format!(
             "error loading module '{}':\n\t{message}",
@@ -905,7 +943,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = vm.check_string_local(args, 0)?;
     vm.charge_fuel(1 + vm.heap.string(name).len() as u64 / 16)?;
-    let name_bytes = vm.heap.string(name).to_vec();
+    let name_bytes = vm.heap.string_arc(name);
     let existing = vm.heap.raw_get(vm.loaded, SlotVal::String(name));
     let table = match existing {
         // The loaded table itself is require's mark of a module still loading, not a module.

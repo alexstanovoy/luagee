@@ -763,6 +763,26 @@ impl Vm {
         result
     }
 
+    /// Reserves `bytes` of transient scratch memory for the duration of `f`, releasing on return or unwind.
+    pub(crate) fn with_transient<T>(
+        &mut self,
+        bytes: usize,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.heap.add_transient(bytes)?;
+        struct TransientScope<'a> {
+            vm: &'a mut Vm,
+            bytes: usize,
+        }
+        impl Drop for TransientScope<'_> {
+            fn drop(&mut self) {
+                self.vm.heap.release_transient(self.bytes);
+            }
+        }
+        let scope = TransientScope { vm: self, bytes };
+        f(scope.vm)
+    }
+
     /// Starts an RAII scope for temporary GC roots held across re-entrant native calls.
     pub(crate) fn root_guard(&mut self) -> RootGuard<'_> {
         let saved = self.temp_roots.len();

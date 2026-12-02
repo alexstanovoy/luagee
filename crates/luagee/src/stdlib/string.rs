@@ -96,25 +96,31 @@ fn upper(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
-    let out = vm.heap.string(s).to_ascii_uppercase();
-    vm.push_string(&out)
+    vm.with_transient(len, |vm| {
+        let out = vm.heap.string(s).to_ascii_uppercase();
+        vm.push_string(&out)
+    })
 }
 
 fn lower(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
-    let out = vm.heap.string(s).to_ascii_lowercase();
-    vm.push_string(&out)
+    vm.with_transient(len, |vm| {
+        let out = vm.heap.string(s).to_ascii_lowercase();
+        vm.push_string(&out)
+    })
 }
 
 fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
-    let mut reversed = vm.heap.string(s).to_vec();
-    reversed.reverse();
-    vm.push_string(&reversed)
+    vm.with_transient(len, |vm| {
+        let mut reversed = vm.heap.string(s).to_vec();
+        reversed.reverse();
+        vm.push_string(&reversed)
+    })
 }
 
 fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -131,23 +137,25 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if total > vm.limits.string_length as u128 {
         return Err(vm.string_overflow());
     }
-    if total > (isize::MAX as u128).min(vm.heap.ceiling() as u128) {
-        return Err(LuaError::Limit(crate::Limit::Memory));
-    }
-    let total = total as usize;
-    charge_copy(vm, total)?;
-    crate::work::visit(crate::work::Work::Bytes, total);
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&s);
-    if count > 1 {
-        out.extend_from_slice(separator);
-    }
-    // The prefix is a whole repetition until the last (possibly partial) copy.
-    while out.len() < total {
-        let length = out.len().min(total - out.len());
-        out.extend_from_within(..length);
-    }
-    vm.push_string(&out)
+    let total = usize::try_from(total)
+        .ok()
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    vm.with_transient(total, |vm| {
+        charge_copy(vm, total)?;
+        crate::work::visit(crate::work::Work::Bytes, total);
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&s);
+        if count > 1 {
+            out.extend_from_slice(separator);
+        }
+        // The prefix is a whole repetition until the last (possibly partial) copy.
+        while out.len() < total {
+            let length = out.len().min(total - out.len());
+            out.extend_from_within(..length);
+        }
+        vm.push_string(&out)
+    })
 }
 
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -179,16 +187,21 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.charge_fuel(args.count as u64 / 4)?;
-    let mut out = Vec::with_capacity(args.count);
-    for i in 0..args.count {
-        let c = vm.check_integer(args, i)?;
-        let Ok(c) = u8::try_from(c) else {
-            return Err(vm.arg_error(args, i, "invalid value"));
-        };
-        out.push(c);
+    if args.count > vm.limits.string_length {
+        return Err(vm.string_overflow());
     }
-    vm.charge_fuel(out.len() as u64 / 16)?;
-    vm.push_string(&out)
+    vm.with_transient(args.count, |vm| {
+        let mut out = Vec::with_capacity(args.count);
+        for i in 0..args.count {
+            let c = vm.check_integer(args, i)?;
+            let Ok(c) = u8::try_from(c) else {
+                return Err(vm.arg_error(args, i, "invalid value"));
+            };
+            out.push(c);
+        }
+        vm.charge_fuel(out.len() as u64 / 16)?;
+        vm.push_string(&out)
+    })
 }
 
 /// Where `needle` first occurs in `haystack`: Knuth-Morris-Pratt, linear in both, whatever the bytes,

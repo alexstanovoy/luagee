@@ -602,3 +602,143 @@ fn compiler_parallel_assignment_releases_the_saved_weak_key_after_the_stores() {
         "expected complexity error, got {err:?}"
     );
 }
+
+#[test]
+fn transient_memory_accounted_in_load_reader_dofile_and_string_ops() {
+    // 1. Nested `load(reader)` must account buffered reader bytes against `Limits::memory`.
+    {
+        let limits = Limits::DEFAULT
+            .with_memory(256 << 10)
+            .with_module_size(256 << 10)
+            .with_scripts_size(64 << 20)
+            .with_module_count(1_000)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        let err = lua
+            .exec(
+                "nested_load_reader",
+                b"
+                local piece = '-- ' .. string.rep('x', 40000) .. '\\n'
+                local function go(depth)
+                    local count = 0
+                    local f, e = load(function()
+                        count = count + 1
+                        if count <= 3 then return piece end
+                        if count == 4 and depth < 12 then
+                            go(depth + 1)
+                        end
+                        return nil
+                    end)
+                    return f, e
+                end
+                go(1)
+                ",
+            )
+            .expect_err("nested load(reader) buffers must hit Limit::Memory");
+        assert_eq!(err, Error::Limit(Limit::Memory));
+    }
+
+    // 2. `dofile` must charge its loaded source bytes during compilation and release them before execution.
+    {
+        struct CommentModuleLoader {
+            source: Vec<u8>,
+        }
+        impl luagee::Loader for CommentModuleLoader {
+            fn load(&mut self, name: &luagee::ModuleName) -> Option<Vec<u8>> {
+                if name.file() == "big.lua" {
+                    Some(self.source.clone())
+                } else {
+                    None
+                }
+            }
+        }
+
+        // 2a. Oversized comment-only source exceeds remaining room during compile -> Limit::Memory.
+        let mut big_src = b"-- ".to_vec();
+        big_src.resize(260 << 10, b'a');
+        big_src.extend_from_slice(b"\nreturn 1\n");
+        let limits = Limits::DEFAULT
+            .with_memory(128 << 10)
+            .with_module_size(512 << 10)
+            .with_scripts_size(64 << 20)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        lua.set_loader(CommentModuleLoader { source: big_src });
+        let err = lua
+            .exec("dofile_oom", b"return dofile('big')")
+            .expect_err("dofile source must count against Limits::memory during compile");
+        assert_eq!(err, Error::Limit(Limit::Memory));
+
+        // 2b. Recursive `dofile` drops source before executing the chunk so memory does not stack across calls.
+        let mut rec_src = b"depth = (depth or 0) + 1\nif depth < 8 then return dofile('big') end\nreturn depth\n-- ".to_vec();
+        rec_src.resize(90 << 10, b'b');
+        let limits = Limits::DEFAULT
+            .with_memory(256 << 10)
+            .with_module_size(256 << 10)
+            .with_scripts_size(64 << 20)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        lua.set_loader(CommentModuleLoader { source: rec_src });
+        let out = lua
+            .exec("dofile_recursive", b"return dofile('big')")
+            .expect("recursive dofile must release source before calling chunk");
+        assert_eq!(out, vec![luagee::Value::Number(8.0)]);
+    }
+
+    // 3. `string.{rep,upper,lower,reverse,char}` must reserve transient bytes against remaining room.
+    for (name, script) in [
+        (
+            "rep",
+            &b"local pad = string.rep('p', 120000); return string.rep('a', 90000)"[..],
+        ),
+        (
+            "upper",
+            &b"local s = string.rep('a', 110000); return string.upper(s)"[..],
+        ),
+        (
+            "lower",
+            &b"local s = string.rep('A', 110000); return string.lower(s)"[..],
+        ),
+        (
+            "reverse",
+            &b"local s = string.rep('ab', 55000); return string.reverse(s)"[..],
+        ),
+    ] {
+        // Memory cap 256 KiB -> hard ceiling 320 KiB.
+        // Baseline (~55 KiB) + input/pad (~110-120 KiB) = ~170 KiB used -> ~150 KiB remaining.
+        // Allocating transient (90-110 KiB) + interning result (90-110 KiB) needs ~180-220 KiB > 150 KiB room.
+        let limits = Limits::DEFAULT
+            .with_memory(256 << 10)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        let err = lua
+            .exec(name, script)
+            .expect_err(&format!("string.{name} must account transient buffer"));
+        assert_eq!(err, Error::Limit(Limit::Memory), "string.{name}");
+    }
+
+    // 4. `string.char` must also reserve its transient buffer against remaining room.
+    {
+        let limits = Limits::DEFAULT
+            .with_memory(64 << 10)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        let err = lua
+            .exec(
+                "char_transient",
+                b"
+                local t = {}
+                for i = 1, 7000 do t[i] = 65 end
+                local pad = string.rep('z', 20000)
+                return string.char(unpack(t))
+                ",
+            )
+            .expect_err("string.char must account transient buffer");
+        assert_eq!(err, Error::Limit(Limit::Memory));
+    }
+}
