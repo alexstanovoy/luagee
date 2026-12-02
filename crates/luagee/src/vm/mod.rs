@@ -533,8 +533,10 @@ pub struct Vm {
     pub(crate) host_depth: u32,
     /// Depth of active `__gc` finalizer invocations (prevents automatic GC steps from preempting a running finalizer).
     pub(crate) finalizer_depth: u32,
-    /// Depth of active `Vm::unmetered` scopes (guards finalizer execution from ever running with `u64::MAX` fuel).
+    /// Depth of active `Vm::unmetered` scopes (guards finalizer/Lua execution from ever running with `u64::MAX` fuel).
     pub(crate) unmetered_depth: u32,
+    /// Fuel state saved when entering the outermost `Vm::unmetered` scope (preserves callback budgets across nested ops).
+    pub(crate) unmetered_saved_fuel: (u64, Limit),
     pub(crate) active_serial: u64,
     pub(super) next_serial: u64,
     /// How the running native was called.
@@ -767,23 +769,100 @@ impl Vm {
         RootGuard { vm: self, saved }
     }
 
+    /// Active call+tick fuel budget (`min(fuel_per_call, tick_fuel)` and its corresponding [`Limit`]).
+    #[inline]
+    pub(crate) fn active_call_fuel(&self) -> (u64, Limit) {
+        let budget = self.limits.fuel_per_call.min(self.tick_fuel);
+        let limit = if self.limits.fuel_per_call <= self.tick_fuel {
+            Limit::FuelPerCall
+        } else {
+            Limit::FuelPerTick
+        };
+        (budget, limit)
+    }
+
     /// Runs a trusted host operation outside script fuel accounting, restoring the fuel counter on return or unwind.
     pub(crate) fn unmetered<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
         struct FuelGuard<'a> {
             vm: &'a mut Vm,
             fuel: u64,
+            outermost: bool,
         }
         impl Drop for FuelGuard<'_> {
             fn drop(&mut self) {
                 self.vm.unmetered_depth = self.vm.unmetered_depth.saturating_sub(1);
                 if !self.vm.retired {
-                    self.vm.heap.fuel.left = self.fuel;
+                    if self.outermost && self.vm.host_depth > 0 {
+                        self.vm.heap.fuel.left = self.vm.unmetered_saved_fuel.0;
+                        self.vm.heap.fuel.limit = self.vm.unmetered_saved_fuel.1;
+                    } else {
+                        self.vm.heap.fuel.left = self.fuel;
+                    }
                 }
             }
         }
+        let outermost = self.unmetered_depth == 0;
+        if outermost {
+            self.unmetered_saved_fuel = (self.heap.fuel.left, self.heap.fuel.limit);
+        }
         self.unmetered_depth += 1;
         let fuel = std::mem::replace(&mut self.heap.fuel.left, u64::MAX);
-        let guard = FuelGuard { vm: self, fuel };
+        let guard = FuelGuard {
+            vm: self,
+            fuel,
+            outermost,
+        };
+        f(guard.vm)
+    }
+
+    /// Clamps `u64::MAX` unmetered fuel down to the active call+tick budget before entering Lua (e.g. from
+    /// `Lua::with_host_op`), zeroing `unmetered_depth` for the duration so nested Lua/finalizer calls share one
+    /// budget, deducting spent fuel on exit, and restoring the outer unmetered state.
+    pub(crate) fn with_metered_lua_fuel<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        if self.unmetered_depth == 0 {
+            return f(self);
+        }
+        struct MeteredGuard<'a> {
+            vm: &'a mut Vm,
+            prev_unmetered: u32,
+            prev_fuel: (u64, Limit),
+            budget: u64,
+            in_callback: bool,
+        }
+        impl Drop for MeteredGuard<'_> {
+            fn drop(&mut self) {
+                self.vm.unmetered_depth = self.prev_unmetered;
+                if !self.vm.retired {
+                    if self.in_callback {
+                        self.vm.unmetered_saved_fuel =
+                            (self.vm.heap.fuel.left, self.vm.heap.fuel.limit);
+                    } else {
+                        let spent = self.budget.saturating_sub(self.vm.heap.fuel.left);
+                        self.vm.tick_fuel = self.vm.tick_fuel.saturating_sub(spent);
+                    }
+                    self.vm.heap.fuel.left = self.prev_fuel.0;
+                    self.vm.heap.fuel.limit = self.prev_fuel.1;
+                }
+            }
+        }
+        let prev_unmetered = self.unmetered_depth;
+        let prev_fuel = (self.heap.fuel.left, self.heap.fuel.limit);
+        let in_callback = self.host_depth > 0;
+        let (budget, limit) = if in_callback {
+            self.unmetered_saved_fuel
+        } else {
+            self.active_call_fuel()
+        };
+        self.unmetered_depth = 0;
+        self.heap.fuel.left = budget;
+        self.heap.fuel.limit = limit;
+        let guard = MeteredGuard {
+            vm: self,
+            prev_unmetered,
+            prev_fuel,
+            budget,
+            in_callback,
+        };
         f(guard.vm)
     }
 
@@ -851,6 +930,7 @@ impl Vm {
             host_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
+            unmetered_saved_fuel: (limits.fuel_per_call, Limit::FuelPerCall),
             active_serial: 0,
             next_serial: 0,
             call_site: CallSite::None,
@@ -908,6 +988,7 @@ impl Vm {
             host_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
+            unmetered_saved_fuel: (0, Limit::FuelPerCall),
             active_serial: 0,
             next_serial: 0,
             call_site: CallSite::None,

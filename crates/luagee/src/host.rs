@@ -291,13 +291,15 @@ impl Vm {
     /// Propagate `LuaError::Limit` unchanged. Results and runtime error values stay rooted until this callback ends.
     /// Pin any value retained beyond the callback. Expired `Args` cannot read another callback's frame.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
-        self.charge_fuel(0)?;
-        if self.host_depth == 0 {
-            return Err(
-                self.error("Vm::call requires an active host callback; use Lua::call at top level")
-            );
-        }
-        self.unwind_scope(|vm| vm.call_callback(function, args))
+        self.with_metered_lua_fuel(|vm| {
+            vm.charge_fuel(0)?;
+            if vm.host_depth == 0 {
+                return Err(vm.error(
+                    "Vm::call requires an active host callback; use Lua::call at top level",
+                ));
+            }
+            vm.unwind_scope(|vm| vm.call_callback(function, args))
+        })
     }
 
     pub(crate) fn reentrant_op<T>(
@@ -628,41 +630,47 @@ impl Vm {
 
     /// Metamethod-aware `object[key]` (`__index`).
     pub fn get_table(&mut self, object: Value, key: Value) -> Result<Value, LuaError> {
-        self.reentrant_op(|vm| {
-            vm.charge_fuel(1)?;
-            vm.validate(object)?;
-            vm.validate(key)?;
-            let slot = vm.index(
-                SlotVal::from_validated(object),
-                SlotVal::from_validated(key),
-            )?;
-            Ok(vm.to_value(slot))
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(1)?;
+                vm.validate(object)?;
+                vm.validate(key)?;
+                let slot = vm.index(
+                    SlotVal::from_validated(object),
+                    SlotVal::from_validated(key),
+                )?;
+                Ok(vm.to_value(slot))
+            })
         })
     }
 
     /// Metamethod-aware `object[key] = value` (`__newindex`).
     pub fn set_table(&mut self, object: Value, key: Value, value: Value) -> Result<(), LuaError> {
-        self.reentrant_op(|vm| {
-            vm.charge_fuel(1)?;
-            vm.validate(object)?;
-            vm.validate(key)?;
-            vm.validate(value)?;
-            vm.set_index(
-                SlotVal::from_validated(object),
-                SlotVal::from_validated(key),
-                SlotVal::from_validated(value),
-            )?;
-            Ok(())
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(1)?;
+                vm.validate(object)?;
+                vm.validate(key)?;
+                vm.validate(value)?;
+                vm.set_index(
+                    SlotVal::from_validated(object),
+                    SlotVal::from_validated(key),
+                    SlotVal::from_validated(value),
+                )?;
+                Ok(())
+            })
         })
     }
 
     /// Metamethod-aware `#value` (`__len`).
     pub fn len(&mut self, value: Value) -> Result<Value, LuaError> {
-        self.reentrant_op(|vm| {
-            vm.charge_fuel(1)?;
-            vm.validate(value)?;
-            let slot = vm.length(SlotVal::from_validated(value))?;
-            Ok(vm.to_value(slot))
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(1)?;
+                vm.validate(value)?;
+                let slot = vm.length(SlotVal::from_validated(value))?;
+                Ok(vm.to_value(slot))
+            })
         })
     }
 
@@ -698,21 +706,25 @@ impl Vm {
 
     /// Metamethod-aware equality (`==`, calling `__eq`).
     pub fn values_equal(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
-        self.reentrant_op(|vm| {
-            vm.charge_fuel(1)?;
-            vm.validate(a)?;
-            vm.validate(b)?;
-            vm.equal(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(1)?;
+                vm.validate(a)?;
+                vm.validate(b)?;
+                vm.equal(SlotVal::from_validated(a), SlotVal::from_validated(b))
+            })
         })
     }
 
     /// Metamethod-aware less-than (`<`, calling `__lt`).
     pub fn values_less_than(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
-        self.reentrant_op(|vm| {
-            vm.charge_fuel(1)?;
-            vm.validate(a)?;
-            vm.validate(b)?;
-            vm.less_than(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(1)?;
+                vm.validate(a)?;
+                vm.validate(b)?;
+                vm.less_than(SlotVal::from_validated(a), SlotVal::from_validated(b))
+            })
         })
     }
 
@@ -725,18 +737,20 @@ impl Vm {
             self.validate(values[0])?;
             return Ok(values[0]);
         }
-        self.reentrant_op(|vm| {
-            for &v in values {
-                vm.validate(v)?;
-            }
-            let first = vm.stack.len();
-            for &v in values {
-                vm.push(SlotVal::from_validated(v))?;
-            }
-            let last = vm.stack.len() - 1;
-            let mut culprit = None;
-            let slot = vm.concat(first, last, &mut culprit)?;
-            Ok(vm.to_value(slot))
+        self.with_metered_lua_fuel(|vm| {
+            vm.reentrant_op(|vm| {
+                for &v in values {
+                    vm.validate(v)?;
+                }
+                let first = vm.stack.len();
+                for &v in values {
+                    vm.push(SlotVal::from_validated(v))?;
+                }
+                let last = vm.stack.len() - 1;
+                let mut culprit = None;
+                let slot = vm.concat(first, last, &mut culprit)?;
+                Ok(vm.to_value(slot))
+            })
         })
     }
 
@@ -1147,37 +1161,39 @@ impl Vm {
         args: &[Value],
         handler: Value,
     ) -> Result<PcallOutcome, LuaError> {
-        self.charge_fuel(0)?;
-        self.validate(handler)?;
-        let handler_slot = SlotVal::from_validated(handler);
-        self.unwind_scope(|vm| {
-            let slot = vm.stack.len();
-            let top = vm.top;
-            let outcome = vm.protect_with_checked(handler_slot, |vm| {
-                let count = vm.invoke_host_args(slot, function, args)?;
-                if vm.yielding {
-                    vm.yielding = false;
-                    return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
-                }
-                if vm.gc_requested || vm.heap.memory > vm.heap.cap {
-                    vm.gc_point()?;
-                }
+        self.with_metered_lua_fuel(|vm| {
+            vm.charge_fuel(0)?;
+            vm.validate(handler)?;
+            let handler_slot = SlotVal::from_validated(handler);
+            vm.unwind_scope(|vm| {
+                let slot = vm.stack.len();
+                let top = vm.top;
+                let outcome = vm.protect_with_checked(handler_slot, |vm| {
+                    let count = vm.invoke_host_args(slot, function, args)?;
+                    if vm.yielding {
+                        vm.yielding = false;
+                        return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
+                    }
+                    if vm.gc_requested || vm.heap.memory > vm.heap.cap {
+                        vm.gc_point()?;
+                    }
+                    let owner = vm.owner;
+                    let results: Vec<Value> = vm.stack[slot..slot + count]
+                        .iter()
+                        .map(|&v| v.to_value(owner))
+                        .collect();
+                    vm.stack.truncate(slot);
+                    Ok(results)
+                });
+                vm.yielding = false;
+                vm.top = top;
+                let outcome = outcome?;
                 let owner = vm.owner;
-                let results: Vec<Value> = vm.stack[slot..slot + count]
-                    .iter()
-                    .map(|&v| v.to_value(owner))
-                    .collect();
-                vm.stack.truncate(slot);
-                Ok(results)
-            });
-            vm.yielding = false;
-            vm.top = top;
-            let outcome = outcome?;
-            let owner = vm.owner;
-            Ok(match outcome {
-                Ok(results) => PcallOutcome::Ok(results),
-                Err((val, false)) => PcallOutcome::Err(val.to_value(owner)),
-                Err((val, true)) => PcallOutcome::HandlerErr(val.to_value(owner)),
+                Ok(match outcome {
+                    Ok(results) => PcallOutcome::Ok(results),
+                    Err((val, false)) => PcallOutcome::Err(val.to_value(owner)),
+                    Err((val, true)) => PcallOutcome::HandlerErr(val.to_value(owner)),
+                })
             })
         })
     }
@@ -1269,26 +1285,28 @@ impl Vm {
         func: Option<Value>,
         args: &[Value],
     ) -> Result<ResumeOutcome, LuaError> {
-        self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-        self.validate(Value::Thread(thread))?;
-        let func_slot = match func {
-            Some(f) => {
-                self.validate(f)?;
-                Some(SlotVal::from_validated(f))
+        self.with_metered_lua_fuel(|vm| {
+            vm.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+            vm.validate(Value::Thread(thread))?;
+            let func_slot = match func {
+                Some(f) => {
+                    vm.validate(f)?;
+                    Some(SlotVal::from_validated(f))
+                }
+                None => None,
+            };
+            let mut arg_slots = Vec::with_capacity(args.len());
+            for &a in args {
+                vm.validate(a)?;
+                arg_slots.push(SlotVal::from_validated(a));
             }
-            None => None,
-        };
-        let mut arg_slots = Vec::with_capacity(args.len());
-        for &a in args {
-            self.validate(a)?;
-            arg_slots.push(SlotVal::from_validated(a));
-        }
-        self.unwind_scope(|vm| {
-            let outcome = vm.resume_host(thread.0.to_local(), func_slot, arg_slots)?;
-            if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
-                vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-            }
-            Ok(outcome)
+            vm.unwind_scope(|vm| {
+                let outcome = vm.resume_host(thread.0.to_local(), func_slot, arg_slots)?;
+                if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
+                    vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+                }
+                Ok(outcome)
+            })
         })
     }
 

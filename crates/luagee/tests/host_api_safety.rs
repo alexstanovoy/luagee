@@ -54,6 +54,7 @@ pub fn contracts() {
     new_boundary_apis_reject_stale_and_foreign_handles();
     syntax_error_line_survives_colons_in_chunk_name();
     public_vm_lua_entering_methods_unwind_frames_on_caught_error();
+    finalizer_guard_does_not_amplify_fuel_and_with_host_op_clamps_lua_ops();
     #[cfg(not(target_arch = "wasm32"))]
     with_budget_panic_retires_the_interpreter();
     #[cfg(not(target_arch = "wasm32"))]
@@ -904,4 +905,134 @@ fn public_vm_lua_entering_methods_unwind_frames_on_caught_error() {
         .expect("caught errors in host Vm::* methods must cleanly unwind frames");
     assert_eq!(out.len(), 1);
     assert_eq!(lua.bytes(out[0]), Some(b"ok".as_slice()));
+}
+
+#[cfg_attr(test, test)]
+fn finalizer_guard_does_not_amplify_fuel_and_with_host_op_clamps_lua_ops() {
+    // 1. Nested `__gc` finalizers triggered inside `with_host_op(|vm| vm.gc_collect())`
+    //    must share one call budget instead of refilling `fuel_per_call` at every nesting level.
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(2_000)
+            .with_fuel_per_tick(50_000),
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .expect("lua");
+    lua.exec(
+        "setup_fin_amp",
+        b"
+        ticks = 0
+        local mt = {}
+        mt.__gc = function()
+            ticks = ticks + 1
+            local s = 0
+            for i = 1, 300 do s = s + i end
+            if ticks < 30 then
+                local p = newproxy(true)
+                getmetatable(p).__gc = mt.__gc
+                p = nil
+                collectgarbage('collect')
+            end
+        end
+        local root = newproxy(true)
+        getmetatable(root).__gc = mt.__gc
+        root = nil
+        ",
+    )
+    .expect("setup_fin_amp");
+    let fin_res = lua.with_host_op(luagee::Vm::gc_collect);
+    assert_eq!(
+        fin_res,
+        Err(Error::Limit(luagee::Limit::FuelPerCall)),
+        "nested finalizers under with_host_op must exhaust a single fuel_per_call budget"
+    );
+    let ticks = lua
+        .with_host_op(|vm| {
+            let g = vm.globals();
+            vm.raw_get_field(g, b"ticks")
+        })
+        .expect("read ticks");
+    assert!(
+        matches!(ticks, Value::Number(n) if n < 10.0),
+        "expected nested finalizers to stop after a few ticks, got {ticks:?}"
+    );
+
+    // 2. Lua-entering Vm methods called inside `with_host_op` must enforce active call+tick fuel.
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(500)
+            .with_fuel_per_tick(500),
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .expect("lua");
+    lua.exec(
+        "setup_meta",
+        b"
+        local function spin()
+            local s = 0
+            for i = 1, 100000 do s = s + i end
+            return s
+        end
+        local mt = {
+            __index = spin,
+            __newindex = spin,
+            __len = spin,
+            __eq = spin,
+            __lt = spin,
+            __concat = spin,
+        }
+        t1 = setmetatable({}, mt)
+        t2 = setmetatable({}, mt)
+        ud = newproxy(true)
+        getmetatable(ud).__len = spin
+        ",
+    )
+    .expect("setup_meta");
+    let t1 = lua.global("t1").expect("t1");
+    let t2 = lua.global("t2").expect("t2");
+    let ud = lua.global("ud").expect("ud");
+    let k = lua.string(b"k").expect("k");
+
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.get_table(t1, k)),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
+    // Tick fuel was consumed by the clamped get_table above; next call hits FuelPerTick.
+    assert_eq!(
+        lua.with_host_op(|vm| vm.get_table(t1, k)),
+        Err(Error::Limit(luagee::Limit::FuelPerTick))
+    );
+
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.set_table(t1, k, Value::Number(1.0))),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.len(ud)),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.values_equal(t1, t2)),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.values_less_than(t1, t2)),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
+    lua.begin_tick();
+    assert_eq!(
+        lua.with_host_op(|vm| vm.concat_values(&[t1, t2])),
+        Err(Error::Limit(luagee::Limit::FuelPerCall))
+    );
 }

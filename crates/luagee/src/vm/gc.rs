@@ -1596,7 +1596,7 @@ struct FinalizerGuard<'a> {
     vm: &'a mut Vm,
     prev_native_depth: u32,
     prev_finalizer_depth: u32,
-    restored_fuel: Option<(u64, Limit)>,
+    restored_fuel: Option<(u32, u64, Limit, bool)>,
 }
 
 impl<'a> FinalizerGuard<'a> {
@@ -1605,12 +1605,21 @@ impl<'a> FinalizerGuard<'a> {
         vm.enter_native()?;
         let prev_finalizer_depth = vm.finalizer_depth;
         vm.finalizer_depth += 1;
-        // Defense in depth: never allow script `__gc` code to execute with `u64::MAX` unmetered fuel.
-        let restored_fuel = if vm.unmetered_depth > 0 {
+        // Defense in depth: never allow script `__gc` code to execute with `u64::MAX` unmetered fuel,
+        // and never refill fuel for nested finalizers (`prev_finalizer_depth > 0`).
+        let restored_fuel = if vm.unmetered_depth > 0 && prev_finalizer_depth == 0 {
+            let prev_unmetered = vm.unmetered_depth;
             let prev = (vm.heap.fuel.left, vm.heap.fuel.limit);
-            vm.heap.fuel.left = vm.limits.fuel_per_call;
-            vm.heap.fuel.limit = Limit::FuelPerCall;
-            Some(prev)
+            let in_callback = vm.host_depth > 0;
+            let (budget, limit) = if in_callback {
+                vm.unmetered_saved_fuel
+            } else {
+                (vm.limits.fuel_per_call, Limit::FuelPerCall)
+            };
+            vm.unmetered_depth = 0;
+            vm.heap.fuel.left = budget;
+            vm.heap.fuel.limit = limit;
+            Some((prev_unmetered, prev.0, prev.1, in_callback))
         } else {
             None
         };
@@ -1627,8 +1636,13 @@ impl Drop for FinalizerGuard<'_> {
     fn drop(&mut self) {
         self.vm.native_depth = self.prev_native_depth;
         self.vm.finalizer_depth = self.prev_finalizer_depth;
-        if let Some((fuel, limit)) = self.restored_fuel {
+        if let Some((prev_unmetered, fuel, limit, in_callback)) = self.restored_fuel {
+            self.vm.unmetered_depth = prev_unmetered;
             if !self.vm.retired {
+                if in_callback {
+                    self.vm.unmetered_saved_fuel =
+                        (self.vm.heap.fuel.left, self.vm.heap.fuel.limit);
+                }
                 self.vm.heap.fuel.left = fuel;
                 self.vm.heap.fuel.limit = limit;
             }
