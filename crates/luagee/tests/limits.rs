@@ -500,3 +500,35 @@ fn compiler_goto_propagation_and_control_flow_fuel_accounting() {
         run_fuel(b"local a, b, c = 2, 1, 1") + 1
     );
 }
+
+#[test]
+fn compiler_comparison_clears_both_temporary_operands_before_gc() {
+    let limits = Limits::DEFAULT.with_memory(131_072);
+    for (name, cond) in [
+        ("lhs_temp", "w[1] ~= (1 + 2)"),
+        ("rhs_temp", "(1 + 2) ~= w[1]"),
+    ] {
+        let mut lua = Lua::new(limits, KEYS).expect("lua");
+        // Allocate inside a goto loop that never writes to the comparison's temporary registers
+        // so GC can collect `w[1]` only if `Op::Eq` cleared its dead temporary operand.
+        let script = format!(
+            "local w = setmetatable({{ {{}} }}, {{ __mode = 'v' }})\n\
+             local sink = 0\n\
+             local n = 0\n\
+             if {cond} then\n\
+                 ::alloc::\n\
+                 sink = {{}}\n\
+                 n = n + 1\n\
+                 if n < 2000 then\n\
+                     goto alloc\n\
+                 end\n\
+             end\n\
+             return w[1] == nil"
+        );
+        assert_eq!(
+            lua.exec(name, script.as_bytes()),
+            Ok(vec![luagee::Value::Boolean(true)]),
+            "{name}: dead comparison temporary must not pin weak value"
+        );
+    }
+}
