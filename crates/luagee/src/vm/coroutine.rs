@@ -8,19 +8,34 @@ use super::{
     CallSite, Exec, FRAME_BOUNDARY, LuaError, Pending, THREAD_BYTES, ThreadState, ThreadStatus, Vm,
 };
 
+const INITIAL_STACK_SLOTS: usize = 4;
+const INITIAL_STACK_BYTES: usize = INITIAL_STACK_SLOTS * SLOT_BYTES;
+
+impl ThreadState {
+    fn seed_stack(&mut self, function: SlotVal) {
+        debug_assert_eq!(self.stack.capacity(), 0);
+        debug_assert_eq!(self.charged, 0);
+        self.stack.reserve_exact(INITIAL_STACK_SLOTS);
+        self.stack.push(function);
+        self.charged = self.stack.capacity() * SLOT_BYTES;
+        debug_assert_eq!(self.charged, INITIAL_STACK_BYTES);
+    }
+}
+
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
         let ceiling = self.heap.ceiling();
+        let bytes = THREAD_BYTES + INITIAL_STACK_BYTES;
         let id = alloc_in_arena(
             &mut self.heap.threads,
             &mut self.heap.memory,
             ceiling,
             &mut self.heap.fuel,
             (self.heap.phase, &mut self.heap.swept_delta),
-            (THREAD_BYTES, THREAD_BYTES, THREAD_BYTES),
+            (bytes, bytes, THREAD_BYTES),
             || {
                 let mut thread = ThreadState::new();
-                thread.stack.push(function);
+                thread.seed_stack(function);
                 thread
             },
         )?;
@@ -56,8 +71,12 @@ impl Vm {
                 let msg = self.new_string_slot(b"cannot resume empty coroutine")?;
                 return Ok(super::ResumeOutcome::Error(self.to_value(msg)));
             };
+            self.heap.charge(INITIAL_STACK_BYTES)?;
+            if self.is_thread_swept(co) {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(INITIAL_STACK_BYTES);
+            }
             self.heap.barrier(f);
-            self.heap.threads.get_mut(co).stack.push(f);
+            self.heap.threads.get_mut(co).seed_stack(f);
         }
         let outcome = self.resume(co, args)?;
         let owner = self.owner;
@@ -346,4 +365,111 @@ enum CoroutineEntry {
     Execute,
     Native(LocalHandle, usize),
     Resumable(ResumableBuiltin, usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GcStress, Keys, Limits, Lua, ResumeOutcome};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn fresh_coroutine_stacks_are_charged_and_refunded_without_sweep_drift() {
+        const COUNT: usize = 1000;
+        let mut measurements = Vec::new();
+        for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT,
+                Keys {
+                    hash: [17, 19],
+                    random: 0,
+                },
+            )
+            .unwrap();
+            lua.set_gc_stress(stress);
+            let stack_charges = Arc::new(Mutex::new(Vec::new()));
+            let seen = stack_charges.clone();
+            let entry = lua
+                .function(
+                    "empty",
+                    Arc::new(move |vm, _| {
+                        seen.lock().unwrap().push(vm.stack_charged);
+                        Ok(0)
+                    }),
+                )
+                .unwrap();
+            lua.pin(entry).unwrap();
+            let vm = lua.vm();
+            let mut threads = Vec::new();
+            for _ in 0..COUNT {
+                let co = vm.create_thread(entry).unwrap();
+                vm.pin(crate::Value::Thread(co)).unwrap();
+                threads.push(co);
+            }
+            let initial_charge: usize = threads
+                .iter()
+                .map(|co| vm.heap.threads.get(co.0.to_local()).charged)
+                .sum();
+            vm.collect().unwrap();
+            let before = vm.memory();
+            for co in threads {
+                assert!(
+                    matches!(vm.resume_thread(co, None, &[]), Ok(ResumeOutcome::Returned(values)) if values.is_empty())
+                );
+            }
+            let after = vm.memory();
+            vm.collect().unwrap();
+            measurements.push((
+                stress,
+                initial_charge,
+                before as isize - after as isize,
+                after as isize - vm.memory() as isize,
+                stack_charges.lock().unwrap().iter().sum::<usize>(),
+            ));
+        }
+        let stack_bytes = COUNT * 4 * SLOT_BYTES;
+        for (stress, initial, refunded, drift, running) in measurements {
+            assert_eq!(
+                (initial, refunded, drift, running),
+                (stack_bytes, stack_bytes as isize, 0, stack_bytes),
+                "{stress:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_seeded_coroutine_charges_its_stack_on_first_resume() {
+        for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT,
+                Keys {
+                    hash: [17, 19],
+                    random: 0,
+                },
+            )
+            .unwrap();
+            lua.set_gc_stress(stress);
+            let entry = lua
+                .function(
+                    "stack_charge",
+                    Arc::new(|vm, _| {
+                        let charged = vm.stack_charged;
+                        vm.results(&[crate::Value::Number(charged as f64)])
+                    }),
+                )
+                .unwrap();
+            let vm = lua.vm();
+            let co = vm.new_empty_thread().unwrap();
+            let before = vm.memory();
+            let Ok(ResumeOutcome::Returned(values)) = vm.resume_thread(co, Some(entry), &[]) else {
+                panic!("host-seeded coroutine must return");
+            };
+            assert_eq!(
+                values,
+                [crate::Value::Number((4 * SLOT_BYTES) as f64)],
+                "{stress:?}"
+            );
+            assert_eq!(vm.memory(), before, "{stress:?}");
+        }
+    }
 }

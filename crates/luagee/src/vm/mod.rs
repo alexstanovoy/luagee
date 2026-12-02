@@ -1704,9 +1704,14 @@ impl Vm {
 
     #[inline]
     pub(super) fn is_current_thread_swept(&self) -> bool {
+        self.is_thread_swept(self.current)
+    }
+
+    #[inline]
+    fn is_thread_swept(&self, thread: LocalHandle) -> bool {
         self.heap.phase == Phase::Sweeping
             && (self.heap.threads.is_sweep_done()
-                || (self.current.index() as usize) < self.heap.threads.swept_cursor())
+                || (thread.index() as usize) < self.heap.threads.swept_cursor())
     }
 
     /// Charges the running coroutine's stack and frames up to `bytes` before growing storage.
