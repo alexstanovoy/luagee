@@ -99,9 +99,6 @@ run_capi_suite_generic() {
     local pin_gc=${12}
     local pin_memory=${13:-} pin_stress_fuel=${14:-} pin_stress_memory=${15:-}
     local cflags=(-std=c11 -O2 -Wall -Wextra -Werror)
-    if [ "$suite_name" = mpv ]; then
-        cflags+=(-DNDEBUG)
-    fi
 
     ensure_capi_built
     ensure_ref_built
@@ -155,24 +152,23 @@ run_capi_suite_generic() {
             line_b=$(printf '%s\n' "$out" | grep '^seed-B:')
             line_gc=$(printf '%s\n' "$out" | grep '^gc-stress:')
 
-            local sha_a sha_b sha_gc fuel_a fuel_b gc_a gc_b gc_gc
+            local sha_a sha_b sha_gc fuel_a fuel_b
             sha_a=$(extract_field "$line_a" "$sha_key")
             sha_b=$(extract_field "$line_b" "$sha_key")
             sha_gc=$(extract_field "$line_gc" "$sha_key")
             fuel_a=$(extract_field "$line_a" "$fuel_key")
             fuel_b=$(extract_field "$line_b" "$fuel_key")
-            gc_a=$(extract_field "$line_a" udata_gc)
-            gc_b=$(extract_field "$line_b" udata_gc)
-            gc_gc=$(extract_field "$line_gc" udata_gc)
 
             assert_eq "$suite_name/$compiler.$link_kind seed-A $sha_key" "$sha_a" "$pin_sha"
             assert_eq "$suite_name/$compiler.$link_kind seed-B $sha_key" "$sha_b" "$pin_sha"
             assert_eq "$suite_name/$compiler.$link_kind gc-stress $sha_key" "$sha_gc" "$pin_sha"
             assert_eq "$suite_name/$compiler.$link_kind seed-A $fuel_key" "$fuel_a" "$pin_fuel"
             assert_eq "$suite_name/$compiler.$link_kind seed-B $fuel_key" "$fuel_b" "$pin_fuel"
-            assert_eq "$suite_name/$compiler.$link_kind seed-A udata_gc" "$gc_a" "$pin_gc"
-            assert_eq "$suite_name/$compiler.$link_kind seed-B udata_gc" "$gc_b" "$pin_gc"
-            assert_eq "$suite_name/$compiler.$link_kind gc-stress udata_gc" "$gc_gc" "$pin_gc"
+            if [ -n "$pin_gc" ]; then
+                assert_eq "$suite_name/$compiler.$link_kind seed-A udata_gc" "$(extract_field "$line_a" udata_gc)" "$pin_gc"
+                assert_eq "$suite_name/$compiler.$link_kind seed-B udata_gc" "$(extract_field "$line_b" udata_gc)" "$pin_gc"
+                assert_eq "$suite_name/$compiler.$link_kind gc-stress udata_gc" "$(extract_field "$line_gc" udata_gc)" "$pin_gc"
+            fi
 
             if [ -n "$pin_memory" ]; then
                 assert_eq "$suite_name/$compiler.$link_kind seed-A memory" "$(extract_field "$line_a" memory)" "$pin_memory"
@@ -222,10 +218,14 @@ run_capi_suite_generic() {
     fi
 
     rm -rf -- "$tmpdir"
+    local accounting="$fuel_key=$pin_fuel"
+    if [ -n "$pin_gc" ]; then
+        accounting+=" udata_gc=$pin_gc"
+    fi
     if [ -n "$full_sha_key" ]; then
-        echo "$banner ($sha_key=$pin_sha $full_sha_key=$pin_full_sha $fuel_key=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+        echo "$banner ($sha_key=$pin_sha $full_sha_key=$pin_full_sha $accounting compilers=gcc+clang link=so+a)"
     else
-        echo "$banner ($sha_key=$pin_sha $fuel_key=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+        echo "$banner ($sha_key=$pin_sha $accounting compilers=gcc+clang link=so+a)"
     fi
 }
 
@@ -290,7 +290,7 @@ run_mpv() {
         mpv MPV-SUITE-OK "" tools/suites/mpv_capi_harness.c \
         1 sha256 "" fuel \
         e8d9bd09a5ed5e36a3e993276ee81e7293cb41173f292557169bc80adba0d9e0 \
-        "" 4566 0 124752 4566 95717
+        "" 4566 "" 124752 4566 95717
 }
 
 run_capi_suites() {

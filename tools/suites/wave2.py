@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -36,18 +37,20 @@ def check(label, actual, expected):
         raise ValueError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
-def verify_file(path, expected):
-    check(f"{path.name} SHA-256", digest(path.read_bytes()), expected)
+def verified_bytes(path, expected):
+    data = path.read_bytes()
+    check(f"{path.name} SHA-256", digest(data), expected)
+    return data
 
 
 def fetch_archive(name, fetch):
+    """Return the exact verified bytes so extraction never reopens the cache."""
     pin = PINS[name]
     commit, repo = pin["commit"], pin["repo"]
     suffix = ".tar" if name == "fennel" else ".tar.gz"
     archive = CACHE / f"{name}-{commit}{suffix}"
     if archive.is_file():
-        verify_file(archive, pin["archive_sha256"])
-        return archive
+        return verified_bytes(archive, pin["archive_sha256"])
     if not fetch:
         return None
 
@@ -63,15 +66,15 @@ def fetch_archive(name, fetch):
                            check=True, timeout=TIMEOUT)
             fetched = subprocess.check_output([*git, "rev-parse", "FETCH_HEAD"], text=True).strip()
             check("Fennel fetched commit", fetched, commit)
-            subprocess.run([*git, "archive", "--format=tar", "--prefix=fennel/",
+            subprocess.run([*git, "-c", "tar.umask=0002", "archive", "--format=tar", "--prefix=fennel/",
                             f"--output={partial}", commit], check=True)
         else:
             url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
             subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
                             "--retry", "2", "--max-time", "90", "--output", partial, url], check=True)
-        verify_file(partial, pin["archive_sha256"])
+        data = verified_bytes(partial, pin["archive_sha256"])
         partial.replace(archive)
-    return archive
+    return data
 
 
 def lua_environment():
@@ -88,13 +91,23 @@ def lua_quote(data):
 
 
 def write_file(destination, name, data):
-    path = destination / name
+    parts = name.split("/")
+    if "\\" in name or Path(name).drive or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"invalid staged file path: {name!r}")
+    path = destination.joinpath(*parts)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    with path.open("xb") as target:
+        target.write(data)
 
 
 def write_input(destination, name, data):
     write_file(destination, f"inputs/{name}.lua", f"return {lua_quote(data)}\n".encode("ascii"))
+
+
+def adapt_spec(path, old, new):
+    original = path.read_bytes()
+    check(f"{path.name} compatibility edit count", original.count(old), 1)
+    path.write_bytes(original.replace(old, new))
 
 
 def archive_root(bundle):
@@ -110,21 +123,22 @@ def read_member(bundle, root, name):
 
 
 def build_fennel(bundle, root, destination):
-    verify_file(LUA51.parents[2] / "lua-5.1.5.tar.gz", LUA51_SHA256)
+    verified_bytes(LUA51.parents[2] / "lua-5.1.5.tar.gz", LUA51_SHA256)
     with tempfile.TemporaryDirectory(prefix=".bootstrap-", dir=destination) as directory:
         build = Path(directory)
         files = [member.name.removeprefix(f"{root}/") for member in bundle.getmembers()
                  if member.isfile() and member.name.startswith((f"{root}/src/", f"{root}/bootstrap/"))]
         for name in ["Makefile", *files]:
             write_file(build, name, read_member(bundle, root, name))
+        # Give Make a fixed relative command so it never expands the host path.
+        shutil.copy2(LUA51, build / "lua51")
         env = lua_environment()
-        for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
+        for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES"):
             env.pop(key, None)
-        subprocess.run(["make", "-s", f"LUA={shlex.quote(str(LUA51))}", "fennel.lua"],
+        subprocess.run(["make", "-s", "LUA=./lua51", "fennel.lua"],
                        cwd=build, env=env, check=True, timeout=TIMEOUT)
         compiler = build / "fennel.lua"
-        verify_file(compiler, PINS["fennel"]["bootstrap_sha256"])
-        shutil.copyfile(compiler, destination / "fennel.lua")
+        write_file(destination, "fennel.lua", verified_bytes(compiler, PINS["fennel"]["bootstrap_sha256"]))
 
 
 def stage_upstream(name, bundle, destination):
@@ -156,10 +170,11 @@ def stage_upstream(name, bundle, destination):
             if member.name.startswith((f"{root}/jumper/", f"{root}/specs/")) and member.name.endswith(".lua"):
                 copy(member.name.removeprefix(f"{root}/"))
         # Fix one invalid escape in a test label while preserving its assertion.
-        spec = destination / "specs/pathfinder_specs.lua"
-        original = spec.read_bytes()
-        check("Jumper backslash-backtick count", original.count(b"\\\x60"), 1)
-        spec.write_bytes(original.replace(b"\\\x60", b"\\'"))
+        adapt_spec(destination / "specs/pathfinder_specs.lua", b"\\\x60", b"\\'")
+        # False is ignored. Seed a numeric item so the other inputs reach the comparator.
+        adapt_spec(destination / "specs/bheap_specs.lua",
+                   b"h:push(false)\n\t\t\tassert_error(pcall(h.push, h, false))",
+                   b"h:push(1)\n\t\t\th:push(false)\n\t\t\tassert_equal(h._size, 1)")
     elif name == "teal":
         copy("tl.lua")
         copy("spec/api/v2/gen_spec.lua")
@@ -179,6 +194,9 @@ def stage_upstream(name, bundle, destination):
 
 
 def stage_suite(name, destination, fetch=False):
+    if destination.is_symlink() or (destination.exists() and
+                                    (not destination.is_dir() or any(destination.iterdir()))):
+        raise ValueError(f"suite staging destination must be an empty directory: {destination}")
     archive = fetch_archive(name, fetch)
     if archive is None:
         return False
@@ -188,13 +206,16 @@ def stage_suite(name, destination, fetch=False):
         subprocess.run([ROOT / "tools/ref/build.sh"], cwd=ROOT, stdout=subprocess.DEVNULL,
                        check=True, timeout=TIMEOUT)
 
-    destination.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive) as bundle:
-        stage_upstream(name, bundle, destination)
-    for source in sorted((DRIVERS / name).glob("*.lua")):
-        shutil.copyfile(source, destination / source.name)
-    if name != "mpv":
-        shutil.copyfile(DRIVERS / "survey.lua", destination / "survey.lua")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{name}-stage-", dir=destination.parent) as directory:
+        staged = Path(directory)
+        with tarfile.open(fileobj=BytesIO(archive)) as bundle:
+            stage_upstream(name, bundle, staged)
+        for source in sorted((DRIVERS / name).glob("*.lua")):
+            write_file(staged, source.name, source.read_bytes())
+        if name != "mpv":
+            write_file(staged, "survey.lua", (DRIVERS / "survey.lua").read_bytes())
+        staged.replace(destination)
     return True
 
 
@@ -223,7 +244,10 @@ def write_libdeflate_streams(directory, transcript):
     records = [line.split(b"\t") for line in transcript.splitlines() if line.startswith(b"STREAM\t")]
     check("LibDeflate stream fixtures", [record[1].decode("ascii") for record in records], list(LIBDEFLATE_INPUTS))
     output = ["return {"]
-    with tarfile.open(fetch_archive("libdeflate", fetch=False)) as bundle:
+    archive = fetch_archive("libdeflate", fetch=False)
+    if archive is None:
+        raise ValueError("LibDeflate archive missing while preparing stream oracles")
+    with tarfile.open(fileobj=BytesIO(archive)) as bundle:
         root = archive_root(bundle)
         for _, raw_name, length, adler, deflate_hex, zlib_hex in records:
             name = raw_name.decode("ascii")
@@ -321,7 +345,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "stage":
-            if not stage_suite(args.name, args.directory.resolve(), fetch=args.fetch):
+            if not stage_suite(args.name, args.directory, fetch=args.fetch):
                 raise ValueError(f"{args.name}: pinned inputs unavailable; use --fetch")
         else:
             verify_suite(args.name, args.directory.resolve(), args.native, args.wasmtime,

@@ -21,7 +21,7 @@ The runners and harnesses enforce the pins listed here. The offline suites also 
 | **`kividb` Lua Scripting & Parallel Scripts** | `kividbio/kividb` @ `32ab92952867d518b26f541fc110ebf201fb561d` (`tests/luascripting.rs`, `tests/parallel_scripts.rs`) | AGPL-3.0; fetched to gitignored `temp/suites/kividb/` via `tools/suites/fetch_kividb.sh` (parsed at runtime; zero AGPL bytes in git) | `crates/luagee_mlua/examples/kividb_suite.rs` & `tools/extended_suites.sh kividb` | `transcript_sha256`: `15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41` | `20686` | — |
 | **`bevy_mod_scripting` Lua ECS** | `makspll/bevy_mod_scripting` @ `002a7e4c91a1639ec2e28ce0d84bfa469d50b3cf` (50 unmodified upstream Lua test scripts + multi-script `Send` ECS sim) | MIT / Apache-2.0 dual-licensed; vendored with `LICENSE`, `PROVENANCE.md`, and `SHA256SUMS` under `crates/luagee_mlua/tests/suites/bevy_mod_scripting/` | `cargo test -p luagee_mlua --test bevy_mod_scripting` & `tools/wasm.sh corpus` | `sha256`: `225028a2d3b0b239ddb94513e4a2735d341b5cafe74a4224627883e233fb1bbe` | `69740` | — |
 | **OpenRA Campaign & Missions (C-API)** | `OpenRA/OpenRA` @ `b70cab2b43d831039b21528ac88f46180ae02b88` (8 unmodified files: `utils.lua`, CnC & RA `campaign.lua`, 5 missions: `gdi01`, `gdi02`, `gdi03`, `nod01`, `soviet01`) | GPL-3.0; fetched to gitignored `temp/suites/openra/` via `tools/suites/fetch_openra.sh` (zero GPL bytes in git or Cargo crates) | `tools/suites/openra_capi_harness.c` & `tools/extended_suites.sh openra` | `sha256` (= LuaJIT `-joff` = Lua 5.1.5): `2e922667f3b548b5e0202806cce437cdac5ee2dcdc62f1e242a32ecf82908082` | `369755` | `597` |
-| **Aergo Smart Contracts (C-API)** | `aergoio/aergo` @ `5d2e6c8f07ae3ff8ad6f29b9ba7dde9261fd431b` (16 unmodified contract test files: 14 common + `type_utf.lua` + `infiniteloop.lua`) | MIT; fetched to gitignored `temp/suites/aergo/` via `tools/suites/fetch_aergo.sh` (kept out of Cargo crates) | `tools/suites/aergo_capi_harness.c` & `tools/extended_suites.sh aergo` | `common_sha256` (= LuaJIT `-joff`): `14cd0766e97ce337758c6b8293729a4823f656cd2e0ae2821a8606108bd041b0`<br>`full_sha256`: `744e30d6143a9b5d0dd8dc58dab2afef0c94b540af69a039890fc14b04f874be` | `20399737`<br>(`common`: `20272767`) | `45` |
+| **Aergo Smart Contracts (C-API)** | `aergoio/aergo` @ `5d2e6c8f07ae3ff8ad6f29b9ba7dde9261fd431b` (16 unmodified contract test files: 14 common + `type_utf.lua` + `infiniteloop.lua`) | MIT; fetched to gitignored `temp/suites/aergo/` via `tools/suites/fetch_aergo.sh` (kept out of Cargo crates) | `tools/suites/aergo_capi_harness.c` & `tools/extended_suites.sh aergo` | `common_sha256` (= LuaJIT `-joff`): `14cd0766e97ce337758c6b8293729a4823f656cd2e0ae2821a8606108bd041b0`<br>`full_sha256`: `744e30d6143a9b5d0dd8dc58dab2afef0c94b540af69a039890fc14b04f874be` | `20399737` | `45` |
 | **Luanti `builtin/common` Specs (C-API)** | `luanti-org/luanti` @ `27be9943c1542c40def678d8322c370c7a2a0746` (14 unmodified files: 8 `builtin/common` modules + 6 busted spec suites; 137 passing cases, 2 sandbox-skipped `string.dump` cases) | LGPL-2.1; fetched to gitignored `temp/suites/luanti/` via `tools/suites/fetch_luanti.sh` (zero LGPL bytes in git or Cargo crates) | `tools/suites/luanti_capi_harness.c` & `tools/extended_suites.sh luanti` | `sha256` (= LuaJIT `-joff` = Lua 5.1.5): `eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9` | `47161771` | `25` |
 | **RecoilEngine / SpringRTS (C-API)** | `beyond-all-reason/RecoilEngine` @ `931a873117ca3266d2b5cc3b4a711d5f7735905b` (5 unmodified modules: `vector.lua` 10,000 `newproxy`+`__mode="k"`+`__gc` recyclings, `table.lua`, `list.lua`, `actions.lua`, `callins.lua`) | GPL-2.0; fetched to gitignored `temp/suites/recoil/` via `tools/suites/fetch_recoil.sh` (zero GPL bytes in git or Cargo crates) | `tools/suites/recoil_capi_harness.c` & `tools/extended_suites.sh recoil` | `sha256` (= LuaJIT `-joff` = Lua 5.1.5): `e387d153391c779833d3f364c6875daf1cd81e4f252d82cf771e08b7ac2012ee` | `1679069` | `40` |
 
@@ -31,16 +31,17 @@ The runners and harnesses enforce the pins listed here. The offline suites also 
 - **GC determinism & finalizer accounting:** `GcStress::Off` vs `GcStress::Incremental` (Rust suites) and normal vs `lua_gc(LUA_GCCOLLECT)` stress passes (C-API suites) must produce identical SHA-256; all C-API suites additionally assert `udata_created == udata_finalized` upon `lua_close` matching the pinned `udata_gc` count.
 - **Cross-thread `Send` determinism (`kividb`, `bevy_mod_scripting`):** Migrating live `luagee_mlua::Lua` instances, `RegistryKey` caches, and `UserData` handles across OS threads (`std::thread::scope`) must produce bit-identical SHA-256 and exact fuel versus single-threaded execution.
 - **Cross-architecture WASM determinism (Rust suites):** Native `x86-64` vs `wasm32-wasip1` under pinned `wasmtime` must produce bit-identical SHA-256 and exact fuel.
-- **Cross-compiler & ABI link determinism (C-API suites):** Compiling each C11 harness with `-std=c11 -O2 -Wall -Wextra -Werror` under BOTH GCC and Clang against BOTH `libluagee_capi.so` and `libluagee_capi.a` must produce bit-identical SHA-256, exact fuel, and exact `udata_gc`.
+- **Cross-compiler & ABI link determinism (C-API suites):** Compiling each C11 harness with `-std=c11 -O2 -Wall -Wextra -Werror` under BOTH GCC and Clang against BOTH `libluagee_capi.so` and `libluagee_capi.a` must produce bit-identical SHA-256, exact fuel, and exact `udata_gc` where measured.
 - **Reference interpreter equivalence:** Sorted/canonical SHA-256 must match `tools/ref/build.sh` LuaJIT `-joff` (Factorio, SupCom FAF, OpenRA, Aergo common, Luanti, RecoilEngine) and PUC Lua 5.1.5 (OpenRA, Luanti, RecoilEngine) byte-for-byte.
 
 ## Wave-2 external suites
 
 Run these with `tools/extended_suites.sh SUITE` or `tools/extended_suites.sh all`.
 [The source and Lua execution pins](../tools/suites/wave2/pins.json) are also used by the macro
-runner. The suite runner checks archive SHA-256 before extracting selected files under the ignored
-`temp/suites/wave2/` directory. Seven archives are GitHub codeload tarballs. Fennel uses a
-SourceHut commit fetched by Git and archived with `git archive --format=tar --prefix=fennel/`.
+runner. The suite runner checks archive SHA-256 and stages selected regular files from the verified
+bytes under the ignored `temp/suites/wave2/` directory. Seven archives are GitHub codeload tarballs.
+Fennel uses a SourceHut commit fetched by Git and archived with
+`git -c tar.umask=0002 archive --format=tar --prefix=fennel/`.
 All upstream files are fetched locally, including the LibDeflate addon export fixtures and the
 AwesomeWM and mpv modules and specs.
 
@@ -49,7 +50,7 @@ Each Lua suite runs all eight combinations of native x86-64 and `wasm32-wasip1`,
 collection. Both keys use random seed 0. SHA-256 matches across the entire matrix. Fuel and
 retained VM bytes match across seed and platform within each collection mode. The mpv C harness
 uses both C-API seeds and a stress mode that runs a full collection before each observer delivery.
-Its native matrix uses GCC and Clang, shared and static linkage, and `-DNDEBUG -Wall -Wextra -Werror`.
+Its native matrix uses GCC and Clang, shared and static linkage, and `-std=c11 -O2 -Wall -Wextra -Werror`.
 All values below are default / stress pairs.
 
 | Suite | Upstream commit | License | Archive SHA-256 | Golden transcript SHA-256 | Fuel | Retained VM bytes |
@@ -57,7 +58,7 @@ All values below are default / stress pairs.
 | `libdeflate` | `safeteeWoW/LibDeflate@afc3b78d12fb3bcfa6b21e5332031ad3d7572e19` | Zlib | `49c0e8a6ab522dd6a6345e9fc7f4f9d6049a8867502077ec83bb1f47d8e00dc1` | `7eb02a9b32895803a7cde9afdd4d077a75d5fd45b2d14ca007f8f63abe8dc529` | 189590197 / 523513134 | 25574034 / 6976375 |
 | `fennel` | `technomancy/fennel@47935d4decc61856431e02a6ade29240b0e61c43` | MIT | `b2940e0fc70975c6142a526342de19d95bedcd37caf54739acdbd625232f89a1` | `4b768d8560c1ff4e40a3b2f4d6ad91cce52668c42f2a249f94532de172641fa1` | 138534725 / 356441704 | 60821718 / 3295017 |
 | `mlcache` | `thibaultcha/lua-resty-mlcache@3daa9c44de5745a408e18608af32cb0615493416` | MIT | `714c760f77723e56e3321595cbef2ebcdf7807787f18016dc55199c41047b183` | `c6d30163377f8919ddfaf616825ddee88a16a77d39912dc9ae724b6e98812420` (canonical) | 1523373 / 2244461 | 299296 / 198528 |
-| `jumper` | `Yonaba/Jumper@441176b33536f5cc0e915b93c9ab1aa3632aa2a0` | MIT | `a1c763f906ee1248a7baff66d7930ccb6cb37587f74f02225c6d1d8da3ad6a3d` | `09817c7b70fa070eb263810ff327c06c1e0f9225f181c2d2b40f26a255b10f33` | 11474251 / 32340918 | 2088845 / 1425891 |
+| `jumper` | `Yonaba/Jumper@441176b33536f5cc0e915b93c9ab1aa3632aa2a0` | MIT | `a1c763f906ee1248a7baff66d7930ccb6cb37587f74f02225c6d1d8da3ad6a3d` | `03d02636480e1c321df6bcd9a5f8dbcc119ec89fd2e486f057a4ff1918428e19` | 11474443 / 32338989 | 2088554 / 1425856 |
 | `teal` | `teal-language/tl@28b9e8148adf3aaec029c753c96034adcfd86c6b` | MIT | `f74be2c67d131c9008b2e4d3a439b17c569a03b95edbf1715c53ff0038cd4aaa` | `dc040c889a13074d55509133b70473e239efe81e98cd850ed4a4479c29c0c559` | 4304828 / 9938528 | 8849975 / 3860095 |
 | `inspect` | `kikito/inspect.lua@a8ca3120dfec48801036eaeff9335ab7a096dd24` | MIT | `01f8a177fe50f3e004d5d9a5b1b7fdd979159db51f5d542f7e0ff0f165137cd9` | `5731a79f40cbf57ec52df24bac64b2f3146dfca6f8c87afac7a2c5bb3d85791d` | 22675000 / 54744838 | 1346497 / 333645 |
 | `awesome` | `awesomeWM/awesome@1a5163ebd2b0c92f0dd19ab9e02762b05f629a80` | GPL-2.0-or-later | `b2940c5d9340ade9c9e8b450deaed09e87d9a074448b79d8c345abd21abfa6b8` | `c3a0b22e55da90c8e99420e34bdbed6bd9fe224584a14629ecf201557ecd7641` | 108887 / 162559 | 188058 / 169591 |
@@ -84,10 +85,10 @@ profiles use `string.buffer`.
   as its map key order varies. The canonical transcript retains the exact array wire record and
   decoded map values and omits the single raw `MAP_WIRE` record. Each engine decodes both
   producers' actual map and array records through the L2 path.
-- **Jumper** runs 111 Telescope specs and 30 A* plus 30 JPS queries with exact ordered paths.
+- **Jumper** runs 112 Telescope specs and 30 A* plus 30 JPS queries with exact ordered paths.
   The staged `specs/pathfinder_specs.lua` replaces one backtick with an apostrophe in an escaped
-  test title. The heap case expecting `push(false)` to error is skipped because upstream ignores
-  false values.
+  test title. The staged heap spec seeds the heap with a number, checks that `push(false)` leaves
+  it unchanged, and retains the upstream error assertions for incomparable inputs.
 - **Teal** runs all eight generation specs and compiles Teal's own `util.tl` and `attributes.tl`
   targeting Lua 5.1. **Inspect** runs 47 applicable upstream specs and 40 renders of the 2,000-entry
   `perf.lua` table with the mutable buffer path. The Inspect profile excludes the optional FFI

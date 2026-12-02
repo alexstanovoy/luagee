@@ -77,7 +77,9 @@ static void register_module(lua_State *L, const char *section, const char *modul
 static void publish_updates(lua_State *L, const MpvHost *context, capi_run_mode mode) {
     CAPI_CHECK(context->observer > 0);
     lua_getglobal(L, "mpv_updates");
-    size_t count = lua_objlen(L, -1);
+    int updates = lua_gettop(L);
+    CAPI_CHECK(lua_istable(L, updates));
+    size_t count = lua_objlen(L, updates);
     CAPI_CHECK(count == 4);
     for (size_t index = 1; index <= count; ++index) {
         if (mode == CAPI_MODE_GC_STRESS) {
@@ -85,8 +87,10 @@ static void publish_updates(lua_State *L, const MpvHost *context, capi_run_mode 
             lua_gc(L, LUA_GCCOLLECT, 0);
         }
         lua_rawgeti(L, LUA_REGISTRYINDEX, context->observer);
+        CAPI_CHECK(lua_isfunction(L, -1));
         lua_pushliteral(L, OPTIONS_PROPERTY);
-        lua_rawgeti(L, -3, (int)index);
+        lua_rawgeti(L, updates, (int)index);
+        CAPI_CHECK(lua_istable(L, -1));
         checked_call(L, lua_pcall(L, 2, 0, 0));
     }
     lua_pop(L, 1);
@@ -127,9 +131,10 @@ static void run_suite(capi_run_mode mode, const char *label) {
     capi_load_and_run_file(L, "./run.lua");
     publish_updates(L, &context, mode);
     CAPI_CHECK(lua_gettop(L) == 0);
+    CAPI_CHECK(context.transcript.events == 9);
     char digest[65];
     capi_transcript_finish(&context.transcript, digest);
-    printf("%s: engine=%s events=%llu sha256=%s fuel=%llu memory=%zu udata_gc=0\n",
+    printf("%s: engine=%s events=%llu sha256=%s fuel=%llu memory=%zu\n",
            label, capi_engine_name(), (unsigned long long)context.transcript.events,
            digest, (unsigned long long)capi_fuel_used(L), capi_memory_used(L));
     lua_close(L);

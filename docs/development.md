@@ -15,9 +15,8 @@ minimal embedding (`examples/embed.rs`), `tools/wasm.sh bench` the speed under w
 (wasmtime, binaryen's `wasm-opt`) are pinned by version and sha256 and downloaded into `temp/`; the Rust targets come
 from rustup.
 
-`tools/extended_suites.sh` is the extended stress gate kept outside `tools/gate.sh` and offline `cargo test` for large
-or non-MIT external corpora downloaded into gitignored `temp/suites/` by pinned SHA-256 (see
-[determinism_pins.md](determinism_pins.md) for the complete 9-suite golden pin table). `tools/extended_suites.sh
+`tools/extended_suites.sh` runs 15 suites that fetch external corpora into gitignored `temp/suites/` and verify
+their pinned SHA-256. See [determinism_pins.md](determinism_pins.md) for the enforced pins. `tools/extended_suites.sh
 factorio` invokes `tools/suites/fetch_factorio.sh` (pinned `wube/factorio-data` + MIT `serpent.lua`), runs the full
 131K+ LOC Factorio data-stage through `examples/factorio_suite.rs` under `MathMode::Deterministic`, and verifies four
 hard invariants: hash-key independence (two `Keys::hash` seeds produce bit-identical `pairs()` SHA-256 and fuel),
@@ -25,12 +24,14 @@ cross-platform determinism (native `x86-64` vs `wasm32-wasip1` under wasmtime), 
 `GcStress::Incremental`), and sorted `data.raw` SHA-256 + prototype count equivalence against reference LuaJIT (`-joff`,
 via `tools/suites/factorio_ref.lua`). `faf` and `kividb` run the SupCom FAF core modules and `kividb` Lua scripting &
 parallel `Send` suites under the same native/WASM/GC/seed invariants. `tools/extended_suites.sh capi` (also runnable
-individually as `openra`, `aergo`, `luanti`, `recoil`, and included in `all` alongside `factorio`, `faf`, and `kividb`)
+individually as `openra`, `aergo`, `luanti`, `recoil`, and `mpv`)
 compiles C11 engine host harnesses (`tools/suites/*_capi_harness.c`) with both GCC and Clang against both
 `libluagee_capi.so` and `libluagee_capi.a`, fetches pinned SHA-256-verified upstream corpora into `temp/suites/` (never
 committing GPL/LGPL/upstream files), and verifies pinned golden SHA-256 transcripts, exact fuel counts,
-`luagee_set_keys` hash-key independence, `lua_gc`/`lua_close` userdata `__gc` finalizer counts, and drop-in equivalence
-against reference `libluajit.a` (`-joff`) and `liblua.a` (PUC Lua 5.1.5).
+`luagee_set_keys` hash-key independence, applicable `lua_gc`/`lua_close` userdata `__gc` finalizer counts, and drop-in equivalence
+against reference `libluajit.a` (`-joff`) and `liblua.a` (PUC Lua 5.1.5) where applicable.
+`libdeflate`, `fennel`, `mlcache`, `jumper`, `teal`, `inspect`, and `awesome` compare staged Lua workloads under
+both hash seeds and GC modes on native and WASI, then check the reference interpreters. Run `all` for all 15 suites.
 
 `tools/mutants.sh` runs mutation testing with `cargo-mutants`, configured by `.cargo/mutants.toml` (which uses the
 `test-release` profile, runs workspace-wide `--lib --tests` across `luagee` and `luagee_capi` while skipping `--doc`

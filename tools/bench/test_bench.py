@@ -316,6 +316,17 @@ class PlatformTests(unittest.TestCase):
                 bench.wave2.stage_suite(suite, destination)
         self.assertFalse(destination.exists())
 
+    def test_wave2_rejects_nonempty_staging_directory(self):
+        import bench
+
+        previous = self.folder / "previous.lua"
+        previous.write_text("return true\n")
+        with patch.object(bench.wave2, "fetch_archive") as fetch:
+            with self.assertRaisesRegex(ValueError, "staging destination must be an empty directory"):
+                bench.wave2.stage_suite("mpv", self.folder)
+            fetch.assert_not_called()
+        self.assertEqual(previous.read_text(), "return true\n")
+
     def test_bota_checks_canonical_match_without_performance_fields(self):
         import bench
         data = {"world_fingerprint": "42", "final_tick": 12}

@@ -8,11 +8,6 @@ function context(name, body)
 end
 function before(body) before_each[#before_each + 1] = body end
 function test(name, body)
-  -- The pinned heap ignores false inputs, so this stale case never compares them.
-  if name == "pushing a alue that cannot be compared to the previous ones raises an error" then
-    print("SKIP\t" .. name .. "\tupstream heap ignores false inputs")
-    return
-  end
   survey.case(name, function()
     for _, hook in ipairs(before_each) do hook() end
     body()

@@ -38,9 +38,9 @@
     "repo": "Yonaba/Jumper",
     "commit": "441176b33536f5cc0e915b93c9ab1aa3632aa2a0",
     "archive_sha256": "a1c763f906ee1248a7baff66d7930ccb6cb37587f74f02225c6d1d8da3ad6a3d",
-    "stdout_sha256": "09817c7b70fa070eb263810ff327c06c1e0f9225f181c2d2b40f26a255b10f33",
-    "fuel": [11474251, 32340918],
-    "memory": [2088845, 1425891],
+    "stdout_sha256": "03d02636480e1c321df6bcd9a5f8dbcc119ec89fd2e486f057a4ff1918428e19",
+    "fuel": [11474443, 32338989],
+    "memory": [2088554, 1425856],
     "lua51": true
   },
   "teal": {
