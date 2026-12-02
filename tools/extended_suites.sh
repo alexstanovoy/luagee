@@ -2,13 +2,14 @@
 # Extended external test suites (kept outside the offline `cargo test` merge gate because they download
 # large or non-MIT external corpora into gitignored `temp/suites/`).
 #
-#   tools/extended_suites.sh            run all extended suites (factorio, faf)
+#   tools/extended_suites.sh            run all extended suites (factorio, faf, kividb)
 #   tools/extended_suites.sh factorio   run the Factorio data-stage suite (131K+ LOC) and verify 4 hard invariants:
 #                                         1. Hash-key independence (Keys::hash A vs B -> bit-identical pairs() SHA-256 & fuel)
 #                                         2. Cross-platform WASM determinism (native x86-64 vs wasm32-wasip1 under wasmtime)
 #                                         3. GC determinism (GcStress::Off vs GcStress::Incremental -> bit-identical SHA-256)
 #                                         4. Reference Lua equivalence (sorted data.raw SHA-256 & counts vs LuaJIT -joff)
 #   tools/extended_suites.sh faf        run the SupCom FAF core Lua suite (FAForever/fa) and verify 4 hard invariants + golden SHA-256 pins
+#   tools/extended_suites.sh kividb     run the kividb Lua scripting & parallel-scripts suite over luagee_mlua + Send + golden SHA-256 pins
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here"
@@ -205,10 +206,66 @@ run_faf() {
     echo "FAF-SUITE-OK (raw_pairs_sha256=$native_raw_sha sorted_sha256=$native_sorted_sha ephemeron_sha256=$native_eph_sha fuel=$native_fuel)"
 }
 
+run_kividb() {
+    local golden_sha="fed3efdfc2e8384b60f1ab796eafda3eb7f6696e2777948ed550b7a193fc79e9"
+    local golden_fuel="20631"
+
+    echo "== fetch kividbio/kividb Lua scripting & parallel-scripts tests (pinned sha256)"
+    local kivi_dir
+    kivi_dir=$(tools/suites/fetch_kividb.sh)
+
+    echo "== build native kividb_suite (test-release)"
+    cargo build --locked --profile test-release -p luagee_mlua --example kividb_suite
+    local native_bin=${CARGO_TARGET_DIR:-target}/test-release/examples/kividb_suite
+
+    echo "== native: single-thread vs multi-thread Send + hash-key A/B + GcStress::Incremental + golden pins"
+    local native_out
+    native_out=$("$native_bin" --verify-all "$kivi_dir")
+    printf '%s\n' "$native_out"
+
+    local single_line mt_a_line mt_b_line gc_line
+    single_line=$(printf '%s\n' "$native_out" | grep '^native-single-seed-A:')
+    mt_a_line=$(printf '%s\n' "$native_out" | grep '^native-mt-send-seed-A:')
+    mt_b_line=$(printf '%s\n' "$native_out" | grep '^native-mt-send-seed-B:')
+    gc_line=$(printf '%s\n' "$native_out" | grep '^native-gc-stress-inc:')
+
+    local single_sha single_fuel
+    single_sha=$(extract_field "$single_line" transcript_sha256)
+    single_fuel=$(extract_field "$single_line" fuel)
+
+    [ "$single_sha" = "$golden_sha" ] || { echo "FAIL: kividb sha256 ($single_sha) != golden ($golden_sha)" >&2; exit 1; }
+    [ "$single_fuel" = "$golden_fuel" ] || { echo "FAIL: kividb fuel ($single_fuel) != golden ($golden_fuel)" >&2; exit 1; }
+    [ "$single_sha" = "$(extract_field "$mt_a_line" transcript_sha256)" ] || { echo "FAIL: kividb single != multi-thread Send" >&2; exit 1; }
+    [ "$single_sha" = "$(extract_field "$mt_b_line" transcript_sha256)" ] || { echo "FAIL: kividb hash-key A != B" >&2; exit 1; }
+    [ "$single_sha" = "$(extract_field "$gc_line" transcript_sha256)" ] || { echo "FAIL: kividb GcStress::Off != Incremental" >&2; exit 1; }
+
+    echo "== wasm32-wasip1: build & run kividb_suite under pinned wasmtime"
+    local target=wasm32-wasip1
+    rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+    local wasmtime_bin=$here/temp/wasm-tools/v50.0.1/wasmtime-v50.0.1-x86_64-linux/wasmtime
+    if [ ! -x "$wasmtime_bin" ]; then
+        tools/wasm.sh deterministic >/dev/null
+    fi
+    cargo rustc --locked --profile test-release -p luagee_mlua --example kividb_suite --target "$target" -- \
+        -C link-arg=-zstack-size=$((512 << 10))
+    local wasm_bin=${CARGO_TARGET_DIR:-target}/$target/test-release/examples/kividb_suite.wasm
+    local wasm_out
+    wasm_out=$("$wasmtime_bin" run -W max-wasm-stack=$((448 << 10)) -W timeout=600s \
+        --dir "$here/temp/suites::/suites" \
+        "$wasm_bin" /suites/kividb)
+    printf '%s\n' "$wasm_out"
+
+    [ "$single_sha" = "$(extract_field "$wasm_out" transcript_sha256)" ] || { echo "FAIL: kividb native != wasm32-wasip1 sha256" >&2; exit 1; }
+    [ "$single_fuel" = "$(extract_field "$wasm_out" fuel)" ] || { echo "FAIL: kividb native != wasm32-wasip1 fuel" >&2; exit 1; }
+
+    echo "KIVIDB-SUITE-OK (transcript_sha256=$single_sha fuel=$single_fuel)"
+}
+
 case "${1:-all}" in
 all)
     run_factorio
     run_faf
+    run_kividb
     ;;
 factorio)
     run_factorio
@@ -216,8 +273,11 @@ factorio)
 faf)
     run_faf
     ;;
+kividb)
+    run_kividb
+    ;;
 *)
-    sed -n '2,13p' "$0"
+    sed -n '2,14p' "$0"
     exit 2
     ;;
 esac

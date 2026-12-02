@@ -20,3 +20,6 @@ luagee = { path = "../luagee", default-features = false }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "kividb_suite"
