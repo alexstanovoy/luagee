@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crate::{Error, Function, GcStress, Limits, Lua, ModuleName, Result};
+use crate::{Error, Function, GcStress, Limit, Limits, Lua, ModuleName, Result};
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 const STRESS_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Incremental, GcStress::Full];
@@ -161,5 +161,37 @@ fn busy_vm_loader_and_print_updates_wait_and_apply() -> Result<()> {
     })?;
     lua.load("print('updated')").exec()?;
     assert_eq!(*output.lock().unwrap(), b"updated\n");
+    Ok(())
+}
+
+#[test]
+fn reflection_reports_memory_limit_when_pinning_fails() -> Result<()> {
+    let lua = Lua::new();
+    let table = lua.create_table()?;
+    table.set_metatable(Some(lua.create_table()?))?;
+    let function = lua
+        .load("")
+        .set_environment(lua.create_table()?)
+        .into_function()?;
+    let userdata = lua.create_any_userdata(42)?;
+    let _pad = lua.create_string(vec![b'p'; Limits::MIN_MEMORY])?;
+
+    let inner = lua.inner();
+    inner.with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT.with_memory(Limits::MIN_MEMORY))?))?;
+    // Force the next handle to use a sparse key, so its insertion must grow the registry.
+    let mut slots = inner.slots.lock().unwrap();
+    slots.next = 1 << 26;
+    slots.free.clear();
+    drop(slots);
+    for (operation, result) in [
+        ("table metatable", table.metatable()),
+        ("function environment", function.environment()),
+        ("userdata metatable", userdata.metatable()),
+    ] {
+        assert!(
+            matches!(result, Err(Error::Limit(Limit::Memory))),
+            "{operation}: {result:?}"
+        );
+    }
     Ok(())
 }

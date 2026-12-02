@@ -121,6 +121,7 @@ impl Error {
     pub fn limit(&self) -> Option<Limit> {
         match self {
             Error::Limit(limit) => Some(*limit),
+            Error::MemoryError(_) => Some(Limit::Memory),
             Error::CallbackError { cause, .. } | Error::BadArgument { cause, .. } => cause.limit(),
             _ => None,
         }

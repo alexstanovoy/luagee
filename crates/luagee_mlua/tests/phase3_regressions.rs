@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use luagee_mlua::{Error, Function, GcStress, Lua, Result, Table};
+use luagee_mlua::{Error, FromLua, Function, GcStress, Limit, Limits, Lua, Result, Table, Value};
 
 const STRESS_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Incremental, GcStress::Full];
 
@@ -75,5 +75,94 @@ fn userdata_and_app_data_captures_release_on_lua_drop() -> Result<()> {
             Err(Error::RuntimeError(msg)) if msg.contains("dropped")
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn table_emptiness_reports_active_scan_fuel_limit() -> Result<()> {
+    let lua = Lua::new_with_limits(Limits::DEFAULT.with_fuel_per_call(64))?;
+    let table = lua.create_sequence_from(1..=512)?;
+    for index in 1..512 {
+        table.raw_set(index, Value::Nil)?;
+    }
+    assert!(!table.is_empty()?);
+    let check = lua.create_function(move |_, ()| {
+        assert!(
+            !table.is_empty()?,
+            "fuel exhaustion reported an empty table"
+        );
+        Ok(())
+    })?;
+    assert!(matches!(
+        check.call::<()>(()),
+        Err(Error::Limit(Limit::FuelPerCall))
+    ));
+    Ok(())
+}
+
+#[test]
+fn pairs_converts_value_only_after_key_succeeds() -> Result<()> {
+    static VALUE_CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
+    struct ExhaustFuel;
+    impl FromLua for ExhaustFuel {
+        fn from_lua(_: Value, _: &Lua) -> Result<Self> {
+            VALUE_CONVERSIONS.fetch_add(1, Ordering::Relaxed);
+            Err(Error::Limit(Limit::FuelPerCall))
+        }
+    }
+
+    let lua = Lua::new();
+    let table = lua.create_table_from([(lua.create_table()?, true)])?;
+    assert!(matches!(
+        table.pairs::<i64, ExhaustFuel>().next(),
+        Some(Err(Error::FromLuaConversionError { from: "table", .. }))
+    ));
+    assert_eq!(VALUE_CONVERSIONS.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        table.pairs::<Table, ExhaustFuel>().next(),
+        Some(Err(Error::Limit(Limit::FuelPerCall)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn callback_memory_error_is_uncatchable_even_as_a_cause() -> Result<()> {
+    let lua = Lua::new();
+    let oom = lua.create_function(|_, wrap: bool| -> Result<()> {
+        let cause = Error::MemoryError("allocation refused".to_owned());
+        if wrap {
+            return Err(Error::BadArgument {
+                to: Some("oom".to_owned()),
+                pos: 1,
+                name: None,
+                cause: Arc::new(cause),
+            });
+        }
+        Err(cause)
+    })?;
+    let protected = lua
+        .load("local f, wrap = ...; return pcall(f, wrap)")
+        .into_function()?;
+    for wrap in [false, true] {
+        let result = protected.call::<(bool, String)>((oom.clone(), wrap));
+        assert!(
+            matches!(result, Err(Error::Limit(Limit::Memory))),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn top_level_len_matches_raw_len_without_call_fuel() -> Result<()> {
+    let lua = Lua::new_with_limits(Limits::DEFAULT.with_fuel_per_call(0))?;
+    let t = lua.create_sequence_from([1, 2, 3])?;
+    assert_eq!(t.len()?, t.raw_len() as i64);
+    t.set_metatable(Some(
+        lua.create_table_from([("__len", lua.create_function(|_, ()| Ok(99))?)])?,
+    ))?;
+    // Lua 5.1 uses the table's raw border even when __len is set.
+    assert_eq!(t.len()?, 3);
+    assert_eq!(lua.tick_fuel_left(), lua.limits().fuel_per_tick);
     Ok(())
 }

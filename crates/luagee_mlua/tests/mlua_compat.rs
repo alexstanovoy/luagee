@@ -91,14 +91,14 @@ fn converters_pack_unpack_and_multivalue() -> Result<()> {
 fn table_api_metatables_and_deterministic_pairs() -> Result<()> {
     let lua = Lua::new();
     let t = lua.create_table_with_capacity(4, 4)?;
-    assert!(t.is_empty());
+    assert!(t.is_empty()?);
     assert_eq!(t.raw_len(), 0);
     assert_eq!(t.len()?, 0);
 
     t.push("first")?;
     t.push("second")?;
     t.push("third")?;
-    assert!(!t.is_empty());
+    assert!(!t.is_empty()?);
     assert_eq!(t.raw_len(), 3);
     assert_eq!(t.len()?, 3);
     assert!(t.contains_key(2)?);
@@ -123,7 +123,7 @@ fn table_api_metatables_and_deterministic_pairs() -> Result<()> {
 
     let proxied = lua.create_table()?;
     proxied.set_metatable(Some(mt.clone()))?;
-    assert_eq!(proxied.metatable(), Some(mt));
+    assert_eq!(proxied.metatable()?, Some(mt));
 
     assert_eq!(proxied.get::<_, i64>("fallback")?, 777);
     assert_eq!(proxied.raw_get::<_, Option<i64>>("fallback")?, None);
@@ -134,11 +134,11 @@ fn table_api_metatables_and_deterministic_pairs() -> Result<()> {
     assert_eq!(log.get::<_, i64>("intercepted")?, 99);
 
     proxied.set_metatable(None)?;
-    assert_eq!(proxied.metatable(), None);
+    assert_eq!(proxied.metatable()?, None);
 
     // clear() & is_empty().
     t.clear()?;
-    assert!(t.is_empty());
+    assert!(t.is_empty()?);
 
     // Deterministic insertion-order Table::pairs across different hash keys!
     let collect_order = |hash: [u64; 2]| -> Result<Vec<(String, i64)>> {
@@ -182,7 +182,7 @@ fn chunk_environment_loader_and_function_mut() -> Result<()> {
         .set_name("isolated.lua")
         .set_environment(env.clone())
         .into_function()?;
-    assert_eq!(f.environment(), Some(env));
+    assert_eq!(f.environment()?, Some(env));
     assert_eq!(f.call::<i64>(())?, 42);
 
     // Swap environment on existing Lua function.
@@ -193,7 +193,7 @@ fn chunk_environment_loader_and_function_mut() -> Result<()> {
 
     // Native function environment returns None / false.
     let rust_fn = lua.create_function(|_, x: i64| Ok(x * 2))?;
-    assert_eq!(rust_fn.environment(), None);
+    assert_eq!(rust_fn.environment()?, None);
     assert!(!rust_fn.set_environment(lua.globals())?);
 
     // Custom module loader via set_loader.
@@ -1109,12 +1109,12 @@ fn top_level_table_inspection_and_env_setup_work_with_zero_fuel_per_call() -> Re
     let t = lua.create_table()?;
     t.raw_set("a", 1i64)?;
     t.raw_set("b", 2i64)?;
-    assert!(!t.is_empty(), "non-empty table must not report is_empty()");
+    assert!(!t.is_empty()?, "non-empty table must not report is_empty()");
     let pairs: Vec<(String, i64)> = t.pairs::<String, i64>().collect::<Result<_>>()?;
     assert_eq!(pairs, vec![("a".to_owned(), 1), ("b".to_owned(), 2)]);
     let env = lua.create_table()?;
     let f = lua.load("return x").set_environment(env).into_function()?;
-    assert!(f.environment().is_some());
+    assert!(f.environment()?.is_some());
     Ok(())
 }
 

@@ -112,6 +112,16 @@ impl HandleRef {
         self.inner.ptr_eq(&other.inner) && self.value == other.value
     }
 
+    pub(crate) fn metatable(&self) -> Result<Option<Table>> {
+        let inner = self.inner()?;
+        inner.with_lua(|lua| {
+            lua.vm_ref()
+                .get_metatable(self.value)
+                .map(|id| inner.table_handle(lua, id))
+                .transpose()
+        })
+    }
+
     pub(crate) fn take_slot(&self) -> u32 {
         self.slot.swap(0, Ordering::Relaxed)
     }
@@ -363,6 +373,18 @@ impl LuaInner {
         Table::from_handle(handle)
     }
 
+    pub(crate) fn table_handle(
+        self: &Arc<Self>,
+        lua: &mut luagee::Lua,
+        id: TableId,
+    ) -> Result<Table> {
+        if id == self.globals_table {
+            return Ok(self.globals_handle());
+        }
+        self.pin_value(lua, luagee::Value::Table(id))
+            .map(Table::from_handle)
+    }
+
     pub(crate) fn from_luagee_value(
         self: &Arc<Self>,
         lua: &mut luagee::Lua,
@@ -379,14 +401,7 @@ impl LuaInner {
                 let handle = self.pin_value(lua, value)?;
                 Ok(Value::String(LuaString::from_parts(handle, bytes)))
             }
-            luagee::Value::Table(id) => {
-                if id == self.globals_table {
-                    Ok(Value::Table(self.globals_handle()))
-                } else {
-                    let handle = self.pin_value(lua, value)?;
-                    Ok(Value::Table(Table::from_handle(handle)))
-                }
-            }
+            luagee::Value::Table(id) => self.table_handle(lua, id).map(Value::Table),
             luagee::Value::Function(_) => {
                 let handle = self.pin_value(lua, value)?;
                 Ok(Value::Function(Function::from_handle(handle)))

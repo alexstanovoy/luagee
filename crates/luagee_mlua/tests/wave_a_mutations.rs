@@ -92,9 +92,9 @@ fn userdata_registry_installs_static_meta_fields_and_mutable_functions() -> Resu
     let lua = Lua::new();
     let first = lua.create_userdata(Counter)?;
     let second = lua.create_userdata(Counter)?;
-    let metatable = first.metatable().unwrap();
+    let metatable = first.metatable()?.unwrap();
     assert_eq!(metatable.raw_get::<_, i32>("__len")?, 7);
-    assert_eq!(second.metatable(), Some(metatable));
+    assert_eq!(second.metatable()?, Some(metatable));
 
     lua.globals().set("first", first)?;
     lua.globals().set("second", second)?;

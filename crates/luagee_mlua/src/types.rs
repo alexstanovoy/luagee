@@ -255,13 +255,17 @@ impl Table {
             .unwrap_or(0)
     }
 
-    /// Returns `#self` as an `i64`.
+    /// Returns the Lua 5.1 border length as an `i64`. It spends fuel only inside a callback.
     pub fn len(&self) -> Result<i64> {
         let table_val = self.handle.value;
         let lua_handle = self.handle.lua()?;
         let inner = lua_handle.inner();
         let len_val = inner.with_lua(|lua| {
-            let raw = lua.len(table_val)?;
+            let raw = if lua.in_callback() {
+                lua.len(table_val)?
+            } else {
+                lua.with_host_op(|vm| vm.len(table_val))?
+            };
             inner.from_luagee_value(lua, raw)
         })?;
         i64::from_lua(len_val, &lua_handle)
@@ -343,26 +347,9 @@ impl Table {
         })
     }
 
-    /// Returns this table's metatable, if any.
-    #[must_use]
-    pub fn metatable(&self) -> Option<Table> {
-        let table_val = self.handle.value;
-        self.handle
-            .inner()
-            .and_then(|inner| {
-                inner.with_lua(|lua| {
-                    let Some(mt) = lua.vm_ref().get_metatable(table_val) else {
-                        return Ok(None);
-                    };
-                    let val = inner.from_luagee_value(lua, luagee::Value::Table(mt))?;
-                    Ok(match val {
-                        Value::Table(t) => Some(t),
-                        _ => None,
-                    })
-                })
-            })
-            .ok()
-            .flatten()
+    /// Returns this table's metatable, if any, or an error if the handle cannot be pinned.
+    pub fn metatable(&self) -> Result<Option<Table>> {
+        self.handle.metatable()
     }
 
     /// Removes all keys from this table while keeping its allocated storage.
@@ -374,25 +361,19 @@ impl Table {
         })
     }
 
-    /// Returns `true` if this table has no live entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
+    /// Returns whether this table has no live entries. Scanning inside a callback can exhaust fuel.
+    pub fn is_empty(&self) -> Result<bool> {
         let id = self.table_id();
-        self.handle
-            .inner()
-            .and_then(|inner| {
-                inner.with_lua(|lua| {
-                    let next = if lua.in_callback() {
-                        lua.vm()
-                            .raw_next(id, luagee::Value::Nil)
-                            .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
-                    } else {
-                        lua.with_host_op(|vm| vm.raw_next(id, luagee::Value::Nil))?
-                    };
-                    Ok(next.is_none())
-                })
-            })
-            .unwrap_or(true)
+        self.handle.inner()?.with_lua(|lua| {
+            let next = if lua.in_callback() {
+                lua.vm()
+                    .raw_next(id, luagee::Value::Nil)
+                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
+            } else {
+                lua.with_host_op(|vm| vm.raw_next(id, luagee::Value::Nil))?
+            };
+            Ok(next.is_none())
+        })
     }
 
     /// Returns `true` if both handles refer to the exact same underlying Lua table.
@@ -456,13 +437,10 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
         match stepped {
             Ok(Some((k_val, v_val))) => {
                 self.key = Some(k_val.clone());
-                match (
-                    K::from_lua(k_val, &lua_handle),
-                    V::from_lua(v_val, &lua_handle),
-                ) {
-                    (Ok(k), Ok(v)) => Some(Ok((k, v))),
-                    (Err(e), _) | (_, Err(e)) => Some(Err(e)),
-                }
+                Some(
+                    K::from_lua(k_val, &lua_handle)
+                        .and_then(|key| V::from_lua(v_val, &lua_handle).map(|value| (key, value))),
+                )
             }
             Ok(None) => None,
             Err(e) => Some(Err(e)),
@@ -544,26 +522,15 @@ impl Function {
         R::from_lua_multi(results, &lua_handle)
     }
 
-    /// Returns this Lua function's environment table, or `None` for native/Rust functions.
-    #[must_use]
-    pub fn environment(&self) -> Option<Table> {
+    /// Returns this Lua function's environment table, or `Ok(None)` for native/Rust functions.
+    pub fn environment(&self) -> Result<Option<Table>> {
         let func_val = self.handle.value;
-        self.handle
-            .inner()
-            .and_then(|inner| {
-                inner.with_lua(|lua| {
-                    let Some(env) = lua.env(func_val) else {
-                        return Ok(None);
-                    };
-                    let val = inner.from_luagee_value(lua, luagee::Value::Table(env))?;
-                    Ok(match val {
-                        Value::Table(t) => Some(t),
-                        _ => None,
-                    })
-                })
-            })
-            .ok()
-            .flatten()
+        let inner = self.handle.inner()?;
+        inner.with_lua(|lua| {
+            lua.env(func_val)
+                .map(|id| inner.table_handle(lua, id))
+                .transpose()
+        })
     }
 
     /// Sets this Lua function's environment table. Returns `Ok(true)` for Lua functions and

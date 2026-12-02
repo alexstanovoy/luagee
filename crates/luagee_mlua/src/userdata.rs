@@ -177,24 +177,9 @@ impl AnyUserData {
         Ok(payload)
     }
 
-    /// Returns this userdata's metatable, if any.
-    #[must_use]
-    pub fn metatable(&self) -> Option<Table> {
-        let ud_val = self.handle.value;
-        let inner = self.handle.inner().ok()?;
-        inner
-            .with_lua(|lua| {
-                let Some(mt) = lua.vm_ref().get_metatable(ud_val) else {
-                    return Ok(None);
-                };
-                let val = inner.from_luagee_value(lua, luagee::Value::Table(mt))?;
-                Ok(match val {
-                    Value::Table(t) => Some(t),
-                    _ => None,
-                })
-            })
-            .ok()
-            .flatten()
+    /// Returns this userdata's metatable, if any, or an error if the handle cannot be pinned.
+    pub fn metatable(&self) -> Result<Option<Table>> {
+        self.handle.metatable()
     }
 
     /// Returns `true` if both handles refer to the exact same underlying Lua userdata object.
