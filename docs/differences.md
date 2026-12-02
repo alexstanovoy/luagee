@@ -38,8 +38,8 @@ differs from PUC Lua or Luau, and the differences above.
 ## Known differences from LuaJIT
 
 - Coroutines can additionally yield through `table.sort` comparators (and `__lt` under default sort) and `string.gsub`
-  replacement callbacks/tables via heap-allocated VM continuation frames (beyond LuaJIT 2.1, matching Lua 5.2+ resumable
-  stdlib callbacks). Host Rust callbacks, C-API callbacks, `__gc` finalizers, `xpcall` error handlers, `load` readers,
+  replacement callbacks/tables via heap-allocated VM continuation frames. Host Rust callbacks, C-API callbacks,
+  `__gc` finalizers, `xpcall` error handlers, `load` readers,
   `print`, `string.format`, and `string.buffer` `put` remain non-resumable boundaries and reject yields cleanly.
 - Weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with Lua 5.2+
   ephemeron semantics for weak-key tables (`__mode = "k"`): values of weak-key tables are marked only when their keys
