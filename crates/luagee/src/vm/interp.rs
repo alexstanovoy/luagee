@@ -3,14 +3,15 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::heap::Function;
+use crate::heap::{Function, NativeFn};
 use crate::number;
 use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
 
+use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
 use super::{
-    ALLOCATION_FUEL, CallSite, Exec, LuaError, PROTO_CACHE_LEN, Pending, Protected, RunCache,
-    Traceback, VALUES_PER_FUEL, Vm,
+    ALLOCATION_FUEL, CallSite, Exec, LuaError, PROTO_CACHE_LEN, Pending, RunCache, Traceback,
+    VALUES_PER_FUEL, Vm,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -164,77 +165,143 @@ impl Vm {
         }
     }
 
+    #[cold]
     #[inline(never)]
-    pub(crate) fn arith(
-        &mut self,
-        op: ArithOp,
-        a: SlotVal,
-        b: SlotVal,
-    ) -> Result<SlotVal, LuaError> {
-        if let (Some(x), Some(y)) = (self.coerce_number(a)?, self.coerce_number(b)?) {
-            return Ok(SlotVal::Number(self.arith_numbers(op, x, y)));
-        }
-        let event = self.arith_event(op);
-        let mut handler = self.metamethod(a, event);
-        if handler.is_nil() {
-            handler = self.metamethod(b, event);
-        }
-        if handler.is_nil() {
-            let culprit = if self.coerce_number(a)?.is_some() {
-                b
-            } else {
-                a
-            };
-            return Err(self.error(format!(
-                "attempt to perform arithmetic on a {} value",
-                culprit.type_name()
-            )));
-        }
-        self.call_metamethod(handler, &[a, b], Self::arith_event_name(op))
-    }
-
-    #[inline(never)]
-    fn arith_slow(
+    fn arith_slow_cont(
         &mut self,
         proto: &Proto,
         pc: usize,
         op: ArithOp,
+        dst: u8,
         operands: (Rk, Rk),
         values: (SlotVal, SlotVal),
-    ) -> Result<SlotVal, LuaError> {
+    ) -> Result<CallStep, LuaError> {
         let (b, c) = operands;
         let (x, y) = values;
         save_pc!(self, pc);
-        let result = match self.arith(op, x, y) {
-            Ok(value) => Ok(value),
-            Err(error @ LuaError::Runtime(_)) => {
-                let culprit = match self.coerce_number(x) {
-                    Ok(Some(_)) => c,
-                    Ok(None) => b,
-                    Err(limit) => return Err(limit),
-                };
-                match culprit.0 {
-                    r if r < Rk::CONSTANT => Err(self.name_error(error, proto, pc - 1, r as u8)),
-                    _ => Err(error),
-                }
-            }
-            Err(limit) => Err(limit),
-        };
-        result.map_err(|error| self.locate(error, Some(pc)))
+        if let (Some(nx), Some(ny)) = (
+            self.coerce_number(x)
+                .map_err(|e| self.locate(e, Some(pc)))?,
+            self.coerce_number(y)
+                .map_err(|e| self.locate(e, Some(pc)))?,
+        ) {
+            let base = self.frames.last().expect("a running frame").base;
+            self.stack[base + usize::from(dst)] = SlotVal::Number(self.arith_numbers(op, nx, ny));
+            return Ok(CallStep::Done);
+        }
+        let event = self.arith_event(op);
+        let mut handler = self.metamethod(x, event);
+        if handler.is_nil() {
+            handler = self.metamethod(y, event);
+        }
+        if handler.is_nil() {
+            let (culprit_rk, culprit_val) = match self.coerce_number(x) {
+                Ok(Some(_)) => (c, y),
+                Ok(None) => (b, x),
+                Err(limit) => return Err(limit),
+            };
+            let err = self.error(format!(
+                "attempt to perform arithmetic on a {} value",
+                culprit_val.type_name()
+            ));
+            let err = if culprit_rk.0 < Rk::CONSTANT {
+                self.name_error(err, proto, pc - 1, culprit_rk.0 as u8)
+            } else {
+                err
+            };
+            return Err(self.locate(err, Some(pc)));
+        }
+        let call_slot = self.meta_call_slot();
+        self.invoke_metamethod_cont(
+            handler,
+            &[x, y],
+            Self::arith_event_name(op),
+            ContKind::MetaAssign {
+                call_slot,
+                dst,
+                missing: None,
+            },
+            1,
+        )
+        .map_err(|e| self.locate(e, Some(pc)))
     }
 
-    pub(crate) fn negate(&mut self, a: SlotVal) -> Result<SlotVal, LuaError> {
-        if let Some(x) = self.coerce_number(a)? {
-            return Ok(SlotVal::Number(number::neg(x)));
+    #[cold]
+    #[inline(never)]
+    fn negate_slow_cont(
+        &mut self,
+        proto: &Proto,
+        pc: usize,
+        dst: u8,
+        reg: u8,
+        val: SlotVal,
+    ) -> Result<CallStep, LuaError> {
+        save_pc!(self, pc);
+        if let Some(x) = self
+            .coerce_number(val)
+            .map_err(|e| self.locate(e, Some(pc)))?
+        {
+            let base = self.frames.last().expect("a running frame").base;
+            self.stack[base + usize::from(dst)] = SlotVal::Number(number::neg(x));
+            return Ok(CallStep::Done);
         }
-        let handler = self.metamethod(a, self.names.unm);
+        let handler = self.metamethod(val, self.names.unm);
         if handler.is_nil() {
-            return Err(self.error(format!(
+            let err = self.error(format!(
                 "attempt to perform arithmetic on a {} value",
-                a.type_name()
-            )));
+                val.type_name()
+            ));
+            let err = self.name_error(err, proto, pc - 1, reg);
+            return Err(self.locate(err, Some(pc)));
         }
-        self.call_metamethod(handler, &[a, a], "__unm")
+        let call_slot = self.meta_call_slot();
+        self.invoke_metamethod_cont(
+            handler,
+            &[val, val],
+            "__unm",
+            ContKind::MetaAssign {
+                call_slot,
+                dst,
+                missing: None,
+            },
+            1,
+        )
+        .map_err(|e| self.locate(e, Some(pc)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn length_slow_cont(
+        &mut self,
+        proto: &Proto,
+        pc: usize,
+        dst: u8,
+        reg: u8,
+        val: SlotVal,
+    ) -> Result<CallStep, LuaError> {
+        save_pc!(self, pc);
+        let handler = self.metamethod(val, self.names.len);
+        if handler.is_nil() {
+            let err = self.error(format!(
+                "attempt to get length of a {} value",
+                val.type_name()
+            ));
+            let err = self.name_error(err, proto, pc - 1, reg);
+            return Err(self.locate(err, Some(pc)));
+        }
+        let call_slot = self.meta_call_slot();
+        self.invoke_metamethod_cont(
+            handler,
+            &[val, SlotVal::Nil],
+            "__len",
+            ContKind::MetaAssign {
+                call_slot,
+                dst,
+                missing: None,
+            },
+            1,
+        )
+        .map_err(|e| self.locate(e, Some(pc)))
     }
 
     pub(crate) fn length(&mut self, a: SlotVal) -> Result<SlotVal, LuaError> {
@@ -277,7 +344,7 @@ impl Vm {
         }
     }
 
-    fn compare_error(&mut self, a: SlotVal, b: SlotVal) -> LuaError {
+    pub(super) fn compare_error(&mut self, a: SlotVal, b: SlotVal) -> LuaError {
         let (x, y) = (a.type_name(), b.type_name());
         if x == y {
             self.error(format!("attempt to compare two {x} values"))
@@ -286,7 +353,7 @@ impl Vm {
         }
     }
 
-    fn order_handler(&self, a: SlotVal, b: SlotVal, event: LocalHandle) -> SlotVal {
+    pub(super) fn order_handler(&self, a: SlotVal, b: SlotVal, event: LocalHandle) -> SlotVal {
         let first = self.metamethod(a, event);
         if !first.is_nil()
             && first == self.metamethod(b, event)
@@ -321,25 +388,117 @@ impl Vm {
         }
     }
 
-    pub(crate) fn less_equal(&mut self, a: SlotVal, b: SlotVal) -> Result<bool, LuaError> {
-        match (a, b) {
-            (SlotVal::Number(x), SlotVal::Number(y)) => Ok(x <= y),
-            (SlotVal::String(x), SlotVal::String(y)) => {
-                self.charge_compare(x, y)?;
-                Ok(self.heap.string(x) <= self.heap.string(y))
-            }
-            _ => {
-                let handler = self.order_handler(a, b, self.names.le);
-                if !handler.is_nil() {
-                    return Ok(self.call_metamethod(handler, &[a, b], "__le")?.is_truthy());
-                }
-                let handler = self.order_handler(b, a, self.names.lt);
-                if !handler.is_nil() {
-                    return Ok(!self.call_metamethod(handler, &[b, a], "__lt")?.is_truthy());
-                }
-                Err(self.compare_error(a, b))
-            }
+    #[cold]
+    #[inline(never)]
+    fn eq_slow_cont(
+        &mut self,
+        pc: usize,
+        x: SlotVal,
+        y: SlotVal,
+    ) -> Result<Option<CallStep>, LuaError> {
+        let first = self.metamethod(x, self.names.eq);
+        if first.is_nil() || first != self.metamethod(y, self.names.eq) {
+            return Ok(None);
         }
+        save_pc!(self, pc);
+        let call_slot = self.meta_call_slot();
+        self.invoke_metamethod_cont(
+            first,
+            &[x, y],
+            "__eq",
+            ContKind::MetaCompare {
+                call_slot,
+                invert: false,
+            },
+            1,
+        )
+        .map(Some)
+        .map_err(|e| self.locate(e, Some(pc)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lt_slow_cont(
+        &mut self,
+        pc: usize,
+        x: SlotVal,
+        y: SlotVal,
+    ) -> Result<Result<bool, CallStep>, LuaError> {
+        if let (SlotVal::String(sx), SlotVal::String(sy)) = (x, y) {
+            self.charge_compare(sx, sy)
+                .map_err(|e| self.locate(e, Some(pc)))?;
+            return Ok(Ok(self.heap.string(sx) < self.heap.string(sy)));
+        }
+        save_pc!(self, pc);
+        let handler = self.order_handler(x, y, self.names.lt);
+        if handler.is_nil() {
+            let err = self.compare_error(x, y);
+            return Err(self.locate(err, Some(pc)));
+        }
+        let call_slot = self.meta_call_slot();
+        self.invoke_metamethod_cont(
+            handler,
+            &[x, y],
+            "__lt",
+            ContKind::MetaCompare {
+                call_slot,
+                invert: false,
+            },
+            1,
+        )
+        .map(Err)
+        .map_err(|e| self.locate(e, Some(pc)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn le_slow_cont(
+        &mut self,
+        pc: usize,
+        x: SlotVal,
+        y: SlotVal,
+    ) -> Result<Result<bool, CallStep>, LuaError> {
+        if let (SlotVal::String(sx), SlotVal::String(sy)) = (x, y) {
+            self.charge_compare(sx, sy)
+                .map_err(|e| self.locate(e, Some(pc)))?;
+            return Ok(Ok(self.heap.string(sx) <= self.heap.string(sy)));
+        }
+        save_pc!(self, pc);
+        let call_slot = self.meta_call_slot();
+        let handler = self.order_handler(x, y, self.names.le);
+        if !handler.is_nil() {
+            return self
+                .invoke_metamethod_cont(
+                    handler,
+                    &[x, y],
+                    "__le",
+                    ContKind::MetaCompare {
+                        call_slot,
+                        invert: false,
+                    },
+                    1,
+                )
+                .map(Err)
+                .map_err(|e| self.locate(e, Some(pc)));
+        }
+        let handler = self.order_handler(y, x, self.names.lt);
+        if !handler.is_nil() {
+            return self
+                .invoke_metamethod_cont(
+                    handler,
+                    &[y, x],
+                    "__lt",
+                    ContKind::MetaCompare {
+                        call_slot,
+                        invert: true,
+                    },
+                    1,
+                )
+                .map(Err)
+                .map_err(|e| self.locate(e, Some(pc)));
+        }
+        let err = self.compare_error(x, y);
+        Err(self.locate(err, Some(pc)))
     }
 
     /// Concatenates the stack's `first..=last`, right to left as Lua does. When an operand cannot be concatenated,
@@ -392,17 +551,15 @@ impl Vm {
         Ok(accumulated)
     }
 
-    /// Polymorphic cached string-field read on a known table handle; populates `proto.caches[cache]` on miss.
+    /// Polymorphic cached string-field read fast path on a known table handle.
     #[inline(always)]
-    fn get_field_cached(
-        &mut self,
+    fn try_get_field_fast(
+        &self,
         proto: &Proto,
-        pc: usize,
         t: LocalHandle,
         key: SlotVal,
         cache: u16,
-        state: &mut RunState,
-    ) -> Result<SlotVal, LuaError> {
+    ) -> Option<SlotVal> {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
@@ -410,42 +567,50 @@ impl Vm {
         let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
         if let Some(entry) = tbl.entries_get(hint) {
             if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
-                return Ok(entry.value);
+                return Some(entry.value);
             }
         }
-        self.heap.fuel.left = state.fuel;
-        let out = self.get_field_miss(proto, pc, t, key, cache);
-        state.fuel = self.heap.fuel.left;
-        state.need_gc = self.heap.memory >= self.gc_threshold;
-        out
+        None
     }
 
+    #[cold]
     #[inline(never)]
-    fn get_table_miss(
+    fn get_table_miss_cont(
         &mut self,
         t: LocalHandle,
         key: SlotVal,
         pc: usize,
-    ) -> Result<SlotVal, LuaError> {
+        dst: u8,
+        self_receiver: Option<SlotVal>,
+    ) -> Result<CallStep, LuaError> {
         if self.heap.table(t).metatable.is_some() {
             save_pc!(self, pc);
             return self
-                .index(SlotVal::Table(t), key)
+                .index_cont_inner(SlotVal::Table(t), key, dst, self_receiver)
                 .map_err(|e| self.locate(e, Some(pc)));
         }
         self.report_missing(self.missing_namespace(t), key);
-        Ok(SlotVal::Nil)
+        let base = self.frames.last().expect("a running frame").base;
+        if let Some(receiver) = self_receiver {
+            self.stack[base + usize::from(dst) + 1] = receiver;
+        }
+        self.stack[base + usize::from(dst)] = SlotVal::Nil;
+        Ok(CallStep::Done)
     }
 
+    #[cold]
     #[inline(never)]
-    fn get_field_miss(
+    #[allow(clippy::too_many_arguments)]
+    fn get_field_miss_cont(
         &mut self,
         proto: &Proto,
         pc: usize,
         t: LocalHandle,
         key: SlotVal,
         cache: u16,
-    ) -> Result<SlotVal, LuaError> {
+        dst: u8,
+        self_receiver: Option<SlotVal>,
+    ) -> Result<CallStep, LuaError> {
         let SlotVal::String(s) = key else {
             unreachable!("field op always uses a string constant key")
         };
@@ -455,23 +620,93 @@ impl Vm {
             proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
         }
         if !value.is_nil() {
-            return Ok(value);
+            let base = self.frames.last().expect("a running frame").base;
+            if let Some(receiver) = self_receiver {
+                self.stack[base + usize::from(dst) + 1] = receiver;
+            }
+            self.stack[base + usize::from(dst)] = value;
+            return Ok(CallStep::Done);
         }
-        self.get_table_miss(t, key, pc)
+        self.get_table_miss_cont(t, key, pc, dst, self_receiver)
     }
 
-    /// Polymorphic cached string-field write on a known table handle; populates `proto.caches[cache]` on miss.
-    #[inline(always)]
-    fn set_field_cached(
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn index_named_cont(
         &mut self,
         proto: &Proto,
         pc: usize,
+        object: SlotVal,
+        key: SlotVal,
+        reg: u8,
+        dst: u8,
+        self_receiver: Option<SlotVal>,
+    ) -> Result<CallStep, LuaError> {
+        save_pc!(self, pc);
+        match self.index_cont_inner(object, key, dst, self_receiver) {
+            Ok(step) => Ok(step),
+            Err(error) => {
+                let error = self.name_error(error, proto, pc - 1, reg);
+                Err(self.locate(error, Some(pc)))
+            }
+        }
+    }
+
+    fn index_cont_inner(
+        &mut self,
+        object: SlotVal,
+        key: SlotVal,
+        dst: u8,
+        self_receiver: Option<SlotVal>,
+    ) -> Result<CallStep, LuaError> {
+        match self.resolve_index_step(object, key)? {
+            IndexStep::Value(value, watched) => {
+                if watched.is_some() {
+                    self.report_missing(watched, key);
+                }
+                let base = self.frames.last().expect("a running frame").base;
+                if let Some(receiver) = self_receiver {
+                    self.stack[base + usize::from(dst) + 1] = receiver;
+                }
+                self.stack[base + usize::from(dst)] = value;
+                Ok(CallStep::Done)
+            }
+            IndexStep::Call {
+                handler,
+                object,
+                missing,
+            } => {
+                let call_slot = self.meta_call_slot();
+                let kind = match self_receiver {
+                    Some(receiver) => ContKind::MetaSelf {
+                        call_slot,
+                        dst,
+                        receiver,
+                        missing,
+                    },
+                    None => ContKind::MetaAssign {
+                        call_slot,
+                        dst,
+                        missing,
+                    },
+                };
+                self.invoke_metamethod_cont(handler, &[object, key], "__index", kind, 1)
+            }
+        }
+    }
+
+    /// Polymorphic cached string-field write fast path on a known table handle.
+    #[inline(always)]
+    fn try_set_field_fast(
+        &mut self,
+        proto: &Proto,
         t: LocalHandle,
-        kv: (SlotVal, SlotVal),
+        key: SlotVal,
+        value: SlotVal,
         cache: u16,
         state: &mut RunState,
-    ) -> Result<(), LuaError> {
-        let (key, value) = kv;
+    ) -> bool {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
@@ -488,57 +723,100 @@ impl Vm {
                     {
                         self.heap.weak_dirty = true;
                     }
-                    return Ok(());
+                    return true;
                 }
             }
         }
-        self.heap.fuel.left = state.fuel;
-        let out = self.set_field_miss(proto, pc, t, key, value, cache);
-        state.fuel = self.heap.fuel.left;
-        state.need_gc = self.heap.memory >= self.gc_threshold;
-        out
+        false
     }
 
+    #[cold]
     #[inline(never)]
-    fn set_table_slow(
+    fn set_table_slow_cont(
         &mut self,
         t: LocalHandle,
         key: SlotVal,
         value: SlotVal,
         pc: usize,
-    ) -> Result<Option<usize>, LuaError> {
-        let written = if self.heap.table(t).metatable.is_none() {
-            self.raw_set_checked(t, key, value)
-        } else {
-            save_pc!(self, pc);
-            self.set_index(SlotVal::Table(t), key, value)
-        };
-        written.map_err(|error| self.locate(error, Some(pc)))
+        cache: Option<(&Proto, u16)>,
+    ) -> Result<CallStep, LuaError> {
+        if self.heap.table(t).metatable.is_none() {
+            let written = self
+                .raw_set_checked(t, key, value)
+                .map_err(|e| self.locate(e, Some(pc)))?;
+            if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
+                proto.caches[usize::from(cache_idx)].store(slot as u32, Ordering::Relaxed);
+            }
+            return Ok(CallStep::Done);
+        }
+        save_pc!(self, pc);
+        match self
+            .resolve_set_index_step(SlotVal::Table(t), key, value)
+            .map_err(|e| self.locate(e, Some(pc)))?
+        {
+            SetIndexStep::Written(written) => {
+                if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
+                    proto.caches[usize::from(cache_idx)].store(slot as u32, Ordering::Relaxed);
+                }
+                Ok(CallStep::Done)
+            }
+            SetIndexStep::Call { handler, object } => self
+                .invoke_metamethod_cont(
+                    handler,
+                    &[object, key, value],
+                    "__newindex",
+                    ContKind::MetaDiscard,
+                    0,
+                )
+                .map_err(|e| self.locate(e, Some(pc))),
+        }
     }
 
+    #[cold]
     #[inline(never)]
-    fn set_field_miss(
+    fn set_index_named_cont(
         &mut self,
         proto: &Proto,
         pc: usize,
-        t: LocalHandle,
+        object: SlotVal,
         key: SlotVal,
         value: SlotVal,
-        cache: u16,
-    ) -> Result<(), LuaError> {
-        if let Some(slot) = self.set_table_slow(t, key, value, pc)? {
-            proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
+        reg: u8,
+    ) -> Result<CallStep, LuaError> {
+        save_pc!(self, pc);
+        let step = match self.resolve_set_index_step(object, key, value) {
+            Ok(step) => step,
+            Err(error) => {
+                let error = self.name_error(error, proto, pc - 1, reg);
+                return Err(self.locate(error, Some(pc)));
+            }
+        };
+        match step {
+            SetIndexStep::Written(_) => Ok(CallStep::Done),
+            SetIndexStep::Call { handler, object } => match self.invoke_metamethod_cont(
+                handler,
+                &[object, key, value],
+                "__newindex",
+                ContKind::MetaDiscard,
+                0,
+            ) {
+                Ok(step) => Ok(step),
+                Err(error) => {
+                    let error = self.name_error(error, proto, pc - 1, reg);
+                    Err(self.locate(error, Some(pc)))
+                }
+            },
         }
-        Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn suspend_yield(&mut self, slot: usize, want: i32, fuel: u64) -> Exec {
         self.yielding = false;
         self.heap.threads.get_mut(self.current).pending = Some(Pending {
             values: slot,
             slot,
             want,
-            protected: false,
         });
         self.heap.fuel.left = fuel;
         Exec::Yielded
@@ -635,15 +913,34 @@ impl Vm {
                     }
                 }};
             }
+            macro_rules! meta_step {
+                ($expr:expr) => {{
+                    match synced!($expr)? {
+                        CallStep::Done => {}
+                        CallStep::Frame => continue 'frame,
+                        CallStep::Yielded => {
+                            self.heap.fuel.left = state.fuel;
+                            return Ok(Exec::Yielded);
+                        }
+                    }
+                }};
+            }
             macro_rules! arith_op {
                 ($a:expr, $b:expr, $c:expr, $op:ident, $fast:expr) => {{
                     let x = self.rk(proto, base, $b);
                     let y = self.rk(proto, base, $c);
-                    let value = match (x, y) {
-                        (SlotVal::Number(x), SlotVal::Number(y)) => SlotVal::Number(($fast)(x, y)),
-                        _ => synced!(self.arith_slow(proto, pc, ArithOp::$op, ($b, $c), (x, y)))?,
-                    };
-                    self.stack[base + usize::from($a)] = value;
+                    if let (SlotVal::Number(x), SlotVal::Number(y)) = (x, y) {
+                        self.stack[base + usize::from($a)] = SlotVal::Number(($fast)(x, y));
+                    } else {
+                        meta_step!(self.arith_slow_cont(
+                            proto,
+                            pc,
+                            ArithOp::$op,
+                            $a,
+                            ($b, $c),
+                            (x, y),
+                        ));
+                    }
                 }};
             }
             macro_rules! resolve_call {
@@ -745,68 +1042,86 @@ impl Vm {
                     Op::GetGlobal { a, k, cache } => {
                         let env = self.running_env();
                         let key = proto.constants[usize::from(k)];
-                        let value =
-                            self.get_field_cached(proto, pc, env, key, cache, &mut state)?;
-                        self.stack[base + usize::from(a)] = value;
+                        if let Some(value) = self.try_get_field_fast(proto, env, key, cache) {
+                            self.stack[base + usize::from(a)] = value;
+                        } else {
+                            meta_step!(
+                                self.get_field_miss_cont(proto, pc, env, key, cache, a, None,)
+                            );
+                        }
                     }
                     Op::GetGlobalLong { a, k } => {
                         let env = self.running_env();
                         let key = proto.constants[k as usize];
-                        let mut value = self.heap.raw_get(env, key);
-                        if value.is_nil() {
-                            value = synced!(self.get_table_miss(env, key, pc))?;
+                        let value = self.heap.raw_get(env, key);
+                        if !value.is_nil() {
+                            self.stack[base + usize::from(a)] = value;
+                        } else {
+                            meta_step!(self.get_table_miss_cont(env, key, pc, a, None));
                         }
-                        self.stack[base + usize::from(a)] = value;
                     }
                     Op::SetGlobal { b, k, cache } => {
                         let env = self.running_env();
                         let key = proto.constants[usize::from(k)];
                         let value = self.stack[base + usize::from(b)];
-                        self.set_field_cached(proto, pc, env, (key, value), cache, &mut state)?;
+                        if !self.try_set_field_fast(proto, env, key, value, cache, &mut state) {
+                            meta_step!(self.set_table_slow_cont(
+                                env,
+                                key,
+                                value,
+                                pc,
+                                Some((proto, cache)),
+                            ));
+                        }
                     }
                     Op::SetGlobalLong { b, k } => {
                         let env = self.running_env();
                         let key = proto.constants[k as usize];
                         let value = self.stack[base + usize::from(b)];
-                        synced!(self.set_table_slow(env, key, value, pc))?;
+                        meta_step!(self.set_table_slow_cont(env, key, value, pc, None));
                     }
                     Op::GetField { a, table, k, cache } => {
                         let object = self.stack[base + usize::from(table)];
                         let key = proto.constants[usize::from(k)];
-                        let value = match object {
-                            SlotVal::Table(t) => {
-                                self.get_field_cached(proto, pc, t, key, cache, &mut state)?
+                        if let SlotVal::Table(t) = object {
+                            if let Some(value) = self.try_get_field_fast(proto, t, key, cache) {
+                                self.stack[base + usize::from(a)] = value;
+                            } else {
+                                meta_step!(
+                                    self.get_field_miss_cont(proto, pc, t, key, cache, a, None,)
+                                );
                             }
-                            _ => loc_named!(self.index(object, key), table, pc),
-                        };
-                        self.stack[base + usize::from(a)] = value;
+                        } else {
+                            meta_step!(
+                                self.index_named_cont(proto, pc, object, key, table, a, None,)
+                            );
+                        }
                     }
                     Op::GetTable { a, table, key } => {
                         let object = self.stack[base + usize::from(table)];
                         let key = self.rk(proto, base, key);
-                        let value = match object {
-                            SlotVal::Table(t) => {
-                                if let SlotVal::Number(n) = key {
-                                    if let Some(idx) = number::to_array_index(n) {
-                                        if let Some(&val) = self.heap.tables.get(t).array().get(idx)
-                                        {
-                                            if !val.is_nil() {
-                                                self.stack[base + usize::from(a)] = val;
-                                                continue;
-                                            }
+                        if let SlotVal::Table(t) = object {
+                            if let SlotVal::Number(n) = key {
+                                if let Some(idx) = number::to_array_index(n) {
+                                    if let Some(&val) = self.heap.tables.get(t).array().get(idx) {
+                                        if !val.is_nil() {
+                                            self.stack[base + usize::from(a)] = val;
+                                            continue;
                                         }
                                     }
                                 }
-                                let value = self.heap.raw_get(t, key);
-                                if value.is_nil() {
-                                    synced!(self.get_table_miss(t, key, pc))?
-                                } else {
-                                    value
-                                }
                             }
-                            _ => loc_named!(self.index(object, key), table, pc),
-                        };
-                        self.stack[base + usize::from(a)] = value;
+                            let value = self.heap.raw_get(t, key);
+                            if !value.is_nil() {
+                                self.stack[base + usize::from(a)] = value;
+                            } else {
+                                meta_step!(self.get_table_miss_cont(t, key, pc, a, None));
+                            }
+                        } else {
+                            meta_step!(
+                                self.index_named_cont(proto, pc, object, key, table, a, None,)
+                            );
+                        }
                     }
                     Op::SetField {
                         table,
@@ -817,20 +1132,20 @@ impl Vm {
                         let object = self.stack[base + usize::from(table)];
                         let key = proto.constants[usize::from(k)];
                         let value = self.stack[base + usize::from(value)];
-                        match object {
-                            SlotVal::Table(t) => {
-                                self.set_field_cached(
-                                    proto,
-                                    pc,
+                        if let SlotVal::Table(t) = object {
+                            if !self.try_set_field_fast(proto, t, key, value, cache, &mut state) {
+                                meta_step!(self.set_table_slow_cont(
                                     t,
-                                    (key, value),
-                                    cache,
-                                    &mut state,
-                                )?;
+                                    key,
+                                    value,
+                                    pc,
+                                    Some((proto, cache)),
+                                ));
                             }
-                            _ => {
-                                loc_named!(self.set_index(object, key, value), table, pc);
-                            }
+                        } else {
+                            meta_step!(
+                                self.set_index_named_cont(proto, pc, object, key, value, table,)
+                            );
                         }
                     }
                     Op::SetTable { table, key, value } => {
@@ -865,7 +1180,9 @@ impl Vm {
                                 loc!(self.raw_set_checked(t, key, value), pc);
                             }
                             _ => {
-                                loc_named!(self.set_index(object, key, value), table, pc);
+                                meta_step!(self.set_index_named_cont(
+                                    proto, pc, object, key, value, table,
+                                ));
                             }
                         }
                     }
@@ -885,21 +1202,45 @@ impl Vm {
                     } => {
                         let receiver = self.stack[base + usize::from(object)];
                         let key = proto.constants[usize::from(k)];
-                        let method = match receiver {
-                            SlotVal::Table(t) => {
-                                self.get_field_cached(proto, pc, t, key, cache, &mut state)?
+                        if let SlotVal::Table(t) = receiver {
+                            if let Some(method) = self.try_get_field_fast(proto, t, key, cache) {
+                                self.stack[base + usize::from(a) + 1] = receiver;
+                                self.stack[base + usize::from(a)] = method;
+                            } else {
+                                meta_step!(self.get_field_miss_cont(
+                                    proto,
+                                    pc,
+                                    t,
+                                    key,
+                                    cache,
+                                    a,
+                                    Some(receiver),
+                                ));
                             }
-                            _ => loc_named!(self.index(receiver, key), object, pc),
-                        };
-                        self.stack[base + usize::from(a) + 1] = receiver;
-                        self.stack[base + usize::from(a)] = method;
+                        } else {
+                            meta_step!(self.index_named_cont(
+                                proto,
+                                pc,
+                                receiver,
+                                key,
+                                object,
+                                a,
+                                Some(receiver),
+                            ));
+                        }
                     }
                     Op::SelfMethod { a, object, key } => {
                         let receiver = self.stack[base + usize::from(object)];
                         let key = self.rk(proto, base, key);
-                        let method = loc_named!(self.index(receiver, key), object, pc);
-                        self.stack[base + usize::from(a) + 1] = receiver;
-                        self.stack[base + usize::from(a)] = method;
+                        meta_step!(self.index_named_cont(
+                            proto,
+                            pc,
+                            receiver,
+                            key,
+                            object,
+                            a,
+                            Some(receiver),
+                        ));
                     }
                     Op::Add { a, b, c } => arith_op!(a, b, c, Add, number::add),
                     Op::Sub { a, b, c } => arith_op!(a, b, c, Sub, number::sub),
@@ -911,11 +1252,11 @@ impl Vm {
                     }),
                     Op::Neg { a, b } => {
                         let val = self.stack[base + usize::from(b)];
-                        let value = match val {
-                            SlotVal::Number(x) => SlotVal::Number(number::neg(x)),
-                            _ => loc_named!(self.negate(val), b, pc),
-                        };
-                        self.stack[base + usize::from(a)] = value;
+                        if let SlotVal::Number(x) = val {
+                            self.stack[base + usize::from(a)] = SlotVal::Number(number::neg(x));
+                        } else {
+                            meta_step!(self.negate_slow_cont(proto, pc, a, b, val));
+                        }
                     }
                     Op::Not { a, b } => {
                         self.stack[base + usize::from(a)] =
@@ -923,36 +1264,24 @@ impl Vm {
                     }
                     Op::Len { a, b } => {
                         let val = self.stack[base + usize::from(b)];
-                        let value = match val {
+                        match val {
                             SlotVal::Table(t) => {
-                                SlotVal::Number(self.heap.table(t).border() as f64)
+                                self.stack[base + usize::from(a)] =
+                                    SlotVal::Number(self.heap.table(t).border() as f64);
                             }
-                            SlotVal::String(s) => SlotVal::Number(self.heap.string(s).len() as f64),
-                            _ => loc_named!(self.length(val), b, pc),
-                        };
-                        self.stack[base + usize::from(a)] = value;
+                            SlotVal::String(s) => {
+                                self.stack[base + usize::from(a)] =
+                                    SlotVal::Number(self.heap.string(s).len() as f64);
+                            }
+                            _ => {
+                                meta_step!(self.length_slow_cont(proto, pc, a, b, val));
+                            }
+                        }
                     }
                     Op::Concat { a, first, last } => {
                         save_pc!(self, pc);
-                        let mut culprit = None;
-                        let result = synced!(
-                            self.concat(
-                                base + usize::from(first),
-                                base + usize::from(last),
-                                &mut culprit,
-                            )
-                            .map_err(|e| match culprit {
-                                Some(slot) => {
-                                    self.name_error(e, proto, pc - 1, (slot - base) as u8)
-                                }
-                                None => e,
-                            })
-                        );
-                        let value = match result {
-                            Ok(v) => v,
-                            Err(e) => return Err(self.locate(e, Some(pc))),
-                        };
-                        self.stack[base + usize::from(a)] = value;
+                        let accumulated = self.stack[base + usize::from(last)];
+                        meta_step!(self.concat_step_cont(a, first, last, accumulated));
                     }
                     Op::Jump { offset } => pc = pc.wrapping_add_signed(offset as isize),
                     Op::Eq {
@@ -970,8 +1299,18 @@ impl Vm {
                             (SlotVal::Table(_), SlotVal::Table(_))
                                 | (SlotVal::Userdata(_), SlotVal::Userdata(_))
                         ) {
-                            save_pc!(self, pc);
-                            loc!(self.equal(x, y), pc)
+                            match synced!(self.eq_slow_cont(pc, x, y))? {
+                                None => false,
+                                Some(CallStep::Done) => {
+                                    pc = self.frames.last().expect("a running frame").pc;
+                                    continue;
+                                }
+                                Some(CallStep::Frame) => continue 'frame,
+                                Some(CallStep::Yielded) => {
+                                    self.heap.fuel.left = state.fuel;
+                                    return Ok(Exec::Yielded);
+                                }
+                            }
                         } else {
                             false
                         };
@@ -993,10 +1332,18 @@ impl Vm {
                         let y = self.rk(proto, base, c);
                         let result = match (x, y) {
                             (SlotVal::Number(x), SlotVal::Number(y)) => x < y,
-                            _ => {
-                                save_pc!(self, pc);
-                                loc!(self.less_than(x, y), pc)
-                            }
+                            _ => match synced!(self.lt_slow_cont(pc, x, y))? {
+                                Ok(v) => v,
+                                Err(CallStep::Done) => {
+                                    pc = self.frames.last().expect("a running frame").pc;
+                                    continue;
+                                }
+                                Err(CallStep::Frame) => continue 'frame,
+                                Err(CallStep::Yielded) => {
+                                    self.heap.fuel.left = state.fuel;
+                                    return Ok(Exec::Yielded);
+                                }
+                            },
                         };
                         if clear & 1 != 0 {
                             self.stack[base + usize::from(b.0)] = SlotVal::Nil;
@@ -1016,10 +1363,18 @@ impl Vm {
                         let y = self.rk(proto, base, c);
                         let result = match (x, y) {
                             (SlotVal::Number(x), SlotVal::Number(y)) => x <= y,
-                            _ => {
-                                save_pc!(self, pc);
-                                loc!(self.less_equal(x, y), pc)
-                            }
+                            _ => match synced!(self.le_slow_cont(pc, x, y))? {
+                                Ok(v) => v,
+                                Err(CallStep::Done) => {
+                                    pc = self.frames.last().expect("a running frame").pc;
+                                    continue;
+                                }
+                                Err(CallStep::Frame) => continue 'frame,
+                                Err(CallStep::Yielded) => {
+                                    self.heap.fuel.left = state.fuel;
+                                    return Ok(Exec::Yielded);
+                                }
+                            },
                         };
                         if clear & 1 != 0 {
                             self.stack[base + usize::from(b.0)] = SlotVal::Nil;
@@ -1044,90 +1399,123 @@ impl Vm {
                     } => {
                         let (slot, function, count) = resolve_call!(func, args);
                         let want = i32::from(results) - 1;
-                        if matches!(self.heap.functions.get(function), Function::Lua { .. }) {
-                            loc!(self.push_frame(function, slot, count, want, false), pc);
-                            continue 'frame;
-                        }
-                        self.stack.truncate(slot + 1 + count);
-                        if let Some(xpcall) = self.protected_kind(function) {
-                            match loc!(self.protected(slot, count, want, xpcall), pc) {
-                                Protected::Frame => continue 'frame,
-                                Protected::Yielded => {
-                                    self.heap.fuel.left = state.fuel;
-                                    return Ok(Exec::Yielded);
-                                }
-                                Protected::Done => {}
+                        match self.heap.functions.get(function) {
+                            Function::Lua { .. } => {
+                                loc!(self.push_frame(function, slot, count, want, 0), pc);
+                                continue 'frame;
                             }
-                            loc!(self.restore_frame_top(), pc);
-                            continue;
+                            Function::Native {
+                                function: NativeFn::Resumable(builtin),
+                                ..
+                            } => {
+                                let builtin = *builtin;
+                                let site = CallSite::Call { register: func };
+                                match loc!(
+                                    self.start_resumable_builtin(builtin, slot, count, want, site),
+                                    pc
+                                ) {
+                                    CallStep::Frame => continue 'frame,
+                                    CallStep::Yielded => {
+                                        self.heap.fuel.left = state.fuel;
+                                        return Ok(Exec::Yielded);
+                                    }
+                                    CallStep::Done => continue,
+                                }
+                            }
+                            Function::Native { .. } => {
+                                self.stack.truncate(slot + 1 + count);
+                                let site = CallSite::Call { register: func };
+                                let produced = loc!(
+                                    self.call_native_cached(
+                                        function,
+                                        slot,
+                                        count,
+                                        site,
+                                        host_cache.as_deref_mut()
+                                    ),
+                                    pc
+                                );
+                                if self.yielding {
+                                    return Ok(self.suspend_yield(slot, want, state.fuel));
+                                }
+                                loc!(self.place_results(slot, produced, slot, want), pc);
+                                loc!(self.restore_frame_top(), pc);
+                            }
                         }
-                        let site = CallSite::Call { register: func };
-                        let produced = loc!(
-                            self.call_native_cached(
-                                function,
-                                slot,
-                                count,
-                                site,
-                                host_cache.as_deref_mut()
-                            ),
-                            pc
-                        );
-                        if self.yielding {
-                            return Ok(self.suspend_yield(slot, want, state.fuel));
-                        }
-                        loc!(self.place_results(slot, produced, slot, want), pc);
-                        loc!(self.restore_frame_top(), pc);
                     }
                     Op::TailCall { func, args } => {
                         let (slot, function, count) = resolve_call!(func, args);
-                        if matches!(self.heap.functions.get(function), Function::Lua { .. }) {
-                            self.stack.copy_within(slot..slot + 1 + count, frame.slot);
-                            self.stack.truncate(frame.slot + 1 + count);
-                            let caller = self.frames.pop().expect("a running frame");
-                            if let Err(error) = synced!(self.push_frame(
-                                function,
-                                frame.slot,
-                                count,
-                                frame.want,
-                                frame.boundary
-                            )) {
-                                self.frames.push(caller);
-                                return Err(self.locate(error, Some(pc)));
-                            }
-                            let pushed = self.frames.last_mut().expect("the frame just pushed");
-                            pushed.catch = caller.catch;
-                            pushed.metamethod = caller.metamethod;
-                            continue 'frame;
-                        }
-                        self.stack.truncate(slot + 1 + count);
-                        if let Some(xpcall) = self.protected_kind(function) {
-                            match loc!(self.protected(slot, count, -1, xpcall), pc) {
-                                Protected::Frame => continue 'frame,
-                                Protected::Yielded => {
-                                    self.heap.fuel.left = state.fuel;
-                                    return Ok(Exec::Yielded);
+                        match self.heap.functions.get(function) {
+                            Function::Lua { .. } => {
+                                self.stack.copy_within(slot..slot + 1 + count, frame.slot);
+                                self.stack.truncate(frame.slot + 1 + count);
+                                let caller = self.frames.pop().expect("a running frame");
+                                if let Err(error) = synced!(self.push_frame(
+                                    function,
+                                    frame.slot,
+                                    count,
+                                    frame.want,
+                                    caller.flags,
+                                )) {
+                                    self.frames.push(caller);
+                                    return Err(self.locate(error, Some(pc)));
                                 }
-                                Protected::Done => continue,
+                                let pushed = self.frames.last_mut().expect("the frame just pushed");
+                                pushed.metamethod = caller.metamethod;
+                                continue 'frame;
+                            }
+                            Function::Native {
+                                function: NativeFn::Resumable(builtin),
+                                ..
+                            } => {
+                                let builtin = *builtin;
+                                let step = match synced!(self.start_resumable_builtin(
+                                    builtin,
+                                    slot,
+                                    count,
+                                    -1,
+                                    CallSite::Tail,
+                                )) {
+                                    Ok(step) => step,
+                                    Err(error) => return Err(self.locate_tail(error)),
+                                };
+                                match step {
+                                    CallStep::Frame => continue 'frame,
+                                    CallStep::Yielded => {
+                                        self.heap.fuel.left = state.fuel;
+                                        return Ok(Exec::Yielded);
+                                    }
+                                    CallStep::Done => continue,
+                                }
+                            }
+                            Function::Native { .. } => {
+                                self.stack.truncate(slot + 1 + count);
+                                let produced = match synced!(self.call_native_cached(
+                                    function,
+                                    slot,
+                                    count,
+                                    CallSite::Tail,
+                                    host_cache.as_deref_mut()
+                                )) {
+                                    Ok(produced) => produced,
+                                    Err(error) => return Err(self.locate_tail(error)),
+                                };
+                                if self.yielding {
+                                    return Ok(self.suspend_yield(slot, -1, state.fuel));
+                                }
+                                match synced!(self.return_from_frame(slot, produced))? {
+                                    ReturnStep::Continue => continue 'frame,
+                                    ReturnStep::Returned => {
+                                        self.heap.fuel.left = state.fuel;
+                                        return Ok(Exec::Returned);
+                                    }
+                                    ReturnStep::Yielded => {
+                                        self.heap.fuel.left = state.fuel;
+                                        return Ok(Exec::Yielded);
+                                    }
+                                }
                             }
                         }
-                        let produced = match synced!(self.call_native_cached(
-                            function,
-                            slot,
-                            count,
-                            CallSite::Tail,
-                            host_cache.as_deref_mut()
-                        )) {
-                            Ok(produced) => produced,
-                            Err(error) => return Err(self.locate_tail(error)),
-                        };
-                        if self.yielding {
-                            return Ok(self.suspend_yield(slot, -1, state.fuel));
-                        }
-                        if synced!(self.return_from_frame(slot, produced))? {
-                            self.heap.fuel.left = state.fuel;
-                            return Ok(Exec::Returned);
-                        }
-                        continue 'frame;
                     }
                     Op::Return { first, count } => {
                         let first = base + usize::from(first);
@@ -1136,8 +1524,7 @@ impl Vm {
                         } else {
                             usize::from(count) - 1
                         };
-                        if count == 1 && frame.want == 1 && !frame.boundary && frame.catch.is_none()
-                        {
+                        if count == 1 && frame.want == 1 && frame.flags == 0 {
                             self.frames.pop();
                             let value = self.stack[first];
                             self.stack[frame.slot] = value;
@@ -1157,11 +1544,17 @@ impl Vm {
                             self.top = frame.slot + 1;
                             continue 'frame;
                         }
-                        if synced!(self.return_from_frame(first, count))? {
-                            self.heap.fuel.left = state.fuel;
-                            return Ok(Exec::Returned);
+                        match synced!(self.return_from_frame(first, count))? {
+                            ReturnStep::Continue => continue 'frame,
+                            ReturnStep::Returned => {
+                                self.heap.fuel.left = state.fuel;
+                                return Ok(Exec::Returned);
+                            }
+                            ReturnStep::Yielded => {
+                                self.heap.fuel.left = state.fuel;
+                                return Ok(Exec::Yielded);
+                            }
                         }
-                        continue 'frame;
                     }
                     Op::ForPrep { a, offset } => {
                         let a = base + usize::from(a);
@@ -1337,7 +1730,7 @@ impl Vm {
 
     /// After a compare or test at `pc - 1`: the next instruction is a jump, taken when `jump`.
     #[inline(always)]
-    fn follow_jump(code: &[Op], pc: usize, jump: bool) -> usize {
+    pub(super) fn follow_jump(code: &[Op], pc: usize, jump: bool) -> usize {
         if jump {
             let Op::Jump { offset } = code[pc] else {
                 unreachable!("a test is followed by a jump")
@@ -1505,13 +1898,11 @@ impl Vm {
                 self.describe_register(&proto, pc, register)
             }
             CallSite::Tail => {
-                if frame.catch.is_some() || self.frames.len() < 2 {
-                    return None;
+                if let Some(event) = frame.metamethod {
+                    return Some(("metamethod", event.as_bytes().to_vec()));
                 }
-                if frame.boundary {
-                    return frame
-                        .metamethod
-                        .map(|event| ("metamethod", event.as_bytes().to_vec()));
+                if frame.is_boundary() || frame.is_native_caller() || self.frames.len() < 2 {
+                    return None;
                 }
                 let caller = self.frames[self.frames.len() - 2];
                 let (proto, pc) = (
@@ -1531,7 +1922,13 @@ impl Vm {
 
     /// Names the register an error was about (`local 'a'`, `upvalue 'u'`, `global 'x'`, `field 'y'`, `method 'z'`),
     /// as Lua's messages do.
-    fn name_error(&mut self, error: LuaError, proto: &Proto, pc: usize, register: u8) -> LuaError {
+    pub(super) fn name_error(
+        &mut self,
+        error: LuaError,
+        proto: &Proto,
+        pc: usize,
+        register: u8,
+    ) -> LuaError {
         let message = match &error {
             LuaError::Runtime(thrown) if !thrown.located => match thrown.value {
                 Value::String(message) => message.0.to_local(),
@@ -1565,19 +1962,19 @@ impl Vm {
         }
     }
 
-    /// Returns `count` values from `first` out of the running frame; true when that frame was a boundary.
-    #[inline]
-    fn return_from_frame(&mut self, first: usize, count: usize) -> Result<bool, LuaError> {
+    /// Returns `count` values from `first` out of the running frame, driving any waiting continuations.
+    #[inline(never)]
+    fn return_from_frame(&mut self, first: usize, count: usize) -> Result<ReturnStep, LuaError> {
         let frame = self.frames.pop().expect("a running frame");
         self.place_results(first, count, frame.slot, frame.want)?;
-        if frame.catch.is_some() {
-            self.stack[frame.slot - 1] = SlotVal::Boolean(true);
+        if frame.has_cont() {
+            return self.drive_continuations();
         }
-        if frame.boundary {
-            return Ok(true);
+        if frame.is_boundary() {
+            return Ok(ReturnStep::Returned);
         }
         self.restore_frame_top()?;
-        Ok(false)
+        Ok(ReturnStep::Continue)
     }
 }
 

@@ -11,12 +11,11 @@ end)
 print(y(), y(), y())
 local it = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i, i * i) end end)
 for a, b in it do print(a, b) end
-local sorted_co = coroutine.wrap(function()
-  local t = {3, 1, 2}
-  local ok = pcall(table.sort, t, function(a, b) coroutine.yield("in sort") return a < b end)
+local boundary_co = coroutine.wrap(function()
+  local ok = pcall(string.format, "%s", setmetatable({}, {__tostring = function() coroutine.yield("in format") return "x" end}))
   return ok
 end)
-print(sorted_co())
+print(boundary_co())
 local err_co = coroutine.create(function() error("boom") end)
 local ok, msg = coroutine.resume(err_co)
 print(ok, (tostring(msg):gsub("^.-:%d+: ", "")), coroutine.status(err_co))

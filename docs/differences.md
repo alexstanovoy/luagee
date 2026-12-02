@@ -13,7 +13,8 @@ Lua 5.1 with the extensions LuaJIT 2.1 adds to it, as a long-lived LuaJIT 2.1 bu
 - LuaJIT's library behaviour where it differs from PUC Lua 5.1: `tostring` and `%g` print `nan` for every NaN, `%d`
   and `%x` format 64-bit integers, `string.rep` takes a separator, `tonumber` reads `inf`/`nan`/`0b...`,
   `table.getn`, `foreach`, `foreachi`, `maxn`, `table.move`, `table.new` and `table.clear` (from `require`), `coroutine.isyieldable`,
-  and a coroutine may yield through `pcall` and `xpcall`;
+  and a coroutine may yield through all VM metamethods, `pcall`, `xpcall`, `tostring`, `table.foreach`, `table.foreachi`,
+  `table.move`, `table.sort`, and `string.gsub`;
 - LuaJIT's wording of error messages, including the names of the variables involved (`attempt to call global 'f'
   (a nil value)`), a library function named as its caller referred to it (`local tinsert = table.insert` makes
   `bad argument #1 to 'tinsert'`), and LuaJIT's positions for tail calls (a function's `return f(x)` frame is gone,
@@ -36,15 +37,18 @@ differs from PUC Lua or Luau, and the differences above.
 
 ## Known differences from LuaJIT
 
-- A coroutine cannot yield inside a metamethod or a library callback (a `table.sort` comparator, a `gsub` function,
-  or an `__eq` handler called by `table.move`),
-  as in Lua 5.1. Yielding through `pcall` and `xpcall` works.
-- `__gc` has no effect: nothing is finalized. Weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with Lua 5.2+
+- Coroutines can additionally yield through `table.sort` comparators (and `__lt` under default sort) and `string.gsub`
+  replacement callbacks/tables via heap-allocated VM continuation frames (beyond LuaJIT 2.1, matching Lua 5.2+ resumable
+  stdlib callbacks). Host Rust callbacks, C-API callbacks, `__gc` finalizers, `xpcall` error handlers, `load` readers,
+  `print`, `string.format`, and `string.buffer` `put` remain non-resumable boundaries and reject yields cleanly.
+- Weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with Lua 5.2+
   ephemeron semantics for weak-key tables (`__mode = "k"`): values of weak-key tables are marked only when their keys
   are reachable (converged to a fixed point), so unrooted key-value cycles such as `a[t] = t` are collected rather than
   retained as in Lua 5.1 / LuaJIT. Primitives and interned strings have value semantics and are not collected.
-- Native code calling back into Lua (metamethods, library callbacks, nested coroutine resumes) stops at 200
-  levels ("C stack overflow"), as in Lua 5.1; LuaJIT runs metamethods as Lua frames and goes deeper.
+- Native code calling back into Lua (nested coroutine resumes, host Rust/C callbacks, `load`, `string.format`, `__gc`
+  finalizers) stops at 200 levels ("C stack overflow"), as in Lua 5.1; Lua metamethods, `pcall`/`xpcall`, and
+  resumable stdlib callbacks run as heap-allocated VM frames/continuations bounded by `Limits::call_depth` with zero
+  Rust-stack growth.
 - Syntax that only recent LuaJIT builds accept (`//`, `&`, `<<`, `!=`, `+=`) does not parse.
 - Bounds raise errors where LuaJIT would allocate without limit (a 10 GB `string.rep`, for one).
 - Scripts cannot steer the collector: `collectgarbage("stop")`, `"step"` and the tuning options change nothing, and

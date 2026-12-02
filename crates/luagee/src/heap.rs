@@ -586,10 +586,24 @@ pub(crate) struct LuaString {
 /// A host function's body.
 pub type HostFn = dyn Fn(&mut Vm, Args) -> Result<usize, LuaError> + Send + Sync;
 
-/// A native function: a builtin or the host's.
+/// A standard-library builtin that can suspend and resume across Lua callbacks via VM continuation frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumableBuiltin {
+    Pcall,
+    Xpcall,
+    Tostring,
+    TableSort,
+    TableForeach,
+    TableForeachi,
+    TableMove,
+    StringGsub,
+}
+
+/// A native function: a builtin, a resumable builtin, or the host's.
 #[derive(Clone)]
 pub(crate) enum NativeFn {
     Builtin(fn(&mut Vm, Args) -> Result<usize, LuaError>),
+    Resumable(ResumableBuiltin),
     Host(Arc<HostFn>),
 }
 
@@ -610,7 +624,6 @@ pub(crate) enum Function {
     Native {
         function: NativeFn,
         upvalues: Box<[SlotVal]>,
-        name: &'static str,
     },
 }
 

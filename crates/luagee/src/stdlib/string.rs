@@ -3,13 +3,13 @@
 
 use super::base::MAX_RESULTS;
 use super::pattern::{Capture, Matcher, is_plain};
-use crate::heap::Function;
+use crate::heap::{Function, ResumableBuiltin};
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
-    let string = vm.library(
+    let string = vm.library_with_resumable(
         "string",
         &[
             ("byte", byte),
@@ -17,7 +17,6 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
             ("find", find),
             ("format", format),
             ("gmatch", gmatch),
-            ("gsub", gsub),
             ("len", len),
             ("lower", lower),
             ("match", match_),
@@ -26,6 +25,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
             ("sub", sub),
             ("upper", upper),
         ],
+        &[("gsub", ResumableBuiltin::StringGsub)],
     )?;
     let meta = vm.allocate_table(0, 1)?;
     vm.raw_set_checked(
@@ -234,7 +234,7 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
 // --- patterns ------------------------------------------------------------------------------------------------
 
 /// The value of capture `i` (or the whole match when the pattern has none).
-fn capture_value(
+pub(crate) fn capture_value(
     vm: &mut Vm,
     source: &[u8],
     captures: &[Capture],
@@ -275,7 +275,7 @@ fn push_captures(
     Ok(count)
 }
 
-fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
+pub(crate) fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
     Matcher::new(
         source,
         pattern,
@@ -408,26 +408,21 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[step])
 }
 
-fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let source = vm.check_string_arc(args, 0)?;
-    let pattern = vm.check_string_arc(args, 1)?;
-    let replacement = vm.arg_slot(args, 2);
-    let replacement = match replacement {
-        SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
-        SlotVal::String(_) | SlotVal::Table(_) | SlotVal::Function(_) => replacement,
-        _ => return Err(vm.arg_error(args, 2, "string/function/table expected")),
-    };
-    let max = match vm.arg_slot(args, 3) {
-        SlotVal::Nil => i64::MAX,
-        _ => vm.check_integer(args, 3)?,
-    };
-    let anchored = pattern.first() == Some(&b'^');
+/// Synchronous fast path for `string.gsub` when `replacement` is a string or a plain table (no metatable),
+/// so no Lua callback or metamethod can ever execute.
+pub(crate) fn gsub_sync(
+    vm: &mut Vm,
+    source: &[u8],
+    pattern: &[u8],
+    replacement: SlotVal,
+    max: i64,
+    anchored: bool,
+) -> Result<(SlotVal, i64), LuaError> {
     let p = usize::from(anchored);
-    // Keep `replacement` rooted while callbacks run (even when coerced from a number).
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
-        let mut m = matcher(vm, &source, &pattern);
+        let mut m = matcher(vm, source, pattern);
         let mut s = 0;
         let mut count = 0i64;
         while count < max {
@@ -437,7 +432,7 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let end = outcome.map_err(|e| e.into_lua(vm))?;
             if let Some(end) = end {
                 count += 1;
-                add_value(vm, out, &source, &m.captures, s, end, replacement)?;
+                add_value_sync(vm, out, source, &m.captures, s, end, replacement)?;
             }
             match end {
                 Some(end) if end > s => s = end,
@@ -454,11 +449,11 @@ fn gsub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
         out.extend(vm, &source[s.min(source.len())..])?;
         let result = vm.new_string_slot(out.as_slice())?;
-        vm.results_slots(&[result, SlotVal::Number(count as f64)])
+        Ok((result, count))
     })
 }
 
-fn add_value(
+fn add_value_sync(
     vm: &mut Vm,
     out: &mut VmBuf,
     source: &[u8],
@@ -498,20 +493,9 @@ fn add_value(
         }
         SlotVal::Table(t) => {
             let key = capture_value(vm, source, captures, 0, start, end)?;
-            vm.index(SlotVal::Table(t), key)?
+            vm.heap.raw_get(t, key)
         }
-        _ => {
-            let count = if captures.is_empty() {
-                1
-            } else {
-                captures.len()
-            };
-            let mut values = Vec::with_capacity(count);
-            for i in 0..count {
-                values.push(capture_value(vm, source, captures, i, start, end)?);
-            }
-            vm.call_meta(replacement, &values)?
-        }
+        _ => unreachable!("gsub_sync handles only string and metatable-free table replacements"),
     };
     match value {
         SlotVal::Nil | SlotVal::Boolean(false) => out.extend(vm, &source[start..end])?,

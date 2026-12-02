@@ -52,6 +52,7 @@ impl Drop for CallScope<'_> {
         self.vm.stack.truncate(self.slot);
         self.vm.temp_roots.clear();
         self.vm.frames.clear();
+        self.vm.unwind_conts_on_error(0);
         self.vm.native_depth = 0;
         self.vm.host_depth = 0;
         self.vm.finalizer_depth = 0;
@@ -389,7 +390,7 @@ impl Lua {
                     let count = vm.invoke_host_args(slot, function, args)?;
                     if vm.yielding {
                         vm.yielding = false;
-                        return Err(vm.error("attempt to yield across a C-call boundary"));
+                        return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                     }
                     if vm.gc_requested || vm.heap.memory > vm.heap.cap {
                         vm.gc_point()?;

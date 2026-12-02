@@ -1,9 +1,12 @@
 //! Coroutine lifecycle: creation, thread state switching, resume/yield, and dead stack reclamation.
 
-use crate::heap::{Function, Phase, alloc_in_arena};
+use crate::heap::{Function, NativeFn, Phase, ResumableBuiltin, alloc_in_arena};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
-use super::{CallSite, Exec, LuaError, THREAD_BYTES, ThreadState, ThreadStatus, Vm};
+use super::cont::CallStep;
+use super::{
+    CallSite, Exec, FRAME_BOUNDARY, LuaError, Pending, THREAD_BYTES, ThreadState, ThreadStatus, Vm,
+};
 
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
@@ -72,16 +75,18 @@ impl Vm {
         })
     }
 
-    /// Makes `to` the running thread, storing the current one's stack.
+    /// Makes `to` the running thread, storing the current one's stack, frames, and continuations.
     fn switch(&mut self, to: LocalHandle) {
         let from = self.current;
         let thread = self.heap.threads.get_mut(from);
         std::mem::swap(&mut thread.stack, &mut self.stack);
         std::mem::swap(&mut thread.frames, &mut self.frames);
+        std::mem::swap(&mut thread.conts, &mut self.conts);
+        std::mem::swap(&mut thread.cont_extra, &mut self.cont_extra);
         std::mem::swap(&mut thread.charged, &mut self.stack_charged);
         thread.top = self.top;
-        // A coroutine traced before it ran has new values on its stack now: it is traced again (and that is paid as
-        // tracing is), rather than its whole stack copied here at every switch.
+        // A coroutine traced before it ran has new values on its stack/continuations now: it is traced again (and
+        // that is paid as tracing is), rather than its whole stack copied here at every switch.
         if self.heap.phase == Phase::Marking {
             self.heap.regray_thread(from);
             // A half-traced coroutine needs nothing more: the one stopping is traced again whole, and the one starting
@@ -90,6 +95,8 @@ impl Vm {
         let thread = self.heap.threads.get_mut(to);
         std::mem::swap(&mut thread.stack, &mut self.stack);
         std::mem::swap(&mut thread.frames, &mut self.frames);
+        std::mem::swap(&mut thread.conts, &mut self.conts);
+        std::mem::swap(&mut thread.cont_extra, &mut self.cont_extra);
         // Each coroutine's stack is counted on its own: what one grows is charged however large another's is.
         std::mem::swap(&mut thread.charged, &mut self.stack_charged);
         self.top = thread.top;
@@ -180,6 +187,7 @@ impl Vm {
                 }
             }
             Err(LuaError::Runtime(thrown)) => {
+                self.report_unwound_missing(0);
                 self.release_dead_stack();
                 self.heap.threads.get_mut(co).errored = true;
                 (
@@ -199,11 +207,13 @@ impl Vm {
         result
     }
 
-    /// Releases a dead coroutine's stack and frame `Vec` capacities and refunds their charged bytes.
+    /// Releases a dead coroutine's stack, frame, and continuation capacities and refunds their charged bytes.
     fn release_dead_stack(&mut self) {
         let released = self.stack_charged;
         self.stack = Vec::new();
         self.frames = Vec::new();
+        self.conts = Vec::new();
+        self.cont_extra = 0;
         self.top = 0;
         self.heap.threads.get_mut(self.current).pending = None;
         self.heap.memory = self.heap.memory.saturating_sub(released);
@@ -216,7 +226,7 @@ impl Vm {
     }
 
     /// Runs the coroutine just switched to. Its loop nests in the native that resumes it (`coroutine.resume`, a
-    /// `wrap` function), whose call counted the level: a resume is one native level, as a metamethod is.
+    /// `wrap` function), whose call counted the level.
     fn run_coroutine(
         &mut self,
         status: ThreadStatus,
@@ -224,21 +234,62 @@ impl Vm {
     ) -> Result<Exec, LuaError> {
         // The coroutine runs its own instructions: no native of this thread is running in it.
         let caller = std::mem::replace(&mut self.call_site, CallSite::None);
-        let result = (|| {
-            if let Some((function, count)) = self.prepare_coroutine(status, args)? {
-                let produced = self.call_native(function, 0, count, CallSite::Native)?;
-                if self.yielding {
-                    self.yielding = false;
-                    return Err(self.error("attempt to yield across a C-call boundary"));
-                }
-                self.top = produced;
-                return Ok(Exec::Returned);
+        let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, 0);
+        let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, 0);
+        let result = match self.prepare_coroutine(status, args) {
+            Ok(CoroutineEntry::Execute) => self.execute(),
+            Ok(CoroutineEntry::Native(function, count)) => {
+                self.run_coroutine_native(function, count)
             }
-            // A coroutine's only boundary is its first frame: a yield across any other is refused.
-            self.execute(0)
-        })();
+            Ok(CoroutineEntry::Resumable(builtin, count)) => {
+                self.run_coroutine_resumable(builtin, count)
+            }
+            Err(e) => Err(e),
+        };
+        self.exec_frame_base = prev_frame_base;
+        self.exec_cont_base = prev_cont_base;
         self.call_site = caller;
         result.map_err(|e| self.locate(e, None))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_coroutine_native(
+        &mut self,
+        function: LocalHandle,
+        count: usize,
+    ) -> Result<Exec, LuaError> {
+        let produced = self.call_native(function, 0, count, CallSite::Native)?;
+        if self.yielding {
+            self.yielding = false;
+            self.heap.threads.get_mut(self.current).pending = Some(Pending {
+                values: 0,
+                slot: 0,
+                want: -1,
+            });
+            return Ok(Exec::Yielded);
+        }
+        self.top = produced;
+        Ok(Exec::Returned)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_coroutine_resumable(
+        &mut self,
+        builtin: ResumableBuiltin,
+        count: usize,
+    ) -> Result<Exec, LuaError> {
+        match self.start_resumable_builtin(builtin, 0, count, -1, CallSite::Native) {
+            Ok(CallStep::Done) => Ok(Exec::Returned),
+            Ok(CallStep::Yielded) => Ok(Exec::Yielded),
+            Ok(CallStep::Frame) => self.execute(),
+            Err(LuaError::Runtime(thrown)) => {
+                self.catch(thrown)?;
+                self.execute()
+            }
+            Err(limit) => Err(limit),
+        }
     }
 
     // Setup owns argument and frame temporaries only until execution begins.
@@ -247,17 +298,23 @@ impl Vm {
         &mut self,
         status: ThreadStatus,
         args: Vec<SlotVal>,
-    ) -> Result<Option<(LocalHandle, usize)>, LuaError> {
+    ) -> Result<CoroutineEntry, LuaError> {
         if status == ThreadStatus::Fresh {
             for arg in &args {
                 self.push(*arg)?;
             }
             let count = args.len();
             let (function, count) = self.callable(0, count)?;
-            if let Function::Native { .. } = self.heap.functions.get(function) {
-                return Ok(Some((function, count)));
+            match self.heap.functions.get(function) {
+                Function::Native {
+                    function: NativeFn::Resumable(builtin),
+                    ..
+                } => return Ok(CoroutineEntry::Resumable(*builtin, count)),
+                Function::Native { .. } => return Ok(CoroutineEntry::Native(function, count)),
+                Function::Lua { .. } => {
+                    self.push_frame(function, 0, count, -1, FRAME_BOUNDARY)?;
+                }
             }
-            self.push_frame(function, 0, count, -1, true)?;
         } else {
             let pending = self
                 .heap
@@ -267,20 +324,24 @@ impl Vm {
                 .take()
                 .expect("a suspended coroutine has a pending yield");
             self.stack.truncate(pending.slot);
-            if pending.protected {
-                self.push(SlotVal::Boolean(true))?;
-            }
             for arg in &args {
                 self.push(*arg)?;
             }
-            self.place_results(
-                pending.slot,
-                args.len() + usize::from(pending.protected),
-                pending.slot,
-                pending.want,
-            )?;
-            self.restore_frame_top()?;
+            self.place_results(pending.slot, args.len(), pending.slot, pending.want)?;
+            let has_waiting_cont = self
+                .conts
+                .last()
+                .is_some_and(|c| c.depth == self.frames.len());
+            if !has_waiting_cont {
+                self.restore_frame_top()?;
+            }
         }
-        Ok(None)
+        Ok(CoroutineEntry::Execute)
     }
+}
+
+enum CoroutineEntry {
+    Execute,
+    Native(LocalHandle, usize),
+    Resumable(ResumableBuiltin, usize),
 }

@@ -3,8 +3,9 @@
 use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal};
 
+use super::cont::{CallStep, ContKind, ReturnStep};
 use super::{
-    Args, CallSite, Catch, Exec, Frame, LuaError, MAX_NATIVE_DEPTH, Pending, Protected, Thrown,
+    Args, CallSite, Exec, FRAME_BOUNDARY, Frame, LuaError, MAX_NATIVE_DEPTH, Thrown,
     VALUES_PER_FUEL, Vm,
 };
 
@@ -78,6 +79,10 @@ impl Vm {
         self.stack.truncate(slot + 1 + count);
         let (function, count) = self.callable(slot, count)?;
         match self.heap.functions.get(function) {
+            Function::Native {
+                function: NativeFn::Resumable(builtin),
+                ..
+            } => self.call_resumable_value(*builtin, slot, count, site),
             Function::Native { .. } => {
                 // A native calling a native pays as a call instruction would: the callee may do no paid work at all,
                 // so a native looping over callbacks (`table.foreachi(t, type)`) would otherwise run for free.
@@ -90,10 +95,13 @@ impl Vm {
             Function::Lua { .. } => {
                 let previous_native_depth = self.native_depth;
                 self.enter_native()?;
-                let depth = self.frames.len();
+                let frame_base = self.frames.len();
+                let cont_base = self.conts.len();
+                let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, frame_base);
+                let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, cont_base);
                 let caller = std::mem::replace(&mut self.call_site, CallSite::None);
                 let result = self
-                    .push_frame(function, slot, count, -1, true)
+                    .push_frame(function, slot, count, -1, FRAME_BOUNDARY)
                     .and_then(|()| {
                         if let CallSite::Meta { event } = site {
                             self.frames
@@ -101,13 +109,24 @@ impl Vm {
                                 .expect("the frame just pushed")
                                 .metamethod = Some(event);
                         }
-                        self.execute(depth)
+                        self.execute()
                     });
                 self.call_site = caller;
+                self.exec_frame_base = prev_frame_base;
+                self.exec_cont_base = prev_cont_base;
                 self.native_depth = previous_native_depth;
                 match result {
                     Ok(Exec::Returned) => {
-                        debug_assert_eq!(self.frames.len(), depth, "a returned call left no frame");
+                        debug_assert_eq!(
+                            self.frames.len(),
+                            frame_base,
+                            "a returned call left no frame"
+                        );
+                        debug_assert_eq!(
+                            self.conts.len(),
+                            cont_base,
+                            "a returned call left no continuation"
+                        );
                         Ok(self.top - slot)
                     }
                     Ok(Exec::Yielded) => unreachable!("a yield across a native call is refused"),
@@ -116,6 +135,59 @@ impl Vm {
                     Err(e) => Err(e),
                 }
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_resumable_value(
+        &mut self,
+        builtin: crate::heap::ResumableBuiltin,
+        slot: usize,
+        count: usize,
+        site: CallSite,
+    ) -> Result<usize, LuaError> {
+        if site == CallSite::Native {
+            self.charge_fuel(1)?;
+            crate::work::visit(crate::work::Work::Steps, 1);
+        }
+        let previous_native_depth = self.native_depth;
+        self.enter_native()?;
+        let frame_base = self.frames.len();
+        let cont_base = self.conts.len();
+        let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, frame_base);
+        let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, cont_base);
+        let caller = std::mem::replace(&mut self.call_site, CallSite::None);
+        let result = match self.start_resumable_builtin(builtin, slot, count, -1, site) {
+            Ok(CallStep::Done) => Ok(Exec::Returned),
+            Ok(CallStep::Frame) => self.execute(),
+            Ok(CallStep::Yielded) => Ok(Exec::Yielded),
+            Err(LuaError::Runtime(thrown)) => match self.catch(thrown) {
+                Ok(()) => self.execute(),
+                Err(err) => Err(err),
+            },
+            Err(limit) => Err(limit),
+        };
+        self.call_site = caller;
+        self.exec_frame_base = prev_frame_base;
+        self.exec_cont_base = prev_cont_base;
+        self.native_depth = previous_native_depth;
+        match result {
+            Ok(Exec::Returned) => {
+                debug_assert_eq!(
+                    self.frames.len(),
+                    frame_base,
+                    "a returned call left no frame"
+                );
+                debug_assert_eq!(
+                    self.conts.len(),
+                    cont_base,
+                    "a returned call left no continuation"
+                );
+                Ok(self.top - slot)
+            }
+            Ok(Exec::Yielded) => unreachable!("a yield across a native call is refused"),
+            Err(e) => Err(e),
         }
     }
 
@@ -186,6 +258,9 @@ impl Vm {
         let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
         let (builtin, cached_host) = match native {
             NativeFn::Builtin(f) => (Some(*f), None),
+            NativeFn::Resumable(_) => {
+                unreachable!("resumable builtins dispatch via start_resumable_builtin")
+            }
             NativeFn::Host(f) => {
                 if let Some(cache) = host_cache {
                     let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
@@ -276,7 +351,7 @@ impl Vm {
         slot: usize,
         count: usize,
         want: i32,
-        boundary: bool,
+        flags: u8,
     ) -> Result<(), LuaError> {
         if self.frames.len() >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));
@@ -325,9 +400,8 @@ impl Vm {
             slot,
             want,
             registers,
+            flags,
             varargs,
-            boundary,
-            catch: None,
             metamethod: None,
         });
         Ok(())
@@ -361,17 +435,10 @@ impl Vm {
         Ok(())
     }
 
-    /// Runs Lua frames until the boundary frame that started this loop (the frame at `boundary`, the innermost) returns
-    /// or the coroutine yields; an error stops at the innermost `pcall` this loop runs.
-    pub(crate) fn execute(&mut self, boundary: usize) -> Result<Exec, LuaError> {
-        assert!(
-            self.frames[boundary].boundary,
-            "execution starts at a boundary frame"
-        );
-        debug_assert!(
-            self.frames[boundary + 1..].iter().all(|f| !f.boundary),
-            "the boundary is the innermost"
-        );
+    /// Runs Lua frames and continuations above `(self.exec_frame_base, self.exec_cont_base)` until all of them
+    /// return or the coroutine yields; a runtime error stops at the innermost `Protect` continuation above
+    /// `self.exec_cont_base`.
+    pub(crate) fn execute(&mut self) -> Result<Exec, LuaError> {
         let mut cache = self.run_cache.take();
         if cache.is_none() && self.native_depth == 0 {
             cache = Some(super::RunCache::boxed(self.gc_epoch));
@@ -380,13 +447,31 @@ impl Vm {
             if let Err(err) = self.check_active() {
                 break Err(err);
             }
-            let result = self.run(cache.as_deref_mut());
+            let result = if self.frames.len() == self.exec_frame_base
+                && self.conts.len() == self.exec_cont_base
+            {
+                Ok(Exec::Returned)
+            } else if self.conts.len() > self.exec_cont_base
+                && self
+                    .conts
+                    .last()
+                    .is_some_and(|c| c.depth == self.frames.len())
+            {
+                match self.drive_continuations() {
+                    Ok(ReturnStep::Returned) => Ok(Exec::Returned),
+                    Ok(ReturnStep::Yielded) => Ok(Exec::Yielded),
+                    Ok(ReturnStep::Continue) => self.run(cache.as_deref_mut()),
+                    Err(err) => Err(err),
+                }
+            } else {
+                self.run(cache.as_deref_mut())
+            };
             if let Err(err) = self.check_active() {
                 break Err(err);
             }
             match result {
                 Err(LuaError::Runtime(thrown)) => {
-                    if let Err(err) = self.catch(boundary, thrown) {
+                    if let Err(err) = self.catch(thrown) {
                         break Err(err);
                     }
                 }
@@ -404,23 +489,32 @@ impl Vm {
         outcome
     }
 
-    /// Hands an error to the innermost `pcall` this loop runs (its handler runs first, where the error happened),
-    /// which then returns `false` and the error; with none, the error goes on out. Out of line: every native re-entry
-    /// nests `execute`, and this keeps its frame small.
+    /// Hands an error to the innermost `pcall`/`xpcall` continuation in `self.conts[self.exec_cont_base..]` (its
+    /// handler runs first, where the error happened), which then leaves `false` and the error; with none, the error
+    /// goes on out. Out of line: every native re-entry nests `execute`, and this keeps its frame small.
     #[inline(never)]
-    fn catch(&mut self, boundary: usize, thrown: Box<Thrown>) -> Result<(), LuaError> {
-        let Some(at) = self.frames[boundary..]
+    pub(super) fn catch(&mut self, thrown: Box<Thrown>) -> Result<(), LuaError> {
+        let cont_base = self.exec_cont_base;
+        let Some(rel) = self.conts[cont_base..]
             .iter()
-            .rposition(|f| f.catch.is_some())
+            .rposition(|c| matches!(c.kind, ContKind::Protect { .. }))
         else {
             return Err(LuaError::Runtime(thrown));
         };
-        let frame = &self.frames[boundary + at];
-        let (slot, catch) = (frame.slot, frame.catch.expect("a catching frame"));
-        let value = self.handle(catch.handler, SlotVal::from_validated(thrown.value))?;
-        self.frames.truncate(boundary + at);
-        self.stack.truncate(slot);
-        self.finish_protected(slot - 1, value, catch.want)
+        let idx = cont_base + rel;
+        let depth = self.conts[idx].depth;
+        let ContKind::Protect {
+            slot,
+            want,
+            handler,
+        } = self.conts[idx].kind
+        else {
+            unreachable!("found a Protect continuation")
+        };
+        let value = self.handle(handler, SlotVal::from_validated(thrown.value))?;
+        self.frames.truncate(depth);
+        self.unwind_conts_on_error(idx);
+        self.finish_protected(slot, value, want)
     }
 
     /// What a failed protected call returns besides `false`: the error, or what the `xpcall` handler made of it. The
@@ -478,6 +572,7 @@ impl Vm {
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<Result<T, (SlotVal, bool)>, LuaError> {
         let depth = self.frames.len();
+        let cont_depth = self.conts.len();
         let native_depth = self.native_depth;
         let stack = self.stack.len();
         self.check_active()?;
@@ -492,6 +587,7 @@ impl Vm {
             Err(LuaError::Runtime(thrown)) => {
                 let value = vm.handle_checked(handler, SlotVal::from_validated(thrown.value));
                 vm.frames.truncate(depth);
+                vm.unwind_conts_on_error(cont_depth);
                 vm.native_depth = native_depth;
                 vm.stack.truncate(stack);
                 value.map(Err)
@@ -506,78 +602,13 @@ impl Vm {
         self.push(SlotVal::Boolean(false))?;
         self.push(value)?;
         self.place_results(slot, 2, slot, want)?;
-        self.restore_frame_top()
-    }
-
-    /// Whether a native is `pcall` (Some(false)) or `xpcall` (Some(true)).
-    pub(super) fn protected_kind(&self, function: LocalHandle) -> Option<bool> {
-        match self.heap.functions.get(function) {
-            Function::Native {
-                function: NativeFn::Builtin(_),
-                name: "pcall",
-                ..
-            } => Some(false),
-            Function::Native {
-                function: NativeFn::Builtin(_),
-                name: "xpcall",
-                ..
-            } => Some(true),
-            _ => None,
+        let has_waiting_cont = self
+            .conts
+            .last()
+            .is_some_and(|c| c.depth == self.frames.len());
+        if !has_waiting_cont {
+            self.restore_frame_top()?;
         }
-    }
-
-    /// `pcall(f, ...)` or `xpcall(f, handler, ...)` called from Lua at `slot`: a Lua `f` runs as a frame that catches
-    /// errors (so a coroutine may yield inside it), returning true; a native `f` runs here, returning false.
-    pub(super) fn protected(
-        &mut self,
-        slot: usize,
-        count: usize,
-        want: i32,
-        xpcall: bool,
-    ) -> Result<Protected, LuaError> {
-        let name = if xpcall { "xpcall" } else { "pcall" };
-        let needed = if xpcall { 2 } else { 1 };
-        if count < needed {
-            let message = format!("bad argument #{} to '{name}' (value expected)", count + 1);
-            return Err(self.error(message));
-        }
-        let handler = if xpcall {
-            self.stack.remove(slot + 2)
-        } else {
-            SlotVal::Nil
-        };
-        let count = count + 1 - needed;
-        let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
-        match self.protect_with(handler, |vm| {
-            let (function, count) = vm.callable(slot + 1, count - 1)?;
-            if matches!(vm.heap.functions.get(function), Function::Lua { .. }) {
-                vm.push_frame(function, slot + 1, count, inner_want, false)?;
-                vm.frames.last_mut().expect("the protected frame").catch =
-                    Some(Catch { handler, want });
-                return Ok(None);
-            }
-            vm.call_native(function, slot + 1, count, CallSite::Native)
-                .map(Some)
-        })? {
-            Ok(None) => return Ok(Protected::Frame),
-            Ok(Some(_)) if self.yielding => {
-                self.yielding = false;
-                let current = self.current;
-                let thread = self.heap.threads.get_mut(current);
-                thread.pending = Some(Pending {
-                    values: slot + 1,
-                    slot,
-                    want,
-                    protected: true,
-                });
-                return Ok(Protected::Yielded);
-            }
-            Ok(Some(produced)) => {
-                self.stack[slot] = SlotVal::Boolean(true);
-                self.place_results(slot, produced + 1, slot, want)?;
-            }
-            Err(value) => self.finish_protected(slot, value, want)?,
-        }
-        Ok(Protected::Done)
+        Ok(())
     }
 }

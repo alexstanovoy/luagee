@@ -1,22 +1,25 @@
 //! The table library, with LuaJIT's 5.1 extras (`foreach`, `foreachi`, `getn`, `maxn`); every element moved or
 //! compared is paid in fuel.
 
+use crate::heap::ResumableBuiltin;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
-    let library = vm.library(
+    let library = vm.library_with_resumable(
         "table",
         &[
             ("concat", concat),
-            ("foreach", foreach),
-            ("foreachi", foreachi),
             ("getn", getn),
             ("insert", insert),
             ("maxn", maxn),
-            ("move", move_range),
             ("remove", remove),
-            ("sort", sort),
+        ],
+        &[
+            ("foreach", ResumableBuiltin::TableForeach),
+            ("foreachi", ResumableBuiltin::TableForeachi),
+            ("move", ResumableBuiltin::TableMove),
+            ("sort", ResumableBuiltin::TableSort),
         ],
     )?;
     register_preloads(vm, library)?;
@@ -162,21 +165,21 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Table(cloned)])
 }
 
-fn get(vm: &Vm, t: LocalHandle, i: i64) -> SlotVal {
+pub(crate) fn get(vm: &Vm, t: LocalHandle, i: i64) -> SlotVal {
     vm.heap.tables.get(t).get_int(i, &vm.heap.hasher)
 }
 
-fn set(vm: &mut Vm, t: LocalHandle, i: i64, value: SlotVal) -> Result<(), LuaError> {
+pub(crate) fn set(vm: &mut Vm, t: LocalHandle, i: i64, value: SlotVal) -> Result<(), LuaError> {
     vm.raw_set_checked(t, SlotVal::Number(i as f64), value)?;
     Ok(())
 }
 
-fn length(vm: &Vm, t: LocalHandle) -> i64 {
+pub(crate) fn length(vm: &Vm, t: LocalHandle) -> i64 {
     vm.heap.table(t).border() as i64
 }
 
 /// LuaJIT's fast path sees a missing first table argument as `nil` rather than `no value`.
-fn check_table_nil(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
+pub(crate) fn check_table_nil(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     if args.count == 0 {
         return Err(vm.arg_error(args, 0, "table expected, got nil"));
     }
@@ -247,59 +250,53 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[removed])
 }
 
-/// LuaJIT's extension uses raw signed-32-bit keys, even when the loop controls are doubles.
-fn move_range(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let source = check_table_nil(vm, args)?;
-    let first = move_control(vm, args, 1)?;
-    let last = move_control(vm, args, 2)?;
-    let target = move_control(vm, args, 3)?;
-    let destination = if vm.arg_slot(args, 4) == SlotVal::Nil {
-        source
+/// Executes `table.move`'s bounded raw-key copy loop once direction (`backward`) is resolved.
+pub(crate) fn move_copy_range(
+    vm: &mut Vm,
+    source: LocalHandle,
+    destination: LocalHandle,
+    first: f64,
+    last: f64,
+    target: f64,
+    backward: bool,
+) -> Result<(), LuaError> {
+    let step = if backward { -1.0 } else { 1.0 };
+    // One extra step covers rounding when a fractional control crosses an integer binade.
+    let count = crate::number::add(crate::number::sub(last, first).floor(), 2.0);
+    // A control that cannot advance would loop forever in the reference. Exhaust fuel before writing.
+    let work = if !count.is_finite()
+        || crate::number::add(first, step) == first
+        || crate::number::add(last, step) == last
+    {
+        u64::MAX
     } else {
-        vm.check_table_local(args, 4)?
+        count as u64
     };
-    if last >= first {
-        let backward = target > first
-            && target <= last
-            && vm.equal(SlotVal::Table(destination), SlotVal::Table(source))?;
-        let step = if backward { -1.0 } else { 1.0 };
-        // One extra step covers rounding when a fractional control crosses an integer binade.
-        let count = crate::number::add(crate::number::sub(last, first).floor(), 2.0);
-        // A control that cannot advance would loop forever in the reference. Exhaust fuel before writing.
-        let work = if !count.is_finite()
-            || crate::number::add(first, step) == first
-            || crate::number::add(last, step) == last
-        {
-            u64::MAX
-        } else {
-            count as u64
-        };
-        vm.charge_fuel(work)?;
-        let difference = crate::number::sub(target, first);
-        let mut index = if backward { last } else { first };
-        for _ in 0..work {
-            if (backward && index < first) || (!backward && index > last) {
-                break;
-            }
-            let value = get(vm, source, move_key(index));
-            set(
-                vm,
-                destination,
-                move_key(crate::number::add(index, difference)),
-                value,
-            )?;
-            let next = crate::number::add(index, step);
-            if next == index {
-                // Rounding can stall inside the range even when both endpoints can advance.
-                vm.charge_fuel(u64::MAX)?;
-            }
-            index = next;
+    vm.charge_fuel(work)?;
+    let difference = crate::number::sub(target, first);
+    let mut index = if backward { last } else { first };
+    for _ in 0..work {
+        if (backward && index < first) || (!backward && index > last) {
+            break;
         }
+        let value = get(vm, source, move_key(index));
+        set(
+            vm,
+            destination,
+            move_key(crate::number::add(index, difference)),
+            value,
+        )?;
+        let next = crate::number::add(index, step);
+        if next == index {
+            // Rounding can stall inside the range even when both endpoints can advance.
+            vm.charge_fuel(u64::MAX)?;
+        }
+        index = next;
     }
-    vm.results_slots(&[SlotVal::Table(destination)])
+    Ok(())
 }
 
-fn move_control(vm: &mut Vm, args: Args, argument: usize) -> Result<f64, LuaError> {
+pub(crate) fn move_control(vm: &mut Vm, args: Args, argument: usize) -> Result<f64, LuaError> {
     if argument >= args.count {
         return Err(vm.arg_error(args, argument, "number expected, got nil"));
     }
@@ -339,131 +336,7 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     })
 }
 
-fn foreach(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let t = vm.check_table_local(args, 0)?;
-    let f = vm.arg_slot(args, 1);
-    let mut vm = vm.root_guard();
-    let key_slot = vm.push_root(SlotVal::Nil)?;
-    let mut key = SlotVal::Nil;
-    loop {
-        // Each entry and each empty slot stepped over costs a fuel, paid for before the walk reaches it.
-        vm.charge_fuel(1)?;
-        let Some((k, v)) = vm.table_next(t, key, false)? else {
-            return Ok(0);
-        };
-        // Keep `k` rooted across the callback so deleting `t[k]` and collecting cannot sweep it.
-        vm.set_root(key_slot, k);
-        let result = vm.call_meta(f, &[k, v])?;
-        if result != SlotVal::Nil {
-            return vm.results_slots(&[result]);
-        }
-        key = k;
-    }
-}
-
-fn foreachi(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let t = vm.check_table_local(args, 0)?;
-    let f = vm.arg_slot(args, 1);
-    let n = length(vm, t);
-    for i in 1..=n {
-        let value = get(vm, t, i);
-        let result = vm.call_meta(f, &[SlotVal::Number(i as f64), value])?;
-        if result != SlotVal::Nil {
-            return vm.results_slots(&[result]);
-        }
-    }
-    Ok(0)
-}
-
-// --- sort: Lua 5.1's quicksort, comparisons through the comparator or `<`. -----------------------------------
-
-fn less(vm: &mut Vm, comparator: SlotVal, a: SlotVal, b: SlotVal) -> Result<bool, LuaError> {
-    vm.charge_fuel(1)?;
-    if comparator == SlotVal::Nil {
-        vm.less_than(a, b)
-    } else {
-        Ok(vm.call_meta(comparator, &[a, b])?.is_truthy())
-    }
-}
-
-fn sort(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let t = vm.check_table_local(args, 0)?;
-    let comparator = vm.arg_slot(args, 1);
-    if !matches!(comparator, SlotVal::Nil | SlotVal::Function(_)) {
-        return Err(vm.arg_type_error(args, 1, "function"));
-    }
-    let n = length(vm, t);
-    // The pivot is kept rooted while comparators run, so the collector sees it.
-    let mut vm = vm.root_guard();
-    let pivot_slot = vm.push_root(SlotVal::Nil)?;
-    let mut ranges = vec![(1i64, n)];
-    while let Some((mut low, mut high)) = ranges.pop() {
-        while low < high {
-            let (a, b) = (get(&vm, t, low), get(&vm, t, high));
-            if less(&mut vm, comparator, b, a)? {
-                swap(&mut vm, t, low, high)?;
-            }
-            if high - low == 1 {
-                break;
-            }
-            let middle = (low + high) / 2;
-            let (a, b) = (get(&vm, t, middle), get(&vm, t, low));
-            if less(&mut vm, comparator, a, b)? {
-                swap(&mut vm, t, middle, low)?;
-            } else {
-                let (a, b) = (get(&vm, t, high), get(&vm, t, middle));
-                if less(&mut vm, comparator, a, b)? {
-                    swap(&mut vm, t, middle, high)?;
-                }
-            }
-            if high - low == 2 {
-                break;
-            }
-            let pivot = get(&vm, t, middle);
-            vm.set_root(pivot_slot, pivot);
-            swap(&mut vm, t, middle, high - 1)?;
-            let (mut i, mut j) = (low, high - 1);
-            loop {
-                i += 1;
-                while {
-                    let v = get(&vm, t, i);
-                    less(&mut vm, comparator, v, pivot)?
-                } {
-                    if i >= high {
-                        return Err(vm.error("invalid order function for sorting"));
-                    }
-                    i += 1;
-                }
-                j -= 1;
-                while {
-                    let v = get(&vm, t, j);
-                    less(&mut vm, comparator, pivot, v)?
-                } {
-                    if j <= low {
-                        return Err(vm.error("invalid order function for sorting"));
-                    }
-                    j -= 1;
-                }
-                if j < i {
-                    break;
-                }
-                swap(&mut vm, t, i, j)?;
-            }
-            swap(&mut vm, t, high - 1, i)?;
-            // Sort the smaller part next, the larger one later, so the pending ranges stay few.
-            if i - low < high - i {
-                ranges.push((i + 1, high));
-                high = i - 1;
-            } else {
-                ranges.push((low, i - 1));
-                low = i + 1;
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), LuaError> {
+pub(crate) fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), LuaError> {
     let (a, b) = (get(vm, t, i), get(vm, t, j));
     set(vm, t, i, b)?;
     set(vm, t, j, a)

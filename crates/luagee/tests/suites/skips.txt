@@ -112,7 +112,6 @@ skip luajit-test-cleanup/lib/base/error.lua#level 2 in xpcall -- debug: debug.ge
 skip luajit-test-cleanup/lib/base/getfenv.lua#untitled -- debug: debug.setfenv
 skip luajit-test-cleanup/lib/base/tonumber_tostring.lua#print calls overridden tostring -- debug: debug.setfenv
 skip luajit-test-cleanup/lib/string/metatable.lua#__index metamethod is string library -- debug: debug.getmetatable
-skip luajit-test-cleanup/lib/coroutine/yield.lua#assorted -- known: a coroutine cannot yield inside a metamethod (here __add)
 skip luajit-test-cleanup/lib/contents.lua#base -- sandbox: the sandbox has no io, os or arg
 skip luajit-test-cleanup/lib/contents.lua#pre-5.2 math -- luajit: LuaJIT 2.1 has neither math.mod nor math.log10 (this case fails on LuaJIT too)
 skip luajit-test-cleanup/lib/contents.lua#string -- dump: string.dump

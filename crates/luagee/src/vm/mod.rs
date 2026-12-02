@@ -1,10 +1,12 @@
-//! The interpreter: the dispatch loop, calls, metamethods, errors, coroutines and the collector.
+//! The interpreter: the dispatch loop, calls, metamethods, continuations, errors, coroutines and the collector.
 //!
-//! Lua calls are frames on the interpreter's own stack, never Rust recursion. A native function (a library
-//! function or a metamethod run from inside an instruction) that calls back into Lua nests the loop once, and that
-//! nesting is bounded; a coroutine cannot yield across it, as in Lua 5.1.
+//! Lua calls, metamethods, protected calls, and resumable standard-library callbacks are frames/continuations on
+//! the interpreter's own heap, never Rust recursion, so coroutines can yield and resume cleanly across them.
+//! Host Rust callbacks, C-API callbacks, and `__gc` finalizers still enforce a bounded native nesting depth and
+//! refuse yields across the native boundary.
 
 mod call;
+mod cont;
 mod coroutine;
 mod gc;
 mod interp;
@@ -20,9 +22,13 @@ use crate::number;
 use crate::proto::Proto;
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
 
+use cont::{CONT_BYTES, Continuation};
 #[cfg(test)]
 use gc::TRACE_PIECE;
 use gc::{AtomicStage, EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
+
+/// Error raised when a coroutine attempts to yield across a non-resumable native/C/finalizer boundary.
+pub(crate) const YIELD_BOUNDARY_ERROR: &str = "attempt to yield across metamethod/C-call boundary";
 
 /// How deeply native functions may nest Lua calls ("C stack overflow" past it), as Lua 5.1's C calls do.
 /// Mixed nesting, parsing and pattern matching are checked on a 1 MiB native stack, and under wasmtime with a
@@ -118,6 +124,13 @@ pub struct Args {
     pub(crate) count: usize,
 }
 
+/// Frame flag: returning from this frame ends the active `execute` boundary (top-level / coroutine / native re-entry).
+pub(crate) const FRAME_BOUNDARY: u8 = 1 << 0;
+/// Frame flag: a VM continuation waits on `Vm::conts` at the frame depth below this frame.
+pub(crate) const FRAME_CONT: u8 = 1 << 1;
+/// Frame flag: this frame was entered from a native/protected/stdlib continuation (not directly from Lua code).
+pub(crate) const FRAME_NATIVE: u8 = 1 << 2;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
     pub(crate) function: LocalHandle,
@@ -128,22 +141,35 @@ pub(crate) struct Frame {
     /// The results the caller wants, -1 for all.
     pub(crate) want: i32,
     pub(crate) registers: u8,
+    /// Packed `FRAME_*` flags; zero for ordinary Lua-to-Lua calls (fast-path return checks `flags == 0`).
+    pub(crate) flags: u8,
     pub(crate) varargs: (usize, usize),
-    /// Whether returning from this frame ends the loop that runs it (a call from Rust).
-    pub(crate) boundary: bool,
-    /// Set when this frame is the function a `pcall` or `xpcall` runs: errors below it stop here.
-    pub(crate) catch: Option<Catch>,
-    /// Set when an instruction of the frame below set this function off as a metamethod handler: though entered
-    /// from Rust (a boundary), it is called from Lua code, which is where its errors at level 2 point.
+    /// Set when an instruction of the frame below set this function off as a metamethod handler: its caller is
+    /// Lua code, which is where its errors at level 2 point.
     pub(crate) metamethod: Option<&'static str>,
 }
 
-/// A `pcall` or `xpcall` waiting on its function's frame: its handler (nil for `pcall`) and the results its caller
-/// wants. The `pcall` itself sat in the slot just below the frame's.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Catch {
-    pub(crate) handler: SlotVal,
-    pub(crate) want: i32,
+impl Frame {
+    #[inline(always)]
+    pub(crate) fn is_boundary(self) -> bool {
+        self.flags & FRAME_BOUNDARY != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_cont(self) -> bool {
+        self.flags & FRAME_CONT != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_native_caller(self) -> bool {
+        self.flags & FRAME_NATIVE != 0
+    }
+
+    /// Whether this frame was called directly from Lua code (so `error(msg, 2)` and tail-call errors walk up).
+    #[inline(always)]
+    pub(crate) fn has_lua_caller(self) -> bool {
+        (!self.is_boundary() || self.metamethod.is_some()) && !self.is_native_caller()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +243,7 @@ pub struct DebugInfo {
 pub(crate) struct ThreadState {
     pub(crate) stack: Vec<SlotVal>,
     pub(crate) frames: Vec<Frame>,
+    pub(crate) conts: Vec<Continuation>,
     pub(crate) top: usize,
     pub(crate) status: ThreadStatus,
     pub(crate) errored: bool,
@@ -224,26 +251,34 @@ pub(crate) struct ThreadState {
     pub(crate) pending: Option<Pending>,
     /// The native nesting when this coroutine was last resumed.
     pub(crate) depth: u32,
-    /// The bytes of this coroutine's stack already counted against the memory cap (while it runs, `Vm::stack_charged`
-    /// holds them).
+    /// Extra heap bytes currently held by boxed payloads inside `conts`.
+    pub(crate) cont_extra: usize,
+    /// The bytes of this coroutine's stack, frames, and continuations already counted against the memory cap
+    /// (while it runs, `Vm::stack_charged` holds them).
     pub(crate) charged: usize,
 }
 
 impl ThreadState {
-    /// The counted bytes of a coroutine out of its slot's storage: its stack and frames.
+    /// The counted bytes of a coroutine out of its slot's storage: its stack, frames, and continuations.
     fn bytes(&self) -> usize {
-        THREAD_BYTES + self.stack.capacity() * SLOT_BYTES + self.frames.capacity() * FRAME_BYTES
+        THREAD_BYTES
+            + self.stack.capacity() * SLOT_BYTES
+            + self.frames.capacity() * FRAME_BYTES
+            + self.conts.capacity() * CONT_BYTES
+            + self.cont_extra
     }
 
     fn new() -> ThreadState {
         ThreadState {
             stack: Vec::new(),
             frames: Vec::new(),
+            conts: Vec::new(),
             top: 0,
             status: ThreadStatus::Fresh,
             errored: false,
             pending: None,
             depth: 0,
+            cont_extra: 0,
             charged: 0,
         }
     }
@@ -254,21 +289,9 @@ impl ThreadState {
 pub(crate) struct Pending {
     /// Where the yielded values start.
     pub(crate) values: usize,
-    /// Where the resume's values go, as the yield call's (or the `pcall` around it) results.
+    /// Where the resume's values go, as the yield call's results.
     pub(crate) slot: usize,
     pub(crate) want: i32,
-    /// Whether the yield ran inside `pcall(coroutine.yield, ...)`: the resume's values then follow a `true`.
-    pub(crate) protected: bool,
-}
-
-/// What a `pcall` called from Lua did.
-pub(crate) enum Protected {
-    /// Pushed its function's frame.
-    Frame,
-    /// Ran a native function and left its results.
-    Done,
-    /// Ran `coroutine.yield`: the coroutine suspends.
-    Yielded,
 }
 
 /// How the running native was called: what its argument errors name it, and where its errors say it was called.
@@ -483,6 +506,7 @@ pub struct Vm {
     pub(crate) heap: Heap,
     pub(crate) stack: Vec<SlotVal>,
     pub(crate) frames: Vec<Frame>,
+    pub(crate) conts: Vec<Continuation>,
     /// The end of the values an open call or `...` left.
     pub(crate) top: usize,
     pub(crate) current: LocalHandle,
@@ -512,7 +536,7 @@ pub struct Vm {
     /// Depth of active `Vm::unmetered` scopes (guards finalizer execution from ever running with `u64::MAX` fuel).
     pub(crate) unmetered_depth: u32,
     pub(crate) active_serial: u64,
-    next_serial: u64,
+    pub(super) next_serial: u64,
     /// How the running native was called.
     pub(crate) call_site: CallSite,
     pub(crate) yielding: bool,
@@ -534,6 +558,9 @@ pub struct Vm {
     gc_weak_clear: Option<WeakClearCursor>,
     /// A test mode that collects far more often than needed, to find a root or a barrier missing.
     pub(crate) gc_stress: GcStress,
+    pub(crate) cont_extra: usize,
+    pub(super) exec_frame_base: usize,
+    pub(super) exec_cont_base: usize,
     pub(crate) stack_charged: usize,
     pub(crate) scripts_loaded: usize,
     pub(crate) modules_loaded: u32,
@@ -804,6 +831,7 @@ impl Vm {
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
+            conts: Vec::new(),
             top: 0,
             current: main,
             main,
@@ -838,6 +866,9 @@ impl Vm {
             gc_ephemeron: None,
             gc_weak_clear: None,
             gc_stress: GcStress::Off,
+            cont_extra: 0,
+            exec_frame_base: 0,
+            exec_cont_base: 0,
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
@@ -857,6 +888,7 @@ impl Vm {
             heap: Heap::retired_shell(),
             stack: Vec::new(),
             frames: Vec::new(),
+            conts: Vec::new(),
             top: 0,
             current: dummy,
             main: dummy,
@@ -891,6 +923,9 @@ impl Vm {
             gc_ephemeron: None,
             gc_weak_clear: None,
             gc_stress: GcStress::Off,
+            cont_extra: 0,
+            exec_frame_base: 0,
+            exec_cont_base: 0,
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
@@ -1005,13 +1040,14 @@ impl Vm {
 
     /// Locates an error a tail-called native raised: at its caller's caller, whose call made the frame now gone; with
     /// no position when a native made that call.
-    fn locate_tail(&mut self, error: LuaError) -> LuaError {
+    pub(super) fn locate_tail(&mut self, error: LuaError) -> LuaError {
         if self.retired {
             return error;
         }
-        let frame = self.frames.last().expect("a running frame");
-        let lua_caller = (!frame.boundary || frame.metamethod.is_some()) && frame.catch.is_none();
-        if !lua_caller || self.frames.len() < 2 {
+        let Some(&frame) = self.frames.last() else {
+            return self.locate_nowhere(error);
+        };
+        if !frame.has_lua_caller() || self.frames.len() < 2 {
             return self.locate_nowhere(error);
         }
         let caller = self.frames[self.frames.len() - 2];
@@ -1141,11 +1177,9 @@ impl Vm {
         let mut frames = self.frames.iter().rev();
         let mut frame = frames.next();
         for _ in 1..level {
-            // A frame a native called (a boundary, or a pcall's function) has a native one level up: no position.
+            // A frame a native called (a boundary, or a pcall/stdlib callback) has a native one level up: no position.
             match frame {
-                Some(f) if (!f.boundary || f.metamethod.is_some()) && f.catch.is_none() => {
-                    frame = frames.next()
-                }
+                Some(f) if f.has_lua_caller() => frame = frames.next(),
                 _ => return Vec::new(),
             }
         }
@@ -1219,7 +1253,10 @@ impl Vm {
     /// The name the call that runs frame `k` gives its function, when a Lua call does.
     fn frame_name(&mut self, k: usize) -> Option<Vec<u8>> {
         let frame = self.frames[k];
-        if frame.boundary || frame.catch.is_some() {
+        if let Some(event) = frame.metamethod {
+            return Some(event.as_bytes().to_vec());
+        }
+        if frame.flags != 0 {
             return None;
         }
         let caller = self.frames[k.checked_sub(1)?];
@@ -1268,6 +1305,8 @@ impl Vm {
             let bytes = new_cap
                 .checked_mul(SLOT_BYTES)
                 .and_then(|s| s.checked_add(self.frames.capacity().saturating_mul(FRAME_BYTES)))
+                .and_then(|s| s.checked_add(self.conts.capacity().saturating_mul(CONT_BYTES)))
+                .and_then(|s| s.checked_add(self.cont_extra))
                 .ok_or(LuaError::Limit(Limit::Memory))?;
             self.charge_stack_to(bytes)?;
             self.stack.reserve_exact(new_cap - self.stack.len());
@@ -1289,11 +1328,114 @@ impl Vm {
                         .checked_mul(FRAME_BYTES)
                         .ok_or(LuaError::Limit(Limit::Memory))?,
                 )
+                .and_then(|s| s.checked_add(self.conts.capacity().saturating_mul(CONT_BYTES)))
+                .and_then(|s| s.checked_add(self.cont_extra))
                 .ok_or(LuaError::Limit(Limit::Memory))?;
             self.charge_stack_to(bytes)?;
             self.frames.reserve_exact(new_cap - self.frames.len());
         }
         Ok(())
+    }
+
+    /// Charges and reserves continuation capacity for one more entry before pushing onto `self.conts`.
+    #[inline]
+    pub(super) fn reserve_cont(&mut self) -> Result<(), LuaError> {
+        if self.conts.len() == self.conts.capacity() {
+            let new_cap = self.conts.capacity().saturating_mul(2).max(4);
+            let bytes = self
+                .stack
+                .capacity()
+                .saturating_mul(SLOT_BYTES)
+                .checked_add(self.frames.capacity().saturating_mul(FRAME_BYTES))
+                .and_then(|s| s.checked_add(new_cap.checked_mul(CONT_BYTES)?))
+                .and_then(|s| s.checked_add(self.cont_extra))
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            self.charge_stack_to(bytes)?;
+            self.conts.reserve_exact(new_cap - self.conts.len());
+        }
+        Ok(())
+    }
+
+    /// Charges `delta` extra heap bytes owned by a continuation on the running thread.
+    #[inline]
+    pub(super) fn charge_cont_extra(&mut self, delta: usize) -> Result<(), LuaError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        self.heap.charge(delta)?;
+        if self.is_current_thread_swept() {
+            self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
+        }
+        self.cont_extra = self.cont_extra.saturating_add(delta);
+        self.stack_charged = self.stack_charged.saturating_add(delta);
+        Ok(())
+    }
+
+    /// Refunds `delta` extra heap bytes owned by a continuation on the running thread.
+    #[inline]
+    pub(super) fn refund_cont_extra(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.heap.memory = self.heap.memory.saturating_sub(delta);
+        if self.is_current_thread_swept() {
+            let from_delta = delta.min(self.heap.swept_delta);
+            self.heap.swept_delta -= from_delta;
+            self.gc_kept = self.gc_kept.saturating_sub(delta - from_delta);
+        }
+        self.cont_extra = self.cont_extra.saturating_sub(delta);
+        self.stack_charged = self.stack_charged.saturating_sub(delta);
+    }
+
+    /// Pushes a continuation onto the running thread, enforcing depth and memory limits before storing it.
+    pub(super) fn push_cont(&mut self, cont: Continuation) -> Result<(), LuaError> {
+        let max_conts = (self.limits.call_depth as usize).saturating_add(64);
+        if self.conts.len() >= max_conts {
+            return Err(self.error("stack overflow"));
+        }
+        self.reserve_cont()?;
+        let extra = cont.extra_bytes();
+        self.charge_cont_extra(extra)?;
+        for root in cont.gc_roots().into_iter().flatten() {
+            self.heap.barrier(root);
+        }
+        self.conts.push(cont);
+        Ok(())
+    }
+
+    /// Pops the top continuation and refunds its extra heap bytes.
+    #[inline]
+    pub(super) fn pop_cont(&mut self) -> Option<Continuation> {
+        let cont = self.conts.pop()?;
+        let extra = cont.extra_bytes();
+        self.refund_cont_extra(extra);
+        Some(cont)
+    }
+
+    /// Truncates `self.conts` to `len`, refunding extra heap bytes of every dropped continuation.
+    pub(crate) fn truncate_conts(&mut self, len: usize) {
+        while self.conts.len() > len {
+            let _ = self.pop_cont();
+        }
+    }
+
+    /// Truncates `self.conts` to `len` during error unwinding, notifying missing-read observers on unwound
+    /// `__index` continuations and refunding all continuation extra heap bytes.
+    pub(crate) fn unwind_conts_on_error(&mut self, len: usize) {
+        while self.conts.len() > len {
+            if let Some(cont) = self.pop_cont() {
+                cont.report_missing_on_error(self);
+            }
+        }
+    }
+
+    /// Notifies missing-read observers for any `__index` continuations from `len..` before dead-stack teardown.
+    pub(super) fn report_unwound_missing(&self, len: usize) {
+        if self.table_reads.is_some() {
+            for cont in self.conts[len..].iter().rev() {
+                cont.report_missing_on_error(self);
+            }
+        }
     }
 
     /// Ensures the stack covers the current frame's registers after a call or resume truncated it.

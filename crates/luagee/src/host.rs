@@ -307,10 +307,16 @@ impl Vm {
         self.unwind_scope(|vm| {
             let slot = vm.stack.len();
             let depth = vm.frames.len();
+            let cont_depth = vm.conts.len();
             let top = vm.top;
             let result = f(vm).map_err(|error| vm.locate(error, None));
             vm.yielding = false;
             vm.frames.truncate(depth);
+            if result.is_err() {
+                vm.unwind_conts_on_error(cont_depth);
+            } else {
+                vm.truncate_conts(cont_depth);
+            }
             vm.top = top;
             vm.stack.truncate(slot);
             result
@@ -351,12 +357,13 @@ impl Vm {
     fn call_callback(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
         let slot = self.stack.len();
         let depth = self.frames.len();
+        let cont_depth = self.conts.len();
         let top = self.top;
         let result = (|| {
             let count = self.invoke_host_args(slot, function, args)?;
             if self.yielding {
                 self.yielding = false;
-                return Err(self.error("attempt to yield across a C-call boundary"));
+                return Err(self.error(crate::vm::YIELD_BOUNDARY_ERROR));
             }
             self.charge_fuel(1 + count as u64 / 8)?;
             let owner = self.owner;
@@ -368,6 +375,11 @@ impl Vm {
         let result = result.map_err(|error| self.locate(error, None));
         self.yielding = false;
         self.frames.truncate(depth);
+        if result.is_err() {
+            self.unwind_conts_on_error(cont_depth);
+        } else {
+            self.truncate_conts(cont_depth);
+        }
         self.top = top;
         if result.is_err() {
             self.stack.truncate(slot);
@@ -874,7 +886,7 @@ impl Vm {
     /// Creates a host function closure with GC-traced `upvalues`.
     pub fn function_with_upvalues(
         &mut self,
-        name: &'static str,
+        _name: &'static str,
         f: HostFunction,
         upvalues: &[Value],
     ) -> Result<Value, LuaError> {
@@ -887,7 +899,6 @@ impl Vm {
         let function = Function::Native {
             function: NativeFn::Host(f),
             upvalues: slots.into_boxed_slice(),
-            name,
         };
         let id = self.heap.new_function(function)?;
         Ok(self.to_value(SlotVal::Function(id)))
@@ -1139,7 +1150,7 @@ impl Vm {
                 let count = vm.invoke_host_args(slot, function, args)?;
                 if vm.yielding {
                     vm.yielding = false;
-                    return Err(vm.error("attempt to yield across a C-call boundary"));
+                    return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                 }
                 if vm.gc_requested || vm.heap.memory > vm.heap.cap {
                     vm.gc_point()?;
@@ -1237,7 +1248,7 @@ impl Vm {
         }
         let depth = self.heap.threads.get(self.current).depth;
         if self.native_depth != depth + 1 {
-            return Err(self.error("attempt to yield across a C-call boundary"));
+            return Err(self.error(crate::vm::YIELD_BOUNDARY_ERROR));
         }
         let count = self.results(values)?;
         self.yielding = true;

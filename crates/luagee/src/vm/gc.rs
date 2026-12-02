@@ -16,7 +16,8 @@ use crate::table::{Table, WeakMode};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
 use super::{
-    CallSite, FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress, LuaError, THREAD_BYTES, Vm,
+    CONT_BYTES, CallSite, Continuation, FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress,
+    LuaError, THREAD_BYTES, Vm, YIELD_BOUNDARY_ERROR,
 };
 
 macro_rules! match_arena {
@@ -270,6 +271,7 @@ impl Vm {
             + self.root_slots.len()
             + self.heap.finalizers.len()
             + 2 * self.frames.len()
+            + 3 * self.conts.len()
             + fixed.len()
             + registry.len();
         self.charge_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
@@ -295,6 +297,7 @@ impl Vm {
             }
         }
         marked_any |= Self::push_frames(&self.frames, &mut self.heap);
+        marked_any |= Self::push_conts(&self.conts, &mut self.heap);
         for value in registry.into_iter().flatten() {
             marked_any |= self.heap.gray_value(value);
         }
@@ -305,13 +308,21 @@ impl Vm {
         Ok(marked_any)
     }
 
-    /// What a list of frames holds beyond its stack: the functions running, and the handlers of `xpcall`s waiting.
+    /// What a list of frames holds beyond its stack: the functions running.
     fn push_frames(frames: &[Frame], heap: &mut Heap) -> bool {
         let mut marked_any = false;
         for frame in frames {
             marked_any |= heap.gray_value(SlotVal::Function(frame.function));
-            if let Some(catch) = frame.catch {
-                marked_any |= heap.gray_value(catch.handler);
+        }
+        marked_any
+    }
+
+    /// What a list of suspended/active continuations holds: handlers, tables, keys, comparators, buffers, etc.
+    fn push_conts(conts: &[Continuation], heap: &mut Heap) -> bool {
+        let mut marked_any = false;
+        for cont in conts {
+            for root in cont.gc_roots().into_iter().flatten() {
+                marked_any |= heap.gray_value(root);
             }
         }
         marked_any
@@ -1068,15 +1079,30 @@ impl Vm {
                 SweepArena::Userdata => heap.sweep_userdata(step),
                 SweepArena::Threads => {
                     let current = self.current.index() as usize;
+                    debug_assert_eq!(
+                        self.cont_extra,
+                        self.conts
+                            .iter()
+                            .map(Continuation::extra_bytes)
+                            .sum::<usize>(),
+                        "running thread cont_extra accounting matches live continuations"
+                    );
                     let running_bytes = THREAD_BYTES
                         + self.stack.capacity() * SLOT_BYTES
-                        + self.frames.capacity() * FRAME_BYTES;
+                        + self.frames.capacity() * FRAME_BYTES
+                        + self.conts.capacity() * CONT_BYTES
+                        + self.cont_extra;
                     heap.threads.sweep_indexed(
                         step,
                         |index, thread| {
                             if index == current {
                                 running_bytes
                             } else {
+                                debug_assert_eq!(
+                                    thread.cont_extra,
+                                    thread.conts.iter().map(Continuation::extra_bytes).sum::<usize>(),
+                                    "suspended thread cont_extra accounting matches live continuations"
+                                );
                                 thread.bytes()
                             }
                         },
@@ -1350,6 +1376,7 @@ impl Vm {
         };
         let saved_top = self.top;
         let saved_frames = self.frames.len();
+        let saved_conts = self.conts.len();
         let saved_site = self.call_site;
         self.stack.push(tm);
         self.stack.push(SlotVal::Userdata(ud));
@@ -1361,12 +1388,12 @@ impl Vm {
                 self.top = saved_top;
                 if self.yielding {
                     self.yielding = false;
-                    return Err(self.error("attempt to yield across a C-call boundary"));
+                    return Err(self.error(YIELD_BOUNDARY_ERROR));
                 }
                 Ok(true)
             }
             Err(err) => {
-                if self.frames.len() == saved_frames {
+                if self.frames.len() == saved_frames && self.conts.len() == saved_conts {
                     self.stack.truncate(saved_slot);
                     self.top = saved_top;
                 }
@@ -1511,28 +1538,29 @@ impl Vm {
                 if !heap.threads.mark_black(t) {
                     return 0;
                 }
-                // Frames are bounded by the call depth; the stack, as large as the frames' registers, goes in pieces.
+                // Frames and continuations are bounded by the call depth; the stack, as large as the frames'
+                // registers, goes in pieces.
                 // The coroutine that resumed this one needs no edge: the call that resumed it holds this coroutine
                 // (or the function `wrap` made) in its own stack, which is a root or reached in turn from main's.
-                let (frame_count, stack_len) = {
+                let (frame_count, cont_count, stack_len) = {
                     let thread = heap.threads.get(t);
-                    (thread.frames.len(), thread.stack.len())
+                    (thread.frames.len(), thread.conts.len(), thread.stack.len())
                 };
                 for i in 0..frame_count {
-                    let (function, catch) = {
-                        let frame = &heap.threads.get(t).frames[i];
-                        (frame.function, frame.catch)
-                    };
+                    let function = heap.threads.get(t).frames[i].function;
                     heap.gray_value(SlotVal::Function(function));
-                    if let Some(catch) = catch {
-                        heap.gray_value(catch.handler);
+                }
+                for i in 0..cont_count {
+                    let roots = heap.threads.get(t).conts[i].gc_roots();
+                    for root in roots.into_iter().flatten() {
+                        heap.gray_value(root);
                     }
                 }
                 heap.partial = Some(Partial::Thread {
                     id: t,
                     stack: stack_len,
                 });
-                1 + frame_count
+                1 + frame_count + 3 * cont_count
             }
             SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => 0,
         }

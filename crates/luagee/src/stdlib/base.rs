@@ -1,6 +1,6 @@
 //! The base library: `print`, `type`, `pcall`, `setfenv`, `require`, ... Source-only loading, no files.
 
-use crate::heap::Function;
+use crate::heap::{Function, ResumableBuiltin};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 use crate::{Limit, ModuleName};
@@ -8,8 +8,7 @@ use crate::{Limit, ModuleName};
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
 pub(crate) const MAX_RESULTS: usize = 8000;
 
-pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
-    let globals = vm.globals;
+fn register_base_functions(vm: &mut Vm, globals: LocalHandle) -> Result<(), LuaError> {
     for (name, f) in [
         ("assert", assert as super::Native),
         ("collectgarbage", collectgarbage),
@@ -21,11 +20,9 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ("load", load),
         ("loadfile", loadfile),
         ("loadstring", load),
-        ("module", module),
         ("newproxy", newproxy),
         ("next", next),
         ("pairs", pairs),
-        ("pcall", pcall),
         ("print", print),
         ("rawequal", rawequal),
         ("rawget", rawget),
@@ -34,12 +31,17 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ("setfenv", setfenv),
         ("setmetatable", setmetatable),
         ("tonumber", tonumber),
-        ("tostring", tostring),
         ("type", type_),
         ("unpack", unpack),
-        ("xpcall", xpcall),
     ] {
         vm.register(globals, name, f)?;
+    }
+    for (name, builtin) in [
+        ("pcall", ResumableBuiltin::Pcall),
+        ("tostring", ResumableBuiltin::Tostring),
+        ("xpcall", ResumableBuiltin::Xpcall),
+    ] {
+        vm.register_resumable(globals, name, builtin)?;
     }
     let step = vm.native("ipairs_aux", ipairs_step, Vec::new())?;
     let ipairs = vm.native("ipairs", ipairs, vec![step])?;
@@ -47,6 +49,13 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     vm.set_field(globals, "_G", SlotVal::Table(globals))?;
     let version = vm.new_string_slot(b"Lua 5.1")?;
     vm.set_field(globals, "_VERSION", version)?;
+    Ok(())
+}
+
+pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
+    let globals = vm.globals;
+    register_base_functions(vm, globals)?;
+    vm.register(globals, "module", module)?;
     let _package = init_package(vm)?;
     vm.set_field(vm.loaded, "_G", SlotVal::Table(globals))?;
     Ok(())
@@ -55,42 +64,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
 /// Opens the base globals (without `package`, `module`, `require`) for selective C-API loading.
 pub(super) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let globals = vm.globals;
-    for (name, f) in [
-        ("assert", assert as super::Native),
-        ("collectgarbage", collectgarbage),
-        ("dofile", dofile),
-        ("error", error),
-        ("gcinfo", gcinfo),
-        ("getfenv", getfenv),
-        ("getmetatable", getmetatable),
-        ("load", load),
-        ("loadfile", loadfile),
-        ("loadstring", load),
-        ("newproxy", newproxy),
-        ("next", next),
-        ("pairs", pairs),
-        ("pcall", pcall),
-        ("print", print),
-        ("rawequal", rawequal),
-        ("rawget", rawget),
-        ("rawset", rawset),
-        ("select", select),
-        ("setfenv", setfenv),
-        ("setmetatable", setmetatable),
-        ("tonumber", tonumber),
-        ("tostring", tostring),
-        ("type", type_),
-        ("unpack", unpack),
-        ("xpcall", xpcall),
-    ] {
-        vm.register(globals, name, f)?;
-    }
-    let step = vm.native("ipairs_aux", ipairs_step, Vec::new())?;
-    let ipairs = vm.native("ipairs", ipairs, vec![step])?;
-    vm.set_field(globals, "ipairs", ipairs)?;
-    vm.set_field(globals, "_G", SlotVal::Table(globals))?;
-    let version = vm.new_string_slot(b"Lua 5.1")?;
-    vm.set_field(globals, "_VERSION", version)?;
+    register_base_functions(vm, globals)?;
     vm.set_field(vm.loaded, "_G", SlotVal::Table(globals))?;
     Ok(globals)
 }
@@ -361,40 +335,6 @@ fn pairs(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[next_value, SlotVal::Table(table), SlotVal::Nil])
 }
 
-fn protected_native(vm: &mut Vm, args: Args, xpcall: bool) -> Result<usize, LuaError> {
-    let (slot, count, handler) = if xpcall {
-        let handler = vm.check_any_slot(args, 1)?;
-        let slot = args.base + args.count;
-        vm.push(vm.arg_slot(args, 0))?;
-        for i in 2..args.count {
-            vm.push(vm.arg_slot(args, i))?;
-        }
-        (slot, args.count.saturating_sub(2), handler)
-    } else {
-        vm.check_any_slot(args, 0)?;
-        (args.base, args.count - 1, SlotVal::Nil)
-    };
-    match vm.protect_with(handler, |vm| vm.call_value(slot, count))? {
-        Ok(n) => {
-            vm.reserve_stack(vm.stack.len() + 1)?;
-            vm.stack.insert(slot, SlotVal::Boolean(true));
-            Ok(n + 1)
-        }
-        Err(value) => {
-            vm.stack.truncate(slot);
-            vm.results_slots(&[SlotVal::Boolean(false), value])
-        }
-    }
-}
-
-fn pcall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    protected_native(vm, args, false)
-}
-
-fn xpcall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    protected_native(vm, args, true)
-}
-
 fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.with_buf(|vm, line| {
         for i in 0..args.count {
@@ -510,12 +450,6 @@ fn parse_in_base(text: &[u8], base: u32) -> Option<f64> {
     } else {
         magnitude
     })
-}
-
-fn tostring(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let value = vm.check_any_slot(args, 0)?;
-    let shown = vm.display_value(value)?;
-    vm.results_slots(&[shown])
 }
 
 fn type_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

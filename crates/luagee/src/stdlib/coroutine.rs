@@ -1,8 +1,8 @@
-//! Coroutines: they cannot yield across a native call (`pcall`, a metamethod, `table.sort`'s comparator), as in Lua
-//! 5.1.
+//! Coroutines: resumable across Lua frames, metamethods, protected calls, and resumable stdlib callbacks via
+//! heap continuation frames; yields across non-resumable native/C/finalizer boundaries are rejected.
 
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
-use crate::vm::{Args, LuaError, ThreadStatus, Vm};
+use crate::vm::{Args, LuaError, ThreadStatus, Vm, YIELD_BOUNDARY_ERROR};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     vm.library(
@@ -97,7 +97,7 @@ fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let depth = vm.heap.threads.get(vm.current).depth;
     // The yield must come straight from the coroutine's own loop: the yield is the one native level above its resume.
     if vm.native_depth != depth + 1 {
-        return Err(vm.error("attempt to yield across a C-call boundary"));
+        return Err(vm.error(YIELD_BOUNDARY_ERROR));
     }
     let count = vm.return_top(args.count)?;
     vm.yielding = true;
