@@ -2067,3 +2067,150 @@ fn pushfstring_and_lerror_abi_format_and_bounds() {
         assert!(cstr(ptr_err).contains("val=42:eeee"));
     }
 }
+
+#[test]
+fn bounded_stack_memory_native_depth_and_yield_in_cpcall() {
+    unsafe {
+        let mut lim: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut lim);
+        lim.memory = 256 * 1024;
+        let L = luagee_newstate_with_limits(&lim, ptr::null());
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. `lua_pcall(L, 0, 500_000, 0)` must be rejected (`LUA_ERRMEM`) without exceeding `LUAI_MAXSTACK`.
+        unsafe extern "C-unwind" fn noop(_L: *mut lua_State) -> c_int {
+            0
+        }
+        lua_pushcclosure(L, Some(noop), 0);
+        assert_eq!(lua_pcall(L, 0, 500_000, 0), LUA_ERRMEM);
+        assert_eq!(lua_gettop(L), 1);
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "not enough memory"
+        );
+        lua_settop(L, 0);
+
+        // 2. `lua_pcall(L, 0, 50_000, 0)` (<= LUAI_MAXSTACK) still enforces `Limits::memory` (256 KiB).
+        lua_pushcclosure(L, Some(noop), 0);
+        assert_eq!(lua_pcall(L, 0, 50_000, 0), LUA_ERRMEM);
+        assert_eq!(lua_gettop(L), 1);
+        lua_settop(L, 0);
+
+        // 3. `lua_settop(L, 100_000)` is bounded by both `LUAI_MAXSTACK` and `Limits::memory`.
+        lua_settop(L, 100_000);
+        assert!(lua_gettop(L) < 20_000, "settop must respect 256 KiB memory cap");
+        lua_settop(L, 0);
+
+        // 4. Unbounded `lua_cpcall` recursion stops cleanly at `MAX_C_CALL_DEPTH` (200) with C stack overflow.
+        unsafe extern "C-unwind" fn cpcall_recurse(L: *mut lua_State) -> c_int {
+            let depth = unsafe { lua_touserdata(L, 1).cast::<u32>() };
+            unsafe { *depth += 1 };
+            if unsafe { *depth } < 10_000 {
+                let st = unsafe { lua_cpcall(L, Some(cpcall_recurse), depth.cast::<c_void>()) };
+                if st != LUA_OK {
+                    unsafe { lua_error(L) };
+                }
+            }
+            0
+        }
+        let mut depth: u32 = 0;
+        let st = lua_cpcall(L, Some(cpcall_recurse), ptr::addr_of_mut!(depth).cast::<c_void>());
+        assert_eq!(st, LUA_ERRRUN);
+        assert!(
+            depth <= 200,
+            "cpcall recursion must stop at <= 200, reached {depth}"
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("C stack overflow"));
+        lua_settop(L, 0);
+
+        // 5. Unbounded `lua_load` reader recursion stops cleanly at `MAX_C_CALL_DEPTH` (200).
+        unsafe extern "C-unwind" fn recursive_reader(
+            L: *mut lua_State,
+            ud: *mut c_void,
+            sz: *mut usize,
+        ) -> *const c_char {
+            let depth = ud.cast::<u32>();
+            unsafe { *depth += 1 };
+            if unsafe { *depth } < 10_000 {
+                let st = unsafe { lua_load(L, Some(recursive_reader), ud, c"=rec".as_ptr()) };
+                if st != LUA_OK {
+                    unsafe { lua_error(L) };
+                }
+            }
+            unsafe { *sz = 0 };
+            ptr::null()
+        }
+        let mut rdepth: u32 = 0;
+        let rst = lua_load(
+            L,
+            Some(recursive_reader),
+            ptr::addr_of_mut!(rdepth).cast::<c_void>(),
+            c"=rec".as_ptr(),
+        );
+        assert_eq!(rst, LUA_ERRRUN);
+        assert!(
+            rdepth <= 200,
+            "lua_load recursion must stop at <= 200, reached {rdepth}"
+        );
+        assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).contains("C stack overflow"));
+        lua_settop(L, 0);
+
+        // 6. `lua_yield` inside `lua_cpcall` must raise a C-boundary error instead of returning LUA_OK!
+        unsafe extern "C-unwind" fn yield_in_cpcall_cb(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_pushstring(L, c"payload".as_ptr());
+                lua_yield(L, 1)
+            }
+        }
+        unsafe extern "C-unwind" fn run_cpcall_in_co(L: *mut lua_State) -> c_int {
+            unsafe {
+                let st = lua_cpcall(L, Some(yield_in_cpcall_cb), ptr::null_mut());
+                lua_pushinteger(L, st as lua_Integer);
+                lua_gettop(L)
+            }
+        }
+        lua_pushcclosure(L, Some(run_cpcall_in_co), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"run_cpcall_in_co".as_ptr());
+        assert_eq!(
+            dostring(
+                L,
+                c"
+                local co = coroutine.create(function()
+                    local err, st = run_cpcall_in_co()
+                    return 'after', st, err
+                end)
+                local ok, tag, st, err = coroutine.resume(co)
+                assert(ok == true and tag == 'after' and st == 2, tostring(ok)..','..tostring(tag)..','..tostring(st))
+                assert(tostring(err):find('attempt to yield across metamethod/C-call boundary', 1, true), tostring(err))
+                assert(coroutine.status(co) == 'dead')
+                "
+            ),
+            LUA_OK
+        );
+        lua_settop(L, 0);
+
+        // 7. Nested coroutine resumed from inside `lua_cpcall` can still legally yield on itself.
+        unsafe extern "C-unwind" fn co_cyield(L: *mut lua_State) -> c_int {
+            unsafe {
+                lua_pushinteger(L, 77);
+                lua_yield(L, 1)
+            }
+        }
+        unsafe extern "C-unwind" fn cpcall_resume_other(L: *mut lua_State) -> c_int {
+            unsafe {
+                let co = lua_newthread(L);
+                lua_pushcclosure(co, Some(co_cyield), 0);
+                let st = lua_resume(co, 0);
+                assert_eq!(st, LUA_YIELD);
+                assert_eq!(lua_tointeger(co, 1), 77);
+                0
+            }
+        }
+        assert_eq!(
+            lua_cpcall(L, Some(cpcall_resume_other), ptr::null_mut()),
+            LUA_OK
+        );
+    }
+}

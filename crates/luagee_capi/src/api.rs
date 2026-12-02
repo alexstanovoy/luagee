@@ -7,7 +7,7 @@ use luagee::{Limit, LuaError, PcallOutcome, ResumeOutcome, ThreadStatusKind, Val
 
 use crate::state::{
     CCallGuard, CFrame, DEFAULT_KEYS, FullUserdata, LightUserdata, LuaLimitRaise, LuaRaise,
-    ProtectedGuard, StackSlot, ThreadCStack, check_stack_capacity, close_state,
+    MAX_C_CALL_DEPTH, ProtectedGuard, StackSlot, ThreadCStack, check_stack_capacity, close_state,
     compute_thread_status, create_state, cstr_bytes, default_limits, limit_to_status,
     raise_top_error, raise_vm_error, state_ref, thread_id_of,
 };
@@ -87,7 +87,8 @@ pub unsafe extern "C" fn lua_settop(L: *mut lua_State, idx: c_int) {
         return;
     };
     let tid = thread_id_of(st, shared);
-    let drained: Vec<StackSlot> = {
+    let max_add_by_mem = shared.capi_memory_headroom() / core::mem::size_of::<StackSlot>();
+    let (drained, added): (Vec<StackSlot>, usize) = {
         let mut stacks = shared.stacks.borrow_mut();
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         let base = stack.base();
@@ -98,19 +99,26 @@ pub unsafe extern "C" fn lua_settop(L: *mut lua_State, idx: c_int) {
             let pop = idx.unsigned_abs() as usize;
             top.saturating_add(1).saturating_sub(pop)
         };
-        let target_len = base
+        let cur_len = stack.slots.len();
+        let desired_len = base
             .saturating_add(new_top)
-            .min(LUAI_MAXSTACK.max(stack.slots.len()));
-        if target_len < stack.slots.len() {
-            stack.slots.drain(target_len..).collect()
+            .min(LUAI_MAXSTACK.max(cur_len));
+        if desired_len < cur_len {
+            (stack.slots.drain(desired_len..).collect(), 0)
         } else {
+            let grow = desired_len.saturating_sub(cur_len).min(max_add_by_mem);
+            let target_len = cur_len.saturating_add(grow);
             while stack.slots.len() < target_len {
                 stack.slots.push(StackSlot::primitive(Value::Nil));
             }
-            Vec::new()
+            (Vec::new(), grow)
         }
     };
+    if added > 0 {
+        shared.add_cstack_slots(added);
+    }
     if !drained.is_empty() {
+        shared.sub_cstack_slots(drained.len());
         shared.unroot_slots(drained);
     }
 }
@@ -146,6 +154,7 @@ pub unsafe extern "C" fn lua_remove(L: *mut lua_State, idx: c_int) {
         Some(stack.slots.remove(pos))
     };
     if let Some(slot) = removed {
+        shared.sub_cstack_slots(1);
         shared.unroot_slot(slot.root);
     }
 }
@@ -269,6 +278,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
         }
     };
     if let Some(old) = replaced_old {
+        shared.sub_cstack_slots(1);
         shared.unroot_slot(old.root);
     }
 }
@@ -304,12 +314,16 @@ pub unsafe extern "C" fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: 
     }
     let count = n as usize;
     let mut stacks = shared_from.stacks.borrow_mut();
+    let dst_len = stacks.get(&tid_to).map_or(0, |s| s.slots.len());
+    let avail = stacks.get(&tid_from).map_or(0, ThreadCStack::top);
+    let take = count.min(avail);
+    if take == 0 || dst_len.saturating_add(take) > LUAI_MAXSTACK {
+        return;
+    }
     let moved: Vec<StackSlot> = {
         let Some(src) = stacks.get_mut(&tid_from) else {
             return;
         };
-        let avail = src.top();
-        let take = count.min(avail);
         let start = src.slots.len() - take;
         src.slots.drain(start..).collect()
     };
@@ -1264,6 +1278,19 @@ pub unsafe extern "C" fn lua_cpcall(
     };
     let tid = thread_id_of(st, shared);
 
+    if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
+        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
+            let _ = shared.push_value(tid, msg);
+        } else {
+            shared.push_oom_string(tid);
+        }
+        return LUA_ERRRUN;
+    }
+    if let Err(LuaError::Limit(limit)) = shared.check_stack_grow(tid, 1) {
+        shared.push_limit_message(tid, limit);
+        return limit_to_status(limit);
+    }
+
     let ud_val = match shared.intern_light_userdata(ud as usize) {
         Ok(v) => v,
         Err(LuaError::Limit(limit)) => {
@@ -1291,7 +1318,7 @@ pub unsafe extern "C" fn lua_cpcall(
         let mut stacks = shared.stacks.borrow_mut();
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         let base = stack.slots.len();
-        stack.frames.push(CFrame::new(base, None));
+        stack.frames.push(CFrame::new(base, None, false));
         stack.slots.push(StackSlot {
             value: ud_val,
             root: ud_root,
@@ -1299,6 +1326,7 @@ pub unsafe extern "C" fn lua_cpcall(
         });
         base
     };
+    shared.add_cstack_slots(1);
 
     let _c_call_guard = CCallGuard::enter(shared);
     let _guard = ProtectedGuard::enter(shared);
@@ -1309,20 +1337,22 @@ pub unsafe extern "C" fn lua_cpcall(
     drop(_guard);
     drop(_c_call_guard);
 
-    let (top_val, drained) = {
+    let (top_val, drained, freed_cstr_bytes) = {
         let mut stacks = shared.stacks.borrow_mut();
         let stack = stacks
             .get_mut(&tid)
             .expect("thread C-stack exists for cpcall frame");
-        let _ = stack.frames.pop();
+        let freed_cstr = stack.frames.pop().map_or(0, |f| f.temp_cstrs_bytes);
         let top = if stack.slots.len() > frame_base {
             stack.slots.last().map_or(Value::Nil, |s| s.value)
         } else {
             Value::Nil
         };
         let drained: Vec<StackSlot> = stack.slots.drain(frame_base..).collect();
-        (top, drained)
+        (top, drained, freed_cstr)
     };
+    shared.sub_cstack_slots(drained.len());
+    shared.sub_cstr_bytes(freed_cstr_bytes);
 
     match res {
         Ok(_) => {
@@ -1376,9 +1406,34 @@ pub unsafe extern "C" fn lua_load(
         return LUA_ERRSYNTAX;
     };
     let tid = thread_id_of(st, shared);
+    if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
+        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
+            let _ = shared.push_value(tid, msg);
+        } else {
+            shared.push_oom_string(tid);
+        }
+        return LUA_ERRRUN;
+    }
     let max_size = shared.with_vm_ref(|vm| vm.limits().module_size);
     let mut source = Vec::new();
+    struct ReaderDepthGuard<'a> {
+        shared: &'a crate::state::SharedState,
+        tid: luagee::ThreadId,
+    }
+    impl Drop for ReaderDepthGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(stack) = self.shared.stacks.borrow_mut().get_mut(&self.tid) {
+                stack.reader_depth = stack.reader_depth.saturating_sub(1);
+            }
+        }
+    }
+    {
+        let mut stacks = shared.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.reader_depth = stack.reader_depth.saturating_add(1);
+    }
     let read_res = {
+        let _reader_guard = ReaderDepthGuard { shared, tid };
         let _c_call_guard = CCallGuard::enter(shared);
         let _guard = ProtectedGuard::enter(shared);
         std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), Limit> {
@@ -1390,8 +1445,14 @@ pub unsafe extern "C" fn lua_load(
                 if ptr.is_null() || sz == 0 {
                     break;
                 }
-                if sz > isize::MAX as usize || source.len().saturating_add(sz) > max_size {
+                let Some(next_len) = source.len().checked_add(sz) else {
                     return Err(Limit::ModuleSize);
+                };
+                if sz > isize::MAX as usize || next_len > max_size {
+                    return Err(Limit::ModuleSize);
+                }
+                if shared.check_capi_memory(next_len).is_err() {
+                    return Err(Limit::Memory);
                 }
                 // SAFETY: Checked `sz <= isize::MAX`, `sz > 0`, `!ptr.is_null()`;
                 // `lua_Reader` contract guarantees `ptr` is valid for `sz` bytes.
@@ -1499,22 +1560,69 @@ fn try_push_adjusted_results(
     results: &[Value],
     nresults: c_int,
 ) -> Result<(), Limit> {
-    let push = |v: Value| match shared.push_value(tid, v) {
-        Ok(()) => Ok(()),
-        Err(LuaError::Limit(l)) => Err(l),
-        Err(LuaError::Runtime(_)) => Err(Limit::Memory),
-    };
-    if nresults == LUA_MULTRET {
-        for &v in results {
-            push(v)?;
-        }
+    let want = if nresults == LUA_MULTRET {
+        results.len()
     } else if nresults > 0 {
-        let want = nresults as usize;
-        for i in 0..want {
-            let v = results.get(i).copied().unwrap_or(Value::Nil);
-            push(v)?;
-        }
+        nresults as usize
+    } else {
+        return Ok(());
+    };
+    let cur = shared
+        .stacks
+        .borrow()
+        .get(&tid)
+        .map_or(0, |s| s.slots.len());
+    if cur
+        .checked_add(want)
+        .is_none_or(|total| total > LUAI_MAXSTACK)
+    {
+        return Err(Limit::Memory);
     }
+    let Some(want_bytes) = want.checked_mul(core::mem::size_of::<StackSlot>()) else {
+        return Err(Limit::Memory);
+    };
+    let cap = shared.with_vm_ref(|vm| vm.limits().memory);
+    let ceiling = cap.saturating_add(cap / 4);
+    if want_bytes > ceiling {
+        return Err(Limit::Memory);
+    }
+    // Root all kept result values BEFORE any GC-capable memory check so unrooted handles cannot be swept.
+    let kept = results.len().min(want);
+    let mut slots: Vec<StackSlot> = Vec::with_capacity(want);
+    for &v in &results[..kept] {
+        let root = match shared.root_value(v) {
+            Ok(r) => r,
+            Err(err) => {
+                shared.unroot_slots(slots);
+                return Err(match err {
+                    LuaError::Limit(l) => l,
+                    LuaError::Runtime(_) => Limit::Memory,
+                });
+            }
+        };
+        slots.push(StackSlot {
+            value: v,
+            root,
+            cstr: None,
+        });
+    }
+    if let Err(err) = shared.check_capi_memory(want_bytes) {
+        shared.unroot_slots(slots);
+        return Err(match err {
+            LuaError::Limit(l) => l,
+            LuaError::Runtime(_) => Limit::Memory,
+        });
+    }
+    for _ in kept..want {
+        slots.push(StackSlot::primitive(Value::Nil));
+    }
+    let added = slots.len();
+    {
+        let mut stacks = shared.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.slots.extend(slots);
+    }
+    shared.add_cstack_slots(added);
     Ok(())
 }
 
@@ -1531,7 +1639,13 @@ pub unsafe extern "C-unwind" fn lua_yield(L: *mut lua_State, nresults: c_int) ->
     let tid = thread_id_of(st, shared);
     let (current_tid, yieldable) =
         shared.with_vm_ref(|vm| (vm.current_thread(), vm.is_yieldable()));
-    if tid != current_tid || !yieldable {
+    let frame_allows_yield = {
+        let stacks = shared.stacks.borrow();
+        stacks
+            .get(&tid)
+            .is_some_and(|s| s.reader_depth == 0 && s.frames.last().is_some_and(|f| f.allow_yield))
+    };
+    if tid != current_tid || !yieldable || !frame_allows_yield {
         let msg = if tid == shared.main_thread {
             b"attempt to yield from outside a coroutine".as_slice()
         } else {
@@ -1644,6 +1758,7 @@ fn clear_thread_frame_stack(tid: luagee::ThreadId, shared: &crate::state::Shared
         stack.slots.drain(base..).collect()
     };
     if !drained.is_empty() {
+        shared.sub_cstack_slots(drained.len());
         shared.unroot_slots(drained);
     }
 }
