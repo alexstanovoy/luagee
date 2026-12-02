@@ -1744,3 +1744,53 @@ fn capi_gc_step_drains_pending_finalizers_without_restarting_gc_cycles() {
         lua_close(L);
     }
 }
+
+#[test]
+fn capi_gc_step_inside_callback_drains_finalizers_on_the_next_step() {
+    unsafe extern "C-unwind" fn record_finalizer(L: *mut lua_State) -> c_int {
+        unsafe {
+            lua_pushboolean(L, 1);
+            lua_setfield(L, LUA_GLOBALSINDEX, c"finalized".as_ptr());
+        }
+        0
+    }
+
+    unsafe extern "C-unwind" fn step_inside_callback(L: *mut lua_State) -> c_int {
+        unsafe {
+            assert!(!lua_newuserdata(L, 0).is_null());
+            lua_createtable(L, 0, 1);
+            lua_pushcclosure(L, Some(record_finalizer), 0);
+            lua_setfield(L, -2, c"__gc".as_ptr());
+            assert_eq!(lua_setmetatable(L, -2), 1);
+            assert!(!lua_newuserdata(L, 8 * 1024).is_null());
+            // Finish any collection that started while the fixtures were still rooted.
+            assert_eq!(lua_gc(L, LUA_GCCOLLECT, 0), 0);
+            lua_settop(L, 0);
+
+            // The collector publishes reclaimed bytes at the end of sweep.
+            let memory_before = luagee_memory_used(L);
+            let mut steps = 0;
+            while luagee_memory_used(L) + 4 * 1024 >= memory_before {
+                assert_eq!(lua_gc(L, LUA_GCSTEP, c_int::MAX), 0, "step {steps}");
+                lua_getfield(L, LUA_GLOBALSINDEX, c"finalized".as_ptr());
+                assert_eq!(lua_type(L, -1), LUA_TNIL);
+                lua_settop(L, 0);
+                steps += 1;
+                assert!(steps < 32, "sweep must reclaim the unreachable payload");
+            }
+
+            assert_eq!(lua_gc(L, LUA_GCSTEP, 1), 1);
+            lua_getfield(L, LUA_GLOBALSINDEX, c"finalized".as_ptr());
+            assert_eq!(lua_toboolean(L, -1), 1);
+            0
+        }
+    }
+
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        lua_pushcclosure(L, Some(step_inside_callback), 0);
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+    }
+}

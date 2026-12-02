@@ -342,6 +342,116 @@ fn loadfile_sandbox_semantics_errors_and_limits() {
 }
 
 #[test]
+fn module_loaders_accept_the_longest_name_and_preserve_invalid_name_diagnostics() {
+    let longest = "x".repeat(ModuleName::MAX_LENGTH);
+    let (loader, seen) = map_loader(&[(&longest, b"return true")]);
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    lua.set_loader(loader);
+    let maximum = lua.string(longest.as_bytes()).expect("maximum module name");
+    lua.set_global("maximum", maximum).expect("set maximum");
+
+    lua.exec(
+        "loader_name_boundary",
+        br#"
+        assert(assert(loadfile(maximum))() == true)
+        assert(dofile(maximum) == true)
+        assert(require(maximum) == true)
+        local overlong = maximum .. "x"
+        local f, err = loadfile(overlong)
+        assert(f == nil and err:find("bytes at most", 1, true), tostring(err))
+        local ok
+        ok, err = pcall(dofile, overlong)
+        assert(not ok and err:find("bytes at most", 1, true), tostring(err))
+        err = package.loaders[2](overlong)
+        assert(err:find("bytes at most", 1, true), err)
+        err = package.loaders[2]("bad:name")
+        assert(err == "\n\tbad module name 'bad:name': a module name may not have ':'", err)
+        "#,
+    )
+    .expect("module name boundary");
+    assert_eq!(*seen.lock().expect("loader log"), vec![longest; 3]);
+}
+
+#[test]
+fn module_loaders_charge_fuel_for_each_sixteen_bytes_of_the_name() {
+    let short = "abcdefgh";
+    let long = "abcdefghijklmnop";
+    let (loader, _) = map_loader(&[(short, b"return true"), (long, b"return true")]);
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    lua.set_loader(loader);
+    let functions = lua
+        .exec(
+            "loader_fuel_setup",
+            br#"
+            local function module() return true end
+            for _, name in ipairs({"abcdefgh", "abcdefghijklmnop"}) do
+                package.preload[name] = module
+                package.loaded[name] = true
+            end
+            return loadfile, package.loaders[1], package.loaders[2], require, dofile
+            "#,
+        )
+        .expect("module loader fixtures");
+    let short = lua.string(short.as_bytes()).expect("short module name");
+    let long = lua.string(long.as_bytes()).expect("long module name");
+
+    let cases = [
+        ("loadfile", 29),
+        ("preload searcher", 3),
+        ("host searcher", 29),
+        ("cached require", 3),
+        ("dofile", 31),
+    ];
+    assert_eq!(functions.len(), cases.len());
+    for ((label, base_fuel), function) in cases.into_iter().zip(functions) {
+        let mut fuel_for = |name| {
+            let (result, spent) =
+                lua.call_with_budget(function, &[name], 10_000, Limit::FuelPerCall, false);
+            assert_eq!(result.expect(label).len(), 1);
+            spent
+        };
+        assert_eq!(fuel_for(short), base_fuel, "{label} below 16 bytes");
+        assert_eq!(fuel_for(long), base_fuel + 1, "{label} at 16 bytes");
+    }
+}
+
+#[test]
+fn require_charges_fuel_for_the_complete_not_found_diagnostic() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    lua.exec("empty_loaders", b"package.loaders = {}")
+        .expect("empty package.loaders");
+    let require = lua.global("require").expect("require");
+    let name = lua.string(b"missing").expect("module name");
+    let (result, spent) = lua.call_with_budget(require, &[name], 10_000, Limit::FuelPerCall, false);
+    let Err(Error::Runtime { message, .. }) = result else {
+        panic!("expected module-not-found error, got {result:?}");
+    };
+    assert_eq!(message, "module 'missing' not found:");
+    assert_eq!(spent, 6);
+}
+
+#[test]
+fn collectgarbage_step_is_synchronous_and_returns_the_completion_flag() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    lua.exec(
+        "collectgarbage_step",
+        br#"
+        local calls = 0
+        do
+            local proxy = newproxy(true)
+            getmetatable(proxy).__gc = function() calls = calls + 1 end
+        end
+        assert(calls == 0)
+        assert(collectgarbage("step") == true)
+        assert(calls == 1)
+        assert(collectgarbage("collect") == 0)
+        assert(calls == 1)
+        "#,
+    )
+    .expect("collectgarbage finishes finalizers synchronously");
+}
+
+#[test]
 fn package_loaders_protocol_custom_searchers_and_cycles() {
     let (loader, _) = map_loader(&[
         ("from_host", b"return 'host:' .. (...)"),
