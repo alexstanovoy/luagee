@@ -315,8 +315,12 @@ impl Compiler<'_> {
         Some(slot)
     }
 
+    fn cached_key(&mut self, k: u32) -> Option<(u16, u16)> {
+        Some((u16::try_from(k).ok()?, self.alloc_cache()?))
+    }
+
     fn emit_get_global(&mut self, a: u8, k: u32) {
-        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+        if let Some((k16, cache)) = self.cached_key(k) {
             self.emit(Op::GetGlobal { a, k: k16, cache });
         } else {
             self.emit(Op::GetGlobalLong { a, k });
@@ -324,7 +328,7 @@ impl Compiler<'_> {
     }
 
     fn emit_set_global(&mut self, b: u8, k: u32) {
-        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+        if let Some((k16, cache)) = self.cached_key(k) {
             self.emit(Op::SetGlobal { b, k: k16, cache });
         } else {
             self.emit(Op::SetGlobalLong { b, k });
@@ -1259,7 +1263,7 @@ impl Compiler<'_> {
         self.set_free(base);
         let a = self.alloc(2)?;
         let k = self.string_constant(name)?;
-        if let (Ok(k16), Some(cache)) = (u16::try_from(k), self.alloc_cache()) {
+        if let Some((k16, cache)) = self.cached_key(k) {
             self.emit(Op::SelfField {
                 a,
                 object,
@@ -1864,5 +1868,37 @@ impl Compiler<'_> {
             proto: index,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constants_beyond_u16_do_not_reserve_inline_caches() {
+        let mut heap = Heap::new(1 << 24, [17, 19], 1);
+        let source = heap.intern(b"test").unwrap();
+        let mut compiler = Compiler {
+            heap: &mut heap,
+            functions: vec![FunctionState::new(false, 1)],
+            scope: ScopeIndex::new(),
+            captured: Vec::new(),
+            declared: 0,
+            chunk: "test".into(),
+            source,
+            depth: 0,
+            max_depth: 100,
+            max_upvalues: 60,
+            charged_protos: 0,
+        };
+        let last_cached = u32::from(u16::MAX);
+        let long = last_cached + 1;
+        compiler.f().constants.resize(long as usize, SlotVal::Number(0.0));
+        compiler.emit_get_global(0, last_cached);
+        compiler.emit_get_global(0, long);
+        compiler.emit_set_global(0, long);
+        assert!(compiler.method_setup(0, 0, b"method").is_ok());
+        assert_eq!(compiler.f().cache_count, 1);
     }
 }
