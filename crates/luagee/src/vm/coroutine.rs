@@ -196,6 +196,7 @@ impl Vm {
                 )
             }
             Err(limit @ LuaError::Limit(_)) => {
+                self.report_unwound_missing(0);
                 self.release_dead_stack();
                 self.heap.threads.get_mut(co).errored = true;
                 (Err(limit), ThreadStatus::Dead)

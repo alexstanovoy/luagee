@@ -1,4 +1,4 @@
-use luagee::{Keys, Limits, Lua, Value};
+use luagee::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 use std::sync::{Arc, Mutex};
 
 fn run(observe: bool) -> (Vec<Value>, u64, Vec<Vec<u8>>) {
@@ -136,4 +136,61 @@ fn gsub_observes_replacement_table_misses() {
             b"ErrorMissing".to_vec(),
         ]
     );
+}
+
+#[test]
+fn coroutine_lookup_fuel_failure_reports_the_pending_missing_read() {
+    for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [17, 19],
+                random: 23,
+            },
+        )
+        .unwrap();
+        lua.set_gc_stress(stress);
+        let entries = lua
+            .exec(
+                "=lookup_fuel",
+                br#"
+                local function stall()
+                    local sum = 0
+                    for i = 1, 20000 do sum = sum + i end
+                    return sum
+                end
+                setmetatable(_G, {__index = stall})
+                local function main_lookup() return MainMissing end
+                local function coroutine_lookup()
+                    local thread = coroutine.create(function() return CoroutineMissing end)
+                    return coroutine.resume(thread)
+                end
+                return main_lookup, coroutine_lookup
+                "#,
+            )
+            .unwrap();
+        for &entry in &entries {
+            lua.pin(entry).unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let globals = lua.globals();
+        lua.vm()
+            .observe_missing_reads(
+                &[globals],
+                Some(Arc::new(move |_, key| {
+                    capture.lock().unwrap().push(key.to_vec());
+                })),
+            )
+            .unwrap();
+        for entry in entries {
+            let (result, _) = lua.call_with_budget(entry, &[], 20_000, Limit::FuelPerCall, false);
+            assert!(matches!(result, Err(Error::Limit(Limit::FuelPerCall))));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [b"MainMissing".to_vec(), b"CoroutineMissing".to_vec()],
+            "failed lookups under {stress:?}"
+        );
+    }
 }
