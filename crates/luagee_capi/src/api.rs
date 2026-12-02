@@ -6,10 +6,10 @@ use core::panic::AssertUnwindSafe;
 use luagee::{Limit, LuaError, PcallOutcome, ResumeOutcome, ThreadStatusKind, Value, Vm};
 
 use crate::state::{
-    CFrame, DEFAULT_KEYS, FullUserdata, LightUserdata, LuaLimitRaise, LuaRaise, ProtectedGuard,
-    StackSlot, ThreadCStack, check_stack_capacity, close_state, compute_thread_status,
-    create_state, cstr_bytes, default_limits, limit_to_status, raise_top_error, raise_vm_error,
-    state_ref, thread_id_of,
+    CCallGuard, CFrame, DEFAULT_KEYS, FullUserdata, LightUserdata, LuaLimitRaise, LuaRaise,
+    ProtectedGuard, StackSlot, ThreadCStack, check_stack_capacity, close_state,
+    compute_thread_status, create_state, cstr_bytes, default_limits, limit_to_status,
+    raise_top_error, raise_vm_error, state_ref, thread_id_of,
 };
 use crate::types::{
     LUA_ENVIRONINDEX, LUA_ERRERR, LUA_ERRMEM, LUA_ERRRUN, LUA_ERRSYNTAX, LUA_GCCOLLECT,
@@ -1300,12 +1300,14 @@ pub unsafe extern "C" fn lua_cpcall(
         base
     };
 
+    let _c_call_guard = CCallGuard::enter(shared);
     let _guard = ProtectedGuard::enter(shared);
     let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Invoking user-supplied `lua_CFunction` inside a protected `catch_unwind` frame.
         unsafe { c_fn(L) }
     }));
     drop(_guard);
+    drop(_c_call_guard);
 
     let (top_val, drained) = {
         let mut stacks = shared.stacks.borrow_mut();
@@ -1377,6 +1379,7 @@ pub unsafe extern "C" fn lua_load(
     let max_size = shared.with_vm_ref(|vm| vm.limits().module_size);
     let mut source = Vec::new();
     let read_res = {
+        let _c_call_guard = CCallGuard::enter(shared);
         let _guard = ProtectedGuard::enter(shared);
         std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), Limit> {
             loop {

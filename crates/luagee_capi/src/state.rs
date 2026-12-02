@@ -214,6 +214,13 @@ pub(crate) struct SharedState {
     active_vm: Cell<*mut Vm>,
     /// Number of active `catch_unwind` boundaries (`c_closure_trampoline` / `lua_cpcall`).
     protected_depth: Cell<usize>,
+    /// Number of active C call frames (`make_c_trampoline`, `lua_cpcall`, `lua_load`, `unprotected_panic`)
+    /// holding references to `SharedState` (guards `lua_close` against reentrant UAF).
+    in_c_call_depth: Cell<u32>,
+    /// Re-entry guard preventing infinite recursion when a panic handler raises `lua_error`.
+    in_panic: Cell<bool>,
+    /// Set once `lua_close` begins teardown so reentrant `lua_close` from `__gc` is refused.
+    closing: Cell<bool>,
     /// Fuel budget of the currently executing top-level call (used by `luagee_fuel_used` inside callbacks).
     active_call_budget: Cell<Option<u64>>,
     /// Main thread's `ThreadId`.
@@ -305,6 +312,30 @@ impl Drop for ProtectedGuard<'_> {
     }
 }
 
+/// RAII guard tracking active C calls (`make_c_trampoline`, `lua_cpcall`, `lua_load`, `unprotected_panic`)
+/// so `lua_close` refuses to free `SharedState` while a C frame still borrows it.
+pub(crate) struct CCallGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl<'a> CCallGuard<'a> {
+    #[inline]
+    pub(crate) fn enter(shared: &'a SharedState) -> Self {
+        shared
+            .in_c_call_depth
+            .set(shared.in_c_call_depth.get().saturating_add(1));
+        Self { shared }
+    }
+}
+
+impl Drop for CCallGuard<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .in_c_call_depth
+            .set(self.shared.in_c_call_depth.get().saturating_sub(1));
+    }
+}
+
 /// RAII guard tracking the top-level call fuel budget for `luagee_fuel_used`.
 struct CallBudgetGuard<'a> {
     shared: &'a SharedState,
@@ -376,6 +407,9 @@ pub(crate) fn create_state(
         lua: lua_raw,
         active_vm: Cell::new(core::ptr::null_mut()),
         protected_depth: Cell::new(0),
+        in_c_call_depth: Cell::new(0),
+        in_panic: Cell::new(false),
+        closing: Cell::new(false),
         active_call_budget: Cell::new(None),
         main_thread,
         main_state: Cell::new(core::ptr::null_mut()),
@@ -420,14 +454,19 @@ pub(crate) unsafe fn close_state(L: *mut lua_State) {
         return;
     }
     if !shared_ptr.is_null() {
-        // SAFETY: `shared_ptr` points to live `SharedState`. Refuse to free while a `HostFn` holds `&mut Vm`
-        // (calling `lua_close` from inside an active C callback would cause use-after-free).
-        if unsafe { !(*shared_ptr).active_vm.get().is_null() } {
+        // SAFETY: `shared_ptr` points to live `SharedState`. Refuse to free while a `HostFn`,
+        // `lua_cpcall`, `lua_load` reader, `unprotected_panic`, or outer `lua_close` is active
+        // (freeing `SharedState` while any C frame still borrows it would cause heap use-after-free).
+        let shared = unsafe { &*shared_ptr };
+        if !shared.active_vm.get().is_null()
+            || shared.in_c_call_depth.get() > 0
+            || shared.closing.get()
+        {
             return;
         }
+        shared.closing.set(true);
         // Run all remaining userdata `__gc` finalizers in reverse creation order BEFORE tearing down state.
         // `SharedState` and `L` remain fully valid while C and Lua finalizers execute under bounded fuel.
-        let shared = unsafe { &*shared_ptr };
         if !shared.lua.is_null() {
             // SAFETY: `active_vm` is null (verified above), so `shared.lua` has no active borrow.
             let lua = unsafe { &mut *shared.lua };
@@ -1157,6 +1196,7 @@ impl SharedState {
                 .protected_depth
                 .set(shared.protected_depth.get().saturating_add(1));
             let guard = CallbackGuard { shared, prev_vm };
+            let c_call_guard = CCallGuard::enter(shared);
 
             // Call the C function inside `catch_unwind` so `lua_error` unwinds stop strictly here
             // and NEVER cross `luagee`'s `UnwindScope`.
@@ -1166,6 +1206,7 @@ impl SharedState {
                 unsafe { c_fn(thread_L) }
             }));
 
+            drop(c_call_guard);
             drop(guard);
 
             match call_res {
@@ -1311,6 +1352,11 @@ pub(crate) fn raise_vm_error(L: *mut lua_State, err: LuaError) -> ! {
 
 /// Handles an unprotected error outside any `lua_pcall`/`lua_cpcall`/`lua_CFunction`. Never returns.
 fn unprotected_panic(L: *mut lua_State, st: &lua_State, shared: &SharedState) -> ! {
+    if shared.in_panic.replace(true) {
+        eprintln!("PANIC: recursive error in panic handler");
+        std::process::abort();
+    }
+    let _c_call_guard = CCallGuard::enter(shared);
     if let Some(panicf) = shared.panicf.get() {
         // SAFETY: User-registered panic handler invoked with valid `L` and error message on top of stack.
         let _ = unsafe { panicf(L) };

@@ -1866,3 +1866,118 @@ fn capi_yield_through_metamethods_and_reject_across_c_callback() {
         );
     }
 }
+
+#[test]
+fn lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe() {
+    // Subprocess helper mode for `unprotected_panic` abort tests (no `#[ignore]`).
+    if let Ok(mode) = std::env::var("LUAGEE_CAPI_PANIC_SUBTEST") {
+        unsafe extern "C-unwind" fn closing_panic(L: *mut lua_State) -> c_int {
+            unsafe { lua_close(L) };
+            0
+        }
+        unsafe extern "C-unwind" fn rethrow_panic(L: *mut lua_State) -> c_int {
+            eprintln!("RETHROW_PANIC_ENTERED");
+            unsafe {
+                lua_pushstring(L, c"again".as_ptr());
+                lua_error(L)
+            }
+        }
+        unsafe {
+            let L = luaL_newstate();
+            if mode == "close_in_atpanic" {
+                lua_atpanic(L, Some(closing_panic));
+            } else if mode == "panic_rethrow" {
+                lua_atpanic(L, Some(rethrow_panic));
+            }
+            lua_pushstring(L, c"boom".as_ptr());
+            lua_error(L);
+        }
+    }
+
+    // 1. `lua_close(L)` inside `lua_cpcall` must be refused cleanly (no UAF).
+    unsafe extern "C-unwind" fn close_in_cpcall(L: *mut lua_State) -> c_int {
+        unsafe { lua_close(L) };
+        0
+    }
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        assert_eq!(lua_cpcall(L, Some(close_in_cpcall), ptr::null_mut()), LUA_OK);
+        assert_eq!(dostring(L, c"return 1 + 2"), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 3);
+        lua_close(L);
+    }
+
+    // 2. `lua_close(L)` inside `lua_load` (`lua_Reader`) must be refused cleanly (no UAF).
+    unsafe extern "C-unwind" fn closing_reader(
+        L: *mut lua_State,
+        ud: *mut c_void,
+        sz: *mut usize,
+    ) -> *const c_char {
+        unsafe {
+            let done = ud.cast::<bool>();
+            if *done {
+                *sz = 0;
+                return ptr::null();
+            }
+            *done = true;
+            lua_close(L);
+            let src = b"return 42";
+            *sz = src.len();
+            src.as_ptr().cast::<c_char>()
+        }
+    }
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let mut done = false;
+        assert_eq!(
+            lua_load(
+                L,
+                Some(closing_reader),
+                ptr::addr_of_mut!(done).cast::<c_void>(),
+                c"=close_reader".as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 1, 0), LUA_OK);
+        assert_eq!(lua_tointeger(L, -1), 42);
+        lua_close(L);
+    }
+
+    // 3. `lua_close(L)` inside `lua_atpanic` must not UAF; prints `(boom)` and aborts cleanly.
+    let exe = std::env::current_exe().expect("test binary path");
+    let out_close = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe")
+        .arg("--nocapture")
+        .env("LUAGEE_CAPI_PANIC_SUBTEST", "close_in_atpanic")
+        .output()
+        .expect("spawn close_in_atpanic subtest");
+    assert!(!out_close.status.success());
+    let stderr_close = String::from_utf8_lossy(&out_close.stderr);
+    assert!(
+        stderr_close.contains("PANIC: unprotected error in call to Lua API (boom)"),
+        "unexpected stderr for close_in_atpanic: {stderr_close}"
+    );
+
+    // 4. `lua_error` inside `lua_atpanic` must abort immediately on re-entry without infinite recursion.
+    let out_rethrow = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("lua_close_reentrancy_in_cpcall_reader_and_atpanic_is_safe")
+        .arg("--nocapture")
+        .env("LUAGEE_CAPI_PANIC_SUBTEST", "panic_rethrow")
+        .output()
+        .expect("spawn panic_rethrow subtest");
+    assert!(!out_rethrow.status.success());
+    let stderr_rethrow = String::from_utf8_lossy(&out_rethrow.stderr);
+    assert_eq!(
+        stderr_rethrow.matches("RETHROW_PANIC_ENTERED").count(),
+        1,
+        "panic handler must run at most once before aborting: {stderr_rethrow}"
+    );
+    assert!(
+        stderr_rethrow.contains("PANIC: recursive error in panic handler"),
+        "expected recursive panic diagnostic: {stderr_rethrow}"
+    );
+}
