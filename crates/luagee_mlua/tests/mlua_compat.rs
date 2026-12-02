@@ -1440,3 +1440,27 @@ fn userdata_meta_method_gc_send_across_threads_and_seed_determinism() -> Result<
     assert_eq!(out_a, out_b);
     Ok(())
 }
+
+#[test]
+fn callback_result_can_be_collected_after_lua_discards_it() -> Result<()> {
+    let lua = Lua::new();
+    lua.globals().set(
+        "make_table",
+        lua.create_function(|lua, ()| lua.create_table())?,
+    )?;
+    let reclaimed = lua
+        .load(
+            r#"
+        local weak = setmetatable({}, { __mode = 'v' })
+        weak[1] = make_table()
+        collectgarbage()
+        return weak[1] == nil
+        "#,
+        )
+        .eval::<bool>()?;
+    assert!(
+        reclaimed,
+        "the callback's dropped return handle still roots the table"
+    );
+    Ok(())
+}

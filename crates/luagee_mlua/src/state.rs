@@ -441,33 +441,23 @@ impl LuaInner {
                         )),
                     );
                 };
-                // Immediately unpin dropped argument handles (including finalized userdata passed to `__gc`)
-                // so a subsequent `collectgarbage()` purely inside Lua can collect them on the next cycle.
-                inner.drain_free(&mut owned_lua);
-                let converted = match result {
+                let returned = match result {
                     Ok(results) => {
-                        let mut raw_results = Vec::with_capacity(results.len());
-                        let mut conv_err = None;
-                        for val in &results {
-                            match inner.to_luagee_value(val) {
-                                Ok(raw) => raw_results.push(raw),
-                                Err(err) => {
-                                    conv_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                        match conv_err {
-                            Some(err) => Err(err),
-                            None => Ok(raw_results),
-                        }
+                        let raw_results = results
+                            .iter()
+                            .map(|value| inner.to_luagee_value(value))
+                            .collect::<Result<Vec<_>>>();
+                        raw_results.map(|raw| owned_lua.vm().results(&raw))
                     }
                     Err(err) => Err(err),
                 };
-                (Some(owned_lua), converted)
+                // The result handles drop after their Lua values are on the stack. Release all dropped
+                // callback pins now so a collection inside the same script can reclaim discarded values.
+                inner.drain_free(&mut owned_lua);
+                (Some(owned_lua), returned)
             });
             match outcome {
-                Ok(raw_results) => vm.results(&raw_results),
+                Ok(returned) => returned,
                 Err(err) => Err(err.into_lua_error(vm)),
             }
         })
