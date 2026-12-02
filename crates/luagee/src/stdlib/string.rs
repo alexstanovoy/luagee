@@ -34,6 +34,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
         SlotVal::Table(string),
     )?;
     vm.string_meta = Some(meta);
+    super::buffer::register_preload(vm)?;
     Ok(string)
 }
 
@@ -541,36 +542,46 @@ struct Spec {
 }
 
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let template = vm.check_string_arc(args, 0)?;
-    vm.charge_fuel(template.len() as u64 / 16)?;
     vm.with_buf(|vm, out| {
-        let mut argument = 1;
-        let mut rest = &template[..];
-        while let Some(at) = rest.iter().position(|&c| c == b'%') {
-            let (literal, item) = rest.split_at(at);
-            out.extend(vm, literal)?;
-            if item.get(1) == Some(&b'%') {
-                out.push(vm, b'%')?;
-                rest = &item[2..];
-                continue;
-            }
-            let (spec, tail) = parse_spec(&item[1..]);
-            let Some((&conversion, after)) = tail.split_first() else {
-                return Err(invalid_format(vm, item));
-            };
-            if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
-                return Err(invalid_format(vm, &item[..item.len() - after.len()]));
-            }
-            if argument >= args.count {
-                return Err(vm.arg_error(args, argument, "value expected"));
-            }
-            format_item(vm, args, out, argument, conversion, &spec)?;
-            argument += 1;
-            rest = after;
-        }
-        out.extend(vm, rest)?;
+        format_into(vm, args, 0, out)?;
         vm.push_string(out.as_slice())
     })
+}
+
+/// Formats `args[fmt_arg]` with subsequent arguments directly into `out` (shared by `string.format` and `buf:putf`).
+pub(super) fn format_into(
+    vm: &mut Vm,
+    args: Args,
+    fmt_arg: usize,
+    out: &mut VmBuf,
+) -> Result<(), LuaError> {
+    let template = vm.check_string_arc(args, fmt_arg)?;
+    vm.charge_fuel(template.len() as u64 / 16)?;
+    let mut argument = fmt_arg + 1;
+    let mut rest = &template[..];
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        let (literal, item) = rest.split_at(at);
+        out.extend(vm, literal)?;
+        if item.get(1) == Some(&b'%') {
+            out.push(vm, b'%')?;
+            rest = &item[2..];
+            continue;
+        }
+        let (spec, tail) = parse_spec(&item[1..]);
+        let Some((&conversion, after)) = tail.split_first() else {
+            return Err(invalid_format(vm, item));
+        };
+        if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
+            return Err(invalid_format(vm, &item[..item.len() - after.len()]));
+        }
+        if argument >= args.count {
+            return Err(vm.arg_error(args, argument, "value expected"));
+        }
+        format_item(vm, args, out, argument, conversion, &spec)?;
+        argument += 1;
+        rest = after;
+    }
+    out.extend(vm, rest)
 }
 
 fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {

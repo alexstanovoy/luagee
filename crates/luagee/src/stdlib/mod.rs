@@ -3,6 +3,7 @@
 
 mod base;
 mod bit;
+pub(crate) mod buffer;
 mod coroutine;
 mod debug;
 mod math;

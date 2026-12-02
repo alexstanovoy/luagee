@@ -103,6 +103,39 @@ pub(super) const GC_STEP: usize = 256;
 pub(super) const MIN_THRESHOLD: usize = 1 << 20;
 
 impl Vm {
+    /// Adjusts the counted extra bytes of userdata `id` to `new_bytes`, charging/refunding `heap.memory`
+    /// and preserving `Phase::Sweeping` recount invariants.
+    pub(crate) fn resize_userdata_bytes(
+        &mut self,
+        id: crate::value::LocalHandle,
+        new_bytes: usize,
+    ) -> Result<(), LuaError> {
+        let old_bytes = self.heap.userdata.get(id).bytes;
+        if new_bytes == old_bytes {
+            return Ok(());
+        }
+        let already_swept = self.heap.phase == Phase::Sweeping
+            && (self.heap.userdata.is_sweep_done()
+                || (id.index() as usize) < self.heap.userdata.swept_cursor());
+        if new_bytes > old_bytes {
+            let delta = new_bytes - old_bytes;
+            self.heap.charge(delta)?;
+            if already_swept {
+                self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
+            }
+        } else {
+            let delta = old_bytes - new_bytes;
+            self.heap.memory = self.heap.memory.saturating_sub(delta);
+            if already_swept {
+                let from_delta = delta.min(self.heap.swept_delta);
+                self.heap.swept_delta -= from_delta;
+                self.gc_kept = self.gc_kept.saturating_sub(delta - from_delta);
+            }
+        }
+        self.heap.userdata.get_mut(id).bytes = new_bytes;
+        Ok(())
+    }
+
     /// `collectgarbage("collect")`: a whole collection at the next instruction.
     pub(crate) fn request_collection(&mut self) {
         self.gc_requested = true;
@@ -1061,9 +1094,13 @@ impl Vm {
                 if !heap.userdata.mark_black(u) {
                     return 0;
                 }
-                let (mt, env) = {
+                let (mt, env, extra) = {
                     let ud = heap.userdata.get(u);
-                    (ud.metatable, ud.env)
+                    let extra = ud
+                        .data
+                        .downcast_ref::<crate::stdlib::buffer::StringBuffer>()
+                        .map(crate::stdlib::buffer::StringBuffer::gc_roots);
+                    (ud.metatable, ud.env, extra)
                 };
                 if let Some(mt) = mt {
                     heap.gray_value(SlotVal::Table(mt));
@@ -1071,7 +1108,14 @@ impl Vm {
                 if let Some(env) = env {
                     heap.gray_value(SlotVal::Table(env));
                 }
-                1
+                let mut work = 1;
+                if let Some(roots) = extra {
+                    for root in roots.into_iter().flatten() {
+                        heap.gray_value(root);
+                        work += 1;
+                    }
+                }
+                work
             }
             SlotVal::Thread(t) => {
                 if !heap.threads.mark_black(t) {
