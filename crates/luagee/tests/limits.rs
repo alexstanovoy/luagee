@@ -389,9 +389,9 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
     };
     let base_delta = measure(&without_captures);
     let captured_delta = measure(&with_captures);
-    // Difference: +10 outer NewCell ops (10 * 12) - 1 inner constant (16) + 10 captures (10 * 2)
-    // + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 444 bytes.
-    assert_eq!(captured_delta - base_delta, 444);
+    // Difference: 10 immutable locals captured by value (0 NewCell ops) - 1 inner constant (16)
+    // + 10 captures (10 * 2) + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 324 bytes.
+    assert_eq!(captured_delta - base_delta, 324);
 
     // Constant index 256 (257th constant) fits in Rk without allocating a scratch register at register 250.
     let mut source = String::from(

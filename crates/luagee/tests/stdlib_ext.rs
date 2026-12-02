@@ -708,8 +708,8 @@ fn cross_platform_pinned_determinism_for_all_extensions() {
         let fuel = Limits::DEFAULT.fuel_per_tick - lua.tick_fuel_left();
         let mem = lua.memory();
         assert_eq!(out, expected_out, "hash={hash:?}");
-        assert_eq!(fuel, 1401, "pinned cross-platform fuel for hash={hash:?}");
-        assert_eq!(mem, 70314, "pinned cross-platform memory for hash={hash:?}");
+        assert_eq!(fuel, 1397, "pinned cross-platform fuel for hash={hash:?}");
+        assert_eq!(mem, 70346, "pinned cross-platform memory for hash={hash:?}");
         if let Some((ref_fuel, ref_mem)) = reference {
             assert_eq!((fuel, mem), (ref_fuel, ref_mem));
         } else {
