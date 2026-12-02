@@ -364,19 +364,6 @@ type FieldGetterBox = Arc<dyn Fn(&Lua, AnyUserData) -> Result<Value> + Send + Sy
 type FieldSetterBox = Arc<dyn Fn(&Lua, AnyUserData, Value) -> Result<()> + Send + Sync>;
 type ValueBuilderBox = Box<dyn FnOnce(&Lua) -> Result<Value>>;
 
-pub(crate) struct UserDataMetatable {
-    table: Table,
-    // Host callbacks capture raw IDs. These handles keep their objects live for as long as
-    // the metatable is cached, and drop together if the builder fails.
-    _callback_roots: Vec<Value>,
-}
-
-impl UserDataMetatable {
-    pub(crate) fn table_id(&self) -> TableId {
-        self.table.table_id()
-    }
-}
-
 pub(crate) struct UserDataRegistry<T> {
     fields: BTreeMap<String, ValueBuilderBox>,
     field_getters: BTreeMap<String, FieldGetterBox>,
@@ -405,7 +392,7 @@ impl<T: UserData> UserDataRegistry<T> {
             .userdata_metatable(TypeId::of::<T>(), || Self::create_metatable(lua))
     }
 
-    fn create_metatable(lua: &Lua) -> Result<UserDataMetatable> {
+    fn create_metatable(lua: &Lua) -> Result<TableId> {
         let mut reg = Self::new();
         T::add_fields(&mut reg);
         T::add_methods(&mut reg);
@@ -585,11 +572,34 @@ impl<T: UserData> UserDataRegistry<T> {
             mt.raw_set("__newindex", newindex_fn)?;
         }
 
-        Ok(UserDataMetatable {
-            table: mt,
-            _callback_roots: callback_roots,
-        })
+        let id = mt.table_id();
+        let mut roots = Vec::with_capacity(1 + callback_roots.len());
+        roots.push(luagee::Value::Table(id));
+        for value in &callback_roots {
+            roots.push(lua.inner().to_luagee_value(value)?);
+        }
+        lua.inner()
+            .with_lua(|raw| pin_metatable_roots(raw, &roots))?;
+        Ok(id)
     }
+}
+
+fn pin_metatable_roots(lua: &mut luagee::Lua, roots: &[luagee::Value]) -> Result<()> {
+    for (index, &root) in roots.iter().enumerate() {
+        if let Err(error) = lua.pin(root) {
+            // A failed pin leaves the root vector unchanged. Remove the newly installed
+            // tail in reverse order, even when the active callback has exhausted its fuel.
+            lua.with_host_op(|vm| {
+                for &pinned in roots[..index].iter().rev() {
+                    let removed = vm.unpin(pinned)?;
+                    debug_assert!(removed);
+                }
+                Ok(())
+            })?;
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn wrap_method<T, M, A, R>(method: M) -> CallbackBox

@@ -253,7 +253,7 @@ fn concurrent_userdata_creation_builds_one_metatable() -> Result<()> {
 }
 
 #[test]
-fn userdata_metatable_registration_needs_no_partial_raw_pins() -> Result<()> {
+fn userdata_metatable_registration_rolls_back_partial_pins_on_oom() -> Result<()> {
     struct DropWatch(Arc<AtomicBool>);
     impl Drop for DropWatch {
         fn drop(&mut self) {
@@ -302,18 +302,20 @@ fn userdata_metatable_registration_needs_no_partial_raw_pins() -> Result<()> {
     lua.inner()
         .with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT.with_memory(cap))?))?;
     let result = UserDataRegistry::<Probe>::build_metatable(&lua);
-    if matches!(result, Err(Error::Limit(Limit::Memory))) {
-        lua.inner()
-            .with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT)?))?;
-        lua.gc_collect()?;
-        assert!(
-            lua.app_data_ref::<Arc<AtomicBool>>()
-                .unwrap()
-                .load(Ordering::Relaxed),
-            "the first pin leaked the metatable after a later pin hit the memory cap"
-        );
-    }
-    result?;
+    assert!(
+        matches!(result, Err(Error::Limit(Limit::Memory))),
+        "{result:?}"
+    );
+    lua.inner()
+        .with_lua(|raw| Ok(raw.set_limits(Limits::DEFAULT)?))?;
+    lua.gc_collect()?;
+    assert!(
+        lua.app_data_ref::<Arc<AtomicBool>>()
+            .unwrap()
+            .load(Ordering::Relaxed),
+        "the first pin leaked the metatable after a later pin hit the memory cap"
+    );
+    UserDataRegistry::<Probe>::build_metatable(&lua)?;
 
     let retry = setup(1)?;
     retry.set_app_data(true);

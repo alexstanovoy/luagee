@@ -29,7 +29,6 @@ use crate::sync::Condvar;
 use crate::sync::ThreadId;
 use crate::sync::Weak;
 use crate::sync::current_thread_id;
-use crate::userdata::UserDataMetatable;
 
 /// Deterministic default keys used by [`Lua::new`] and [`Lua::new_with_limits`].
 pub(crate) const DEFAULT_KEYS: Keys = Keys {
@@ -73,7 +72,7 @@ pub(crate) struct LuaInner {
     slots: Mutex<SlotAllocator>,
     pending_free: Mutex<Vec<u32>>,
     pub(crate) app_data: Mutex<BTreeMap<TypeId, Arc<DataSlot>>>,
-    userdata_metas: Mutex<BTreeMap<TypeId, Option<UserDataMetatable>>>,
+    userdata_metas: Mutex<BTreeMap<TypeId, Option<TableId>>>,
     pub(crate) any_userdata_meta: TableId,
     pub(crate) callback_errors: CallbackErrors,
 }
@@ -472,7 +471,7 @@ impl LuaInner {
     pub(crate) fn userdata_metatable(
         &self,
         type_id: TypeId,
-        build: impl FnOnce() -> Result<UserDataMetatable>,
+        build: impl FnOnce() -> Result<TableId>,
     ) -> Result<TableId> {
         // Reserve VM ownership across the whole builder. Its host code can reenter Lua
         // without holding either the VM mutex or the cache mutex.
@@ -483,7 +482,7 @@ impl LuaInner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match metas.get(&type_id) {
-                Some(Some(meta)) => return Ok(meta.table_id()),
+                Some(Some(id)) => return Ok(*id),
                 Some(None) => {
                     return Err(Error::runtime("recursive userdata metatable registration"));
                 }
@@ -497,12 +496,11 @@ impl LuaInner {
             type_id,
             committed: false,
         };
-        let meta = build()?;
-        let id = meta.table_id();
+        let id = build()?;
         self.userdata_metas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(type_id, Some(meta));
+            .insert(type_id, Some(id));
         registration.committed = true;
         Ok(id)
     }
