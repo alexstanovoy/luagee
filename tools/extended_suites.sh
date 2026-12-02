@@ -193,7 +193,11 @@ run_capi_suite_generic() {
     fi
 
     rm -rf -- "$tmpdir"
-    echo "$banner (sha256=$pin_sha fuel=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+    if [ -n "$full_sha_key" ]; then
+        echo "$banner ($sha_key=$pin_sha $full_sha_key=$pin_full_sha $fuel_key=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+    else
+        echo "$banner ($sha_key=$pin_sha $fuel_key=$pin_fuel udata_gc=$pin_gc compilers=gcc+clang link=so+a)"
+    fi
 }
 
 run_openra() {

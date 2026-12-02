@@ -47,7 +47,7 @@ static LuantiHost *get_host(lua_State *L) {
     lua_rawget(L, LUA_REGISTRYINDEX);
     LuantiHost *h = (LuantiHost *)lua_touserdata(L, -1);
     lua_pop(L, 1);
-    assert(h != NULL);
+    CAPI_CHECK(h != NULL);
     return h;
 }
 
@@ -299,9 +299,9 @@ static lua_State *create_luanti_state(LuantiHost *h, capi_run_mode mode) {
 #ifdef HARNESS_LUAGEE
     /* serialize_spec's fuzzing loop invokes loadstring() > 1,100 times via core.deserialize(). */
     luagee_Limits lim;
-    assert(luagee_get_limits(L, &lim) == 0);
+    CAPI_CHECK(luagee_get_limits(L, &lim) == 0);
     lim.module_count = 8192u;
-    assert(luagee_set_limits(L, &lim) == 0);
+    CAPI_CHECK(luagee_set_limits(L, &lim) == 0);
 #endif
 
     lua_pushlightuserdata(L, &g_host_reg_key);
@@ -416,8 +416,8 @@ static LuantiStats run_luanti_suite(const char *suite_dir, capi_run_mode mode, c
         lua_close(L);
     }
 
-    assert(h.failed == 0);
-    assert(h.udata_created == 25 && h.udata_finalized == 25);
+    CAPI_CHECK(h.passed == 137 && h.sandbox_skipped == 2 && h.failed == 0);
+    CAPI_CHECK(h.udata_created == 25 && h.udata_finalized == 25);
 
     LuantiStats st;
     capi_transcript_finish(&tr, st.sha);

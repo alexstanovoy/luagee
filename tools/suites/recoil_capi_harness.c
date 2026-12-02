@@ -40,7 +40,7 @@ static RecoilHost *get_host(lua_State *L) {
     lua_rawget(L, LUA_REGISTRYINDEX);
     RecoilHost *h = (RecoilHost *)lua_touserdata(L, -1);
     lua_pop(L, 1);
-    assert(h != NULL);
+    CAPI_CHECK(h != NULL);
     return h;
 }
 
@@ -165,14 +165,14 @@ static RecoilStats run_recoil_suite(const char *suite_dir, capi_run_mode mode, c
     {
         char path[1024];
         capi_join_path(path, sizeof(path), suite_dir, "cont/base/springcontent/LuaGadgets/callins.lua");
-        assert(luaL_loadfile(L, path) == LUA_OK);
+        CAPI_CHECK(luaL_loadfile(L, path) == LUA_OK);
         lua_newtable(L);                                 /* env */
         lua_getglobal(L, "ipairs"); lua_setfield(L, -2, "ipairs");
         lua_pushvalue(L, -1);                            /* duplicate env for verification */
         lua_insert(L, -3);                               /* stack: env_copy, chunk, env */
-        assert(lua_setfenv(L, -2) == 1);                 /* stack: env_copy, chunk */
+        CAPI_CHECK(lua_setfenv(L, -2) == 1);             /* stack: env_copy, chunk */
         lua_getfenv(L, -1);                              /* stack: env_copy, chunk, got_env */
-        assert(lua_rawequal(L, -1, -3) == 1);
+        CAPI_CHECK(lua_rawequal(L, -1, -3) == 1);
         lua_pop(L, 1);                                   /* stack: env_copy, chunk */
         if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
             fprintf(stderr, "FATAL: callins.lua in lua_setfenv failed: %s\n", lua_tostring(L, -1));
@@ -180,7 +180,7 @@ static RecoilStats run_recoil_suite(const char *suite_dir, capi_run_mode mode, c
         }
         /* Verify CALLIN_LIST stayed strictly isolated in env_copy and did not leak into _G */
         lua_getglobal(L, "CALLIN_LIST");
-        assert(lua_isnil(L, -1));
+        CAPI_CHECK(lua_isnil(L, -1));
         lua_pop(L, 1);
         lua_getfield(L, -1, "CALLIN_LIST"); lua_setglobal(L, "CALLIN_LIST");
         lua_getfield(L, -1, "CALLIN_MAP");  lua_setglobal(L, "CALLIN_MAP");
@@ -293,11 +293,11 @@ static RecoilStats run_recoil_suite(const char *suite_dir, capi_run_mode mode, c
 
     uint64_t fuel = capi_fuel_used(L);
 #ifdef HARNESS_LUAGEE
-    assert(capi_memory_used(L) > 0);
+    CAPI_CHECK(capi_memory_used(L) > 0);
 #endif
     lua_close(L);
 
-    assert(h.udata_created == 40 && h.udata_finalized == 40);
+    CAPI_CHECK(h.udata_created == 40 && h.udata_finalized == 40);
 
     RecoilStats st;
     capi_transcript_finish(&tr, st.sha);

@@ -149,7 +149,7 @@ static World *get_world(lua_State *L) {
     lua_rawget(L, LUA_REGISTRYINDEX);
     World *w = (World *)lua_touserdata(L, -1);
     lua_pop(L, 1);
-    assert(w != NULL);
+    CAPI_CHECK(w != NULL);
     return w;
 }
 
@@ -226,7 +226,7 @@ static int is_mobile_type(const char *t) {
 }
 
 static int world_add_player(World *w, const char *name) {
-    assert(w->num_players < MAX_PLAYERS);
+    CAPI_CHECK(w->num_players < MAX_PLAYERS);
     int id = w->num_players++;
     PlayerData *p = &w->players[id];
     memset(p, 0, sizeof(*p));
@@ -245,7 +245,7 @@ static int world_find_player(World *w, const char *name) {
 }
 
 static int world_add_actor(World *w, const char *type, int owner_id, int cx, int cy, int in_world, int is_named) {
-    assert(w->num_actors < MAX_ACTORS);
+    CAPI_CHECK(w->num_actors < MAX_ACTORS);
     int id = w->num_actors++;
     ActorData *a = &w->actors[id];
     memset(a, 0, sizeof(*a));
@@ -270,7 +270,7 @@ static int world_add_actor(World *w, const char *type, int owner_id, int cx, int
 }
 
 static int world_add_trigger(World *w, TriggerKind kind, int fn_ref) {
-    assert(w->num_triggers < MAX_TRIGGERS);
+    CAPI_CHECK(w->num_triggers < MAX_TRIGGERS);
     int id = w->num_triggers++;
     TriggerEntry *t = &w->triggers[id];
     memset(t, 0, sizeof(*t));
@@ -553,10 +553,9 @@ static int wdist_new(lua_State *L) {
  * ------------------------------------------------------------------------- */
 
 static void actor_enqueue(ActorData *a, ActorAction act) {
-    if (a->q_tail < MAX_ACTIONS) {
-        a->queue[a->q_tail++] = act;
-        a->idle_fired = 0;
-    }
+    CAPI_CHECK(a->q_tail < MAX_ACTIONS);
+    a->queue[a->q_tail++] = act;
+    a->idle_fired = 0;
 }
 
 static int actor_m_has_property(lua_State *L) {
@@ -660,7 +659,7 @@ static int actor_m_load_passenger(lua_State *L) {
     int aid = (int)lua_tointeger(L, lua_upvalueindex(1));
     ActorProxy *p = (ActorProxy *)luaL_checkudata(L, 1, MT_ACTOR);
     ActorData *tr = &w->actors[aid];
-    assert(tr->num_passengers < MAX_PASSENGERS);
+    CAPI_CHECK(tr->num_passengers < MAX_PASSENGERS);
     tr->passengers[tr->num_passengers++] = p->actor_id;
     capi_transcript_logf(w->tr, "t=%d transport=%d load passenger=%d(%s)",
                          w->game_time, aid, p->actor_id, w->actors[p->actor_id].type);
@@ -671,7 +670,7 @@ static int actor_m_unload_passenger(lua_State *L) {
     World *w = get_world(L);
     int aid = (int)lua_tointeger(L, lua_upvalueindex(1));
     ActorData *tr = &w->actors[aid];
-    assert(tr->num_passengers > 0);
+    CAPI_CHECK(tr->num_passengers > 0);
     int pid = tr->passengers[--tr->num_passengers];
     capi_transcript_logf(w->tr, "t=%d transport=%d unload passenger=%d(%s)",
                          w->game_time, aid, pid, w->actors[pid].type);
@@ -907,7 +906,7 @@ static int player_m_add_objective(lua_State *L) {
     const char *kind = luaL_optstring(L, 2, "primary");
     int required = lua_isnone(L, 3) ? 1 : lua_toboolean(L, 3);
     PlayerData *p = &w->players[pid];
-    assert(p->num_objs < MAX_OBJS);
+    CAPI_CHECK(p->num_objs < MAX_OBJS);
     int oid = p->num_objs++;
     Objective *o = &p->objs[oid];
     o->id = oid;
@@ -927,7 +926,7 @@ static int player_m_mark_completed(lua_State *L) {
     int pid = (int)lua_tointeger(L, lua_upvalueindex(1));
     int oid = (int)luaL_checkinteger(L, 1);
     PlayerData *p = &w->players[pid];
-    assert(oid >= 0 && oid < p->num_objs);
+    CAPI_CHECK(oid >= 0 && oid < p->num_objs);
     if (!p->objs[oid].completed && !p->objs[oid].failed) {
         p->objs[oid].completed = 1;
         capi_transcript_logf(w->tr, "t=%d obj_completed player=%s id=%d", w->game_time, p->name, oid);
@@ -949,7 +948,7 @@ static int player_m_mark_failed(lua_State *L) {
     int pid = (int)lua_tointeger(L, lua_upvalueindex(1));
     int oid = (int)luaL_checkinteger(L, 1);
     PlayerData *p = &w->players[pid];
-    assert(oid >= 0 && oid < p->num_objs);
+    CAPI_CHECK(oid >= 0 && oid < p->num_objs);
     if (!p->objs[oid].completed && !p->objs[oid].failed) {
         p->objs[oid].failed = 1;
         capi_transcript_logf(w->tr, "t=%d obj_failed player=%s id=%d", w->game_time, p->name, oid);
@@ -971,7 +970,7 @@ static int player_m_is_obj_completed(lua_State *L) {
     int pid = (int)lua_tointeger(L, lua_upvalueindex(1));
     int oid = (int)luaL_checkinteger(L, 1);
     PlayerData *p = &w->players[pid];
-    assert(oid >= 0 && oid < p->num_objs);
+    CAPI_CHECK(oid >= 0 && oid < p->num_objs);
     lua_pushboolean(L, p->objs[oid].completed);
     return 1;
 }
@@ -981,7 +980,7 @@ static int player_m_get_obj_desc(lua_State *L) {
     int pid = (int)lua_tointeger(L, lua_upvalueindex(1));
     int oid = (int)luaL_checkinteger(L, 1);
     PlayerData *p = &w->players[pid];
-    assert(oid >= 0 && oid < p->num_objs);
+    CAPI_CHECK(oid >= 0 && oid < p->num_objs);
     lua_pushstring(L, p->objs[oid].desc);
     return 1;
 }
@@ -1318,7 +1317,7 @@ static int reinforcements_reinforce(lua_State *L) {
     int has_action = lua_isfunction(L, 5);
 
     int path_len = (int)lua_objlen(L, 3);
-    assert(path_len >= 1);
+    CAPI_CHECK(path_len >= 1);
     lua_rawgeti(L, 3, 1);
     CPos *start = (CPos *)luaL_checkudata(L, -1, MT_CPOS);
     int sx = start->x, sy = start->y;
@@ -1854,18 +1853,18 @@ static MissionStats run_mission(
     capi_run_mode mode,
     capi_transcript *tr
 ) {
-    World w;
-    memset(&w, 0, sizeof(w));
-    w.tr = tr;
-    w.rng = 0x4f50454e52410001ULL;
-    w.gc_stress = (mode == CAPI_MODE_GC_STRESS);
+    World *w = (World *)calloc(1, sizeof(World));
+    CAPI_CHECK(w != NULL);
+    w->tr = tr;
+    w->rng = 0x4f50454e52410001ULL;
+    w->gc_stress = (mode == CAPI_MODE_GC_STRESS);
 
     capi_transcript_logf(tr, "=== MISSION %s ===", mission_name);
 
     lua_State *L = capi_create_state(mode, 0x4f50454e5241ULL, 1ULL << 30, 1ULL << 32, 32u * 1024u * 1024u, 1);
-    register_openra_api(L, &w);
+    register_openra_api(L, w);
 
-    int neutral = world_add_player(&w, "Neutral");
+    int neutral = world_add_player(w, "Neutral");
     int gdi = -1, nod = -1, ussr = -1, france = -1, germany = -1, villagers = -1;
 
     /* Mission-specific map actors & waypoints */
@@ -1877,87 +1876,87 @@ static MissionStats run_mission(
     int airfields[3] = {-1, -1, -1};
 
     if (strcmp(mission_name, "gdi01") == 0) {
-        gdi = world_add_player(&w, "GDI");
-        nod = world_add_player(&w, "Nod");
-        add_named_actor(L, &w, "lstStart", "waypoint", neutral, 20, 45);
-        add_named_actor(L, &w, "lstEnd", "waypoint", neutral, 20, 38);
-        add_named_actor(L, &w, "reinforcementsTarget", "waypoint", neutral, 22, 34);
-        add_named_actor(L, &w, "mcvTarget", "waypoint", neutral, 24, 34);
-        add_named_actor(L, &w, "nod0", "waypoint", neutral, 30, 10);
-        add_named_actor(L, &w, "nod1", "waypoint", neutral, 28, 16);
-        add_named_actor(L, &w, "nod2", "waypoint", neutral, 26, 22);
-        add_named_actor(L, &w, "nod3", "waypoint", neutral, 24, 28);
-        world_add_actor(&w, "e1", nod, 30, 12, 1, 0);
+        gdi = world_add_player(w, "GDI");
+        nod = world_add_player(w, "Nod");
+        add_named_actor(L, w, "lstStart", "waypoint", neutral, 20, 45);
+        add_named_actor(L, w, "lstEnd", "waypoint", neutral, 20, 38);
+        add_named_actor(L, w, "reinforcementsTarget", "waypoint", neutral, 22, 34);
+        add_named_actor(L, w, "mcvTarget", "waypoint", neutral, 24, 34);
+        add_named_actor(L, w, "nod0", "waypoint", neutral, 30, 10);
+        add_named_actor(L, w, "nod1", "waypoint", neutral, 28, 16);
+        add_named_actor(L, w, "nod2", "waypoint", neutral, 26, 22);
+        add_named_actor(L, w, "nod3", "waypoint", neutral, 24, 28);
+        world_add_actor(w, "e1", nod, 30, 12, 1, 0);
     } else if (strcmp(mission_name, "gdi02") == 0) {
-        gdi = world_add_player(&w, "GDI");
-        nod = world_add_player(&w, "Nod");
-        add_named_actor(L, &w, "lstStart", "waypoint", neutral, 10, 40);
-        add_named_actor(L, &w, "lstEnd", "waypoint", neutral, 10, 34);
-        add_named_actor(L, &w, "NodAttackWaypoint", "waypoint", neutral, 16, 28);
-        rush[0] = add_named_actor(L, &w, "RushBuggy", "bggy", nod, 14, 30);
-        rush[1] = add_named_actor(L, &w, "RushRifle1", "e1", nod, 15, 30);
-        rush[2] = add_named_actor(L, &w, "RushRifle2", "e1", nod, 16, 30);
-        rush[3] = add_named_actor(L, &w, "RushRifle3", "e1", nod, 17, 30);
-        nod_refinery = add_named_actor(L, &w, "NodRefinery", "proc", nod, 28, 12);
-        world_add_actor(&w, "e1", gdi, 12, 33, 1, 0);
+        gdi = world_add_player(w, "GDI");
+        nod = world_add_player(w, "Nod");
+        add_named_actor(L, w, "lstStart", "waypoint", neutral, 10, 40);
+        add_named_actor(L, w, "lstEnd", "waypoint", neutral, 10, 34);
+        add_named_actor(L, w, "NodAttackWaypoint", "waypoint", neutral, 16, 28);
+        rush[0] = add_named_actor(L, w, "RushBuggy", "bggy", nod, 14, 30);
+        rush[1] = add_named_actor(L, w, "RushRifle1", "e1", nod, 15, 30);
+        rush[2] = add_named_actor(L, w, "RushRifle2", "e1", nod, 16, 30);
+        rush[3] = add_named_actor(L, w, "RushRifle3", "e1", nod, 17, 30);
+        nod_refinery = add_named_actor(L, w, "NodRefinery", "proc", nod, 28, 12);
+        world_add_actor(w, "e1", gdi, 12, 33, 1, 0);
         for (int i = 0; i < 8; ++i) {
-            world_add_actor(&w, "e1", nod, 26 + (i % 3), 14 + (i / 3), 1, 0);
+            world_add_actor(w, "e1", nod, 26 + (i % 3), 14 + (i / 3), 1, 0);
         }
     } else if (strcmp(mission_name, "gdi03") == 0) {
-        gdi = world_add_player(&w, "GDI");
-        nod = world_add_player(&w, "Nod");
-        add_named_actor(L, &w, "VehicleStart", "waypoint", neutral, 5, 40);
-        add_named_actor(L, &w, "VehicleStop", "waypoint", neutral, 10, 36);
-        add_named_actor(L, &w, "InfantryStart", "waypoint", neutral, 6, 40);
-        add_named_actor(L, &w, "InfantryStop", "waypoint", neutral, 12, 36);
-        add_named_actor(L, &w, "MCVwaypoint", "waypoint", neutral, 14, 35);
-        add_named_actor(L, &w, "AttackWaypoint", "waypoint", neutral, 15, 34);
-        add_named_actor(L, &w, "AttackRallypoint1", "waypoint", neutral, 20, 26);
-        add_named_actor(L, &w, "AttackRallypoint2", "waypoint", neutral, 18, 30);
-        add_named_actor(L, &w, "NodBarracks", "hand", nod, 28, 14);
-        sams[0] = add_named_actor(L, &w, "Sam1", "sam", nod, 20, 18);
-        sams[1] = add_named_actor(L, &w, "Sam2", "sam", nod, 24, 18);
-        sams[2] = add_named_actor(L, &w, "Sam3", "sam", nod, 28, 18);
-        sams[3] = add_named_actor(L, &w, "Sam4", "sam", nod, 32, 18);
-        add_named_actor(L, &w, "Sam4Guard0", "e1", nod, 31, 19);
-        add_named_actor(L, &w, "Sam4Guard1", "e1", nod, 32, 19);
-        add_named_actor(L, &w, "Sam4Guard2", "e1", nod, 33, 19);
-        add_named_actor(L, &w, "Sam4Guard3", "e1", nod, 31, 20);
-        add_named_actor(L, &w, "Sam4Guard4", "e1", nod, 32, 20);
-        add_named_actor(L, &w, "HiddenBuggy", "bggy", nod, 33, 20);
+        gdi = world_add_player(w, "GDI");
+        nod = world_add_player(w, "Nod");
+        add_named_actor(L, w, "VehicleStart", "waypoint", neutral, 5, 40);
+        add_named_actor(L, w, "VehicleStop", "waypoint", neutral, 10, 36);
+        add_named_actor(L, w, "InfantryStart", "waypoint", neutral, 6, 40);
+        add_named_actor(L, w, "InfantryStop", "waypoint", neutral, 12, 36);
+        add_named_actor(L, w, "MCVwaypoint", "waypoint", neutral, 14, 35);
+        add_named_actor(L, w, "AttackWaypoint", "waypoint", neutral, 15, 34);
+        add_named_actor(L, w, "AttackRallypoint1", "waypoint", neutral, 20, 26);
+        add_named_actor(L, w, "AttackRallypoint2", "waypoint", neutral, 18, 30);
+        add_named_actor(L, w, "NodBarracks", "hand", nod, 28, 14);
+        sams[0] = add_named_actor(L, w, "Sam1", "sam", nod, 20, 18);
+        sams[1] = add_named_actor(L, w, "Sam2", "sam", nod, 24, 18);
+        sams[2] = add_named_actor(L, w, "Sam3", "sam", nod, 28, 18);
+        sams[3] = add_named_actor(L, w, "Sam4", "sam", nod, 32, 18);
+        add_named_actor(L, w, "Sam4Guard0", "e1", nod, 31, 19);
+        add_named_actor(L, w, "Sam4Guard1", "e1", nod, 32, 19);
+        add_named_actor(L, w, "Sam4Guard2", "e1", nod, 33, 19);
+        add_named_actor(L, w, "Sam4Guard3", "e1", nod, 31, 20);
+        add_named_actor(L, w, "Sam4Guard4", "e1", nod, 32, 20);
+        add_named_actor(L, w, "HiddenBuggy", "bggy", nod, 33, 20);
     } else if (strcmp(mission_name, "nod01") == 0) {
-        nod = world_add_player(&w, "Nod");
-        gdi = world_add_player(&w, "GDI");
-        villagers = world_add_player(&w, "Villagers");
-        add_named_actor(L, &w, "StartSpawnPointLeft", "waypoint", neutral, 8, 42);
-        add_named_actor(L, &w, "StartSpawnPointRight", "waypoint", neutral, 14, 42);
-        add_named_actor(L, &w, "StartRallyPoint", "waypoint", neutral, 11, 36);
-        add_named_actor(L, &w, "VillageSpawnPoint", "waypoint", neutral, 24, 30);
-        add_named_actor(L, &w, "VillageRallyPoint", "waypoint", neutral, 24, 24);
-        nikoomba = add_named_actor(L, &w, "Nikoomba", "chan", gdi, 26, 16);
-        world_add_actor(&w, "e1", gdi, 20, 24, 1, 0);
-        world_add_actor(&w, "v01", villagers, 24, 20, 1, 0);
+        nod = world_add_player(w, "Nod");
+        gdi = world_add_player(w, "GDI");
+        villagers = world_add_player(w, "Villagers");
+        add_named_actor(L, w, "StartSpawnPointLeft", "waypoint", neutral, 8, 42);
+        add_named_actor(L, w, "StartSpawnPointRight", "waypoint", neutral, 14, 42);
+        add_named_actor(L, w, "StartRallyPoint", "waypoint", neutral, 11, 36);
+        add_named_actor(L, w, "VillageSpawnPoint", "waypoint", neutral, 24, 30);
+        add_named_actor(L, w, "VillageRallyPoint", "waypoint", neutral, 24, 24);
+        nikoomba = add_named_actor(L, w, "Nikoomba", "chan", gdi, 26, 16);
+        world_add_actor(w, "e1", gdi, 20, 24, 1, 0);
+        world_add_actor(w, "v01", villagers, 24, 20, 1, 0);
     } else if (strcmp(mission_name, "soviet01") == 0) {
-        ussr = world_add_player(&w, "USSR");
-        france = world_add_player(&w, "France");
-        germany = world_add_player(&w, "Germany");
-        add_named_actor(L, &w, "YakEntry", "waypoint", neutral, 2, 10);
-        airfields[0] = add_named_actor(L, &w, "Airfield1", "afld", ussr, 30, 30);
-        airfields[1] = add_named_actor(L, &w, "Airfield2", "afld", ussr, 33, 30);
-        airfields[2] = add_named_actor(L, &w, "Airfield3", "afld", ussr, 36, 30);
-        start_jeep = add_named_actor(L, &w, "StartJeep", "jeep", france, 14, 18);
-        add_named_actor(L, &w, "StartJeepMovePoint", "waypoint", neutral, 18, 18);
-        add_named_actor(L, &w, "BridgeWaypoint", "waypoint", neutral, 14, 14);
-        add_named_actor(L, &w, "BridgeBarrel", "v19", france, 18, 19);
-        world_add_actor(&w, "bridge1", france, 20, 20, 1, 0);
-        church = add_named_actor(L, &w, "Church", "v01", germany, 22, 16);
-        para_hut = add_named_actor(L, &w, "ParaHut", "v01", france, 24, 16);
-        hay_house = add_named_actor(L, &w, "HayHouse", "v01", france, 20, 16);
-        add_named_actor(L, &w, "CivSpawn", "waypoint", neutral, 20, 17);
-        pill1 = add_named_actor(L, &w, "PillboxBarrel1", "v19", germany, 26, 18);
-        add_named_actor(L, &w, "Pillbox1", "pbox", germany, 26, 19);
-        pill2 = add_named_actor(L, &w, "PillboxBarrel2", "v19", germany, 28, 18);
-        add_named_actor(L, &w, "Pillbox2", "pbox", germany, 28, 19);
+        ussr = world_add_player(w, "USSR");
+        france = world_add_player(w, "France");
+        germany = world_add_player(w, "Germany");
+        add_named_actor(L, w, "YakEntry", "waypoint", neutral, 2, 10);
+        airfields[0] = add_named_actor(L, w, "Airfield1", "afld", ussr, 30, 30);
+        airfields[1] = add_named_actor(L, w, "Airfield2", "afld", ussr, 33, 30);
+        airfields[2] = add_named_actor(L, w, "Airfield3", "afld", ussr, 36, 30);
+        start_jeep = add_named_actor(L, w, "StartJeep", "jeep", france, 14, 18);
+        add_named_actor(L, w, "StartJeepMovePoint", "waypoint", neutral, 18, 18);
+        add_named_actor(L, w, "BridgeWaypoint", "waypoint", neutral, 14, 14);
+        add_named_actor(L, w, "BridgeBarrel", "v19", france, 18, 19);
+        world_add_actor(w, "bridge1", france, 20, 20, 1, 0);
+        church = add_named_actor(L, w, "Church", "v01", germany, 22, 16);
+        para_hut = add_named_actor(L, w, "ParaHut", "v01", france, 24, 16);
+        hay_house = add_named_actor(L, w, "HayHouse", "v01", france, 20, 16);
+        add_named_actor(L, w, "CivSpawn", "waypoint", neutral, 20, 17);
+        pill1 = add_named_actor(L, w, "PillboxBarrel1", "v19", germany, 26, 18);
+        add_named_actor(L, w, "Pillbox1", "pbox", germany, 26, 19);
+        pill2 = add_named_actor(L, w, "PillboxBarrel2", "v19", germany, 28, 18);
+        add_named_actor(L, w, "Pillbox2", "pbox", germany, 28, 19);
     }
 
     char path[1024];
@@ -1969,7 +1968,7 @@ static MissionStats run_mission(
     capi_load_and_run_file(L, path);
 
     lua_getglobal(L, "WorldLoaded");
-    assert(lua_isfunction(L, -1));
+    CAPI_CHECK(lua_isfunction(L, -1));
     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
         fprintf(stderr, "FATAL: WorldLoaded() failed for %s: %s\n", mission_name, lua_tostring(L, -1));
         exit(1);
@@ -1977,48 +1976,48 @@ static MissionStats run_mission(
 
     /* Simulate 1800 ticks (72 in-game seconds) with deterministic mission events */
     for (int t = 1; t <= 1800; ++t) {
-        step_world_tick(L, &w);
+        step_world_tick(L, w);
 
         if (strcmp(mission_name, "gdi01") == 0) {
             if (t == 400) {
-                world_add_actor(&w, "fact", gdi, 24, 34, 1, 0);
-                world_add_actor(&w, "nuke", gdi, 26, 34, 1, 0);
-                world_add_actor(&w, "pyle", gdi, 28, 34, 1, 0);
+                world_add_actor(w, "fact", gdi, 24, 34, 1, 0);
+                world_add_actor(w, "nuke", gdi, 26, 34, 1, 0);
+                world_add_actor(w, "pyle", gdi, 28, 34, 1, 0);
             }
             if (t == 1650) {
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if (w.actors[i].owner_id == nod && !w.actors[i].is_dead) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if (w->actors[i].owner_id == nod && !w->actors[i].is_dead) {
+                        kill_actor(L, w, i);
                     }
                 }
             }
         } else if (strcmp(mission_name, "gdi02") == 0) {
             if (t == 100) {
-                for (int k = 0; k < 4; ++k) kill_actor(L, &w, rush[k]);
+                for (int k = 0; k < 4; ++k) kill_actor(L, w, rush[k]);
             }
             if (t == 600) {
-                capture_actor(L, &w, nod_refinery, gdi);
+                capture_actor(L, w, nod_refinery, gdi);
             }
             if (t == 900) {
                 /* Kill current attacker wave to trigger recursive NodAttack */
                 int killed = 0;
-                for (int i = 0; i < w.num_actors && killed < 4; ++i) {
-                    if (w.actors[i].owner_id == nod && !w.actors[i].is_dead && w.actors[i].can_hunt) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors && killed < 4; ++i) {
+                    if (w->actors[i].owner_id == nod && !w->actors[i].is_dead && w->actors[i].can_hunt) {
+                        kill_actor(L, w, i);
                         killed++;
                     }
                 }
             }
             if (t == 1600) {
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if (w.actors[i].owner_id == nod && !w.actors[i].is_dead) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if (w->actors[i].owner_id == nod && !w->actors[i].is_dead) {
+                        kill_actor(L, w, i);
                     }
                 }
             }
         } else if (strcmp(mission_name, "gdi03") == 0) {
             if (t == 250) {
-                damage_actor(L, &w, sams[3], 0, 350);
+                damage_actor(L, w, sams[3], 0, 350);
             }
             if (t == 500) {
                 /* Also exercise GetAirstrikeTarget from cnc/scripts/campaign.lua! */
@@ -2028,36 +2027,36 @@ static MissionStats run_mission(
                     fprintf(stderr, "FATAL: GetAirstrikeTarget failed: %s\n", lua_tostring(L, -1));
                     exit(1);
                 }
-                capi_transcript_logf(tr, "t=%d airstrike_target_is_udata=%d", w.game_time, lua_isuserdata(L, -1));
+                capi_transcript_logf(tr, "t=%d airstrike_target_is_udata=%d", w->game_time, lua_isuserdata(L, -1));
                 lua_pop(L, 1);
             }
             if (t == 700) {
-                for (int k = 0; k < 4; ++k) kill_actor(L, &w, sams[k]);
+                for (int k = 0; k < 4; ++k) kill_actor(L, w, sams[k]);
             }
             if (t == 1600) {
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if (w.actors[i].owner_id == nod && !w.actors[i].is_dead) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if (w->actors[i].owner_id == nod && !w->actors[i].is_dead) {
+                        kill_actor(L, w, i);
                     }
                 }
             }
         } else if (strcmp(mission_name, "nod01") == 0) {
             if (t == 500) {
-                kill_actor(L, &w, nikoomba);
+                kill_actor(L, w, nikoomba);
             }
             if (t == 1600) {
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if ((w.actors[i].owner_id == gdi || w.actors[i].owner_id == villagers) &&
-                        !w.actors[i].is_dead) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if ((w->actors[i].owner_id == gdi || w->actors[i].owner_id == villagers) &&
+                        !w->actors[i].is_dead) {
+                        kill_actor(L, w, i);
                     }
                 }
             }
         } else if (strcmp(mission_name, "soviet01") == 0) {
             if (t == 120) {
                 /* Exercise InitializeAttackAircraft from ra/scripts/campaign.lua! */
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if (strcmp(w.actors[i].type, "yak") == 0 && !w.actors[i].is_dead) {
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if (strcmp(w->actors[i].type, "yak") == 0 && !w->actors[i].is_dead) {
                         lua_getglobal(L, "InitializeAttackAircraft");
                         push_actor(L, i);
                         push_player(L, france);
@@ -2065,22 +2064,22 @@ static MissionStats run_mission(
                             fprintf(stderr, "FATAL: InitializeAttackAircraft failed: %s\n", lua_tostring(L, -1));
                             exit(1);
                         }
-                        w.actors[i].idle_fired = 0;
+                        w->actors[i].idle_fired = 0;
                         break;
                     }
                 }
             }
-            if (t == 200) damage_actor(L, &w, hay_house, 0, 120);
-            if (t == 300) kill_actor(L, &w, start_jeep);
-            if (t == 400) kill_actor(L, &w, pill1);
-            if (t == 450) kill_actor(L, &w, pill2);
-            if (t == 550) kill_actor(L, &w, church);
-            if (t == 650) kill_actor(L, &w, para_hut);
+            if (t == 200) damage_actor(L, w, hay_house, 0, 120);
+            if (t == 300) kill_actor(L, w, start_jeep);
+            if (t == 400) kill_actor(L, w, pill1);
+            if (t == 450) kill_actor(L, w, pill2);
+            if (t == 550) kill_actor(L, w, church);
+            if (t == 650) kill_actor(L, w, para_hut);
             if (t == 1600) {
-                for (int i = 0; i < w.num_actors; ++i) {
-                    if ((w.actors[i].owner_id == france || w.actors[i].owner_id == germany) &&
-                        !w.actors[i].is_dead) {
-                        kill_actor(L, &w, i);
+                for (int i = 0; i < w->num_actors; ++i) {
+                    if ((w->actors[i].owner_id == france || w->actors[i].owner_id == germany) &&
+                        !w->actors[i].is_dead) {
+                        kill_actor(L, w, i);
                     }
                 }
             }
@@ -2088,24 +2087,25 @@ static MissionStats run_mission(
         }
     }
 
-    capi_transcript_logf(tr, "mission=%s actors=%d triggers=%d", mission_name, w.num_actors, w.num_triggers);
-    for (int i = 0; i < w.num_players; ++i) {
-        PlayerData *p = &w.players[i];
+    capi_transcript_logf(tr, "mission=%s actors=%d triggers=%d", mission_name, w->num_actors, w->num_triggers);
+    for (int i = 0; i < w->num_players; ++i) {
+        PlayerData *p = &w->players[i];
         capi_transcript_logf(tr, "player=%s won=%d lost=%d objs=%d", p->name, p->won, p->lost, p->num_objs);
     }
 
     uint64_t fuel = capi_fuel_used(L);
-    cleanup_world_refs(L, &w);
+    cleanup_world_refs(L, w);
     lua_gc(L, LUA_GCCOLLECT, 0);
     lua_close(L);
 
-    assert(w.udata_created > 0);
-    assert(w.udata_created == w.udata_finalized);
+    CAPI_CHECK(w->udata_created > 0);
+    CAPI_CHECK(w->udata_created == w->udata_finalized);
 
     MissionStats st;
     st.fuel = fuel;
-    st.udata_created = w.udata_created;
-    st.udata_finalized = w.udata_finalized;
+    st.udata_created = w->udata_created;
+    st.udata_finalized = w->udata_finalized;
+    free(w);
     return st;
 }
 

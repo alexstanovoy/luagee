@@ -10,13 +10,21 @@
 #ifndef LUAGEE_CAPI_COMMON_H
 #define LUAGEE_CAPI_COMMON_H
 
-#include <assert.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define CAPI_CHECK(cond)                                                               \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            fprintf(stderr, "FATAL: check failed at %s:%d: %s\n",                      \
+                    __FILE__, __LINE__, #cond);                                        \
+            exit(1);                                                                   \
+        }                                                                              \
+    } while (0)
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -186,12 +194,12 @@ static void capi_sha256_selftest(void) {
 
     capi_sha256_init(&c);
     capi_sha256_hex(&c, hex);
-    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    CAPI_CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
 
     capi_sha256_init(&c);
     capi_sha256_update(&c, "abc", 3);
     capi_sha256_hex(&c, hex);
-    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    CAPI_CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
 }
 
 /* -------------------------------------------------------------------------
@@ -307,8 +315,8 @@ static lua_State *capi_create_state(
         exit(2);
     }
     /* Exercise live luagee_set_limits / luagee_set_keys round-trip. */
-    assert(luagee_set_limits(L, &lim) == 0);
-    assert(luagee_set_keys(L, &keys) == 0);
+    CAPI_CHECK(luagee_set_limits(L, &lim) == 0);
+    CAPI_CHECK(luagee_set_keys(L, &keys) == 0);
     if (open_all_libs) {
         luaL_openlibs(L);
     }
@@ -328,9 +336,11 @@ static lua_State *capi_create_state(
     }
 #ifdef HARNESS_REF_LUAJIT
     /* Enforce interpreter mode (-joff) for deterministic reference comparison. */
-    if (luaL_dostring(L, "if jit and jit.off then jit.off() end") != LUA_OK) {
-        fprintf(stderr, "FATAL: jit.off() failed: %s\n", lua_tostring(L, -1));
-        exit(2);
+    if (open_all_libs) {
+        if (luaL_dostring(L, "assert(jit and jit.off); jit.off()") != LUA_OK) {
+            fprintf(stderr, "FATAL: jit.off() failed: %s\n", lua_tostring(L, -1));
+            exit(2);
+        }
     }
 #endif
 #endif

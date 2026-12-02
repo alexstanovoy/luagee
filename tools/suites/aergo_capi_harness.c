@@ -81,7 +81,6 @@ typedef struct AergoVm {
     uint64_t udata_created;
     uint64_t udata_finalized;
     int gc_stress;
-    int use_tx_pcall;
 } AergoVm;
 
 typedef struct StateValueUd {
@@ -116,7 +115,7 @@ static AergoVm *get_vm(lua_State *L) {
     lua_rawget(L, LUA_REGISTRYINDEX);
     AergoVm *vm = (AergoVm *)lua_touserdata(L, -1);
     lua_pop(L, 1);
-    assert(vm != NULL);
+    CAPI_CHECK(vm != NULL);
     return vm;
 }
 
@@ -166,7 +165,7 @@ static void kv_store_lua_val(lua_State *L, AergoVm *vm, const char *key, int vid
     }
     int idx = kv_find(vm, key);
     if (idx < 0) {
-        assert(vm->num_kv < MAX_KV);
+        CAPI_CHECK(vm->num_kv < MAX_KV);
         idx = vm->num_kv++;
     }
     KvEntry *e = &vm->kv[idx];
@@ -335,8 +334,8 @@ static void state_map_format_key(lua_State *L, StateMapUd *m, int kidx, char out
             luaL_error(L, "%s expected, got %s", lua_typename(L, expected), lua_typename(L, kt));
         }
     } else {
+        CAPI_CHECK(vm->num_kv < MAX_KV);
         int idx = vm->num_kv++;
-        assert(idx < MAX_KV);
         KvEntry *e = &vm->kv[idx];
         memset(e, 0, sizeof(*e));
         snprintf(e->key, sizeof(e->key), "%s", meta_k);
@@ -440,7 +439,7 @@ static void state_array_set_len(AergoVm *vm, StateArrayUd *a, int new_len) {
     snprintf(lk, sizeof(lk), "_sv_meta-len_%s", a->id);
     int idx = kv_find(vm, lk);
     if (idx < 0) {
-        assert(vm->num_kv < MAX_KV);
+        CAPI_CHECK(vm->num_kv < MAX_KV);
         idx = vm->num_kv++;
     }
     KvEntry *e = &vm->kv[idx];
@@ -639,7 +638,7 @@ static int sys_print(lua_State *L) {
 
 static int contract_event(lua_State *L) {
     AergoVm *vm = get_vm(L);
-    assert(vm->num_events < MAX_EVENTS);
+    CAPI_CHECK(vm->num_events < MAX_EVENTS);
     char buf[256];
     int pos = 0;
     int n = lua_gettop(L);
@@ -663,7 +662,7 @@ static int contract_send(lua_State *L) {
     const char *to = luaL_checkstring(L, 1);
     const char *amt = luaL_checkstring(L, 2);
     vm->balance_sent += 1;
-    assert(vm->num_events < MAX_EVENTS);
+    CAPI_CHECK(vm->num_events < MAX_EVENTS);
     snprintf(vm->events[vm->num_events++].line, sizeof(vm->events[0].line), "send:%s:%s", to, amt);
     return 0;
 }
@@ -690,7 +689,7 @@ static int aergo_tx_pcall(lua_State *L) {
     if (argc < 1) {
         return luaL_error(L, "pcall: not enough arguments");
     }
-    assert(vm->snap_depth < MAX_SNAPS);
+    CAPI_CHECK(vm->snap_depth < MAX_SNAPS);
     Snapshot *s = &vm->snaps[vm->snap_depth++];
     memcpy(s->kv, vm->kv, sizeof(KvEntry) * (size_t)vm->num_kv);
     s->num_kv = vm->num_kv;
@@ -834,7 +833,7 @@ static lua_State *open_aergo_state(capi_run_mode mode, AergoVm *vm, uint64_t fue
 #ifdef HARNESS_REF_LUAJIT
     lua_pushcfunction(L, luaopen_bit);    lua_call(L, 0, 0);
     lua_pushcfunction(L, luaopen_jit);    lua_call(L, 0, 0);
-    assert(luaL_dostring(L, "if jit and jit.off then jit.off() end") == LUA_OK);
+    CAPI_CHECK(luaL_dostring(L, "assert(jit and jit.off); jit.off()") == LUA_OK);
 #endif
 #endif
 
@@ -986,7 +985,7 @@ typedef struct AergoStats {
 
 static AergoVm *aergo_vm_new(capi_transcript *tr, capi_run_mode mode) {
     AergoVm *vm = (AergoVm *)calloc(1, sizeof(AergoVm));
-    assert(vm != NULL);
+    CAPI_CHECK(vm != NULL);
     vm->tr = tr;
     vm->gc_stress = (mode == CAPI_MODE_GC_STRESS);
     return vm;
@@ -1012,7 +1011,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         lua_pop(L, 1);
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1035,7 +1034,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "contract_system");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1050,7 +1049,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "event");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1072,7 +1071,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "kvstore");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1095,7 +1094,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "all_types");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1120,7 +1119,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "type_array");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1139,7 +1138,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "type_dynamicarray");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1165,7 +1164,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "type_multiarray_1");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1184,7 +1183,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "type_mapkey");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1205,7 +1204,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         kv_hash_state_root(vm, "type_statevarfieldupdate");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1223,11 +1222,11 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         call_fn_ok(L, vm, "map", 1, 1);
         log_stack_val(&tr, L, -1, "nested.map"); lua_pop(L, 1);
         /* Only the middle pcall3 succeeds; both pcall2 calls assert(false) and roll back their sends! */
-        assert(vm->balance_sent == 1);
+        CAPI_CHECK(vm->balance_sent == 1);
         kv_hash_state_root(vm, "feature_pcall_nested");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1242,7 +1241,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         capi_transcript_logf(&tr, "disabled_functions=ok");
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1257,7 +1256,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         lua_getglobal(L, "T"); log_stack_val(&tr, L, -1, "gas_op.T"); lua_pop(L, 1);
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1272,7 +1271,7 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         lua_getglobal(L, "s2"); log_stack_val(&tr, L, -1, "gas_bf_v4.s2"); lua_pop(L, 1);
         st.common_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1296,12 +1295,12 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
         lua_pop(L, 2);
         lua_getglobal(L, "query3");
         int rc = lua_pcall(L, 0, 1, 0);
-        assert(rc == LUA_ERRRUN);
+        CAPI_CHECK(rc == LUA_ERRRUN);
         capi_transcript_logf(&tr, "utf.q3_err=%d", rc);
         lua_pop(L, 1);
         st.full_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == 3 && vm->udata_finalized == 3);
+        CAPI_CHECK(vm->udata_created == 3 && vm->udata_finalized == 3);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
@@ -1316,24 +1315,26 @@ static AergoStats run_aergo_suite(const char *suite_dir, capi_run_mode mode, con
 
         lua_getglobal(L, "infiniteLoop");
         int rc1 = lua_pcall(L, 0, 1, 0);
-        assert(rc1 == LUA_ERRRUN && strstr(lua_tostring(L, -1), "fuel") != NULL);
+        const char *err1 = lua_tostring(L, -1);
+        CAPI_CHECK(rc1 == LUA_ERRRUN && err1 != NULL && strstr(err1, "fuel") != NULL);
         lua_pop(L, 1);
 
         lua_getglobal(L, "infiniteCall");
         int rc2 = lua_pcall(L, 0, 1, 0);
-        assert(rc2 == LUA_ERRRUN);
+        CAPI_CHECK(rc2 == LUA_ERRRUN);
         lua_pop(L, 1);
 
         lua_getglobal(L, "catch");
         int rc3 = lua_pcall(L, 0, 2, 0);
         /* Fuel exhaustion is uncatchable by Lua pcall! */
-        assert(rc3 == LUA_ERRRUN && strstr(lua_tostring(L, -1), "fuel") != NULL);
+        const char *err3 = lua_tostring(L, -1);
+        CAPI_CHECK(rc3 == LUA_ERRRUN && err3 != NULL && strstr(err3, "fuel") != NULL);
         lua_pop(L, 1);
 
         capi_transcript_logf(&tr, "infiniteloop rc1=%d rc2=%d rc3=%d", rc1, rc2, rc3);
         st.full_fuel += capi_fuel_used(L);
         lua_close(L);
-        assert(vm->udata_created == vm->udata_finalized);
+        CAPI_CHECK(vm->udata_created == vm->udata_finalized);
         st.udata_gc += vm->udata_finalized;
         st.contracts += 1;
     }
