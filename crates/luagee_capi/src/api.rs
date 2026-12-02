@@ -1965,10 +1965,7 @@ pub unsafe extern "C-unwind" fn lua_next(L: *mut lua_State, idx: c_int) -> c_int
     let _ = shared.pop_value(tid);
     match next_res {
         Ok(Some((k, v))) => {
-            if let Err(err) = shared.push_value(tid, k) {
-                raise_vm_error(L, err);
-            }
-            if let Err(err) = shared.push_value(tid, v) {
+            if let Err(err) = shared.push_two_values(tid, k, v) {
                 raise_vm_error(L, err);
             }
             1

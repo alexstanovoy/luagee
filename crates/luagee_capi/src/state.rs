@@ -26,30 +26,44 @@ pub(crate) const MAX_C_CALL_DEPTH: u32 = 200;
 /// Maximum upvalues per C closure (matching Lua 5.1's `u8` upvalue count limit).
 pub(crate) const MAX_C_UPVALUES: c_int = 255;
 
+struct LimitString {
+    value: Value,
+    sid: Option<StrId>,
+    cstr: OwnedCStr,
+}
+
 /// Pre-interned, permanently rooted error strings so limit exhaustion and error-handler failures
 /// inside callbacks always report the true error without allocating or spending fuel.
 pub(crate) struct LimitStrings {
-    pub(crate) memory: Value,
-    pub(crate) fuel_per_call: Value,
-    pub(crate) fuel_per_tick: Value,
-    pub(crate) module_size: Value,
-    pub(crate) scripts_size: Value,
-    pub(crate) module_count: Value,
-    pub(crate) fallback: Value,
-    pub(crate) err_in_err: Value,
+    memory: LimitString,
+    fuel_per_call: LimitString,
+    fuel_per_tick: LimitString,
+    module_size: LimitString,
+    scripts_size: LimitString,
+    module_count: LimitString,
+    fallback: LimitString,
+    err_in_err: LimitString,
 }
 
 impl LimitStrings {
     fn intern_all(vm: &mut Vm) -> Result<Self, LuaError> {
-        let intern = |vm: &mut Vm, full: &[u8], short: &[u8]| -> Result<Value, LuaError> {
+        let intern = |vm: &mut Vm, full: &[u8], short: &[u8]| -> Result<LimitString, LuaError> {
             let bytes = if full.len() <= vm.limits().string_length {
                 full
             } else {
                 short
             };
-            let v = vm.new_string(bytes)?;
-            let _ = vm.alloc_root(v)?;
-            Ok(v)
+            let value = vm.new_string(bytes)?;
+            let _ = vm.alloc_root(value)?;
+            let sid = match value {
+                Value::String(id) => Some(id),
+                _ => None,
+            };
+            Ok(LimitString {
+                value,
+                sid,
+                cstr: OwnedCStr::from_bytes(bytes),
+            })
         };
         Ok(Self {
             memory: intern(vm, b"not enough memory", b"out of memory")?,
@@ -84,16 +98,45 @@ impl LimitStrings {
     }
 
     #[inline]
+    pub(crate) fn memory(&self) -> Value {
+        self.memory.value
+    }
+
+    #[inline]
+    pub(crate) fn err_in_err(&self) -> Value {
+        self.err_in_err.value
+    }
+
+    #[inline]
     pub(crate) fn for_limit(&self, limit: Limit) -> Value {
         match limit {
-            Limit::Memory => self.memory,
-            Limit::FuelPerCall => self.fuel_per_call,
-            Limit::FuelPerTick => self.fuel_per_tick,
-            Limit::ModuleSize => self.module_size,
-            Limit::ScriptsSize => self.scripts_size,
-            Limit::ModuleCount => self.module_count,
-            _ => self.fallback,
+            Limit::Memory => self.memory.value,
+            Limit::FuelPerCall => self.fuel_per_call.value,
+            Limit::FuelPerTick => self.fuel_per_tick.value,
+            Limit::ModuleSize => self.module_size.value,
+            Limit::ScriptsSize => self.scripts_size.value,
+            Limit::ModuleCount => self.module_count.value,
+            _ => self.fallback.value,
         }
+    }
+
+    #[inline]
+    pub(crate) fn lookup_cstr(&self, sid: StrId) -> Option<(*const c_char, usize)> {
+        for entry in [
+            &self.memory,
+            &self.fuel_per_call,
+            &self.fuel_per_tick,
+            &self.module_size,
+            &self.scripts_size,
+            &self.module_count,
+            &self.fallback,
+            &self.err_in_err,
+        ] {
+            if entry.sid == Some(sid) {
+                return Some((entry.cstr.as_c_ptr(), entry.cstr.byte_len()));
+            }
+        }
+        None
     }
 }
 
@@ -745,16 +788,20 @@ impl SharedState {
         self.cstr_bytes.set(self.cstr_bytes.get().saturating_sub(n));
     }
 
+    /// Total C-API host-side accounted bytes (virtual stack slots + cached C strings).
+    #[inline]
+    pub(crate) fn capi_memory_used(&self) -> usize {
+        self.cstack_slots
+            .get()
+            .saturating_mul(core::mem::size_of::<StackSlot>())
+            .saturating_add(self.cstr_bytes.get())
+    }
+
     /// Remaining C-API host-memory headroom (`ceiling - vm_memory - capi_bytes`).
     pub(crate) fn capi_memory_headroom(&self) -> usize {
         let (vm_mem, cap) = self.with_vm_ref(|vm| (vm.memory(), vm.limits().memory));
         let ceiling = cap.saturating_add(cap / 4);
-        let capi = self
-            .cstack_slots
-            .get()
-            .saturating_mul(core::mem::size_of::<StackSlot>())
-            .saturating_add(self.cstr_bytes.get());
-        ceiling.saturating_sub(vm_mem.saturating_add(capi))
+        ceiling.saturating_sub(vm_mem.saturating_add(self.capi_memory_used()))
     }
 
     /// Checks whether `extra_bytes` of C-API host storage fits within `Limits::memory` ceiling,
@@ -937,7 +984,7 @@ impl SharedState {
                 Err(err) => {
                     let msg = lua
                         .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.limit_strs.memory);
+                        .unwrap_or(self.limit_strs.memory());
                     Ok(luagee::PcallOutcome::Err(msg))
                 }
             }
@@ -976,7 +1023,7 @@ impl SharedState {
                 Err(err) => {
                     let msg = lua
                         .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.limit_strs.memory);
+                        .unwrap_or(self.limit_strs.memory());
                     Ok(luagee::ResumeOutcome::Error(msg))
                 }
             }
@@ -1051,6 +1098,48 @@ impl SharedState {
         Ok(())
     }
 
+    /// Atomically pushes two values onto thread `tid`'s virtual C-stack, rooting BOTH values BEFORE
+    /// any GC-capable memory check so weak-table entries (e.g. from `lua_next`) cannot be collected
+    /// between pushing the key and pushing the value.
+    pub(crate) fn push_two_values(
+        &self,
+        tid: ThreadId,
+        first: Value,
+        second: Value,
+    ) -> Result<(), LuaError> {
+        let cur = self.stacks.borrow().get(&tid).map_or(0, |s| s.slots.len());
+        if cur.checked_add(2).is_none_or(|total| total > LUAI_MAXSTACK) {
+            return Err(LuaError::Limit(Limit::Memory));
+        }
+        let root1 = self.root_value(first)?;
+        let root2 = match self.root_value(second) {
+            Ok(r) => r,
+            Err(err) => {
+                self.unroot_slot(root1);
+                return Err(err);
+            }
+        };
+        let extra_bytes = core::mem::size_of::<StackSlot>().saturating_mul(2);
+        if let Err(err) = self.check_capi_memory(extra_bytes) {
+            self.unroot_slot(root1);
+            self.unroot_slot(root2);
+            return Err(err);
+        }
+        let mut stacks = self.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.slots.push(StackSlot {
+            value: first,
+            root: root1,
+        });
+        stack.slots.push(StackSlot {
+            value: second,
+            root: root2,
+        });
+        drop(stacks);
+        self.add_cstack_slots(2);
+        Ok(())
+    }
+
     /// Pushes a permanently rooted static `Value` without needing any new root allocation, VM allocation,
     /// or fuel, using reserved `EXTRA_STACK` headroom so error reporting never fails on a full stack.
     pub(crate) fn push_rooted_static(&self, tid: ThreadId, val: Value) {
@@ -1073,12 +1162,12 @@ impl SharedState {
 
     /// Pushes `"not enough memory"` without allocating or spending fuel.
     pub(crate) fn push_oom_string(&self, tid: ThreadId) {
-        self.push_rooted_static(tid, self.limit_strs.memory);
+        self.push_rooted_static(tid, self.limit_strs.memory());
     }
 
     /// Pushes `"error in error handling"` without allocating or spending fuel.
     pub(crate) fn push_err_in_err(&self, tid: ThreadId) {
-        self.push_rooted_static(tid, self.limit_strs.err_in_err);
+        self.push_rooted_static(tid, self.limit_strs.err_in_err());
     }
 
     /// Pushes the pre-interned diagnostic string for `limit` onto thread `tid`'s stack
@@ -1399,14 +1488,19 @@ impl SharedState {
             stacks.get(&tid).and_then(|s| s.resolve_slot(idx))
         };
 
-        // Fast path: already a live `Value::String(sid)` cached in `str_cstrs`.
+        // Fast path: pre-interned limit/diagnostic strings (zero allocation, works at 0 headroom)
+        // or already-cached live `Value::String(sid)` in `str_cstrs`.
         if let Value::String(sid) = val {
+            if let Some(res) = self.limit_strs.lookup_cstr(sid) {
+                return Ok(Some(res));
+            }
             if let Some(entry) = self.str_cstrs.borrow().get(&sid) {
                 return Ok(Some((entry.as_c_ptr(), entry.byte_len())));
             }
         }
 
-        // Obtain string `StrId` and bytes (coercing number -> Lua string in-place for stack slots).
+        // Obtain string `StrId` and bytes (coercing number -> Lua string in-place for stack slots
+        // and C closure upvalues, matching Lua 5.1's `lua_tolstring`).
         let (sid, raw_bytes): (Option<StrId>, Vec<u8>) = match val {
             Value::String(sid) => {
                 let Some(bytes) = self.with_vm_ref(|vm| vm.bytes(val).map(<[u8]>::to_vec)) else {
@@ -1418,7 +1512,7 @@ impl SharedState {
                 let formatted = luagee::number::format(n);
                 let bytes = formatted.into_bytes();
                 if let Some(pos) = slot_pos {
-                    let new_str = self.with_vm_host(|vm| vm.new_string(&bytes))?;
+                    let new_str = self.with_vm_alloc(|vm| vm.new_string(&bytes))?;
                     let old_root = {
                         let stacks = self.stacks.borrow();
                         stacks.get(&tid).and_then(|s| s.slots[pos].root)
@@ -1441,8 +1535,30 @@ impl SharedState {
                         return Ok(None);
                     };
                     (Some(sid), bytes)
+                } else if idx < LUA_GLOBALSINDEX {
+                    let up_idx = LUA_GLOBALSINDEX.abs_diff(idx) as usize;
+                    let func = {
+                        let stacks = self.stacks.borrow();
+                        stacks.get(&tid).and_then(|s| s.frames.last()?.func)
+                    };
+                    if let Some(fid) = func {
+                        let new_str = self.with_vm_alloc(|vm| vm.new_string(&bytes))?;
+                        let updated = self.with_vm_host(|vm| {
+                            vm.set_upvalue(Value::Function(fid), up_idx, new_str)
+                        })?;
+                        if updated.is_some() {
+                            let Value::String(sid) = new_str else {
+                                return Ok(None);
+                            };
+                            (Some(sid), bytes)
+                        } else {
+                            (None, bytes)
+                        }
+                    } else {
+                        (None, bytes)
+                    }
                 } else {
-                    // Pseudo-index holding a number: cache bytes for the duration of the active C frame.
+                    // Other pseudo-index holding a number: cache bytes for the duration of the active C frame.
                     (None, bytes)
                 }
             }
@@ -1454,7 +1570,10 @@ impl SharedState {
             return Ok(Some((ptr, raw_bytes.len())));
         };
 
-        // Re-check cache after potential number -> string interning (might match an already-cached string!).
+        // Re-check caches after potential number -> string interning (might match an already-cached string!).
+        if let Some(res) = self.limit_strs.lookup_cstr(sid) {
+            return Ok(Some(res));
+        }
         if let Some(entry) = self.str_cstrs.borrow().get(&sid) {
             return Ok(Some((entry.as_c_ptr(), entry.byte_len())));
         }
@@ -1899,5 +2018,115 @@ pub(crate) fn compute_thread_status(st: &lua_State, shared: &SharedState) -> c_i
             }
         }
         None => recorded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        LUA_OK, LUA_TTABLE, lua_close, lua_getfield, lua_next, lua_pcall, lua_settop,
+        lua_tointeger, lua_type, luaL_loadstring, luaL_newstate, luaL_openlibs,
+    };
+
+    #[test]
+    fn memory_limit_message_is_readable_when_the_stack_uses_all_headroom() {
+        unsafe {
+            let state = luaL_newstate();
+            let (st, shared) = state_ref(state).unwrap();
+            let tid = thread_id_of(st, shared);
+            let slot_bytes = core::mem::size_of::<StackSlot>();
+            let mut limits = shared.with_vm_ref(Vm::limits);
+            let vm_memory = shared.with_vm_ref(Vm::memory);
+            limits.memory = (Limits::MIN_MEMORY..Limits::MIN_MEMORY + slot_bytes)
+                .find(|&cap| (cap + cap / 4 - vm_memory) % slot_bytes < 8)
+                .unwrap();
+            shared.with_vm_host(|vm| vm.set_limits(limits)).unwrap();
+            lua_settop(state, LUAI_MAXSTACK as c_int);
+            assert!(shared.capi_memory_headroom() < 8);
+            shared.push_oom_string(tid);
+            let rendered = shared.tolstring(tid, -1);
+            let message = rendered
+                .ok()
+                .flatten()
+                .map(|(ptr, _)| CStr::from_ptr(ptr).to_string_lossy().into_owned());
+            shared.push_err_in_err(tid);
+            let err_in_err = shared
+                .tolstring(tid, -1)
+                .ok()
+                .flatten()
+                .map(|(ptr, _)| CStr::from_ptr(ptr).to_string_lossy().into_owned());
+            shared.push_limit_message(tid, Limit::FuelPerCall);
+            let fuel_msg = shared
+                .tolstring(tid, -1)
+                .ok()
+                .flatten()
+                .map(|(ptr, _)| CStr::from_ptr(ptr).to_string_lossy().into_owned());
+            lua_close(state);
+            assert_eq!(message.as_deref(), Some("not enough memory"));
+            assert_eq!(err_in_err.as_deref(), Some("error in error handling"));
+            assert!(
+                fuel_msg.as_deref().is_some_and(|s| s.contains("fuel")),
+                "unexpected fuel limit message: {fuel_msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lua_next_roots_weak_value_before_gc_capable_memory_check() {
+        unsafe {
+            let state = luaL_newstate();
+            luaL_openlibs(state);
+            // Create a weak-value table whose sole value is an otherwise unreachable table,
+            // plus reclaimable garbage so a GC triggered during `lua_next` frees headroom
+            // and would sweep the weak value if it were not already rooted before GC!
+            let code = c"
+                local t = setmetatable({}, { __mode = 'v' })
+                t.k = { tag = 42 }
+                do
+                    local junk = {}
+                    for i = 1, 200 do junk[i] = string.rep('x', 128) end
+                end
+                return t
+            ";
+            assert_eq!(luaL_loadstring(state, code.as_ptr()), LUA_OK);
+            assert_eq!(lua_pcall(state, 0, 1, 0), LUA_OK);
+            let (_, shared) = state_ref(state).unwrap();
+            let slot_bytes = core::mem::size_of::<StackSlot>();
+            let mut limits = shared.with_vm_ref(Vm::limits);
+            let vm_memory = shared.with_vm_ref(Vm::memory);
+            limits.memory = vm_memory.max(Limits::MIN_MEMORY) + 4096;
+            shared.with_vm_host(|vm| vm.set_limits(limits)).unwrap();
+            // Fill the stack with `nil` slots (leaving weak table at index 1 and `nil` at top)
+            // so headroom drops below 1 `StackSlot`.
+            let filler = (shared.capi_memory_headroom() / slot_bytes) as c_int;
+            assert!(filler >= 4);
+            lua_settop(state, 1 + filler);
+            // Lower `limits.memory` by a few slots so that even AFTER `lua_next` pops the top `nil`,
+            // pushing `(k, v)` still sees 0 headroom and runs `gc_collect_without_finalizers()`!
+            let used = shared.with_vm_ref(Vm::memory) + shared.cstack_slots.get() * slot_bytes;
+            limits.memory = (used * 4 / 5)
+                .saturating_sub(slot_bytes * 4)
+                .max(Limits::MIN_MEMORY);
+            shared.with_vm_host(|vm| vm.set_limits(limits)).unwrap();
+            assert_eq!(shared.capi_memory_headroom(), 0);
+
+            // Call `lua_next` under a protected guard so any stale-value error unwinds cleanly.
+            let _guard = ProtectedGuard::enter(shared);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| lua_next(state, 1)));
+            drop(_guard);
+            let (ok_type, tag) = match res {
+                Ok(1) => {
+                    let tp = lua_type(state, -1);
+                    lua_getfield(state, -1, c"tag".as_ptr());
+                    let tag = lua_tointeger(state, -1);
+                    (Some(tp), tag)
+                }
+                _ => (None, 0),
+            };
+            lua_close(state);
+            assert_eq!(ok_type, Some(LUA_TTABLE));
+            assert_eq!(tag, 42);
+        }
     }
 }

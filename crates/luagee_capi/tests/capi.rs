@@ -2611,3 +2611,31 @@ fn p2_pushcclosure_null_topointer_and_limits_struct_size_abi() {
         }
     }
 }
+
+#[test]
+fn numeric_upvalue_is_converted_to_a_lua_string() {
+    unsafe extern "C-unwind" fn convert(L: *mut lua_State) -> c_int {
+        unsafe {
+            let idx = LUA_GLOBALSINDEX - 1;
+            assert_eq!(cstr(lua_tolstring(L, idx, ptr::null_mut())), "42");
+            lua_pushvalue(L, idx);
+            let idx2 = LUA_GLOBALSINDEX - 2;
+            assert_eq!(lua_objlen(L, idx2), 3);
+            lua_pushvalue(L, idx2);
+            2
+        }
+    }
+
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        lua_pushinteger(L, 42);
+        lua_pushinteger(L, 123);
+        lua_pushcclosure(L, Some(convert), 2);
+        assert_eq!(lua_pcall(L, 0, 2, 0), LUA_OK);
+        assert_eq!(lua_type(L, -2), LUA_TSTRING);
+        assert_eq!(cstr(lua_tolstring(L, -2, ptr::null_mut())), "42");
+        assert_eq!(lua_type(L, -1), LUA_TSTRING);
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "123");
+    }
+}
