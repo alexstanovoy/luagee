@@ -86,6 +86,242 @@ fn modulo_by_zero_or_infinity_is_nan() {
     }
 }
 
+#[test]
+fn default_number_rendering_charges_for_decimal_work() {
+    for (number, fuel) in [
+        (0.0, 0),
+        (-42.0, 0),
+        (99_999_999_999_999.0, 0),
+        (1e14, 18),
+        (2.5, 16),
+        (-0.0, 16),
+        (f64::INFINITY, 0),
+        (f64::NEG_INFINITY, 0),
+        (f64::NAN, 0),
+    ] {
+        assert_eq!(super::default_format_fuel(number), fuel, "{number:?}");
+    }
+}
+
+#[test]
+fn decimal_digits_and_fixed_integer_digits_have_separate_fuel_prices() {
+    let smallest_subnormal = f64::from_bits(1);
+    for (number, precision, fuel) in [
+        (0.0, 6, 0),
+        (-0.0, 7, 1),
+        (4_294_967_296.0, 5, 0),     // 2^32
+        (-8_589_934_592.0, 6, 1),    // 2^33
+        (1_099_511_627_776.0, 7, 2), // 2^40
+        (2_199_023_255_552.0, 6, 2), // 2^41
+        (f64::MIN_POSITIVE, 6, 124),
+        (smallest_subnormal, 6, 131),
+        (-smallest_subnormal, 6, 131),
+    ] {
+        assert_eq!(
+            super::decimal_format_fuel(number, precision),
+            fuel,
+            "{number:e} at precision {precision}"
+        );
+    }
+    // Fixed notation pays for each leading binary digit beyond exponent 64.
+    for (number, fuel) in [(2.0_f64.powi(64), 6), (-2.0_f64.powi(65), 8)] {
+        assert_eq!(super::fixed_format_fuel(number, 8), fuel, "{number:e}");
+    }
+}
+
+#[test]
+fn fmod_fuel_counts_the_exponent_gap_only_for_nonzero_finite_operands() {
+    let small = f64::from_bits(1);
+    for (dividend, divisor, fuel) in [
+        (2.0_f64.powi(32), 1.0, 0),
+        (2.0_f64.powi(33), 1.0, 1),
+        (-2.0_f64.powi(40), 1.0, 1),
+        (2.0_f64.powi(41), -1.0, 2),
+        (1.0, 2.0_f64.powi(41), 0),
+        (1.0, small, 131),
+        (-0.0, small, 0),
+        (1e100, 0.0, 0),
+        (f64::INFINITY, 1.0, 0),
+        (f64::NAN, 1.0, 0),
+        (1e100, f64::NEG_INFINITY, 0),
+        (1e100, f64::NAN, 0),
+    ] {
+        assert_eq!(
+            super::fmod_fuel(dividend, divisor),
+            fuel,
+            "fmod({dividend:e}, {divisor:e})"
+        );
+    }
+}
+
+#[test]
+fn integer_byte_rendering_leaves_signed_zero_and_large_values_to_decimal_rendering() {
+    let mut buffer = [0; 24];
+    for (number, expected) in [
+        (0.0, Some(&b"0"[..])),
+        (90_001.0, Some(&b"90001"[..])),
+        (-99_999_999_999_999.0, Some(&b"-99999999999999"[..])),
+        (-0.0, None),
+        (2.5, None),
+        (1e14, None),
+        (-1e14, None),
+        (f64::NAN, None),
+    ] {
+        assert_eq!(
+            super::format_int_bytes(number, &mut buffer),
+            expected,
+            "{number:?}"
+        );
+    }
+}
+
+#[test]
+fn integer_conversions_preserve_their_distinct_boundary_rules() {
+    for (number, expected) in [
+        (-9_223_372_036_854_775_808.0, Some(i64::MIN)),
+        (9_223_372_036_854_774_784.0, Some(i64::MAX - 1023)),
+        (9_223_372_036_854_775_808.0, None),
+        (-0.0, Some(0)),
+        (-19.0, Some(-19)),
+        (-19.5, None),
+        (f64::NAN, None),
+    ] {
+        assert_eq!(super::to_integer(number), expected, "{number:e}");
+    }
+    for (number, expected) in [
+        (-19.5, -19),
+        (2_147_483_647.0, i32::MAX),
+        (2_147_483_648.0, i32::MIN),
+        (f64::NAN, i32::MIN),
+    ] {
+        assert_eq!(super::to_int32_indefinite(number), expected, "{number:e}");
+    }
+    for (number, expected) in [
+        (1.0, Some(0)),
+        (f64::from(u32::MAX), Some(u32::MAX as usize - 1)),
+        (4_294_967_296.0, None),
+        (1.5, None),
+        (-0.0, None),
+    ] {
+        assert_eq!(super::to_array_index(number), expected, "{number:e}");
+    }
+    for (number, expected) in [
+        (-19.5, u64::MAX - 18),
+        (9_223_372_036_854_775_808.0, 1 << 63),
+        (13_835_058_055_282_163_712.0, 3 << 62),
+        (18_446_744_073_709_549_568.0, u64::MAX - 2047),
+        (18_446_744_073_709_551_616.0, 0),
+        (f64::NAN, 1 << 63),
+    ] {
+        assert_eq!(super::to_uint64(number), expected, "{number:e}");
+    }
+}
+
+#[test]
+fn arithmetic_helpers_preserve_fractional_operands() {
+    assert_eq!(super::add(-2.5, 1.25), -1.25);
+    assert_eq!(super::mul(-2.5, 1.25), -3.125);
+    assert_eq!(super::pow(-2.0, 5.0), -32.0);
+    assert_eq!(super::pow_with(crate::MathMode::Native, 2.0, -3.0), 0.125);
+}
+
+#[test]
+fn numeric_for_bounds_include_the_limit_in_the_steps_direction() {
+    for (index, limit, step, within) in [
+        (2.0, 4.0, 1.0, true),
+        (4.0, 4.0, 1.0, true),
+        (5.0, 4.0, 1.0, false),
+        (5.0, 4.0, -1.0, true),
+        (4.0, 4.0, -1.0, true),
+        (2.0, 4.0, -1.0, false),
+        (2.0, 4.0, 0.0, true),
+        (2.0, 4.0, -0.0, false),
+        (5.0, 4.0, f64::NAN, true),
+        (2.0, 4.0, -f64::NAN, false),
+    ] {
+        assert_eq!(
+            super::for_in_range(index, limit, step),
+            within,
+            "index {index}, limit {limit}, step {step:?}"
+        );
+    }
+}
+
+#[test]
+fn number_scanner_accepts_signed_forms_and_requires_complete_digits() {
+    for (text, expected) in [
+        (" \t\n\r\u{b}\u{c}+.125E+2 \u{c}\n", 12.5),
+        ("-0X.8P-3", -0.0625),
+        ("+0B001011", 11.0),
+        ("-0b000", -0.0),
+        ("13.", 13.0),
+        ("0x1.p+3", 8.0),
+        ("1.25e-1", 0.125),
+        ("-iNfInItY", f64::NEG_INFINITY),
+    ] {
+        assert_eq!(
+            super::parse(text.as_bytes()).map(f64::to_bits),
+            Some(expected.to_bits()),
+            "{text:?}"
+        );
+    }
+    for text in [
+        "", " \t\n", "+", ".", ".e1", "1e", "1e+", "1.0more", "1.2.3", "1\0", "0b", "0b102",
+        "0b10.1", "0x", "0x.p1", "0x1p", "0x1p-", "0x1p2z", "0x1.2.3", "0x1 p2",
+    ] {
+        assert_eq!(super::parse(text.as_bytes()), None, "{text:?}");
+    }
+}
+
+#[test]
+fn hex_scanner_rounds_at_subnormal_normal_and_overflow_boundaries() {
+    for (text, bits) in [
+        ("0x1p-1074", 1),
+        ("-0x1p-1075", (-0.0_f64).to_bits()),
+        ("0x1p-1076", 0),
+        ("0x1.0000000000001p-1075", 1),
+        ("0x1.8p-1074", 2),
+        ("0x1.fffffffffffffp-1023", f64::MIN_POSITIVE.to_bits()),
+        ("0x1.fffffffffffffp+1023", f64::MAX.to_bits()),
+        ("0x1.fffffffffffff8p1023", f64::INFINITY.to_bits()),
+        ("0x1p1024", f64::INFINITY.to_bits()),
+        ("0x1p999999999999999999999", f64::INFINITY.to_bits()),
+        ("-0x1p-999999999999999999999", (-0.0_f64).to_bits()),
+    ] {
+        assert_eq!(
+            super::parse(text.as_bytes()).map(f64::to_bits),
+            Some(bits),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn long_hex_and_binary_significands_distinguish_ties_from_a_nonzero_tail() {
+    let zeros = "0".repeat(32);
+    for (tail, extra_ulp) in [('0', 0), ('1', 1)] {
+        let hex_fraction = format!("0x1.00000000000008{zeros}{tail}");
+        let hex_integer = format!("0x100000000000008{zeros}{tail}p-188");
+        let binary = format!("0b1{}1{}{tail}", "0".repeat(52), "0".repeat(74));
+        for (text, lower) in [
+            (hex_fraction, 1.0),
+            (hex_integer, 1.0),
+            (binary, 2.0_f64.powi(128)),
+        ] {
+            assert_eq!(
+                super::parse(text.as_bytes()).map(f64::to_bits),
+                Some(lower.to_bits() + extra_ulp),
+                "{text}"
+            );
+        }
+    }
+    // At the next midpoint the lower of the two candidates is odd.
+    assert_eq!(
+        super::parse(b"0x1.00000000000018").map(f64::to_bits),
+        Some(1.0_f64.to_bits() + 2)
+    );
+}
+
 fn ulp_distance(a: f64, b: f64) -> u64 {
     if a == b {
         return 0;
@@ -133,6 +369,68 @@ fn assert_close(name: &str, input: &str, got: f64, expected: f64, max_ulp: u64) 
         got.to_bits(),
         expected.to_bits()
     );
+}
+
+#[test]
+fn native_transcendentals_return_the_known_values_of_simple_inputs() {
+    use super::math;
+    use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, LN_2};
+
+    for (name, actual, expected) in [
+        ("sin(pi/6)", math::sin(FRAC_PI_6), 0.5),
+        ("cos(pi/3)", math::cos(FRAC_PI_3), 0.5),
+        ("tan(pi/6)", math::tan(FRAC_PI_6), 0.577_350_269_189_625_7),
+        ("asin(-0.5)", math::asin(-0.5), -FRAC_PI_6),
+        ("acos(0.5)", math::acos(0.5), FRAC_PI_3),
+        ("atan(1)", math::atan(1.0), FRAC_PI_4),
+        ("atan2(-1,-1)", math::atan2(-1.0, -1.0), -3.0 * FRAC_PI_4),
+        ("sinh(log(2))", math::sinh(LN_2), 0.75),
+        ("cosh(log(2))", math::cosh(LN_2), 1.25),
+        ("tanh(log(2))", math::tanh(LN_2), 0.6),
+        ("exp(log(2))", math::exp(LN_2), 2.0),
+        ("log(2)", math::ln(2.0), LN_2),
+        ("log10(100)", math::log10(100.0), 2.0),
+    ] {
+        let ulps = ulp_distance(actual, expected);
+        assert!(
+            ulps <= 4,
+            "{name}: {actual:?} differs from {expected:?} by {ulps} ULPs"
+        );
+    }
+}
+
+#[test]
+fn frexp_preserves_subnormals_and_leaves_ieee_special_values_unscaled() {
+    for (number, expected, exponent) in [
+        (-12.0, -0.75, 4),
+        (f64::MIN_POSITIVE, 0.5, -1021),
+        (f64::from_bits(1), 0.5, -1073),
+        (-f64::from_bits(3), -0.75, -1072),
+        (0.0, 0.0, 0),
+        (-0.0, -0.0, 0),
+        (f64::INFINITY, f64::INFINITY, 0),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY, 0),
+        (f64::NAN, f64::NAN, 0),
+    ] {
+        let (mantissa, power) = super::math::frexp(number);
+        assert_eq!(mantissa.to_bits(), expected.to_bits(), "{number:?}");
+        assert_eq!(power, exponent, "{number:?}");
+    }
+}
+
+#[test]
+fn random_unit_value_uses_only_the_high_53_bits_and_stays_below_one() {
+    for (bits, expected) in [
+        (0x7ff, 0.0),
+        (1 << 63, 0.5),
+        (u64::MAX, f64::from_bits(0x3fef_ffff_ffff_ffff)),
+    ] {
+        assert_eq!(
+            super::math::unit(bits).to_bits(),
+            expected.to_bits(),
+            "{bits:#x}"
+        );
+    }
 }
 
 #[test]
