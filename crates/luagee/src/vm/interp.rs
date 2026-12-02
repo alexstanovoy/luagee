@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::heap::{Function, NativeFn};
+use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
 use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
@@ -1462,24 +1462,7 @@ impl Vm {
                                 ..
                             } => {
                                 let builtin = *builtin;
-                                loc!(self.charge_fuel(1 + (count / VALUES_PER_FUEL) as u64), pc);
-                                self.stack.copy_within(slot..slot + 1 + count, frame.slot);
-                                self.stack.truncate(frame.slot + 1 + count);
-                                let caller = self.frames.pop().expect("a running frame");
-                                let tail_site = self.tail_site_after_pop(caller);
-                                let step = match synced!(self.start_resumable_builtin_tail(
-                                    builtin,
-                                    caller.slot,
-                                    count,
-                                    caller.want,
-                                    tail_site,
-                                )) {
-                                    Ok(step) => step,
-                                    Err(error) => {
-                                        return Err(self.locate_for_site(error, tail_site));
-                                    }
-                                };
-                                match step {
+                                match synced!(self.tail_call_resumable(builtin, slot, count, pc))? {
                                     ReturnStep::Continue => continue 'frame,
                                     ReturnStep::Returned => {
                                         self.heap.fuel.left = state.fuel;
@@ -1965,16 +1948,36 @@ impl Vm {
         }
     }
 
+    /// Executes a tail call to a resumable builtin out of line so `Vm::run` keeps a small native/wasm frame.
+    #[cold]
+    #[inline(never)]
+    fn tail_call_resumable(
+        &mut self,
+        builtin: ResumableBuiltin,
+        slot: usize,
+        count: usize,
+        pc: usize,
+    ) -> Result<ReturnStep, LuaError> {
+        self.charge_fuel(1 + (count / VALUES_PER_FUEL) as u64)
+            .map_err(|e| self.locate(e, Some(pc)))?;
+        let caller = self.frames.pop().expect("a running frame");
+        self.stack.copy_within(slot..slot + 1 + count, caller.slot);
+        self.stack.truncate(caller.slot + 1 + count);
+        let tail_site = self.tail_site_after_pop(&caller);
+        self.start_resumable_builtin_tail(builtin, caller.slot, count, caller.want, tail_site)
+            .map_err(|error| self.locate_for_site(error, tail_site))
+    }
+
     /// Computes the post-pop `CallSite` for a tail-called resumable builtin whose Lua `caller` frame was just popped,
     /// matching [`Self::callee`] and [`Self::locate_tail`] for `CallSite::Tail`.
-    fn tail_site_after_pop(&self, caller: Frame) -> CallSite {
+    fn tail_site_after_pop(&self, caller: &Frame) -> CallSite {
         if let Some(event) = caller.metamethod {
             return CallSite::Meta { event };
         }
         if !caller.has_lua_caller() {
             return CallSite::Native;
         }
-        let Some(&parent) = self.frames.last() else {
+        let Some(parent) = self.frames.last() else {
             return CallSite::Native;
         };
         let Some(pc) = parent.pc.checked_sub(1) else {

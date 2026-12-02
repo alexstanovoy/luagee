@@ -343,6 +343,15 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn protect_cont_count(&self) -> usize {
+        self.conts
+            .iter()
+            .filter(|c| matches!(c.kind, ContKind::Protect { .. }))
+            .count()
+    }
+
     /// Pushes a frame for a Lua function at `slot` called with `count` arguments.
     #[inline]
     pub(crate) fn push_frame(
@@ -356,12 +365,7 @@ impl Vm {
         let depth = if self.conts.is_empty() {
             self.frames.len()
         } else {
-            self.frames.len()
-                + self
-                    .conts
-                    .iter()
-                    .filter(|c| matches!(c.kind, ContKind::Protect { .. }))
-                    .count()
+            self.frames.len() + self.protect_cont_count()
         };
         if depth >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));

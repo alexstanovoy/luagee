@@ -572,6 +572,90 @@ fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, (u32, String)>) -> Resul
     }
 }
 
+/// Reads a source chunk from a Lua reader function into `source`, charging fuel and transient capacity as pieces arrive.
+/// Returns `Ok(Some(err_val))` when the reader raised a Lua error or returned an invalid chunk type.
+#[inline(never)]
+fn read_from_reader(
+    vm: &mut Vm,
+    chunk: SlotVal,
+    source: &mut Vec<u8>,
+    reserved: &mut usize,
+    prepaid: &mut u64,
+) -> Result<Option<SlotVal>, LuaError> {
+    enum ReaderPiece {
+        String(LocalHandle),
+        Int([u8; 24], usize),
+        Float(String),
+    }
+    let mut uncharged = 0usize;
+    loop {
+        // An error in the reader is load's failure, as in LuaJIT: nil and the error.
+        let piece = match vm.protect(|vm| vm.call_meta(chunk, &[]))? {
+            Ok(piece) => piece,
+            Err(error) => return Ok(Some(error)),
+        };
+        let (piece_data, piece_len) = match piece {
+            SlotVal::Nil => break,
+            SlotVal::String(s) => {
+                let len = vm.heap.string(s).len();
+                if len == 0 {
+                    break;
+                }
+                (ReaderPiece::String(s), len)
+            }
+            SlotVal::Number(n) => {
+                let mut tmp = [0u8; 24];
+                if let Some(bytes) = crate::number::format_int_bytes(n, &mut tmp) {
+                    let len = bytes.len();
+                    let mut out = [0u8; 24];
+                    out[..len].copy_from_slice(bytes);
+                    (ReaderPiece::Int(out, len), len)
+                } else {
+                    let text = vm.format_number(n)?;
+                    let len = text.len();
+                    (ReaderPiece::Float(text), len)
+                }
+            }
+            _ => {
+                let mut message = vm.where_(1);
+                message.extend_from_slice(b"reader function must return a string");
+                let message = vm.new_string_slot(&message)?;
+                return Ok(Some(message));
+            }
+        };
+        let needed = source.len().saturating_add(piece_len);
+        if needed > vm.limits.module_size {
+            return Err(LuaError::Limit(Limit::ModuleSize));
+        }
+        // A piece is paid at the compile price before it is copied: a reader that then fails has
+        // paid for what it read, and the compile charges only the rest.
+        let acc = uncharged.saturating_add(piece_len);
+        let price = (acc / 4) as u64;
+        crate::work::visit(crate::work::Work::Bytes, piece_len);
+        if price > 0 {
+            vm.charge_fuel(price)?;
+            *prepaid = prepaid.saturating_add(price);
+        }
+        uncharged = acc % 4;
+        if needed > source.capacity() {
+            let new_cap = needed
+                .max(source.capacity().saturating_mul(2))
+                .max(64)
+                .min(vm.limits.module_size);
+            let growth = new_cap - source.capacity();
+            vm.heap.add_transient(growth)?;
+            *reserved = reserved.saturating_add(growth);
+            source.reserve_exact(new_cap - source.len());
+        }
+        match piece_data {
+            ReaderPiece::String(s) => source.extend_from_slice(vm.heap.string(s)),
+            ReaderPiece::Int(buf, len) => source.extend_from_slice(&buf[..len]),
+            ReaderPiece::Float(text) => source.extend_from_slice(text.as_bytes()),
+        }
+    }
+    Ok(None)
+}
+
 fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let chunk = vm.arg_slot(args, 0);
     let given = vm.opt_string_local(args, 1)?;
@@ -580,7 +664,6 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.push_root(SlotVal::String(name))?;
     }
     let mut prepaid = 0u64;
-    let mut uncharged = 0usize;
     // A string is shared, not copied; a reader's pieces are read into `read`, whose capacity is reserved as transient.
     let mut read = Vec::new();
     let mut reserved = 0usize;
@@ -591,76 +674,10 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 (Some(vm.heap.string_arc(text)), Some(text))
             }
             SlotVal::Function(_) => {
-                let source = &mut read;
-                loop {
-                    // An error in the reader is load's failure, as in LuaJIT: nil and the error.
-                    let piece = match vm.protect(|vm| vm.call_meta(chunk, &[]))? {
-                        Ok(piece) => piece,
-                        Err(error) => return vm.results_slots(&[SlotVal::Nil, error]),
-                    };
-                    enum ReaderPiece {
-                        String(LocalHandle),
-                        Int([u8; 24], usize),
-                        Float(String),
-                    }
-                    let (piece_data, piece_len) = match piece {
-                        SlotVal::Nil => break,
-                        SlotVal::String(s) => {
-                            let len = vm.heap.string(s).len();
-                            if len == 0 {
-                                break;
-                            }
-                            (ReaderPiece::String(s), len)
-                        }
-                        SlotVal::Number(n) => {
-                            let mut tmp = [0u8; 24];
-                            if let Some(bytes) = crate::number::format_int_bytes(n, &mut tmp) {
-                                let len = bytes.len();
-                                let mut out = [0u8; 24];
-                                out[..len].copy_from_slice(bytes);
-                                (ReaderPiece::Int(out, len), len)
-                            } else {
-                                let text = vm.format_number(n)?;
-                                let len = text.len();
-                                (ReaderPiece::Float(text), len)
-                            }
-                        }
-                        _ => {
-                            let mut message = vm.where_(1);
-                            message.extend_from_slice(b"reader function must return a string");
-                            let message = vm.new_string_slot(&message)?;
-                            return vm.results_slots(&[SlotVal::Nil, message]);
-                        }
-                    };
-                    let needed = source.len().saturating_add(piece_len);
-                    if needed > vm.limits.module_size {
-                        return Err(LuaError::Limit(Limit::ModuleSize));
-                    }
-                    // A piece is paid at the compile price before it is copied: a reader that then fails has
-                    // paid for what it read, and the compile charges only the rest.
-                    let acc = uncharged.saturating_add(piece_len);
-                    let price = (acc / 4) as u64;
-                    crate::work::visit(crate::work::Work::Bytes, piece_len);
-                    if price > 0 {
-                        vm.charge_fuel(price)?;
-                        prepaid = prepaid.saturating_add(price);
-                    }
-                    uncharged = acc % 4;
-                    if needed > source.capacity() {
-                        let new_cap = needed
-                            .max(source.capacity().saturating_mul(2))
-                            .max(64)
-                            .min(vm.limits.module_size);
-                        let growth = new_cap - source.capacity();
-                        vm.heap.add_transient(growth)?;
-                        reserved = reserved.saturating_add(growth);
-                        source.reserve_exact(new_cap - source.len());
-                    }
-                    match piece_data {
-                        ReaderPiece::String(s) => source.extend_from_slice(vm.heap.string(s)),
-                        ReaderPiece::Int(buf, len) => source.extend_from_slice(&buf[..len]),
-                        ReaderPiece::Float(text) => source.extend_from_slice(text.as_bytes()),
-                    }
+                if let Some(error) =
+                    read_from_reader(&mut vm, chunk, &mut read, &mut reserved, &mut prepaid)?
+                {
+                    return vm.results_slots(&[SlotVal::Nil, error]);
                 }
                 (None, None)
             }
