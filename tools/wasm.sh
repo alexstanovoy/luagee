@@ -90,6 +90,11 @@ corpus)
     run suites
     run host-api
     pinned_math "$runtime"
+    cargo rustc --locked --profile test-release -p luagee_mlua --example bevy_suite --target "$target" -- \
+        -C link-arg=-zstack-size=$((512 << 10))
+    bevy_runner=${CARGO_TARGET_DIR:-target}/$target/test-release/examples/bevy_suite.wasm
+    "$runtime" run -W max-wasm-stack=$((448 << 10)) -W timeout=600s \
+        --dir "$here/crates/luagee_mlua/tests/suites::/mlua_suites" "$bevy_runner"
     fuzzed=0
     for corpus in fuzz/corpus/*/; do
         if [ -d "$corpus" ]; then
