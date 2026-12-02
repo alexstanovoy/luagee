@@ -72,7 +72,7 @@ pub(crate) struct Lexer<'a> {
     pub(crate) line: u32,
     /// Where the token read last begins in the source.
     pub(crate) start: usize,
-    /// The longest string literal the lexer may build.
+    /// The longest string literal or identifier the lexer may build, in bytes.
     max_string: usize,
 }
 
@@ -214,6 +214,9 @@ impl<'a> Lexer<'a> {
                         self.at += 1;
                     }
                     let name = &self.source[start..self.at];
+                    if name.len() > self.max_string {
+                        return Err(self.error("string too long"));
+                    }
                     return Ok(keyword(name).unwrap_or_else(|| Token::Name(name.into())));
                 }
                 _ => return self.symbol(),

@@ -234,6 +234,26 @@ fn string_literal_length_limit_accepts_exact_bound_and_rejects_one_more() {
 }
 
 #[test]
+fn identifier_length_limit_counts_bytes_before_interning() {
+    let mut lua = Lua::new(Limits::DEFAULT.with_string_length(64), KEYS).expect("lua");
+    let source = |name: &str| format!("local t = {{ {name} = 1 }}; local k = next(t); return #k");
+    assert_eq!(
+        lua.exec("identifier", source(&"é".repeat(32)).as_bytes()),
+        Ok(vec![luagee::Value::Number(64.0)])
+    );
+    for name in [format!("{}a", "é".repeat(32)), "a".repeat(50_000)] {
+        assert!(
+            matches!(
+                lua.exec("identifier", source(&name).as_bytes()),
+                Err(Error::Syntax { line: 1, message, .. }) if message == "identifier:1: string too long"
+            ),
+            "{}-byte identifier must use the string literal diagnostic",
+            name.len()
+        );
+    }
+}
+
+#[test]
 fn parser_memory_budget_charges_each_ast_node_even_without_names() {
     let mut lua = Lua::new(Limits::DEFAULT.with_memory(96_000), KEYS).expect("lua");
     let mut source = String::from("return 1");
