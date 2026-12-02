@@ -271,7 +271,7 @@ impl Vm {
             + self.root_slots.len()
             + self.heap.finalizers.len()
             + 2 * self.frames.len()
-            + 3 * self.conts.len()
+            + self.conts.iter().map(Continuation::gc_work).sum::<usize>()
             + fixed.len()
             + registry.len();
         self.charge_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
@@ -1550,8 +1550,11 @@ impl Vm {
                     let function = heap.threads.get(t).frames[i].function;
                     heap.gray_value(SlotVal::Function(function));
                 }
+                let mut cont_work = 0;
                 for i in 0..cont_count {
-                    let roots = heap.threads.get(t).conts[i].gc_roots();
+                    let cont = &heap.threads.get(t).conts[i];
+                    cont_work += cont.gc_work();
+                    let roots = cont.gc_roots();
                     for root in roots.into_iter().flatten() {
                         heap.gray_value(root);
                     }
@@ -1560,7 +1563,7 @@ impl Vm {
                     id: t,
                     stack: stack_len,
                 });
-                1 + frame_count + 3 * cont_count
+                1 + frame_count + cont_work
             }
             SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => 0,
         }

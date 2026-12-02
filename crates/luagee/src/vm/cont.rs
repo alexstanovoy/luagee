@@ -196,6 +196,10 @@ pub(crate) struct GsubCont {
 }
 
 impl Continuation {
+    pub(crate) fn gc_work(&self) -> usize {
+        3 + usize::from(matches!(&self.kind, ContKind::StringGsub(g) if g.index_key.is_some()))
+    }
+
     /// GC-traceable values held inside this continuation. Observed namespaces are weak handles.
     #[inline]
     pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 4] {

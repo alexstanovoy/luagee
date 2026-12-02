@@ -6,6 +6,51 @@ use crate::heap::{Function, Partial};
 use crate::value::SlotVal;
 use crate::{Error, GcStress, Keys, Limit, Limits, Lua, Value};
 
+#[test]
+fn gc_charges_for_the_pending_gsub_lookup_key() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let probe = lua
+        .function(
+            "probe",
+            Arc::new(|vm, _| {
+                vm.collect()?;
+                assert_eq!(vm.conts.len(), 1);
+                let roots_without_key = vm.stack.len()
+                    + vm.pinned.len()
+                    + vm.temp_roots.len()
+                    + vm.root_slots.len()
+                    + vm.heap.finalizers.len()
+                    + 2 * vm.frames.len()
+                    + 3
+                    + vm.names.all().len()
+                    + 5;
+                let per_fuel = super::GC_OBJECTS_PER_FUEL;
+                let pad = roots_without_key.next_multiple_of(per_fuel) - roots_without_key;
+                let original_roots = vm.temp_roots.len();
+                vm.temp_roots.resize(original_roots + pad, SlotVal::Nil);
+                let before = vm.heap.fuel.left;
+                vm.gc_start()?;
+                let spent = before - vm.heap.fuel.left;
+                vm.temp_roots.truncate(original_roots);
+                assert_eq!(
+                    spent as usize,
+                    (roots_without_key + pad + 1).div_ceil(per_fuel)
+                );
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    lua.set_global("probe", probe).unwrap();
+    lua.exec(
+        "=gsub_roots",
+        br#"local t = setmetatable({}, {__index = function() probe() end})
+            assert(string.gsub("a", "%a", t) == "a")"#,
+    )
+    .unwrap();
+}
+
 /// A table of `{i}` tables at keys 2..=count in its hash part, rooted by a global; marking started and run until the
 /// table's hash entries are half traced. Returns the interpreter, stopped there.
 fn half_traced(count: usize) -> Lua {
