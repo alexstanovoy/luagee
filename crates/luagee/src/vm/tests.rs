@@ -2162,6 +2162,68 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
 }
 
 #[test]
+fn gc_restarts_ephemerons_when_a_new_stack_root_is_marked_with_finalizers_pending() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        br#"
+        local proxy = newproxy(true)
+        getmetatable(proxy).__gc = function() end
+        proxy = nil
+        keys = setmetatable({}, { __mode = "k" })
+        "#,
+    )
+    .expect("setup");
+    lua.vm()
+        .gc_collect_without_finalizers()
+        .expect("queue finalizer");
+    lua.exec("entries", b"for i = 1, 500 do keys[{i}] = i end")
+        .expect("weak entries");
+    let late_root = lua.new_table().expect("initially unrooted table");
+
+    let vm = lua.vm();
+    assert_eq!(vm.heap.finalizers.len(), 1);
+    vm.gc_start().expect("start marking");
+    let previous = (0..1_000)
+        .find_map(|_| {
+            vm.heap.fuel.left = 26;
+            assert!(matches!(
+                vm.gc_advance(usize::MAX),
+                Err(crate::LuaError::Limit(Limit::FuelPerCall))
+            ));
+            vm.gc_ephemeron.filter(|cursor| cursor.entry_index >= 64)
+        })
+        .expect("paused inside weak-key scan");
+    assert!(vm.heap.gray.is_empty());
+    assert!(!vm.heap.weak_dirty);
+    let late_root = late_root.0.to_local();
+    assert!(!vm.heap.tables.is_marked(late_root));
+
+    // Stack stores are found by the root rescan even when no write barrier has run.
+    vm.push(SlotVal::Table(late_root)).expect("add stack root");
+    let roots = vm.stack.len()
+        + vm.pinned.len()
+        + vm.temp_roots.len()
+        + vm.root_slots.len()
+        + vm.heap.finalizers.len()
+        + 2 * vm.frames.len()
+        + vm.names.all().len()
+        + 5;
+    vm.heap.fuel.left = roots.div_ceil(super::GC_OBJECTS_PER_FUEL) as u64 + 2;
+    assert!(matches!(
+        vm.gc_advance(usize::MAX),
+        Err(crate::LuaError::Limit(Limit::FuelPerCall))
+    ));
+    let resumed = vm
+        .gc_ephemeron
+        .expect("paused after restarting the weak scan");
+    assert!(
+        resumed.entry_index < previous.entry_index,
+        "weak scan must restart: {previous:?} -> {resumed:?}"
+    );
+}
+
+#[test]
 fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
