@@ -1036,3 +1036,24 @@ fn finalizer_guard_does_not_amplify_fuel_and_with_host_op_clamps_lua_ops() {
         Err(Error::Limit(luagee::Limit::FuelPerCall))
     );
 }
+
+#[test]
+fn host_op_debits_tick_fuel_for_a_pending_finalizer() {
+    let mut lua = interpreter();
+    lua.exec(
+        "make_proxy",
+        b"local p = newproxy(true); getmetatable(p).__gc = function() observed = 42 end",
+    )
+    .unwrap();
+    lua.with_host_op(|vm| vm.gc_collect_without_finalizers())
+        .unwrap();
+    assert!(
+        lua.with_host_op(|vm| Ok(vm.has_pending_finalizers()))
+            .unwrap()
+    );
+    let before = lua.tick_fuel_left();
+    lua.with_host_op(|vm| vm.run_one_pending_finalizer())
+        .unwrap();
+    assert!(lua.tick_fuel_left() < before);
+    assert_eq!(lua.global("observed").unwrap(), Value::Number(42.0));
+}

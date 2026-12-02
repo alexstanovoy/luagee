@@ -4153,6 +4153,7 @@ fn finalizer_guard_clamps_only_unmetered_calls_and_restores_fuel() {
         vm.heap.fuel.limit = Limit::FuelPerTick;
         vm.gc_collect_without_finalizers().expect("queue finalizer");
         let budget = vm.heap.fuel.left;
+        let (script_budget, script_limit) = vm.active_call_fuel();
         if unmetered {
             vm.unmetered(|vm| {
                 vm.run_pending_finalizers().expect("unmetered drain");
@@ -4172,8 +4173,8 @@ fn finalizer_guard_clamps_only_unmetered_calls_and_restores_fuel() {
         assert_eq!(*depth, 1);
         assert_eq!(vm.finalizer_depth, 0);
         if unmetered {
-            assert_eq!(*limit, Limit::FuelPerCall);
-            assert!(*remaining < vm.limits.fuel_per_call);
+            assert_eq!(*limit, script_limit);
+            assert!(*remaining < script_budget);
         } else {
             assert_eq!(*limit, Limit::FuelPerTick);
             assert!(*remaining < budget);

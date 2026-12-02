@@ -1403,10 +1403,11 @@ impl Vm {
         if self.heap.phase != Phase::Idle {
             return Ok(());
         }
-        let guard = FinalizerGuard::enter(self)?;
-        while guard.vm.invoke_next_finalizer()? {}
-        guard.vm.release_empty_finalizers();
-        Ok(())
+        self.with_finalizer_scope(|vm| {
+            while vm.invoke_next_finalizer()? {}
+            vm.release_empty_finalizers();
+            Ok(())
+        })
     }
 
     /// Runs at most one committed pending `__gc` finalizer (for `gc_step`). Returns `true` iff no pending
@@ -1419,10 +1420,11 @@ impl Vm {
         if self.heap.phase != Phase::Idle {
             return Ok(false);
         }
-        let guard = FinalizerGuard::enter(self)?;
-        let _ = guard.vm.invoke_next_finalizer()?;
-        guard.vm.release_empty_finalizers();
-        Ok(guard.vm.heap.finalizers.is_empty())
+        self.with_finalizer_scope(|vm| {
+            let _ = vm.invoke_next_finalizer()?;
+            vm.release_empty_finalizers();
+            Ok(vm.heap.finalizers.is_empty())
+        })
     }
 
     /// Runs all remaining unfinalized userdata `__gc` finalizers during state teardown (`Lua::close` / `lua_close`),
@@ -1495,21 +1497,34 @@ impl Vm {
         if self.heap.finalizers.is_empty() {
             return Ok(());
         }
-        let guard = FinalizerGuard::enter(self)?;
-        loop {
-            let saved_top = guard.vm.top;
-            let saved_site = guard.vm.call_site;
-            match guard.vm.protect(Vm::invoke_next_finalizer)? {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    guard.vm.top = saved_top;
-                    guard.vm.call_site = saved_site;
+        self.with_finalizer_scope(|vm| {
+            loop {
+                let saved_top = vm.top;
+                let saved_site = vm.call_site;
+                match vm.protect(Vm::invoke_next_finalizer)? {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        vm.top = saved_top;
+                        vm.call_site = saved_site;
+                    }
                 }
             }
-        }
-        guard.vm.release_empty_finalizers();
-        Ok(())
+            vm.release_empty_finalizers();
+            Ok(())
+        })
+    }
+
+    /// Only finalizer execution enters Lua during unmetered host GC. Nested calls share that
+    /// frame's budget, and a top-level host operation debits the tick for the script it ran.
+    fn with_finalizer_scope<T>(
+        &mut self,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.with_metered_lua_fuel(|vm| {
+            let guard = FinalizerGuard::enter(vm)?;
+            f(guard.vm)
+        })
     }
 
     /// Looks up the current `__gc` metamethod on `ud`'s metatable (fresh at invocation time, matching Lua 5.1 / LuaJIT).
@@ -1775,7 +1790,6 @@ struct FinalizerGuard<'a> {
     vm: &'a mut Vm,
     prev_native_depth: u32,
     prev_finalizer_depth: u32,
-    restored_fuel: Option<(u32, u64, Limit, bool)>,
 }
 
 impl<'a> FinalizerGuard<'a> {
@@ -1784,29 +1798,10 @@ impl<'a> FinalizerGuard<'a> {
         vm.enter_native()?;
         let prev_finalizer_depth = vm.finalizer_depth;
         vm.finalizer_depth += 1;
-        // Defense in depth: never allow script `__gc` code to execute with `u64::MAX` unmetered fuel,
-        // and never refill fuel for nested finalizers (`prev_finalizer_depth > 0`).
-        let restored_fuel = if vm.unmetered_depth > 0 && prev_finalizer_depth == 0 {
-            let prev_unmetered = vm.unmetered_depth;
-            let prev = (vm.heap.fuel.left, vm.heap.fuel.limit);
-            let in_callback = vm.host_depth > 0;
-            let (budget, limit) = if in_callback {
-                vm.unmetered_saved_fuel
-            } else {
-                (vm.limits.fuel_per_call, Limit::FuelPerCall)
-            };
-            vm.unmetered_depth = 0;
-            vm.heap.fuel.left = budget;
-            vm.heap.fuel.limit = limit;
-            Some((prev_unmetered, prev.0, prev.1, in_callback))
-        } else {
-            None
-        };
         Ok(Self {
             vm,
             prev_native_depth,
             prev_finalizer_depth,
-            restored_fuel,
         })
     }
 }
@@ -1815,17 +1810,6 @@ impl Drop for FinalizerGuard<'_> {
     fn drop(&mut self) {
         self.vm.native_depth = self.prev_native_depth;
         self.vm.finalizer_depth = self.prev_finalizer_depth;
-        if let Some((prev_unmetered, fuel, limit, in_callback)) = self.restored_fuel {
-            self.vm.unmetered_depth = prev_unmetered;
-            if !self.vm.retired {
-                if in_callback {
-                    self.vm.unmetered_saved_fuel =
-                        (self.vm.heap.fuel.left, self.vm.heap.fuel.limit);
-                }
-                self.vm.heap.fuel.left = fuel;
-                self.vm.heap.fuel.limit = limit;
-            }
-        }
     }
 }
 
