@@ -1133,6 +1133,9 @@ impl Vm {
         source: &[u8],
     ) -> Result<Result<Value, String>, LuaError> {
         self.check_active()?;
+        if chunk_name.len() > self.limits.string_length {
+            return Err(self.string_overflow());
+        }
         let (saved_scripts, saved_modules) = (self.scripts_loaded, self.modules_loaded);
         let attempt = |vm: &mut Vm| {
             let chunk = crate::stdlib::chunk_id(chunk_name.as_bytes());

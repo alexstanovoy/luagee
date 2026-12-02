@@ -742,3 +742,40 @@ fn transient_memory_accounted_in_load_reader_dofile_and_string_ops() {
         assert_eq!(err, Error::Limit(Limit::Memory));
     }
 }
+
+#[test]
+fn chunk_names_enforce_string_length_limit() {
+    let limits = Limits::DEFAULT.with_string_length(64);
+    let mut lua = Lua::new(limits, KEYS).expect("lua");
+
+    // Lua::load prepends '@', so 63 bytes fits (64 total) and 64+ bytes overflows string_length.
+    let ok_name = "a".repeat(63);
+    assert!(lua.load(&ok_name, b"return 1").is_ok());
+
+    for bad_len in [64usize, 10_000] {
+        let bad_name = "a".repeat(bad_len);
+        let err = lua
+            .load(&bad_name, b"return 1")
+            .expect_err("oversized Lua::load chunk name must be rejected");
+        assert!(
+            matches!(&err, Error::Runtime { message, .. } if message.contains("string length overflow")),
+            "len={bad_len}: got {err:?}"
+        );
+    }
+
+    // Vm::load_chunk interns chunk_name directly, so 64 bytes fits and 65+ overflows.
+    let ok_vm_name = "b".repeat(64);
+    assert!(matches!(
+        lua.vm().load_chunk(&ok_vm_name, b"return 1"),
+        Ok(Ok(_))
+    ));
+    let bad_vm_name = "b".repeat(65);
+    let vm_err = lua
+        .vm()
+        .load_chunk(&bad_vm_name, b"return 1")
+        .expect_err("oversized Vm::load_chunk name must be rejected");
+    assert!(
+        matches!(vm_err, luagee::LuaError::Runtime(_)),
+        "expected string length overflow, got {vm_err:?}"
+    );
+}

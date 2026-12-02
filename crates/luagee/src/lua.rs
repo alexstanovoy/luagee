@@ -238,6 +238,10 @@ impl Lua {
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
+        if chunk.len().saturating_add(1) > vm.limits.string_length {
+            let err = vm.string_overflow();
+            return Err(to_error(Some(vm), err));
+        }
         if vm.host_depth > 0 {
             let compiled = vm
                 .new_string_slot(format!("@{chunk}").as_bytes())
