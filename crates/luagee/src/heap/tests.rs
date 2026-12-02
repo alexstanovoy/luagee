@@ -787,6 +787,9 @@ fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
         );
     }
     assert_eq!(heap.finalizers.release_bytes(), pending_bytes);
+    heap.staged_finalizers.clear();
+    assert_eq!(heap.staged_finalizers.len(), 0);
+    assert_eq!(heap.staged_finalizers.bytes(), staged_bytes);
     heap.staged_finalizers.release();
     assert_eq!(heap.finalizers.bytes(), 0);
     assert_eq!(heap.staged_finalizers.bytes(), 0);

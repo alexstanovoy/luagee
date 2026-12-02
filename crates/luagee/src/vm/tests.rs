@@ -2053,6 +2053,38 @@ fn gc_point_respects_threshold_and_cap_boundaries() {
 }
 
 #[test]
+fn gc_point_defers_pending_finalizers_during_automatic_nested_collection() {
+    for (stress, nested, requested, runs) in [
+        (GcStress::Off, false, false, true),
+        (GcStress::Off, true, false, false),
+        (GcStress::Full, false, false, true),
+        (GcStress::Full, true, false, false),
+        (GcStress::Full, true, true, true),
+    ] {
+        let mut lua = fresh_gc_lua();
+        lua.exec(
+            "setup",
+            b"local o = newproxy(true); getmetatable(o).__gc = function() end; o = nil",
+        )
+        .expect("setup");
+        enter_sweeping(&mut lua);
+        sweep_until_arena(&mut lua, super::SweepArena::Threads);
+        let vm = lua.vm();
+        assert_eq!(vm.heap.finalizers.len(), 1);
+        vm.gc_stress = stress;
+        vm.finalizer_depth = u32::from(nested);
+        vm.gc_requested = requested;
+        vm.gc_point().expect("collector point");
+        assert_eq!(vm.heap.phase, Phase::Idle);
+        assert_eq!(
+            vm.heap.finalizers.is_empty(),
+            runs,
+            "stress={stress:?} nested={nested} requested={requested}"
+        );
+    }
+}
+
+#[test]
 fn gc_push_roots_charges_fuel_for_all_root_sets() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2197,6 +2229,12 @@ fn gc_trace_and_trace_piece_account_exact_work() {
               return co",
         )
         .expect("big_co")[0];
+    let cow_buffer = lua
+        .exec(
+            "cow_buffer",
+            b"local b = require('string.buffer').new(); b:set('anchor'); return b",
+        )
+        .expect("buffer")[0];
 
     lua.pin(f_empty).expect("pin");
     lua.pin(f_up1).expect("pin");
@@ -2204,6 +2242,7 @@ fn gc_trace_and_trace_piece_account_exact_work() {
     lua.pin(native_fn).expect("pin");
     lua.pin(fresh_co).expect("pin");
     lua.pin(big_co).expect("pin");
+    lua.pin(cow_buffer).expect("pin");
     lua.collect().expect("clean collect");
 
     let vm = lua.vm();
@@ -2211,6 +2250,11 @@ fn gc_trace_and_trace_piece_account_exact_work() {
     vm.gc_start().expect("gc_start");
     vm.heap.gray.clear();
     vm.heap.partial = None;
+    assert_eq!(
+        vm.trace(SlotVal::from_validated(cow_buffer)),
+        2,
+        "tracing a COW buffer visits the userdata and its string anchor"
+    );
 
     // 1) Upvalue-free Lua function with 0 constants: 1 + 0 + (1 + 0) == 2.
     let Value::Function(empty_id) = f_empty else {
@@ -2623,8 +2667,8 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
 }
 
 #[test]
-fn separate_finalizers_paused_by_fuel_resumes_atomically_with_exact_lifo_order() {
-    // 1. Repeated fuel-sliced resumption inside `gc_end_marking` across SeparateFinalizers,
+fn gc_resumes_fuel_sliced_finalizer_separation_and_commit_in_lifo_order() {
+    // Repeated fuel-sliced resumption inside `gc_end_marking` across SeparateFinalizers,
     //    CommitFinalizers, RemarkFinalizers, and ClearWeak (step_fuel must exceed peak `push_roots` cost).
     for step_fuel in [26u64, 27, 30, 40] {
         let mut lua = fresh_gc_lua();
@@ -2727,8 +2771,11 @@ fn separate_finalizers_paused_by_fuel_resumes_atomically_with_exact_lifo_order()
         let empty = lua.exec("wk_empty", b"return next(wk) == nil").expect("wk");
         assert_eq!(empty, vec![Value::Boolean(true)]);
     }
+}
 
-    // 2. Stop at EVERY fuel boundary during a script with finalizers + weak tables + ephemerons.
+#[test]
+fn finalizer_collection_stopped_by_fuel_anywhere_resumes_cleanly() {
+    // Stop at every fuel boundary during a script with finalizers, weak tables, and ephemerons.
     const FIN_SCRIPT: &str = "
         local log = {}
         local wk = setmetatable({}, { __mode = 'k' })
@@ -2908,6 +2955,28 @@ fn close_finalizers_flushes_incremental_sweep_between_passes_without_uaf() {
     assert_eq!(lua.vm().heap.phase, Phase::Idle);
 }
 
+fn pause_gc_marking(lua: &mut Lua, stop: impl Fn(super::AtomicStage) -> bool) -> bool {
+    let vm = lua.vm();
+    vm.heap.fuel.left = 10_000;
+    vm.gc_start().expect("gc_start");
+    for _ in 0..20_000 {
+        if vm.heap.phase != Phase::Marking {
+            break;
+        }
+        vm.heap.fuel.left = 26;
+        match vm.gc_advance(usize::MAX) {
+            Ok(()) => {}
+            Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
+                if stop(vm.gc_atomic_stage) {
+                    return true;
+                }
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    false
+}
+
 #[test]
 fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizers() {
     for target_stage in ["separate", "commit", "clear_weak"] {
@@ -2950,41 +3019,12 @@ fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizer
         let black_fn = lua.global("black_fn").expect("black_fn");
         let gc_key = lua.string(b"__gc").expect("gc_key");
 
-        // Advance collection with tight fuel slices until we pause inside `target_stage`.
-        let mut paused = false;
-        {
-            let vm = lua.vm();
-            vm.heap.fuel.left = 10_000;
-            vm.gc_start().expect("gc_start");
-            for _ in 0..20_000 {
-                if vm.heap.phase != Phase::Marking {
-                    break;
-                }
-                vm.heap.fuel.left = 26;
-                match vm.gc_advance(usize::MAX) {
-                    Ok(()) => {}
-                    Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
-                        let hit = match target_stage {
-                            "separate" => matches!(
-                                vm.gc_atomic_stage,
-                                super::AtomicStage::SeparateFinalizers { .. }
-                            ),
-                            "commit" => matches!(
-                                vm.gc_atomic_stage,
-                                super::AtomicStage::CommitFinalizers { .. }
-                            ),
-                            "clear_weak" => vm.gc_atomic_stage == super::AtomicStage::ClearWeak,
-                            _ => unreachable!(),
-                        };
-                        if hit {
-                            paused = true;
-                            break;
-                        }
-                    }
-                    Err(other) => panic!("unexpected error: {other:?}"),
-                }
-            }
-        }
+        let paused = pause_gc_marking(&mut lua, |stage| match target_stage {
+            "separate" => matches!(stage, super::AtomicStage::SeparateFinalizers { .. }),
+            "commit" => matches!(stage, super::AtomicStage::CommitFinalizers { .. }),
+            "clear_weak" => stage == super::AtomicStage::ClearWeak,
+            _ => unreachable!(),
+        });
         assert!(paused, "failed to pause inside {target_stage}");
 
         // Attach an already-Black function to `late_mt.__gc` WITHOUT pushing any new roots or
@@ -3005,6 +3045,64 @@ fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizer
             count,
             vec![Value::Number(41.0)],
             "all 41 dead proxies (seed + 40) sharing late_mt must finalize after attaching __gc mid-{target_stage}"
+        );
+    }
+}
+
+#[test]
+fn gc_commit_respects_userdata_metatable_attachment_and_metamethod_removal() {
+    for attach in [true, false] {
+        let mut lua = fresh_gc_lua();
+        let targets = lua
+            .exec(
+                "setup",
+                br#"
+                late_count = 0
+                late_meta = { __gc = function() late_count = late_count + 1 end }
+                late_keys = setmetatable({}, { __mode = "k" })
+                local target = newproxy(false)
+                late_keys[target] = true
+                local active = newproxy(true)
+                getmetatable(active).__gc = function() end
+                for i = 1, 60 do local _ = newproxy(active) end
+                return target
+                "#,
+            )
+            .expect("setup");
+        let target = targets[0];
+        let Value::Table(meta) = lua.global("late_meta").expect("metatable") else {
+            panic!("expected a table");
+        };
+        let key = lua.string(b"__gc").expect("key");
+        if !attach {
+            lua.vm()
+                .set_value_metatable(target, Some(meta))
+                .expect("make the target initially finalizable");
+        }
+        assert!(pause_gc_marking(&mut lua, |stage| matches!(
+            stage,
+            super::AtomicStage::CommitFinalizers { .. }
+        )));
+        let vm = lua.vm();
+        vm.heap.fuel.left = 100_000;
+        if attach {
+            vm.set_value_metatable(target, Some(meta))
+                .expect("attach the already marked metatable to the target");
+        } else {
+            vm.raw_set(meta, key, Value::Nil)
+                .expect("remove the staged target's metamethod");
+        }
+        vm.gc_complete().expect("finish collection");
+        lua.run_finalizers().expect("run finalizers");
+        let result = lua
+            .exec("check", b"return late_count, next(late_keys) == nil")
+            .expect("check finalizer and weak key");
+        assert_eq!(
+            result,
+            [
+                Value::Number(if attach { 1.0 } else { 0.0 }),
+                Value::Boolean(!attach)
+            ]
         );
     }
 }
@@ -3075,6 +3173,10 @@ fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_at
         fuel_with_gc >= fuel_without_gc + 100,
         "fast path must save SeparateFinalizers walk fuel (without={fuel_without_gc}, with={fuel_with_gc})"
     );
+    assert!(
+        fuel_with_gc <= fuel_without_gc + 160,
+        "marking live userdata must not stage them for a second pass (without={fuel_without_gc}, with={fuel_with_gc})"
+    );
 
     lua.exec("drop_all", b"live_proxies = nil; collectgarbage()")
         .expect("drop_all");
@@ -3104,9 +3206,17 @@ fn queued_finalizers_wait_for_sweeping_and_then_run_one_at_a_time() {
     let gc_key = lua.string(b"__gc").expect("key");
     lua.raw_set_unmetered(metatable, gc_key, callback)
         .expect("metamethod");
-    for id in [1_u32, 2] {
+    let userdata = [1_u32, 2].map(|id| {
         lua.userdata(Box::new(id), Some(metatable))
-            .expect("userdata");
+            .expect("userdata")
+    });
+    for value in userdata {
+        lua.pin(value).expect("pin userdata");
+    }
+    lua.collect().expect("baseline with the same live objects");
+    let memory_before_queue = lua.memory();
+    for value in userdata {
+        assert!(lua.unpin(value).expect("unpin userdata"));
     }
 
     enter_sweeping(&mut lua);
@@ -3118,6 +3228,11 @@ fn queued_finalizers_wait_for_sweeping_and_then_run_one_at_a_time() {
     vm.gc_complete().expect("finish sweeping");
     vm.gc_collect_without_finalizers()
         .expect("pending userdata stay rooted on another sweep");
+    assert_eq!(
+        vm.heap.memory,
+        memory_before_queue + vm.heap.finalizers.bytes(),
+        "the pending queue adds its capacity to the live footprint"
+    );
 
     assert!(!vm.run_one_pending_finalizer().expect("first finalizer"));
     assert_eq!(*log.lock().unwrap(), [2]);
@@ -3125,6 +3240,109 @@ fn queued_finalizers_wait_for_sweeping_and_then_run_one_at_a_time() {
     assert_eq!(*log.lock().unwrap(), [2, 1]);
     assert!(vm.run_one_pending_finalizer().expect("queue is empty"));
     assert_eq!(*log.lock().unwrap(), [2, 1]);
+    assert_eq!(vm.heap.finalizers.bytes(), 0);
+}
+
+#[test]
+fn gc_noncallable_finalizer_restores_stack_without_creating_frames() {
+    let mut lua = fresh_gc_lua();
+    lua.exec(
+        "setup",
+        b"local o = newproxy(true); getmetatable(o).__gc = false; o = nil",
+    )
+    .expect("setup");
+    let vm = lua.vm();
+    vm.gc_collect_without_finalizers().expect("queue finalizer");
+    vm.push(SlotVal::Boolean(true)).expect("sentinel");
+    vm.top = 1;
+    let err = vm.run_finalizers().expect_err("noncallable finalizer");
+    let crate::LuaError::Runtime(thrown) = err else {
+        panic!("expected runtime error, got {err:?}");
+    };
+    let message =
+        std::str::from_utf8(vm.bytes(thrown.value).expect("error string")).expect("UTF-8");
+    assert!(message.contains("attempt to call"), "{message}");
+    assert_eq!(vm.stack.as_slice(), [SlotVal::Boolean(true)]);
+    assert_eq!(vm.top, 1);
+    assert!(vm.frames.is_empty());
+}
+
+#[test]
+fn gc_shrinks_an_empty_finalizer_queue_when_a_finalizer_starts_a_sweep() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let metatable = lua.new_table().expect("metatable");
+    let key = lua.string(b"__gc").expect("key");
+    let callback = lua
+        .function(
+            "start_sweep",
+            Arc::new(|vm, _args| {
+                vm.gc_start()?;
+                vm.gc_advance(usize::MAX)?;
+                assert_eq!(vm.heap.phase, Phase::Sweeping);
+                Ok(0)
+            }),
+        )
+        .expect("callback");
+    lua.raw_set_unmetered(metatable, key, callback)
+        .expect("metamethod");
+    lua.userdata(Box::new(()), Some(metatable))
+        .expect("userdata");
+
+    let vm = lua.vm();
+    vm.gc_collect_without_finalizers().expect("queue userdata");
+    let queue_bytes = vm.heap.finalizers.bytes();
+    assert!(queue_bytes > 0);
+    assert!(vm.run_one_pending_finalizer().expect("invoke finalizer"));
+    assert_eq!(vm.heap.phase, Phase::Sweeping);
+    assert_eq!(vm.heap.finalizers.bytes(), queue_bytes);
+
+    vm.gc_complete().expect("finish non-shrinking sweep");
+    assert_eq!(vm.heap.finalizers.bytes(), queue_bytes);
+    vm.gc_collect_without_finalizers().expect("shrinking sweep");
+    assert_eq!(vm.heap.finalizers.bytes(), 0);
+}
+
+#[test]
+fn gc_finalizer_entry_limits_leave_the_userdata_queued_until_retry() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let metatable = lua.new_table().expect("metatable");
+    let key = lua.string(b"__gc").expect("key");
+    let callback = lua
+        .function("finalize", Arc::new(|_vm, _args| Ok(0)))
+        .expect("callback");
+    lua.raw_set_unmetered(metatable, key, callback)
+        .expect("metamethod");
+    lua.userdata(Box::new(()), Some(metatable))
+        .expect("userdata");
+
+    let vm = lua.vm();
+    vm.gc_collect_without_finalizers().expect("queue userdata");
+    assert_eq!(vm.heap.finalizers.len(), 1);
+    let fuel = vm.heap.fuel.left;
+    vm.heap.fuel.left = 3;
+    assert!(matches!(
+        vm.run_one_pending_finalizer(),
+        Err(crate::LuaError::Limit(Limit::FuelPerCall))
+    ));
+    assert_eq!(vm.heap.finalizers.len(), 1);
+
+    vm.heap.fuel.left = fuel;
+    assert_eq!(vm.stack.capacity(), 0, "the callback needs stack growth");
+    vm.heap.transient = vm.heap.ceiling() - vm.heap.memory;
+    assert!(matches!(
+        vm.run_one_pending_finalizer(),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert_eq!(vm.heap.finalizers.len(), 1);
+    assert_eq!(vm.stack.capacity(), 0);
+
+    vm.heap.transient = 0;
+    assert!(vm.run_one_pending_finalizer().expect("retry finalizer"));
+    assert!(vm.heap.finalizers.is_empty());
 }
 
 #[test]
