@@ -722,8 +722,8 @@ impl Vm {
     ) -> Result<Trampoline, LuaError> {
         self.stack.truncate(slot + 1 + count);
         match builtin {
-            ResumableBuiltin::Pcall => self.start_protected(slot, count, want, false),
-            ResumableBuiltin::Xpcall => self.start_protected(slot, count, want, true),
+            ResumableBuiltin::Pcall => self.start_protected(slot, count, want, site, false),
+            ResumableBuiltin::Xpcall => self.start_protected(slot, count, want, site, true),
             ResumableBuiltin::Tostring => self.start_tostring(slot, count, want, site),
             ResumableBuiltin::TableMove => self.start_table_move(slot, count, want, site),
             ResumableBuiltin::TableForeach => self.start_table_foreach(slot, count, want, site),
@@ -739,19 +739,22 @@ impl Vm {
         slot: usize,
         count: usize,
         want: i32,
+        site: CallSite,
         xpcall: bool,
     ) -> Result<Trampoline, LuaError> {
-        let name = if xpcall { "xpcall" } else { "pcall" };
-        let needed = if xpcall { 2 } else { 1 };
-        if count < needed {
-            let message = format!("bad argument #{} to '{name}' (value expected)", count + 1);
-            return Err(self.error(message));
-        }
         let handler = if xpcall {
+            self.with_builtin_args(slot, count, site, |vm, args| {
+                vm.check_any_slot(args, 0)?;
+                vm.check_callback(args, 1)
+            })?;
             self.stack.remove(slot + 2)
         } else {
+            if count == 0 {
+                return Err(self.error("bad argument #1 to 'pcall' (value expected)"));
+            }
             SlotVal::Nil
         };
+        let needed = if xpcall { 2 } else { 1 };
         let inner_count = count - needed;
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
         let depth = self.frames.len();
@@ -770,6 +773,14 @@ impl Vm {
             site: CallSite::Native,
             has_cont: true,
         })
+    }
+
+    fn check_callback(&mut self, args: Args, index: usize) -> Result<SlotVal, LuaError> {
+        let value = self.arg_slot(args, index);
+        if !matches!(value, SlotVal::Function(_)) {
+            return Err(self.arg_type_error(args, index, "function"));
+        }
+        Ok(value)
     }
 
     #[inline(never)]
@@ -911,7 +922,7 @@ impl Vm {
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
-            let func = vm.arg_slot(args, 1);
+            let func = vm.check_callback(args, 1)?;
             Ok((table, func))
         })?;
         let call_slot = self.scratch_call_slot(slot);
@@ -986,7 +997,7 @@ impl Vm {
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
-            let func = vm.arg_slot(args, 1);
+            let func = vm.check_callback(args, 1)?;
             Ok((table, func))
         })?;
         let len = tbl_len(self, table);

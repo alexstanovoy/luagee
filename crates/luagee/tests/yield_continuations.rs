@@ -78,6 +78,28 @@ fn sort_preserves_comparison_operands_when_the_callback_mutates_the_table() {
     run_capture(Limits::DEFAULT, KEYS_A, GcStress::Full, source).unwrap();
 }
 
+#[test]
+fn protected_handler_and_foreach_callbacks_must_be_functions() {
+    let source = r#"
+        local ran = false
+        local function body() ran = true end
+        local callable = setmetatable({}, {__call = body})
+        for _, builtin in ipairs({xpcall, table.foreach, table.foreachi}) do
+            local arg = builtin == xpcall and body or {}
+            for _, callback in ipairs({false, callable}) do
+                local ok, message = pcall(builtin, arg, callback)
+                assert(not ok and message:find("function expected", 1, true), "accepted nonfunction callback")
+            end
+            local ok, message = pcall(builtin, arg)
+            assert(not ok and message:find("function expected", 1, true), "accepted missing callback")
+            ok, message = pcall(builtin, arg, nil)
+            assert(not ok and message:find("function expected", 1, true), "accepted nil callback")
+        end
+        assert(not ran)
+    "#;
+    run_capture(Limits::DEFAULT, KEYS_A, GcStress::Off, source).unwrap();
+}
+
 fn run_capture(
     limits: Limits,
     keys: Keys,
