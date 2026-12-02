@@ -1,8 +1,8 @@
 # luagee
 
-A standalone sandboxed Lua 5.1 interpreter with LuaJIT 2.1 extensions in safe Rust (`#![forbid(unsafe_code)]`, zero runtime dependencies) for hosts that run untrusted scripts under hard fuel, memory, and size bounds and need reproducible results. When a script crosses any limit, execution stops with an uncatchable `Error::Limit` while the host stays running.
+A standalone sandboxed Lua 5.1 interpreter with LuaJIT 2.1 extensions in safe Rust (`#![forbid(unsafe_code)]`, zero runtime dependencies). Fuel, memory, and source budgets stop execution with an uncatchable `Error::Limit`. Bounds such as string length and call depth raise catchable Lua errors.
 
-Sibling projects: `luagee` itself is general-purpose and game-agnostic; `bota` embeds it via `bota_lua` to host sandboxed Lua bot scripts (`gemdota`, `radovid`, `heatel`, and `dotadem` are the other sibling projects).
+`bota` embeds `luagee` via `bota_lua` to run sandboxed Lua bot scripts.
 
 ## What works today
 
@@ -10,13 +10,16 @@ Sibling projects: `luagee` itself is general-purpose and game-agnostic; `bota` e
 - **Hard resource bounds:** pre-charged fuel per VM instruction and stdlib operation, interpreter-tracked memory cap, and limits on string length, call depth, syntax/pattern depth, source size, and native recursion.
 - **No ambient authority & hash-flooding resistance:** no `io`, `os`, `ffi`, JIT, or bytecode loading (modules load only through the host's `Loader`, or confined `FolderLoader` with default feature `fs`); table keys use host-keyed SipHash-1-3.
 - **Deterministic:** execution, iteration order, errors, fuel, and memory depend only on source, host calls, limits, random seed, and crate version; `MathMode::Deterministic` is the default so transcendental math is bit-exact across IEEE 754 binary64 platforms unless a host opts into `MathMode::Native` (see [docs/guarantees.md](docs/guarantees.md)).
-- **Conformance & performance:** checked against LuaJIT 2.1 (81 scripts), PUC Lua 5.1 (16 files), LuaJIT test cleanup (378 cases), Luau Lua-5.1 tests (15 files), 161 hostile scripts, and 7 fuzz targets; measured at `1.15x` C Lua 5.1 time and `11/11` external stress tests (see [docs/benchmarks.md](docs/benchmarks.md)).
+- **Conformance and performance.** The gate runs Lua 5.1, LuaJIT 2.1, and Lua 5.1-compatible Luau cases, hostile scripts, differential fuzzing, and WASI corpora. The 15 extended suites cover Rust, mlua, and C embeddings. [Benchmarks](docs/benchmarks.md) · [Extended suites](docs/development.md)
+- **Garbage collection and coroutines.** Weak keys use ephemeron semantics, and userdata `__gc` finalizers run in reverse creation order under the resource bounds. Coroutines can yield across Lua metamethods and supported library callbacks. [Language differences](docs/differences.md)
 
-## What is missing
+## Embedding crates
 
-- Lua 5.1 + LuaJIT-flavored only (not Lua 5.2+).
-- No JIT compiler, no C API, and no `io`, `os`, or `ffi`; weak tables and `__gc` finalizers have no effect.
-- Pre-1.0 API (`0.1.x` on crates.io).
+- `luagee` exposes the Rust interpreter and host callback API.
+- `luagee_mlua` provides an mlua-compatible Rust facade for sandboxed scripts.
+- `luagee_capi` provides Lua 5.1-compatible C headers and a library for C hosts.
+
+The workspace version is `0.1.x`. The dialect targets Lua 5.1 with LuaJIT extensions and executes source through the interpreter. [Embedding guide](docs/embedding.md) · [Language differences](docs/differences.md)
 
 ## Quick start
 

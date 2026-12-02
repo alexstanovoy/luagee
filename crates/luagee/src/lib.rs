@@ -33,12 +33,11 @@
 //! programs (`tools/lua_diff`): its numbers (literals and `tonumber` with `0x` floats, `0b`, `inf`, `nan`; `%.14g`
 //! printing), its library extensions (`goto`, `bit`, `string.buffer`, `string.rep`'s separator, 64-bit `%d`/`%x`,
 //! `table.getn`, `foreach`, `maxn`, `table.new`, `table.clear`, `table.nkeys`, `table.isempty`, `table.isarray`,
-//! `table.clone`, `package.loaders`, `coroutine.isyieldable`, plus the conflict-free `utf8` library), its error
-//! messages, and a coroutine yielding through `pcall`. Where
-//! it differs: a coroutine cannot yield inside a metamethod or a library callback (a `table.sort` comparator, a
-//! `gsub` function), as in Lua 5.1; userdata `__gc` finalizers run deterministically in reverse creation order under
-//! fuel and memory bounds, while weak tables (`__mode`) use deterministic ephemeron semantics for weak keys; and the
-//! syntax that only recent LuaJIT builds accept (`//`, `&`, `<<`, `!=`, `+=`) does not parse.
+//! `table.clone`, `package.loaders`, and `coroutine.isyieldable`), plus the `utf8` library. Coroutines can yield
+//! through Lua metamethods, protected calls, `table.sort` comparators, and `string.gsub` replacements. Host callbacks,
+//! finalizers, and the other boundaries listed in `docs/differences.md` require synchronous completion.
+//! Userdata `__gc` finalizers run in reverse creation order under fuel and memory bounds. Weak tables (`__mode`) use
+//! deterministic ephemeron semantics for weak keys.
 //!
 //! # Determinism
 //!
