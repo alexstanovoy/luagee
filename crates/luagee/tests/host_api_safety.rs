@@ -53,6 +53,7 @@ pub fn contracts() {
     callback_loop_results_remain_charged_until_return();
     new_boundary_apis_reject_stale_and_foreign_handles();
     syntax_error_line_survives_colons_in_chunk_name();
+    public_vm_lua_entering_methods_unwind_frames_on_caught_error();
     #[cfg(not(target_arch = "wasm32"))]
     with_budget_panic_retires_the_interpreter();
     #[cfg(not(target_arch = "wasm32"))]
@@ -743,4 +744,164 @@ fn syntax_error_line_survives_colons_in_chunk_name() {
         ),
         "{ended:?}"
     );
+}
+
+#[cfg_attr(test, test)]
+fn public_vm_lua_entering_methods_unwind_frames_on_caught_error() {
+    let mut lua = interpreter();
+    register(
+        &mut lua,
+        "catch_get",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let b = vm.arg(args, 1);
+            let err = vm.get_table(a, b).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_set",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let b = vm.arg(args, 1);
+            let c = vm.arg(args, 2);
+            let err = vm.set_table(a, b, c).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_len",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let err = vm.len(a).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_eq",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let b = vm.arg(args, 1);
+            let err = vm.values_equal(a, b).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_lt",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let b = vm.arg(args, 1);
+            let err = vm.values_less_than(a, b).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_concat",
+        Arc::new(|vm, args| {
+            let a = vm.arg(args, 0);
+            let b = vm.arg(args, 1);
+            let err = vm.concat_values(&[a, b]).is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_gc_collect",
+        Arc::new(|vm, _| {
+            let err = vm.gc_collect().is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_gc_step",
+        Arc::new(|vm, _| {
+            let mut saw_err = false;
+            for _ in 0..512 {
+                match vm.gc_step(64) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(_) => {
+                        saw_err = true;
+                        break;
+                    }
+                }
+            }
+            vm.results(&[Value::Boolean(saw_err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_run_fin",
+        Arc::new(|vm, _| {
+            vm.gc_collect_without_finalizers()?;
+            let err = vm.run_pending_finalizers().is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+    register(
+        &mut lua,
+        "catch_run_one_fin",
+        Arc::new(|vm, _| {
+            vm.gc_collect_without_finalizers()?;
+            let err = vm.run_one_pending_finalizer().is_err();
+            vm.results(&[Value::Boolean(err)])
+        }),
+    );
+
+    let out = lua
+        .exec(
+            "unwind_check",
+            b"
+            local function deeper(msg)
+                local a, b, c = 1, 2, 3
+                error(msg .. ':' .. (a + b + c))
+            end
+            local function boom(msg)
+                return deeper(msg)
+            end
+            local mt = {
+                __index = function() return boom('idx') end,
+                __newindex = function() return boom('newidx') end,
+                __len = function() return boom('len') end,
+                __eq = function() return boom('eq') end,
+                __lt = function() return boom('lt') end,
+                __concat = function() return boom('cat') end,
+            }
+            local a = setmetatable({}, mt)
+            local b = setmetatable({}, mt)
+            local ud = newproxy(true)
+            getmetatable(ud).__len = function() return boom('len') end
+            local function spawn_bad_proxy()
+                local p = newproxy(true)
+                getmetatable(p).__gc = function() return boom('gc') end
+            end
+            local function outer()
+                assert(catch_get(a, 'x') == true)
+                assert(catch_set(a, 'x', 1) == true)
+                assert(catch_len(ud) == true)
+                assert(catch_eq(a, b) == true)
+                assert(catch_lt(a, b) == true)
+                assert(catch_concat(a, b) == true)
+                spawn_bad_proxy()
+                assert(catch_gc_collect() == true)
+                spawn_bad_proxy()
+                assert(catch_gc_step() == true)
+                spawn_bad_proxy()
+                assert(catch_run_fin() == true)
+                spawn_bad_proxy()
+                assert(catch_run_one_fin() == true)
+                return 'ok'
+            end
+            return outer()
+            ",
+        )
+        .expect("caught errors in host Vm::* methods must cleanly unwind frames");
+    assert_eq!(out.len(), 1);
+    assert_eq!(lua.bytes(out[0]), Some(b"ok".as_slice()));
 }

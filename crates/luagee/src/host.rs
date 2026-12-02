@@ -309,8 +309,10 @@ impl Vm {
             let depth = vm.frames.len();
             let cont_depth = vm.conts.len();
             let top = vm.top;
+            let call_site = vm.call_site;
             let result = f(vm).map_err(|error| vm.locate(error, None));
             vm.yielding = false;
+            vm.call_site = call_site;
             vm.frames.truncate(depth);
             if result.is_err() {
                 vm.unwind_conts_on_error(cont_depth);
@@ -626,36 +628,42 @@ impl Vm {
 
     /// Metamethod-aware `object[key]` (`__index`).
     pub fn get_table(&mut self, object: Value, key: Value) -> Result<Value, LuaError> {
-        self.charge_fuel(1)?;
-        self.validate(object)?;
-        self.validate(key)?;
-        let slot = self.index(
-            SlotVal::from_validated(object),
-            SlotVal::from_validated(key),
-        )?;
-        Ok(self.to_value(slot))
+        self.reentrant_op(|vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(object)?;
+            vm.validate(key)?;
+            let slot = vm.index(
+                SlotVal::from_validated(object),
+                SlotVal::from_validated(key),
+            )?;
+            Ok(vm.to_value(slot))
+        })
     }
 
     /// Metamethod-aware `object[key] = value` (`__newindex`).
     pub fn set_table(&mut self, object: Value, key: Value, value: Value) -> Result<(), LuaError> {
-        self.charge_fuel(1)?;
-        self.validate(object)?;
-        self.validate(key)?;
-        self.validate(value)?;
-        self.set_index(
-            SlotVal::from_validated(object),
-            SlotVal::from_validated(key),
-            SlotVal::from_validated(value),
-        )?;
-        Ok(())
+        self.reentrant_op(|vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(object)?;
+            vm.validate(key)?;
+            vm.validate(value)?;
+            vm.set_index(
+                SlotVal::from_validated(object),
+                SlotVal::from_validated(key),
+                SlotVal::from_validated(value),
+            )?;
+            Ok(())
+        })
     }
 
     /// Metamethod-aware `#value` (`__len`).
     pub fn len(&mut self, value: Value) -> Result<Value, LuaError> {
-        self.charge_fuel(1)?;
-        self.validate(value)?;
-        let slot = self.length(SlotVal::from_validated(value))?;
-        Ok(self.to_value(slot))
+        self.reentrant_op(|vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(value)?;
+            let slot = vm.length(SlotVal::from_validated(value))?;
+            Ok(vm.to_value(slot))
+        })
     }
 
     /// Integer-keyed raw table read `table[index]` without metamethods.
@@ -690,18 +698,22 @@ impl Vm {
 
     /// Metamethod-aware equality (`==`, calling `__eq`).
     pub fn values_equal(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
-        self.charge_fuel(1)?;
-        self.validate(a)?;
-        self.validate(b)?;
-        self.equal(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        self.reentrant_op(|vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(a)?;
+            vm.validate(b)?;
+            vm.equal(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        })
     }
 
     /// Metamethod-aware less-than (`<`, calling `__lt`).
     pub fn values_less_than(&mut self, a: Value, b: Value) -> Result<bool, LuaError> {
-        self.charge_fuel(1)?;
-        self.validate(a)?;
-        self.validate(b)?;
-        self.less_than(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        self.reentrant_op(|vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(a)?;
+            vm.validate(b)?;
+            vm.less_than(SlotVal::from_validated(a), SlotVal::from_validated(b))
+        })
     }
 
     /// Metamethod-aware concatenation (`..`, right-to-left) of `values`.
@@ -713,24 +725,19 @@ impl Vm {
             self.validate(values[0])?;
             return Ok(values[0]);
         }
-        for &v in values {
-            self.validate(v)?;
-        }
-        let first = self.stack.len();
-        let top = self.top;
-        for &v in values {
-            if let Err(err) = self.push(SlotVal::from_validated(v)) {
-                self.stack.truncate(first);
-                self.top = top;
-                return Err(err);
+        self.reentrant_op(|vm| {
+            for &v in values {
+                vm.validate(v)?;
             }
-        }
-        let last = self.stack.len() - 1;
-        let mut culprit = None;
-        let result = self.concat(first, last, &mut culprit);
-        self.stack.truncate(first);
-        self.top = top;
-        result.map(|slot| self.to_value(slot))
+            let first = vm.stack.len();
+            for &v in values {
+                vm.push(SlotVal::from_validated(v))?;
+            }
+            let last = vm.stack.len() - 1;
+            let mut culprit = None;
+            let slot = vm.concat(first, last, &mut culprit)?;
+            Ok(vm.to_value(slot))
+        })
     }
 
     /// The raw border length (`#t`) of a live table, or `None` if stale/collected.
@@ -1288,7 +1295,7 @@ impl Vm {
     /// Runs a full garbage collection cycle, including all pending userdata `__gc` finalizers.
     pub fn gc_collect(&mut self) -> Result<(), LuaError> {
         self.check_active()?;
-        self.unwind_scope(Vm::collect)
+        self.reentrant_op(Vm::collect)
     }
 
     /// Runs a full mark-and-sweep cycle without executing pending userdata `__gc` finalizers.
@@ -1313,20 +1320,20 @@ impl Vm {
     /// Executes all currently queued userdata `__gc` finalizers in reverse creation order under active limits.
     pub fn run_pending_finalizers(&mut self) -> Result<(), LuaError> {
         self.check_active()?;
-        self.unwind_scope(Vm::run_finalizers)
+        self.reentrant_op(Vm::run_finalizers)
     }
 
     /// Executes at most one currently queued userdata `__gc` finalizer; returns `true` when the queue is empty.
     pub fn run_one_pending_finalizer(&mut self) -> Result<bool, LuaError> {
         self.check_active()?;
-        self.unwind_scope(Vm::run_one_finalizer)
+        self.reentrant_op(Vm::run_one_finalizer)
     }
 
     /// Advances incremental garbage collection by `budget` units (or runs one pending finalizer after sweep);
     /// returns `true` when a cycle finishes with no pending finalizers left.
     pub fn gc_step(&mut self, budget: usize) -> Result<bool, LuaError> {
         self.check_active()?;
-        self.unwind_scope(|vm| {
+        self.reentrant_op(|vm| {
             if vm.heap.phase == Phase::Idle && !vm.heap.finalizers.is_empty() {
                 return vm.run_one_finalizer();
             }
