@@ -2,7 +2,7 @@
 # Extended external test suites (kept outside the offline `cargo test` merge gate because they download
 # large or non-MIT external corpora into gitignored `temp/suites/`).
 #
-#   tools/extended_suites.sh            run all 7 extended suites (factorio, faf, kividb, openra, aergo, luanti, recoil)
+#   tools/extended_suites.sh            run all 15 extended suites
 #   tools/extended_suites.sh all        same as above
 #   tools/extended_suites.sh factorio   run the Factorio data-stage suite (131K+ LOC) and verify 4 hard invariants:
 #                                         1. Hash-key independence (Keys::hash A vs B -> bit-identical pairs() SHA-256 & fuel)
@@ -11,11 +11,14 @@
 #                                         4. Reference Lua equivalence (sorted data.raw SHA-256 & counts vs LuaJIT -joff)
 #   tools/extended_suites.sh faf        run the SupCom FAF core Lua suite (FAForever/fa) and verify 4 hard invariants + golden SHA-256 pins
 #   tools/extended_suites.sh kividb     run the kividb Lua scripting & parallel-scripts suite over luagee_mlua + Send + golden SHA-256 pins
-#   tools/extended_suites.sh capi       run all 4 C-API external suites (openra, aergo, luanti, recoil)
+#   tools/extended_suites.sh capi       run all 5 C-API external suites (openra, aergo, luanti, recoil, mpv)
 #   tools/extended_suites.sh openra     run OpenRA campaign/mission C-API suite (GPL-3.0 fetched, pinned SHA-256)
 #   tools/extended_suites.sh aergo      run Aergo smart-contract C-API suite (MIT fetched, utf8 + fuel + __gc)
 #   tools/extended_suites.sh luanti     run Luanti builtin/common busted C-API suite (LGPL-2.1 fetched, 137 specs)
 #   tools/extended_suites.sh recoil     run RecoilEngine (SpringRTS) C-API suite (GPL-2.0 fetched, newproxy+__gc)
+#   tools/extended_suites.sh mpv        run mpv assdraw and options through the C API
+#   tools/extended_suites.sh SUITE      run one Wave-2 Lua suite (libdeflate, fennel, mlcache, jumper,
+#                                      teal, inspect, awesome) across seeds, GC modes, WASI and references
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here"
@@ -73,6 +76,12 @@ ensure_ref_built() {
     ref_built=1
 }
 
+stage_wave2() {
+    local name=$1 stage=$2
+    echo "== [$name] stage pinned upstream Lua fixtures (SHA-256 verified)"
+    python3 -I tools/suites/wave2.py stage "$name" "$stage" --fetch
+}
+
 # Compile & run a C11 C-API harness under GCC (.so + .a), Clang (.so + .a), ref LuaJIT (-joff),
 # and optionally ref PUC Lua 5.1.5, verifying pinned golden SHA-256, exact fuel, and __gc counts.
 run_capi_suite_generic() {
@@ -88,15 +97,28 @@ run_capi_suite_generic() {
     local pin_full_sha=${10}
     local pin_fuel=${11}
     local pin_gc=${12}
+    local pin_memory=${13:-} pin_stress_fuel=${14:-} pin_stress_memory=${15:-}
+    local cflags=(-std=c11 -O2 -Wall -Wextra -Werror)
+    if [ "$suite_name" = mpv ]; then
+        cflags+=(-DNDEBUG)
+    fi
 
     ensure_capi_built
     ensure_ref_built
 
-    echo "== [$suite_name] fetch pinned upstream Lua corpus (SHA-256 verified)"
-    local fetched_dir
-    fetched_dir=$("$fetch_script")
-    local suite_dir="temp/suites/$suite_name"
-    assert_eq "$suite_name fetched path" "$fetched_dir" "$here/$suite_dir"
+    local suite_dir
+    if [ -n "$fetch_script" ]; then
+        echo "== [$suite_name] fetch pinned upstream Lua corpus (SHA-256 verified)"
+        local fetched_dir
+        fetched_dir=$("$fetch_script")
+        suite_dir="temp/suites/$suite_name"
+        assert_eq "$suite_name fetched path" "$fetched_dir" "$here/$suite_dir"
+    else
+        mkdir -p temp/suites/wave2
+        suite_dir=$(mktemp -d "temp/suites/wave2/.${suite_name}.XXXXXX")
+        CLEANUP_FILES+=("$suite_dir")
+        stage_wave2 "$suite_name" "$suite_dir"
+    fi
 
     local tmpdir
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/luagee-suite-${suite_name}.XXXXXX")
@@ -113,12 +135,12 @@ run_capi_suite_generic() {
         for link_kind in so a; do
             local bin="$tmpdir/${suite_name}_${compiler}_${link_kind}"
             if [ "$link_kind" = "so" ]; then
-                "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_LUAGEE=1 \
+                "$compiler" "${cflags[@]}" -DHARNESS_LUAGEE=1 \
                     -I"$inc" -I"$suites_inc" "$harness_src" \
                     -L"$capi_libdir" -Wl,-rpath,"$capi_libdir" -lluagee_capi -lm \
                     -o "$bin"
             else
-                "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_LUAGEE=1 \
+                "$compiler" "${cflags[@]}" -DHARNESS_LUAGEE=1 \
                     -I"$inc" -I"$suites_inc" "$harness_src" \
                     "$capi_libdir/libluagee_capi.a" -lpthread -ldl -lm \
                     -o "$bin"
@@ -152,6 +174,13 @@ run_capi_suite_generic() {
             assert_eq "$suite_name/$compiler.$link_kind seed-B udata_gc" "$gc_b" "$pin_gc"
             assert_eq "$suite_name/$compiler.$link_kind gc-stress udata_gc" "$gc_gc" "$pin_gc"
 
+            if [ -n "$pin_memory" ]; then
+                assert_eq "$suite_name/$compiler.$link_kind seed-A memory" "$(extract_field "$line_a" memory)" "$pin_memory"
+                assert_eq "$suite_name/$compiler.$link_kind seed-B memory" "$(extract_field "$line_b" memory)" "$pin_memory"
+                assert_eq "$suite_name/$compiler.$link_kind gc-stress memory" "$(extract_field "$line_gc" memory)" "$pin_stress_memory"
+                assert_eq "$suite_name/$compiler.$link_kind gc-stress $fuel_key" "$(extract_field "$line_gc" "$fuel_key")" "$pin_stress_fuel"
+            fi
+
             if [ -n "$full_sha_key" ]; then
                 local f_a f_b f_gc
                 f_a=$(extract_field "$line_a" "$full_sha_key")
@@ -166,7 +195,7 @@ run_capi_suite_generic() {
 
     # Cross-check against reference LuaJIT 2.1 (-joff) linked to the exact same C harness!
     local ref_lj_bin="$tmpdir/${suite_name}_ref_luajit"
-    gcc -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_REF_LUAJIT=1 \
+    gcc "${cflags[@]}" -DHARNESS_REF_LUAJIT=1 \
         -I"$ref_luajit_dir" -I"$suites_inc" "$harness_src" \
         "$ref_luajit_dir/libluajit.a" -ldl -lm \
         -o "$ref_lj_bin"
@@ -180,7 +209,7 @@ run_capi_suite_generic() {
     # Cross-check against reference PUC Lua 5.1.5 when suite does not require LuaJIT bit lib
     if [ "$check_lua51" = "1" ]; then
         local ref_51_bin="$tmpdir/${suite_name}_ref_lua51"
-        gcc -std=c11 -O2 -Wall -Wextra -Werror -DHARNESS_REF_LUA51=1 \
+        gcc "${cflags[@]}" -DHARNESS_REF_LUA51=1 \
             -I"$ref_lua51_dir" -I"$suites_inc" "$harness_src" \
             "$ref_lua51_dir/liblua.a" -ldl -lm \
             -o "$ref_51_bin"
@@ -254,6 +283,51 @@ run_recoil() {
         "" \
         1679069 \
         40
+}
+
+run_mpv() {
+    run_capi_suite_generic \
+        mpv MPV-SUITE-OK "" tools/suites/mpv_capi_harness.c \
+        1 sha256 "" fuel \
+        e8d9bd09a5ed5e36a3e993276ee81e7293cb41173f292557169bc80adba0d9e0 \
+        "" 4566 0 124752 4566 95717
+}
+
+run_capi_suites() {
+    run_openra
+    run_aergo
+    run_luanti
+    run_recoil
+    run_mpv
+}
+
+wave2_built=0
+wave2_wasmtime=
+ensure_wave2_built() {
+    if [ "$wave2_built" = 1 ]; then
+        return 0
+    fi
+    ensure_ref_built
+    echo "== build external_suite for native and wasm32-wasip1"
+    wave2_wasmtime=$(tools/wasm.sh runner)
+    cargo build --locked --profile test-release -p luagee --example external_suite
+    cargo rustc --locked --profile test-release -p luagee --example external_suite --target wasm32-wasip1 -- \
+        -C link-arg=-zstack-size=$((512 << 10))
+    wave2_built=1
+}
+
+run_wave2_lua() {
+    local name=$1
+    local stage target_dir=${CARGO_TARGET_DIR:-target}
+    ensure_wave2_built
+    mkdir -p temp/suites/wave2
+    stage=$(mktemp -d "temp/suites/wave2/.${name}.XXXXXX")
+    CLEANUP_FILES+=("$stage")
+    stage_wave2 "$name" "$stage"
+    python3 -I tools/suites/wave2.py verify "$name" "$stage" \
+        "$target_dir/test-release/examples/external_suite" "$wave2_wasmtime" \
+        "$target_dir/wasm32-wasip1/test-release/examples/external_suite.wasm" \
+        "$ref_luajit_dir/luajit" "$ref_lua51_dir/lua"
 }
 
 run_factorio() {
@@ -525,10 +599,10 @@ all)
     run_factorio
     run_faf
     run_kividb
-    run_openra
-    run_aergo
-    run_luanti
-    run_recoil
+    run_capi_suites
+    for suite in libdeflate fennel mlcache jumper teal inspect awesome; do
+        run_wave2_lua "$suite"
+    done
     ;;
 factorio)
     run_factorio
@@ -540,10 +614,7 @@ kividb)
     run_kividb
     ;;
 capi)
-    run_openra
-    run_aergo
-    run_luanti
-    run_recoil
+    run_capi_suites
     ;;
 openra)
     run_openra
@@ -557,8 +628,14 @@ luanti)
 recoil)
     run_recoil
     ;;
+mpv)
+    run_mpv
+    ;;
+libdeflate|fennel|mlcache|jumper|teal|inspect|awesome)
+    run_wave2_lua "$1"
+    ;;
 *)
-    sed -n '2,18p' "$0"
+    sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"
     exit 2
     ;;
 esac

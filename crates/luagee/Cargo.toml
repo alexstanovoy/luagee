@@ -39,6 +39,10 @@ required-features = ["fs"]
 name = "faf_suite"
 required-features = ["fs"]
 
+[[example]]
+name = "external_suite"
+required-features = ["fs"]
+
 [[test]]
 name = "corpus"
 required-features = ["fs"]

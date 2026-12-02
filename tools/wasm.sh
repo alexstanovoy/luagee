@@ -6,6 +6,7 @@
 #                          input run as a script), on one thread and less stack than wasm's defaults: what the merge
 #                          gate runs, including deterministic math's pinned binary64 results
 #   tools/wasm.sh deterministic  run just the deterministic math pinned-bits test under wasmtime
+#   tools/wasm.sh runner    install the WASI target if needed and print the pinned wasmtime path
 #   tools/wasm.sh size     the size of a minimal host embedding luagee (release, then wasm-opt -Oz)
 #   tools/wasm.sh bench    tools/bench kernels, native against wasmtime, interleaved, median of 5
 #
@@ -65,6 +66,10 @@ pinned_math() {
 }
 
 case "${1:-}" in
+runner)
+    need_target
+    wasmtime
+    ;;
 deterministic)
     need_target
     pinned_math "$(wasmtime)"
