@@ -591,8 +591,10 @@ pub struct Vm {
     pub(crate) gc_shrink: bool,
     /// The arena the sweep is in.
     gc_arena: SweepArena,
-    /// The counted bytes the sweep kept so far.
+    /// The counted bytes the sweep kept so far (live objects plus empty arena storage).
     gc_kept: usize,
+    /// The counted bytes of live objects kept by the sweep (excluding empty arena storage).
+    gc_live_objects: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
     /// Current stage inside `gc_end_marking` (atomic mark end, finalizer separation, remark, weak clear).
@@ -1005,6 +1007,7 @@ impl Vm {
             gc_shrink: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
+            gc_live_objects: 0,
             gc_protos: 0,
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
@@ -1062,6 +1065,7 @@ impl Vm {
             gc_shrink: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
+            gc_live_objects: 0,
             gc_protos: 0,
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,

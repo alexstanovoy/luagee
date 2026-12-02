@@ -121,7 +121,7 @@ pub(super) const TRACE_PIECE: usize = 4096;
 /// The work (gray values traced, slots swept) of one step of an incremental collection.
 pub(super) const GC_STEP: usize = 256;
 
-/// The smallest collection threshold.
+/// The smallest initial collection threshold.
 pub(super) const MIN_THRESHOLD: usize = 1 << 20;
 
 impl Vm {
@@ -358,11 +358,17 @@ impl Vm {
         self.push_roots().map(|_| ())
     }
 
-    /// Collect again when memory doubles (at least a megabyte later), never past the cap; at once under stress.
+    /// Collect again after `live_objects` (at least `MIN_THRESHOLD`) more bytes are allocated beyond `total`,
+    /// never past the cap; at once under stress. Basing the allocation budget on live objects rather than empty
+    /// arena capacity prevents unused slots from doubling the threshold and forcing runaway arena growth.
     pub(crate) fn next_threshold(&self, live: usize) -> usize {
+        self.next_threshold_from(live, live)
+    }
+
+    pub(crate) fn next_threshold_from(&self, total: usize, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
-            live.saturating_mul(2)
-                .max(live.saturating_add(MIN_THRESHOLD))
+            total
+                .saturating_add(live_objects.max(MIN_THRESHOLD))
                 .min(self.heap.cap)
         } else {
             0
@@ -804,6 +810,7 @@ impl Vm {
         self.heap.phase = Phase::Sweeping;
         self.gc_arena = SweepArena::Strings;
         self.gc_kept = 0;
+        self.gc_live_objects = 0;
         self.heap.swept_delta = 0;
         Ok(())
     }
@@ -1297,6 +1304,7 @@ impl Vm {
             debug_assert_eq!(slots, step, "a paid step walks every slot it paid for");
             crate::work::visit(crate::work::Work::Collector, slots);
             self.gc_kept += kept;
+            self.gc_live_objects += kept;
         }
     }
 
@@ -1387,6 +1395,7 @@ impl Vm {
     /// (avoiding double-counting objects that the sweep itself visited and counted in `gc_kept`).
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
         let live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
+        let live_objects = self.gc_live_objects + self.gc_protos + self.heap.swept_delta;
         self.heap.memory = live;
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
@@ -1397,7 +1406,7 @@ impl Vm {
         self.gc_threshold = if self.gc_requested {
             0
         } else {
-            self.next_threshold(live)
+            self.next_threshold_from(live, live_objects)
         };
         if live > self.heap.cap
             || live.saturating_add(self.heap.transient)
