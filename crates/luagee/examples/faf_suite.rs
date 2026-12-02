@@ -1061,7 +1061,6 @@ fn hash_value_pairs(
         Value::Function(_) => hasher.update(b"Fn;"),
         Value::Userdata(_) => hasher.update(b"Ud;"),
         Value::Thread(_) => hasher.update(b"Th;"),
-        Value::Cell(_) => hasher.update(b"Cl;"),
     }
     Ok(())
 }
@@ -1112,7 +1111,7 @@ fn encode_sorted_key(vm: &Vm, val: Value) -> Vec<u8> {
         Value::Table(_) => b"Tb;".to_vec(),
         Value::Userdata(_) => b"Ud;".to_vec(),
         Value::Thread(_) => b"Th;".to_vec(),
-        Value::Nil | Value::Cell(_) => b"N;".to_vec(),
+        Value::Nil => b"N;".to_vec(),
     }
 }
 
@@ -1138,7 +1137,6 @@ fn hash_value_sorted(
         Value::Function(_) => hasher.update(b"Fn;"),
         Value::Userdata(_) => hasher.update(b"Ud;"),
         Value::Thread(_) => hasher.update(b"Th;"),
-        Value::Cell(_) => hasher.update(b"Cl;"),
     }
     Ok(())
 }

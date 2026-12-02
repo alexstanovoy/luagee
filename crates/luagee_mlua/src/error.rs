@@ -88,6 +88,7 @@ impl CallbackErrors {
                 PcallOutcome::Err(error) | PcallOutcome::HandlerErr(error) => {
                     Err(LuaError::runtime(error, Traceback::default(), true))
                 }
+                _ => Err(vm.error("unrecognized protected call outcome")),
             }
         });
         let trace = std::mem::take(&mut *self.trace.lock().unwrap_or_else(|e| e.into_inner()));
@@ -271,6 +272,7 @@ impl Error {
         match err {
             LuaError::Limit(limit) => Error::Limit(limit),
             LuaError::Runtime(thrown) => Self::from_error_value(vm, thrown.value),
+            other => Error::RuntimeError(other.to_string()),
         }
     }
 

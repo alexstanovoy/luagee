@@ -1234,6 +1234,10 @@ pub unsafe extern "C-unwind" fn lua_call(L: *mut lua_State, nargs: c_int, nresul
             }
             raise_top_error(L, true);
         }
+        Ok(_) => {
+            shared.push_host_error(tid, "unrecognized protected call outcome");
+            raise_top_error(L, false);
+        }
         Err(limit) => raise_vm_error(L, LuaError::Limit(limit)),
     }
 }
@@ -1286,6 +1290,7 @@ pub unsafe extern "C" fn lua_pcall(
                     }
                     LUA_ERRERR
                 }
+                Ok(_) => shared.push_host_error(tid, "unrecognized protected call outcome"),
                 Err(limit) => {
                     shared.push_limit_message(tid, limit);
                     limit_to_status(limit)
@@ -1331,6 +1336,7 @@ pub unsafe extern "C" fn lua_pcall(
             }
             LUA_ERRERR
         }
+        Ok(_) => shared.push_host_error(tid, "unrecognized protected call outcome"),
         Err(limit) => {
             shared.push_limit_message(tid, limit);
             limit_to_status(limit)
@@ -1376,6 +1382,7 @@ pub unsafe extern "C" fn lua_cpcall(
             let _ = shared.push_value(tid, thrown.value);
             return LUA_ERRRUN;
         }
+        Err(error) => return shared.push_host_error(tid, &error.to_string()),
     };
     let ud_root = match shared.root_value(ud_val) {
         Ok(r) => r,
@@ -1387,6 +1394,7 @@ pub unsafe extern "C" fn lua_cpcall(
             let _ = shared.push_value(tid, thrown.value);
             return LUA_ERRRUN;
         }
+        Err(error) => return shared.push_host_error(tid, &error.to_string()),
     };
 
     let frame_base = {
@@ -1613,6 +1621,7 @@ pub(crate) fn load_source_bytes(
             }
             LUA_ERRSYNTAX
         }
+        Err(error) => shared.push_host_error(tid, &error.to_string()),
     }
 }
 
@@ -1670,7 +1679,7 @@ fn try_push_adjusted_results(
                 shared.unroot_slots(slots);
                 return Err(match err {
                     LuaError::Limit(l) => l,
-                    LuaError::Runtime(_) => Limit::Memory,
+                    _ => Limit::Memory,
                 });
             }
         };
@@ -1680,7 +1689,7 @@ fn try_push_adjusted_results(
         shared.unroot_slots(slots);
         return Err(match err {
             LuaError::Limit(l) => l,
-            LuaError::Runtime(_) => Limit::Memory,
+            _ => Limit::Memory,
         });
     }
     for _ in kept..want {
@@ -1819,6 +1828,12 @@ pub unsafe extern "C" fn lua_resume(L: *mut lua_State, narg: c_int) -> c_int {
             }
             set_thread_status(tid, shared, LUA_ERRRUN);
             LUA_ERRRUN
+        }
+        Ok(_) => {
+            let _ = shared.pop_n_values(tid, consumed);
+            let code = shared.push_host_error(tid, "unrecognized coroutine resume outcome");
+            set_thread_status(tid, shared, code);
+            code
         }
         Err(limit) => {
             if matches!(
@@ -2090,14 +2105,14 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
     let tid = thread_id_of(st, shared);
     let what_bytes = unsafe { cstr_bytes(what) }.unwrap_or(b"");
 
-    let (opts, info) = if let Some(rest) = what_bytes.strip_prefix(b">") {
+    let (opts, info, anonymous_native) = if let Some(rest) = what_bytes.strip_prefix(b">") {
         let func = shared.pop_value(tid).unwrap_or(Value::Nil);
         let info = shared.with_vm_ref(|vm| vm.debug_info_of(func));
-        (rest, info)
+        (rest, info, false)
     } else {
-        // SAFETY: `ar` was checked non-null.
+        // SAFETY: ar was checked non-null.
         let ci = unsafe { (*ar).i_ci };
-        let info = if ci == 0 {
+        if ci == 0 {
             let active_fn = {
                 let stacks = shared.stacks.borrow();
                 stacks
@@ -2105,34 +2120,34 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
                     .and_then(|s| s.frames.last()?.func)
                     .map(Value::Function)
             };
-            match active_fn {
-                Some(f) => shared.with_vm_ref(|vm| vm.debug_info_of(f)),
-                None => Some(luagee::DebugInfo {
-                    what: "C",
-                    source: "=[C]".to_owned(),
-                    short_src: "[C]".to_owned(),
-                    linedefined: -1,
-                    currentline: -1,
-                    nups: 0,
-                    func: None,
-                }),
-            }
+            let info = active_fn.and_then(|f| shared.with_vm_ref(|vm| vm.debug_info_of(f)));
+            (what_bytes, info, active_fn.is_none())
         } else if ci > 0 {
-            shared.with_vm_ref(|vm| vm.debug_info_at((ci - 1) as usize))
+            let info = shared.with_vm_ref(|vm| vm.debug_info_at((ci - 1) as usize));
+            (what_bytes, info, false)
         } else {
-            None
-        };
-        (what_bytes, info)
+            return 0;
+        }
     };
 
-    let Some(info) = info else {
-        return 0;
+    let (what, source, short_src, linedefined, currentline, nups, func) = match &info {
+        Some(info) => (
+            info.what,
+            info.source.as_str(),
+            info.short_src.as_str(),
+            info.linedefined,
+            info.currentline,
+            info.nups,
+            info.func,
+        ),
+        None if anonymous_native => ("C", "=[C]", "[C]", -1, -1, 0, None),
+        None => return 0,
     };
 
-    // Adjust `nups` for our C closures (which reserve internal slot 0 for their environment table).
-    let nups = match info.func {
-        Some(Value::Function(fid)) if shared.is_c_closure(fid) => info.nups.saturating_sub(1),
-        _ => info.nups,
+    // C closures reserve internal slot 0 for their environment table.
+    let nups = match func {
+        Some(Value::Function(fid)) if shared.is_c_closure(fid) => nups.saturating_sub(1),
+        _ => nups,
     };
 
     let mut status: c_int = 1;
@@ -2142,21 +2157,21 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
     for &b in opts {
         match b {
             b'S' => {
-                let what_c: &'static [u8] = match info.what {
+                let what_c: &'static [u8] = match what {
                     "main" => b"main\0",
                     "Lua" => b"Lua\0",
                     _ => b"C\0",
                 };
-                let src_ptr = shared.cache_debug_cstr(info.source.as_bytes());
+                let src_ptr = shared.cache_debug_cstr(source.as_bytes());
                 // SAFETY: `ar` was checked non-null; `short_src` is a fixed `[c_char; LUA_IDSIZE]`.
                 unsafe {
                     (*ar).what = what_c.as_ptr().cast::<c_char>();
                     (*ar).source = src_ptr;
-                    (*ar).linedefined = info.linedefined;
-                    (*ar).lastlinedefined = info.linedefined;
+                    (*ar).linedefined = linedefined;
+                    (*ar).lastlinedefined = linedefined;
                     let dst = &mut (*ar).short_src;
                     dst.fill(0);
-                    let src_bytes = info.short_src.as_bytes();
+                    let src_bytes = short_src.as_bytes();
                     let copy_len = src_bytes.len().min(LUA_IDSIZE - 1);
                     for i in 0..copy_len {
                         dst[i] = src_bytes[i] as c_char;
@@ -2165,7 +2180,7 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
             }
             b'l' => {
                 // SAFETY: `ar` was checked non-null.
-                unsafe { (*ar).currentline = info.currentline };
+                unsafe { (*ar).currentline = currentline };
             }
             b'u' => {
                 // SAFETY: `ar` was checked non-null.
@@ -2185,7 +2200,7 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
     }
 
     if push_func {
-        let f = info.func.unwrap_or(Value::Nil);
+        let f = func.unwrap_or(Value::Nil);
         if let Err(err) = shared.push_value(tid, f) {
             raise_vm_error(L, err);
         }

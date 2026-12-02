@@ -342,7 +342,6 @@ fn hash_value(vm: &mut Vm, val: Value, ancestors: &mut Vec<TableId>, hasher: &mu
         Value::Function(_) => hasher.update(b"Fn;"),
         Value::Userdata(_) => hasher.update(b"Ud;"),
         Value::Thread(_) => hasher.update(b"Th;"),
-        Value::Cell(_) => hasher.update(b"Cl;"),
     }
 }
 

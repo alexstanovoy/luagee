@@ -423,7 +423,6 @@ impl Vm {
             Value::Function(id) => self.heap.functions.try_get(id.0, phase).is_some(),
             Value::Userdata(id) => self.heap.userdata.try_get(id.0, phase).is_some(),
             Value::Thread(id) => self.heap.threads.try_get(id.0, phase).is_some(),
-            Value::Cell(id) => self.heap.cells.try_get(id.0, phase).is_some(),
         };
         if live {
             Ok(())

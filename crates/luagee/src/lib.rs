@@ -102,7 +102,7 @@ pub use heap::HostFn;
 pub use limits::{Limits, LimitsError, MathMode};
 #[cfg(feature = "fs")]
 pub use loader::FolderLoader;
-pub use loader::Loader;
+pub use loader::{Loader, ModuleSource};
 pub use lua::{HostFunction, Keys, Lua};
 pub use module_name::{ModuleName, ModuleNameError};
 pub use root::RootId;
@@ -147,6 +147,7 @@ const _: () = {
     assert_send_sync::<MissingReadObserver>();
     assert_send_sync::<ModuleName>();
     assert_send_sync::<ModuleNameError>();
+    assert_send_sync::<ModuleSource<'static>>();
     #[cfg(feature = "fs")]
     assert_send_sync::<FolderLoader>();
 };

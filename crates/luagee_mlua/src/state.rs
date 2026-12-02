@@ -438,9 +438,6 @@ impl LuaInner {
                 let handle = self.pin_value(lua, value)?;
                 Ok(Value::UserData(AnyUserData::from_parts(handle, payload)))
             }
-            luagee::Value::Cell(_) => {
-                Err(Error::RuntimeError("unexpected internal cell".to_owned()))
-            }
         }
     }
 

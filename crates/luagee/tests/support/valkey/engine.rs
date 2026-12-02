@@ -294,6 +294,7 @@ impl ValkeyEngine {
                         *reply_slot.lock().unwrap() = Some(reply);
                         Ok(0)
                     }
+                    Err(error) => Err(error),
                 }
             }),
         )?;
@@ -1243,7 +1244,7 @@ fn build_lua_array(lua: &mut Lua, items: &[Vec<u8>]) -> Result<TableId, Error> {
 fn map_lua_err(err: LuaError) -> Error {
     match err {
         LuaError::Limit(limit) => Error::Limit(limit),
-        LuaError::Runtime(_) => Error::Runtime {
+        _ => Error::Runtime {
             message: "valkey host lua operation failed".to_owned(),
             traceback: Vec::new(),
         },

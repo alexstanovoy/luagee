@@ -222,7 +222,7 @@ pub fn build_table(lua: &mut Lua) -> Result<(TableId, Value), Error> {
 fn map_setup_err(err: LuaError) -> Error {
     match err {
         LuaError::Limit(limit) => Error::Limit(limit),
-        LuaError::Runtime(_) => Error::Runtime {
+        _ => Error::Runtime {
             message: "cjson setup failed".to_owned(),
             traceback: Vec::new(),
         },

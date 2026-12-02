@@ -51,8 +51,21 @@ pub(crate) const VALUES_PER_FUEL: usize = 8;
 pub(crate) const GC_OBJECTS_PER_FUEL: usize = 4;
 
 /// Why a call ended early, inside the interpreter: what host functions return to raise an error.
+/// Formatting includes primitive error values and the traceback. Resolve a string value with the originating
+/// [`Vm::bytes`] or [`crate::Lua::bytes`] when its message is needed.
+///
+/// ```compile_fail
+/// use luagee::LuaError;
+/// fn handle(error: LuaError) {
+///     match error {
+///         LuaError::Runtime(_) => (),
+///         LuaError::Limit(_) => (),
+///     }
+/// }
+/// ```
 #[derive(Clone, Debug)]
 #[must_use]
+#[non_exhaustive]
 pub enum LuaError {
     /// A Lua error, catchable by `pcall`. Boxed: every `Result` the interpreter returns carries an error's size, and
     /// the dispatch loop, which native calls back into Lua nest, holds dozens of them; a small error keeps that
@@ -64,6 +77,7 @@ pub enum LuaError {
 
 /// A Lua error on its way to the `pcall` that catches it, or to the host.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Thrown {
     /// The error value.
     pub value: Value,
@@ -84,6 +98,28 @@ impl LuaError {
     }
 }
 
+impl std::fmt::Display for LuaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LuaError::Limit(limit) => write!(f, "{limit}"),
+            LuaError::Runtime(thrown) => {
+                match thrown.value {
+                    Value::Nil => f.write_str("nil")?,
+                    Value::Boolean(value) => write!(f, "{value}")?,
+                    Value::Number(value) => f.write_str(&crate::number::format(value))?,
+                    value => write!(f, "Lua runtime error ({} value)", value.type_name())?,
+                }
+                for (proto, pc) in &thrown.traceback.0 {
+                    write!(f, "\n\tin {}", Vm::position(proto, *pc))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for LuaError {}
+
 // The error stays two words, so that a `Result<Value, LuaError>` stays three.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<LuaError>() <= 16);
@@ -91,6 +127,7 @@ const _: () = assert!(std::mem::size_of::<LuaError>() <= 16);
 /// Where the Lua calls running at an error stood, innermost first: kept as functions and instruction indexes, and
 /// turned into text only when the error reaches the host (most errors are caught and never shown).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Traceback(Vec<(Arc<Proto>, usize)>);
 
 impl Traceback {
@@ -171,6 +208,7 @@ pub(crate) enum ThreadStatus {
 
 /// Public coroutine status reported to host embeddings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ThreadStatusKind {
     /// Created and not yet resumed.
     Fresh,
@@ -188,6 +226,7 @@ pub enum ThreadStatusKind {
 
 /// Outcome of a protected call with an optional error handler.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PcallOutcome {
     /// Completed normally with these results.
     Ok(Vec<Value>),
@@ -199,6 +238,7 @@ pub enum PcallOutcome {
 
 /// Outcome of resuming a coroutine from host code.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ResumeOutcome {
     /// The coroutine yielded these values.
     Yielded(Vec<Value>),
@@ -210,6 +250,7 @@ pub enum ResumeOutcome {
 
 /// Debug activation / function metadata returned to host embeddings.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DebugInfo {
     /// `"Lua"`, `"C"`, or `"main"`.
     pub what: &'static str,

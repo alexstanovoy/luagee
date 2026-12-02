@@ -164,7 +164,7 @@ impl SlotVal {
             SlotVal::Function(id) => Value::Function(FuncId(id.with_owner(owner))),
             SlotVal::Userdata(id) => Value::Userdata(UserdataId(id.with_owner(owner))),
             SlotVal::Thread(id) => Value::Thread(ThreadId(id.with_owner(owner))),
-            SlotVal::Cell(id) => Value::Cell(CellId(id.with_owner(owner))),
+            SlotVal::Cell(_) => unreachable!("captured registers cannot leave the VM"),
         }
     }
 
@@ -180,7 +180,6 @@ impl SlotVal {
             Value::Function(id) => SlotVal::Function(id.0.to_local()),
             Value::Userdata(id) => SlotVal::Userdata(id.0.to_local()),
             Value::Thread(id) => SlotVal::Thread(id.0.to_local()),
-            Value::Cell(id) => SlotVal::Cell(id.0.to_local()),
         }
     }
 }
@@ -205,11 +204,6 @@ pub struct UserdataId(pub(crate) Handle);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(pub(crate) Handle);
 
-/// A heap cell holding a local variable that a closure captured; it lives only in registers, never in a value a
-/// script or the host sees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CellId(pub(crate) Handle);
-
 /// A Lua value.
 ///
 /// Handles contain interpreter ownership, an index and a generation; a handle the host keeps beyond the call that gave it must be
@@ -233,8 +227,36 @@ pub enum Value {
     Userdata(UserdataId),
     /// A coroutine.
     Thread(ThreadId),
-    /// A captured local's cell, only ever in a register the compiler reserved for it: scripts never see one.
-    Cell(CellId),
+}
+
+impl From<TableId> for Value {
+    fn from(id: TableId) -> Self {
+        Value::Table(id)
+    }
+}
+
+impl From<StrId> for Value {
+    fn from(id: StrId) -> Self {
+        Value::String(id)
+    }
+}
+
+impl From<FuncId> for Value {
+    fn from(id: FuncId) -> Self {
+        Value::Function(id)
+    }
+}
+
+impl From<ThreadId> for Value {
+    fn from(id: ThreadId) -> Self {
+        Value::Thread(id)
+    }
+}
+
+impl From<UserdataId> for Value {
+    fn from(id: UserdataId) -> Self {
+        Value::Userdata(id)
+    }
 }
 
 impl Value {
@@ -257,7 +279,6 @@ impl Value {
             Value::Function(_) => "function",
             Value::Userdata(_) => "userdata",
             Value::Thread(_) => "thread",
-            Value::Cell(_) => "cell",
         }
     }
 }

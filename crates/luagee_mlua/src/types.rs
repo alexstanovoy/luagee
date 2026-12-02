@@ -644,6 +644,9 @@ impl Thread {
                     Ok(out)
                 }
                 ResumeOutcome::Error(error) => Err(Error::from_error_value(lua.vm_ref(), error)),
+                _ => Err(Error::RuntimeError(
+                    "unrecognized coroutine resume outcome".to_owned(),
+                )),
             }
         })?;
         R::from_lua_multi(results, &lua_handle)
@@ -665,7 +668,7 @@ impl Thread {
                             ThreadStatus::Running
                         }
                         Some(ThreadStatusKind::Dead) => ThreadStatus::Finished,
-                        Some(ThreadStatusKind::Error) | None => ThreadStatus::Error,
+                        _ => ThreadStatus::Error,
                     })
                 })
             })

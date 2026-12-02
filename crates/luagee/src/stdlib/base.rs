@@ -1,5 +1,7 @@
 //! The base library: `print`, `type`, `pcall`, `setfenv`, `require`, ... Source-only loading, no files.
 
+use std::borrow::Cow;
+
 use crate::heap::{Function, ResumableBuiltin};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, EnvTarget, LuaError, Vm};
@@ -700,7 +702,7 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 /// Validates `name` as a [`ModuleName`] and reads its source through the host's loader.
 /// Returns `Err(reason)` on invalid name or missing module without raising a Lua error.
-fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, String> {
+fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, String> {
     if name.len() > ModuleName::MAX_LENGTH {
         return Err(format!(
             "bad module name '{}': {}",
@@ -723,22 +725,32 @@ fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, String> {
             return Err(format!("bad module name '{}': {e}", crate::shown(name)));
         }
     };
-    let source = match vm.loader.as_mut() {
-        Some(loader) => loader.load(&module),
-        None => None,
-    };
-    source.ok_or_else(|| format!("module '{}' not found", crate::shown(name)))
+    match vm
+        .loader
+        .as_mut()
+        .and_then(|loader| loader.load_source(&module))
+    {
+        Some(crate::ModuleSource::Source(bytes)) => Ok(bytes),
+        None => Err(format!("module '{}' not found", crate::shown(name))),
+    }
 }
 
 /// Reads a module through the host's loader, raising a Lua error on invalid name or missing module.
-fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
+fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, LuaError> {
     read_module_source(vm, name).map_err(|message| vm.error(message))
+}
+
+fn owned_source_capacity(source: &Cow<'_, [u8]>) -> usize {
+    match source {
+        Cow::Owned(bytes) => bytes.capacity(),
+        Cow::Borrowed(_) => 0,
+    }
 }
 
 fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, LuaError> {
     let function = {
         let source = read_module(vm, name)?;
-        let source_bytes = source.capacity();
+        let source_bytes = owned_source_capacity(&source);
         vm.with_transient(source_bytes, |vm| {
             let raw = std::str::from_utf8(name).expect("read_module validated UTF-8");
             let chunk = format!("@{raw}");
@@ -802,7 +814,7 @@ fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if chunk.len() > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
-    let source_bytes = source.capacity();
+    let source_bytes = owned_source_capacity(&source);
     let compiled = vm.with_transient(source_bytes, |vm| {
         let source_name = vm.heap.intern(chunk.as_bytes())?;
         let mut vm = vm.root_guard();
@@ -884,7 +896,7 @@ fn loader_host(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if chunk.len() > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
-    let source_bytes = source.capacity();
+    let source_bytes = owned_source_capacity(&source);
     let compiled = vm.with_transient(source_bytes, |vm| {
         let source_name = vm.heap.intern(chunk.as_bytes())?;
         let mut vm = vm.root_guard();

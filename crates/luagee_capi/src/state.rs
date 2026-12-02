@@ -15,7 +15,7 @@ use luagee::{
 
 use crate::types::{
     LUA_ENVIRONINDEX, LUA_ERRMEM, LUA_ERRRUN, LUA_GLOBALSINDEX, LUA_OK, LUA_REGISTRYINDEX,
-    LUA_TBOOLEAN, LUA_TFUNCTION, LUA_TLIGHTUSERDATA, LUA_TNIL, LUA_TNONE, LUA_TNUMBER, LUA_TSTRING,
+    LUA_TBOOLEAN, LUA_TFUNCTION, LUA_TLIGHTUSERDATA, LUA_TNIL, LUA_TNUMBER, LUA_TSTRING,
     LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_YIELD, LUAI_MAXSTACK, lua_Alloc, lua_CFunction,
 };
 
@@ -931,7 +931,7 @@ impl SharedState {
                     Err(e) => {
                         let propagated = match &e {
                             LuaError::Limit(lim) => Some(LuaError::Limit(*lim)),
-                            LuaError::Runtime(_) => None,
+                            _ => None,
                         };
                         outcome = Some(Err(e));
                         match propagated {
@@ -967,6 +967,9 @@ impl SharedState {
                 Ok(out) => Ok(out),
                 Err(LuaError::Limit(lim)) => Err(lim),
                 Err(LuaError::Runtime(thrown)) => Ok(luagee::PcallOutcome::Err(thrown.value)),
+                Err(error) => Ok(luagee::PcallOutcome::Err(
+                    self.host_error_value(&error.to_string()),
+                )),
             }
         } else {
             // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
@@ -1006,6 +1009,9 @@ impl SharedState {
                 Ok(out) => Ok(out),
                 Err(LuaError::Limit(lim)) => Err(lim),
                 Err(LuaError::Runtime(thrown)) => Ok(luagee::ResumeOutcome::Error(thrown.value)),
+                Err(error) => Ok(luagee::ResumeOutcome::Error(
+                    self.host_error_value(&error.to_string()),
+                )),
             }
         } else {
             // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
@@ -1157,6 +1163,20 @@ impl SharedState {
             last.value = val;
             drop(stacks);
             self.unroot_slot(old_root);
+        }
+    }
+
+    fn host_error_value(&self, message: &str) -> Value {
+        self.with_vm_host(|vm| vm.new_string(message.as_bytes()))
+            .unwrap_or_else(|_| self.limit_strs.memory())
+    }
+
+    pub(crate) fn push_host_error(&self, tid: ThreadId, message: &str) -> c_int {
+        if self.push_value(tid, self.host_error_value(message)).is_ok() {
+            LUA_ERRRUN
+        } else {
+            self.push_oom_string(tid);
+            LUA_ERRMEM
         }
     }
 
@@ -1468,7 +1488,6 @@ impl SharedState {
                 }
             }
             Value::Thread(_) => LUA_TTHREAD,
-            Value::Cell(_) => LUA_TNONE,
         }
     }
 
@@ -1910,6 +1929,10 @@ pub(crate) fn raise_vm_error(L: *mut lua_State, err: LuaError) -> ! {
             shared.push_limit_message(tid, limit);
             unprotected_panic(L, st, shared)
         }
+        error => {
+            shared.push_host_error(tid, &error.to_string());
+            raise_top_error(L, false)
+        }
     }
 }
 
@@ -2017,7 +2040,7 @@ pub(crate) fn compute_thread_status(st: &lua_State, shared: &SharedState) -> c_i
                 LUA_ERRRUN
             }
         }
-        None => recorded,
+        _ => recorded,
     }
 }
 
