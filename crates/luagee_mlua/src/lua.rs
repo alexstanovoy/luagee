@@ -262,7 +262,7 @@ impl Lua {
         self.inner.with_lua(|lua| {
             let val = lua.userdata_typed(payload, Some(meta), retained)?;
             let handle = self.inner.pin_value(lua, val)?;
-            Ok(AnyUserData::from_parts(handle, weak))
+            Ok(AnyUserData::from_parts(handle, Some(weak)))
         })
     }
 
@@ -275,7 +275,7 @@ impl Lua {
         self.inner.with_lua(|lua| {
             let val = lua.userdata_typed(payload, Some(meta), retained)?;
             let handle = self.inner.pin_value(lua, val)?;
-            Ok(AnyUserData::from_parts(handle, weak))
+            Ok(AnyUserData::from_parts(handle, Some(weak)))
         })
     }
 
@@ -346,6 +346,12 @@ impl Lua {
             lua.collect()?;
             Ok(())
         })
+    }
+
+    /// Runs finalizers for the remaining userdata in reverse creation order under the VM's
+    /// close-time fuel budget. Call this from the host outside active Lua callbacks.
+    pub fn close(&self) -> Result<()> {
+        self.inner.with_lua(|lua| Ok(lua.close()?))
     }
 
     /// Configures deterministic GC stress testing mode (`Off`, `Incremental`, or `Full`).

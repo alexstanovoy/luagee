@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use luagee_mlua::{Error, FromLua, Function, GcStress, Limit, Limits, Lua, Result, Table, Value};
+use luagee_mlua::{
+    AnyUserData, Error, FromLua, Function, GcStress, Limit, Limits, Lua, MetaMethod, Result, Table,
+    UserData, UserDataMethods, Value,
+};
 
 const STRESS_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Incremental, GcStress::Full];
 
@@ -164,5 +167,89 @@ fn top_level_len_matches_raw_len_without_call_fuel() -> Result<()> {
     // Lua 5.1 uses the table's raw border even when __len is set.
     assert_eq!(t.len()?, 3);
     assert_eq!(lua.tick_fuel_left(), lua.limits().fuel_per_tick);
+    Ok(())
+}
+
+struct Finalized(Arc<AtomicUsize>);
+
+impl UserData for Finalized {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Gc, |_, this, ()| {
+            this.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn taken_userdata_is_skipped_by_gc() -> Result<()> {
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let taken = lua.create_userdata(Finalized(Arc::clone(&finalized)))?;
+        let live = lua.create_userdata(Finalized(Arc::clone(&finalized)))?;
+        drop(taken.take::<Finalized>()?);
+        drop(taken);
+        drop(live);
+        lua.gc_collect()?;
+        assert_eq!(finalized.load(Ordering::Relaxed), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn lua_close_finalizes_live_userdata_and_skips_taken_userdata() -> Result<()> {
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let _live = lua.create_userdata(Finalized(Arc::clone(&finalized)))?;
+        let taken = lua.create_userdata(Finalized(Arc::clone(&finalized)))?;
+        drop(taken.take::<Finalized>()?);
+        lua.close()?;
+        assert_eq!(finalized.load(Ordering::Relaxed), 1);
+        lua.close()?;
+        assert_eq!(finalized.load(Ordering::Relaxed), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn foreign_userdata_round_trips_through_rust_under_gc_stress() -> Result<()> {
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        lua.globals().set(
+            "echo",
+            lua.create_function(|_, value: Value| {
+                let ud = value.as_userdata().expect("Lua userdata");
+                assert!(matches!(
+                    ud.borrow::<u32>(),
+                    Err(Error::UserDataTypeMismatch)
+                ));
+                assert!(!ud.is::<u32>());
+                Ok(ud.clone())
+            })?,
+        )?;
+        let (buffer, proxy, plain): (AnyUserData, AnyUserData, AnyUserData) = lua
+            .load(
+                "local b = require('string.buffer').new():put('abc')
+             local p = newproxy(true)
+             getmetatable(p).label = 42
+             assert(rawequal(b, echo(b)))
+             assert(rawequal(p, echo(p)))
+             return b, p, echo(newproxy())",
+            )
+            .eval()?;
+        lua.globals().set("buffer", buffer.clone())?;
+        assert_eq!(
+            lua.load("return buffer:tostring()").eval::<String>()?,
+            "abc"
+        );
+        assert!(buffer.metatable()?.is_some());
+        assert_eq!(proxy.metatable()?.unwrap().get::<_, i64>("label")?, 42);
+        assert!(plain.metatable()?.is_none());
+    }
     Ok(())
 }

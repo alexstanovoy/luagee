@@ -112,15 +112,15 @@ impl fmt::Display for MetaMethod {
     }
 }
 
-/// Handle to a Rust userdata value managed by Lua.
+/// Handle to Lua userdata, including opaque userdata created by the standard libraries.
 #[derive(Clone)]
 pub struct AnyUserData {
     handle: Arc<HandleRef>,
-    payload: Weak<DataSlot>,
+    payload: Option<Weak<DataSlot>>,
 }
 
 impl AnyUserData {
-    pub(crate) fn from_parts(handle: Arc<HandleRef>, payload: Weak<DataSlot>) -> Self {
+    pub(crate) fn from_parts(handle: Arc<HandleRef>, payload: Option<Weak<DataSlot>>) -> Self {
         Self { handle, payload }
     }
 
@@ -132,7 +132,8 @@ impl AnyUserData {
     #[must_use]
     pub fn is<T: 'static>(&self) -> bool {
         self.payload
-            .upgrade()
+            .as_ref()
+            .and_then(Weak::upgrade)
             .is_some_and(|payload| payload.is::<T>())
     }
 
@@ -170,11 +171,19 @@ impl AnyUserData {
 
     fn typed_payload<T: 'static>(&self) -> Result<Arc<DataSlot>> {
         let _inner = self.handle.inner()?;
-        let payload = self.payload.upgrade().ok_or(Error::UserDataDestructed)?;
+        let weak = self.payload.as_ref().ok_or(Error::UserDataTypeMismatch)?;
+        let payload = weak.upgrade().ok_or(Error::UserDataDestructed)?;
         if !payload.is::<T>() {
             return Err(Error::UserDataTypeMismatch);
         }
         Ok(payload)
+    }
+
+    fn is_taken<T: 'static>(&self) -> bool {
+        self.payload
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|payload| payload.is::<T>() && payload.is_empty())
     }
 
     /// Returns this userdata's metatable, if any, or an error if the handle cannot be pinned.
@@ -413,7 +422,14 @@ impl<T: UserData> UserDataRegistry<T> {
             mt.raw_set(meta.name(), val)?;
         }
         for (meta, cb) in reg.meta_methods {
-            let func = lua.create_raw_function(meta.name(), move |l, mv| cb(l, mv))?;
+            let func = lua.create_raw_function(meta.name(), move |l, mv| {
+                if meta == MetaMethod::Gc
+                    && matches!(mv.iter().next(), Some(Value::UserData(ud)) if ud.is_taken::<T>())
+                {
+                    return Ok(MultiValue::new());
+                }
+                cb(l, mv)
+            })?;
             mt.raw_set(meta.name(), func)?;
         }
 

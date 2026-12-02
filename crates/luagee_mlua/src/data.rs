@@ -58,6 +58,11 @@ impl DataSlot {
         self.type_id == TypeId::of::<T>()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*slot, Slot::Empty)
+    }
+
     // The guards own the allocation they expose. Only the calling API supplies the lifetime,
     // tying the public borrow to its userdata or Lua handle.
     pub(crate) fn read<'a, T: Any>(&self) -> Result<Option<DataRef<'a, T>>, DataInUse> {

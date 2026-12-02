@@ -35,7 +35,7 @@ pub enum Value {
     Function(Function),
     /// Lua coroutine thread handle.
     Thread(Thread),
-    /// Typed Rust userdata handle.
+    /// Lua userdata handle, optionally backed by typed Rust data.
     UserData(AnyUserData),
     /// Error value carried through Lua/Rust boundaries.
     Error(Box<Error>),

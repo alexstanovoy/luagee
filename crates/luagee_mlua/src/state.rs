@@ -411,12 +411,7 @@ impl LuaInner {
                 Ok(Value::Thread(Thread::from_handle(handle)))
             }
             luagee::Value::Userdata(_) => {
-                let payload = lua
-                    .userdata_ref::<Arc<DataSlot>>(value)
-                    .map(Arc::downgrade)
-                    .ok_or_else(|| {
-                        Error::RuntimeError("unmanaged or stale userdata handle".to_owned())
-                    })?;
+                let payload = lua.userdata_ref::<Arc<DataSlot>>(value).map(Arc::downgrade);
                 let handle = self.pin_value(lua, value)?;
                 Ok(Value::UserData(AnyUserData::from_parts(handle, payload)))
             }
