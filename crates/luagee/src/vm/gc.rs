@@ -109,6 +109,12 @@ pub(super) struct WeakClearCursor {
     pub(super) slot_index: usize,
 }
 
+/// Platform-independent charge for an Arc and a child index kept by incremental prototype tracing.
+const PROTO_PARENT_BYTES: usize = 16;
+const _: () = assert!(
+    std::mem::size_of::<(std::sync::Arc<crate::proto::Proto>, usize)>() <= PROTO_PARENT_BYTES
+);
+
 /// The most units of one object traced at once.
 pub(super) const TRACE_PIECE: usize = 4096;
 
@@ -376,7 +382,12 @@ impl Vm {
         self.heap.userdata.abort_marking();
         self.heap.threads.abort_marking();
         self.heap.count_gray();
-        let released = self.heap.gray.bytes()
+        let parent_bytes = match &self.heap.partial {
+            Some(Partial::Proto { parents, .. }) => parents.capacity() * PROTO_PARENT_BYTES,
+            _ => 0,
+        };
+        let released = parent_bytes
+            + self.heap.gray.bytes()
             + self.heap.weak.bytes()
             + self.heap.staged_finalizers.bytes()
             + self.heap.staged_weak_clears.bytes();
@@ -584,7 +595,11 @@ impl Vm {
                         work += 1;
                         if !child.constants.is_empty() || !child.protos.is_empty() {
                             if child_idx < proto.protos.len() {
+                                let previous = parents.capacity();
                                 parents.push((proto, child_idx));
+                                self.heap.memory = self.heap.memory.saturating_add(
+                                    (parents.capacity() - previous) * PROTO_PARENT_BYTES,
+                                );
                             }
                             proto = child;
                             const_idx = 0;
@@ -607,6 +622,11 @@ impl Vm {
                         child_idx,
                         parents,
                     });
+                } else {
+                    self.heap.memory = self
+                        .heap
+                        .memory
+                        .saturating_sub(parents.capacity() * PROTO_PARENT_BYTES);
                 }
                 work
             }

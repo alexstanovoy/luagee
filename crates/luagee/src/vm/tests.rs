@@ -4660,3 +4660,33 @@ fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_satur
     assert_eq!(vm.next_threshold(usize::MAX - 10), usize::MAX);
     assert_eq!(vm.next_threshold((usize::MAX / 2) + 100), usize::MAX);
 }
+
+#[test]
+fn paused_proto_parent_stack_is_counted_until_tracing_finishes() {
+    let mut lua = fresh_gc_lua();
+    let Value::Function(f) = lua
+        .load(
+            "proto_parents",
+            b"return function() return 'one' end, function() return 'two' end",
+        )
+        .unwrap()
+    else {
+        panic!("expected a chunk")
+    };
+    let vm = lua.vm();
+    vm.heap.fuel.left = 100_000;
+    vm.gc_start().unwrap();
+    vm.trace(SlotVal::Function(f.0.to_local()));
+    vm.heap.count_gray();
+    let before = vm.heap.memory;
+    vm.trace_gray(1).unwrap();
+    let Some(Partial::Proto { parents, .. }) = &vm.heap.partial else {
+        panic!("expected paused DFS")
+    };
+    assert_eq!(parents.len(), 1);
+    assert_eq!(vm.heap.memory - before, parents.capacity() * 16);
+    while matches!(vm.heap.partial, Some(Partial::Proto { .. })) {
+        vm.trace_gray(1).unwrap();
+    }
+    assert_eq!(vm.heap.memory, before);
+}
