@@ -1364,7 +1364,14 @@ impl Vm {
                 remaining -= 1;
             }
         }
-        None
+        // The entry frame has no modeled Lua caller. Lua 5.1 exposes its environment to a
+        // tail-called getfenv at level one, including when a wrapped coroutine returns.
+        match self.frames.as_slice() {
+            [entry] if self.call_site == CallSite::Tail && level == 1 => {
+                Some(EnvTarget::LuaFunc(entry.function))
+            }
+            _ => None,
+        }
     }
 
     /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.
