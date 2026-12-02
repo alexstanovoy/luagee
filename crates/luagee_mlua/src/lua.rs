@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::TryLockError;
 
+use luagee::GcStress;
 use luagee::Keys;
 use luagee::Limits;
 use luagee::Loader;
@@ -339,6 +340,14 @@ impl Lua {
             lua.collect()?;
             Ok(())
         })
+    }
+
+    /// Configures deterministic GC stress testing mode (`Off`, `Incremental`, or `Full`).
+    pub fn set_gc_stress(&self, stress: GcStress) {
+        let _ = self.inner.with_lua(|lua| {
+            lua.set_gc_stress(stress);
+            Ok(())
+        });
     }
 
     /// Inserts typed host application data, returning any previously stored value of type `T`.

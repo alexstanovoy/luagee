@@ -66,6 +66,7 @@ mod value;
 
 #[cfg(feature = "fs")]
 pub use luagee::FolderLoader;
+pub use luagee::GcStress;
 pub use luagee::Keys;
 pub use luagee::Limit;
 pub use luagee::Limits;
@@ -201,6 +202,33 @@ mod tests {
         assert!(msg.contains("sample external error"));
         let ext = Error::external(SampleErr);
         assert!(std::error::Error::source(&ext).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn gc_stress_incremental_matches_off() -> Result<()> {
+        let run = |stress: crate::GcStress| -> Result<String> {
+            let lua = Lua::new_with_limits(
+                Limits::DEFAULT
+                    .with_fuel_per_call(2_000_000)
+                    .with_fuel_per_tick(4_000_000),
+            )?;
+            lua.set_gc_stress(stress);
+            lua.load(
+                r#"
+                local out = {}
+                for i = 1, 64 do
+                    local t = { k = "item_" .. i, v = i * i }
+                    out[i] = t.k .. "=" .. t.v
+                end
+                return table.concat(out, ",")
+                "#,
+            )
+            .eval()
+        };
+        let off = run(crate::GcStress::Off)?;
+        let inc = run(crate::GcStress::Incremental)?;
+        assert_eq!(off, inc);
         Ok(())
     }
 }
