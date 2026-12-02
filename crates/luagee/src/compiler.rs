@@ -1098,6 +1098,7 @@ impl Compiler<'_> {
         }
         // A right-hand target can overwrite a local used as a key by a store to its left.
         // At most one copy of each affected key is needed before the stores.
+        let saved_key_start = self.alloc(0)?;
         let mut overwritten = [false; MAX_REGISTERS as usize];
         let mut saved_keys = [None; MAX_REGISTERS as usize];
         for (var, key) in places.iter_mut().rev() {
@@ -1132,6 +1133,13 @@ impl Compiler<'_> {
                 }
                 (var, _) => self.emit_store_var(var, source),
             }
+        }
+        // The frame is scanned for GC roots even after the compiler reclaims these slots.
+        if saved_key_start < first {
+            self.emit(Op::LoadNil {
+                a: saved_key_start,
+                count: first - saved_key_start - 1,
+            });
         }
         self.set_free(base);
         Ok(())

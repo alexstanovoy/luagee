@@ -1,7 +1,7 @@
 //! What `Lua::new` does with limits: it refuses those that cannot hold an interpreter, with an error that names the
 //! field, and accepts every other value (a script meets it as its own bound).
 
-use luagee::{Error, Keys, Limit, Limits, LimitsError, Lua};
+use luagee::{Error, GcStress, Keys, Limit, Limits, LimitsError, Lua};
 
 const KEYS: Keys = Keys {
     hash: [1, 2],
@@ -531,4 +531,74 @@ fn compiler_comparison_clears_both_temporary_operands_before_gc() {
             "{name}: dead comparison temporary must not pin weak value"
         );
     }
+}
+
+#[test]
+fn compiler_parallel_assignment_releases_the_saved_weak_key_after_the_stores() {
+    let limits = Limits::DEFAULT.with_memory(131_072);
+    for (name, setup, assign) in [
+        (
+            "single_key",
+            "local key = {}",
+            "weak[key], key = true, false",
+        ),
+        (
+            "two_keys",
+            "local k1, k2 = {}, {}",
+            "weak[k1], weak[k2], k1, k2 = true, true, false, false",
+        ),
+    ] {
+        for (stress, iterations) in [
+            (GcStress::Off, 10_000),
+            (GcStress::Incremental, 200),
+            (GcStress::Full, 16),
+        ] {
+            let mut lua = Lua::new(limits, KEYS).expect("lua");
+            lua.set_gc_stress(stress);
+            // The allocation loop reuses the table temporary but leaves the saved key slots alone.
+            let script = format!(
+                "local weak = setmetatable({{}}, {{ __mode = 'k' }})\n\
+                 {setup}\n\
+                 local sink, n = false, 0\n\
+                 {assign}\n\
+                 ::allocate::\n\
+                 sink = {{}}\n\
+                 n = n + 1\n\
+                 if n < {iterations} then goto allocate end\n\
+                 return next(weak) == nil"
+            );
+            assert_eq!(
+                lua.exec(name, script.as_bytes()),
+                Ok(vec![luagee::Value::Boolean(true)]),
+                "{name} under {stress:?}"
+            );
+        }
+    }
+
+    // Parallel assignment with a saved key at the exact 250-register ceiling succeeds; 251 fails.
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let locals_198 = (1..=198)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let places_24 = vec!["t[i]"; 24].join(",");
+    let vals_24 = (1..=24)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let lead = format!("local t, i = {{}}, 1; local {locals_198};");
+    let assign = format!("{places_24}, i = {vals_24}, 1;");
+    let exact_250 = format!("{lead} {} return t[1], i", assign.repeat(4));
+    assert_eq!(
+        lua.exec("assign_saved_key_exact_250", exact_250.as_bytes()),
+        Ok(vec![luagee::Value::Number(1.0), luagee::Value::Number(1.0),])
+    );
+    let over_251 = format!("{lead} {places_24}, i, over_global = {vals_24}, 1, 1");
+    let err = lua
+        .load("assign_saved_key_over_251", over_251.as_bytes())
+        .expect_err("251 registers with saved key must fail");
+    assert!(
+        matches!(err, Error::Syntax { ref message, .. } if message.contains("function or expression too complex")),
+        "expected complexity error, got {err:?}"
+    );
 }
