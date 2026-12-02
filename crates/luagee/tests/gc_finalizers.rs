@@ -754,3 +754,153 @@ fn cross_seed_and_gc_stress_determinism() {
         assert!(out_a.ends_with(b"WK_EMPTY=true\n"));
     }
 }
+
+#[test]
+fn string_buffer_and_gc_finalizers_memory_accounting_and_incremental_stress() {
+    let script = br#"
+        local buffer = require("string.buffer")
+
+        -- 1. `newproxy(string.buffer)` MUST be rejected (`proxy_meta == false`), even though
+        -- `string.buffer` has a protected metatable (`__metatable == "buffer"`).
+        local sample_buf = buffer.new(64)
+        assert(getmetatable(sample_buf) == "buffer")
+        local ok_np, err_np = pcall(function() return newproxy(sample_buf) end)
+        assert(not ok_np and err_np:find("boolean or proxy expected", 1, true),
+            "newproxy(string.buffer) must fail, got: " .. tostring(err_np))
+        sample_buf:free()
+        sample_buf = nil
+
+        -- 2. Interleave `string.buffer` userdata (growing, shrinking via `:free()`, COW `:set()`,
+        --    and dict/metatable options) with finalizable `newproxy` userdata across GC cycles.
+        local fin_out = buffer.new()
+        local ids = setmetatable({}, { __mode = "k" })
+        local bufs = setmetatable({}, { __mode = "k" })
+
+        local function build_round(round)
+            local base = newproxy(true)
+            getmetatable(base).__gc = function(o)
+                local id = ids[o]
+                local b = bufs[o]
+                if id ~= nil then
+                    -- Mutate, grow, encode, and free a `string.buffer` from inside `__gc`!
+                    fin_out:putf("%d:%d:%s|", round, id, b and tostring(b) or "-")
+                    local tmp = buffer.new(256)
+                    tmp:put(string.rep("z", 1024))
+                    local enc = buffer.encode({ r = round, id = id, s = tostring(tmp):sub(1, 4) })
+                    local dec = buffer.decode(enc)
+                    assert(dec.r == round and dec.id == id and dec.s == "zzzz")
+                    tmp:free()
+                    if b then b:free() end
+                end
+            end
+
+            local dict = { "alpha", "beta", "gamma" }
+            local hold = { base }
+            for i = 1, 24 do
+                local b = buffer.new(128, { dict = dict })
+                b:put(string.rep("A", 512 + i * 32))
+                if i % 3 == 0 then
+                    b:free()
+                    b:set("cow_" .. round .. "_" .. i)
+                elseif i % 3 == 1 then
+                    local raw = b:get(4)
+                    assert(raw == "AAAA")
+                end
+                local p = newproxy(base)
+                ids[p] = i
+                bufs[p] = b
+                hold[#hold + 1] = p
+                -- Interleave unreferenced buffers that must be swept cleanly (without `__gc`).
+                local ephem = buffer.new(512)
+                ephem:put(string.rep("B", 2048))
+                if i % 2 == 0 then
+                    ephem:free()
+                end
+            end
+            return hold
+        end
+
+        for r = 1, 5 do
+            local hold = build_round(r)
+            hold = nil
+            collectgarbage()
+            collectgarbage()
+        end
+        assert(next(ids) == nil, "weak-key ids cleared after 2nd collect")
+        assert(next(bufs) == nil, "weak-key bufs cleared after 2nd collect")
+
+        -- 3. Live `string.buffer` + live finalizable proxy kept until `Lua::close()`.
+        close_buf = buffer.new(128)
+        close_buf:put("before_close:")
+        close_proxy = newproxy(true)
+        getmetatable(close_proxy).__gc = function()
+            -- Grow and shrink `close_buf` during `Lua::close()` and trigger incremental GC churn.
+            close_buf:put(string.rep("C", 4096))
+            local pad = {}
+            for i = 1, 300 do pad[i] = buffer.new(64):put("p" .. i) end
+            assert(#close_buf == 13 + 4096)
+            close_buf:free()
+            close_buf:put("closed_ok")
+        end
+
+        return tostring(fin_out)
+    "#;
+
+    let run = |keys: Keys, stress: GcStress| -> (Vec<u8>, usize, usize) {
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(40_000_000)
+            .with_fuel_per_tick(80_000_000);
+        let (mut lua, _) = make_lua(limits, keys);
+        lua.set_gc_stress(stress);
+
+        // Baseline memory after warming `string.buffer` require + clean collection.
+        lua.exec("warm", b"local _ = require('string.buffer')")
+            .expect("warm");
+        lua.collect().expect("warm collect");
+        let base_mem = lua.memory();
+
+        let res = lua
+            .exec("buf_gc", script)
+            .unwrap_or_else(|e| panic!("{stress:?}: {e}"));
+        let digest = lua.bytes(res[0]).expect("string result").to_vec();
+
+        // Exercise `Lua::close()` with live `string.buffer`s and incremental GC churn inside `__gc`.
+        lua.close()
+            .unwrap_or_else(|e| panic!("close {stress:?}: {e}"));
+        let closed = lua
+            .exec(
+                "check_close",
+                b"local s = tostring(close_buf); close_buf = nil; close_proxy = nil; return s",
+            )
+            .expect("check_close");
+        assert_eq!(lua.bytes(closed[0]), Some(&b"closed_ok"[..]));
+
+        lua.collect().expect("final collect 1");
+        lua.collect().expect("final collect 2");
+        let after_mem = lua.memory();
+        (digest, base_mem, after_mem)
+    };
+
+    let (digest_off_a, base_off, after_off) = run(KEYS_A, GcStress::Off);
+    let (digest_off_b, _, _) = run(KEYS_B, GcStress::Off);
+    assert_eq!(digest_off_a, digest_off_b, "seed determinism (Off)");
+    // Memory after dropping all buffers/proxies must return near baseline (no buffer byte leak or underflow).
+    assert!(
+        after_off <= base_off + 64 * 1024,
+        "memory leaked after string.buffer + __gc churn (Off): base={base_off}, after={after_off}"
+    );
+
+    for stress in [GcStress::Incremental, GcStress::Full] {
+        let (digest_a, base_mem, after_mem) = run(KEYS_A, stress);
+        let (digest_b, _, _) = run(KEYS_B, stress);
+        assert_eq!(digest_a, digest_b, "seed determinism ({stress:?})");
+        assert_eq!(
+            digest_off_a, digest_a,
+            "string.buffer + __gc output must match across Off vs {stress:?}"
+        );
+        assert!(
+            after_mem <= base_mem + 64 * 1024,
+            "memory leaked after string.buffer + __gc churn ({stress:?}): base={base_mem}, after={after_mem}"
+        );
+    }
+}

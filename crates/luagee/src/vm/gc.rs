@@ -330,6 +330,7 @@ impl Vm {
         self.heap.weak.clear();
         self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
+        self.heap.gc_finalizers_dirty = false;
         assert!(
             self.heap.partial.is_none(),
             "a collection ends with no object half traced"
@@ -514,7 +515,17 @@ impl Vm {
     fn gc_end_marking(&mut self) -> Result<(), LuaError> {
         let marked_roots = self.push_roots()?;
         let pending_gray = !self.heap.gray.is_empty() || self.heap.partial.is_some();
-        if marked_roots || self.heap.weak_dirty {
+        let finalizers_dirty = std::mem::take(&mut self.heap.gc_finalizers_dirty);
+        if finalizers_dirty && self.gc_atomic_stage != AtomicStage::Mark {
+            // A table's `__gc` field or a userdata's metatable was attached after separation started:
+            // discard any uncommitted staged list, reset weak/ephemeron cursors, and re-run separation
+            // over remaining unfinalized userdata in `udata_head` before clearing weak tables.
+            self.gc_ephemeron = None;
+            self.gc_weak_clear = None;
+            self.heap.weak_dirty = false;
+            self.heap.staged_finalizers.clear();
+            self.gc_atomic_stage = AtomicStage::Mark;
+        } else if marked_roots || self.heap.weak_dirty {
             self.gc_ephemeron = None;
             self.gc_weak_clear = None;
             self.heap.weak_dirty = false;
@@ -620,6 +631,7 @@ impl Vm {
         self.gc_weak_clear = None;
         self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
+        self.heap.gc_finalizers_dirty = false;
         self.heap.staged_finalizers.release();
         self.heap.gray.release();
         self.heap.weak.release();
@@ -655,6 +667,7 @@ impl Vm {
         let mut walked = 0usize;
         while let Some(idx) = cursor {
             if self.payable_work(walked) == 0 {
+                self.heap.count_gray();
                 self.gc_atomic_stage = AtomicStage::SeparateFinalizers { cursor: Some(idx) };
                 return Err(self.out_of_fuel());
             }
@@ -1142,6 +1155,9 @@ impl Vm {
                 if self.gc_shrink && self.root_live == 0 && self.root_slots.capacity() > 0 {
                     self.root_slots = Vec::new();
                 }
+                if self.gc_shrink && heap.finalizers.is_empty() && heap.finalizers.bytes() > 0 {
+                    let _ = heap.finalizers.release_bytes();
+                }
                 heap.threads.end_sweep(THREAD_BYTES)
                     + heap.gray.bytes()
                     + heap.weak.bytes()
@@ -1225,6 +1241,15 @@ impl Vm {
         self.check_active()?;
         self.gc_requested = false;
         for _ in 0..MAX_CLOSE_PASSES {
+            // An earlier pass's finalizer may have started an incremental GC cycle, leaving
+            // `Phase::Sweeping` (with condemned White userdata still in `udata_head`) or
+            // `Phase::Marking` (with active atomic cursors). Finish it before separating.
+            if self.heap.phase != Phase::Idle {
+                match self.gc_complete() {
+                    Ok(()) | Err(LuaError::Limit(Limit::Memory)) => {}
+                    Err(other) => return Err(other),
+                }
+            }
             self.separate_all_unfinalized_for_close()?;
             if self.heap.finalizers.is_empty() {
                 break;
@@ -1238,6 +1263,11 @@ impl Vm {
     /// Moves all currently live unfinalized userdata with non-nil `__gc` from `udata_head` into `finalizers`
     /// in reverse creation order, paying collector fuel per userdata inspected.
     fn separate_all_unfinalized_for_close(&mut self) -> Result<(), LuaError> {
+        debug_assert_eq!(
+            self.heap.phase,
+            Phase::Idle,
+            "close separation must not run while condemned objects or marking cursors exist"
+        );
         let mut cursor = self.heap.udata_head;
         let mut walked = 0usize;
         while let Some(idx) = cursor {

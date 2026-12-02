@@ -1293,6 +1293,12 @@ impl Vm {
         !self.heap.finalizers.is_empty()
     }
 
+    /// Whether the collector is idle between cycles with queued `__gc` finalizers awaiting execution.
+    #[must_use]
+    pub fn has_idle_pending_finalizers(&self) -> bool {
+        self.heap.phase == Phase::Idle && !self.heap.finalizers.is_empty()
+    }
+
     /// Executes all currently queued userdata `__gc` finalizers in reverse creation order under active limits.
     pub fn run_pending_finalizers(&mut self) -> Result<(), LuaError> {
         self.check_active()?;

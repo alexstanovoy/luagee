@@ -1663,3 +1663,84 @@ fn capi_userdata_gc_finalizers_order_errors_reentrancy_and_lua_close() {
         lua_close(L);
     }
 }
+
+#[test]
+fn capi_gc_step_drains_pending_finalizers_without_restarting_gc_cycles() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C-unwind" fn count_gc(L: *mut lua_State) -> c_int {
+        unsafe {
+            let ptr = lua_touserdata(L, 1) as *const *const AtomicUsize;
+            assert!(!ptr.is_null());
+            (*(*ptr)).fetch_add(1, Ordering::SeqCst);
+            0
+        }
+    }
+
+    let fired = AtomicUsize::new(0);
+    let fired_ptr: *const AtomicUsize = &raw const fired;
+
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        luaL_openlibs(L);
+
+        // Allocate a non-trivial live heap so each full mark+sweep cycle takes many `data=1` steps.
+        assert_eq!(
+            luaL_loadstring(
+                L,
+                c"big = {}; for i = 1, 2000 do big[i] = { i, 's' .. i } end".as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+
+        assert_eq!(luaL_newmetatable(L, c"StepCountMT".as_ptr()), 1);
+        lua_pushcclosure(L, Some(count_gc), 0);
+        lua_setfield(L, -2, c"__gc".as_ptr());
+        lua_settop(L, -2);
+
+        // Create 10 dead userdata with `__gc`.
+        for _ in 0..10 {
+            let p = lua_newuserdata(L, core::mem::size_of::<*const AtomicUsize>())
+                as *mut *const AtomicUsize;
+            *p = fired_ptr;
+            lua_getfield(L, LUA_REGISTRYINDEX, c"StepCountMT".as_ptr());
+            lua_setmetatable(L, -2);
+            lua_settop(L, -2);
+        }
+
+        // Advance `LUA_GCSTEP(1)` until the sweep finishes and the first finalizer runs.
+        let mut sweep_steps = 0usize;
+        while fired.load(Ordering::SeqCst) == 0 {
+            let done = lua_gc(L, LUA_GCSTEP, 1);
+            assert_eq!(done, 0, "cycle cannot be done while 10 finalizers remain");
+            sweep_steps += 1;
+            assert!(sweep_steps < 10_000);
+        }
+        assert!(
+            sweep_steps > 5,
+            "heap must take multiple steps to sweep (got {sweep_steps})"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        // Draining the remaining 9 pending finalizers MUST take exactly 9 steps (1 per finalizer),
+        // NOT 9 fresh mark-and-sweep cycles!
+        let mut drain_steps = 0usize;
+        loop {
+            let done = lua_gc(L, LUA_GCSTEP, 1);
+            drain_steps += 1;
+            if done != 0 {
+                break;
+            }
+            assert!(drain_steps < 10_000);
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            drain_steps, 9,
+            "remaining 9 finalizers must drain in 9 steps, not {drain_steps} (restarting GC cycles)"
+        );
+
+        lua_close(L);
+    }
+}

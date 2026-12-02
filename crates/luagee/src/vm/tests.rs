@@ -2754,3 +2754,190 @@ fn intrusive_unfinalized_userdata_list_stays_consistent_across_sweeps_separation
     let count = lua.exec("count", b"return finalized").expect("count");
     assert_eq!(count, vec![Value::Number(157.0)]);
 }
+
+#[test]
+fn close_finalizers_flushes_incremental_sweep_between_passes_without_uaf() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+
+    // Host helper callable from a close finalizer that advances an incremental GC cycle into
+    // `Phase::Sweeping` paused BEFORE `SweepArena::Userdata`, simulating what `GcStress::Incremental`
+    // or memory-threshold GC triggers naturally inside a pass-1 close finalizer.
+    let pause_in_sweep = lua
+        .function(
+            "pause_in_sweep",
+            std::sync::Arc::new(|vm, _args| {
+                assert_eq!(vm.heap.phase, Phase::Idle);
+                vm.gc_start()?;
+                while vm.heap.phase == Phase::Marking {
+                    vm.gc_advance(64)?;
+                }
+                assert_eq!(vm.heap.phase, Phase::Sweeping);
+                assert_eq!(vm.gc_arena, super::SweepArena::Strings);
+                Ok(0)
+            }),
+        )
+        .expect("pause_in_sweep");
+    lua.set_global("pause_in_sweep", pause_in_sweep)
+        .expect("set pause_in_sweep");
+
+    let finish_sweep = lua
+        .function(
+            "finish_sweep",
+            std::sync::Arc::new(|vm, _args| {
+                if vm.heap.phase != Phase::Idle {
+                    vm.gc_complete()?;
+                }
+                Ok(0)
+            }),
+        )
+        .expect("finish_sweep");
+    lua.set_global("finish_sweep", finish_sweep)
+        .expect("set finish_sweep");
+
+    lua.exec(
+        "setup",
+        br#"
+        closer_ran = 0
+        late_ran = 0
+        -- Populate >2000 strings so `Phase::Sweeping` remains inside `SweepArena::Strings`
+        -- (before `SweepArena::Userdata`) across the remaining instructions of `closer.__gc`.
+        big = {}
+        for i = 1, 2000 do big[i] = "pad_string_" .. i end
+        -- Create a shared metatable with NO `__gc` yet and several unreachable proxies using it.
+        local seed = newproxy(true)
+        local late_mt = getmetatable(seed)
+        do
+            local dead1 = newproxy(seed)
+            local dead2 = newproxy(seed)
+            local dead3 = newproxy(seed)
+            dead1, dead2, dead3 = nil
+        end
+        seed = nil
+
+        -- Keep a newer proxy alive until `Lua::close()`. Its pass-1 finalizer pauses GC in
+        -- `Phase::Sweeping` (before `SweepArena::Userdata`) where `dead1..3` are condemned `White`,
+        -- and THEN attaches `late_mt.__gc`. If pass 2 separated condemned `White` userdata without
+        -- finishing the in-progress sweep first, `finish_sweep()` inside `late_mt.__gc` would free
+        -- `o` while `o` is live on the stack and `tostring(o)` would panic!
+        closer = newproxy(true)
+        getmetatable(closer).__gc = function()
+            pause_in_sweep()
+            late_mt.__gc = function(o)
+                finish_sweep()
+                assert(type(tostring(o)) == "string")
+                late_ran = late_ran + 1
+            end
+            closer_ran = 1
+        end
+        "#,
+    )
+    .expect("setup");
+
+    lua.close()
+        .expect("Lua::close must flush in-progress GC before next pass");
+    // The condemned proxies were already dead and swept cleanly at the start of pass 2 (never
+    // resurrected as White handles into `finalizers`).
+    let check = lua
+        .exec("check", b"return closer_ran, late_ran")
+        .expect("check");
+    assert_eq!(check, vec![Value::Number(1.0), Value::Number(0.0)]);
+    assert_eq!(lua.vm().heap.phase, Phase::Idle);
+}
+
+#[test]
+fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizers() {
+    for target_stage in ["separate", "clear_weak"] {
+        let mut lua = fresh_gc_lua();
+        lua.set_gc_stress(GcStress::Off);
+        lua.exec(
+            "setup",
+            br#"
+            fin_count = 0
+            black_fn = function() fin_count = fin_count + 1 end
+            local seed = newproxy(true)
+            late_mt = getmetatable(seed)
+            -- Dead proxies with no `__gc` yet on `late_mt`, interleaved with active finalizers
+            -- and weak tables so SeparateFinalizers and ClearWeak both have work to pause on.
+            wk = setmetatable({}, { __mode = "k" })
+            wv = setmetatable({}, { __mode = "v" })
+            for i = 1, 120 do
+                local t = { i }
+                wk[t] = i
+                wv[i] = t
+            end
+            for i = 1, 40 do
+                local _ = newproxy(seed)
+            end
+            seed = nil
+            local active = newproxy(true)
+            getmetatable(active).__gc = function() end
+            for i = 1, 20 do
+                local _ = newproxy(active)
+            end
+            active = nil
+            "#,
+        )
+        .expect("setup");
+
+        let late_mt = match lua.global("late_mt").expect("late_mt") {
+            Value::Table(t) => t,
+            other => panic!("expected table, got {other:?}"),
+        };
+        let black_fn = lua.global("black_fn").expect("black_fn");
+        let gc_key = lua.string(b"__gc").expect("gc_key");
+
+        // Advance collection with tight fuel slices until we pause inside `target_stage`.
+        let mut paused = false;
+        {
+            let vm = lua.vm();
+            vm.heap.fuel.left = 10_000;
+            vm.gc_start().expect("gc_start");
+            for _ in 0..20_000 {
+                if vm.heap.phase != Phase::Marking {
+                    break;
+                }
+                vm.heap.fuel.left = 26;
+                match vm.gc_advance(usize::MAX) {
+                    Ok(()) => {}
+                    Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
+                        let hit = match target_stage {
+                            "separate" => matches!(
+                                vm.gc_atomic_stage,
+                                super::AtomicStage::SeparateFinalizers { .. }
+                            ),
+                            "clear_weak" => vm.gc_atomic_stage == super::AtomicStage::ClearWeak,
+                            _ => unreachable!(),
+                        };
+                        if hit {
+                            paused = true;
+                            break;
+                        }
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                }
+            }
+        }
+        assert!(paused, "failed to pause inside {target_stage}");
+
+        // Attach an already-Black function to `late_mt.__gc` WITHOUT pushing any new roots or
+        // graying any White object.
+        lua.raw_set_unmetered(late_mt, gc_key, black_fn)
+            .expect("attach __gc");
+
+        // Finish marking + sweeping and run pending finalizers.
+        {
+            let vm = lua.vm();
+            vm.heap.fuel.left = 100_000;
+            vm.gc_complete().expect("gc_complete");
+        }
+        lua.run_finalizers().expect("run_finalizers");
+
+        let count = lua.exec("check", b"return fin_count").expect("check");
+        assert_eq!(
+            count,
+            vec![Value::Number(41.0)],
+            "all 41 dead proxies (seed + 40) sharing late_mt must finalize after attaching __gc mid-{target_stage}"
+        );
+    }
+}

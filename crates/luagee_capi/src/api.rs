@@ -1702,6 +1702,11 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
                     Ok(done) => c_int::from(done),
                     Err(err) => raise_vm_error(L, err),
                 }
+            } else if shared.with_vm_ref(Vm::has_idle_pending_finalizers) {
+                match shared.with_vm_call(Vm::run_one_pending_finalizer) {
+                    Ok(empty) => c_int::from(empty),
+                    Err(err) => raise_vm_error(L, err),
+                }
             } else {
                 let mut done = match shared.with_vm_host(|vm| vm.gc_step_without_finalizers(budget))
                 {

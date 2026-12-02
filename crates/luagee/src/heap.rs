@@ -683,6 +683,9 @@ pub(crate) struct Heap {
     mode_name: Option<LocalHandle>,
     /// Interned `"__gc"` string handle for O(1) finalizer lookup during separation.
     gc_name: Option<LocalHandle>,
+    /// Whether any table's `"__gc"` field or a userdata's metatable was attached during `Phase::Marking`
+    /// (requires re-checking `udata_head` if `gc_end_marking` paused past `AtomicStage::Mark`).
+    pub(crate) gc_finalizers_dirty: bool,
     /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
     pub(crate) udata_head: Option<u32>,
     /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
@@ -890,6 +893,10 @@ impl FinalizerQueue {
             self.items.is_empty(),
             "only an empty finalizer queue is released"
         );
+        debug_assert_eq!(
+            self.grown, 0,
+            "finalizer growth must be counted before release"
+        );
         let released = self.bytes();
         self.items = VecDeque::new();
         released
@@ -933,6 +940,10 @@ impl StagedFinalizers {
     }
 
     pub(crate) fn release(&mut self) {
+        debug_assert_eq!(
+            self.grown, 0,
+            "staged finalizer growth must be counted before release"
+        );
         self.items = Vec::new();
     }
 
@@ -1047,6 +1058,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            gc_finalizers_dirty: false,
             udata_head: None,
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
@@ -1081,6 +1093,7 @@ impl Heap {
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
+            gc_finalizers_dirty: false,
             udata_head: None,
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
@@ -1626,6 +1639,9 @@ impl Heap {
     ) {
         if let Some(mt) = metatable {
             self.barrier(SlotVal::Table(mt));
+            if self.phase == Phase::Marking {
+                self.gc_finalizers_dirty = true;
+            }
         }
         self.userdata.get_mut(id).metatable = metatable;
     }
@@ -1987,8 +2003,13 @@ impl Heap {
             _ => WriteHash::Ready(self.key_hash(key)),
         };
         let hasher = self.hasher;
-        let mark_weak_dirty = self.phase == Phase::Marking
-            && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
+        let mut mark_weak_dirty = false;
+        let mut mark_gc_dirty = false;
+        if self.phase == Phase::Marking {
+            mark_weak_dirty = updating_mode || self.weak_mode(t) != WeakMode::Strong;
+            mark_gc_dirty = !value.is_nil()
+                && matches!((key, self.gc_name), (SlotVal::String(k), Some(gc)) if k == gc);
+        }
         self.barrier(key);
         self.barrier(value);
         let ceiling = self.ceiling();
@@ -2027,6 +2048,9 @@ impl Heap {
         }
         if mark_weak_dirty {
             self.weak_dirty = true;
+        }
+        if mark_gc_dirty {
+            self.gc_finalizers_dirty = true;
         }
         Ok(slot)
     }
