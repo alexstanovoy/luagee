@@ -1096,6 +1096,32 @@ impl Compiler<'_> {
                 _ => unreachable!("the parser only builds names and indexes as targets"),
             });
         }
+        // A right-hand target can overwrite a local used as a key by a store to its left.
+        // At most one copy of each affected key is needed before the stores.
+        let mut overwritten = [false; MAX_REGISTERS as usize];
+        let mut saved_keys = [None; MAX_REGISTERS as usize];
+        for (var, key) in places.iter_mut().rev() {
+            match (var, key) {
+                (Var::Local(register, false), None) => overwritten[usize::from(*register)] = true,
+                (_, Some(key)) if key.0 < Rk::CONSTANT && overwritten[usize::from(key.0)] => {
+                    let register = key.0 as u8;
+                    let saved = &mut saved_keys[usize::from(register)];
+                    let copy = if let Some(copy) = *saved {
+                        copy
+                    } else {
+                        let copy = self.alloc(1)?;
+                        self.emit(Op::Move {
+                            a: copy,
+                            b: register,
+                        });
+                        *saved = Some(copy);
+                        copy
+                    };
+                    *key = Rk(u16::from(copy));
+                }
+                _ => {}
+            }
+        }
         let first = self.alloc(0)?;
         self.expr_list(values, targets.len())?;
         for (i, (var, key)) in places.into_iter().enumerate().rev() {
