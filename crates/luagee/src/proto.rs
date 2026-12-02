@@ -101,6 +101,13 @@ pub(crate) enum Op {
         table: u8,
         key: Rk,
     },
+    /// `R[a] = upvalues[upvalue][K[k]]` for an immutable value-captured upvalue, with polymorphic slot hint `cache`.
+    GetUpvalueField {
+        a: u8,
+        upvalue: u8,
+        k: u16,
+        cache: u16,
+    },
     /// `R[a] = R[table][K[k]]` where `K[k]` is a string constant, with polymorphic slot hint `cache`.
     GetField {
         a: u8,
@@ -143,25 +150,75 @@ pub(crate) enum Op {
         b: Rk,
         c: Rk,
     },
+    AddRR {
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    AddRK {
+        a: u8,
+        b: u8,
+        k: u16,
+    },
     Sub {
         a: u8,
         b: Rk,
         c: Rk,
+    },
+    SubRR {
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    SubRK {
+        a: u8,
+        b: u8,
+        k: u16,
     },
     Mul {
         a: u8,
         b: Rk,
         c: Rk,
     },
+    MulRR {
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    MulRK {
+        a: u8,
+        b: u8,
+        k: u16,
+    },
     Div {
         a: u8,
         b: Rk,
         c: Rk,
     },
+    DivRR {
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    DivRK {
+        a: u8,
+        b: u8,
+        k: u16,
+    },
     Mod {
         a: u8,
         b: Rk,
         c: Rk,
+    },
+    ModRR {
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    ModRK {
+        a: u8,
+        b: u8,
+        k: u16,
     },
     Pow {
         a: u8,
@@ -241,6 +298,11 @@ pub(crate) enum Op {
         offset: i32,
     },
     ForLoop {
+        a: u8,
+        offset: i32,
+    },
+    /// Numeric `for` back-edge specialized for implicit step `+1.0`.
+    ForLoop1 {
         a: u8,
         offset: i32,
     },

@@ -389,6 +389,7 @@ impl Compiler<'_> {
             Op::Jump { offset: o }
             | Op::ForPrep { offset: o, .. }
             | Op::ForLoop { offset: o, .. }
+            | Op::ForLoop1 { offset: o, .. }
             | Op::ForEachLoop { offset: o, .. } => *o = offset,
             other => unreachable!("patching {other:?}"),
         }
@@ -1007,7 +1008,11 @@ impl Compiler<'_> {
         self.declare_local(var.clone(), register)?;
         self.block(body, false, false)?;
         self.f().line = line;
-        let back = self.emit(Op::ForLoop { a: base, offset: 0 });
+        let back = self.emit(if step.is_none() {
+            Op::ForLoop1 { a: base, offset: 0 }
+        } else {
+            Op::ForLoop { a: base, offset: 0 }
+        });
         self.patch(back, body_start);
         self.patch(prep, back + 1);
         self.end_block()?;
@@ -1478,6 +1483,25 @@ impl Compiler<'_> {
                 }
             },
             ExprKind::Index(table, key) => {
+                if let (ExprKind::Name(obj), ExprKind::String(field)) = (&table.kind, &key.kind) {
+                    if let Var::Upvalue(upvalue, false) = self.resolve(obj)? {
+                        let k = self.string_constant(field)?;
+                        if let Ok(k) = u16::try_from(k) {
+                            if let Some(cache) = self.alloc_cache() {
+                                self.f().line = e.line;
+                                self.emit(Op::GetUpvalueField {
+                                    a: reg,
+                                    upvalue,
+                                    k,
+                                    cache,
+                                });
+                                self.set_free(saved);
+                                self.leave();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let table = self.expr_to_any(table)?;
                 let key = self.expr_to_rk(key)?;
                 self.f().line = e.line;
@@ -1601,38 +1625,90 @@ impl Compiler<'_> {
             } else {
                 temp.expect("a temporary for a chain")
             };
-            self.emit(match op {
-                ArithOp::Add => Op::Add {
-                    a,
-                    b: accumulator,
-                    c,
+            self.emit(
+                match (op, accumulator.0 < Rk::CONSTANT, c.0 < Rk::CONSTANT) {
+                    (ArithOp::Add, true, true) => Op::AddRR {
+                        a,
+                        b: accumulator.0 as u8,
+                        c: c.0 as u8,
+                    },
+                    (ArithOp::Add, true, false) => Op::AddRK {
+                        a,
+                        b: accumulator.0 as u8,
+                        k: c.0 - Rk::CONSTANT,
+                    },
+                    (ArithOp::Add, ..) => Op::Add {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
+                    (ArithOp::Sub, true, true) => Op::SubRR {
+                        a,
+                        b: accumulator.0 as u8,
+                        c: c.0 as u8,
+                    },
+                    (ArithOp::Sub, true, false) => Op::SubRK {
+                        a,
+                        b: accumulator.0 as u8,
+                        k: c.0 - Rk::CONSTANT,
+                    },
+                    (ArithOp::Sub, ..) => Op::Sub {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
+                    (ArithOp::Mul, true, true) => Op::MulRR {
+                        a,
+                        b: accumulator.0 as u8,
+                        c: c.0 as u8,
+                    },
+                    (ArithOp::Mul, true, false) => Op::MulRK {
+                        a,
+                        b: accumulator.0 as u8,
+                        k: c.0 - Rk::CONSTANT,
+                    },
+                    (ArithOp::Mul, ..) => Op::Mul {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
+                    (ArithOp::Div, true, true) => Op::DivRR {
+                        a,
+                        b: accumulator.0 as u8,
+                        c: c.0 as u8,
+                    },
+                    (ArithOp::Div, true, false) => Op::DivRK {
+                        a,
+                        b: accumulator.0 as u8,
+                        k: c.0 - Rk::CONSTANT,
+                    },
+                    (ArithOp::Div, ..) => Op::Div {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
+                    (ArithOp::Mod, true, true) => Op::ModRR {
+                        a,
+                        b: accumulator.0 as u8,
+                        c: c.0 as u8,
+                    },
+                    (ArithOp::Mod, true, false) => Op::ModRK {
+                        a,
+                        b: accumulator.0 as u8,
+                        k: c.0 - Rk::CONSTANT,
+                    },
+                    (ArithOp::Mod, ..) => Op::Mod {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
+                    (ArithOp::Pow, ..) => Op::Pow {
+                        a,
+                        b: accumulator,
+                        c,
+                    },
                 },
-                ArithOp::Sub => Op::Sub {
-                    a,
-                    b: accumulator,
-                    c,
-                },
-                ArithOp::Mul => Op::Mul {
-                    a,
-                    b: accumulator,
-                    c,
-                },
-                ArithOp::Div => Op::Div {
-                    a,
-                    b: accumulator,
-                    c,
-                },
-                ArithOp::Mod => Op::Mod {
-                    a,
-                    b: accumulator,
-                    c,
-                },
-                ArithOp::Pow => Op::Pow {
-                    a,
-                    b: accumulator,
-                    c,
-                },
-            });
+            );
             accumulator = Rk(u16::from(a));
             let keep = temp.map_or(saved, |t| u32::from(t) + 1);
             self.set_free(keep);

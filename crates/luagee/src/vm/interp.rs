@@ -144,6 +144,31 @@ fn run_hot_loop(
                 }
                 break;
             }
+            Op::GetUpvalueField {
+                a,
+                upvalue,
+                k,
+                cache,
+            } if upvalue < 4 => {
+                let SlotVal::Table(t) = uv_inline[usize::from(upvalue)] else {
+                    break;
+                };
+                let SlotVal::String(ks) = consts[usize::from(k)] else {
+                    unreachable!("field op always uses a string constant key")
+                };
+                let tbl = heap.tables.get(t);
+                let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                if let Some(entry) = tbl.entries_get(hint) {
+                    if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil()
+                    {
+                        regs[usize::from(a)] = entry.value;
+                        pc += 1;
+                        fuel -= 1;
+                        continue;
+                    }
+                }
+                break;
+            }
             Op::GetField { a, table, k, cache } => {
                 let SlotVal::Table(t) = regs[usize::from(table)] else {
                     break;
@@ -209,26 +234,16 @@ fn run_hot_loop(
                                 }
                             }
                         }
-                        let val = heap.raw_get(t, key);
-                        if !val.is_nil() {
-                            regs[usize::from(a)] = val;
-                            pc += 1;
-                            fuel -= 1;
-                            continue;
-                        }
                         break;
                     }
                     SlotVal::String(s) => {
                         let tbl = heap.tables.get(t);
-                        if tbl.has_hash() {
-                            let hash = heap.strings.get(s).hash;
-                            let val = tbl.get_string_with_slot(key, hash).0;
-                            if !val.is_nil() {
-                                regs[usize::from(a)] = val;
-                                pc += 1;
-                                fuel -= 1;
-                                continue;
-                            }
+                        let hash = heap.strings.get(s).hash;
+                        if let Some(val) = tbl.get_string_direct(s, hash) {
+                            regs[usize::from(a)] = val;
+                            pc += 1;
+                            fuel -= 1;
+                            continue;
                         }
                         break;
                     }
@@ -315,10 +330,120 @@ fn run_hot_loop(
                 break;
             }
             Op::Add { a, b, c } => hot_arith!(a, b, c, number::add),
+            Op::AddRR { a, b, c } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], regs[usize::from(c)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::add(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
+            Op::AddRK { a, b, k } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], consts[usize::from(k)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::add(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
             Op::Sub { a, b, c } => hot_arith!(a, b, c, number::sub),
+            Op::SubRR { a, b, c } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], regs[usize::from(c)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::sub(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
+            Op::SubRK { a, b, k } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], consts[usize::from(k)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::sub(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
             Op::Mul { a, b, c } => hot_arith!(a, b, c, number::mul),
+            Op::MulRR { a, b, c } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], regs[usize::from(c)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::mul(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
+            Op::MulRK { a, b, k } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], consts[usize::from(k)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::mul(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
             Op::Div { a, b, c } => hot_arith!(a, b, c, number::div),
+            Op::DivRR { a, b, c } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], regs[usize::from(c)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::div(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
+            Op::DivRK { a, b, k } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], consts[usize::from(k)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::div(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
             Op::Mod { a, b, c } => hot_arith!(a, b, c, number::modulo),
+            Op::ModRR { a, b, c } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], regs[usize::from(c)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::modulo(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
+            Op::ModRK { a, b, k } => {
+                if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                    (regs[usize::from(b)], consts[usize::from(k)])
+                {
+                    regs[usize::from(a)] = SlotVal::Number(number::modulo(x, y));
+                    pc += 1;
+                    fuel -= 1;
+                } else {
+                    break;
+                }
+            }
             Op::Neg { a, b } => {
                 if let SlotVal::Number(x) = regs[usize::from(b)] {
                     regs[usize::from(a)] = SlotVal::Number(number::neg(x));
@@ -457,6 +582,22 @@ fn run_hot_loop(
                 }
                 fuel -= 1;
             }
+            Op::ForLoop1 { a, offset } => {
+                let a = usize::from(a);
+                let s = &mut regs[a..a + 4];
+                let (SlotVal::Number(index), SlotVal::Number(limit)) = (s[0], s[1]) else {
+                    unreachable!("the loop's prep made numbers")
+                };
+                let index = number::add(index, 1.0);
+                s[0] = SlotVal::Number(index);
+                if index <= limit {
+                    s[3] = SlotVal::Number(index);
+                    pc = (pc + 1).wrapping_add_signed(offset as isize);
+                } else {
+                    pc += 1;
+                }
+                fuel -= 1;
+            }
             Op::ForEachCall { a, results } => {
                 let slot = usize::from(a);
                 let res_n = usize::from(results);
@@ -472,7 +613,14 @@ fn run_hot_loop(
                             break;
                         }
                         let next_i = i + 1;
-                        let val = heap.tables.get(t).get_int(next_i, &heap.hasher);
+                        let tbl = heap.tables.get(t);
+                        let val = if next_i >= 1 && (next_i as u64) <= tbl.array().len() as u64 {
+                            tbl.array()[next_i as usize - 1]
+                        } else if !tbl.has_hash() {
+                            SlotVal::Nil
+                        } else {
+                            break;
+                        };
                         if !val.is_nil() {
                             let key = SlotVal::Number(next_i as f64);
                             regs[slot + 2] = key;
@@ -499,8 +647,7 @@ fn run_hot_loop(
                         };
                         let key = regs[slot + 2];
                         let affordable = usize::try_from(fuel - 1).unwrap_or(usize::MAX);
-                        let Ok((found, skipped)) =
-                            heap.table(t).next(key, || heap.key_hash(key), affordable)
+                        let Some((found, skipped)) = heap.table(t).next_fast(key, affordable)
                         else {
                             break;
                         };
@@ -1135,6 +1282,31 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    fn index_upvalue_cont(
+        &mut self,
+        proto: &Proto,
+        pc: usize,
+        object: SlotVal,
+        key: SlotVal,
+        upvalue: u8,
+        dst: u8,
+    ) -> Result<CallStep, LuaError> {
+        save_pc!(self, pc);
+        match self.index_cont_inner(object, key, dst, None) {
+            Ok(step) => Ok(step),
+            Err(error) => {
+                let error = if let Some(name) = proto.upvalue_names.get(usize::from(upvalue)) {
+                    self.name_error_with(error, "upvalue", name)
+                } else {
+                    error
+                };
+                Err(self.locate(error, Some(pc)))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn index_named_cont(
         &mut self,
@@ -1734,10 +1906,21 @@ impl Vm {
                     unreachable!("a Lua frame")
                 };
                 frame_env = *env;
-                let uv_slice = next_upvalues.as_slice();
-                if !uv_slice.is_empty() {
-                    let n = uv_slice.len().min(4);
-                    uv_inline[..n].copy_from_slice(&uv_slice[..n]);
+                match next_upvalues {
+                    LuaUpvalues::Empty => {}
+                    LuaUpvalues::One(v0) => uv_inline[0] = *v0,
+                    LuaUpvalues::Two([v0, v1]) => {
+                        uv_inline[0] = *v0;
+                        uv_inline[1] = *v1;
+                    }
+                    LuaUpvalues::Heap(vs) => {
+                        uv_inline[0] = vs[0];
+                        uv_inline[1] = vs[1];
+                        uv_inline[2] = vs[2];
+                        if vs.len() >= 4 {
+                            uv_inline[3] = vs[3];
+                        }
+                    }
                 }
                 if let Some(cache) = proto_cache.as_deref_mut() {
                     let slot = proto_cache_slot(next_proto);
@@ -1919,6 +2102,33 @@ impl Vm {
                         let value = self.stack[base + usize::from(b)];
                         meta_step!(self.set_table_slow_cont(frame_env, key, value, pc, None));
                     }
+                    Op::GetUpvalueField {
+                        a,
+                        upvalue,
+                        k,
+                        cache,
+                    } => {
+                        let idx = usize::from(upvalue);
+                        let object = if idx < 4 {
+                            uv_inline[idx]
+                        } else {
+                            self.frame_upvalues(frame_func)[idx]
+                        };
+                        let key = proto.constants[usize::from(k)];
+                        if let SlotVal::Table(t) = object {
+                            if let Some(value) = self.try_get_field_fast(proto, t, key, cache) {
+                                self.stack[base + usize::from(a)] = value;
+                            } else {
+                                meta_step!(
+                                    self.get_field_miss_cont(proto, pc, t, key, cache, a, None,)
+                                );
+                            }
+                        } else {
+                            meta_step!(
+                                self.index_upvalue_cont(proto, pc, object, key, upvalue, a,)
+                            );
+                        }
+                    }
                     Op::GetField { a, table, k, cache } => {
                         let object = self.stack[base + usize::from(table)];
                         let key = proto.constants[usize::from(k)];
@@ -2078,10 +2288,46 @@ impl Vm {
                         ));
                     }
                     Op::Add { a, b, c } => arith_op!(a, b, c, Add, number::add),
+                    Op::AddRR { a, b, c } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Add, number::add)
+                    }
+                    Op::AddRK { a, b, k } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Add, number::add)
+                    }
                     Op::Sub { a, b, c } => arith_op!(a, b, c, Sub, number::sub),
+                    Op::SubRR { a, b, c } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Sub, number::sub)
+                    }
+                    Op::SubRK { a, b, k } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Sub, number::sub)
+                    }
                     Op::Mul { a, b, c } => arith_op!(a, b, c, Mul, number::mul),
+                    Op::MulRR { a, b, c } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Mul, number::mul)
+                    }
+                    Op::MulRK { a, b, k } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Mul, number::mul)
+                    }
                     Op::Div { a, b, c } => arith_op!(a, b, c, Div, number::div),
+                    Op::DivRR { a, b, c } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Div, number::div)
+                    }
+                    Op::DivRK { a, b, k } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Div, number::div)
+                    }
                     Op::Mod { a, b, c } => arith_op!(a, b, c, Mod, number::modulo),
+                    Op::ModRR { a, b, c } => {
+                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Mod, number::modulo)
+                    }
+                    Op::ModRK { a, b, k } => {
+                        arith_op!(
+                            a,
+                            Rk(u16::from(b)),
+                            Rk(Rk::CONSTANT + k),
+                            Mod,
+                            number::modulo
+                        )
+                    }
                     Op::Pow { a, b, c } => arith_op!(a, b, c, Pow, |x, y| {
                         number::pow_with(self.limits.math_mode, x, y)
                     }),
@@ -2405,6 +2651,19 @@ impl Vm {
                             pc = pc.wrapping_add_signed(offset as isize);
                         }
                     }
+                    Op::ForLoop1 { a, offset } => {
+                        let a = base + usize::from(a);
+                        let s = &mut self.stack[a..a + 4];
+                        let (SlotVal::Number(index), SlotVal::Number(limit)) = (s[0], s[1]) else {
+                            unreachable!("the loop's prep made numbers")
+                        };
+                        let index = number::add(index, 1.0);
+                        s[0] = SlotVal::Number(index);
+                        if index <= limit {
+                            s[3] = SlotVal::Number(index);
+                            pc = pc.wrapping_add_signed(offset as isize);
+                        }
+                    }
                     Op::ForEachCall { a, results } => {
                         meta_step!(self.exec_foreach_call_slow(
                             proto,
@@ -2456,17 +2715,16 @@ impl Vm {
         let captures = child.captures.len();
         self.heap.new_lua_function(captures, |functions| {
             crate::work::visit(crate::work::Work::Cells, captures);
-            let parent_upvalues = match functions.get(function) {
-                Function::Lua { upvalues, .. } => upvalues.as_slice(),
-                Function::Native { .. } => unreachable!("a Lua frame"),
-            };
             let resolve = |capture: Capture| match capture {
                 Capture::CellReg(r) => match stack[base + usize::from(r)] {
                     v @ SlotVal::Cell(_) => v,
                     other => unreachable!("a captured local lives in a cell, found {other:?}"),
                 },
                 Capture::ValueReg(r) => stack[base + usize::from(r)],
-                Capture::CellUpval(u) | Capture::ValueUpval(u) => parent_upvalues[usize::from(u)],
+                Capture::CellUpval(u) | Capture::ValueUpval(u) => match functions.get(function) {
+                    Function::Lua { upvalues, .. } => upvalues.as_slice()[usize::from(u)],
+                    Function::Native { .. } => unreachable!("a Lua frame"),
+                },
             };
             let upvalues = match child.captures.as_slice() {
                 [] => LuaUpvalues::Empty,
@@ -2587,7 +2845,9 @@ impl Vm {
                     Op::GetGlobalLong { a, k } if a == register => {
                         return constant(k as usize).map(|n| ("global", n));
                     }
-                    Op::GetField { a, k, .. } if a == register => {
+                    Op::GetField { a, k, .. } | Op::GetUpvalueField { a, k, .. }
+                        if a == register =>
+                    {
                         return constant(usize::from(k)).map(|n| ("field", n));
                     }
                     Op::GetTable { a, key, .. } if a == register => {
@@ -2628,10 +2888,20 @@ impl Vm {
                     | Op::NewCell { a }
                     | Op::NewTable { a, .. }
                     | Op::Add { a, .. }
+                    | Op::AddRR { a, .. }
+                    | Op::AddRK { a, .. }
                     | Op::Sub { a, .. }
+                    | Op::SubRR { a, .. }
+                    | Op::SubRK { a, .. }
                     | Op::Mul { a, .. }
+                    | Op::MulRR { a, .. }
+                    | Op::MulRK { a, .. }
                     | Op::Div { a, .. }
+                    | Op::DivRR { a, .. }
+                    | Op::DivRK { a, .. }
                     | Op::Mod { a, .. }
+                    | Op::ModRR { a, .. }
+                    | Op::ModRK { a, .. }
                     | Op::Pow { a, .. }
                     | Op::Neg { a, .. }
                     | Op::Not { a, .. }
@@ -2646,7 +2916,11 @@ impl Vm {
                         return None;
                     }
                     Op::LoadNil { a, count } if within(a, usize::from(count) + 1) => return None,
-                    Op::ForPrep { a, .. } | Op::ForLoop { a, .. } if within(a, 4) => return None,
+                    Op::ForPrep { a, .. } | Op::ForLoop { a, .. } | Op::ForLoop1 { a, .. }
+                        if within(a, 4) =>
+                    {
+                        return None;
+                    }
                     Op::ForEachCall { a, results } if within(a + 3, usize::from(results)) => {
                         return None;
                     }
@@ -2711,15 +2985,25 @@ impl Vm {
         pc: usize,
         register: u8,
     ) -> LuaError {
+        if !matches!(
+            &error,
+            LuaError::Runtime(thrown) if !thrown.located && matches!(thrown.value, Value::String(_))
+        ) {
+            return error;
+        }
+        let Some((kind, n)) = self.describe_register(proto, pc, register) else {
+            return error;
+        };
+        self.name_error_with(error, kind, &n)
+    }
+
+    fn name_error_with(&mut self, error: LuaError, kind: &'static str, n: &[u8]) -> LuaError {
         let message = match &error {
             LuaError::Runtime(thrown) if !thrown.located => match thrown.value {
                 Value::String(message) => message.0.to_local(),
                 _ => return error,
             },
             _ => return error,
-        };
-        let Some((kind, n)) = self.describe_register(proto, pc, register) else {
-            return error;
         };
         if let Err(limit) = self.charge_fuel(1 + n.len() as u64 / 16) {
             return limit;
@@ -2730,7 +3014,7 @@ impl Vm {
         };
         let mut rewritten = text[..article].to_vec();
         rewritten.extend_from_slice(format!(" {kind} '").as_bytes());
-        rewritten.extend_from_slice(crate::c_string_prefix(&n));
+        rewritten.extend_from_slice(crate::c_string_prefix(n));
         rewritten.extend_from_slice(b"' (");
         rewritten.extend_from_slice(&text[article + 1..]);
         rewritten.push(b')');
@@ -2887,5 +3171,73 @@ mod tests {
                 "{stress:?}"
             );
         }
+    }
+
+    #[test]
+    fn specialized_hot_ops_preserve_errors_metamethods_and_loop_bounds() {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [11, 23],
+                random: 0,
+            },
+        )
+        .unwrap();
+        let results = lua
+            .exec(
+                "hot_ops",
+                br#"
+                -- 1. GetUpvalueField: hit, cache invalidation via __index, >=4 upvalues, and error naming
+                local u0, u1, u2, u3, u4 = { a = 10 }, { b = 20 }, { c = 30 }, { d = 40 }, { e = 50 }
+                local bad = 42
+                local function read_all()
+                    return u0.a + u1.b + u2.c + u3.d + u4.e
+                end
+                assert(read_all() == 150)
+                assert(read_all() == 150)
+                u0.a = nil
+                setmetatable(u0, { __index = { a = 7 } })
+                assert(read_all() == 147)
+                local ok, err = pcall(function() return bad.x end)
+                assert(not ok and string.find(err, "upvalue 'bad'", 1, true), tostring(err))
+                local ok2, err2 = pcall(function() return u1.nope() end)
+                assert(not ok2 and string.find(err2, "field 'nope'", 1, true), tostring(err2))
+
+                -- 2. ForLoop1 edge cases (empty, single, fractional, NaN limit)
+                local s = 0
+                for i = 5, 1 do s = s + i end
+                assert(s == 0)
+                for i = 3, 3 do s = s + i end
+                assert(s == 3)
+                local frac = 0
+                for i = 0.5, 2.5 do frac = frac + i end
+                assert(frac == 4.5)
+                local nan = 0 / 0
+                local ncnt = 0
+                for i = 1, nan do ncnt = ncnt + 1 end
+                assert(ncnt == 0)
+
+                -- 3. AddRR/AddRK..ModRK fast paths, coercion, and metamethods
+                local mt = {
+                    __add = function(a, b) return a.v + (type(b) == "table" and b.v or b) + 100 end,
+                    __sub = function(a, b) return a.v - (type(b) == "table" and b.v or b) + 200 end,
+                    __mul = function(a, b) return a.v * (type(b) == "table" and b.v or b) + 300 end,
+                    __div = function(a, b) return a.v / (type(b) == "table" and b.v or b) + 400 end,
+                    __mod = function(a, b) return a.v % (type(b) == "table" and b.v or b) + 500 end,
+                }
+                local x = setmetatable({ v = 12 }, mt)
+                local y = setmetatable({ v = 5 }, mt)
+                assert(x + y == 117 and x + 3 == 115)
+                assert(x - y == 207 and x - 2 == 210)
+                assert(x * y == 360 and x * 2 == 324)
+                assert(x / y == 402.4 and x / 4 == 403)
+                assert(x % y == 502 and x % 5 == 502)
+                local sn = "10"
+                assert(sn + 5 == 15 and sn - 3 == 7 and sn * 2 == 20 and sn / 4 == 2.5 and sn % 3 == 1)
+                return true
+            "#,
+            )
+            .unwrap();
+        assert_eq!(results, vec![Value::Boolean(true)]);
     }
 }

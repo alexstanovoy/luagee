@@ -201,6 +201,22 @@ impl Table {
         }
     }
 
+    /// Single-probe primary-bucket lookup for a string key (no collision loop, zero function calls).
+    #[inline(always)]
+    pub(crate) fn get_string_direct(&self, key: LocalHandle, hash: u64) -> Option<SlotVal> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let slot = self.index[(hash as usize) & (self.index.len() - 1)];
+        if slot != 0 {
+            let entry = &self.entries[slot as usize - 1];
+            if matches!(entry.key, SlotVal::String(k) if k == key) && !entry.value.is_nil() {
+                return Some(entry.value);
+            }
+        }
+        None
+    }
+
     /// The value at the integer key `i`, without metamethods.
     #[inline]
     pub(crate) fn get_int(&self, i: i64, hasher: &KeyHasher) -> SlotVal {
@@ -557,26 +573,12 @@ impl Table {
 
     /// The entry after `key` (nil: the first), for `next` and `pairs`, and how many empty slots it stepped over (the
     /// work the caller pays for), stepping over no more than `limit`.
-    pub(crate) fn next(
+    #[inline(always)]
+    fn next_from(
         &self,
-        key: SlotVal,
-        hash: impl FnOnce() -> u64,
+        start: usize,
         limit: usize,
     ) -> Result<(Option<(SlotVal, SlotVal)>, usize), NextError> {
-        let start = match key {
-            SlotVal::Nil => 0,
-            _ => match self.array_slot(key) {
-                Some(i) if i < self.array.len() => i + 1,
-                _ => {
-                    let hint = self.next_hint.get() as usize;
-                    let entry = match self.entries.get(hint) {
-                        Some(e) if e.key == key => hint,
-                        _ => self.find(key, hash()).ok_or(NextError::InvalidKey)?,
-                    };
-                    self.array.len() + entry + 1
-                }
-            },
-        };
         // The next live slot costs nothing, so look one slot past the affordable holes.
         let end = start
             .saturating_add(limit)
@@ -605,6 +607,53 @@ impl Table {
             return Err(NextError::Unaffordable);
         }
         Ok((None, skipped))
+    }
+
+    /// Leaf fast path for sequential `pairs(t)` iteration: resolves `nil`, array keys, or a `next_hint` hit
+    /// without hashing or probing; returns `None` on hint miss or fuel exhaustion so the caller falls back.
+    #[inline(always)]
+    pub(crate) fn next_fast(
+        &self,
+        key: SlotVal,
+        limit: usize,
+    ) -> Option<(Option<(SlotVal, SlotVal)>, usize)> {
+        let start = match key {
+            SlotVal::Nil => 0,
+            _ => match self.array_slot(key) {
+                Some(i) if i < self.array.len() => i + 1,
+                _ => {
+                    let hint = self.next_hint.get() as usize;
+                    match self.entries.get(hint) {
+                        Some(e) if e.key == key => self.array.len() + hint + 1,
+                        _ => return None,
+                    }
+                }
+            },
+        };
+        self.next_from(start, limit).ok()
+    }
+
+    pub(crate) fn next(
+        &self,
+        key: SlotVal,
+        hash: impl FnOnce() -> u64,
+        limit: usize,
+    ) -> Result<(Option<(SlotVal, SlotVal)>, usize), NextError> {
+        let start = match key {
+            SlotVal::Nil => 0,
+            _ => match self.array_slot(key) {
+                Some(i) if i < self.array.len() => i + 1,
+                _ => {
+                    let hint = self.next_hint.get() as usize;
+                    let entry = match self.entries.get(hint) {
+                        Some(e) if e.key == key => hint,
+                        _ => self.find(key, hash()).ok_or(NextError::InvalidKey)?,
+                    };
+                    self.array.len() + entry + 1
+                }
+            },
+        };
+        self.next_from(start, limit)
     }
 
     /// Removes every key, keeping the storage (`table.clear`): as assigning nil to each, so a `next` loop over the
