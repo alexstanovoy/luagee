@@ -15,11 +15,57 @@
 #include "luagee_capi.h"
 
 #define VEC2_MT "luagee.Vec2"
+#define RES_MT "luagee.Resource"
 
 typedef struct Vec2 {
     double x;
     double y;
 } Vec2;
+
+typedef struct Resource {
+    int id;
+    int throw_on_gc;
+    int reenter_gc;
+} Resource;
+
+static int g_gc_log[32];
+static int g_gc_log_len = 0;
+
+static int resource_new(lua_State *L) {
+    int id = (int)luaL_checkinteger(L, 1);
+    int throw_on_gc = lua_toboolean(L, 2);
+    int reenter_gc = lua_toboolean(L, 3);
+    Resource *r = (Resource *)lua_newuserdata(L, sizeof(Resource));
+    r->id = id;
+    r->throw_on_gc = throw_on_gc;
+    r->reenter_gc = reenter_gc;
+    luaL_getmetatable(L, RES_MT);
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
+static int resource_gc(lua_State *L) {
+    Resource *r = (Resource *)lua_touserdata(L, 1);
+    assert(r != NULL);
+    if (g_gc_log_len < 32) {
+        g_gc_log[g_gc_log_len++] = r->id;
+    }
+    /* Mutate a global and allocate inside C __gc finalizer */
+    lua_getglobal(L, "gc_seen");
+    if (lua_istable(L, -1)) {
+        int n = (int)lua_objlen(L, -1);
+        lua_pushfstring(L, "r%d", r->id);
+        lua_rawseti(L, -2, n + 1);
+    }
+    lua_pop(L, 1);
+    if (r->reenter_gc) {
+        lua_gc(L, LUA_GCCOLLECT, 0);
+    }
+    if (r->throw_on_gc) {
+        return luaL_error(L, "c_gc_boom:%d", r->id);
+    }
+    return 0;
+}
 
 static int reg_key_sentinel = 0;
 
@@ -329,9 +375,104 @@ static void test_limits_and_determinism(void) {
     lua_close(L2);
 }
 
+static void test_userdata_gc_and_lua_close(void) {
+    g_gc_log_len = 0;
+    lua_State *L = luaL_newstate();
+    assert(L != NULL);
+    luaL_openlibs(L);
+
+    assert(luaL_newmetatable(L, RES_MT) == 1);
+    lua_pushcfunction(L, resource_gc);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+
+    lua_pushcfunction(L, resource_new);
+    lua_setglobal(L, "make_res");
+
+    /* 1. Reverse creation order on explicit collectgarbage() + C __gc reading lua_touserdata & mutating globals */
+    assert(luaL_dostring(L,
+        "gc_seen = {}\n"
+        "do\n"
+        "  local a = make_res(10)\n"
+        "  local b = make_res(20)\n"
+        "  local c = make_res(30)\n"
+        "end\n"
+        "collectgarbage()\n"
+        "assert(#gc_seen == 3 and gc_seen[1] == 'r30' and gc_seen[2] == 'r20' and gc_seen[3] == 'r10')\n"
+    ) == LUA_OK);
+    assert(g_gc_log_len == 3);
+    assert(g_gc_log[0] == 30 && g_gc_log[1] == 20 && g_gc_log[2] == 10);
+
+    /* 2. Reentrant lua_gc(LUA_GCCOLLECT) inside C __gc finalizer */
+    g_gc_log_len = 0;
+    assert(luaL_dostring(L,
+        "gc_seen = {}\n"
+        "do\n"
+        "  local a = make_res(100, false, false)\n"
+        "  local b = make_res(200, false, true)\n"
+        "end\n"
+        "collectgarbage()\n"
+        "assert(#gc_seen == 2 and gc_seen[1] == 'r200' and gc_seen[2] == 'r100')\n"
+    ) == LUA_OK);
+    assert(g_gc_log_len == 2);
+    assert(g_gc_log[0] == 200 && g_gc_log[1] == 100);
+
+    /* 3. C __gc calling luaL_error caught cleanly by lua_pcall */
+    g_gc_log_len = 0;
+    assert(luaL_loadstring(L,
+        "do\n"
+        "  local a = make_res(1, false, false)\n"
+        "  local b = make_res(2, true, false)\n"
+        "end\n"
+        "collectgarbage()\n"
+    ) == LUA_OK);
+    int rc = lua_pcall(L, 0, 0, 0);
+    assert(rc == LUA_ERRRUN);
+    assert(strstr(lua_tostring(L, -1), "c_gc_boom:2") != NULL);
+    lua_pop(L, 1);
+    assert(g_gc_log_len == 1 && g_gc_log[0] == 2);
+    /* Remaining finalizer (id=1) stays rooted and runs on next lua_gc */
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    assert(g_gc_log_len == 2 && g_gc_log[1] == 1);
+
+    /* 4. Live userdata (both C __gc and Lua __gc) finalized in reverse creation order on lua_close */
+    g_gc_log_len = 0;
+    assert(luaL_dostring(L,
+        "gc_seen = {}\n"
+        "keep_close = {\n"
+        "  make_res(11, false, false),\n"
+        "  make_res(22, true, false),\n"
+        "  make_res(33, false, false),\n"
+        "}\n"
+        "local p = newproxy(true)\n"
+        "getmetatable(p).__gc = function(o) keep_close.lua_closed = true end\n"
+        "keep_close.p = p\n"
+    ) == LUA_OK);
+    lua_close(L);
+    /* Even though id=22 throws in __gc during lua_close, id=33, 22, 11 ALL execute in LIFO order */
+    assert(g_gc_log_len == 3);
+    assert(g_gc_log[0] == 33 && g_gc_log[1] == 22 && g_gc_log[2] == 11);
+
+    /* 5. Hostile infinite-loop __gc during lua_close terminates cleanly via fuel bound (never hangs) */
+    luagee_Limits lim;
+    luagee_default_limits(&lim);
+    lim.fuel_per_call = 5000;
+    lim.fuel_per_tick = 10000;
+    luagee_Keys keys = {1, 2, 3};
+    lua_State *LH = luagee_newstate_with_limits(&lim, &keys);
+    assert(LH != NULL);
+    luaL_openlibs(LH);
+    assert(luaL_dostring(LH,
+        "trap = newproxy(true)\n"
+        "getmetatable(trap).__gc = function() while true do end end\n"
+    ) == LUA_OK);
+    lua_close(LH);
+}
+
 int main(void) {
     test_core_c_integration();
     test_limits_and_determinism();
+    test_userdata_gc_and_lua_close();
     printf("c_smoke: ALL TESTS PASSED\n");
     return 0;
 }

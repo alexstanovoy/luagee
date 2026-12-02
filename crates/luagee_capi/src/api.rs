@@ -943,7 +943,7 @@ pub unsafe extern "C-unwind" fn lua_newuserdata(L: *mut lua_State, sz: usize) ->
         let need = vm
             .memory()
             .saturating_add(retained_bytes)
-            .saturating_add(48);
+            .saturating_add(64);
         if need > ceiling {
             return Err(LuaError::Limit(Limit::Memory));
         }
@@ -1673,8 +1673,13 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
     match what {
         LUA_GCSTOP | LUA_GCRESTART => 0,
         LUA_GCCOLLECT => {
-            if let Err(err) = shared.with_vm_host(Vm::gc_collect) {
+            if let Err(err) = shared.with_vm_host(Vm::gc_collect_without_finalizers) {
                 raise_vm_error(L, err);
+            }
+            if shared.with_vm_ref(Vm::has_pending_finalizers) {
+                if let Err(err) = shared.with_vm_call(Vm::run_pending_finalizers) {
+                    raise_vm_error(L, err);
+                }
             }
             0
         }
@@ -1692,9 +1697,24 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
             } else {
                 256
             };
-            match shared.with_vm_host(|vm| vm.gc_step(budget)) {
-                Ok(done) => c_int::from(done),
-                Err(err) => raise_vm_error(L, err),
+            if shared.in_callback() {
+                match shared.with_vm_call(|vm| vm.gc_step(budget)) {
+                    Ok(done) => c_int::from(done),
+                    Err(err) => raise_vm_error(L, err),
+                }
+            } else {
+                let mut done = match shared.with_vm_host(|vm| vm.gc_step_without_finalizers(budget))
+                {
+                    Ok(done) => done,
+                    Err(err) => raise_vm_error(L, err),
+                };
+                if done && shared.with_vm_ref(Vm::has_pending_finalizers) {
+                    done = match shared.with_vm_call(Vm::run_one_pending_finalizer) {
+                        Ok(empty) => empty,
+                        Err(err) => raise_vm_error(L, err),
+                    };
+                }
+                c_int::from(done)
             }
         }
         LUA_GCSETPAUSE | LUA_GCSETSTEPMUL => 200,

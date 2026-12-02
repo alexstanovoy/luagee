@@ -425,6 +425,21 @@ pub(crate) unsafe fn close_state(L: *mut lua_State) {
         if unsafe { !(*shared_ptr).active_vm.get().is_null() } {
             return;
         }
+        // Run all remaining userdata `__gc` finalizers in reverse creation order BEFORE tearing down state.
+        // `SharedState` and `L` remain fully valid while C and Lua finalizers execute under bounded fuel.
+        let shared = unsafe { &*shared_ptr };
+        if !shared.lua.is_null() {
+            // SAFETY: `active_vm` is null (verified above), so `shared.lua` has no active borrow.
+            let lua = unsafe { &mut *shared.lua };
+            let limits = lua.limits();
+            let _guard = CallBudgetGuard {
+                shared,
+                prev: shared
+                    .active_call_budget
+                    .replace(Some(limits.fuel_per_call)),
+            };
+            let _ = lua.close();
+        }
     }
     // SAFETY: `L` is an owning main `lua_State` created by `Box::into_raw` in `create_state`.
     let state = unsafe { Box::from_raw(L) };
@@ -484,15 +499,15 @@ impl SharedState {
         }
     }
 
-    /// Runs an allocating host operation; on `Limit::Memory`, runs a collection cycle and retries once
-    /// (matching PUC Lua 5.1's `luaC_checkGC`). Callers must keep all `Value`s referenced by `f` GC-rooted.
+    /// Runs an allocating host operation; on `Limit::Memory`, runs a mark-and-sweep cycle (without running
+    /// arbitrary Lua finalizers mid-allocation) and retries once. Callers must keep all `Value`s rooted.
     pub(crate) fn with_vm_alloc<T>(
         &self,
         mut f: impl FnMut(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
         self.with_vm_host(|vm| match f(vm) {
             Err(LuaError::Limit(Limit::Memory)) => {
-                vm.gc_collect()?;
+                vm.gc_collect_without_finalizers()?;
                 f(vm)
             }
             other => other,

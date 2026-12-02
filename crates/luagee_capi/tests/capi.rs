@@ -1484,3 +1484,182 @@ fn weak_tables_ephemerons_root_slots_lightuserdata_and_rekey() {
         lua_settop(L, 0);
     }
 }
+
+#[test]
+fn capi_userdata_gc_finalizers_order_errors_reentrancy_and_lua_close() {
+    #[repr(C)]
+    struct Tracked {
+        id: i32,
+        fail: i32,
+        reenter: i32,
+        log: *mut Vec<i32>,
+    }
+
+    unsafe extern "C-unwind" fn tracked_gc(L: *mut lua_State) -> c_int {
+        unsafe {
+            let ptr = lua_touserdata(L, 1) as *const Tracked;
+            assert!(!ptr.is_null());
+            let id = (*ptr).id;
+            let fail = (*ptr).fail != 0;
+            let reenter = (*ptr).reenter != 0;
+            (*(*ptr).log).push(id);
+            lua_getfield(L, LUA_GLOBALSINDEX, c"lua_log".as_ptr());
+            if lua_type(L, -1) == LUA_TTABLE {
+                let len = lua_objlen(L, -1) as c_int;
+                lua_pushinteger(L, id as isize);
+                lua_rawseti(L, -2, len + 1);
+            }
+            lua_settop(L, -2);
+            if reenter {
+                lua_gc(L, LUA_GCCOLLECT, 0);
+            }
+            if fail {
+                lua_pushlstring(L, c"tracked_gc_err".as_ptr(), 14);
+                lua_error(L);
+            }
+            0
+        }
+    }
+
+    let mut log: Vec<i32> = Vec::new();
+    let log_ptr: *mut Vec<i32> = &raw mut log;
+
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        luaL_openlibs(L);
+
+        assert_eq!(luaL_newmetatable(L, c"TrackedMT".as_ptr()), 1);
+        lua_pushcclosure(L, Some(tracked_gc), 0);
+        lua_setfield(L, -2, c"__gc".as_ptr());
+        lua_settop(L, -2);
+
+        // Push helper to create Tracked userdata with Lua __gc too.
+        assert_eq!(luaL_loadstring(L, c"lua_log = {}".as_ptr()), LUA_OK);
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+
+        // 1. Create 3 userdata via C API, pop them, and run LUA_GCCOLLECT -> LIFO [3, 2, 1].
+        for id in 1..=3 {
+            let p = lua_newuserdata(L, core::mem::size_of::<Tracked>()) as *mut Tracked;
+            *p = Tracked {
+                id,
+                fail: 0,
+                reenter: 0,
+                log: log_ptr,
+            };
+            lua_getfield(L, LUA_REGISTRYINDEX, c"TrackedMT".as_ptr());
+            lua_setmetatable(L, -2);
+            lua_settop(L, -2);
+        }
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        assert_eq!(log, vec![3, 2, 1]);
+
+        // 2. Reentrant LUA_GCCOLLECT inside C __gc finalizer.
+        log.clear();
+        for (id, reenter) in [(10, 0), (20, 1)] {
+            let p = lua_newuserdata(L, core::mem::size_of::<Tracked>()) as *mut Tracked;
+            *p = Tracked {
+                id,
+                fail: 0,
+                reenter,
+                log: log_ptr,
+            };
+            lua_getfield(L, LUA_REGISTRYINDEX, c"TrackedMT".as_ptr());
+            lua_setmetatable(L, -2);
+            lua_settop(L, -2);
+        }
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        assert_eq!(log, vec![20, 10]);
+
+        // 3. LUA_GCSTEP drains finalizers one-by-one and returns 1 when finished.
+        log.clear();
+        for id in 101..=103 {
+            let p = lua_newuserdata(L, core::mem::size_of::<Tracked>()) as *mut Tracked;
+            *p = Tracked {
+                id,
+                fail: 0,
+                reenter: 0,
+                log: log_ptr,
+            };
+            lua_getfield(L, LUA_REGISTRYINDEX, c"TrackedMT".as_ptr());
+            lua_setmetatable(L, -2);
+            lua_settop(L, -2);
+        }
+        let mut steps = 0;
+        while lua_gc(L, LUA_GCSTEP, 2) == 0 {
+            steps += 1;
+            assert!(steps < 5000, "LUA_GCSTEP must terminate");
+        }
+        assert_eq!(log, vec![103, 102, 101]);
+
+        // 4. Lua __gc function attached to lua_newuserdata runs on GC and on lua_close.
+        assert_eq!(
+            luaL_loadstring(L, c"lua_ud_closed = {}; function make_lua_gc(id) return function(o) lua_ud_closed[#lua_ud_closed+1] = id end end".as_ptr()),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+        let _ = lua_newuserdata(L, 16);
+        lua_createtable(L, 0, 1);
+        lua_getfield(L, LUA_GLOBALSINDEX, c"make_lua_gc".as_ptr());
+        lua_pushinteger(L, 77);
+        assert_eq!(lua_pcall(L, 1, 1, 0), LUA_OK);
+        lua_setfield(L, -2, c"__gc".as_ptr());
+        lua_setmetatable(L, -2);
+        lua_settop(L, -2);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        assert_eq!(
+            luaL_loadstring(
+                L,
+                c"assert(#lua_ud_closed == 1 and lua_ud_closed[1] == 77)".as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+
+        // 5. Live userdata (including one that calls lua_error) all run in LIFO order on lua_close!
+        log.clear();
+        lua_createtable(L, 3, 0);
+        for (idx, (id, fail)) in [(1000, 0), (2000, 1), (3000, 0)].into_iter().enumerate() {
+            let p = lua_newuserdata(L, core::mem::size_of::<Tracked>()) as *mut Tracked;
+            *p = Tracked {
+                id,
+                fail,
+                reenter: 0,
+                log: log_ptr,
+            };
+            lua_getfield(L, LUA_REGISTRYINDEX, c"TrackedMT".as_ptr());
+            lua_setmetatable(L, -2);
+            lua_rawseti(L, -2, (idx + 1) as c_int);
+        }
+        lua_setfield(L, LUA_GLOBALSINDEX, c"keep_for_close".as_ptr());
+
+        lua_close(L);
+    }
+    assert_eq!(log, vec![3000, 2000, 1000]);
+
+    // 6. Hostile infinite-loop __gc during lua_close terminates cleanly under fuel bound.
+    unsafe {
+        let mut lim = core::mem::zeroed::<luagee_Limits>();
+        luagee_default_limits(&raw mut lim);
+        lim.fuel_per_call = 4_000;
+        lim.fuel_per_tick = 8_000;
+        let keys = luagee_Keys {
+            hash_k0: 11,
+            hash_k1: 22,
+            random_seed: 33,
+        };
+        let L = luagee_newstate_with_limits(&raw const lim, &raw const keys);
+        assert!(!L.is_null());
+        luaL_openlibs(L);
+        assert_eq!(
+            luaL_loadstring(
+                L,
+                c"hold = newproxy(true); getmetatable(hold).__gc = function() while true do end end"
+                    .as_ptr()
+            ),
+            LUA_OK
+        );
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+        lua_close(L);
+    }
+}
