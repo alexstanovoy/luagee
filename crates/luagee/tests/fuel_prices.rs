@@ -150,6 +150,7 @@ fn resumable_builtins_charge_host_calls_and_return_every_result_to_the_callback(
 fn default_sort_fuel_counts_comparisons_and_writes_at_partition_edges() {
     let mut lua = interpreter(1 << 20);
     for (source, fuel) in [
+        ("return table.sort, {1, 2, 3}", 5),
         ("return table.sort, {1, 2, 3, 4}", 13),
         ("return table.sort, {4, 4, 4, 4}", 16),
         (
@@ -165,6 +166,186 @@ fn default_sort_fuel_counts_comparisons_and_writes_at_partition_edges() {
         // The string comparison also pays for its sixteen bytes.
         assert_eq!(before - lua.tick_fuel_left(), fuel, "{source}");
     }
+}
+
+#[test]
+fn custom_sort_pays_for_both_scans_when_duplicate_values_meet() {
+    let mut lua = interpreter(1 << 20);
+    let inputs = lua
+        .exec("duplicate_sort", b"return table.sort, {4, 4, 4, 4}")
+        .unwrap();
+    let comparator = integer_comparator(&mut lua);
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    assert!(
+        lua.call(inputs[0], &[inputs[1], comparator])
+            .unwrap()
+            .is_empty()
+    );
+    // Two for entry, six writes, eight comparisons and eight native dispatches.
+    assert_eq!(before - lua.tick_fuel_left(), 24);
+}
+
+fn integer_comparator(lua: &mut Lua) -> Value {
+    let comparison = lua
+        .function(
+            "less",
+            Arc::new(|vm, args| {
+                let a = vm.check_integer(args, 0)?;
+                let b = vm.check_integer(args, 1)?;
+                vm.results(&[Value::Boolean(a < b)])
+            }),
+        )
+        .unwrap();
+    lua.pin(comparison).unwrap();
+    comparison
+}
+
+#[test]
+fn sort_finishes_the_selected_partition_before_the_remaining_fuel_runs_out() {
+    use luagee::{Error, Limit};
+
+    let mut lua = interpreter(1 << 20);
+    let comparator = integer_comparator(&mut lua);
+    for (source, partial, fuel, comparisons) in [
+        ("{2, 1, 3, 5, 4}", &[2, 1, 3, 4, 5][..], 16, 8),
+        ("{2, 1, 3, 6, 5, 4}", &[1, 2, 3, 6, 5, 4][..], 17, 9),
+        ("{3, 2, 4, 1, 6, 5}", &[3, 2, 1, 4, 5, 6][..], 19, 9),
+    ] {
+        for custom in [false, true] {
+            let inputs = lua
+                .exec(
+                    "sort_input",
+                    format!("return table.sort, {source}").as_bytes(),
+                )
+                .unwrap();
+            let Value::Table(table) = inputs[1] else {
+                panic!("expected the array to sort");
+            };
+            let args = [inputs[1], comparator];
+            // A custom comparison has one additional native dispatch charge.
+            let (res, _) = lua.call_with_budget(
+                inputs[0],
+                &args[..if custom { 2 } else { 1 }],
+                fuel + if custom { comparisons } else { 0 },
+                Limit::FuelPerCall,
+                false,
+            );
+            assert!(
+                matches!(res, Err(Error::Limit(Limit::FuelPerCall))),
+                "{source}, {custom}"
+            );
+            for (index, &expected) in partial.iter().enumerate() {
+                assert_eq!(
+                    lua.vm().raw_get_i(table, index as i64 + 1).unwrap(),
+                    Value::Number(f64::from(expected)),
+                    "{source}, custom comparator: {custom}, index: {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pcall_does_not_meter_unrequested_results_as_protected_returns() {
+    use luagee::Limit;
+
+    let mut lua = interpreter(1 << 20);
+    let return_seven = lua
+        .function(
+            "return_seven",
+            Arc::new(|vm, _| vm.results(&[Value::Boolean(true); 7])),
+        )
+        .unwrap();
+    let entries = lua
+        .exec(
+            "protected_results",
+            br#"
+            local function discard(f) pcall(f) end
+            local function keep(f)
+                local ok, a, b, c, d, e, g = pcall(f)
+                return ok, a, b, c, d, e, g
+            end
+            return discard, keep
+            "#,
+        )
+        .unwrap();
+    for (entry, count) in entries.into_iter().zip([0, 7]) {
+        let (result, spent) =
+            lua.call_with_budget(entry, &[return_seven], 100, Limit::FuelPerCall, false);
+        assert_eq!(result.unwrap(), vec![Value::Boolean(true); count]);
+        // Host entry, two loads, one call, the native dispatch, result moves, and the return.
+        assert_eq!(spent, 6 + count as u64, "requested {count} results");
+    }
+}
+
+#[test]
+fn gsub_carries_fractional_copy_fuel_between_replacement_callbacks() {
+    use std::sync::Mutex;
+
+    let trace = |lengths: [usize; 4]| {
+        let mut lua = interpreter(1 << 20);
+        let inputs = lua
+            .exec("lookup", b"return string.gsub, 'aaaa', '()a'")
+            .unwrap();
+        let strings = lengths.map(|len| lua.string(&vec![b'x'; len]).unwrap());
+        let remaining = Arc::new(Mutex::new(Vec::new()));
+        let steps = Arc::clone(&remaining);
+        let replace = lua
+            .function(
+                "replace",
+                Arc::new(move |vm, args| {
+                    let pos = vm.check_integer(args, 0)? as usize;
+                    steps.lock().unwrap().push(vm.fuel_left());
+                    vm.results(&[strings[pos - 1]])
+                }),
+            )
+            .unwrap();
+        let results = lua
+            .call(inputs[0], &[inputs[1], inputs[2], replace])
+            .unwrap();
+        assert_eq!(results[1], Value::Number(4.0));
+        assert_eq!(
+            lua.string_bytes_arc(results[0]).unwrap().len(),
+            lengths.into_iter().sum::<usize>()
+        );
+        let sampled = remaining.lock().unwrap();
+        assert_eq!(sampled.len(), 4);
+        sampled
+            .iter()
+            .map(|fuel| sampled[0] - fuel)
+            .collect::<Vec<_>>()
+    };
+    let empty = trace([0; 4]);
+    let copy = trace([4, 11, 1, 0]);
+    assert_eq!(
+        &copy[..3],
+        &empty[..3],
+        "the first fifteen bytes cost no full unit"
+    );
+    assert_eq!(copy[3], empty[3] + 1, "the sixteenth byte costs one fuel");
+}
+
+#[test]
+fn concatenating_one_primitive_run_only_pays_for_one_copy_and_one_intern() {
+    let mut lua = interpreter(1 << 20);
+    let join = lua
+        .exec(
+            "join",
+            b"return function(a, b, c, d) return a .. b .. c .. d end",
+        )
+        .unwrap()[0];
+    let parts = [b'a', b'b', b'c', b'd'].map(|byte| lua.string(&[byte; 16]).unwrap());
+    let expected: Vec<_> = [b'a', b'b', b'c', b'd']
+        .into_iter()
+        .flat_map(|byte| [byte; 16])
+        .collect();
+    let expected = lua.string(&expected).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    assert_eq!(lua.call(join, &parts).unwrap(), [expected]);
+    // Host entry, four operand moves, CONCAT, RETURN, four copy fuel and eight to intern.
+    assert_eq!(before - lua.tick_fuel_left(), 19);
 }
 
 /// A block of ordinary code, about 280 bytes: `docs/embedding.md` quotes what loading it repeated costs.

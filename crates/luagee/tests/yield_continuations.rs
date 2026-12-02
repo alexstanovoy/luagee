@@ -123,6 +123,16 @@ fn errors_and_tracebacks_follow_lua_callers_across_continuation_boundaries() {
             lua.call(boundary, &[]),
             Err(Error::Runtime { message, .. }) if message == "bad argument #1 to '?' (table expected, got boolean)"
         ));
+        let ordinary_tail = lua
+            .load(
+                "two_frames",
+                b"local function invalid() return table.sort(false) end\nlocal result = invalid()\nreturn result",
+            )
+            .unwrap();
+        assert!(matches!(
+            lua.call(ordinary_tail, &[]),
+            Err(Error::Runtime { message, .. }) if message == "two_frames:2: bad argument #1 to 'invalid' (table expected, got boolean)"
+        ));
     }
 }
 
@@ -146,7 +156,7 @@ fn tostring_metamethod_forwards_multiple_results_through_protected_calls() {
             local function check(...)
                 local resumed, protected, first, hole, tail = ...
                 assert(select("#", ...) == 5)
-                assert(resumed and protected and first == 27 and hole == nil and tail == "tail")
+                assert(resumed and protected == true and first == 27 and hole == nil and tail == "tail")
             end
             check(coroutine.resume(thread, 27))
             assert(coroutine.status(thread) == "dead")
@@ -168,14 +178,18 @@ fn concat_combines_primitive_runs_after_yielding_and_names_bad_operands() {
                 assert(type(left) == "table" and right == "right")
                 return coroutine.yield("concat")
             end})
+            local prefix = setmetatable({}, {__concat = function(_, suffix)
+                assert(suffix == "a2cmiddle")
+                return "prefix:" .. suffix
+            end})
             local thread = coroutine.create(function()
                 local a, b, c, d = "a", 2, "c", "right"
-                return a .. b .. c .. object .. d
+                return prefix .. a .. b .. c .. object .. d
             end)
             local ok, value = coroutine.resume(thread)
             assert(ok and value == "concat")
             ok, value = coroutine.resume(thread, "middle")
-            assert(ok and value == "a2cmiddle")
+            assert(ok and value == "prefix:a2cmiddle")
 
             local function bad_concat()
                 local good, bad = "joined", false
@@ -183,6 +197,9 @@ fn concat_combines_primitive_runs_after_yielding_and_names_bad_operands() {
             end
             local success, message = pcall(bad_concat)
             assert(not success and message:find("attempt to concatenate local 'bad' (a boolean value)", 1, true), message)
+            InvalidConcatOperand = false
+            success, message = pcall(function() return InvalidConcatOperand .. "suffix" end)
+            assert(not success and message:find("global 'InvalidConcatOperand' (a boolean value)", 1, true), message)
             "#,
         )
         .unwrap_or_else(|error| panic!("concat under {stress:?}: {error}"));
@@ -305,6 +322,48 @@ fn primitive_sort_handles_partition_edges_for_numbers_and_strings() {
             "#,
         )
         .unwrap_or_else(|error| panic!("primitive sort under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn sort_continuations_switch_back_to_primitives_and_release_finished_scan_values() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local values
+            local mt = {__lt = function()
+                assert(coroutine.yield("metamethod") == "continue")
+                return false
+            end}
+            values = {setmetatable({}, mt), 2, setmetatable({}, mt)}
+            local thread = coroutine.create(function() table.sort(values) end)
+            local ok, phase = coroutine.resume(thread)
+            assert(ok and phase == "metamethod")
+            values[1], values[3] = 1, 3
+            assert(coroutine.resume(thread, "continue"))
+            assert(coroutine.status(thread) == "dead" and table.concat(values, ",") == "1,2,3")
+
+            values = {{rank=2}, {rank=1}, {rank=3}, {rank=5}, {rank=4}}
+            local observed = setmetatable({values[4]}, {__mode = "v"})
+            local calls = 0
+            table.sort(values, function(left, right)
+                calls = calls + 1
+                if calls == 7 then
+                    values[3] = {rank = 5}
+                elseif calls == 8 then
+                    collectgarbage("collect")
+                    assert(observed[1] == nil, "finished scan retained its old operand")
+                end
+                return left.rank < right.rank
+            end)
+            assert(calls == 9)
+            for i = 1, 5 do assert(values[i].rank == i) end
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("sort continuations under {stress:?}: {error}"));
     }
 }
 
@@ -446,10 +505,137 @@ fn primitive_coercion_and_comparison_preserve_operands_and_argument_errors() {
                 local ok, message = pcall(invalid, operation)
                 assert(not ok and message:find("local 'invalid' (a boolean value)", 1, true), message)
             end
+            InvalidOperand = false
+            local operations = {
+                function() return InvalidOperand + 3 end,
+                function() return -InvalidOperand end,
+                function() return #InvalidOperand end,
+                function() return InvalidOperand.property end,
+                function() do local object = false; object.property = 12 end end,
+            }
+            for i, operation in ipairs(operations) do
+                local ok, message = pcall(operation)
+                local name = i < 5 and "global 'InvalidOperand'" or "local 'object'"
+                assert(not ok and message:find(name, 1, true), message)
+            end
+            local function invalid_literal(value) return value + "not numeric" end
+            local ok, message = pcall(invalid_literal, 3)
+            assert(not ok and message:find("attempt to perform arithmetic on a string value", 1, true), message)
             "#,
         )
         .unwrap_or_else(|error| panic!("primitive operations under {stress:?}: {error}"));
     }
+}
+
+#[test]
+fn error_handler_can_collect_after_a_tail_callee_fails_to_enter() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS_A).unwrap();
+    let lower_depth = lua
+        .function(
+            "lower_depth",
+            Arc::new(|vm, _| {
+                vm.set_limits(Limits::DEFAULT.with_call_depth(0))?;
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    let inspect = lua
+        .function(
+            "inspect",
+            Arc::new(|vm, args| {
+                let error = vm.check_any(args, 0)?;
+                let activation = vm.debug_info_at(0).expect("failing Lua frame");
+                let function = activation.func.expect("failing Lua function");
+                vm.gc_collect()?;
+                let metadata = vm
+                    .debug_info_of(function)
+                    .expect("failing frame still roots its function");
+                assert_eq!(metadata.linedefined, activation.linedefined);
+                vm.set_limits(Limits::DEFAULT)?;
+                vm.results(&[error])
+            }),
+        )
+        .unwrap();
+    lua.set_global("lower_depth", lower_depth).unwrap();
+    lua.set_global("inspect", inspect).unwrap();
+    lua.exec(
+        "tail_error",
+        br#"
+        local function target() error("unexpected tail call") end
+        local ok, err = xpcall(function()
+            lower_depth()
+            return target()
+        end, inspect)
+        assert(not ok and err:find("stack overflow", 1, true), err)
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn error_handler_keeps_failed_finalizer_locals_alive_until_unwind() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local observed = setmetatable({}, {__mode = "v"})
+            local ok, result = xpcall(function()
+                local proxy = newproxy(true)
+                getmetatable(proxy).__gc = function()
+                    local payload = {}
+                    observed[1] = payload
+                    error("finalizer failed", 0)
+                end
+                proxy = nil
+                collectgarbage("collect")
+            end, function(message)
+                collectgarbage("collect")
+                assert(observed[1] ~= nil, "finalizer frame was unwound before the handler")
+                return message
+            end)
+            assert(not ok and result == "finalizer failed", result)
+            collectgarbage("collect")
+            assert(observed[1] == nil)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("finalizer unwind under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn wide_constant_indices_preserve_global_and_method_results() {
+    use std::fmt::Write as _;
+
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(5_000_000)
+            .with_fuel_per_tick(10_000_000),
+        KEYS_A,
+    )
+    .unwrap();
+    let mut source = String::from("do local filler = {");
+    for number in 0..=u16::MAX {
+        write!(source, "{number},").unwrap();
+    }
+    source.push_str(
+        r#"} end
+        local before, picked = 13, WideGlobal
+        local object = {value = 37}
+        function object:wide_method(offset) return self.value + offset end
+        return before, picked, object:wide_method(5)
+        "#,
+    );
+    lua.set_global("WideGlobal", Value::Number(17.0)).unwrap();
+    assert_eq!(
+        lua.exec("wide_constants", source.as_bytes()).unwrap(),
+        [
+            Value::Number(13.0),
+            Value::Number(17.0),
+            Value::Number(42.0)
+        ]
+    );
 }
 
 #[test]

@@ -1635,3 +1635,56 @@ impl Drop for FinalizerGuard<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Continuation, Frame, SlotVal, Vm};
+    use crate::vm::cont::ContKind;
+    use crate::{Keys, Limits, Lua, Value};
+
+    #[test]
+    fn frames_and_continuations_signal_new_gray_functions_once() {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [193, 271],
+                random: 0,
+            },
+        )
+        .unwrap();
+        let functions = lua
+            .exec("mark_progress", b"return function() end, function() end")
+            .unwrap();
+        let [Value::Function(body), Value::Function(handler)] = functions.as_slice() else {
+            panic!("expected two Lua functions");
+        };
+        let frame = Frame {
+            function: body.0.to_local(),
+            pc: 0,
+            base: 1,
+            slot: 0,
+            want: 1,
+            registers: 1,
+            flags: 0,
+            varargs: (0, 0),
+            metamethod: None,
+        };
+        let continuations = [Continuation {
+            depth: 1,
+            kind: ContKind::Protect {
+                slot: 1,
+                want: 1,
+                handler: SlotVal::Function(handler.0.to_local()),
+            },
+        }];
+        let vm = lua.vm();
+        vm.gc_start().unwrap();
+        assert!(Vm::push_frames(&[frame], &mut vm.heap));
+        assert!(!Vm::push_frames(&[frame], &mut vm.heap));
+        assert!(Vm::push_conts(&continuations, &mut vm.heap));
+        assert!(!Vm::push_conts(&continuations, &mut vm.heap));
+        vm.gc_complete().unwrap();
+        assert!(vm.debug_info_of(functions[0]).is_some());
+        assert!(vm.debug_info_of(functions[1]).is_some());
+    }
+}

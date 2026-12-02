@@ -196,6 +196,69 @@ fn resumed_gsub_buffers_charge_capacity_and_use_exact_room_when_growth_would_not
 }
 
 #[test]
+fn changing_the_string_limit_keeps_gsub_buffer_capacity_when_the_append_fits() {
+    use std::sync::Arc;
+
+    for second in [b"ssss".as_slice(), b"ssssssss"] {
+        let mut lua = fresh_gc_lua();
+        lua.set_limits(lua.limits().with_string_length(16)).unwrap();
+        let source = lua.string(b"aaa").unwrap();
+        let pattern = lua.string(b"()a").unwrap();
+        let first = lua.string(b"ffffffff").unwrap();
+        let second = lua.string(second).unwrap();
+        let gsub = lua.exec("lookup", b"return string.gsub").unwrap()[0];
+        let replace = lua
+            .function(
+                "replace",
+                Arc::new(move |vm, args| match vm.check_integer(args, 0)? {
+                    1 => vm.results(&[first]),
+                    2 => {
+                        vm.set_limits(vm.limits.with_string_length(80))?;
+                        vm.results(&[second])
+                    }
+                    3 => {
+                        let Some(super::cont::ContKind::StringGsub(state)) =
+                            vm.conts.last().map(|cont| &cont.kind)
+                        else {
+                            panic!("expected a suspended substitution");
+                        };
+                        assert_eq!(state.out.capacity(), 16);
+                        assert_eq!(state.out_charged, 16);
+                        Ok(0)
+                    }
+                    _ => panic!("unexpected match"),
+                }),
+            )
+            .unwrap();
+        let results = lua.call(gsub, &[source, pattern, replace]).unwrap();
+        assert_eq!(results[1], Value::Number(3.0));
+        let expected = [
+            b"ffffffff".as_slice(),
+            &lua.string_bytes_arc(second).unwrap(),
+            b"a",
+        ]
+        .concat();
+        assert_eq!(lua.string_bytes_arc(results[0]).unwrap().as_ref(), expected);
+    }
+}
+
+#[test]
+fn gsub_plain_table_replacements_fit_with_room_for_only_synchronous_scratch() {
+    let mut lua = fresh_gc_lua();
+    let inputs = lua
+        .exec("lookup", b"return string.gsub, 'a', 'a', {a = 'x'}, 'x'")
+        .unwrap();
+    let vm = lua.vm();
+    vm.reserve_stack(32).unwrap();
+    vm.root_guard().push_root(SlotVal::Nil).unwrap();
+    let reserved = vm.heap.ceiling() - vm.memory() - 48;
+    vm.heap.add_transient(reserved).unwrap();
+    let result = lua.call(inputs[0], &inputs[1..4]);
+    lua.vm().heap.release_transient(reserved);
+    assert_eq!(result.unwrap(), [inputs[4], Value::Number(1.0)]);
+}
+
+#[test]
 fn staging_foreach_callbacks_charges_stack_growth_at_its_capacity_boundary() {
     use std::sync::Arc;
 
@@ -217,7 +280,7 @@ fn staging_foreach_callbacks_charges_stack_growth_at_its_capacity_boundary() {
         .function(
             "run",
             Arc::new(move |vm, _| {
-                vm.reserve_stack(32)?;
+                vm.reserve_stack(32.max(vm.stack.len() + 8))?;
                 let initial = vm.stack.capacity();
                 for (room, capacity) in [(4, initial), (3, 2 * initial)] {
                     vm.set_stack(initial - room)?;
@@ -236,6 +299,159 @@ fn staging_foreach_callbacks_charges_stack_growth_at_its_capacity_boundary() {
         )
         .unwrap();
     lua.call(run, &[]).unwrap();
+    lua.set_global("stage", run).unwrap();
+    assert_eq!(
+        lua.exec(
+            "stage_above_frames",
+            br#"
+            local function inner(a, b, c, d, e, f, g, h)
+                stage()
+                return a + b + c + d + e + f + g + h
+            end
+            local function outer(a, b, c, d, e, f, g, h)
+                return (inner(a, b, c, d, e, f, g, h))
+            end
+            return outer(1, 2, 3, 4, 5, 6, 7, 8)
+            "#,
+        )
+        .unwrap(),
+        [Value::Number(36.0)]
+    );
+}
+
+#[test]
+fn resumable_callbacks_reserve_their_scratch_slots_without_surplus_growth() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let empty = lua
+        .function("zero_results", Arc::new(|_, _| Ok(0)))
+        .unwrap();
+    lua.set_global("zero_results", empty).unwrap();
+    let inputs = lua
+        .exec(
+            "scratch_arguments",
+            br#"
+            local empty = zero_results
+            local sample = setmetatable({}, {__tostring = empty})
+            local mt = {__lt = empty}
+            return tostring, sample, table.sort, {1, 2},
+                {setmetatable({}, mt), setmetatable({}, mt)}, string.gsub, "abc", "(.)(.)(.)"
+            "#,
+        )
+        .unwrap();
+    let run = lua
+        .function(
+            "scratch_boundaries",
+            Arc::new(move |vm, _| {
+                vm.reserve_stack(32)?;
+                let capacity = vm.stack.capacity();
+                for (function, args, slots) in [
+                    (inputs[0], vec![inputs[1]], 2),
+                    (inputs[2], vec![inputs[3], empty], 7),
+                    (inputs[2], vec![inputs[4]], 7),
+                    (inputs[5], vec![inputs[6], inputs[7], empty], 5),
+                ] {
+                    vm.set_stack(capacity - slots)?;
+                    vm.call(function, &args)?;
+                    assert_eq!(
+                        vm.stack.capacity(),
+                        capacity,
+                        "needed {slots} scratch slots"
+                    );
+                }
+                vm.set_stack(capacity - 4)?;
+                let charged = vm.stack_charged;
+                let cont_capacity = vm.conts.capacity();
+                assert_eq!(
+                    vm.call(inputs[5], &[inputs[6], inputs[7], empty])?,
+                    [inputs[6], Value::Number(1.0)]
+                );
+                assert_eq!(vm.conts.capacity(), cont_capacity);
+                assert_eq!(vm.stack.capacity(), 2 * capacity);
+                assert_eq!(
+                    vm.stack_charged - charged,
+                    capacity * crate::value::SLOT_BYTES
+                );
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    lua.call(run, &[]).unwrap();
+}
+
+#[test]
+fn suspended_gsub_table_lookup_pays_for_tracing_its_continuation() {
+    let mut lua = fresh_gc_lua();
+    let values = lua
+        .exec(
+            "trace_suspended_lookup",
+            br#"
+            local thread = coroutine.create(string.gsub)
+            local replacement = setmetatable({}, {__index = coroutine.yield})
+            local ok, receiver, key = coroutine.resume(thread, "a", ".", replacement)
+            assert(ok and receiver == replacement and key == "a")
+            return thread
+            "#,
+        )
+        .unwrap();
+    let Value::Thread(thread) = values[0] else {
+        panic!("expected the suspended coroutine");
+    };
+    let vm = lua.vm();
+    vm.gc_start().unwrap();
+    assert!(vm.heap.gray_value(SlotVal::Thread(thread.0.to_local())));
+    let before = vm.fuel_left();
+    assert!(!vm.trace_gray(1).unwrap());
+    // Trace the thread and its pending substitution key before scanning its stack.
+    assert_eq!(before - vm.fuel_left(), 1);
+    vm.gc_complete().unwrap();
+    let replacement = lua.string(b"b").unwrap();
+    let (outcome, _) = lua.resume_thread(thread, None, &[replacement]);
+    assert!(matches!(
+        outcome.unwrap(),
+        crate::ResumeOutcome::Returned(values) if values == [replacement, Value::Number(1.0)]
+    ));
+}
+
+#[test]
+fn a_new_lua_frame_requires_memory_even_when_value_slots_are_already_reserved() {
+    let mut lua = fresh_gc_lua();
+    let function = lua.load("frame_memory", b"return 47").unwrap();
+    let vm = lua.vm();
+    vm.reserve_stack(32).unwrap();
+    let available = vm.heap.ceiling() - vm.memory();
+    vm.heap.add_transient(available).unwrap();
+    let failure = lua.call(function, &[]);
+    lua.vm().heap.release_transient(available);
+    assert!(matches!(failure, Err(Error::Limit(Limit::Memory))));
+    assert_eq!(lua.call(function, &[]).unwrap(), [Value::Number(47.0)]);
+}
+
+#[test]
+fn nested_protected_calls_pay_for_the_capacity_their_continuations_use() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let probe = lua
+        .function(
+            "probe",
+            Arc::new(|vm, _| {
+                assert_eq!(vm.conts.len(), 6);
+                assert_eq!(vm.conts.capacity(), 8);
+                vm.results(&[Value::Number(47.0)])
+            }),
+        )
+        .unwrap();
+    lua.set_global("probe", probe).unwrap();
+    let values = lua
+        .exec(
+            "continuation_capacity",
+            b"return pcall(pcall, pcall, pcall, pcall, pcall, probe)",
+        )
+        .unwrap();
+    assert_eq!(values[..6], [Value::Boolean(true); 6]);
+    assert_eq!(values[6..], [Value::Number(47.0)]);
 }
 
 #[test]
