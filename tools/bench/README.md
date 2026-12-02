@@ -23,7 +23,7 @@ libraries using their respective headers.
 |---|---|
 | `micro` | Original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, and Wave A libraries |
 | `host` | The same Lua callback and table/userdata scripts through native Rust and the Send mlua facade, plus 500,000 protected C → Lua → C round trips |
-| `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, and Valkey scripting |
+| `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, Valkey scripting, LibDeflate compression and decompression, Fennel, mlcache, Jumper, Teal, and Inspect |
 | `all` | All three suites |
 
 PUC Lua 5.1.5 runs the portable micro kernels and C driver. Pinned LuaJIT
@@ -36,6 +36,13 @@ Valkey runs the 178 cases in 579 API and compatibility-mode combinations.
 Without `--fetch`, unavailable external inputs are shown as skips. The
 Dellingr kernels retain their MIT notice and per-file provenance.
 
+The Wave-2 inputs are staged per benchmark invocation from SHA-256-verified
+archives in `temp/suites/wave2/`. Populate that cache with `--fetch` or
+`tools/extended_suites.sh all`. Fennel's bootstrap uses Git, Make, and the
+pinned PUC Lua 5.1.5 interpreter. LuaJIT runs all seven added workloads.
+PUC Lua runs LibDeflate, Fennel, Jumper, and Teal. The mlcache and Inspect
+profiles use LuaJIT's `string.buffer` extension.
+
 Every warmup and measured sample must match its adjacent `.out` or the
 canonical SHA-256 pin. The Factorio and FAF LuaJIT drivers serialize the
 same canonical payload that the native drivers hash. The native FAF side
@@ -43,6 +50,16 @@ also checks the raw iteration and ephemeron digests. Valkey hashes its
 transcript of command replies and completed cases. Host and micro checks
 compare exact bytes. A failure exits nonzero and atomically replaces any
 previous success report at the requested path.
+
+`macro/libdeflate_compress` and `macro/libdeflate_decompress` each process
+five fixtures in raw DEFLATE and zlib format. An untimed verification run
+checks the full stream transcript, independently decodes it with Python's
+zlib, and prepares the byte oracles. Each measured process compares all
+ten results byte for byte and emits a short pinned success line.
+The Fennel source digest is engine-specific for PUC Lua's `%q`.
+mlcache checks an engine-specific raw stdout pin before hashing its
+canonical transcript with the raw map wire line removed. See the
+[suite pins](../../docs/determinism_pins.md#wave-2-external-suites).
 
 Samples are fresh processes and include startup, compilation, and teardown
 of the workload. JIT warmup occurs inside each LuaJIT process. The external
@@ -74,7 +91,9 @@ A/B time change is `(candidate / baseline - 1) × 100`. Speedup is
 threshold is inclusive. Output digest mismatches always fail. The
 regression gate also rejects missing baseline pairs and changed workload
 inputs. Added pairs are displayed and excluded from the geometric mean
-until they have a baseline.
+until they have a baseline. Wave-2 input digests fingerprint the staged
+files by relative name and bytes. Comparison uses each engine's verified
+output digest.
 
 To compare standalone interpreters from two checkouts, keep their release
 executables and source trees and use the micro profile. Use

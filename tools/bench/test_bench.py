@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import shlex
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -248,6 +250,71 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(check.check(f"native: sha256={digest} fuel=17\n".encode(), b""), (digest, 17))
         with self.assertRaisesRegex(ValueError, "output mismatch"):
             check.check(f"native: sha256={'0' * 64} fuel=17\n".encode(), b"")
+
+    def test_wave2_macros_use_staged_inputs_and_engine_specific_oracles(self):
+        import bench
+
+        def stage(name, folder, fetch):
+            self.assertTrue(fetch)
+            folder.mkdir()
+            (folder / "input.lua").write_text(f"return '{name}'\n")
+            return True
+
+        def streams(folder, stdout):
+            self.assertEqual(stdout, b"verification transcript")
+            (folder / "streams.lua").write_text("return {}\n")
+
+        args = SimpleNamespace(fetch=True, timeout=10)
+        commands = {"luagee": ["luagee"], "luajit-interp": ["luajit", "-joff"], "lua51": ["lua"]}
+        skips = []
+        with (patch.object(bench.wave2, "stage_suite", side_effect=stage),
+              patch.object(bench.wave2, "run_script", return_value=(b"verification transcript", b"")) as preflight,
+              patch.object(bench.wave2, "write_libdeflate_streams", side_effect=streams)):
+            workloads = dict(bench.wave2_workloads(args, commands, skips, self.folder))
+        self.assertEqual(set(workloads), {f"macro/{name}" for name in
+                         ("libdeflate_compress", "libdeflate_decompress", "fennel", "mlcache", "jumper", "teal", "inspect")})
+        preflight.assert_called_once()
+        self.assertEqual(Path(preflight.call_args.args[0][-1]).name, "run.lua")
+        for mode in ("compress", "decompress"):
+            invocation = workloads[f"macro/libdeflate_{mode}"].invocations["luagee"]
+            self.assertEqual(Path(invocation.command[-1]).name, f"{mode}.lua")
+            self.assertTrue((invocation.cwd / "streams.lua").is_file())
+            self.assertTrue(invocation.output.fuel)
+        fennel = workloads["macro/fennel"].invocations
+        self.assertNotEqual(fennel["luagee"].output.sha256, fennel["lua51"].output.sha256)
+        self.assertEqual(fennel["luagee"].output.sha256, fennel["luajit-interp"].output.sha256)
+        self.assertEqual(fennel["luajit-interp"].env["LUA_PATH"], "./?.lua")
+        self.assertEqual({row["workload"] for row in skips}, {"macro/mlcache", "macro/inspect"})
+
+    def test_mlcache_requires_engine_specific_raw_pin_before_canonical_hash(self):
+        import bench
+
+        canonical = b"CACHE\t3\tworld\tbar\nARRAY_WIRE\t0102\n"
+        native = canonical + b"MAP_WIRE\t0304\n"
+        alternate = canonical + b"MAP_WIRE\t0403\n"
+        native_pin, alternate_pin = map(bench.sha256, (native, alternate))
+        common_pin = bench.sha256(canonical)
+        luagee = bench.Output(common_pin, fuel=True, raw_sha256=(native_pin,))
+        jit = bench.Output(common_pin, raw_sha256=(native_pin, alternate_pin))
+        self.assertEqual(luagee.check(native, b"fuel=12\n"), (common_pin, 12))
+        for stdout in (native, alternate):
+            self.assertEqual(jit.check(stdout, b""), (common_pin, None))
+        with self.assertRaisesRegex(ValueError, "raw stdout SHA-256"):
+            luagee.check(alternate, b"fuel=12\n")
+        with self.assertRaisesRegex(ValueError, "raw stdout SHA-256"):
+            jit.check(canonical + b"MAP_WIRE\t0000\n", b"")
+
+    def test_wave2_rejects_corrupt_cached_archive_before_staging(self):
+        import bench
+
+        suite = "libdeflate"
+        commit = bench.wave2.PINS[suite]["commit"]
+        (self.folder / f"{suite}-{commit}.tar.gz").write_bytes(b"unverified input")
+        destination = self.folder / "staged"
+        with patch.object(bench.wave2, "CACHE", self.folder):
+            with self.assertRaisesRegex(ValueError, r"libdeflate-.*\.tar\.gz SHA-256"):
+                bench.wave2.stage_suite(suite, destination)
+        self.assertFalse(destination.exists())
 
     def test_bota_checks_canonical_match_without_performance_fields(self):
         import bench

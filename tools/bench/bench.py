@@ -24,6 +24,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+# Import the repository's staging and pin checks even under python -I.
+sys.path.insert(0, str(HERE.parent / "suites"))
+import wave2
+
 REF = ROOT / "temp/ref"
 SUITES = ROOT / "temp/suites"
 ENGINES = ("luagee", "luajit-interp", "luajit-jit", "lua51")
@@ -97,6 +101,7 @@ class Output:
     fuel: bool = False
     summary: tuple[str, str, dict[str, str]] | None = None
     bota_json: bool = False
+    raw_sha256: tuple[str, ...] = ()
 
     @classmethod
     def adjacent(cls, path, fuel=False):
@@ -137,7 +142,7 @@ class Output:
         else:
             if self.exact is not None and stdout != self.exact:
                 raise ValueError(f"output mismatch: expected {self.exact[:160]!r}, got {stdout[:160]!r}")
-            digest = sha256(stdout)
+            digest = wave2.transcript_sha256(stdout, self.raw_sha256)
         if digest != self.sha256:
             raise ValueError(f"output SHA-256 mismatch: expected {self.sha256}, got {digest}")
         return digest, fuel
@@ -218,7 +223,7 @@ def engines_and_build(args, target, skipped):
         sources = {"luagee": ROOT} if "luagee" in commands else {}
         if "luagee" in commands and not args.no_build:
             examples = []
-            if args.suite in ("micro", "all") or args.wasm:
+            if args.suite in ("micro", "macro", "all") or args.wasm:
                 examples.extend(["--example", "lua"])
             if args.suite in ("host", "all"):
                 examples.extend(["--example", "bench_host", "--example", "bench_mlua"])
@@ -327,7 +332,7 @@ BEVY_SHA = "225028a2d3b0b239ddb94513e4a2735d341b5cafe74a4224627883e233fb1bbe"
 VALKEY_SHA = "becb40db6d5803cb53210c016b0623210f1488ca975e6862386fa1ce14cc5923"
 
 
-def macro_workloads(args, target, commands, skipped):
+def macro_workloads(args, target, commands, skipped, scratch):
     examples = target / "release/examples"
     drivers = ROOT / "tools/suites"
     native = "luagee" in commands
@@ -388,6 +393,51 @@ def macro_workloads(args, target, commands, skipped):
         for name in ("valkey", "bevy_mod_scripting", *(["bota_arena"] if args.bota_arena else [])):
             skipped.append({"workload": f"macro/{name}", "reason": "requires luagee"})
 
+    yield from wave2_workloads(args, commands, skipped, scratch)
+
+
+def wave2_workloads(args, commands, skipped, scratch):
+    for name in wave2.MACRO_SUITES:
+        pin = wave2.PINS[name]
+        variants = [(name, "run.lua", pin["stdout_sha256"])]
+        if name == "libdeflate":
+            variants = [(f"{name}_{mode}", f"{mode}.lua", pin[f"{mode}_sha256"])
+                        for mode in ("compress", "decompress")]
+        supported = {engine: command for engine, command in commands.items()
+                     if engine in ("luagee", *JITS) or (engine == "lua51" and pin.get("lua51"))}
+        if not supported:
+            for variant, _, _ in variants:
+                skipped.append({"workload": f"macro/{variant}", "reason": "requires a supported engine"})
+            continue
+        folder = scratch / name
+        if not wave2.stage_suite(name, folder, args.fetch):
+            for variant, _, _ in variants:
+                skipped.append({"workload": f"macro/{variant}", "reason": "pinned inputs unavailable; use --fetch"})
+            continue
+
+        if name == "libdeflate":
+            # Validate the full byte transcript and build exact output fixtures before sampling.
+            command = next(iter(supported.values()))
+            env = {**benchmark_environment(), **wave2.LUA_PATHS}
+            stdout, stderr = wave2.run_script([*command, str(folder / "run.lua")], folder, env, args.timeout)
+            wave2.check("LibDeflate verification stderr", stderr, b"")
+            wave2.write_libdeflate_streams(folder, stdout)
+        inputs = input_digest([folder])
+        for variant, script, digest in variants:
+            workload = Workload("macro", inputs)
+            key = f"macro/{variant}"
+            if "lua51" in commands and "lua51" not in supported:
+                skipped.append({"workload": key, "engine": "lua51", "reason": "requires LuaJIT stdlib extensions"})
+            for engine, command in supported.items():
+                env = dict(wave2.LUA_PATHS)
+                fuel = engine == "luagee"
+                if fuel:
+                    env["LUAGEE_BENCH_STATS"] = "1"
+                expected = pin.get("lua51_sha256", digest) if engine == "lua51" else digest
+                output = Output(expected, fuel=fuel, raw_sha256=wave2.raw_pins(name, engine))
+                workload.invocations[engine] = Invocation([*command, str(folder / script)], output, env, folder)
+            yield key, workload
+
 
 def bota_workload(config):
     config = config.resolve()
@@ -429,7 +479,8 @@ def benchmark_environment():
     env = dict(os.environ, LUA_FUEL=str(FUEL_LIMIT), LUA_MEMORY=str(MEMORY_LIMIT),
                LC_ALL="C", TZ="UTC", RUST_TEST_THREADS="1")
     # Ignore user startup code, module search overrides and debug stress settings.
-    for key in ("LUA_INIT", "LUA_PATH", "LUA_CPATH", "LUA_UPVALUES", "LUA_GC_STRESS", "LUAGEE_BENCH_STATS"):
+    for key in ("LUA_INIT", "LUA_PATH", "LUA_CPATH", "LUA_UPVALUES", "LUA_GC_STRESS", "LUAGEE_BENCH_STATS",
+                "FENNEL_PATH", "FENNEL_MACRO_PATH", "FENNEL_DEBUG"):
         env.pop(key, None)
     return env
 
@@ -573,7 +624,7 @@ def measure(args, scratch):
     if args.suite in ("host", "all"):
         selected.update(host_workloads(args, target, commands, skipped, scratch))
     if args.suite in ("macro", "all"):
-        selected.update(macro_workloads(args, target, commands, skipped))
+        selected.update(macro_workloads(args, target, commands, skipped, scratch))
     workloads = {name: workload for name, workload in selected.items() if workload.invocations}
     if not workloads:
         raise ValueError("no available workloads for the selected suite and engines")
