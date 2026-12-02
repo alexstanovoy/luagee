@@ -114,6 +114,7 @@ fn decimal_digits_and_fixed_integer_digits_have_separate_fuel_prices() {
         (1_099_511_627_776.0, 7, 2), // 2^40
         (2_199_023_255_552.0, 6, 2), // 2^41
         (f64::MIN_POSITIVE, 6, 124),
+        (f64::from_bits(1 << 51), 6, 124),
         (smallest_subnormal, 6, 131),
         (-smallest_subnormal, 6, 131),
     ] {
@@ -288,6 +289,7 @@ fn number_scanner_accepts_signed_forms_and_requires_complete_digits() {
         "0x1 p2",
         "0x1p999999999999999999999",
         "-0x1p-999999999999999999999",
+        "1e2000000",
     ] {
         assert_eq!(super::parse(text.as_bytes()), None, "{text:?}");
     }
@@ -301,6 +303,7 @@ fn hex_scanner_rounds_at_subnormal_normal_and_overflow_boundaries() {
         ("0x1p-1076", 0),
         ("0x1.0000000000001p-1075", 1),
         ("0x1.8p-1074", 2),
+        ("0x1.0000000000002cp-1023", 0x0008_0000_0000_0001),
         ("0x1.fffffffffffffp-1023", f64::MIN_POSITIVE.to_bits()),
         ("0x1.fffffffffffffp+1023", f64::MAX.to_bits()),
         ("0x1.fffffffffffff8p1023", f64::INFINITY.to_bits()),
