@@ -239,7 +239,7 @@ run_openra() {
         sha256 "" fuel \
         2e922667f3b548b5e0202806cce437cdac5ee2dcdc62f1e242a32ecf82908082 \
         "" \
-        369755 \
+        369684 \
         597
 }
 
@@ -253,7 +253,7 @@ run_aergo() {
         common_sha256 full_sha256 full_fuel \
         14cd0766e97ce337758c6b8293729a4823f656cd2e0ae2821a8606108bd041b0 \
         744e30d6143a9b5d0dd8dc58dab2afef0c94b540af69a039890fc14b04f874be \
-        20399737 \
+        20399740 \
         45
 }
 
@@ -267,7 +267,7 @@ run_luanti() {
         sha256 "" fuel \
         eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9 \
         "" \
-        47161771 \
+        47158495 \
         25
 }
 
@@ -281,7 +281,7 @@ run_recoil() {
         sha256 "" fuel \
         e387d153391c779833d3f364c6875daf1cd81e4f252d82cf771e08b7ac2012ee \
         "" \
-        1679069 \
+        1679078 \
         40
 }
 
@@ -290,7 +290,7 @@ run_mpv() {
         mpv MPV-SUITE-OK "" tools/suites/mpv_capi_harness.c \
         1 sha256 "" fuel \
         e8d9bd09a5ed5e36a3e993276ee81e7293cb41173f292557169bc80adba0d9e0 \
-        "" 4566 "" 124752 4566 95717
+        "" 4561 "" 125447 4561 96284
 }
 
 run_capi_suites() {
