@@ -353,7 +353,17 @@ impl Vm {
         want: i32,
         flags: u8,
     ) -> Result<(), LuaError> {
-        if self.frames.len() >= self.limits.call_depth as usize {
+        let depth = if self.conts.is_empty() {
+            self.frames.len()
+        } else {
+            self.frames.len()
+                + self
+                    .conts
+                    .iter()
+                    .filter(|c| matches!(c.kind, ContKind::Protect { .. }))
+                    .count()
+        };
+        if depth >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));
         }
         let Function::Lua { proto, .. } = self.heap.functions.get(function) else {
@@ -602,11 +612,12 @@ impl Vm {
         self.push(SlotVal::Boolean(false))?;
         self.push(value)?;
         self.place_results(slot, 2, slot, want)?;
-        let has_waiting_cont = self
-            .conts
-            .last()
-            .is_some_and(|c| c.depth == self.frames.len());
-        if !has_waiting_cont {
+        let has_waiting_cont = self.conts.len() > self.exec_cont_base
+            && self
+                .conts
+                .last()
+                .is_some_and(|c| c.depth == self.frames.len());
+        if !has_waiting_cont && self.frames.len() > self.exec_frame_base {
             self.restore_frame_top()?;
         }
         Ok(())

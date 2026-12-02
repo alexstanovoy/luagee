@@ -2,7 +2,7 @@
 
 use crate::heap::{Function, ResumableBuiltin};
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::{Args, LuaError, Vm};
+use crate::vm::{Args, EnvTarget, LuaError, Vm};
 use crate::{Limit, ModuleName};
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
@@ -21,8 +21,6 @@ fn register_base_functions(vm: &mut Vm, globals: LocalHandle) -> Result<(), LuaE
         ("loadfile", loadfile),
         ("loadstring", load),
         ("newproxy", newproxy),
-        ("next", next),
-        ("pairs", pairs),
         ("print", print),
         ("rawequal", rawequal),
         ("rawget", rawget),
@@ -43,6 +41,10 @@ fn register_base_functions(vm: &mut Vm, globals: LocalHandle) -> Result<(), LuaE
     ] {
         vm.register_resumable(globals, name, builtin)?;
     }
+    let next_fn = vm.native("next", next, Vec::new())?;
+    vm.set_field(globals, "next", next_fn)?;
+    let pairs_fn = vm.native("pairs", pairs, vec![next_fn])?;
+    vm.set_field(globals, "pairs", pairs_fn)?;
     let step = vm.native("ipairs_aux", ipairs_step, Vec::new())?;
     let ipairs = vm.native("ipairs", ipairs, vec![step])?;
     vm.set_field(globals, "ipairs", ipairs)?;
@@ -103,8 +105,9 @@ fn init_package(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     vm.set_field(package, "loaders", SlotVal::Table(loaders))?;
     vm.register(package, "seeall", seeall)?;
     vm.set_field(globals, "package", SlotVal::Table(package))?;
-    // require reads package.loaders from this table, whatever the global `package` becomes, as in Lua 5.1.
-    let require = vm.native("require", require, vec![SlotVal::Table(package)])?;
+    // require reads package.loaders from upvalue 0 and marks in-progress loads with private upvalue 1.
+    let sentinel = vm.native("require_sentinel", require_sentinel, Vec::new())?;
+    let require = vm.native("require", require, vec![SlotVal::Table(package), sentinel])?;
     vm.set_field(globals, "require", require)?;
     vm.set_field(vm.loaded, "package", SlotVal::Table(package))?;
     Ok(package)
@@ -142,6 +145,11 @@ fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 /// Zero-sized marker payload for empty userdata created by `newproxy`.
 struct Proxy;
+
+/// Private unforgeable sentinel stored in `package.loaded[name]` while `require(name)` is running.
+fn require_sentinel(_vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
+    Ok(0)
+}
 
 fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.check_args(args)?;
@@ -208,57 +216,65 @@ fn error(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     Err(LuaError::runtime(vm.to_value(value), vm.traceback(), true))
 }
 
-/// The function at a `getfenv`/`setfenv` level (1: the caller), or None for level 0 (the thread's globals).
-fn function_at_level(vm: &mut Vm, args: Args, level: i64) -> Result<Option<SlotVal>, LuaError> {
+/// Resolves a numeric `getfenv`/`setfenv` stack level (0: running thread env, 1: direct caller).
+fn level_target(vm: &mut Vm, args: Args, level: i64) -> Result<EnvTarget, LuaError> {
     if level < 0 {
         return Err(vm.arg_error(args, 0, "level must be non-negative"));
     }
     if level == 0 {
-        return Ok(None);
+        return Ok(EnvTarget::Thread);
     }
-    match vm.frame_at_level(level) {
-        Some(frame) => Ok(Some(SlotVal::Function(frame.function))),
-        None => Err(vm.arg_error(args, 0, "invalid level")),
-    }
+    let level = usize::try_from(level).map_err(|_| vm.arg_error(args, 0, "invalid level"))?;
+    vm.env_target_at_level(level)
+        .ok_or_else(|| vm.arg_error(args, 0, "invalid level"))
 }
 
-fn target_function(vm: &mut Vm, args: Args) -> Result<Option<SlotVal>, LuaError> {
+fn target_env(vm: &mut Vm, args: Args, allow_nil: bool) -> Result<EnvTarget, LuaError> {
     match vm.arg_slot(args, 0) {
-        f @ SlotVal::Function(_) => Ok(Some(f)),
-        SlotVal::Nil => function_at_level(vm, args, 1),
+        SlotVal::Function(f) => match vm.heap.functions.get(f) {
+            Function::Lua { .. } => Ok(EnvTarget::LuaFunc(f)),
+            Function::Native { .. } => Ok(EnvTarget::Native),
+        },
+        SlotVal::Nil if allow_nil => level_target(vm, args, 1),
         _ => {
-            let level = vm.check_integer(args, 0)?;
-            function_at_level(vm, args, level)
+            let n = vm.check_number(args, 0)?;
+            if !n.is_finite() || n >= (i64::MAX as f64) {
+                return Err(vm.arg_error(args, 0, "invalid level"));
+            }
+            if n <= -1.0 {
+                return Err(vm.arg_error(args, 0, "level must be non-negative"));
+            }
+            let level = crate::number::truncate(n);
+            level_target(vm, args, level)
         }
     }
 }
 
 fn getfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let env = match target_function(vm, args)? {
-        Some(SlotVal::Function(f)) => match vm.heap.functions.get(f) {
+    let env = match target_env(vm, args, true)? {
+        EnvTarget::LuaFunc(f) => match vm.heap.functions.get(f) {
             Function::Lua { env, .. } => *env,
-            Function::Native { .. } => vm.globals,
+            Function::Native { .. } => unreachable!("EnvTarget::LuaFunc is a Lua function"),
         },
-        _ => vm.globals,
+        EnvTarget::Thread | EnvTarget::Native => vm.thread_env(vm.current),
     };
     vm.results_slots(&[SlotVal::Table(env)])
 }
 
 fn setfenv(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 1)?;
-    match target_function(vm, args)? {
-        None => {
-            vm.heap.barrier(SlotVal::Table(table));
-            vm.globals = table;
+    match target_env(vm, args, false)? {
+        EnvTarget::Thread => {
+            vm.set_thread_env(vm.current, table);
             Ok(0)
         }
-        Some(SlotVal::Function(f)) => {
+        EnvTarget::LuaFunc(f) => {
             if !vm.set_function_env(f, table) {
                 return Err(vm.error("'setfenv' cannot change environment of given object"));
             }
             vm.results_slots(&[SlotVal::Function(f)])
         }
-        Some(_) => unreachable!("a level names a function"),
+        EnvTarget::Native => Err(vm.error("'setfenv' cannot change environment of given object")),
     }
 }
 
@@ -324,14 +340,10 @@ fn next(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn pairs(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    // LuaJIT asks for any value first, then for a table.
+    // LuaJIT asks for any value first, then for a table, and always returns the builtin `next` captured at init.
     vm.check_any_slot(args, 0)?;
     let table = vm.check_table_local(args, 0)?;
-    let next_value = vm.get_field(vm.globals, "next")?;
-    let next_value = match next_value {
-        SlotVal::Function(_) => next_value,
-        _ => vm.native("next", next, Vec::new())?,
-    };
+    let next_value = vm.native_upvalue(args, 0);
     vm.results_slots(&[next_value, SlotVal::Table(table), SlotVal::Nil])
 }
 
@@ -422,9 +434,12 @@ fn parse_in_base(text: &[u8], base: u32) -> Option<f64> {
     let text = std::str::from_utf8(text)
         .ok()?
         .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
+    let (negative, digits) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
     };
     let digits = if base == 16 {
         digits
@@ -583,38 +598,32 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                         Ok(piece) => piece,
                         Err(error) => return vm.results_slots(&[SlotVal::Nil, error]),
                     };
-                    match piece {
+                    enum ReaderPiece {
+                        String(LocalHandle),
+                        Int([u8; 24], usize),
+                        Float(String),
+                    }
+                    let (piece_data, piece_len) = match piece {
                         SlotVal::Nil => break,
                         SlotVal::String(s) => {
-                            let piece_len = vm.heap.string(s).len();
-                            if piece_len == 0 {
+                            let len = vm.heap.string(s).len();
+                            if len == 0 {
                                 break;
                             }
-                            let needed = source.len().saturating_add(piece_len);
-                            if needed > vm.limits.module_size {
-                                return Err(LuaError::Limit(Limit::ModuleSize));
+                            (ReaderPiece::String(s), len)
+                        }
+                        SlotVal::Number(n) => {
+                            let mut tmp = [0u8; 24];
+                            if let Some(bytes) = crate::number::format_int_bytes(n, &mut tmp) {
+                                let len = bytes.len();
+                                let mut out = [0u8; 24];
+                                out[..len].copy_from_slice(bytes);
+                                (ReaderPiece::Int(out, len), len)
+                            } else {
+                                let text = vm.format_number(n)?;
+                                let len = text.len();
+                                (ReaderPiece::Float(text), len)
                             }
-                            // A piece is paid at the compile price before it is copied: a reader that then fails has
-                            // paid for what it read, and the compile charges only the rest.
-                            let acc = uncharged.saturating_add(piece_len);
-                            let price = (acc / 4) as u64;
-                            crate::work::visit(crate::work::Work::Bytes, piece_len);
-                            if price > 0 {
-                                vm.charge_fuel(price)?;
-                                prepaid = prepaid.saturating_add(price);
-                            }
-                            uncharged = acc % 4;
-                            if needed > source.capacity() {
-                                let new_cap = needed
-                                    .max(source.capacity().saturating_mul(2))
-                                    .max(64)
-                                    .min(vm.limits.module_size);
-                                let growth = new_cap - source.capacity();
-                                vm.heap.add_transient(growth)?;
-                                reserved = reserved.saturating_add(growth);
-                                source.reserve_exact(new_cap - source.len());
-                            }
-                            source.extend_from_slice(vm.heap.string(s));
                         }
                         _ => {
                             let mut message = vm.where_(1);
@@ -622,6 +631,35 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                             let message = vm.new_string_slot(&message)?;
                             return vm.results_slots(&[SlotVal::Nil, message]);
                         }
+                    };
+                    let needed = source.len().saturating_add(piece_len);
+                    if needed > vm.limits.module_size {
+                        return Err(LuaError::Limit(Limit::ModuleSize));
+                    }
+                    // A piece is paid at the compile price before it is copied: a reader that then fails has
+                    // paid for what it read, and the compile charges only the rest.
+                    let acc = uncharged.saturating_add(piece_len);
+                    let price = (acc / 4) as u64;
+                    crate::work::visit(crate::work::Work::Bytes, piece_len);
+                    if price > 0 {
+                        vm.charge_fuel(price)?;
+                        prepaid = prepaid.saturating_add(price);
+                    }
+                    uncharged = acc % 4;
+                    if needed > source.capacity() {
+                        let new_cap = needed
+                            .max(source.capacity().saturating_mul(2))
+                            .max(64)
+                            .min(vm.limits.module_size);
+                        let growth = new_cap - source.capacity();
+                        vm.heap.add_transient(growth)?;
+                        reserved = reserved.saturating_add(growth);
+                        source.reserve_exact(new_cap - source.len());
+                    }
+                    match piece_data {
+                        ReaderPiece::String(s) => source.extend_from_slice(vm.heap.string(s)),
+                        ReaderPiece::Int(buf, len) => source.extend_from_slice(&buf[..len]),
+                        ReaderPiece::Float(text) => source.extend_from_slice(text.as_bytes()),
                     }
                 }
                 (None, None)
@@ -858,11 +896,12 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Table(package) = vm.native_upvalue(args, 0) else {
         unreachable!("require is made with the package table")
     };
+    let sentinel = vm.native_upvalue(args, 1);
     let mut vm = vm.root_guard();
     vm.push_root(SlotVal::String(name))?;
     let loaded = vm.heap.raw_get(vm.loaded, SlotVal::String(name));
     if loaded.is_truthy() {
-        if loaded == SlotVal::Table(vm.loaded) {
+        if loaded == sentinel {
             let text = crate::shown(vm.heap.string(name));
             return Err(vm.error(format!("loop or previous error loading module '{text}'")));
         }
@@ -909,13 +948,9 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(err);
     }
     vm.push_root(found)?;
-    // While a module runs, its entry is a sentinel (the loaded table itself), so a cycle is an error.
+    // While a module runs, its entry is a private unforgeable sentinel, so a cycle is an error.
     let loaded_table = vm.loaded;
-    vm.raw_set_checked(
-        loaded_table,
-        SlotVal::String(name),
-        SlotVal::Table(loaded_table),
-    )?;
+    vm.raw_set_checked(loaded_table, SlotVal::String(name), sentinel)?;
     let result = match vm.call_meta(found, &[SlotVal::String(name)]) {
         Ok(result) => result,
         Err(e) => {
@@ -928,7 +963,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let current = vm.heap.raw_get(loaded_table, SlotVal::String(name));
     let value = if result != SlotVal::Nil {
         result
-    } else if current != SlotVal::Table(loaded_table) {
+    } else if current != sentinel {
         current
     } else {
         SlotVal::Boolean(true)
@@ -946,11 +981,11 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name_bytes = vm.heap.string_arc(name);
     let existing = vm.heap.raw_get(vm.loaded, SlotVal::String(name));
     let table = match existing {
-        // The loaded table itself is require's mark of a module still loading, not a module.
-        SlotVal::Table(t) if t != vm.loaded => t,
+        // Any non-table entry (including require's private sentinel) is replaced by the module table.
+        SlotVal::Table(t) => t,
         _ => {
-            // Find or make the nested tables of `a.b.c` in the globals.
-            let mut table = vm.globals;
+            // Find or make the nested tables of `a.b.c` in the current thread's globals.
+            let mut table = vm.thread_env(vm.current);
             for part in name_bytes.split(|&c| c == b'.') {
                 let key = vm.new_string_slot(part)?;
                 table = match vm.heap.raw_get(table, key) {
@@ -1005,7 +1040,7 @@ fn seeall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             mt
         }
     };
-    let globals = vm.globals;
+    let globals = vm.thread_env(vm.current);
     vm.raw_set_checked(
         meta,
         SlotVal::String(vm.names.index),

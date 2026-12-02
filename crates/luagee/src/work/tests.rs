@@ -118,7 +118,7 @@ const ROWS: &[Row] = &[
     ("tonumber, long numeric string", "local s=string.rep(' ',n)..'1'", "return tonumber(s)", "#s == n+1"),
     ("arithmetic, long numeric string", "local s=string.rep(' ',n)..'1'", "return s + 1", "#s == n+1"),
     ("error naming, long field name", "local k=string.rep('k',n) local f=loadstring('local t={} return t.'..k..'.x')", "return pcall(f)", "#k == n"),
-    ("load, a reader's piece then a number", "local s=string.rep('x',n) local k=0", "return load(function() k=k+1 if k==1 then return s end return 1 end)", "#s == n"),
+    ("load, a reader's piece then a boolean", "local s=string.rep('x',n) local k=0", "return load(function() k=k+1 if k==1 then return s end return true end)", "#s == n"),
     ("load, reads under 60 upvalues", UPVALUES_THEN_READS, "return load(src)", "#src > n"),
     ("load, reads under 40 nested functions of 150 locals", NESTED_LOCALS_THEN_READS, "return load(src)", "#src > n"),
     ("closures of 56 upvalues", CLOSURES_OF_56_UPVALUES, "make()", "true"),

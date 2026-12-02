@@ -732,7 +732,8 @@ impl Vm {
 
         if let AtomicStage::SeparateFinalizers { cursor } = self.gc_atomic_stage {
             if self.separate_finalizers(cursor)? {
-                self.gc_commit_base.get_or_insert(self.heap.finalizers.len());
+                self.gc_commit_base
+                    .get_or_insert(self.heap.finalizers.len());
                 self.gc_atomic_stage = AtomicStage::CommitFinalizers { next: 0 };
             } else if let Some(base) = self
                 .gc_commit_base
@@ -1733,10 +1734,18 @@ impl Vm {
                 // registers, goes in pieces.
                 // The coroutine that resumed this one needs no edge: the call that resumed it holds this coroutine
                 // (or the function `wrap` made) in its own stack, which is a root or reached in turn from main's.
-                let (frame_count, cont_count, stack_len) = {
+                let (frame_count, cont_count, stack_len, env) = {
                     let thread = heap.threads.get(t);
-                    (thread.frames.len(), thread.conts.len(), thread.stack.len())
+                    (
+                        thread.frames.len(),
+                        thread.conts.len(),
+                        thread.stack.len(),
+                        thread.env,
+                    )
                 };
+                if let Some(env) = env {
+                    heap.gray_value(SlotVal::Table(env));
+                }
                 for i in 0..frame_count {
                     let function = heap.threads.get(t).frames[i].function;
                     heap.gray_value(SlotVal::Function(function));

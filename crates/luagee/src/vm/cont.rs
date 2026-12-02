@@ -348,7 +348,7 @@ impl Vm {
     }
 
     /// Locates an error raised inside a continuation according to the `CallSite` that invoked the builtin.
-    fn locate_for_site(&mut self, err: LuaError, site: CallSite) -> LuaError {
+    pub(super) fn locate_for_site(&mut self, err: LuaError, site: CallSite) -> LuaError {
         match site {
             CallSite::Call { .. } | CallSite::Meta { .. } => self.locate(err, None),
             CallSite::Tail => self.locate_tail(err),
@@ -715,6 +715,21 @@ impl Vm {
         Ok(self.run_trampoline(next)?.into_call_step())
     }
 
+    /// Starts a resumable builtin in tail position after the caller Lua frame has already been popped,
+    /// returning a [`ReturnStep`] so top-level or boundary tail calls return cleanly without leaving a frame.
+    #[inline(never)]
+    pub(super) fn start_resumable_builtin_tail(
+        &mut self,
+        builtin: ResumableBuiltin,
+        slot: usize,
+        count: usize,
+        want: i32,
+        site: CallSite,
+    ) -> Result<ReturnStep, LuaError> {
+        let next = self.begin_resumable_builtin(builtin, slot, count, want, site)?;
+        Ok(self.run_trampoline(next)?.into_return_step())
+    }
+
     #[inline(never)]
     fn begin_resumable_builtin(
         &mut self,
@@ -758,9 +773,7 @@ impl Vm {
             crate::work::visit(crate::work::Work::Steps, shifted);
             self.stack.remove(slot + 2)
         } else {
-            if count == 0 {
-                return Err(self.error("bad argument #1 to 'pcall' (value expected)"));
-            }
+            self.with_builtin_args(slot, count, site, |vm, args| vm.check_any_slot(args, 0))?;
             SlotVal::Nil
         };
         let needed = if xpcall { 2 } else { 1 };

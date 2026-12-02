@@ -1,2 +1,2 @@
--- expect: limit fuel_per_call
+-- expect: ok true
 local function f() return pcall(f) end print((f()))

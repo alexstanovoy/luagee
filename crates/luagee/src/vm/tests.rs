@@ -3499,8 +3499,7 @@ fn gc_resumes_fuel_sliced_finalizer_separation_and_commit_in_lifo_order() {
                 Err(crate::LuaError::Limit(Limit::FuelPerCall)) => match vm.gc_atomic_stage {
                     super::AtomicStage::SeparateFinalizers { .. } => saw_separate = true,
                     super::AtomicStage::CommitFinalizers { .. } => saw_commit = true,
-                    super::AtomicStage::RemarkFinalizers { .. }
-                    | super::AtomicStage::ClearWeak => {
+                    super::AtomicStage::RemarkFinalizers { .. } | super::AtomicStage::ClearWeak => {
                         saw_remark_or_clear = true;
                     }
                     super::AtomicStage::Mark => {}
@@ -4489,9 +4488,9 @@ fn clear_weak_interrupted_mid_batch_does_not_expose_torn_snapshot() {
                 Ok(()) => {}
                 Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
                     if vm.gc_atomic_stage == super::AtomicStage::ClearWeak
-                        && vm.gc_weak_clear.is_some_and(|c| {
-                            c.list > 1 || c.table_index > 0 || c.slot_index > 1
-                        })
+                        && vm
+                            .gc_weak_clear
+                            .is_some_and(|c| c.list > 1 || c.table_index > 0 || c.slot_index > 1)
                     {
                         hit = true;
                         break;
@@ -4505,8 +4504,12 @@ fn clear_weak_interrupted_mid_batch_does_not_expose_torn_snapshot() {
     assert!(paused, "must pause mid-ClearWeak after scanning w1[1]");
 
     // Mid-GC snapshot must never be torn: w1[1] and w2[1] must agree.
-    let mid_w1 = lua.raw_get_unmetered(w1, Value::Number(1.0)).expect("w1[1]");
-    let mid_w2 = lua.raw_get_unmetered(w2, Value::Number(1.0)).expect("w2[1]");
+    let mid_w1 = lua
+        .raw_get_unmetered(w1, Value::Number(1.0))
+        .expect("w1[1]");
+    let mid_w2 = lua
+        .raw_get_unmetered(w2, Value::Number(1.0))
+        .expect("w2[1]");
     assert_eq!(
         mid_w1, mid_w2,
         "mid-ClearWeak snapshot must not be torn between w1[1] and w2[1]"
@@ -4527,8 +4530,16 @@ fn clear_weak_interrupted_mid_batch_does_not_expose_torn_snapshot() {
         )
         .expect("check");
     assert_eq!(lua.bytes(after[0]), Some(b"shared_target".as_slice()));
-    assert_eq!(after[1], Value::Boolean(true), "w1[1] must keep rescued target");
-    assert_eq!(after[2], Value::Boolean(true), "w2[1] must keep rescued target");
+    assert_eq!(
+        after[1],
+        Value::Boolean(true),
+        "w1[1] must keep rescued target"
+    );
+    assert_eq!(
+        after[2],
+        Value::Boolean(true),
+        "w2[1] must keep rescued target"
+    );
 }
 
 #[test]
@@ -4612,7 +4623,10 @@ fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_satur
         let fresh_str = vm
             .new_string(b"condemned_sweep_revival_probe_unique")
             .expect("re-intern");
-        assert_ne!(fresh_str, dead_str, "condemned StrId must not be reused with same generation");
+        assert_ne!(
+            fresh_str, dead_str,
+            "condemned StrId must not be reused with same generation"
+        );
         assert_eq!(
             vm.bytes(dead_str),
             None,

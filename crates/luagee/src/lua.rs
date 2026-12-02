@@ -101,7 +101,7 @@ pub(crate) fn compile_chunk(
     let function = Function::Lua {
         proto,
         upvalues: Box::new([]),
-        env: vm.globals,
+        env: vm.thread_env(vm.current),
     };
     let id = match vm.heap.new_function(function) {
         Ok(id) => id,

@@ -173,7 +173,7 @@ impl Vm {
                 return Err(self.error("cannot instantiate native function"));
             }
         };
-        let env = self.globals;
+        let env = self.thread_env(self.current);
         let new_id = self.heap.new_lua_function(0, |_| Function::Lua {
             proto,
             upvalues: Box::new([]),
@@ -867,15 +867,20 @@ impl Vm {
         match value {
             Value::Function(id) => match self.heap.functions.try_get(id.0, phase)? {
                 Function::Lua { env, .. } => Some(self.to_table_id(*env)),
-                Function::Native { .. } => Some(self.to_table_id(self.globals)),
+                Function::Native { .. } => Some(self.to_table_id(self.thread_env(self.current))),
             },
             Value::Userdata(id) => {
                 let ud = self.heap.userdata.try_get(id.0, phase)?;
                 Some(self.to_table_id(ud.env.unwrap_or(self.globals)))
             }
             Value::Thread(id) => {
-                self.heap.threads.try_get(id.0, phase)?;
-                Some(self.to_table_id(self.globals))
+                let thread = self.heap.threads.try_get(id.0, phase)?;
+                let env = if id.0.to_local() == self.main {
+                    self.globals
+                } else {
+                    thread.env.unwrap_or(self.globals)
+                };
+                Some(self.to_table_id(env))
             }
             _ => None,
         }
@@ -893,9 +898,8 @@ impl Vm {
                 self.heap.set_userdata_env(id.0.to_local(), env_local);
                 Ok(true)
             }
-            Value::Thread(_) => {
-                self.heap.barrier(SlotVal::Table(env_local));
-                self.globals = env_local;
+            Value::Thread(id) => {
+                self.set_thread_env(id.0.to_local(), env_local);
                 Ok(true)
             }
             _ => Ok(false),
@@ -1205,6 +1209,8 @@ impl Vm {
     pub fn new_empty_thread(&mut self) -> Result<ThreadId, LuaError> {
         self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
         let id = self.new_empty_thread_local()?;
+        let env = self.thread_env(self.current);
+        self.set_thread_env(id, env);
         Ok(ThreadId(id.with_owner(self.owner)))
     }
 
@@ -1216,6 +1222,8 @@ impl Vm {
             return Err(self.error("Lua function expected"));
         };
         let id = self.new_thread(SlotVal::from_validated(function))?;
+        let env = self.thread_env(self.current);
+        self.set_thread_env(id, env);
         Ok(ThreadId(id.with_owner(self.owner)))
     }
 

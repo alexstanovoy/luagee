@@ -256,7 +256,11 @@ pub(crate) struct ThreadState {
     /// The bytes of this coroutine's stack, frames, and continuations already counted against the memory cap
     /// (while it runs, `Vm::stack_charged` holds them).
     pub(crate) charged: usize,
+    /// Per-coroutine global environment (`None` on main thread, which uses `Vm::globals`).
+    pub(crate) env: Option<LocalHandle>,
 }
+
+const _: () = assert!(std::mem::size_of::<ThreadState>() <= THREAD_BYTES);
 
 impl ThreadState {
     /// The counted bytes of a coroutine out of its slot's storage: its stack, frames, and continuations.
@@ -280,8 +284,20 @@ impl ThreadState {
             depth: 0,
             cont_extra: 0,
             charged: 0,
+            env: None,
         }
     }
+}
+
+/// Target resolved by `getfenv`/`setfenv` stack-level or function inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvTarget {
+    /// Level 0: the running thread's environment table.
+    Thread,
+    /// A Lua function whose environment table may be read or replaced.
+    LuaFunc(LocalHandle),
+    /// A native/C function (reads the thread's environment; `setfenv` rejects it).
+    Native,
 }
 
 /// A yield waiting for its resume.
@@ -1242,7 +1258,9 @@ impl Vm {
             return error;
         }
         match error {
-            LuaError::Runtime(thrown) => LuaError::runtime(thrown.value, self.traceback(), true),
+            LuaError::Runtime(thrown) if !thrown.located => {
+                LuaError::runtime(thrown.value, self.traceback(), true)
+            }
             other => other,
         }
     }
@@ -1273,6 +1291,76 @@ impl Vm {
             .and_then(|level| level.checked_sub(1))
             .and_then(|index| self.frames.iter().rev().nth(index))
             .copied()
+    }
+
+    /// Resolves a 1-based `getfenv`/`setfenv` stack level across Lua frames and native/continuation callers.
+    pub(crate) fn env_target_at_level(&self, level: usize) -> Option<EnvTarget> {
+        let mut remaining = level;
+        let mut frame_idx = self.frames.len();
+        let mut cont_idx = self.conts.len();
+        let is_c_cont = |cont: &Continuation| {
+            matches!(
+                cont.kind,
+                cont::ContKind::Protect { .. }
+                    | cont::ContKind::TableMove(_)
+                    | cont::ContKind::TableForeach(_)
+                    | cont::ContKind::TableForeachi(_)
+                    | cont::ContKind::TableSort(_)
+                    | cont::ContKind::StringGsub(_)
+            )
+        };
+        let drain_c_conts =
+            |cont_idx: &mut usize, depth: usize, remaining: &mut usize| -> (bool, bool) {
+                let mut emitted = false;
+                while *cont_idx > 0 && self.conts[*cont_idx - 1].depth >= depth {
+                    *cont_idx -= 1;
+                    if self.conts[*cont_idx].depth == depth && is_c_cont(&self.conts[*cont_idx]) {
+                        emitted = true;
+                        if *remaining == 1 {
+                            return (true, true);
+                        }
+                        *remaining -= 1;
+                    }
+                }
+                (false, emitted)
+            };
+
+        match self.call_site {
+            CallSite::Call { .. } | CallSite::Meta { .. } | CallSite::Tail => {}
+            CallSite::Native | CallSite::None => {
+                let (hit, emitted) = drain_c_conts(&mut cont_idx, frame_idx, &mut remaining);
+                if hit {
+                    return Some(EnvTarget::Native);
+                }
+                let thread_base_depth = self.heap.threads.get(self.current).depth;
+                if !emitted && self.native_depth > thread_base_depth + 1 {
+                    if remaining == 1 {
+                        return Some(EnvTarget::Native);
+                    }
+                    remaining -= 1;
+                }
+            }
+        }
+
+        while frame_idx > 0 {
+            frame_idx -= 1;
+            let frame = self.frames[frame_idx];
+            if remaining == 1 {
+                return Some(EnvTarget::LuaFunc(frame.function));
+            }
+            remaining -= 1;
+            let (hit, emitted) = drain_c_conts(&mut cont_idx, frame_idx, &mut remaining);
+            if hit {
+                return Some(EnvTarget::Native);
+            }
+            if !emitted && frame.is_boundary() && frame.metamethod.is_none() && frame_idx > 0 {
+                if remaining == 1 {
+                    return Some(EnvTarget::Native);
+                }
+                remaining -= 1;
+            }
+        }
+        None
     }
 
     /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.
@@ -1308,38 +1396,70 @@ impl Vm {
         level: usize,
         text: &mut VmBuf,
     ) -> Result<(), LuaError> {
+        let gone = usize::from(self.call_site == CallSite::Tail);
+        let skip = level.saturating_sub(1).saturating_add(gone);
+        self.format_traceback_frames(None, skip, text)
+    }
+
+    /// Formats `debug.traceback` lines for a specific coroutine `thread` starting at `level`.
+    pub(crate) fn thread_traceback_text(
+        &mut self,
+        thread: LocalHandle,
+        level: usize,
+        text: &mut VmBuf,
+    ) -> Result<(), LuaError> {
+        if thread == self.current {
+            return self.traceback_text(level, text);
+        }
+        self.format_traceback_frames(Some(thread), level.saturating_sub(1), text)
+    }
+
+    fn format_traceback_frames(
+        &mut self,
+        thread: Option<LocalHandle>,
+        skip: usize,
+        text: &mut VmBuf,
+    ) -> Result<(), LuaError> {
         const FIRST: usize = 12;
         const LAST: usize = 10;
-        let gone = usize::from(self.call_site == CallSite::Tail);
-        let count = self
-            .frames
-            .len()
-            .saturating_sub(level.saturating_sub(1).saturating_add(gone));
+        let total = match thread {
+            Some(co) => self.heap.threads.get(co).frames.len(),
+            None => self.frames.len(),
+        };
+        let count = total.saturating_sub(skip);
         let frames = (0..count).rev();
         if count <= FIRST + LAST {
             for k in frames {
-                self.traceback_frame(k, text)?;
+                self.traceback_frame_for(thread, k, text)?;
             }
         } else {
             for k in frames.take(FIRST) {
-                self.traceback_frame(k, text)?;
+                self.traceback_frame_for(thread, k, text)?;
             }
             text.extend(self, b"\n\t...")?;
             for k in (0..LAST).rev() {
-                self.traceback_frame(k, text)?;
+                self.traceback_frame_for(thread, k, text)?;
             }
         }
         Ok(())
     }
 
-    fn traceback_frame(&mut self, k: usize, text: &mut VmBuf) -> Result<(), LuaError> {
+    fn traceback_frame_for(
+        &mut self,
+        thread: Option<LocalHandle>,
+        k: usize,
+        text: &mut VmBuf,
+    ) -> Result<(), LuaError> {
         self.charge_fuel(8)?;
         crate::work::visit(crate::work::Work::Steps, 8);
-        let frame = self.frames[k];
+        let frame = match thread {
+            Some(co) => self.heap.threads.get(co).frames[k],
+            None => self.frames[k],
+        };
         let proto = self.frame_proto(frame.function).clone();
         let at = Self::position(&proto, frame.pc.saturating_sub(1));
         text.extend(self, format!("\n\t{at}: ").as_bytes())?;
-        let name = self.frame_name(k);
+        let name = self.frame_name_for(thread, k);
         // Name lookup stops at exhaustion and returns no name.
         self.charge_fuel(1)?;
         match name {
@@ -1357,15 +1477,30 @@ impl Vm {
     }
 
     /// The name the call that runs frame `k` gives its function, when a Lua call does.
-    fn frame_name(&mut self, k: usize) -> Option<Vec<u8>> {
-        let frame = self.frames[k];
-        if let Some(event) = frame.metamethod {
-            return Some(event.as_bytes().to_vec());
-        }
-        if frame.flags != 0 {
-            return None;
-        }
-        let caller = self.frames[k.checked_sub(1)?];
+    fn frame_name_for(&mut self, thread: Option<LocalHandle>, k: usize) -> Option<Vec<u8>> {
+        let (frame, caller) = match thread {
+            Some(co) => {
+                let frames = &self.heap.threads.get(co).frames;
+                let frame = frames[k];
+                if let Some(event) = frame.metamethod {
+                    return Some(event.as_bytes().to_vec());
+                }
+                if frame.flags != 0 {
+                    return None;
+                }
+                (frame, frames[k.checked_sub(1)?])
+            }
+            None => {
+                let frame = self.frames[k];
+                if let Some(event) = frame.metamethod {
+                    return Some(event.as_bytes().to_vec());
+                }
+                if frame.flags != 0 {
+                    return None;
+                }
+                (frame, self.frames[k.checked_sub(1)?])
+            }
+        };
         let call = caller.pc.checked_sub(1)?;
         let proto = self.frame_proto(caller.function).clone();
         let crate::proto::Op::Call { func, .. } = proto.code[call] else {
@@ -1687,6 +1822,26 @@ impl Vm {
                 self.charge_fuel(1)?;
                 self.heap.raw_set_budgeted(t, key, value)
             }
+        }
+    }
+
+    /// Environment table of `thread` (`self.globals` for the main thread, or the coroutine's own env).
+    #[inline]
+    pub(crate) fn thread_env(&self, thread: LocalHandle) -> LocalHandle {
+        if thread == self.main {
+            self.globals
+        } else {
+            self.heap.threads.get(thread).env.unwrap_or(self.globals)
+        }
+    }
+
+    /// Sets the environment table of `thread` behind the collector's write barrier.
+    pub(crate) fn set_thread_env(&mut self, thread: LocalHandle, table: LocalHandle) {
+        self.heap.barrier(SlotVal::Table(table));
+        if thread == self.main {
+            self.globals = table;
+        } else {
+            self.heap.threads.get_mut(thread).env = Some(table);
         }
     }
 

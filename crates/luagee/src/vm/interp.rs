@@ -10,8 +10,8 @@ use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
 use super::{
-    ALLOCATION_FUEL, CallSite, Exec, LuaError, PROTO_CACHE_LEN, Pending, RunCache, Traceback,
-    VALUES_PER_FUEL, Vm,
+    ALLOCATION_FUEL, CallSite, Exec, Frame, LuaError, PROTO_CACHE_LEN, Pending, RunCache,
+    Traceback, VALUES_PER_FUEL, Vm,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -1462,23 +1462,33 @@ impl Vm {
                                 ..
                             } => {
                                 let builtin = *builtin;
-                                let step = match synced!(self.start_resumable_builtin(
+                                loc!(self.charge_fuel(1 + (count / VALUES_PER_FUEL) as u64), pc);
+                                self.stack.copy_within(slot..slot + 1 + count, frame.slot);
+                                self.stack.truncate(frame.slot + 1 + count);
+                                let caller = self.frames.pop().expect("a running frame");
+                                let tail_site = self.tail_site_after_pop(caller);
+                                let step = match synced!(self.start_resumable_builtin_tail(
                                     builtin,
-                                    slot,
+                                    caller.slot,
                                     count,
-                                    -1,
-                                    CallSite::Tail,
+                                    caller.want,
+                                    tail_site,
                                 )) {
                                     Ok(step) => step,
-                                    Err(error) => return Err(self.locate_tail(error)),
+                                    Err(error) => {
+                                        return Err(self.locate_for_site(error, tail_site));
+                                    }
                                 };
                                 match step {
-                                    CallStep::Frame => continue 'frame,
-                                    CallStep::Yielded => {
+                                    ReturnStep::Continue => continue 'frame,
+                                    ReturnStep::Returned => {
+                                        self.heap.fuel.left = state.fuel;
+                                        return Ok(Exec::Returned);
+                                    }
+                                    ReturnStep::Yielded => {
                                         self.heap.fuel.left = state.fuel;
                                         return Ok(Exec::Yielded);
                                     }
-                                    CallStep::Done => continue,
                                 }
                             }
                             Function::Native { .. } => {
@@ -1952,6 +1962,30 @@ impl Vm {
                 false,
             ),
             Err(e) => e,
+        }
+    }
+
+    /// Computes the post-pop `CallSite` for a tail-called resumable builtin whose Lua `caller` frame was just popped,
+    /// matching [`Self::callee`] and [`Self::locate_tail`] for `CallSite::Tail`.
+    fn tail_site_after_pop(&self, caller: Frame) -> CallSite {
+        if let Some(event) = caller.metamethod {
+            return CallSite::Meta { event };
+        }
+        if !caller.has_lua_caller() {
+            return CallSite::Native;
+        }
+        let Some(&parent) = self.frames.last() else {
+            return CallSite::Native;
+        };
+        let Some(pc) = parent.pc.checked_sub(1) else {
+            return CallSite::Native;
+        };
+        let proto = self.frame_proto(parent.function);
+        match proto.code.get(pc) {
+            Some(&(Op::Call { func, .. } | Op::TailCall { func, .. })) => {
+                CallSite::Call { register: func }
+            }
+            _ => CallSite::Native,
         }
     }
 
