@@ -2291,6 +2291,69 @@ fn gc_trace_and_trace_piece_account_exact_work() {
 }
 
 #[test]
+fn resizing_userdata_preserves_memory_during_partial_and_completed_sweeps() {
+    let mut lua = fresh_gc_lua();
+    let (first, second) = {
+        let vm = lua.vm();
+        let first = vm
+            .heap
+            .new_userdata_charged(Box::new(()), None, 20)
+            .expect("first userdata");
+        let second = vm
+            .heap
+            .new_userdata_charged(Box::new(()), None, 30)
+            .expect("second userdata");
+        (first, second)
+    };
+    for id in [first, second] {
+        let value = lua.vm().to_value(SlotVal::Userdata(id));
+        lua.pin(value).expect("pin userdata");
+    }
+    lua.collect().expect("baseline with userdata");
+    let baseline = lua.memory();
+
+    enter_sweeping(&mut lua);
+    sweep_until_arena(&mut lua, super::SweepArena::Userdata);
+    let vm = lua.vm();
+    vm.resize_userdata_bytes(first, 25)
+        .expect("grow before sweep");
+    assert_eq!(vm.heap.swept_delta, 0);
+
+    vm.gc_advance(1).expect("sweep only the first userdata");
+    let kept = vm.gc_kept;
+    vm.resize_userdata_bytes(second, 35)
+        .expect("grow userdata at the cursor");
+    assert_eq!(vm.heap.swept_delta, 0);
+    vm.resize_userdata_bytes(first, 29)
+        .expect("grow userdata behind the cursor");
+    assert_eq!(vm.heap.swept_delta, 4);
+    vm.resize_userdata_bytes(first, 20)
+        .expect("refund both newly charged and already counted bytes");
+    assert_eq!(vm.heap.swept_delta, 0);
+    assert_eq!(vm.gc_kept, kept - 5);
+
+    sweep_until_arena(&mut lua, super::SweepArena::Threads);
+    let vm = lua.vm();
+    let kept = vm.gc_kept;
+    vm.resize_userdata_bytes(second, 32)
+        .expect("shrink after the userdata arena finishes");
+    assert_eq!(vm.gc_kept, kept - 3);
+    vm.resize_userdata_bytes(second, 36)
+        .expect("grow after the userdata arena finishes");
+    assert_eq!(vm.heap.swept_delta, 4);
+    vm.gc_complete().expect("finish sweeping");
+    assert_eq!(vm.heap.memory, baseline + 6);
+
+    let before = vm.heap.memory;
+    assert!(matches!(
+        vm.resize_userdata_bytes(second, usize::MAX),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert_eq!(vm.heap.memory, before);
+    assert_eq!(vm.heap.userdata.get(second).bytes, 36);
+}
+
+#[test]
 fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory() {
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
@@ -2847,7 +2910,7 @@ fn close_finalizers_flushes_incremental_sweep_between_passes_without_uaf() {
 
 #[test]
 fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizers() {
-    for target_stage in ["separate", "clear_weak"] {
+    for target_stage in ["separate", "commit", "clear_weak"] {
         let mut lua = fresh_gc_lua();
         lua.set_gc_stress(GcStress::Off);
         lua.exec(
@@ -2872,7 +2935,7 @@ fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizer
             seed = nil
             local active = newproxy(true)
             getmetatable(active).__gc = function() end
-            for i = 1, 20 do
+            for i = 1, 60 do
                 local _ = newproxy(active)
             end
             active = nil
@@ -2905,6 +2968,10 @@ fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizer
                             "separate" => matches!(
                                 vm.gc_atomic_stage,
                                 super::AtomicStage::SeparateFinalizers { .. }
+                            ),
+                            "commit" => matches!(
+                                vm.gc_atomic_stage,
+                                super::AtomicStage::CommitFinalizers { .. }
                             ),
                             "clear_weak" => vm.gc_atomic_stage == super::AtomicStage::ClearWeak,
                             _ => unreachable!(),
@@ -3013,4 +3080,110 @@ fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_at
         .expect("drop_all");
     let count = lua.exec("check", b"return late_count").expect("check");
     assert_eq!(count, vec![Value::Number(500.0)]);
+}
+
+#[test]
+fn queued_finalizers_wait_for_sweeping_and_then_run_one_at_a_time() {
+    use std::sync::{Arc, Mutex};
+
+    let mut lua = fresh_gc_lua();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let callback_log = Arc::clone(&log);
+    let callback = lua
+        .function(
+            "record",
+            Arc::new(move |vm, args| {
+                let value = vm.arg(args, 0);
+                let id = *vm.userdata_ref::<u32>(value).expect("queued payload");
+                callback_log.lock().unwrap().push(id);
+                Ok(0)
+            }),
+        )
+        .expect("callback");
+    let metatable = lua.new_table().expect("metatable");
+    let gc_key = lua.string(b"__gc").expect("key");
+    lua.raw_set_unmetered(metatable, gc_key, callback)
+        .expect("metamethod");
+    for id in [1_u32, 2] {
+        lua.userdata(Box::new(id), Some(metatable))
+            .expect("userdata");
+    }
+
+    enter_sweeping(&mut lua);
+    let vm = lua.vm();
+    assert_eq!(vm.heap.finalizers.len(), 2);
+    assert!(!vm.run_one_pending_finalizer().expect("defer during sweep"));
+    vm.run_pending_finalizers().expect("also defer full drain");
+    assert!(log.lock().unwrap().is_empty());
+    vm.gc_complete().expect("finish sweeping");
+    vm.gc_collect_without_finalizers()
+        .expect("pending userdata stay rooted on another sweep");
+
+    assert!(!vm.run_one_pending_finalizer().expect("first finalizer"));
+    assert_eq!(*log.lock().unwrap(), [2]);
+    assert!(vm.run_one_pending_finalizer().expect("second finalizer"));
+    assert_eq!(*log.lock().unwrap(), [2, 1]);
+    assert!(vm.run_one_pending_finalizer().expect("queue is empty"));
+    assert_eq!(*log.lock().unwrap(), [2, 1]);
+}
+
+#[test]
+fn finalizer_guard_clamps_only_unmetered_calls_and_restores_fuel() {
+    use std::sync::{Arc, Mutex};
+
+    for unmetered in [false, true] {
+        let mut lua = fresh_gc_lua();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let callback_observations = Arc::clone(&observations);
+        let callback = lua
+            .function(
+                "observe_fuel",
+                Arc::new(move |vm, _args| {
+                    callback_observations.lock().unwrap().push((
+                        vm.heap.fuel.left,
+                        vm.heap.fuel.limit,
+                        vm.finalizer_depth,
+                    ));
+                    Ok(0)
+                }),
+            )
+            .expect("callback");
+        lua.set_global("observe_fuel", callback).expect("global");
+        lua.exec(
+            "setup",
+            b"local p = newproxy(true); getmetatable(p).__gc = observe_fuel; p = nil",
+        )
+        .expect("setup");
+
+        let vm = lua.vm();
+        vm.heap.fuel.left = 10_000;
+        vm.heap.fuel.limit = Limit::FuelPerTick;
+        vm.gc_collect_without_finalizers().expect("queue finalizer");
+        let budget = vm.heap.fuel.left;
+        if unmetered {
+            vm.unmetered(|vm| {
+                vm.run_pending_finalizers().expect("unmetered drain");
+                assert_eq!(vm.heap.fuel.left, u64::MAX);
+                assert_eq!(vm.heap.fuel.limit, Limit::FuelPerTick);
+            });
+            assert_eq!(vm.heap.fuel.left, budget);
+        } else {
+            vm.run_pending_finalizers().expect("metered drain");
+            assert!(vm.heap.fuel.left < budget);
+        }
+
+        let log = observations.lock().unwrap();
+        let [(remaining, limit, depth)] = log.as_slice() else {
+            panic!("expected one finalizer, got {log:?}");
+        };
+        assert_eq!(*depth, 1);
+        assert_eq!(vm.finalizer_depth, 0);
+        if unmetered {
+            assert_eq!(*limit, Limit::FuelPerCall);
+            assert!(*remaining < vm.limits.fuel_per_call);
+        } else {
+            assert_eq!(*limit, Limit::FuelPerTick);
+            assert!(*remaining < budget);
+        }
+    }
 }

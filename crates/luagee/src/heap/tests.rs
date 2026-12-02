@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::{Arena, Heap, Phase, TABLE_SIZE};
+use crate::value::{LOCAL_HANDLE_BYTES, LocalHandle};
 use crate::{Error, Keys, Limit, Limits, Lua};
 
 fn four_slot_heap(cap: usize) -> Heap {
@@ -714,4 +715,66 @@ fn heap_charge_and_add_transient_enforce_exact_ceiling_boundaries() {
     ));
     heap.release_transient(10);
     assert_eq!(heap.transient, 0);
+}
+
+#[test]
+fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
+    let mut heap = Heap::new(1 << 20, [1, 2], 1);
+    let baseline = heap.memory;
+    let mut pending_bytes = 0;
+    let mut staged_bytes = 0;
+    for index in 0..20 {
+        let id = LocalHandle::new(1, index);
+        heap.finalizers.push_back(id);
+        heap.staged_finalizers.push(id);
+
+        let pending_capacity = heap.finalizers.items.capacity() * LOCAL_HANDLE_BYTES;
+        let staged_capacity = heap.staged_finalizers.items.capacity() * LOCAL_HANDLE_BYTES;
+        assert_eq!(heap.finalizers.bytes(), pending_capacity);
+        assert_eq!(heap.staged_finalizers.bytes(), staged_capacity);
+        assert_eq!(heap.finalizers.grown, pending_capacity - pending_bytes);
+        assert_eq!(heap.staged_finalizers.grown, staged_capacity - staged_bytes);
+        heap.count_gray();
+        assert_eq!(heap.memory, baseline + pending_capacity + staged_capacity);
+        heap.count_gray();
+        assert_eq!(heap.memory, baseline + pending_capacity + staged_capacity);
+        pending_bytes = pending_capacity;
+        staged_bytes = staged_capacity;
+    }
+
+    for index in 0..20 {
+        assert_eq!(
+            heap.finalizers.pop_front(),
+            Some(LocalHandle::new(1, index))
+        );
+    }
+    assert_eq!(heap.finalizers.release_bytes(), pending_bytes);
+    heap.staged_finalizers.release();
+    assert_eq!(heap.finalizers.bytes(), 0);
+    assert_eq!(heap.staged_finalizers.bytes(), 0);
+}
+
+#[test]
+fn userdata_sweep_reuses_the_penultimate_generation_and_retires_the_last() {
+    let mut heap = Heap::new(1 << 20, [1, 2], 1);
+    heap.userdata.min_generation = u32::MAX - 2;
+    let first = heap.new_userdata(Box::new(()), None).expect("userdata");
+    assert_eq!(first.generation(), u32::MAX - 1);
+    heap.userdata.begin_collection();
+    assert_eq!(heap.sweep_userdata(1), (0, 1));
+    heap.userdata.end_sweep(super::USERDATA_SIZE);
+
+    let last = heap.new_userdata(Box::new(()), None).expect("slot reuse");
+    assert_eq!(last.index(), first.index());
+    assert_eq!(last.generation(), u32::MAX);
+    heap.userdata.begin_collection();
+    assert_eq!(heap.sweep_userdata(1), (0, 1));
+    heap.userdata.end_sweep(super::USERDATA_SIZE);
+
+    let next = heap
+        .new_userdata(Box::new(()), None)
+        .expect("different slot after retiring the old generation");
+    assert_ne!(next.index(), last.index());
+    assert_eq!(heap.udata_head, Some(next.index()));
+    assert_eq!(heap.userdata_next(next.index()), None);
 }
