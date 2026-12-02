@@ -1808,3 +1808,61 @@ fn capi_gc_step_inside_callback_drains_finalizers_on_the_next_step() {
         assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
     }
 }
+
+unsafe extern "C-unwind" fn capi_call_arg(L: *mut lua_State) -> c_int {
+    unsafe {
+        lua_call(L, 0, 1);
+        1
+    }
+}
+
+#[test]
+fn capi_yield_through_metamethods_and_reject_across_c_callback() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // Register a C function that calls its Lua function argument via `lua_call`.
+        lua_pushcclosure(L, Some(capi_call_arg), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"c_invoke".as_ptr());
+
+        // 1. Yielding through Lua metamethods + stdlib continuations works via `lua_resume`.
+        let co = lua_newthread(L);
+        assert!(!co.is_null());
+        let src = c"
+            local t = setmetatable({v = 10}, {
+                __add = function(a, b) return a.v + b + coroutine.yield('mm_add') end,
+            })
+            local ok, v = pcall(function() return t + 5 end)
+            assert(ok)
+            return v
+        ";
+        assert_eq!(luaL_loadstring(co, src.as_ptr()), LUA_OK);
+        assert_eq!(lua_resume(co, 0), LUA_YIELD);
+        assert_eq!(cstr(lua_tolstring(co, -1, ptr::null_mut())), "mm_add");
+        lua_settop(co, 0);
+        lua_pushinteger(co, 27);
+        assert_eq!(lua_resume(co, 1), LUA_OK);
+        assert_eq!(lua_tointeger(co, -1), 42);
+        lua_settop(L, 0);
+
+        // 2. Yielding inside a C function calling back into Lua via `lua_call` MUST be rejected
+        //    with "attempt to yield across metamethod/C-call boundary".
+        let co2 = lua_newthread(L);
+        assert!(!co2.is_null());
+        let bad = c"
+            return c_invoke(function()
+                assert(not coroutine.isyieldable())
+                coroutine.yield('across_c')
+            end)
+        ";
+        assert_eq!(luaL_loadstring(co2, bad.as_ptr()), LUA_OK);
+        assert_eq!(lua_resume(co2, 0), LUA_ERRRUN);
+        let msg = cstr(lua_tolstring(co2, -1, ptr::null_mut()));
+        assert!(
+            msg.contains("attempt to yield across metamethod/C-call boundary"),
+            "unexpected C-boundary error: {msg}"
+        );
+    }
+}

@@ -1,0 +1,16 @@
+arith	15	10	34	833	7	1007	-2
+arith_y	add1:10:3,add2:P,sub,mul,div,mod,pow,unm
+direct_mm	true	true	7	true	true	true	true	true	100	200	300
+len_cat	A|B|C|4|D	15	cat:4+D,cat:C+4|D,cat:B+C|4|D,cat:A+B|C|4|D,len:u
+cmp	eqT eqF neT neF ltT gtT leT geT fbEqT fbGtF fbGeF
+cmp_y	eq:2:2,eq:2:3,eq:2:3,eq:2:2,lt:1:2,lt:1:2,le:2:2,le:2:3,lt_fb:2:2,lt_fb:2:3,lt_fb:2:3
+idx_newidx	alpha=R(idx:alpha)	OBJ:hi:R(meth:hi)	beta:42:R(newidx:beta=42)
+idx_y	idx:alpha,idx:method,meth:hi,newidx:beta=42
+call_for	CAL:Z:T:V(call:Z)	1=V(iter:1)|2=V(iter:2)|3=V(iter:3)	CAL:T9:5:V(call:T9)
+call_for_y	iter:1,iter:2,iter:3,call:T9,call:Z
+pcall_xpcall	true	11	22	true	true	42	false	caught:mm_err	false	error in error handling
+pcall_y	p1,p2,mm_in_pcall,mm_in_pcall,before_err
+co_pcall	true	direct_pcall	true	true	77	78
+co_yield	true	m	n	true	p	q
+stdlib	widget:OK	second	32	stop2	100	10,1,2,3
+stdlib_y	tostr,fi:1:10,fi:2:20,fe:only:99,move_eq
