@@ -433,7 +433,7 @@ impl LuaInner {
                 let checkin = CheckinGuard::install(&inner, owned_lua);
                 let lua_handle = Lua::from_inner(Arc::clone(&inner));
                 let result = callback(&lua_handle, mv);
-                let Some(owned_lua) = checkin.take_back() else {
+                let Some(mut owned_lua) = checkin.take_back() else {
                     return (
                         None,
                         Err(Error::RuntimeError(
@@ -441,6 +441,9 @@ impl LuaInner {
                         )),
                     );
                 };
+                // Immediately unpin dropped argument handles (including finalized userdata passed to `__gc`)
+                // so a subsequent `collectgarbage()` purely inside Lua can collect them on the next cycle.
+                inner.drain_free(&mut owned_lua);
                 let converted = match result {
                     Ok(results) => {
                         let mut raw_results = Vec::with_capacity(results.len());

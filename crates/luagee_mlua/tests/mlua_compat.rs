@@ -1259,3 +1259,184 @@ fn nested_reentrant_callback_panic_caught_in_outer_callback_retires_cleanly() ->
     );
     Ok(())
 }
+
+#[test]
+fn userdata_meta_method_gc_deterministic_lifo_reentrant_resurrection_and_drop() -> Result<()> {
+    struct FinalizedResource {
+        id: i64,
+        gc_log: Arc<Mutex<Vec<i64>>>,
+        drop_log: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl Drop for FinalizedResource {
+        fn drop(&mut self) {
+            self.drop_log.lock().unwrap().push(self.id);
+        }
+    }
+
+    impl UserData for FinalizedResource {
+        fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+            methods.add_method("id", |_, this, ()| Ok(this.id));
+            methods.add_meta_method_mut(MetaMethod::Gc, |lua, this, ()| {
+                this.gc_log.lock().unwrap().push(this.id);
+                // Reentrantly mutate Lua globals from inside `__gc`!
+                let table: Table = lua.globals().get("gc_from_lua")?;
+                table.push(this.id)?;
+                Ok(())
+            });
+        }
+    }
+
+    let gc_log = Arc::new(Mutex::new(Vec::new()));
+    let drop_log = Arc::new(Mutex::new(Vec::new()));
+
+    let lua = Lua::new();
+    lua.globals().set("gc_from_lua", lua.create_table()?)?;
+
+    {
+        let r1 = lua.create_userdata(FinalizedResource {
+            id: 1,
+            gc_log: Arc::clone(&gc_log),
+            drop_log: Arc::clone(&drop_log),
+        })?;
+        let r2 = lua.create_userdata(FinalizedResource {
+            id: 2,
+            gc_log: Arc::clone(&gc_log),
+            drop_log: Arc::clone(&drop_log),
+        })?;
+        let r3 = lua.create_userdata(FinalizedResource {
+            id: 3,
+            gc_log: Arc::clone(&gc_log),
+            drop_log: Arc::clone(&drop_log),
+        })?;
+        lua.globals().set("r1", r1)?;
+        lua.globals().set("r2", r2)?;
+        lua.globals().set("r3", r3)?;
+    }
+
+    // Clear globals and run one GC cycle from Lua: `__gc` fires in strict LIFO [3, 2, 1].
+    lua.load("r1, r2, r3 = nil; collectgarbage()").exec()?;
+    assert_eq!(*gc_log.lock().unwrap(), vec![3, 2, 1]);
+    let from_lua: Vec<i64> = lua.load("return gc_from_lua").eval()?;
+    assert_eq!(from_lua, vec![3, 2, 1]);
+
+    // Second GC cycle purely inside Lua collects the finalized userdata and runs Rust `Drop` (without re-running `__gc`).
+    lua.load("collectgarbage()").exec()?;
+    assert_eq!(*gc_log.lock().unwrap(), vec![3, 2, 1]);
+    let mut dropped = drop_log.lock().unwrap().clone();
+    dropped.sort();
+    assert_eq!(dropped, vec![1, 2, 3]);
+
+    // Resurrection inside MetaMethod::Gc keeps object alive and prevents second `__gc`.
+    struct Resurrector {
+        gc_count: Arc<AtomicUsize>,
+    }
+    impl UserData for Resurrector {
+        fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+            methods.add_meta_function(MetaMethod::Gc, |lua, ud: AnyUserData| {
+                let count = Arc::clone(&ud.borrow::<Resurrector>()?.gc_count);
+                count.fetch_add(1, Ordering::SeqCst);
+                lua.globals().set("saved_resurrector", ud)?;
+                Ok(())
+            });
+        }
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    {
+        let r = lua.create_userdata(Resurrector {
+            gc_count: Arc::clone(&count),
+        })?;
+        lua.globals().set("temp_res", r)?;
+    }
+    lua.load("temp_res = nil; collectgarbage()").exec()?;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let alive: bool = lua.load("return saved_resurrector ~= nil").eval()?;
+    assert!(alive);
+    lua.load("saved_resurrector = nil; collectgarbage(); collectgarbage()")
+        .exec()?;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn userdata_meta_method_gc_send_across_threads_and_seed_determinism() -> Result<()> {
+    struct StepItem {
+        id: i64,
+        log: Arc<Mutex<Vec<i64>>>,
+    }
+    impl UserData for StepItem {
+        fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+            methods.add_meta_method(MetaMethod::Gc, |_, this, ()| {
+                this.log.lock().unwrap().push(this.id);
+                Ok(())
+            });
+        }
+    }
+
+    let run_with_keys = |keys: Keys| -> Result<Vec<i64>> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lua = Lua::new_with_limits_and_keys(
+            Limits::DEFAULT
+                .with_fuel_per_call(2_000_000)
+                .with_fuel_per_tick(4_000_000),
+            keys,
+        )?;
+        let log_for_ctor = Arc::clone(&log);
+        let ctor = lua.create_function(move |lua, id: i64| {
+            lua.create_userdata(StepItem {
+                id,
+                log: Arc::clone(&log_for_ctor),
+            })
+        })?;
+        lua.globals().set("make_item", ctor)?;
+
+        // Move the Lua handle across OS threads between creation and collection!
+        let lua = std::thread::spawn(move || -> Result<Lua> {
+            lua.load(
+                r#"
+                local keep = {}
+                for i = 1, 40 do
+                    local u = make_item(i)
+                    if i % 2 == 0 then keep[#keep + 1] = u end
+                end
+                collectgarbage()
+                keep = nil
+                "#,
+            )
+            .exec()?;
+            Ok(lua)
+        })
+        .join()
+        .expect("worker thread 1 panicked")?;
+
+        std::thread::spawn(move || -> Result<()> {
+            lua.gc_collect()?;
+            lua.gc_collect()?;
+            Ok(())
+        })
+        .join()
+        .expect("worker thread 2 panicked")?;
+
+        let recorded = log.lock().unwrap().clone();
+        Ok(recorded)
+    };
+
+    let out_a = run_with_keys(Keys {
+        hash: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+        random: 7,
+    })?;
+    let out_b = run_with_keys(Keys {
+        hash: [0xdead_beef_cafe_babe, 0x0123_4567_89ab_cdef],
+        random: 7,
+    })?;
+
+    // Odd ids 39, 37, ..., 1 finalized in first collect; even ids 40, 38, ..., 2 in second collect.
+    let mut expected: Vec<i64> = (1..=40).rev().filter(|x| x % 2 == 1).collect();
+    expected.extend((1..=40).rev().filter(|x| x % 2 == 0));
+    assert_eq!(out_a, expected);
+    assert_eq!(out_a, out_b);
+    Ok(())
+}

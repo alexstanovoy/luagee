@@ -64,10 +64,12 @@ pub enum MetaMethod {
     Call,
     /// `__tostring` (`tostring(a)`)
     ToString,
+    /// `__gc` (userdata garbage-collection finalizer)
+    Gc,
 }
 
 impl MetaMethod {
-    /// Returns the Lua metamethod field name (e.g. `"__add"`, `"__tostring"`).
+    /// Returns the Lua metamethod field name (e.g. `"__add"`, `"__tostring"`, `"__gc"`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -87,6 +89,7 @@ impl MetaMethod {
             MetaMethod::NewIndex => "__newindex",
             MetaMethod::Call => "__call",
             MetaMethod::ToString => "__tostring",
+            MetaMethod::Gc => "__gc",
         }
     }
 }
