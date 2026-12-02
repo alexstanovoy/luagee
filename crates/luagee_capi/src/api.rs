@@ -44,7 +44,7 @@ pub unsafe extern "C-unwind" fn lua_newthread(L: *mut lua_State) -> *mut lua_Sta
         return core::ptr::null_mut();
     };
     let tid = thread_id_of(st, shared);
-    shared.prune_dead_threads();
+    shared.prune_dead_threads(tid);
     let new_tid = match shared.with_vm_alloc(Vm::new_empty_thread) {
         Ok(id) => id,
         Err(err) => raise_vm_error(L, err),
@@ -860,10 +860,13 @@ pub unsafe extern "C-unwind" fn lua_getfield(L: *mut lua_State, idx: c_int, k: *
                 let key = vm.new_string(key_bytes)?;
                 vm.raw_get(tbl, key)
             }),
-        _ => shared.with_vm_call(|vm| {
-            let key = vm.new_string(key_bytes)?;
-            vm.get_table(obj, key)
-        }),
+        _ => {
+            let key_owned = key_bytes.to_vec();
+            shared.with_vm_call(|vm| {
+                let key = vm.new_string(&key_owned)?;
+                vm.get_table(obj, key)
+            })
+        }
     };
     let val = match val {
         Ok(v) => v,
@@ -1055,10 +1058,13 @@ pub unsafe extern "C-unwind" fn lua_setfield(L: *mut lua_State, idx: c_int, k: *
         Value::Table(tbl) if shared.with_vm_ref(|vm| vm.get_metatable(obj).is_none()) => {
             shared.with_vm_alloc(|vm| vm.raw_set_field(tbl, key_bytes, val))
         }
-        _ => shared.with_vm_call(|vm| {
-            let key = vm.new_string(key_bytes)?;
-            vm.set_table(obj, key, val)
-        }),
+        _ => {
+            let key_owned = key_bytes.to_vec();
+            shared.with_vm_call(|vm| {
+                let key = vm.new_string(&key_owned)?;
+                vm.set_table(obj, key, val)
+            })
+        }
     };
     let _ = shared.pop_value(tid);
     if let Err(err) = res {
@@ -1322,7 +1328,6 @@ pub unsafe extern "C" fn lua_cpcall(
         stack.slots.push(StackSlot {
             value: ud_val,
             root: ud_root,
-            cstr: None,
         });
         base
     };
@@ -1600,11 +1605,7 @@ fn try_push_adjusted_results(
                 });
             }
         };
-        slots.push(StackSlot {
-            value: v,
-            root,
-            cstr: None,
-        });
+        slots.push(StackSlot { value: v, root });
     }
     if let Err(err) = shared.check_capi_memory(want_bytes) {
         shared.unroot_slots(slots);
@@ -1676,6 +1677,23 @@ pub unsafe extern "C" fn lua_resume(L: *mut lua_State, narg: c_int) -> c_int {
         return LUA_ERRRUN;
     };
     let tid = thread_id_of(st, shared);
+    struct ResumeGuard<'a> {
+        shared: &'a crate::state::SharedState,
+        tid: luagee::ThreadId,
+    }
+    impl Drop for ResumeGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(stack) = self.shared.stacks.borrow_mut().get_mut(&self.tid) {
+                stack.active_resumes = stack.active_resumes.saturating_sub(1);
+            }
+        }
+    }
+    {
+        let mut stacks = shared.stacks.borrow_mut();
+        let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
+        stack.active_resumes = stack.active_resumes.saturating_add(1);
+    }
+    let _resume_guard = ResumeGuard { shared, tid };
     let status = shared.with_vm_ref(|vm| vm.thread_status(tid));
     let n = narg.max(0) as usize;
 
@@ -1794,10 +1812,12 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
             if let Err(err) = shared.with_vm_host(Vm::gc_collect_without_finalizers) {
                 raise_vm_error(L, err);
             }
+            shared.prune_str_cstrs();
             if shared.with_vm_ref(Vm::has_pending_finalizers) {
                 if let Err(err) = shared.with_vm_call(Vm::run_pending_finalizers) {
                     raise_vm_error(L, err);
                 }
+                shared.prune_str_cstrs();
             }
             0
         }

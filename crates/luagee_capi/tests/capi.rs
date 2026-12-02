@@ -2214,3 +2214,116 @@ fn bounded_stack_memory_native_depth_and_yield_in_cpcall() {
         );
     }
 }
+
+#[test]
+fn tolstring_lifetime_findtable_copy_and_safe_thread_pruning() {
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        // 1. `lua_tolstring` pointer stays valid after `lua_pop` while string remains anchored in Lua.
+        assert_eq!(
+            dostring(L, c"cfg = { name = string.rep('x', 40) .. 'END' }"),
+            LUA_OK
+        );
+        lua_getfield(L, LUA_GLOBALSINDEX, c"cfg".as_ptr());
+        lua_getfield(L, -1, c"name".as_ptr());
+        let mut len: usize = 0;
+        let ptr_s = lua_tolstring(L, -1, &mut len);
+        assert_eq!(len, 43);
+        lua_settop(L, -3); // pop both `name` and `cfg`
+        assert_eq!(cstr(ptr_s), format!("{}END", "x".repeat(40)));
+
+        // 2. `luaL_checklstring` argument pointer survives `lua_settop(L, 0)` inside C callback.
+        unsafe extern "C-unwind" fn checkstring_then_settop(L: *mut lua_State) -> c_int {
+            unsafe {
+                let mut n: usize = 0;
+                let s = luaL_checklstring(L, 1, &mut n);
+                lua_settop(L, 0);
+                let slice = core::slice::from_raw_parts(s.cast::<u8>(), n);
+                assert_eq!(slice.len(), 64);
+                assert!(slice.iter().all(|&b| b == b'y'));
+                lua_pushinteger(L, n as lua_Integer);
+                1
+            }
+        }
+        lua_pushcclosure(L, Some(checkstring_then_settop), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"check_settop".as_ptr());
+        assert_eq!(
+            dostring(L, c"local s = string.rep('y', 64); assert(check_settop(s) == 64)"),
+            LUA_OK
+        );
+
+        // 3. `lua_tolstring` pointer survives `lua_remove` below, `lua_insert`, and stack growth.
+        lua_pushstring(L, c"below".as_ptr());
+        lua_pushstring(L, c"keepme-0123456789".as_ptr());
+        let s_keep = lua_tolstring(L, -1, ptr::null_mut());
+        lua_remove(L, 1);
+        lua_insert(L, 1);
+        lua_settop(L, 1000);
+        lua_settop(L, 1);
+        assert_eq!(cstr(s_keep), "keepme-0123456789");
+        lua_settop(L, 0);
+
+        // 4. `luaL_findtable` with `fname` pointing to `lua_tostring(L, -1)` does not alias across mutations.
+        lua_pushstring(L, c"nested.alpha.beta".as_ptr());
+        let fname = lua_tolstring(L, -1, ptr::null_mut());
+        let conflict = luaL_findtable(L, LUA_GLOBALSINDEX, fname, 0);
+        assert!(conflict.is_null());
+        assert_eq!(lua_type(L, -1), LUA_TTABLE);
+        lua_pushinteger(L, 123);
+        lua_setfield(L, -2, c"ok".as_ptr());
+        lua_settop(L, 0);
+        assert_eq!(dostring(L, c"assert(nested.alpha.beta.ok == 123)"), LUA_OK);
+
+        // Also test conflict path returns exact pointer inside caller's `fname`.
+        assert_eq!(dostring(L, c"nested.alpha.blocker = 99"), LUA_OK);
+        let conflict_path = c"nested.alpha.blocker.leaf";
+        let conflict_ptr = luaL_findtable(L, LUA_GLOBALSINDEX, conflict_path.as_ptr(), 0);
+        assert!(!conflict_ptr.is_null());
+        assert_eq!(cstr(conflict_ptr), "blocker.leaf");
+
+        // 5. `str_cstrs` prunes collected strings on GC instead of leaking unbounded memory.
+        {
+            let mut lim: luagee_Limits = core::mem::zeroed();
+            luagee_default_limits(&mut lim);
+            lim.memory = 512 * 1024;
+            let l_mem = luagee_newstate_with_limits(&lim, ptr::null());
+            assert!(!l_mem.is_null());
+            let _g = StateGuard(l_mem);
+            for i in 0..400 {
+                let s = format!("ephemeral-{i:04}-{}", "z".repeat(4000));
+                lua_pushlstring(l_mem, s.as_ptr().cast::<c_char>(), s.len());
+                let p = lua_tolstring(l_mem, -1, ptr::null_mut());
+                assert!(!p.is_null());
+                lua_settop(l_mem, 0);
+            }
+            lua_gc(l_mem, LUA_GCCOLLECT, 0);
+        }
+
+        // 6. `prune_dead_threads` never frees the active/resumed coroutine even if unreferenced on main stack.
+        unsafe extern "C-unwind" fn co_prune_stress(co: *mut lua_State) -> c_int {
+            unsafe {
+                for _ in 0..300 {
+                    let _ = lua_newthread(co);
+                    lua_settop(co, -2);
+                }
+                lua_gc(co, LUA_GCCOLLECT, 0);
+                for _ in 0..300 {
+                    let _ = lua_newthread(co);
+                    lua_settop(co, -2);
+                }
+                lua_pushstring(co, c"co_ok".as_ptr());
+                1
+            }
+        }
+        let co = lua_newthread(L);
+        assert!(!co.is_null());
+        lua_settop(L, -2); // unreference coroutine from main stack
+        lua_pushcclosure(co, Some(co_prune_stress), 0);
+        assert_eq!(lua_resume(co, 0), LUA_OK);
+        assert_eq!(cstr(lua_tolstring(co, -1, ptr::null_mut())), "co_ok");
+    }
+}

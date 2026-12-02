@@ -1,13 +1,16 @@
 //! Core `lua_State` representation, virtual C-stack, GC rooting, userdata, and reentrant borrowing discipline.
 
+use core::borrow::Borrow;
 use core::cell::{Cell, RefCell};
+use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::panic::AssertUnwindSafe;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Once};
 
 use luagee::{
-    Args, Error, FuncId, Keys, Limit, Limits, Lua, LuaError, MathMode, TableId, ThreadId, Value, Vm,
+    Args, Error, FuncId, Keys, Limit, Limits, Lua, LuaError, MathMode, StrId, TableId, ThreadId,
+    Value, Vm,
 };
 
 use crate::types::{
@@ -119,6 +122,120 @@ impl Drop for FullUserdata {
     }
 }
 
+/// Heap-allocated NUL-terminated C string stored via raw pointer (`Box::into_raw`) so moving the handle
+/// into a `BTreeMap`/`BTreeSet` never retags or invalidates previously exported `*const c_char` pointers
+/// under Rust's aliasing rules (Stacked Borrows / Tree Borrows).
+pub(crate) struct OwnedCStr {
+    ptr: *mut u8,
+    /// Total allocation length including the trailing NUL byte (`>= 1`).
+    len: usize,
+}
+
+impl OwnedCStr {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        let boxed = buf.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
+        Self { ptr, len }
+    }
+
+    #[inline]
+    pub(crate) fn as_c_ptr(&self) -> *const c_char {
+        self.ptr.cast::<c_char>()
+    }
+
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len - 1
+    }
+
+    #[inline]
+    pub(crate) fn alloc_bytes(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.len` immutable initialized bytes until `Drop`.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len - 1) }
+    }
+}
+
+impl Drop for OwnedCStr {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was created via `Box::into_raw` for a slice of exactly `self.len` bytes
+            // and is uniquely owned here until `Drop`.
+            unsafe {
+                let slice_ptr = core::ptr::slice_from_raw_parts_mut(self.ptr, self.len);
+                drop(Box::from_raw(slice_ptr));
+            }
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
+impl Borrow<[u8]> for OwnedCStr {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for OwnedCStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for OwnedCStr {}
+
+impl PartialOrd for OwnedCStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OwnedCStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+/// Heap-allocated coroutine `lua_State` owned via raw pointer (`Box::into_raw`) so storing or looking up
+/// coroutine handles never retags or invalidates previously handed-out `*mut lua_State` pointers.
+pub(crate) struct OwnedStatePtr(*mut lua_State);
+
+impl OwnedStatePtr {
+    #[inline]
+    fn new(state: lua_State) -> Self {
+        Self(Box::into_raw(Box::new(state)))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut lua_State {
+        self.0
+    }
+}
+
+impl Drop for OwnedStatePtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created via `Box::into_raw(Box::new(lua_State))` and uniquely owned here.
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
 /// Light userdata payload storing a raw pointer address (interned per-state by pointer value for Lua 5.1 equality).
 pub(crate) struct LightUserdata(pub(crate) usize);
 
@@ -127,17 +244,11 @@ pub(crate) struct StackSlot {
     pub(crate) value: Value,
     /// O(1) GC root handle in `Vm::root_slots` (only allocated for GC heap objects).
     pub(crate) root: Option<u32>,
-    /// Cached NUL-terminated bytes for `lua_tolstring`, valid until this slot is popped or overwritten.
-    pub(crate) cstr: Option<Box<[u8]>>,
 }
 
 impl StackSlot {
     pub(crate) fn primitive(value: Value) -> Self {
-        Self {
-            value,
-            root: None,
-            cstr: None,
-        }
+        Self { value, root: None }
     }
 }
 
@@ -154,8 +265,8 @@ pub(crate) struct CFrame {
     pub(crate) yielded: bool,
     pub(crate) yield_nresults: usize,
     /// Deduplicated NUL-terminated temporary C strings returned from `lua_getupvalue` / `lua_setupvalue` /
-    /// pseudo-indices, kept alive for the duration of this C frame.
-    pub(crate) temp_cstrs: BTreeSet<Box<[u8]>>,
+    /// coerced numeric pseudo-indices, kept alive for the duration of this C frame.
+    pub(crate) temp_cstrs: BTreeSet<OwnedCStr>,
     /// Total allocated bytes currently held in `temp_cstrs` (subtracted from `SharedState::cstr_bytes` on pop).
     pub(crate) temp_cstrs_bytes: usize,
 }
@@ -180,6 +291,8 @@ pub(crate) struct ThreadCStack {
     pub(crate) frames: Vec<CFrame>,
     /// Number of active `lua_load` `lua_Reader` invocations on this thread (forbids `lua_yield`).
     pub(crate) reader_depth: u32,
+    /// Number of active `lua_resume` calls targeting this thread (forbids pruning its `lua_State`).
+    pub(crate) active_resumes: u32,
     /// Last status code for `lua_status` (`LUA_OK`, `LUA_YIELD`, `LUA_ERRRUN`, `LUA_ERRMEM`).
     pub(crate) status: c_int,
 }
@@ -190,6 +303,7 @@ impl ThreadCStack {
             slots: Vec::new(),
             frames: vec![CFrame::new(0, None, false)],
             reader_depth: 0,
+            active_resumes: 0,
             status: LUA_OK,
         }
     }
@@ -256,19 +370,26 @@ pub(crate) struct SharedState {
     pub(crate) alloc_ud: Cell<*mut c_void>,
     /// Per-thread virtual C stacks (`main_thread` and all coroutine `ThreadId`s).
     pub(crate) stacks: RefCell<BTreeMap<ThreadId, ThreadCStack>>,
-    /// Companion `lua_State` wrappers for coroutines (`Box<lua_State>` gives each a stable address).
-    pub(crate) thread_states: RefCell<BTreeMap<ThreadId, Box<lua_State>>>,
+    /// Companion `lua_State` wrappers for coroutines (`OwnedStatePtr` gives each a stable raw address).
+    pub(crate) thread_states: RefCell<BTreeMap<ThreadId, OwnedStatePtr>>,
     /// Weak-via-generation-check intern map for light userdata pointer equality (`addr -> Value::Userdata`).
     pub(crate) light_ud: RefCell<BTreeMap<usize, Value>>,
     light_ud_prune_at: Cell<usize>,
     /// Map of C closures created via `lua_pushcclosure` (`FuncId -> lua_CFunction`), lazily pruned on GC.
     pub(crate) c_funcs: RefCell<BTreeMap<FuncId, lua_CFunction>>,
     c_funcs_prune_at: Cell<usize>,
+    /// Weak-via-generation-check NUL-terminated C-string cache for live Lua `StrId`s (`lua_tolstring`).
+    /// Pointers remain valid for as long as the Lua string stays alive in the VM (even after stack pops),
+    /// and dead entries are lazily pruned once GC sweeps the string.
+    pub(crate) str_cstrs: RefCell<BTreeMap<StrId, OwnedCStr>>,
+    str_cstrs_prune_at: Cell<usize>,
+    str_cstrs_bytes: Cell<usize>,
+    str_cstrs_bytes_prune_at: Cell<usize>,
     /// State-scoped deduplicated NUL-terminated debug strings (e.g. `lua_getinfo` `ar->source`).
-    pub(crate) debug_cstrs: RefCell<BTreeSet<Box<[u8]>>>,
+    pub(crate) debug_cstrs: RefCell<BTreeSet<OwnedCStr>>,
     /// Total live `StackSlot` count across all threads (enforced against `Limits::memory`).
     pub(crate) cstack_slots: Cell<usize>,
-    /// Total host bytes cached in C-string buffers (`temp_cstrs`, `debug_cstrs`; enforced against `Limits::memory`).
+    /// Total host bytes cached in C-string buffers (`str_cstrs`, `temp_cstrs`, `debug_cstrs`; enforced against `Limits::memory`).
     pub(crate) cstr_bytes: Cell<usize>,
 }
 
@@ -446,6 +567,10 @@ pub(crate) fn create_state(
         light_ud_prune_at: Cell::new(256),
         c_funcs: RefCell::new(BTreeMap::new()),
         c_funcs_prune_at: Cell::new(256),
+        str_cstrs: RefCell::new(BTreeMap::new()),
+        str_cstrs_prune_at: Cell::new(256),
+        str_cstrs_bytes: Cell::new(0),
+        str_cstrs_bytes_prune_at: Cell::new(64 * 1024),
         debug_cstrs: RefCell::new(BTreeSet::new()),
         cstack_slots: Cell::new(0),
         cstr_bytes: Cell::new(0),
@@ -560,12 +685,18 @@ impl SharedState {
     }
 
     /// Checks whether `extra_bytes` of C-API host storage fits within `Limits::memory` ceiling,
-    /// running one non-finalizer GC cycle on first failure before returning `Limit::Memory`.
+    /// pruning dead string caches and running one non-finalizer GC cycle on first failure before
+    /// returning `Limit::Memory`.
     pub(crate) fn check_capi_memory(&self, extra_bytes: usize) -> Result<(), LuaError> {
         if extra_bytes == 0 || extra_bytes <= self.capi_memory_headroom() {
             return Ok(());
         }
+        self.prune_str_cstrs();
+        if extra_bytes <= self.capi_memory_headroom() {
+            return Ok(());
+        }
         self.with_vm_host(Vm::gc_collect_without_finalizers)?;
+        self.prune_str_cstrs();
         if extra_bytes <= self.capi_memory_headroom() {
             Ok(())
         } else {
@@ -849,11 +980,7 @@ impl SharedState {
         }
         let mut stacks = self.stacks.borrow_mut();
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
-        stack.slots.push(StackSlot {
-            value,
-            root,
-            cstr: None,
-        });
+        stack.slots.push(StackSlot { value, root });
         drop(stacks);
         self.add_cstack_slots(1);
         Ok(())
@@ -868,14 +995,12 @@ impl SharedState {
             stack.slots.push(StackSlot {
                 value: self.oom_str,
                 root: None,
-                cstr: None,
             });
             drop(stacks);
             self.add_cstack_slots(1);
         } else if let Some(last) = stack.slots.last_mut() {
             let old_root = last.root.take();
             last.value = self.oom_str;
-            last.cstr = None;
             drop(stacks);
             self.unroot_slot(old_root);
         }
@@ -1015,16 +1140,16 @@ impl SharedState {
             return self.main_state.get();
         }
         let mut map = self.thread_states.borrow_mut();
-        if let Some(boxed) = map.get_mut(&tid) {
-            return core::ptr::from_mut(boxed.as_mut());
+        if let Some(owned) = map.get(&tid) {
+            return owned.as_ptr();
         }
-        let mut boxed = Box::new(lua_State {
+        let owned = OwnedStatePtr::new(lua_State {
             shared: core::ptr::from_ref(self),
             thread: Some(tid),
             is_main: false,
         });
-        let ptr = core::ptr::from_mut(boxed.as_mut());
-        map.insert(tid, boxed);
+        let ptr = owned.as_ptr();
+        map.insert(tid, owned);
         drop(map);
         self.stacks
             .borrow_mut()
@@ -1057,6 +1182,9 @@ impl SharedState {
     }
 
     fn prune_light_userdata(&self) {
+        if self.with_vm_ref(Vm::is_retired) {
+            return;
+        }
         let mut map = self.light_ud.borrow_mut();
         self.with_vm_ref(|vm| {
             map.retain(|&addr, &mut v| {
@@ -1075,7 +1203,7 @@ impl SharedState {
             map.insert(fid, func);
             map.len() >= self.c_funcs_prune_at.get()
         };
-        if need_prune {
+        if need_prune && !self.with_vm_ref(Vm::is_retired) {
             let mut map = self.c_funcs.borrow_mut();
             self.with_vm_ref(|vm| {
                 map.retain(|&id, _| vm.is_function_live(id));
@@ -1085,17 +1213,63 @@ impl SharedState {
         }
     }
 
-    /// Lazily prunes coroutine wrappers whose `ThreadId`s have been garbage-collected and whose C stacks are empty.
-    pub(crate) fn prune_dead_threads(&self) {
+    /// Prunes `str_cstrs` entries whose `StrId` has been collected by GC (never freeing live strings).
+    pub(crate) fn prune_str_cstrs(&self) {
+        if self.with_vm_ref(Vm::is_retired) {
+            return;
+        }
+        let mut map = self.str_cstrs.borrow_mut();
+        let mut freed = 0usize;
+        self.with_vm_ref(|vm| {
+            map.retain(|&sid, entry| {
+                if vm.bytes(Value::String(sid)).is_some() {
+                    true
+                } else {
+                    freed = freed.saturating_add(entry.alloc_bytes());
+                    false
+                }
+            });
+        });
+        let cur_len = map.len();
+        drop(map);
+        self.sub_cstr_bytes(freed);
+        let new_bytes = self.str_cstrs_bytes.get().saturating_sub(freed);
+        self.str_cstrs_bytes.set(new_bytes);
+        self.str_cstrs_prune_at
+            .set(cur_len.saturating_mul(2).max(256));
+        self.str_cstrs_bytes_prune_at
+            .set(new_bytes.saturating_mul(2).max(64 * 1024));
+    }
+
+    /// Lazily prunes coroutine wrappers whose `ThreadId`s have been garbage-collected and that have no
+    /// active C call frames or in-progress `lua_resume`. Never prunes when the VM is retired or for the
+    /// currently executing / caller thread.
+    pub(crate) fn prune_dead_threads(&self, exclude_tid: ThreadId) {
+        if self.with_vm_ref(Vm::is_retired) {
+            return;
+        }
+        let current_tid = self.with_vm_ref(Vm::current_thread);
         let dead: Vec<ThreadId> = {
             let map = self.thread_states.borrow();
             if map.len() < 64 {
                 return;
             }
+            let stacks = self.stacks.borrow();
             self.with_vm_ref(|vm| {
                 map.keys()
                     .copied()
-                    .filter(|&tid| !vm.is_thread_live(tid))
+                    .filter(|&tid| {
+                        if tid == self.main_thread || tid == exclude_tid || tid == current_tid {
+                            return false;
+                        }
+                        if vm.is_thread_live(tid) {
+                            return false;
+                        }
+                        match stacks.get(&tid) {
+                            Some(st) => st.frames.len() <= 1 && st.active_resumes == 0,
+                            None => true,
+                        }
+                    })
                     .collect()
             })
         };
@@ -1146,7 +1320,8 @@ impl SharedState {
     }
 
     /// Converts slot at `idx` to a NUL-terminated C string (converting numbers to strings in-place per Lua 5.1!).
-    /// Returns `(ptr, byte_len)` where `ptr` stays valid as long as the slot stays on the stack (or frame for pseudo-indices).
+    /// Returns `(ptr, byte_len)` where `ptr` stays valid as long as the Lua string remains alive in the VM
+    /// (even across stack pops/removes/reorders, matching Lua 5.1's `TString` GC lifetime).
     pub(crate) fn tolstring(
         &self,
         tid: ThreadId,
@@ -1160,109 +1335,110 @@ impl SharedState {
             stacks.get(&tid).and_then(|s| s.resolve_slot(idx))
         };
 
-        // Fast path: already a cached string in a real stack slot.
-        if let Some(pos) = slot_pos {
-            let stacks = self.stacks.borrow();
-            if let Some(st) = stacks.get(&tid) {
-                if matches!(st.slots[pos].value, Value::String(_)) {
-                    if let Some(ref buf) = st.slots[pos].cstr {
-                        return Ok(Some((buf.as_ptr().cast::<c_char>(), buf.len() - 1)));
-                    }
-                }
+        // Fast path: already a live `Value::String(sid)` cached in `str_cstrs`.
+        if let Value::String(sid) = val {
+            if let Some(entry) = self.str_cstrs.borrow().get(&sid) {
+                return Ok(Some((entry.as_c_ptr(), entry.byte_len())));
             }
         }
 
-        // Obtain bytes (coercing number -> Lua string if needed).
-        let (final_val, raw_bytes): (Value, Vec<u8>) = match val {
-            Value::String(_) => {
+        // Obtain string `StrId` and bytes (coercing number -> Lua string in-place for stack slots).
+        let (sid, raw_bytes): (Option<StrId>, Vec<u8>) = match val {
+            Value::String(sid) => {
                 let Some(bytes) = self.with_vm_ref(|vm| vm.bytes(val).map(<[u8]>::to_vec)) else {
                     return Ok(None);
                 };
-                (val, bytes)
+                (Some(sid), bytes)
             }
             Value::Number(n) => {
                 let formatted = luagee::number::format(n);
                 let bytes = formatted.into_bytes();
-                let new_str = self.with_vm_host(|vm| vm.new_string(&bytes))?;
-                (new_str, bytes)
+                if let Some(pos) = slot_pos {
+                    let new_str = self.with_vm_host(|vm| vm.new_string(&bytes))?;
+                    let old_root = {
+                        let stacks = self.stacks.borrow();
+                        stacks.get(&tid).and_then(|s| s.slots[pos].root)
+                    };
+                    let new_root = match old_root {
+                        Some(id) => {
+                            self.with_vm_host(|vm| vm.set_root(id, new_str))?;
+                            Some(id)
+                        }
+                        None => self.root_value(new_str)?,
+                    };
+                    {
+                        let mut stacks = self.stacks.borrow_mut();
+                        if let Some(st) = stacks.get_mut(&tid) {
+                            st.slots[pos].value = new_str;
+                            st.slots[pos].root = new_root;
+                        }
+                    }
+                    let Value::String(sid) = new_str else {
+                        return Ok(None);
+                    };
+                    (Some(sid), bytes)
+                } else {
+                    // Pseudo-index holding a number: cache bytes for the duration of the active C frame.
+                    (None, bytes)
+                }
             }
             _ => return Ok(None),
         };
 
-        let len = raw_bytes.len();
-        let mut nul_buf = Vec::with_capacity(len + 1);
-        nul_buf.extend_from_slice(&raw_bytes);
-        nul_buf.push(0);
-        let boxed = nul_buf.into_boxed_slice();
-        let ptr = boxed.as_ptr().cast::<c_char>();
+        let Some(sid) = sid else {
+            let ptr = self.cache_frame_cstr(tid, &raw_bytes);
+            return Ok(Some((ptr, raw_bytes.len())));
+        };
 
-        if let Some(pos) = slot_pos {
-            // If coerced from number -> string, replace value in-place and root the new string.
-            let old_root = {
-                let stacks = self.stacks.borrow();
-                stacks.get(&tid).and_then(|s| s.slots[pos].root)
-            };
-            let new_root = if final_val != val {
-                match old_root {
-                    Some(id) => {
-                        self.with_vm_host(|vm| vm.set_root(id, final_val))?;
-                        Some(id)
-                    }
-                    None => self.root_value(final_val)?,
-                }
-            } else {
-                old_root
-            };
-            let mut stacks = self.stacks.borrow_mut();
-            if let Some(st) = stacks.get_mut(&tid) {
-                st.slots[pos].value = final_val;
-                st.slots[pos].root = new_root;
-                st.slots[pos].cstr = Some(boxed);
-            }
-        } else {
-            // Pseudo-index: store deduplicated cached buffer in the active C frame.
-            let mut stacks = self.stacks.borrow_mut();
-            let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
-            if let Some(frame) = st.frames.last_mut() {
-                if let Some(existing) = frame.temp_cstrs.get(boxed.as_ref()) {
-                    return Ok(Some((existing.as_ptr().cast::<c_char>(), len)));
-                }
-                let added = boxed.len();
-                frame.temp_cstrs.insert(boxed);
-                frame.temp_cstrs_bytes = frame.temp_cstrs_bytes.saturating_add(added);
-                drop(stacks);
-                self.add_cstr_bytes(added);
-            }
+        // Re-check cache after potential number -> string interning (might match an already-cached string!).
+        if let Some(entry) = self.str_cstrs.borrow().get(&sid) {
+            return Ok(Some((entry.as_c_ptr(), entry.byte_len())));
         }
 
+        let alloc_bytes = raw_bytes.len().saturating_add(1);
+        // `sid` is rooted on the stack/upvalue/Lua heap, so GC + pruning dead entries is safe.
+        self.check_capi_memory(alloc_bytes)?;
+
+        let owned = OwnedCStr::from_bytes(&raw_bytes);
+        let ptr = owned.as_c_ptr();
+        let len = owned.byte_len();
+        let need_prune = {
+            let mut map = self.str_cstrs.borrow_mut();
+            map.insert(sid, owned);
+            let new_bytes = self.str_cstrs_bytes.get().saturating_add(alloc_bytes);
+            self.str_cstrs_bytes.set(new_bytes);
+            self.add_cstr_bytes(alloc_bytes);
+            map.len() >= self.str_cstrs_prune_at.get()
+                || new_bytes >= self.str_cstrs_bytes_prune_at.get()
+        };
+        if need_prune {
+            self.prune_str_cstrs();
+        }
         Ok(Some((ptr, len)))
     }
 
     /// Stores a deduplicated NUL-terminated string in the current C frame's temporary cache and returns its pointer.
     pub(crate) fn cache_frame_cstr(&self, tid: ThreadId, bytes: &[u8]) -> *const c_char {
-        let mut buf = Vec::with_capacity(bytes.len() + 1);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        let boxed = buf.into_boxed_slice();
         {
             let stacks = self.stacks.borrow();
             if let Some(existing) = stacks
                 .get(&tid)
                 .and_then(|st| st.frames.last())
-                .and_then(|f| f.temp_cstrs.get(boxed.as_ref()))
+                .and_then(|f| f.temp_cstrs.get(bytes))
             {
-                return existing.as_ptr().cast::<c_char>();
+                return existing.as_c_ptr();
             }
         }
-        let added = boxed.len();
+        let added = bytes.len().saturating_add(1);
         if added > self.capi_memory_headroom() {
             return c"".as_ptr();
         }
-        let ptr = boxed.as_ptr().cast::<c_char>();
+        let owned = OwnedCStr::from_bytes(bytes);
+        let ptr = owned.as_c_ptr();
         let mut stacks = self.stacks.borrow_mut();
         let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         if let Some(frame) = st.frames.last_mut() {
-            frame.temp_cstrs.insert(boxed);
+            frame.temp_cstrs.insert(owned);
             frame.temp_cstrs_bytes = frame.temp_cstrs_bytes.saturating_add(added);
             drop(stacks);
             self.add_cstr_bytes(added);
@@ -1272,22 +1448,19 @@ impl SharedState {
 
     /// Stores a deduplicated NUL-terminated debug string for the lifetime of the state (for `lua_getinfo` `ar->source`).
     pub(crate) fn cache_debug_cstr(&self, bytes: &[u8]) -> *const c_char {
-        let mut buf = Vec::with_capacity(bytes.len() + 1);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        let boxed = buf.into_boxed_slice();
         {
             let set = self.debug_cstrs.borrow();
-            if let Some(existing) = set.get(boxed.as_ref()) {
-                return existing.as_ptr().cast::<c_char>();
+            if let Some(existing) = set.get(bytes) {
+                return existing.as_c_ptr();
             }
         }
-        let added = boxed.len();
+        let added = bytes.len().saturating_add(1);
         if added > self.capi_memory_headroom() {
             return c"".as_ptr();
         }
-        let ptr = boxed.as_ptr().cast::<c_char>();
-        self.debug_cstrs.borrow_mut().insert(boxed);
+        let owned = OwnedCStr::from_bytes(bytes);
+        let ptr = owned.as_c_ptr();
+        self.debug_cstrs.borrow_mut().insert(owned);
         self.add_cstr_bytes(added);
         ptr
     }
@@ -1375,11 +1548,7 @@ impl SharedState {
                 } else {
                     None
                 };
-                arg_slots.push(StackSlot {
-                    value: v,
-                    root,
-                    cstr: None,
-                });
+                arg_slots.push(StackSlot { value: v, root });
             }
 
             let frame_base = {

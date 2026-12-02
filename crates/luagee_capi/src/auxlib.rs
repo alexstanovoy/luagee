@@ -549,31 +549,34 @@ pub unsafe extern "C-unwind" fn luaL_findtable(
     if fname.is_null() {
         return core::ptr::null();
     }
+    // Copy `fname` into an owned buffer BEFORE invoking any Lua API functions so passing a pointer
+    // derived from `lua_tostring(L, ...)` never holds a live borrow across mutating Lua calls.
     // SAFETY: Caller passes valid `L` and NUL-terminated dotted path `fname`.
-    let full_bytes = unsafe { cstr_bytes(fname) }.unwrap_or(b"");
+    let owned = unsafe { cstr_bytes(fname) }.unwrap_or(b"").to_vec();
     unsafe { lua_pushvalue(L, idx) };
 
     let mut pos: usize = 0;
     loop {
-        let rem = &full_bytes[pos..];
+        let rem = &owned[pos..];
         let dot = rem.iter().position(|&b| b == b'.');
         let seg_len = dot.unwrap_or(rem.len());
-        let seg_ptr = unsafe { fname.add(pos) };
+        let seg = &rem[..seg_len];
 
-        // SAFETY: `seg_ptr` points to `seg_len` bytes within `fname`.
+        // SAFETY: `seg` points to owned bytes of length `seg_len`; `fname.add(pos)` points into the
+        // caller's `fname` buffer at the conflicting segment per Lua 5.1's `luaL_findtable` contract.
         unsafe {
-            lua_pushlstring(L, seg_ptr, seg_len);
+            lua_pushlstring(L, seg.as_ptr().cast::<c_char>(), seg_len);
             lua_rawget(L, -2);
             let tp = lua_type(L, -1);
             if tp == LUA_TNIL {
                 lua_pop(L, 1);
                 lua_createtable(L, 0, if dot.is_some() { 1 } else { szhint });
-                lua_pushlstring(L, seg_ptr, seg_len);
+                lua_pushlstring(L, seg.as_ptr().cast::<c_char>(), seg_len);
                 lua_pushvalue(L, -2);
                 lua_settable(L, -4);
             } else if tp != LUA_TTABLE {
                 lua_pop(L, 2);
-                return seg_ptr;
+                return fname.add(pos);
             }
             lua_remove(L, -2);
         }
@@ -602,6 +605,11 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
             luagee_laux_error_str(L, c"too many upvalues".as_ptr());
         }
         if !libname.is_null() {
+            // Copy `libname` into a local NUL-terminated buffer before invoking mutating Lua calls
+            // so callers passing `lua_tostring(L, ...)` never alias across stack/GC mutations.
+            let mut owned_name = cstr_bytes(libname).unwrap_or(b"").to_vec();
+            owned_name.push(0);
+            let libname_ptr = owned_name.as_ptr().cast::<c_char>();
             let mut size: c_int = 0;
             if !l.is_null() {
                 let mut p = l;
@@ -611,18 +619,16 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
                 }
             }
             luaL_findtable(L, LUA_REGISTRYINDEX, c"_LOADED".as_ptr(), 1);
-            lua_getfield(L, -1, libname);
+            lua_getfield(L, -1, libname_ptr);
             if lua_type(L, -1) != LUA_TTABLE {
                 lua_pop(L, 1);
-                if !luaL_findtable(L, LUA_GLOBALSINDEX, libname, size).is_null() {
-                    let name = cstr_bytes(libname)
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
+                if !luaL_findtable(L, LUA_GLOBALSINDEX, libname_ptr, size).is_null() {
+                    let name = String::from_utf8_lossy(&owned_name[..owned_name.len() - 1]);
                     let msg = format!("name conflict for module '{name}'\0");
                     luagee_laux_error_str(L, msg.as_ptr().cast::<c_char>());
                 }
                 lua_pushvalue(L, -1);
-                lua_setfield(L, -3, libname);
+                lua_setfield(L, -3, libname_ptr);
             }
             lua_remove(L, -2);
             lua_insert(L, -(nup + 1));
