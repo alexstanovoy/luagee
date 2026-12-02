@@ -492,6 +492,8 @@ static void test_varargs_formatting_abi(void) {
     /* Lua 5.1 %f formatting (42 not 42.000000), %d, %c, %%, %s(NULL), %p */
     assert(strcmp(lua_pushfstring(L, "%f", 42.0), "42") == 0);
     assert(strcmp(lua_pushfstring(L, "%f", 0.1), "0.1") == 0);
+    assert(strcmp(lua_pushfstring(L, "a%cz", 0), "az") == 0);
+    assert(lua_objlen(L, -1) == 2);
     assert(strcmp(lua_pushfstring(L, "%d <%c> 100%% [%s]", -7, 'A', (const char *)NULL),
                   "-7 <A> 100% [(null)]") == 0);
     {

@@ -49,8 +49,12 @@ impl FmtBuilder {
                 self.gc_tried = true;
                 // SAFETY: `L` is the live `lua_State *` passed into `lua_pushvfstring`/`lua_pushfstring`/`luaL_error`.
                 if let Some((_, shared)) = unsafe { state_ref(L) } {
+                    shared.prune_str_cstrs();
                     let _ = shared.with_vm_host(Vm::gc_collect_without_finalizers);
-                    self.base_mem = shared.with_vm_ref(Vm::memory);
+                    shared.prune_str_cstrs();
+                    self.base_mem = shared
+                        .with_vm_ref(Vm::memory)
+                        .saturating_add(shared.capi_memory_used());
                 }
             }
             let recheck = self.base_mem.saturating_add(new_len.saturating_mul(2));
@@ -70,10 +74,11 @@ pub unsafe extern "C" fn luagee_fmt_begin(L: *mut lua_State) -> *mut c_void {
     let Some((_, shared)) = (unsafe { state_ref(L) }) else {
         return core::ptr::null_mut();
     };
-    let (max_len, cap, base_mem) = shared.with_vm_ref(|vm| {
+    let (max_len, cap, vm_mem) = shared.with_vm_ref(|vm| {
         let lim = vm.limits();
         (lim.string_length, lim.memory, vm.memory())
     });
+    let base_mem = vm_mem.saturating_add(shared.capi_memory_used());
     let ceiling = cap.saturating_add(cap / 4);
     let builder = Box::new(FmtBuilder {
         buf: Vec::new(),
@@ -137,7 +142,13 @@ pub unsafe extern "C" fn luagee_fmt_append_char(
     }
     // SAFETY: `ctx` was created by `luagee_fmt_begin`.
     let builder = unsafe { &mut *ctx.cast::<FmtBuilder>() };
-    let byte = [ch as u8];
+    let ch_byte = ch as u8;
+    if ch_byte == 0 {
+        // Matches Lua 5.1's `luaO_pushvfstring` (`char buff[2] = {(char)c, '\0'}; pushstr(L, buff);`)
+        // which calls `luaS_new` (`strlen(buff) == 0`) and appends nothing for a NUL byte.
+        return c_int::from(builder.err.is_some());
+    }
+    let byte = [ch_byte];
     builder.append_slice(L, &byte)
 }
 
