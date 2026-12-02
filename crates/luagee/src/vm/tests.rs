@@ -51,6 +51,234 @@ fn gc_charges_for_the_pending_gsub_lookup_key() {
     .unwrap();
 }
 
+#[test]
+fn sweeping_counts_the_charged_storage_of_running_and_suspended_continuations() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let probe = lua
+        .function(
+            "probe",
+            Arc::new(|vm, args| {
+                let Value::Thread(suspended) = vm.check_any(args, 0)? else {
+                    panic!("expected the suspended coroutine");
+                };
+                let thread = vm.heap.threads.get(suspended.0.to_local());
+                let charged = [vm.stack_charged, thread.charged];
+                let running = vm.current.index() as usize;
+                assert_eq!(suspended.0.to_local().index() as usize, running + 1);
+                vm.gc_complete()?;
+                vm.gc_start()?;
+                vm.gc_advance(usize::MAX)?;
+                for _ in 0..1024 {
+                    if vm.gc_arena == super::SweepArena::Threads {
+                        break;
+                    }
+                    vm.gc_advance(1)?;
+                }
+                assert_eq!(vm.gc_arena, super::SweepArena::Threads);
+                assert_eq!(vm.heap.threads.swept_cursor(), running);
+                for bytes in charged {
+                    let kept = vm.gc_kept;
+                    vm.gc_advance(1)?;
+                    assert_eq!(vm.gc_kept - kept, super::THREAD_BYTES + bytes);
+                }
+
+                // Extra bytes allocated after this thread was swept belong to swept_delta.
+                let before = (vm.memory(), vm.gc_kept, vm.heap.swept_delta);
+                vm.charge_cont_extra(32)?;
+                assert_eq!(vm.memory(), before.0 + 32);
+                assert_eq!(vm.heap.swept_delta, before.2 + 32);
+                vm.refund_cont_extra(32);
+                assert_eq!((vm.memory(), vm.gc_kept, vm.heap.swept_delta), before);
+                vm.gc_complete()?;
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    lua.set_global("probe", probe).unwrap();
+    lua.exec(
+        "=continuation_sweep",
+        br#"
+        local replacement = string.rep("z", 40)
+        local function substitute(replace)
+            return pcall(pcall, pcall, pcall, pcall, pcall, string.gsub, "xy", ".", replace)
+        end
+        local function check(a, b, c, d, e, f, text, count)
+            assert(a and b and c and d and e and f and text == replacement .. replacement and count == 2)
+        end
+        local suspended = coroutine.create(function()
+            return substitute(function(ch)
+                if ch == "y" then coroutine.yield() end
+                return replacement
+            end)
+        end)
+        local later = coroutine.create(function() end)
+        assert(coroutine.resume(suspended))
+        check(substitute(function(ch)
+            if ch == "y" then probe(suspended, later) end
+            return replacement
+        end))
+        local function finish(ok, ...)
+            assert(ok)
+            check(...)
+        end
+        finish(coroutine.resume(suspended))
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn resumed_gsub_buffers_charge_capacity_and_use_exact_room_when_growth_would_not_fit() {
+    use std::sync::Arc;
+
+    // (replacement length, capacity before the append, remaining memory room)
+    let growth = [
+        (16, 0, None),
+        (16, 32, None),
+        (1, 32, Some(32)),
+        (31, 64, None),
+        (16, 64, None),
+        (0, 80, None),
+    ];
+    let fallback = [
+        (32, 0, None),
+        (1, 32, Some(1)),
+        (1, 33, Some(2)),
+        (0, 34, None),
+    ];
+    for steps in [growth.as_slice(), fallback.as_slice()] {
+        let mut lua = fresh_gc_lua();
+        lua.set_limits(lua.limits().with_string_length(80)).unwrap();
+        let gsub = lua.exec("lookup", b"return string.gsub").unwrap()[0];
+        let source = lua.string(&vec![b'a'; steps.len()]).unwrap();
+        let pattern = lua.string(b"()a").unwrap();
+        let replacements: Vec<_> = steps
+            .iter()
+            .map(|&(len, _, _)| lua.string(&vec![b'z'; len]).unwrap())
+            .collect();
+        let expected_len: usize = steps.iter().map(|&(len, _, _)| len).sum();
+        let plan = steps.to_vec();
+        let replace = lua
+            .function(
+                "replace",
+                Arc::new(move |vm, args| {
+                    let Value::Number(position) = vm.check_any(args, 0)? else {
+                        panic!("expected a pattern position");
+                    };
+                    let index = position as usize - 1;
+                    vm.heap.release_transient(vm.heap.transient);
+                    let Some(super::cont::ContKind::StringGsub(state)) =
+                        vm.conts.last().map(|cont| &cont.kind)
+                    else {
+                        panic!("expected a suspended substitution");
+                    };
+                    let (_, capacity, room) = plan[index];
+                    assert_eq!(state.out.capacity(), capacity, "append {position}");
+                    assert_eq!(state.out_charged, capacity, "append {position}");
+                    let produced = vm.results(&[replacements[index]])?;
+                    if let Some(room) = room {
+                        vm.heap
+                            .add_transient(vm.heap.ceiling() - vm.memory() - room)?;
+                    }
+                    Ok(produced)
+                }),
+            )
+            .unwrap();
+        let result = lua.call(gsub, &[source, pattern, replace]).unwrap();
+        assert_eq!(result[1], Value::Number(steps.len() as f64));
+        assert_eq!(
+            lua.string_bytes_arc(result[0]).unwrap().as_ref(),
+            vec![b'z'; expected_len]
+        );
+    }
+}
+
+#[test]
+fn staging_foreach_callbacks_charges_stack_growth_at_its_capacity_boundary() {
+    use std::sync::Arc;
+
+    let mut lua = fresh_gc_lua();
+    let input = lua
+        .exec("staging", b"return table.foreach, {key = 41}")
+        .unwrap();
+    let (foreach, table) = (input[0], input[1]);
+    let visitor = lua
+        .function(
+            "visitor",
+            Arc::new(|vm, args| {
+                assert_eq!(vm.check_any(args, 1)?, Value::Number(41.0));
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    let run = lua
+        .function(
+            "run",
+            Arc::new(move |vm, _| {
+                vm.reserve_stack(32)?;
+                let initial = vm.stack.capacity();
+                for (room, capacity) in [(4, initial), (3, 2 * initial)] {
+                    vm.set_stack(initial - room)?;
+                    let before = vm.stack_charged;
+                    let cont_capacity = vm.conts.capacity();
+                    assert!(vm.call(foreach, &[table, visitor])?.is_empty());
+                    assert_eq!(vm.stack.capacity(), capacity);
+                    assert_eq!(
+                        vm.stack_charged - before,
+                        (capacity - initial) * crate::value::SLOT_BYTES
+                            + (vm.conts.capacity() - cont_capacity) * super::CONT_BYTES
+                    );
+                }
+                Ok(0)
+            }),
+        )
+        .unwrap();
+    lua.call(run, &[]).unwrap();
+}
+
+#[test]
+fn comparator_sort_reserves_partition_storage_once_per_capacity_growth() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut lua = fresh_gc_lua();
+    let largest = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&largest);
+    let cmp = lua
+        .function(
+            "compare",
+            Arc::new(move |vm, args| {
+                let Some(super::cont::ContKind::TableSort(sort)) =
+                    vm.conts.last().map(|cont| &cont.kind)
+                else {
+                    panic!("expected a sort continuation");
+                };
+                let capacity = sort.ranges.capacity();
+                assert!(matches!(capacity, 0 | 8 | 16));
+                assert_eq!(sort.ranges_charged, capacity * 16);
+                observed.fetch_max(capacity, Ordering::Relaxed);
+                let left = vm.check_integer(args, 0)?;
+                let right = vm.check_integer(args, 1)?;
+                vm.results(&[Value::Boolean(left < right)])
+            }),
+        )
+        .unwrap();
+    lua.set_global("compare", cmp).unwrap();
+    lua.exec(
+        "sort_partition_storage",
+        br#"
+        local values = {}
+        for i = 1, 2048 do values[i] = 2049 - i end
+        table.sort(values, compare)
+        for i = 1, 2048 do assert(values[i] == i) end
+        "#,
+    )
+    .unwrap();
+    assert_eq!(largest.load(Ordering::Relaxed), 16);
+}
+
 /// A table of `{i}` tables at keys 2..=count in its hash part, rooted by a global; marking started and run until the
 /// table's hash entries are half traced. Returns the interpreter, stopped there.
 fn half_traced(count: usize) -> Lua {
