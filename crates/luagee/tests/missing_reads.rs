@@ -199,7 +199,10 @@ fn coroutine_lookup_fuel_failure_reports_the_pending_missing_read() {
 fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
     for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
         let mut lua = Lua::new(
-            Limits::DEFAULT.with_call_depth(8),
+            Limits::DEFAULT
+                .with_call_depth(8)
+                .with_fuel_per_call(10_000_000)
+                .with_fuel_per_tick(10_000_000),
             Keys {
                 hash: [17, 19],
                 random: 23,
@@ -223,12 +226,14 @@ fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
             br#"
             local function at_limit(read, handler)
                 setmetatable(_G, {__index = handler})
-                local callees = {}
-                for i = 1, 71 do callees[i] = pcall end
-                callees[72] = read
-                local thread = coroutine.create(function()
-                    return pcall(unpack(callees))
-                end)
+                -- Fill the 8 + 64 continuation slots while keeping Lua and protected-call depth shallow.
+                local one, remaining = {true}, 71
+                local function descend()
+                    if remaining == 0 then return read() end
+                    remaining = remaining - 1
+                    return table.foreachi(one, descend)
+                end
+                local thread = coroutine.create(function() return pcall(descend) end)
                 local results = {coroutine.resume(thread)}
                 assert(results[1] and results[#results - 1] == false)
                 assert(results[#results]:find("stack overflow", 1, true))
