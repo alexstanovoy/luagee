@@ -13,6 +13,7 @@ use luagee::Keys;
 use luagee::Limits;
 use luagee::Loader;
 use luagee::PrintSink;
+use luagee::Vm;
 
 use crate::AnyUserData;
 use crate::AppDataRef;
@@ -32,6 +33,7 @@ use crate::Thread;
 use crate::UserData;
 use crate::Value;
 use crate::data::DataSlot;
+use crate::error::with_callback_errors;
 use crate::state::DEFAULT_KEYS;
 use crate::state::LuaInner;
 use crate::userdata::UserDataRegistry;
@@ -315,7 +317,7 @@ impl Lua {
         let raw = key.handle().value;
         let val = self
             .inner
-            .with_lua(|lua| self.inner.from_luagee_value(lua, raw))?;
+            .with_lua(|lua| self.inner.wrap_vm_value(lua, raw))?;
         R::from_lua(val, self)
     }
 
@@ -341,8 +343,13 @@ impl Lua {
     /// Drains dropped handle pins and runs a full garbage collection cycle.
     pub fn gc_collect(&self) -> Result<()> {
         self.inner.with_lua(|lua| {
-            self.inner.drain_free(lua);
-            lua.collect()?;
+            if lua.in_callback() {
+                return with_callback_errors(lua, Vm::gc_collect);
+            }
+            lua.with_host_op(Vm::gc_collect_without_finalizers)?;
+            if lua.vm_ref().has_pending_finalizers() {
+                with_callback_errors(lua, Vm::run_pending_finalizers)?;
+            }
             Ok(())
         })
     }

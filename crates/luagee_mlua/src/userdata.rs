@@ -489,7 +489,7 @@ impl<T: UserData> UserDataRegistry<T> {
                     } else {
                         raw_lua.raw_get_unmetered(methods_id, raw_key)?
                     };
-                    l.inner().from_luagee_value(raw_lua, raw)
+                    l.inner().wrap_vm_value(raw_lua, raw)
                 })?;
                 if !method.is_nil() {
                     let mut mv = MultiValue::with_capacity(1);
@@ -505,7 +505,7 @@ impl<T: UserData> UserDataRegistry<T> {
                 if let Some(fb_raw) = fallback_raw {
                     let fallback = l
                         .inner()
-                        .with_lua(|raw_lua| l.inner().from_luagee_value(raw_lua, fb_raw))?;
+                        .with_lua(|raw_lua| l.inner().wrap_vm_value(raw_lua, fb_raw))?;
                     match fallback {
                         Value::Table(t) => {
                             let v: Value = t.get(key)?;
@@ -565,7 +565,7 @@ impl<T: UserData> UserDataRegistry<T> {
                 if let Some(fb_raw) = fallback_raw {
                     let fallback = l
                         .inner()
-                        .with_lua(|raw_lua| l.inner().from_luagee_value(raw_lua, fb_raw))?;
+                        .with_lua(|raw_lua| l.inner().wrap_vm_value(raw_lua, fb_raw))?;
                     match fallback {
                         Value::Table(t) => {
                             t.set(key, val)?;

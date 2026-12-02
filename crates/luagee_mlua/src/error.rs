@@ -2,14 +2,123 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use luagee::Limit;
 use luagee::LimitsError;
 use luagee::LuaError;
+use luagee::PcallOutcome;
+use luagee::TableId;
+use luagee::Traceback;
+use luagee::Value;
 use luagee::Vm;
 
 /// Result alias using [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The protected call handler preserves ordinary Lua tracebacks while returning the original
+/// thrown value so Rust can recover typed callback errors by their userdata identity.
+pub(crate) struct CallbackErrors {
+    pub(crate) metatable: TableId,
+    handler: Value,
+    trace: Arc<Mutex<Vec<String>>>,
+}
+
+impl CallbackErrors {
+    pub(crate) fn new(lua: &mut luagee::Lua) -> Result<Self> {
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&trace);
+        let (metatable, handler) = lua.with_host_op(|vm| {
+            let table = vm.new_table()?;
+            let display = vm.new_function(
+                "rust_error_tostring",
+                Arc::new(|vm, args| {
+                    let error = vm.arg(args, 0);
+                    let Some(error) = vm.userdata_ref::<Error>(error) else {
+                        return Err(vm.error("Rust error object expected"));
+                    };
+                    let text = error.to_string();
+                    let string = vm.new_string(text.as_bytes())?;
+                    vm.results(&[string])
+                }),
+            )?;
+            vm.raw_set_field(table, b"__tostring", display)?;
+            vm.raw_set_field(table, b"__metatable", Value::Boolean(false))?;
+            vm.alloc_root(Value::Table(table))?;
+            let handler = vm.new_function(
+                "rust_error_trace",
+                Arc::new(move |vm, args| {
+                    let value = vm.arg(args, 0);
+                    if vm.userdata_ref::<Error>(value).is_none() {
+                        let frames = (0..vm.frame_count().min(16))
+                            .filter_map(|level| vm.debug_info_at(level))
+                            .map(|info| format!("{}:{}", info.short_src, info.currentline))
+                            .collect();
+                        *captured.lock().unwrap_or_else(|e| e.into_inner()) = frames;
+                    }
+                    vm.results(&[value])
+                }),
+            )?;
+            vm.alloc_root(handler)?;
+            Ok((table, handler))
+        })?;
+        Ok(Self {
+            metatable,
+            handler,
+            trace,
+        })
+    }
+
+    pub(crate) fn call(
+        &self,
+        lua: &mut luagee::Lua,
+        function: Value,
+        args: &[Value],
+    ) -> Result<Vec<Value>> {
+        let reentrant = lua.in_callback();
+        let result = with_callback_errors(lua, |vm| {
+            match vm.pcall_with_handler(function, args, self.handler)? {
+                PcallOutcome::Ok(values) => {
+                    if reentrant {
+                        // Match Lua::call's cost of moving results back to an active callback.
+                        vm.charge_fuel(1 + values.len() as u64 / 8)?;
+                    }
+                    Ok(values)
+                }
+                PcallOutcome::Err(error) | PcallOutcome::HandlerErr(error) => {
+                    Err(LuaError::runtime(error, Traceback::default(), true))
+                }
+            }
+        });
+        let trace = std::mem::take(&mut *self.trace.lock().unwrap_or_else(|e| e.into_inner()));
+        result.map_err(|error| match error {
+            Error::RuntimeError(message) => Error::runtime_with_traceback(message, trace),
+            other => other,
+        })
+    }
+}
+
+/// Read a typed error before the core converts it to text. The core still validates and
+/// exports the thrown value normally, and any hard limit from that work takes precedence.
+pub(crate) fn with_callback_errors<T>(
+    lua: &mut luagee::Lua,
+    op: impl FnOnce(&mut Vm) -> std::result::Result<T, LuaError>,
+) -> Result<T> {
+    let mut callback_error = None;
+    let (result, _) = lua.with_call_budget(|vm| {
+        op(vm).inspect_err(|error| {
+            if let LuaError::Runtime(thrown) = error {
+                callback_error = vm.userdata_ref::<Error>(thrown.value).cloned();
+            }
+        })
+    });
+    result.map_err(|error| match error {
+        luagee::Error::Runtime { .. } => {
+            callback_error.unwrap_or_else(|| Error::from_luagee(error))
+        }
+        other => Error::from_luagee(other),
+    })
+}
 
 /// Errors produced by `luagee_mlua` operations and Lua execution.
 #[derive(Clone, Debug)]
@@ -140,16 +249,7 @@ impl Error {
         match err {
             luagee::Error::Syntax { message, .. } => Self::syntax(message),
             luagee::Error::Runtime { message, traceback } => {
-                if traceback.is_empty() {
-                    Error::RuntimeError(message)
-                } else {
-                    let mut full = message;
-                    for frame in traceback {
-                        full.push_str("\n\tin ");
-                        full.push_str(&frame);
-                    }
-                    Error::RuntimeError(full)
-                }
+                Self::runtime_with_traceback(message, traceback)
             }
             luagee::Error::Limit(limit) => Error::Limit(limit),
             luagee::Error::InvalidLimits(e) => Error::InvalidLimits(e),
@@ -166,29 +266,93 @@ impl Error {
         }
         match err {
             LuaError::Limit(limit) => Error::Limit(limit),
-            LuaError::Runtime(thrown) => {
-                let msg = match thrown.value {
-                    luagee::Value::String(_) => vm
-                        .bytes(thrown.value)
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_else(|| "(error object is a string value)".to_owned()),
-                    luagee::Value::Number(n) => luagee::number::format(n),
-                    luagee::Value::Nil => "nil".to_owned(),
-                    other => format!("(error object is a {} value)", other.type_name()),
-                };
-                Error::RuntimeError(msg)
-            }
+            LuaError::Runtime(thrown) => Self::from_error_value(vm, thrown.value),
         }
+    }
+
+    pub(crate) fn from_error_value(vm: &Vm, value: Value) -> Self {
+        if let Some(error) = vm.userdata_ref::<Self>(value) {
+            return error.clone();
+        }
+        let message = match value {
+            Value::String(_) => vm
+                .bytes(value)
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_else(|| "(error object is a string value)".to_owned()),
+            Value::Number(number) => luagee::number::format(number),
+            Value::Nil => "nil".to_owned(),
+            other => format!("(error object is a {} value)", other.type_name()),
+        };
+        Error::RuntimeError(message)
+    }
+
+    fn runtime_with_traceback(mut message: String, traceback: Vec<String>) -> Self {
+        for frame in traceback {
+            message.push_str("\n\tin ");
+            message.push_str(&frame);
+        }
+        Error::RuntimeError(message)
     }
 
     /// Converts this error into a `luagee::LuaError` when returning from a host callback.
     ///
     /// Sandbox [`Error::Limit`] errors are propagated as uncatchable [`LuaError::Limit`].
-    pub(crate) fn into_lua_error(self, vm: &mut Vm) -> LuaError {
+    pub(crate) fn into_lua_error(self, vm: &mut Vm, metatable: TableId) -> LuaError {
         if let Some(limit) = self.limit() {
             return LuaError::Limit(limit);
         }
-        vm.error(self.to_string())
+        if let Error::RuntimeError(message) = self {
+            return vm.error(message);
+        }
+        let retained = self.retained_bytes();
+        match vm.userdata(self, Some(metatable), retained) {
+            Ok(value) => LuaError::runtime(value, Traceback::default(), false),
+            Err(error) => error,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let mut retained = 0usize;
+        let mut error = self;
+        loop {
+            let (bytes, cause) = match error {
+                Error::SyntaxError { message, .. }
+                | Error::RuntimeError(message)
+                | Error::MemoryError(message) => (message.capacity(), None),
+                Error::CallbackError { traceback, cause } => (traceback.capacity(), Some(cause)),
+                Error::BadArgument {
+                    to, name, cause, ..
+                } => (
+                    to.as_ref()
+                        .map_or(0, String::capacity)
+                        .saturating_add(name.as_ref().map_or(0, String::capacity)),
+                    Some(cause),
+                ),
+                Error::ExternalError(external) => (std::mem::size_of_val(external.as_ref()), None),
+                Error::FromLuaConversionError {
+                    to: detail,
+                    message,
+                    ..
+                }
+                | Error::ToLuaConversionError {
+                    from: detail,
+                    message,
+                    ..
+                } => (
+                    detail
+                        .capacity()
+                        .saturating_add(message.as_ref().map_or(0, String::capacity)),
+                    None,
+                ),
+                _ => (0, None),
+            };
+            retained = retained.saturating_add(bytes);
+            let Some(cause) = cause else {
+                return retained;
+            };
+            retained = retained.saturating_add(std::mem::size_of::<Error>());
+            error = cause;
+        }
     }
 }
 

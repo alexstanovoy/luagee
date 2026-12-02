@@ -4,8 +4,9 @@
 //! - `#![forbid(unsafe_code)]` and zero external runtime dependencies (only `std` and `luagee`).
 //! - Unconditionally `Send` (and `Sync`) without feature flags: live `Lua` instances and handles
 //!   move freely across threads while preserving bit-identical `luagee` determinism.
-//! - Safe arbitrary reentrancy (`Rust → Lua → Rust callback → Lua ops → Lua`) without
-//!   `BorrowMutError` panics or `Mutex` deadlocks.
+//! - Same-thread reentry through Rust functions and userdata callbacks.
+//! - Value handles keep Lua objects reachable while a `Lua` owner is alive and allow
+//!   the interpreter to drop when all owning clones are gone.
 //! - Full sandbox enforcement: fuel, memory, depth, and source bounds propagate as uncatchable
 //!   [`Error::Limit`].
 //!

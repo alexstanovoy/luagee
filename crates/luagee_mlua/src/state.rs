@@ -24,6 +24,7 @@ use crate::Thread;
 use crate::Value;
 use crate::conversion::exact_integer_number;
 use crate::data::DataSlot;
+use crate::error::CallbackErrors;
 use crate::sync::Condvar;
 use crate::sync::ThreadId;
 use crate::sync::Weak;
@@ -61,6 +62,7 @@ struct VmState {
 /// A checkout grants the current thread exclusive use of the VM until the outermost guard drops.
 /// During a Rust callback, `Vm::with_owned` lends the VM back to its owner for nested checkouts.
 pub(crate) struct LuaInner {
+    weak_self: Weak<Self>,
     vm: Mutex<VmState>,
     available: Condvar,
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -73,6 +75,7 @@ pub(crate) struct LuaInner {
     pub(crate) app_data: Mutex<BTreeMap<TypeId, Arc<DataSlot>>>,
     userdata_metas: Mutex<BTreeMap<TypeId, Option<UserDataMetatable>>>,
     pub(crate) any_userdata_meta: TableId,
+    pub(crate) callback_errors: CallbackErrors,
 }
 
 /// Refcounted pinned handle to a GC-managed object inside `luagee`.
@@ -84,9 +87,9 @@ pub(crate) struct HandleRef {
 }
 
 impl HandleRef {
-    fn new(inner: &Arc<LuaInner>, value: luagee::Value, slot: u32) -> Self {
+    fn new(inner: &LuaInner, value: luagee::Value, slot: u32) -> Self {
         Self {
-            inner: Arc::downgrade(inner),
+            inner: inner.weak_self.clone(),
             value,
             slot: AtomicU32::new(slot),
         }
@@ -102,8 +105,8 @@ impl HandleRef {
         self.inner().map(Lua::from_inner)
     }
 
-    pub(crate) fn belongs_to(&self, inner: &Arc<LuaInner>) -> bool {
-        std::ptr::eq(self.inner.as_ptr(), Arc::as_ptr(inner))
+    pub(crate) fn belongs_to(&self, inner: &LuaInner) -> bool {
+        self.inner.ptr_eq(&inner.weak_self)
     }
 
     pub(crate) fn equals(&self, other: &Self) -> bool {
@@ -132,10 +135,11 @@ impl HandleRef {
 impl Drop for HandleRef {
     fn drop(&mut self) {
         let slot = self.take_slot();
-        if slot != 0 {
-            if let Some(inner) = self.inner.upgrade() {
-                inner.queue_free(slot);
-            }
+        if slot == 0 {
+            return;
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            inner.queue_free(slot);
         }
     }
 }
@@ -241,8 +245,10 @@ impl LuaInner {
         let mt_key = lua.string(b"__metatable")?;
         lua.raw_set_unmetered(any_userdata_meta, mt_key, luagee::Value::Boolean(false))?;
         lua.pin(luagee::Value::Table(any_userdata_meta))?;
+        let callback_errors = CallbackErrors::new(&mut lua)?;
         lua.collect()?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             vm: Mutex::new(VmState {
                 lua: Some(lua),
                 owner: None,
@@ -259,6 +265,7 @@ impl LuaInner {
             app_data: Mutex::new(BTreeMap::new()),
             userdata_metas: Mutex::new(BTreeMap::new()),
             any_userdata_meta,
+            callback_errors,
         }))
     }
 
@@ -339,7 +346,7 @@ impl LuaInner {
     }
 
     pub(crate) fn pin_value(
-        self: &Arc<Self>,
+        &self,
         lua: &mut luagee::Lua,
         value: luagee::Value,
     ) -> Result<Arc<HandleRef>> {
@@ -382,7 +389,7 @@ impl LuaInner {
         }
     }
 
-    pub(crate) fn globals_handle(self: &Arc<Self>) -> Table {
+    pub(crate) fn globals_handle(&self) -> Table {
         let handle = Arc::new(HandleRef::new(
             self,
             luagee::Value::Table(self.globals_table),
@@ -391,11 +398,7 @@ impl LuaInner {
         Table::from_handle(handle)
     }
 
-    pub(crate) fn table_handle(
-        self: &Arc<Self>,
-        lua: &mut luagee::Lua,
-        id: TableId,
-    ) -> Result<Table> {
+    pub(crate) fn table_handle(&self, lua: &mut luagee::Lua, id: TableId) -> Result<Table> {
         if id == self.globals_table {
             return Ok(self.globals_handle());
         }
@@ -403,8 +406,8 @@ impl LuaInner {
             .map(Table::from_handle)
     }
 
-    pub(crate) fn from_luagee_value(
-        self: &Arc<Self>,
+    pub(crate) fn wrap_vm_value(
+        &self,
         lua: &mut luagee::Lua,
         value: luagee::Value,
     ) -> Result<Value> {
@@ -429,6 +432,9 @@ impl LuaInner {
                 Ok(Value::Thread(Thread::from_handle(handle)))
             }
             luagee::Value::Userdata(_) => {
+                if let Some(error) = lua.userdata_ref::<Error>(value) {
+                    return Ok(Value::Error(Box::new(error.clone())));
+                }
                 let payload = lua.userdata_ref::<Arc<DataSlot>>(value).map(Arc::downgrade);
                 let handle = self.pin_value(lua, value)?;
                 Ok(Value::UserData(AnyUserData::from_parts(handle, payload)))
@@ -439,7 +445,7 @@ impl LuaInner {
         }
     }
 
-    pub(crate) fn to_luagee_value(self: &Arc<Self>, value: &Value) -> Result<luagee::Value> {
+    pub(crate) fn to_luagee_value(&self, value: &Value) -> Result<luagee::Value> {
         let check_owner = |handle: &HandleRef| -> Result<luagee::Value> {
             if !handle.belongs_to(self) {
                 handle.inner()?;
@@ -502,11 +508,11 @@ impl LuaInner {
     }
 
     /// Wraps a Rust callback into a `luagee::HostFunction` with safe deadlock-free reentrancy.
-    pub(crate) fn wrap_callback<F>(self: &Arc<Self>, callback: F) -> HostFunction
+    pub(crate) fn wrap_callback<F>(&self, callback: F) -> HostFunction
     where
         F: Fn(&Lua, MultiValue) -> Result<MultiValue> + Send + Sync + 'static,
     {
-        let weak_inner = Arc::downgrade(self);
+        let weak_inner = self.weak_self.clone();
         Arc::new(move |vm, args| {
             let Some(inner) = weak_inner.upgrade() else {
                 return Err(vm.error("Lua state has been dropped"));
@@ -515,7 +521,7 @@ impl LuaInner {
             let outcome = vm.with_owned(|mut owned_lua| {
                 let mut mv = MultiValue::with_capacity(raw_args.len());
                 for raw in raw_args {
-                    match inner.from_luagee_value(&mut owned_lua, raw) {
+                    match inner.wrap_vm_value(&mut owned_lua, raw) {
                         Ok(val) => mv.push_back(val),
                         Err(err) => return (Some(owned_lua), Err(err)),
                     }
@@ -541,7 +547,7 @@ impl LuaInner {
             });
             match outcome {
                 Ok(returned) => returned,
-                Err(err) => Err(err.into_lua_error(vm)),
+                Err(err) => Err(err.into_lua_error(vm, inner.callback_errors.metatable)),
             }
         })
     }

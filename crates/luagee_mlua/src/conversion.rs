@@ -134,6 +134,7 @@ impl FromLua for LuaString {
             Value::String(s) => Ok(s),
             Value::Integer(i) => lua.create_string(i.to_string()),
             Value::Number(n) => lua.create_string(luagee::number::format(n)),
+            Value::Error(error) => lua.create_string(error.to_string()),
             other => Err(Error::from_lua_conversion(
                 other.type_name(),
                 "LuaString",
@@ -155,6 +156,7 @@ impl FromLua for String {
             Value::String(s) => s.to_str().map(str::to_owned),
             Value::Integer(i) => Ok(i.to_string()),
             Value::Number(n) => Ok(luagee::number::format(n)),
+            Value::Error(error) => Ok(error.to_string()),
             other => Err(Error::from_lua_conversion(
                 other.type_name(),
                 "String",

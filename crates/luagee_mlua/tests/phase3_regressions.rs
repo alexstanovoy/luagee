@@ -8,6 +8,7 @@ use luagee_mlua::{
 
 const STRESS_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Incremental, GcStress::Full];
 
+#[derive(Debug)]
 struct DropWatch(Arc<AtomicBool>);
 
 impl Drop for DropWatch {
@@ -348,4 +349,114 @@ fn wide_integers_round_trip_when_representable_and_reject_overflow() -> Result<(
         Err(Error::ToLuaConversionError { .. })
     ));
     Ok(())
+}
+
+#[derive(Debug)]
+struct External {
+    _watch: Option<DropWatch>,
+}
+
+impl std::fmt::Display for External {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("callback failed externally")
+    }
+}
+
+impl std::error::Error for External {}
+
+#[test]
+fn structured_callback_errors_survive_pcall_rethrow_and_gc() -> Result<()> {
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let watched = Arc::clone(&dropped);
+        lua.globals().set(
+            "fail",
+            lua.create_function(move |_, ()| -> Result<()> {
+                Err(Error::external(External {
+                    _watch: Some(DropWatch(Arc::clone(&watched))),
+                }))
+            })?,
+        )?;
+        let (ok, text, caught): (bool, String, Value) = lua
+            .load("local ok, e = pcall(fail); saved = e; return ok, tostring(e), e")
+            .eval()?;
+        assert!(!ok);
+        assert!(text.contains("callback failed externally"));
+        assert!(matches!(caught, Value::Error(err) if matches!(*err, Error::ExternalError(_))));
+        lua.gc_collect()?;
+        assert!(!dropped.load(Ordering::Relaxed));
+        let error = lua
+            .load("local function again() error(saved) end; again()")
+            .exec()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::ExternalError(err) if err.is::<External>()),
+            "{error:?}"
+        );
+        drop(error);
+        lua.globals().set("saved", Value::Nil)?;
+        lua.gc_collect()?;
+        assert!(dropped.load(Ordering::Relaxed));
+    }
+    Ok(())
+}
+
+#[test]
+fn structured_arguments_and_causes_survive_table_and_coroutine_frames() -> Result<()> {
+    let lua = Lua::new();
+    let fail = lua.create_function(|_, _: Value| -> Result<()> {
+        Err(Error::BadArgument {
+            to: Some("bad".to_owned()),
+            pos: 2,
+            name: Some("name".to_owned()),
+            cause: Arc::new(Error::CallbackError {
+                traceback: "callback trace".to_owned(),
+                cause: Arc::new(Error::external(External { _watch: None })),
+            }),
+        })
+    })?;
+    let table = lua.create_table()?;
+    table.set_metatable(Some(lua.create_table_from([("__index", fail.clone())])?))?;
+    let thread = lua.create_thread(fail)?;
+    for error in [
+        table.get::<_, Value>(1).unwrap_err(),
+        thread.resume::<()>(()).unwrap_err(),
+    ] {
+        let Error::BadArgument {
+            to,
+            pos,
+            name,
+            cause,
+        } = error
+        else {
+            panic!("expected BadArgument, got {error:?}");
+        };
+        assert_eq!(to.as_deref(), Some("bad"));
+        assert_eq!(pos, 2);
+        assert_eq!(name.as_deref(), Some("name"));
+        let Error::CallbackError { traceback, cause } = cause.as_ref() else {
+            panic!("expected CallbackError, got {cause:?}");
+        };
+        assert_eq!(traceback, "callback trace");
+        assert!(matches!(cause.as_ref(), Error::ExternalError(err) if err.is::<External>()));
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_lua_errors_keep_their_tracebacks() {
+    let lua = Lua::new();
+    let error = lua
+        .load("local function inner() error('plain') end\nlocal function outer() inner() end\nouter()")
+        .set_name("@trace.lua")
+        .exec()
+        .unwrap_err();
+    let Error::RuntimeError(message) = error else {
+        panic!("expected a plain Lua runtime error, got {error:?}");
+    };
+    assert!(message.starts_with("trace.lua:1: plain"), "{message}");
+    assert!(message.contains("\n\tin trace.lua:2"), "{message}");
+    assert!(message.contains("\n\tin trace.lua:3"), "{message}");
 }

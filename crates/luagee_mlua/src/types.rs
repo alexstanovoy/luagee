@@ -25,6 +25,7 @@ use crate::Result;
 use crate::Value;
 use crate::data::DataRef;
 use crate::data::DataRefMut;
+use crate::error::with_callback_errors;
 use crate::state::HandleRef;
 
 // --- LuaString -----------------------------------------------------------------------------------
@@ -175,9 +176,9 @@ impl Table {
             let raw = if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_get_unmetered(id, raw_key)?
             } else {
-                lua.index(table_val, raw_key)?
+                with_callback_errors(lua, |vm| vm.get_table(table_val, raw_key))?
             };
-            inner.from_luagee_value(lua, raw)
+            inner.wrap_vm_value(lua, raw)
         })?;
         V::from_lua(out, &lua_handle)
     }
@@ -196,7 +197,7 @@ impl Table {
             if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_set_unmetered(id, raw_key, raw_val)?;
             } else {
-                lua.set_index(table_val, raw_key, raw_val)?;
+                with_callback_errors(lua, |vm| vm.set_table(table_val, raw_key, raw_val))?;
             }
             Ok(())
         })
@@ -217,7 +218,7 @@ impl Table {
             } else {
                 lua.raw_get_unmetered(id, raw_key)?
             };
-            inner.from_luagee_value(lua, raw)
+            inner.wrap_vm_value(lua, raw)
         })?;
         V::from_lua(out, &lua_handle)
     }
@@ -264,7 +265,7 @@ impl Table {
             } else {
                 lua.with_host_op(|vm| vm.len(table_val))?
             };
-            inner.from_luagee_value(lua, raw)
+            inner.wrap_vm_value(lua, raw)
         })?;
         i64::from_lua(len_val, &lua_handle)
     }
@@ -425,8 +426,8 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
             };
             match next_pair {
                 Some((rk, rv)) => {
-                    let k = inner.from_luagee_value(lua, rk)?;
-                    let v = inner.from_luagee_value(lua, rv)?;
+                    let k = inner.wrap_vm_value(lua, rk)?;
+                    let v = inner.wrap_vm_value(lua, rv)?;
                     Ok(Some((k, v)))
                 }
                 None => Ok(None),
@@ -510,10 +511,10 @@ impl Function {
         }
         let func_val = self.handle.value;
         let results = inner.with_lua(|lua| {
-            let raw_out = lua.call(func_val, &raw_args)?;
+            let raw_out = inner.callback_errors.call(lua, func_val, &raw_args)?;
             let mut out = MultiValue::with_capacity(raw_out.len());
             for raw in raw_out {
-                out.push_back(inner.from_luagee_value(lua, raw)?);
+                out.push_back(inner.wrap_vm_value(lua, raw)?);
             }
             Ok(out)
         })?;
@@ -619,26 +620,15 @@ impl Thread {
                 Some(ThreadStatusKind::Fresh | ThreadStatusKind::Suspended) => {}
                 _ => return Err(Error::CoroutineUnresumable),
             }
-            match lua.resume_thread(tid, None, &raw_args).0? {
+            match with_callback_errors(lua, |vm| vm.resume_thread(tid, None, &raw_args))? {
                 ResumeOutcome::Yielded(raw_out) | ResumeOutcome::Returned(raw_out) => {
                     let mut out = MultiValue::with_capacity(raw_out.len());
                     for raw in raw_out {
-                        out.push_back(inner.from_luagee_value(lua, raw)?);
+                        out.push_back(inner.wrap_vm_value(lua, raw)?);
                     }
                     Ok(out)
                 }
-                ResumeOutcome::Error(err_val) => {
-                    let msg = match err_val {
-                        luagee::Value::String(_) => lua
-                            .bytes(err_val)
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                            .unwrap_or_else(|| "(error object is a string value)".to_owned()),
-                        luagee::Value::Number(n) => luagee::number::format(n),
-                        luagee::Value::Nil => "nil".to_owned(),
-                        other => format!("(error object is a {} value)", other.type_name()),
-                    };
-                    Err(Error::RuntimeError(msg))
-                }
+                ResumeOutcome::Error(error) => Err(Error::from_error_value(lua.vm_ref(), error)),
             }
         })?;
         R::from_lua_multi(results, &lua_handle)
