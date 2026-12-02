@@ -1,2 +1,2 @@
--- expect: error nil value
-return loadfile("/etc/hostname")
+-- expect: error module name
+return assert(loadfile("/etc/hostname"))

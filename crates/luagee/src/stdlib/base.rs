@@ -19,6 +19,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ("getfenv", getfenv),
         ("getmetatable", getmetatable),
         ("load", load),
+        ("loadfile", loadfile),
         ("loadstring", load),
         ("module", module),
         ("next", next),
@@ -45,17 +46,8 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
     vm.set_field(globals, "_G", SlotVal::Table(globals))?;
     let version = vm.new_string_slot(b"Lua 5.1")?;
     vm.set_field(globals, "_VERSION", version)?;
-    let package = vm.allocate_table(0, 4)?;
-    vm.set_field(package, "loaded", SlotVal::Table(vm.loaded))?;
-    let preload = vm.allocate_table(0, 0)?;
-    vm.set_field(package, "preload", SlotVal::Table(preload))?;
-    vm.register(package, "seeall", seeall)?;
-    vm.set_field(globals, "package", SlotVal::Table(package))?;
-    // require reads package.preload from this table, whatever the global `package` becomes, as in Lua.
-    let require = vm.native("require", require, vec![SlotVal::Table(package)])?;
-    vm.set_field(globals, "require", require)?;
+    let _package = init_package(vm)?;
     vm.set_field(vm.loaded, "_G", SlotVal::Table(globals))?;
-    vm.set_field(vm.loaded, "package", SlotVal::Table(package))?;
     Ok(())
 }
 
@@ -71,6 +63,7 @@ pub(super) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
         ("getfenv", getfenv),
         ("getmetatable", getmetatable),
         ("load", load),
+        ("loadfile", loadfile),
         ("loadstring", load),
         ("next", next),
         ("pairs", pairs),
@@ -104,12 +97,37 @@ pub(super) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
 pub(super) fn open_package_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let globals = vm.globals;
     vm.register(globals, "module", module)?;
+    let package = init_package(vm)?;
+    // If `table` or `string` was opened before `package`, wire up their lazy preload modules now.
+    if let SlotVal::Table(table_lib) = vm.get_field(vm.loaded, "table")? {
+        super::table::register_preloads(vm, table_lib)?;
+    }
+    if matches!(vm.get_field(vm.loaded, "string")?, SlotVal::Table(_)) {
+        super::buffer::register_preload(vm)?;
+    }
+    Ok(package)
+}
+
+/// Builds the `package` table (`loaded`, `preload`, `loaders`, `seeall`), binds `require` to it, and caches it.
+fn init_package(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
+    let globals = vm.globals;
     let package = vm.allocate_table(0, 4)?;
     vm.set_field(package, "loaded", SlotVal::Table(vm.loaded))?;
     let preload = vm.allocate_table(0, 0)?;
     vm.set_field(package, "preload", SlotVal::Table(preload))?;
+    let loaders = vm.allocate_table(2, 0)?;
+    let preload_loader = vm.native(
+        "loader_preload",
+        loader_preload,
+        vec![SlotVal::Table(package)],
+    )?;
+    let host_loader = vm.native("loader_host", loader_host, Vec::new())?;
+    vm.raw_set_checked(loaders, SlotVal::Number(1.0), preload_loader)?;
+    vm.raw_set_checked(loaders, SlotVal::Number(2.0), host_loader)?;
+    vm.set_field(package, "loaders", SlotVal::Table(loaders))?;
     vm.register(package, "seeall", seeall)?;
     vm.set_field(globals, "package", SlotVal::Table(package))?;
+    // require reads package.loaders from this table, whatever the global `package` becomes, as in Lua 5.1.
     let require = vm.native("require", require, vec![SlotVal::Table(package)])?;
     vm.set_field(globals, "require", require)?;
     vm.set_field(vm.loaded, "package", SlotVal::Table(package))?;
@@ -643,28 +661,41 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     loaded_result(&mut vm, compiled)
 }
 
-/// Reads a module through the host's loader: the module name checked to stay in the script folder.
-fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
+/// Validates `name` as a [`ModuleName`] and reads its source through the host's loader.
+/// Returns `Err(reason)` on invalid name or missing module without raising a Lua error.
+fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, String> {
+    if name.len() > ModuleName::MAX_LENGTH {
+        return Err(format!(
+            "bad module name '{}': {}",
+            crate::shown(name),
+            crate::ModuleNameError::TooLong
+        ));
+    }
     let raw = match std::str::from_utf8(name) {
         Ok(raw) => raw,
         Err(_) => {
-            return Err(vm.error(format!(
+            return Err(format!(
                 "bad module name '{}': module name must be valid UTF-8",
                 crate::shown(name)
-            )));
+            ));
         }
     };
     let module: ModuleName = match raw.parse() {
         Ok(module) => module,
         Err(e) => {
-            return Err(vm.error(format!("bad module name '{}': {e}", crate::shown(name))));
+            return Err(format!("bad module name '{}': {e}", crate::shown(name)));
         }
     };
     let source = match vm.loader.as_mut() {
         Some(loader) => loader.load(&module),
         None => None,
     };
-    source.ok_or_else(|| vm.error(format!("module '{}' not found", crate::shown(name))))
+    source.ok_or_else(|| format!("module '{}' not found", crate::shown(name)))
+}
+
+/// Reads a module through the host's loader, raising a Lua error on invalid name or missing module.
+fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Vec<u8>, LuaError> {
+    read_module_source(vm, name).map_err(|message| vm.error(message))
 }
 
 fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, LuaError> {
@@ -708,6 +739,36 @@ fn module_argument(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     Ok(name)
 }
 
+fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let Some(name) = vm.opt_string_local(args, 0)? else {
+        let message = vm.new_string_slot(b"cannot open stdin: stdin is unavailable in sandbox")?;
+        return vm.results_slots(&[SlotVal::Nil, message]);
+    };
+    let name_bytes = vm.heap.string_arc(name);
+    vm.charge_fuel(1 + name_bytes.len() as u64 / 16)?;
+    let source = match read_module_source(vm, &name_bytes) {
+        Ok(source) => source,
+        Err(reason) => {
+            let message = format!("cannot open '{}': {reason}", crate::shown(&name_bytes));
+            let message = vm.new_string_slot(message.as_bytes())?;
+            return vm.results_slots(&[SlotVal::Nil, message]);
+        }
+    };
+    let raw = std::str::from_utf8(&name_bytes).expect("read_module_source validated UTF-8");
+    let chunk = format!("@{raw}");
+    let source_name = vm.heap.intern(chunk.as_bytes())?;
+    let mut vm = vm.root_guard();
+    vm.push_root(SlotVal::String(source_name))?;
+    let compiled = compile(
+        &mut vm,
+        &source,
+        source_name,
+        &chunk_id(chunk.as_bytes()),
+        0,
+    )?;
+    loaded_result(&mut vm, compiled)
+}
+
 fn dofile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = module_argument(vm, args)?;
     let name = vm.heap.string_arc(name);
@@ -717,22 +778,83 @@ fn dofile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.return_top(produced)
 }
 
-/// The loader `package.preload` has for a module, the first place Lua's require looks.
-fn preloader(vm: &mut Vm, args: Args, name: LocalHandle) -> Result<Option<SlotVal>, LuaError> {
+/// `package.loaders[1]`: looks up `package.preload[name]`, returning it or a diagnostic string.
+fn loader_preload(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let name = vm.check_string_local(args, 0)?;
+    vm.charge_fuel(1 + vm.heap.string(name).len() as u64 / 16)?;
     let SlotVal::Table(package) = vm.native_upvalue(args, 0) else {
-        unreachable!("require is made with the package table")
+        unreachable!("loader_preload is made with the package table")
     };
-    match vm.get_field(package, "preload")? {
-        SlotVal::Table(preload) => Ok(match vm.heap.raw_get(preload, SlotVal::String(name)) {
-            SlotVal::Nil => None,
-            loader => Some(loader),
-        }),
-        _ => Err(vm.error("'package.preload' must be a table")),
+    let SlotVal::Table(preload) = vm.get_field(package, "preload")? else {
+        return Err(vm.error("'package.preload' must be a table"));
+    };
+    match vm.heap.raw_get(preload, SlotVal::String(name)) {
+        SlotVal::Nil => {
+            let message = format!(
+                "\n\tno field package.preload['{}']",
+                crate::shown(vm.heap.string(name))
+            );
+            vm.push_string(message.as_bytes())
+        }
+        loader => vm.results_slots(&[loader]),
+    }
+}
+
+/// `package.loaders[2]`: loads a module through the host's configured [`crate::Loader`], respecting [`ModuleName`]
+/// confinement and source-only limits.
+fn loader_host(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let name = vm.check_string_local(args, 0)?;
+    let name_bytes = vm.heap.string_arc(name);
+    vm.charge_fuel(1 + name_bytes.len() as u64 / 16)?;
+    if name_bytes.len() > ModuleName::MAX_LENGTH {
+        let message = format!(
+            "\n\tbad module name '{}': {}",
+            crate::shown(&name_bytes),
+            crate::ModuleNameError::TooLong
+        );
+        return vm.push_string(message.as_bytes());
+    }
+    let path: Vec<u8> = name_bytes
+        .iter()
+        .map(|&c| if c == b'.' { b'/' } else { c })
+        .collect();
+    let source = match read_module_source(vm, &path) {
+        Ok(source) => source,
+        Err(reason) => {
+            let message = if reason.starts_with("module '") && reason.ends_with("' not found") {
+                format!("\n\tno module '{}'", crate::shown(&path))
+            } else {
+                format!("\n\t{reason}")
+            };
+            return vm.push_string(message.as_bytes());
+        }
+    };
+    let raw = std::str::from_utf8(&path).expect("read_module_source validated UTF-8");
+    let chunk = format!("@{raw}");
+    let source_name = vm.heap.intern(chunk.as_bytes())?;
+    let mut vm = vm.root_guard();
+    vm.push_root(SlotVal::String(source_name))?;
+    match compile(
+        &mut vm,
+        &source,
+        source_name,
+        &chunk_id(chunk.as_bytes()),
+        0,
+    )? {
+        Ok(function) => vm.results_slots(&[function]),
+        Err((_, message)) => Err(vm.error(format!(
+            "error loading module '{}':\n\t{message}",
+            crate::shown(&name_bytes)
+        ))),
     }
 }
 
 fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let name = module_argument(vm, args)?;
+    let name = vm.check_string_local(args, 0)?;
+    vm.charge_fuel(1 + vm.heap.string(name).len() as u64 / 16)?;
+    let SlotVal::Table(package) = vm.native_upvalue(args, 0) else {
+        unreachable!("require is made with the package table")
+    };
     let mut vm = vm.root_guard();
     vm.push_root(SlotVal::String(name))?;
     let loaded = vm.heap.raw_get(vm.loaded, SlotVal::String(name));
@@ -743,7 +865,41 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
         return vm.results_slots(&[loaded]);
     }
-    let preloaded = preloader(&mut vm, args, name)?;
+    let SlotVal::Table(loaders) = vm.get_field(package, "loaders")? else {
+        return Err(vm.error("'package.loaders' must be a table"));
+    };
+    vm.push_root(SlotVal::Table(loaders))?;
+    let mut found = SlotVal::Nil;
+    let not_found_detail = vm.with_buf(|vm, detail| {
+        let mut index = 1i64;
+        loop {
+            vm.charge_fuel(1)?;
+            let searcher = vm.heap.tables.get(loaders).get_int(index, &vm.heap.hasher);
+            if searcher == SlotVal::Nil {
+                return Ok(Some(detail.take_bytes()));
+            }
+            let result = vm.call_meta(searcher, &[SlotVal::String(name)])?;
+            match result {
+                SlotVal::Function(_) => {
+                    found = result;
+                    return Ok(None);
+                }
+                SlotVal::String(_) | SlotVal::Number(_) => {
+                    let _ = detail.extend_value(vm, result)?;
+                }
+                _ => {}
+            }
+            index = index.saturating_add(1);
+        }
+    })?;
+    if let Some(detail) = not_found_detail {
+        vm.charge_fuel((detail.len() / 16) as u64)?;
+        let mut message =
+            format!("module '{}' not found:", crate::shown(vm.heap.string(name))).into_bytes();
+        message.extend_from_slice(&detail);
+        return Err(vm.error(message));
+    }
+    vm.push_root(found)?;
     // While a module runs, its entry is a sentinel (the loaded table itself), so a cycle is an error.
     let loaded_table = vm.loaded;
     vm.raw_set_checked(
@@ -751,28 +907,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         SlotVal::String(name),
         SlotVal::Table(loaded_table),
     )?;
-    let result = match preloaded {
-        Some(loader) => vm.call_meta(loader, &[SlotVal::String(name)]),
-        None => {
-            let path: Vec<u8> = vm
-                .heap
-                .string(name)
-                .iter()
-                .map(|&c| if c == b'.' { b'/' } else { c })
-                .collect();
-            let slot = vm.stack.len();
-            run_module(&mut vm, &path, Some(SlotVal::String(name))).map(|produced| {
-                let result = if produced > 0 {
-                    vm.stack[slot]
-                } else {
-                    SlotVal::Nil
-                };
-                vm.stack.truncate(slot);
-                result
-            })
-        }
-    };
-    let result = match result {
+    let result = match vm.call_meta(found, &[SlotVal::String(name)]) {
         Ok(result) => result,
         Err(e) => {
             let loaded_table = vm.loaded;

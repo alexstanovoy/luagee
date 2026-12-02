@@ -1,2 +1,2 @@
--- expect: error nil value
-return loadfile("x.lua")
+-- expect: error not found
+return assert(loadfile("x.lua"))
