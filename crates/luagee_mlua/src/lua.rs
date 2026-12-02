@@ -32,9 +32,9 @@ use crate::Table;
 use crate::Thread;
 use crate::UserData;
 use crate::Value;
+use crate::data::DataSlot;
 use crate::state::DEFAULT_KEYS;
 use crate::state::LuaInner;
-use crate::state::UserdataEnvelope;
 use crate::userdata::UserDataRegistry;
 
 /// Safe, unconditionally `Send + Sync`, reentrant `mlua`-style handle to a `luagee` Lua 5.1 VM.
@@ -43,6 +43,9 @@ use crate::userdata::UserDataRegistry;
 /// callbacks registered through this facade can reenter Lua on the same thread. Reentry from
 /// host hooks such as a loader or print sink returns a busy error for fallible VM operations
 /// and panics for infallible VM controls and queries.
+///
+/// Keep a `Lua` or one of its clones alive while working with values from the VM. Value
+/// handles pin their objects for garbage collection and do not keep the interpreter alive.
 #[derive(Clone)]
 pub struct Lua {
     inner: Arc<LuaInner>,
@@ -253,36 +256,33 @@ impl Lua {
     /// Creates a [`UserData`] value backed by `data`, with its type's methods, fields, and metamethods.
     pub fn create_userdata<T: UserData>(&self, data: T) -> Result<AnyUserData> {
         let meta = UserDataRegistry::<T>::build_metatable(self)?;
-        let payload: Arc<dyn Any + Send + Sync> = Arc::new(RwLock::new(Some(data)));
-        let envelope = UserdataEnvelope {
-            payload: Arc::clone(&payload),
-        };
-        let retained = std::mem::size_of::<T>();
+        let payload = Arc::new(DataSlot::new(data));
+        let weak = Arc::downgrade(&payload);
+        let retained = DataSlot::retained_bytes::<T>();
         self.inner.with_lua(|lua| {
-            let val = lua.userdata_typed(envelope, Some(meta), retained)?;
+            let val = lua.userdata_typed(payload, Some(meta), retained)?;
             let handle = self.inner.pin_value(lua, val)?;
-            Ok(AnyUserData::from_parts(handle, payload))
+            Ok(AnyUserData::from_parts(handle, weak))
         })
     }
 
     /// Creates an opaque [`AnyUserData`] for any `T: Send + Sync + 'static` without implementing [`UserData`].
     pub fn create_any_userdata<T: Send + Sync + 'static>(&self, data: T) -> Result<AnyUserData> {
-        let payload: Arc<dyn Any + Send + Sync> = Arc::new(RwLock::new(Some(data)));
-        let envelope = UserdataEnvelope {
-            payload: Arc::clone(&payload),
-        };
-        let retained = std::mem::size_of::<T>();
+        let payload = Arc::new(DataSlot::new(data));
+        let weak = Arc::downgrade(&payload);
+        let retained = DataSlot::retained_bytes::<T>();
         let meta = self.inner.any_userdata_meta;
         self.inner.with_lua(|lua| {
-            let val = lua.userdata_typed(envelope, Some(meta), retained)?;
+            let val = lua.userdata_typed(payload, Some(meta), retained)?;
             let handle = self.inner.pin_value(lua, val)?;
-            Ok(AnyUserData::from_parts(handle, payload))
+            Ok(AnyUserData::from_parts(handle, weak))
         })
     }
 
     /// Creates a new suspended Lua coroutine [`Thread`] that will execute `func`.
     pub fn create_thread(&self, func: Function) -> Result<Thread> {
-        let raw_fn = self.inner.to_luagee_value(&Value::Function(func))?;
+        let value = Value::Function(func);
+        let raw_fn = self.inner.to_luagee_value(&value)?;
         self.inner.with_lua(|lua| {
             let tid = lua.create_thread(raw_fn)?;
             let handle = self.inner.pin_value(lua, luagee::Value::Thread(tid))?;
@@ -302,7 +302,8 @@ impl Lua {
 
     /// Retrieves a value previously stored in the internal registry.
     pub fn registry_value<R: FromLua>(&self, key: &RegistryKey) -> Result<R> {
-        if !Arc::ptr_eq(&key.handle().inner, &self.inner) {
+        if !key.handle().belongs_to(&self.inner) {
+            key.handle().inner()?;
             return Err(Error::RuntimeError(
                 "RegistryKey belongs to a different Lua state".to_owned(),
             ));
@@ -321,7 +322,8 @@ impl Lua {
 
     /// Immediately removes a [`RegistryKey`] from the internal registry so its value can be collected.
     pub fn remove_registry_value(&self, key: RegistryKey) -> Result<()> {
-        if !Arc::ptr_eq(&key.handle().inner, &self.inner) {
+        if !key.handle().belongs_to(&self.inner) {
+            key.handle().inner()?;
             return Err(Error::RuntimeError(
                 "RegistryKey belongs to a different Lua state".to_owned(),
             ));

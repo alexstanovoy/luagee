@@ -1,6 +1,5 @@
 //! Typed Rust userdata (`UserData`, `AnyUserData`, `UserDataMethods`, `UserDataFields`, `MetaMethod`).
 
-use std::any::Any;
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,9 +8,6 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
-use std::sync::RwLockReadGuard;
-use std::sync::RwLockWriteGuard;
 use std::sync::TryLockError;
 
 use luagee::TableId;
@@ -27,7 +23,11 @@ use crate::MultiValue;
 use crate::Result;
 use crate::Table;
 use crate::Value;
+use crate::data::DataRef;
+use crate::data::DataRefMut;
+use crate::data::DataSlot;
 use crate::state::HandleRef;
+use crate::sync::Weak;
 
 /// Standard Lua 5.1 metamethods supported on [`UserData`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -116,11 +116,11 @@ impl fmt::Display for MetaMethod {
 #[derive(Clone)]
 pub struct AnyUserData {
     handle: Arc<HandleRef>,
-    payload: Arc<dyn Any + Send + Sync>,
+    payload: Weak<DataSlot>,
 }
 
 impl AnyUserData {
-    pub(crate) fn from_parts(handle: Arc<HandleRef>, payload: Arc<dyn Any + Send + Sync>) -> Self {
+    pub(crate) fn from_parts(handle: Arc<HandleRef>, payload: Weak<DataSlot>) -> Self {
         Self { handle, payload }
     }
 
@@ -131,7 +131,9 @@ impl AnyUserData {
     /// Returns `true` if this userdata holds a value of Rust type `T`.
     #[must_use]
     pub fn is<T: 'static>(&self) -> bool {
-        self.payload.is::<RwLock<Option<T>>>()
+        self.payload
+            .upgrade()
+            .is_some_and(|payload| payload.is::<T>())
     }
 
     /// Immutably borrows the inner value of type `T`.
@@ -140,68 +142,52 @@ impl AnyUserData {
     /// Returns [`Error::UserDataTypeMismatch`], [`Error::UserDataBorrowError`], or
     /// [`Error::UserDataDestructed`] on mismatch, conflicting mutable borrow, or taken value.
     pub fn borrow<T: 'static>(&self) -> Result<UserDataRef<'_, T>> {
-        let lock = self
-            .payload
-            .downcast_ref::<RwLock<Option<T>>>()
-            .ok_or(Error::UserDataTypeMismatch)?;
-        let guard = match lock.try_read() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => return Err(Error::UserDataBorrowError),
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        if guard.is_none() {
-            return Err(Error::UserDataDestructed);
-        }
-        Ok(UserDataRef { guard })
+        self.typed_payload::<T>()?
+            .read()
+            .map_err(|_| Error::UserDataBorrowError)?
+            .map(UserDataRef)
+            .ok_or(Error::UserDataDestructed)
     }
 
     /// Mutably borrows the inner value of type `T`.
     ///
-    /// Never blocks or deadlocks: returns [`Error::UserDataBorrowMutError`] if already borrowed.
+    /// Returns [`Error::UserDataBorrowMutError`] immediately if the value is already borrowed.
     pub fn borrow_mut<T: 'static>(&self) -> Result<UserDataRefMut<'_, T>> {
-        let lock = self
-            .payload
-            .downcast_ref::<RwLock<Option<T>>>()
-            .ok_or(Error::UserDataTypeMismatch)?;
-        let guard = match lock.try_write() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => return Err(Error::UserDataBorrowMutError),
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        if guard.is_none() {
-            return Err(Error::UserDataDestructed);
-        }
-        Ok(UserDataRefMut { guard })
+        self.typed_payload::<T>()?
+            .write()
+            .map_err(|_| Error::UserDataBorrowMutError)?
+            .map(UserDataRefMut)
+            .ok_or(Error::UserDataDestructed)
     }
 
     /// Moves the inner value of type `T` out of this userdata, leaving it destructed.
     pub fn take<T: 'static>(&self) -> Result<T> {
-        let lock = self
-            .payload
-            .downcast_ref::<RwLock<Option<T>>>()
-            .ok_or(Error::UserDataTypeMismatch)?;
-        let mut guard = match lock.try_write() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => return Err(Error::UserDataBorrowMutError),
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
-        guard.take().ok_or(Error::UserDataDestructed)
+        self.typed_payload::<T>()?
+            .take()
+            .map_err(|_| Error::UserDataBorrowMutError)?
+            .ok_or(Error::UserDataDestructed)
+    }
+
+    fn typed_payload<T: 'static>(&self) -> Result<Arc<DataSlot>> {
+        let _inner = self.handle.inner()?;
+        let payload = self.payload.upgrade().ok_or(Error::UserDataDestructed)?;
+        if !payload.is::<T>() {
+            return Err(Error::UserDataTypeMismatch);
+        }
+        Ok(payload)
     }
 
     /// Returns this userdata's metatable, if any.
     #[must_use]
     pub fn metatable(&self) -> Option<Table> {
         let ud_val = self.handle.value;
-        self.handle
-            .inner
+        let inner = self.handle.inner().ok()?;
+        inner
             .with_lua(|lua| {
                 let Some(mt) = lua.vm_ref().get_metatable(ud_val) else {
                     return Ok(None);
                 };
-                let val = self
-                    .handle
-                    .inner
-                    .from_luagee_value(lua, luagee::Value::Table(mt))?;
+                let val = inner.from_luagee_value(lua, luagee::Value::Table(mt))?;
                 Ok(match val {
                     Value::Table(t) => Some(t),
                     _ => None,
@@ -214,8 +200,7 @@ impl AnyUserData {
     /// Returns `true` if both handles refer to the exact same underlying Lua userdata object.
     #[must_use]
     pub fn equals(&self, other: &AnyUserData) -> bool {
-        Arc::ptr_eq(&self.handle.inner, &other.handle.inner)
-            && self.handle.value == other.handle.value
+        self.handle.equals(&other.handle)
     }
 }
 
@@ -234,50 +219,40 @@ impl fmt::Debug for AnyUserData {
 }
 
 /// Shared borrow guard for a [`UserData`] value.
-pub struct UserDataRef<'a, T> {
-    guard: RwLockReadGuard<'a, Option<T>>,
-}
+pub struct UserDataRef<'a, T>(DataRef<'a, T>);
 
-impl<T> Deref for UserDataRef<'_, T> {
+impl<T: 'static> Deref for UserDataRef<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_ref()
-            .expect("UserDataRef verified non-destructed on construction")
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for UserDataRef<'_, T> {
+impl<T: fmt::Debug + 'static> fmt::Debug for UserDataRef<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 
 /// Exclusive mutable borrow guard for a [`UserData`] value.
-pub struct UserDataRefMut<'a, T> {
-    guard: RwLockWriteGuard<'a, Option<T>>,
-}
+pub struct UserDataRefMut<'a, T>(DataRefMut<'a, T>);
 
-impl<T> Deref for UserDataRefMut<'_, T> {
+impl<T: 'static> Deref for UserDataRefMut<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_ref()
-            .expect("UserDataRefMut verified non-destructed on construction")
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
-impl<T> DerefMut for UserDataRefMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard
-            .as_mut()
-            .expect("UserDataRefMut verified non-destructed on construction")
+impl<T: 'static> DerefMut for UserDataRefMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for UserDataRefMut<'_, T> {
+impl<T: fmt::Debug + 'static> fmt::Debug for UserDataRefMut<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }

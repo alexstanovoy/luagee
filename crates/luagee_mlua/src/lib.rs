@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod conversion;
+mod data;
 mod error;
 mod lua;
 mod state;

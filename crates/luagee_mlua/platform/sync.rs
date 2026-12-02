@@ -4,6 +4,7 @@
 //! targets have a single thread, so they use a constant owner and never wait on the condition.
 
 pub(crate) use std::sync::Condvar;
+pub(crate) use std::sync::Weak;
 
 #[cfg(any(not(target_family = "wasm"), target_feature = "atomics"))]
 pub(crate) use std::thread::ThreadId;

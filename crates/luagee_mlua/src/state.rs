@@ -24,8 +24,10 @@ use crate::Result;
 use crate::Table;
 use crate::Thread;
 use crate::Value;
+use crate::data::DataSlot;
 use crate::sync::Condvar;
 use crate::sync::ThreadId;
+use crate::sync::Weak;
 use crate::sync::current_thread_id;
 
 /// Deterministic default keys used by [`Lua::new`] and [`Lua::new_with_limits`].
@@ -33,12 +35,6 @@ pub(crate) const DEFAULT_KEYS: Keys = Keys {
     hash: [0x6c75_6167_6565_5f31, 0x6d6c_7561_5f6b_6579],
     random: 0x243f_6a88_85a3_08d3,
 };
-
-/// Opaque payload stored inside `luagee::Heap::userdata` so `AnyUserData` can borrow
-/// `RwLock<Option<T>>` directly without holding the VM lock across callbacks.
-pub(crate) struct UserdataEnvelope {
-    pub(crate) payload: Arc<dyn Any + Send + Sync>,
-}
 
 struct SlotAllocator {
     next: u32,
@@ -83,19 +79,37 @@ pub(crate) struct LuaInner {
 
 /// Refcounted pinned handle to a GC-managed object inside `luagee`.
 pub(crate) struct HandleRef {
-    pub(crate) inner: Arc<LuaInner>,
+    inner: Weak<LuaInner>,
     pub(crate) value: luagee::Value,
     /// 1-based slot in `registry_table`, or `0` for permanently rooted objects (globals) or already-removed keys.
     slot: AtomicU32,
 }
 
 impl HandleRef {
-    pub(crate) fn new(inner: Arc<LuaInner>, value: luagee::Value, slot: u32) -> Self {
+    fn new(inner: &Arc<LuaInner>, value: luagee::Value, slot: u32) -> Self {
         Self {
-            inner,
+            inner: Arc::downgrade(inner),
             value,
             slot: AtomicU32::new(slot),
         }
+    }
+
+    pub(crate) fn inner(&self) -> Result<Arc<LuaInner>> {
+        self.inner
+            .upgrade()
+            .ok_or_else(|| Error::runtime("Lua state has been dropped"))
+    }
+
+    pub(crate) fn lua(&self) -> Result<Lua> {
+        self.inner().map(Lua::from_inner)
+    }
+
+    pub(crate) fn belongs_to(&self, inner: &Arc<LuaInner>) -> bool {
+        std::ptr::eq(self.inner.as_ptr(), Arc::as_ptr(inner))
+    }
+
+    pub(crate) fn equals(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner) && self.value == other.value
     }
 
     pub(crate) fn take_slot(&self) -> u32 {
@@ -111,7 +125,9 @@ impl Drop for HandleRef {
     fn drop(&mut self) {
         let slot = self.take_slot();
         if slot != 0 {
-            self.inner.queue_free(slot);
+            if let Some(inner) = self.inner.upgrade() {
+                inner.queue_free(slot);
+            }
         }
     }
 }
@@ -326,7 +342,7 @@ impl LuaInner {
                         alloc.next = slot + 1;
                     }
                 }
-                Ok(Arc::new(HandleRef::new(Arc::clone(self), value, slot)))
+                Ok(Arc::new(HandleRef::new(self, value, slot)))
             }
             Err(err) => {
                 if from_free {
@@ -340,7 +356,7 @@ impl LuaInner {
 
     pub(crate) fn globals_handle(self: &Arc<Self>) -> Table {
         let handle = Arc::new(HandleRef::new(
-            Arc::clone(self),
+            self,
             luagee::Value::Table(self.globals_table),
             0,
         ));
@@ -381,8 +397,8 @@ impl LuaInner {
             }
             luagee::Value::Userdata(_) => {
                 let payload = lua
-                    .userdata_ref::<UserdataEnvelope>(value)
-                    .map(|env| Arc::clone(&env.payload))
+                    .userdata_ref::<Arc<DataSlot>>(value)
+                    .map(Arc::downgrade)
                     .ok_or_else(|| {
                         Error::RuntimeError("unmanaged or stale userdata handle".to_owned())
                     })?;
@@ -397,7 +413,8 @@ impl LuaInner {
 
     pub(crate) fn to_luagee_value(self: &Arc<Self>, value: &Value) -> Result<luagee::Value> {
         let check_owner = |handle: &HandleRef| -> Result<luagee::Value> {
-            if !Arc::ptr_eq(&handle.inner, self) {
+            if !handle.belongs_to(self) {
+                handle.inner()?;
                 return Err(Error::RuntimeError(
                     "value belongs to a different Lua state".to_owned(),
                 ));

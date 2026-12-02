@@ -23,7 +23,6 @@ use crate::FromLua;
 use crate::FromLuaMulti;
 use crate::IntoLua;
 use crate::IntoLuaMulti;
-use crate::Lua;
 use crate::MultiValue;
 use crate::Result;
 use crate::Value;
@@ -166,38 +165,36 @@ impl Table {
         }
     }
 
-    fn lua_handle(&self) -> Lua {
-        Lua::from_inner(Arc::clone(&self.handle.inner))
-    }
-
     /// Reads `self[key]`, invoking `__index` metamethods if present.
     pub fn get<K: IntoLua, V: FromLua>(&self, key: K) -> Result<V> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let key_val = key.into_lua(&lua_handle)?;
-        let raw_key = self.handle.inner.to_luagee_value(&key_val)?;
+        let raw_key = inner.to_luagee_value(&key_val)?;
         let table_val = self.handle.value;
         let id = self.table_id();
-        let out = self.handle.inner.with_lua(|lua| {
+        let out = inner.with_lua(|lua| {
             let raw = if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_get_unmetered(id, raw_key)?
             } else {
                 lua.index(table_val, raw_key)?
             };
-            self.handle.inner.from_luagee_value(lua, raw)
+            inner.from_luagee_value(lua, raw)
         })?;
         V::from_lua(out, &lua_handle)
     }
 
     /// Writes `self[key] = value`, invoking `__newindex` metamethods if present.
     pub fn set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let key_val = key.into_lua(&lua_handle)?;
         let val_val = value.into_lua(&lua_handle)?;
-        let raw_key = self.handle.inner.to_luagee_value(&key_val)?;
-        let raw_val = self.handle.inner.to_luagee_value(&val_val)?;
+        let raw_key = inner.to_luagee_value(&key_val)?;
+        let raw_val = inner.to_luagee_value(&val_val)?;
         let table_val = self.handle.value;
         let id = self.table_id();
-        self.handle.inner.with_lua(|lua| {
+        inner.with_lua(|lua| {
             if !lua.in_callback() && lua.vm_ref().get_metatable(table_val).is_none() {
                 lua.raw_set_unmetered(id, raw_key, raw_val)?;
             } else {
@@ -209,11 +206,12 @@ impl Table {
 
     /// Reads `self[key]` without invoking metamethods.
     pub fn raw_get<K: IntoLua, V: FromLua>(&self, key: K) -> Result<V> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let key_val = key.into_lua(&lua_handle)?;
-        let raw_key = self.handle.inner.to_luagee_value(&key_val)?;
+        let raw_key = inner.to_luagee_value(&key_val)?;
         let id = self.table_id();
-        let out = self.handle.inner.with_lua(|lua| {
+        let out = inner.with_lua(|lua| {
             let raw = if lua.in_callback() {
                 lua.vm()
                     .raw_get(id, raw_key)
@@ -221,20 +219,21 @@ impl Table {
             } else {
                 lua.raw_get_unmetered(id, raw_key)?
             };
-            self.handle.inner.from_luagee_value(lua, raw)
+            inner.from_luagee_value(lua, raw)
         })?;
         V::from_lua(out, &lua_handle)
     }
 
     /// Writes `self[key] = value` without invoking metamethods.
     pub fn raw_set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let key_val = key.into_lua(&lua_handle)?;
         let val_val = value.into_lua(&lua_handle)?;
-        let raw_key = self.handle.inner.to_luagee_value(&key_val)?;
-        let raw_val = self.handle.inner.to_luagee_value(&val_val)?;
+        let raw_key = inner.to_luagee_value(&key_val)?;
+        let raw_val = inner.to_luagee_value(&val_val)?;
         let id = self.table_id();
-        self.handle.inner.with_lua(|lua| {
+        inner.with_lua(|lua| {
             if lua.in_callback() {
                 lua.vm()
                     .raw_set(id, raw_key, raw_val)
@@ -251,18 +250,19 @@ impl Table {
     pub fn raw_len(&self) -> usize {
         let id = self.table_id();
         self.handle
-            .inner
-            .with_lua(|lua| Ok(lua.vm_ref().table_len(id).unwrap_or(0)))
+            .inner()
+            .and_then(|inner| inner.with_lua(|lua| Ok(lua.vm_ref().table_len(id).unwrap_or(0))))
             .unwrap_or(0)
     }
 
     /// Returns `#self` as an `i64`.
     pub fn len(&self) -> Result<i64> {
         let table_val = self.handle.value;
-        let lua_handle = self.lua_handle();
-        let len_val = self.handle.inner.with_lua(|lua| {
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
+        let len_val = inner.with_lua(|lua| {
             let raw = lua.len(table_val)?;
-            self.handle.inner.from_luagee_value(lua, raw)
+            inner.from_luagee_value(lua, raw)
         })?;
         i64::from_lua(len_val, &lua_handle)
     }
@@ -275,7 +275,7 @@ impl Table {
 
     /// Removes and returns the element at index `self.len()?` (or `nil` if empty).
     pub fn pop<V: FromLua>(&self) -> Result<V> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
         let len = self.len()?;
         if len <= 0 {
             return V::from_lua(Value::Nil, &lua_handle);
@@ -323,10 +323,12 @@ impl Table {
 
     /// Sets or clears this table's metatable.
     pub fn set_metatable(&self, metatable: Option<Table>) -> Result<()> {
+        let inner = self.handle.inner()?;
         let id = self.table_id();
-        let mt_id = match metatable {
+        let mt_id = match &metatable {
             Some(mt) => {
-                if !Arc::ptr_eq(&mt.handle.inner, &self.handle.inner) {
+                if !mt.handle.belongs_to(&inner) {
+                    mt.handle.inner()?;
                     return Err(Error::RuntimeError(
                         "metatable belongs to a different Lua state".to_owned(),
                     ));
@@ -335,7 +337,7 @@ impl Table {
             }
             None => None,
         };
-        self.handle.inner.with_lua(|lua| {
+        inner.with_lua(|lua| {
             lua.set_metatable(id, mt_id)?;
             Ok(())
         })
@@ -346,18 +348,17 @@ impl Table {
     pub fn metatable(&self) -> Option<Table> {
         let table_val = self.handle.value;
         self.handle
-            .inner
-            .with_lua(|lua| {
-                let Some(mt) = lua.vm_ref().get_metatable(table_val) else {
-                    return Ok(None);
-                };
-                let val = self
-                    .handle
-                    .inner
-                    .from_luagee_value(lua, luagee::Value::Table(mt))?;
-                Ok(match val {
-                    Value::Table(t) => Some(t),
-                    _ => None,
+            .inner()
+            .and_then(|inner| {
+                inner.with_lua(|lua| {
+                    let Some(mt) = lua.vm_ref().get_metatable(table_val) else {
+                        return Ok(None);
+                    };
+                    let val = inner.from_luagee_value(lua, luagee::Value::Table(mt))?;
+                    Ok(match val {
+                        Value::Table(t) => Some(t),
+                        _ => None,
+                    })
                 })
             })
             .ok()
@@ -367,7 +368,7 @@ impl Table {
     /// Removes all keys from this table while keeping its allocated storage.
     pub fn clear(&self) -> Result<()> {
         let id = self.table_id();
-        self.handle.inner.with_lua(|lua| {
+        self.handle.inner()?.with_lua(|lua| {
             lua.clear_table(id)?;
             Ok(())
         })
@@ -378,16 +379,18 @@ impl Table {
     pub fn is_empty(&self) -> bool {
         let id = self.table_id();
         self.handle
-            .inner
-            .with_lua(|lua| {
-                let next = if lua.in_callback() {
-                    lua.vm()
-                        .raw_next(id, luagee::Value::Nil)
-                        .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
-                } else {
-                    lua.with_host_op(|vm| vm.raw_next(id, luagee::Value::Nil))?
-                };
-                Ok(next.is_none())
+            .inner()
+            .and_then(|inner| {
+                inner.with_lua(|lua| {
+                    let next = if lua.in_callback() {
+                        lua.vm()
+                            .raw_next(id, luagee::Value::Nil)
+                            .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
+                    } else {
+                        lua.with_host_op(|vm| vm.raw_next(id, luagee::Value::Nil))?
+                    };
+                    Ok(next.is_none())
+                })
             })
             .unwrap_or(true)
     }
@@ -395,8 +398,7 @@ impl Table {
     /// Returns `true` if both handles refer to the exact same underlying Lua table.
     #[must_use]
     pub fn equals(&self, other: &Table) -> bool {
-        Arc::ptr_eq(&self.handle.inner, &other.handle.inner)
-            && self.handle.value == other.handle.value
+        self.handle.equals(&other.handle)
     }
 }
 
@@ -424,13 +426,17 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let current_key = self.key.take()?;
-        let lua_handle = self.table.lua_handle();
-        let raw_key = match self.table.handle.inner.to_luagee_value(&current_key) {
+        let lua_handle = match self.table.handle.lua() {
+            Ok(lua) => lua,
+            Err(err) => return Some(Err(err)),
+        };
+        let inner = lua_handle.inner();
+        let raw_key = match inner.to_luagee_value(&current_key) {
             Ok(k) => k,
             Err(e) => return Some(Err(e)),
         };
         let id = self.table.table_id();
-        let stepped = self.table.handle.inner.with_lua(|lua| {
+        let stepped = inner.with_lua(|lua| {
             let next_pair = if lua.in_callback() {
                 lua.vm()
                     .raw_next(id, raw_key)
@@ -440,8 +446,8 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
             };
             match next_pair {
                 Some((rk, rv)) => {
-                    let k = self.table.handle.inner.from_luagee_value(lua, rk)?;
-                    let v = self.table.handle.inner.from_luagee_value(lua, rv)?;
+                    let k = inner.from_luagee_value(lua, rk)?;
+                    let v = inner.from_luagee_value(lua, rv)?;
                     Ok(Some((k, v)))
                 }
                 None => Ok(None),
@@ -486,10 +492,12 @@ impl<V: FromLua> Iterator for TableSequence<'_, V> {
                 self.done = true;
                 None
             }
-            Ok(val) => {
-                let lua_handle = self.table.lua_handle();
-                Some(V::from_lua(val, &lua_handle))
-            }
+            Ok(val) => Some(
+                self.table
+                    .handle
+                    .lua()
+                    .and_then(|lua| V::from_lua(val, &lua)),
+            ),
             Err(e) => {
                 self.done = true;
                 Some(Err(e))
@@ -515,24 +523,21 @@ impl Function {
         &self.handle
     }
 
-    fn lua_handle(&self) -> Lua {
-        Lua::from_inner(Arc::clone(&self.handle.inner))
-    }
-
     /// Calls this function with `args` and converts the return values to `R`.
     pub fn call<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let mv = args.into_lua_multi(&lua_handle)?;
         let mut raw_args = Vec::with_capacity(mv.len());
         for v in &mv {
-            raw_args.push(self.handle.inner.to_luagee_value(v)?);
+            raw_args.push(inner.to_luagee_value(v)?);
         }
         let func_val = self.handle.value;
-        let results = self.handle.inner.with_lua(|lua| {
+        let results = inner.with_lua(|lua| {
             let raw_out = lua.call(func_val, &raw_args)?;
             let mut out = MultiValue::with_capacity(raw_out.len());
             for raw in raw_out {
-                out.push_back(self.handle.inner.from_luagee_value(lua, raw)?);
+                out.push_back(inner.from_luagee_value(lua, raw)?);
             }
             Ok(out)
         })?;
@@ -544,18 +549,17 @@ impl Function {
     pub fn environment(&self) -> Option<Table> {
         let func_val = self.handle.value;
         self.handle
-            .inner
-            .with_lua(|lua| {
-                let Some(env) = lua.env(func_val) else {
-                    return Ok(None);
-                };
-                let val = self
-                    .handle
-                    .inner
-                    .from_luagee_value(lua, luagee::Value::Table(env))?;
-                Ok(match val {
-                    Value::Table(t) => Some(t),
-                    _ => None,
+            .inner()
+            .and_then(|inner| {
+                inner.with_lua(|lua| {
+                    let Some(env) = lua.env(func_val) else {
+                        return Ok(None);
+                    };
+                    let val = inner.from_luagee_value(lua, luagee::Value::Table(env))?;
+                    Ok(match val {
+                        Value::Table(t) => Some(t),
+                        _ => None,
+                    })
                 })
             })
             .ok()
@@ -565,14 +569,16 @@ impl Function {
     /// Sets this Lua function's environment table. Returns `Ok(true)` for Lua functions and
     /// `Ok(false)` for native/Rust functions.
     pub fn set_environment(&self, table: Table) -> Result<bool> {
-        if !Arc::ptr_eq(&table.handle.inner, &self.handle.inner) {
+        let inner = self.handle.inner()?;
+        if !table.handle.belongs_to(&inner) {
+            table.handle.inner()?;
             return Err(Error::RuntimeError(
                 "environment table belongs to a different Lua state".to_owned(),
             ));
         }
         let func_val = self.handle.value;
         let env_id = table.table_id();
-        self.handle.inner.with_lua(|lua| {
+        inner.with_lua(|lua| {
             if lua.in_callback() {
                 lua.vm()
                     .set_fenv(func_val, env_id)
@@ -586,8 +592,7 @@ impl Function {
 
 impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.handle.inner, &other.handle.inner)
-            && self.handle.value == other.handle.value
+        self.handle.equals(&other.handle)
     }
 }
 
@@ -634,20 +639,17 @@ impl Thread {
         }
     }
 
-    fn lua_handle(&self) -> Lua {
-        Lua::from_inner(Arc::clone(&self.handle.inner))
-    }
-
     /// Resumes this coroutine with `args`, returning its yielded or returned values.
     pub fn resume<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R> {
-        let lua_handle = self.lua_handle();
+        let lua_handle = self.handle.lua()?;
+        let inner = lua_handle.inner();
         let mv = args.into_lua_multi(&lua_handle)?;
         let mut raw_args = Vec::with_capacity(mv.len());
         for v in &mv {
-            raw_args.push(self.handle.inner.to_luagee_value(v)?);
+            raw_args.push(inner.to_luagee_value(v)?);
         }
         let tid = self.thread_id();
-        let results = self.handle.inner.with_lua(|lua| {
+        let results = inner.with_lua(|lua| {
             match lua.vm_ref().thread_status(tid) {
                 Some(ThreadStatusKind::Fresh | ThreadStatusKind::Suspended) => {}
                 _ => return Err(Error::CoroutineUnresumable),
@@ -656,7 +658,7 @@ impl Thread {
                 ResumeOutcome::Yielded(raw_out) | ResumeOutcome::Returned(raw_out) => {
                     let mut out = MultiValue::with_capacity(raw_out.len());
                     for raw in raw_out {
-                        out.push_back(self.handle.inner.from_luagee_value(lua, raw)?);
+                        out.push_back(inner.from_luagee_value(lua, raw)?);
                     }
                     Ok(out)
                 }
@@ -682,17 +684,19 @@ impl Thread {
     pub fn status(&self) -> ThreadStatus {
         let tid = self.thread_id();
         self.handle
-            .inner
-            .with_lua(|lua| {
-                Ok(match lua.vm_ref().thread_status(tid) {
-                    Some(ThreadStatusKind::Fresh | ThreadStatusKind::Suspended) => {
-                        ThreadStatus::Resumable
-                    }
-                    Some(ThreadStatusKind::Running | ThreadStatusKind::Normal) => {
-                        ThreadStatus::Running
-                    }
-                    Some(ThreadStatusKind::Dead) => ThreadStatus::Finished,
-                    Some(ThreadStatusKind::Error) | None => ThreadStatus::Error,
+            .inner()
+            .and_then(|inner| {
+                inner.with_lua(|lua| {
+                    Ok(match lua.vm_ref().thread_status(tid) {
+                        Some(ThreadStatusKind::Fresh | ThreadStatusKind::Suspended) => {
+                            ThreadStatus::Resumable
+                        }
+                        Some(ThreadStatusKind::Running | ThreadStatusKind::Normal) => {
+                            ThreadStatus::Running
+                        }
+                        Some(ThreadStatusKind::Dead) => ThreadStatus::Finished,
+                        Some(ThreadStatusKind::Error) | None => ThreadStatus::Error,
+                    })
                 })
             })
             .unwrap_or(ThreadStatus::Error)
@@ -701,8 +705,7 @@ impl Thread {
 
 impl PartialEq for Thread {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.handle.inner, &other.handle.inner)
-            && self.handle.value == other.handle.value
+        self.handle.equals(&other.handle)
     }
 }
 
@@ -716,7 +719,7 @@ impl fmt::Debug for Thread {
 
 /// Owned key pinning an arbitrary Lua value in the interpreter's internal registry.
 ///
-/// Automatically unpins the value on [`Drop`] (or immediately via [`Lua::remove_registry_value`]).
+/// Automatically unpins the value on [`Drop`] (or immediately via [`crate::Lua::remove_registry_value`]).
 pub struct RegistryKey {
     handle: Arc<HandleRef>,
 }
@@ -741,7 +744,7 @@ impl fmt::Debug for RegistryKey {
 
 // --- AppData guards ------------------------------------------------------------------------------
 
-/// Shared borrow guard for host application data stored via [`Lua::set_app_data`].
+/// Shared borrow guard for host application data stored via [`crate::Lua::set_app_data`].
 pub struct AppDataRef<'a, T: Any + 'static> {
     guard: RwLockReadGuard<'a, AppDataMap>,
     _marker: PhantomData<&'a T>,
@@ -776,7 +779,7 @@ impl<T: Any + fmt::Debug + 'static> fmt::Debug for AppDataRef<'_, T> {
     }
 }
 
-/// Exclusive mutable borrow guard for host application data stored via [`Lua::set_app_data`].
+/// Exclusive mutable borrow guard for host application data stored via [`crate::Lua::set_app_data`].
 pub struct AppDataRefMut<'a, T: Any + 'static> {
     guard: RwLockWriteGuard<'a, AppDataMap>,
     _marker: PhantomData<&'a mut T>,
