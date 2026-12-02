@@ -681,6 +681,44 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 }
 
 #[test]
+fn alloc_in_arena_and_record_swept_delta_for_table_clones() {
+    let mut heap = Heap::new(1 << 20, [1, 2], 1);
+    heap.fuel.left = 1_000;
+    let source = heap.new_table(0, 0).expect("source");
+    let dead = heap.new_table(0, 0).expect("slot to recycle");
+    let retained = heap.new_table(0, 0).expect("slot to keep past the cursor");
+    heap.tables.begin_collection();
+    heap.tables.keep(source);
+    heap.tables.keep(retained);
+    heap.phase = Phase::Sweeping;
+    heap.tables.sweep(2, |table| table.bytes(), |_, _| {});
+
+    let recycled = heap
+        .clone_table(source, 0, 0)
+        .expect("clone into swept slot");
+    assert_eq!(recycled.index(), dead.index());
+    assert!((recycled.index() as usize) < heap.tables.swept_cursor());
+    assert_eq!(heap.swept_delta, TABLE_SIZE);
+
+    heap.tables.sweep(1, |table| table.bytes(), |_, _| {});
+    let cursor = heap.tables.swept_cursor();
+    let at_cursor = heap.clone_table(source, 0, 0).expect("clone at cursor");
+    assert_eq!(at_cursor.index() as usize, cursor);
+    assert_eq!(heap.swept_delta, TABLE_SIZE);
+
+    heap.tables.sweep(1, |table| table.bytes(), |_, _| {});
+    assert!(heap.tables.is_swept());
+    heap.tables.end_sweep(TABLE_SIZE);
+    let memory_before = heap.memory;
+    let delta_before = heap.swept_delta;
+    heap.clone_table(source, 0, 0)
+        .expect("clone after table sweep completes");
+    let charged = heap.memory - memory_before;
+    assert!(charged > TABLE_SIZE, "this clone grows the arena");
+    assert_eq!(heap.swept_delta - delta_before, charged - TABLE_SIZE);
+}
+
+#[test]
 fn heap_charge_and_add_transient_enforce_exact_ceiling_boundaries() {
     let mut heap = super::Heap::new(1024, [1, 2], 1);
     let ceiling = heap.ceiling();
