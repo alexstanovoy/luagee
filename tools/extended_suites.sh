@@ -210,7 +210,7 @@ run_openra() {
         sha256 "" fuel \
         2e922667f3b548b5e0202806cce437cdac5ee2dcdc62f1e242a32ecf82908082 \
         "" \
-        470247 \
+        369755 \
         597
 }
 
@@ -224,7 +224,7 @@ run_aergo() {
         common_sha256 full_sha256 full_fuel \
         14cd0766e97ce337758c6b8293729a4823f656cd2e0ae2821a8606108bd041b0 \
         744e30d6143a9b5d0dd8dc58dab2afef0c94b540af69a039890fc14b04f874be \
-        22824629 \
+        20399737 \
         45
 }
 
@@ -238,7 +238,7 @@ run_luanti() {
         sha256 "" fuel \
         eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9 \
         "" \
-        47163161 \
+        47161771 \
         25
 }
 
@@ -252,14 +252,14 @@ run_recoil() {
         sha256 "" fuel \
         e387d153391c779833d3f364c6875daf1cd81e4f252d82cf771e08b7ac2012ee \
         "" \
-        2005405 \
+        1679069 \
         40
 }
 
 run_factorio() {
     local golden_raw="6d17fe850ff604e0330f088e7d05fa2bfb773a5308a1d9de428cd73a98c10b3c"
     local golden_sorted="356f3c80936ae75f2fcfbf179be72ed41a17c14e81e42f4aaf81adbc3480cf54"
-    local golden_fuel="10055724"
+    local golden_fuel="10055492"
 
     echo "== fetch factorio-data + serpent (pinned sha256)"
     local fetch_out
@@ -380,7 +380,7 @@ run_faf() {
     local golden_raw="039422df9b60670505aad7e8ae9e30b1bc14e494edbab9f5adf2e0da86920435"
     local golden_sorted="0527512eeec90578aeacc8b22342d4863b37e3781ef79417d531094faf101914"
     local golden_eph="de8b2b07e00483fa810519f4d550ac5ac898796bc66c05003d5281f952751c90"
-    local golden_fuel="200950"
+    local golden_fuel="199554"
 
     echo "== fetch FAForever/fa core Lua modules (pinned sha256)"
     local faf_dir
@@ -465,7 +465,7 @@ run_faf() {
 
 run_kividb() {
     local golden_sha="15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41"
-    local golden_fuel="20706"
+    local golden_fuel="20686"
 
     echo "== fetch kividbio/kividb Lua scripting & parallel-scripts tests (pinned sha256)"
     local kivi_dir
