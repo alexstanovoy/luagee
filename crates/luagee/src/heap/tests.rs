@@ -819,3 +819,16 @@ fn userdata_sweep_reuses_the_penultimate_generation_and_retires_the_last() {
     assert_eq!(heap.udata_head, Some(next.index()));
     assert_eq!(heap.userdata_next(next.index()), None);
 }
+
+#[test]
+fn close_queue_orders_userdata_across_four_billion_allocations() {
+    let mut heap = Heap::new(1 << 20, [1, 2], 1);
+    heap.udata_seq = (u32::MAX - 1).into();
+    let older = heap.new_userdata(Box::new(()), None).unwrap();
+    let newer = heap.new_userdata(Box::new(()), None).unwrap();
+    heap.finalizers.push_back(older);
+    heap.finalizers.push_back(newer);
+    heap.finalizers.sort_by_reverse_creation(&heap.userdata);
+    assert_eq!(heap.finalizers.get(0), Some(newer));
+    assert_eq!(heap.finalizers.get(1), Some(older));
+}

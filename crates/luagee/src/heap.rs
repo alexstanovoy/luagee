@@ -682,11 +682,17 @@ pub(crate) struct Userdata {
     pub(crate) prev: u32,
     /// Next (older) slot index in `Heap`'s intrusive unfinalized-userdata list, or [`NO_LINK`].
     pub(crate) next: u32,
-    /// Monotonic creation sequence number (fits in existing padding; zero byte increase in `Slot<Userdata>`).
-    pub(crate) created_seq: u32,
-    /// Whether this userdata has already been separated for `__gc` finalization (never finalized twice;
-    /// weak-value tables clear finalized userdata).
-    pub(crate) finalized: bool,
+    /// Across all slots, the 32-bit indices and non-repeating 32-bit generations allow fewer than
+    /// 2^64 successful allocations. This sequence therefore never wraps.
+    created_seq: u64,
+}
+
+impl Userdata {
+    /// A separated object is no longer on the intrusive list. Its previous link points to itself,
+    /// which cannot occur on the list and uses no extra space in an arena slot.
+    fn is_finalized(&self, index: u32) -> bool {
+        self.prev == index
+    }
 }
 
 impl std::fmt::Debug for Userdata {
@@ -739,7 +745,7 @@ pub(crate) struct Heap {
     /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
     pub(crate) udata_head: Option<u32>,
     /// Monotonic userdata creation counter for preserving strict reverse creation order across `Lua::close`.
-    udata_seq: u32,
+    udata_seq: u64,
     /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
     pub(crate) finalizers: FinalizerQueue,
     /// Temporary list staging dead finalizable userdata during `AtomicStage::SeparateFinalizers` before commit.
@@ -966,7 +972,7 @@ impl FinalizerQueue {
 
     /// Restores strict reverse creation order when `Lua::close` merges already-pending and newly-separated finalizers.
     pub(crate) fn sort_by_reverse_creation(&mut self, userdata: &Arena<Userdata>) {
-        self.items.make_contiguous().sort_by(|&a, &b| {
+        self.items.make_contiguous().sort_unstable_by(|&a, &b| {
             userdata
                 .get(b)
                 .created_seq
@@ -1324,7 +1330,7 @@ impl Heap {
     #[inline]
     pub(crate) fn is_weak_value_alive(&self, value: SlotVal) -> bool {
         match value {
-            SlotVal::Userdata(u) => self.userdata.is_marked(u) && !self.userdata.get(u).finalized,
+            SlotVal::Userdata(u) => self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index()),
             other => self.is_weak_key_alive(other),
         }
     }
@@ -1590,7 +1596,7 @@ impl Heap {
                 }
             };
             if let Some(ud) = freed {
-                if !ud.finalized {
+                if !ud.is_finalized(i as u32) {
                     self.unlink_freed_userdata_links(i as u32, ud.prev, ud.next);
                 }
                 drop(ud);
@@ -1629,10 +1635,10 @@ impl Heap {
                 .as_mut()
                 .expect("unlinking a live userdata");
             debug_assert!(
-                !ud.finalized,
+                !ud.is_finalized(idx),
                 "only unfinalized userdata live in udata_unfinalized"
             );
-            let prev = std::mem::replace(&mut ud.prev, NO_LINK);
+            let prev = std::mem::replace(&mut ud.prev, idx);
             let next = std::mem::replace(&mut ud.next, NO_LINK);
             (prev, next)
         };
@@ -1681,11 +1687,10 @@ impl Heap {
         for i in start..end {
             let id = self.staged_finalizers.items[i];
             if !self.userdata.is_marked(id)
-                && !self.userdata.get(id).finalized
+                && !self.userdata.get(id).is_finalized(id.index())
                 && self.has_gc_metamethod(id.index())
             {
                 self.unlink_unfinalized_userdata(id.index());
-                self.userdata.get_mut(id).finalized = true;
                 self.finalizers.push_back(id);
                 committed = true;
             }
@@ -1712,7 +1717,6 @@ impl Heap {
         if self.has_gc_metamethod(idx) {
             let id = self.userdata.id_at(idx);
             self.unlink_unfinalized_userdata(idx);
-            self.userdata.get_mut(id).finalized = true;
             self.finalizers.push_back(id);
             self.count_gray();
         }
@@ -2027,7 +2031,7 @@ impl Heap {
             .checked_add(USERDATA_SIZE)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let ceiling = self.ceiling();
-        let seq = self.udata_seq.wrapping_add(1);
+        let seq = self.udata_seq + 1;
         let id = alloc_in_arena(
             &mut self.userdata,
             &mut self.memory,
@@ -2043,7 +2047,6 @@ impl Heap {
                 prev: NO_LINK,
                 next: NO_LINK,
                 created_seq: seq,
-                finalized: false,
             },
         )?;
         self.udata_seq = seq;
