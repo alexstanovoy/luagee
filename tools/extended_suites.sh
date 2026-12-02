@@ -20,6 +20,10 @@ extract_field() { # line key
 }
 
 run_factorio() {
+    local golden_raw="6d17fe850ff604e0330f088e7d05fa2bfb773a5308a1d9de428cd73a98c10b3c"
+    local golden_sorted="356f3c80936ae75f2fcfbf179be72ed41a17c14e81e42f4aaf81adbc3480cf54"
+    local golden_fuel="10020571"
+
     echo "== fetch factorio-data + serpent (pinned sha256)"
     local fetch_out
     fetch_out=$(tools/suites/fetch_factorio.sh)
@@ -51,6 +55,9 @@ run_factorio() {
     local seed_b_sha gc_sha
     seed_b_sha=$(extract_field "$seed_b_line" raw_pairs_sha256)
     gc_sha=$(extract_field "$gc_line" raw_pairs_sha256)
+    [ "$native_raw_sha" = "$golden_raw" ] || { echo "FAIL: Factorio raw_pairs_sha256 ($native_raw_sha) != golden ($golden_raw)" >&2; exit 1; }
+    [ "$native_sorted_sha" = "$golden_sorted" ] || { echo "FAIL: Factorio sorted_sha256 ($native_sorted_sha) != golden ($golden_sorted)" >&2; exit 1; }
+    [ "$native_fuel" = "$golden_fuel" ] || { echo "FAIL: Factorio fuel ($native_fuel) != golden ($golden_fuel)" >&2; exit 1; }
     [ "$native_raw_sha" = "$seed_b_sha" ] || { echo "FAIL: hash-key A != B"; exit 1; }
     [ "$native_raw_sha" = "$gc_sha" ] || { echo "FAIL: GcStress::Off != GcStress::Incremental"; exit 1; }
 
