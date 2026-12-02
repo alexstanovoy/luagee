@@ -740,6 +740,10 @@ fn read_module(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, LuaError>
     read_module_source(vm, name).map_err(|message| vm.error(message))
 }
 
+#[allow(
+    clippy::ptr_arg,
+    reason = "the owned buffer's capacity is charged during compilation"
+)]
 fn owned_source_capacity(source: &Cow<'_, [u8]>) -> usize {
     match source {
         Cow::Owned(bytes) => bytes.capacity(),
