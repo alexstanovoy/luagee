@@ -702,6 +702,7 @@ impl Table {
                 }
             }
         }
+        dst.meta_mode = self.meta_mode;
         dst
     }
 }

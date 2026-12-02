@@ -643,3 +643,35 @@ fn weak_key_table_append_migration_barriers_values_under_gc() {
         assert_eq!(out, vec![Value::Boolean(true)], "stress={stress:?}");
     }
 }
+
+#[test]
+fn table_clone_preserves_weak_metatable_mode() {
+    let script = b"
+        local clone = require('table.clone')
+        for _, mode in ipairs({ 'k', 'v', 'kv' }) do
+            local mt = clone({ __mode = mode })
+            local t = setmetatable({}, mt)
+            local k = { tag = 'k' }
+            local v = { tag = 'v' }
+            t[k] = v
+            if mode == 'k' then
+                k = nil
+            elseif mode == 'v' then
+                v = nil
+            else
+                k = nil
+                v = nil
+            end
+            collectgarbage('collect')
+            collectgarbage('collect')
+            assert(next(t) == nil, 'cloned __mode=' .. mode .. ' must collect')
+        end
+        return true
+    ";
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = new_lua(Limits::DEFAULT);
+        lua.set_gc_stress(stress);
+        let out = lua.exec("clone_weak_mt", script).expect("clone weak mt");
+        assert_eq!(out, vec![Value::Boolean(true)], "stress={stress:?}");
+    }
+}
