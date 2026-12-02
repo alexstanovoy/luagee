@@ -1345,10 +1345,14 @@ impl Vm {
         while frame_idx > 0 {
             frame_idx -= 1;
             let frame = self.frames[frame_idx];
-            if remaining == 1 {
-                return Some(EnvTarget::LuaFunc(frame.function));
+            // A synchronous native tail call still has its Lua frame on the VM stack.
+            // LuaJIT elides that caller, but its protected or native parent still counts.
+            if self.call_site != CallSite::Tail || frame_idx + 1 != self.frames.len() {
+                if remaining == 1 {
+                    return Some(EnvTarget::LuaFunc(frame.function));
+                }
+                remaining -= 1;
             }
-            remaining -= 1;
             let (hit, emitted) = drain_c_conts(&mut cont_idx, frame_idx, &mut remaining);
             if hit {
                 return Some(EnvTarget::Native);

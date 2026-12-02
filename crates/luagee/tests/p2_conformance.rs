@@ -320,3 +320,24 @@ fn debug_traceback_and_getinfo_conformance() {
         .expect("debug traceback and getinfo");
     assert_eq!(out, vec![Value::Boolean(true)]);
 }
+
+#[test]
+fn tail_called_getfenv_sees_the_surviving_lua_or_protected_caller() {
+    let mut lua = new_lua();
+    let values = lua
+        .exec(
+            "tail_env",
+            br"
+        local get = getfenv
+        local function tail() return get(1) end
+        local function outer() local env = tail(); return env end
+        local caller_env = {}
+        setfenv(tail, {})
+        setfenv(outer, caller_env)
+        local ok, protected_env = pcall(tail)
+        return outer() == caller_env, ok, protected_env == _G
+    ",
+        )
+        .unwrap();
+    assert_eq!(values, vec![Value::Boolean(true); 3]);
+}
