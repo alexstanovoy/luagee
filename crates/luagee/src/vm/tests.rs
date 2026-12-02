@@ -415,6 +415,63 @@ fn suspended_gsub_table_lookup_pays_for_tracing_its_continuation() {
 }
 
 #[test]
+fn writing_an_existing_finalizer_keeps_incremental_separation_progress() {
+    let mut lua = fresh_gc_lua();
+    let writer = lua
+        .exec(
+            "finalizer_writes",
+            br#"
+            local anchor = newproxy(true)
+            local metatable = getmetatable(anchor)
+            local finalize = function() end
+            metatable.__gc = finalize
+            for _ = 1, 64 do newproxy(anchor) end
+            return function() metatable.__gc = finalize end
+            "#,
+        )
+        .unwrap()[0];
+    lua.pin(writer).unwrap();
+    lua.call(writer, &[]).unwrap();
+    let vm = lua.vm();
+    vm.gc_start().unwrap();
+    assert!(vm.trace_gray(usize::MAX).unwrap());
+    let mut budget = 1;
+    loop {
+        vm.heap.fuel.left = budget;
+        assert!(matches!(
+            vm.gc_advance(usize::MAX),
+            Err(crate::LuaError::Limit(Limit::FuelPerCall))
+        ));
+        if vm.heap.staged_finalizers.len() > 0 {
+            break;
+        }
+        budget += 1;
+        assert!(
+            budget <= 256,
+            "the collector never reached finalizer separation"
+        );
+    }
+    let staged = vm.heap.staged_finalizers.len();
+    assert!(matches!(
+        vm.gc_atomic_stage,
+        super::AtomicStage::SeparateFinalizers { .. }
+    ));
+
+    // Execute only the writer between two explicitly fueled collector slices.
+    vm.gc_threshold = usize::MAX;
+    lua.call(writer, &[]).unwrap();
+    let vm = lua.vm();
+    vm.heap.fuel.left = budget;
+    assert!(matches!(
+        vm.gc_advance(usize::MAX),
+        Err(crate::LuaError::Limit(Limit::FuelPerCall))
+    ));
+    assert!(vm.heap.staged_finalizers.len() > staged);
+    vm.heap.fuel.left = AMPLE;
+    vm.gc_complete().unwrap();
+}
+
+#[test]
 fn a_new_lua_frame_requires_memory_even_when_value_slots_are_already_reserved() {
     let mut lua = fresh_gc_lua();
     let function = lua.load("frame_memory", b"return 47").unwrap();

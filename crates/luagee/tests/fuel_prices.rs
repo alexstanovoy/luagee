@@ -335,11 +335,8 @@ fn concatenating_one_primitive_run_only_pays_for_one_copy_and_one_intern() {
             b"return function(a, b, c, d) return a .. b .. c .. d end",
         )
         .unwrap()[0];
-    let parts = [b'a', b'b', b'c', b'd'].map(|byte| lua.string(&[byte; 16]).unwrap());
-    let expected: Vec<_> = [b'a', b'b', b'c', b'd']
-        .into_iter()
-        .flat_map(|byte| [byte; 16])
-        .collect();
+    let parts = (*b"abcd").map(|byte| lua.string(&[byte; 16]).unwrap());
+    let expected: Vec<_> = (*b"abcd").into_iter().flat_map(|byte| [byte; 16]).collect();
     let expected = lua.string(&expected).unwrap();
     lua.begin_tick();
     let before = lua.tick_fuel_left();

@@ -441,6 +441,14 @@ fn bytecode_reads_preserve_receivers_through_cold_fields_and_cached_tombstones()
             local function call(amount) return object:method(amount) end
             assert(call(2) == 19)
             assert(call(3) == 20)
+            local function read(target)
+                local untouched, field = 31, target.answer
+                return untouched, field
+            end
+            for _ = 1, 2 do
+                local untouched, field = read(object)
+                assert(untouched == 31 and field == 17)
+            end
             object.method = nil
             setmetatable(object, {__index = {method = method}})
             assert(call(6) == 23)
@@ -461,8 +469,21 @@ fn bytecode_reads_preserve_receivers_through_cold_fields_and_cached_tombstones()
                 assert(observed[1] ~= nil, "method receiver lost before evaluating arguments")
                 return 19
             end
-            local ok, err = pcall(function() receiver():absent(argument()) end)
+            local function absent()
+                local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z
+                local actual_argument = argument
+                return receiver():absent(actual_argument())
+            end
+            local ok, err = pcall(absent)
             assert(not ok and err:find("attempt to call method 'absent' (a nil value)", 1, true), err)
+
+            local sparse = setmetatable({11, 22, 33}, {__index = function(_, key)
+                assert(key == 2)
+                return 20
+            end})
+            sparse[2] = nil
+            local index = 2
+            assert(sparse[index] == 20)
             "#,
         )
         .unwrap_or_else(|error| panic!("method lookup under {stress:?}: {error}"));
@@ -567,6 +588,63 @@ fn error_handler_can_collect_after_a_tail_callee_fails_to_enter() {
             return target()
         end, inspect)
         assert(not ok and err:find("stack overflow", 1, true), err)
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_native_newindex_error_names_the_receiver_at_the_faulting_instruction() {
+    for stress in GC_MODES {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS_A).unwrap();
+        lua.set_gc_stress(stress);
+        let reject = lua
+            .function(
+                "reject",
+                Arc::new(|vm, _| Err(vm.error("attempt to write a string value"))),
+            )
+            .unwrap();
+        lua.set_global("reject_write", reject).unwrap();
+        lua.exec(
+            "reject_newindex",
+            br#"
+            getmetatable("").__newindex = reject_write
+            local function write()
+                do
+                    local receiver = "value"
+                    receiver.field = 13
+                end
+            end
+            local ok, message = pcall(write)
+            assert(not ok and message:find("attempt to write local 'receiver' (a string value)", 1, true), message)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("named __newindex error under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn ordinary_returns_pad_a_missing_result_and_drop_an_ignored_result() {
+    run_capture(
+        Limits::DEFAULT,
+        KEYS_A,
+        GcStress::Full,
+        r#"
+        local function empty(unused) return end
+        local padded = empty(17)
+        assert(padded == nil)
+
+        local finalized = false
+        local function allocate()
+            local proxy = newproxy(true)
+            getmetatable(proxy).__gc = function() finalized = true end
+            return proxy
+        end
+        local function discard()
+            allocate()
+            return finalized
+        end
+        assert(discard(), "an ignored return remained on the stack")
         "#,
     )
     .unwrap();
