@@ -194,3 +194,66 @@ fn coroutine_lookup_fuel_failure_reports_the_pending_missing_read() {
         );
     }
 }
+
+#[test]
+fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
+    for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+        let mut lua = Lua::new(
+            Limits::DEFAULT.with_call_depth(8),
+            Keys {
+                hash: [17, 19],
+                random: 23,
+            },
+        )
+        .unwrap();
+        lua.set_gc_stress(stress);
+        let globals = lua.globals();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&reads);
+        lua.vm()
+            .observe_missing_reads(
+                &[globals],
+                Some(Arc::new(move |_, key| {
+                    capture.lock().unwrap().push(key.to_vec());
+                })),
+            )
+            .unwrap();
+        lua.exec(
+            "=lookup_unwind",
+            br#"
+            local function at_limit(read, handler)
+                setmetatable(_G, {__index = handler})
+                local callees = {}
+                for i = 1, 71 do callees[i] = pcall end
+                callees[72] = read
+                local thread = coroutine.create(function()
+                    return pcall(unpack(callees))
+                end)
+                local results = {coroutine.resume(thread)}
+                assert(results[1] and results[#results - 1] == false)
+                assert(results[#results]:find("stack overflow", 1, true))
+            end
+            at_limit(function() return LuaBlocked end, function() error("handler ran") end)
+            at_limit(function() return BuiltinBlocked end, tostring)
+            at_limit(function() return NativeBlocked end, coroutine.yield)
+
+            setmetatable(_G, {__index = setmetatable({}, {__index = function(_, key)
+                coroutine.yield(key)
+                error("lookup failed", 0)
+            end})})
+            local thread = coroutine.create(function() return Uncaught end)
+            local ok, value = coroutine.resume(thread)
+            assert(ok and value == "Uncaught")
+            ok, value = coroutine.resume(thread)
+            assert(not ok and value == "lookup failed")
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("lookup unwind under {stress:?}: {error}"));
+        assert_eq!(
+            *reads.lock().unwrap(),
+            ["LuaBlocked", "BuiltinBlocked", "NativeBlocked", "Uncaught"]
+                .map(|key| key.as_bytes().to_vec()),
+            "lookup notifications under {stress:?}"
+        );
+    }
+}

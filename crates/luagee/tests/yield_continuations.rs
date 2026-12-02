@@ -23,6 +23,469 @@ const KEYS_C: Keys = Keys {
     random: 0x0bad_f00d_cafe_babe,
 };
 
+const GC_MODES: [GcStress; 3] = [GcStress::Off, GcStress::Full, GcStress::Incremental];
+
+#[test]
+fn host_yield_results_resumes_metamethods_and_respects_native_boundaries() {
+    for stress in GC_MODES {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS_A).unwrap();
+        lua.set_gc_stress(stress);
+        let yield_values = lua
+            .function(
+                "yield_values",
+                Arc::new(|vm, _| {
+                    vm.yield_results(&[Value::Number(17.0), Value::Nil, Value::Boolean(false)])
+                }),
+            )
+            .unwrap();
+        lua.set_global("yield_values", yield_values).unwrap();
+        let call_from_host = lua
+            .function(
+                "call_from_host",
+                Arc::new(|vm, args| {
+                    let function = vm.check_any(args, 0)?;
+                    let results = vm.call(function, &[])?;
+                    vm.results(&results)
+                }),
+            )
+            .unwrap();
+        lua.set_global("call_from_host", call_from_host).unwrap();
+        lua.exec(
+            "=host_yield",
+            br##"
+            local ok, err = pcall(yield_values)
+            assert(not ok and err == "attempt to yield from outside a coroutine")
+
+            local thread = coroutine.create(function()
+                local object = setmetatable({}, {__add = yield_values})
+                return 10 + (object + 1)
+            end)
+            local function expect_yield(...)
+                local ok, number, hole, flag = ...
+                assert(select("#", ...) == 4 and ok and number == 17 and hole == nil and flag == false)
+            end
+            expect_yield(coroutine.resume(thread))
+            assert(coroutine.status(thread) == "suspended")
+            local resumed, result = coroutine.resume(thread, 23, 99)
+            assert(resumed and result == 33 and coroutine.status(thread) == "dead")
+
+            thread = coroutine.create(function()
+                call_from_host(yield_values)
+            end)
+            ok, err = coroutine.resume(thread)
+            assert(not ok and err:find("attempt to yield across metamethod/C-call boundary", 1, true))
+            assert(coroutine.status(thread) == "dead")
+            "##,
+        )
+        .unwrap_or_else(|error| panic!("host yields under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn errors_and_tracebacks_follow_lua_callers_across_continuation_boundaries() {
+    for stress in GC_MODES {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS_A).unwrap();
+        lua.set_gc_stress(stress);
+        lua.exec(
+            "locations",
+            br#"local function raise() error("wrong value", 2) end
+            local function ordinary() raise() end
+            local object = setmetatable({}, {__add = raise, __concat = raise})
+            local function add() local value = object + object end
+            local function concat() local value = object .. object end
+            local function bad_tail() return table.sort(false) end
+            local function call_tail() local result = bad_tail() end
+            local ok, err = pcall(ordinary)
+            assert(not ok and err == "locations:2: wrong value", err)
+            ok, err = pcall(add)
+            assert(not ok and err == "locations:4: wrong value", err)
+            ok, err = pcall(concat)
+            assert(not ok and err == "locations:5: wrong value", err)
+            ok, err = pcall(raise)
+            assert(not ok and err == "wrong value", err)
+            ok, err = coroutine.resume(coroutine.create(raise))
+            assert(not ok and err == "wrong value", err)
+            ok, err = pcall(call_tail)
+            assert(not ok and err == "locations:7: bad argument #1 to 'bad_tail' (table expected, got boolean)", err)
+            ok, err = pcall(bad_tail)
+            assert(not ok and err == "bad argument #1 to '?' (table expected, got boolean)", err)
+
+            local function named() return (debug.traceback()) end
+            local trace = named()
+            assert(trace:find("in function 'named'", 1, true), trace)
+            ok, trace = pcall(named)
+            assert(ok and not trace:find("in function 'named'", 1, true), trace)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("error locations under {stress:?}: {error}"));
+        let boundary = lua.load("=boundary", b"return table.sort(false)").unwrap();
+        assert!(matches!(
+            lua.call(boundary, &[]),
+            Err(Error::Runtime { message, .. }) if message == "bad argument #1 to '?' (table expected, got boolean)"
+        ));
+    }
+}
+
+#[test]
+fn tostring_metamethod_forwards_multiple_results_through_protected_calls() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r##"
+            local boxed = setmetatable({}, {__tostring = function(self)
+                local reply = coroutine.yield(self)
+                return reply, nil, "tail"
+            end})
+            local thread = coroutine.create(function()
+                return pcall(tostring, boxed)
+            end)
+            local ok, value = coroutine.resume(thread)
+            assert(ok and value == boxed)
+            local function check(...)
+                local resumed, protected, first, hole, tail = ...
+                assert(select("#", ...) == 5)
+                assert(resumed and protected and first == 27 and hole == nil and tail == "tail")
+            end
+            check(coroutine.resume(thread, 27))
+            assert(coroutine.status(thread) == "dead")
+            "##,
+        )
+        .unwrap_or_else(|error| panic!("tostring under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn concat_combines_primitive_runs_after_yielding_and_names_bad_operands() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local object = setmetatable({}, {__concat = function(left, right)
+                assert(type(left) == "table" and right == "right")
+                return coroutine.yield("concat")
+            end})
+            local thread = coroutine.create(function()
+                local a, b, c, d = "a", 2, "c", "right"
+                return a .. b .. c .. object .. d
+            end)
+            local ok, value = coroutine.resume(thread)
+            assert(ok and value == "concat")
+            ok, value = coroutine.resume(thread, "middle")
+            assert(ok and value == "a2cmiddle")
+
+            local function bad_concat()
+                local good, bad = "joined", false
+                return bad .. good
+            end
+            local success, message = pcall(bad_concat)
+            assert(not success and message:find("attempt to concatenate local 'bad' (a boolean value)", 1, true), message)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("concat under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn table_move_checks_equality_only_for_potential_rightward_overlap() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local calls = 0
+            local mt = {__eq = function()
+                calls = calls + 1
+                return coroutine.yield("distinct tables")
+            end}
+            local source = setmetatable({"a", "b", "c"}, mt)
+            local target = setmetatable({}, mt)
+            table.move(source, 1, 3, 1, target)
+            assert(calls == 0 and target[1] == "a" and target[3] == "c")
+            table.move(source, 1, 3, 4, target)
+            assert(calls == 0 and target[4] == "a" and target[6] == "c")
+            local other = setmetatable({}, {__eq = function() error("wrong equality handler") end})
+            table.move(source, 1, 3, 2, other)
+            assert(calls == 0 and other[2] == "a" and other[4] == "c")
+            local thread = coroutine.create(function()
+                return rawequal(table.move(source, 1, 3, 3, target), target)
+            end)
+            local ok, value = coroutine.resume(thread)
+            assert(ok and value == "distinct tables" and calls == 1)
+            ok, value = coroutine.resume(thread, false)
+            assert(ok and value and target[3] == "a" and target[4] == "b" and target[5] == "c")
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("table.move under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn table_move_refuses_a_stalled_endpoint_before_writing() {
+    for stress in GC_MODES {
+        let mut lua = Lua::new(Limits::DEFAULT, KEYS_A).unwrap();
+        lua.set_gc_stress(stress);
+        let entry = lua
+            .exec(
+                "=move",
+                br#"
+                local source = {[-2147483648] = "copied"}
+                destination = {"untouched"}
+                return function() table.move(source, 2^53, 2^53 + 2, 1, destination) end
+                "#,
+            )
+            .unwrap()[0];
+        assert!(matches!(
+            lua.call(entry, &[]),
+            Err(Error::Limit(Limit::FuelPerCall | Limit::FuelPerTick))
+        ));
+        lua.begin_tick();
+        lua.exec("=check_move", br#"assert(destination[1] == "untouched")"#)
+            .unwrap();
+    }
+}
+
+#[test]
+fn foreachi_visits_a_singleton_and_skips_empty_arrays() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r##"
+            local function visit(index, value)
+                return coroutine.yield(index, value)
+            end
+            assert(select("#", table.foreachi({}, visit)) == 0)
+            local thread = coroutine.create(function()
+                return table.foreachi({41}, visit)
+            end)
+            local ok, index, value = coroutine.resume(thread)
+            assert(ok and index == 1 and value == 41)
+            local resumed, stop = coroutine.resume(thread, false)
+            assert(resumed and stop == false and coroutine.status(thread) == "dead")
+            "##,
+        )
+        .unwrap_or_else(|error| panic!("table.foreachi under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn primitive_sort_handles_partition_edges_for_numbers_and_strings() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT.with_fuel_per_call(5_000_000).with_fuel_per_tick(5_000_000),
+            KEYS_A,
+            stress,
+            r#"
+            local inputs = {
+                {2, 1}, {1, 2}, {3, 1, 2}, {4, 3, 2, 1}, {1, 2, 3, 4},
+                {4, 4, 4, 4}, {4, 2, 1, 7, 6, 3, 5}, {3, 2, 3, 2, 1, 2, 3, 1},
+                {"long prefix---c", "long prefix---a", "long prefix---e", "long prefix---b",
+                 "long prefix---d", "long prefix---b"},
+            }
+            for _, input in ipairs(inputs) do
+                local expected = {}
+                for i = 1, #input do
+                    local value, j = input[i], i
+                    while j > 1 and value < expected[j - 1] do
+                        expected[j] = expected[j - 1]
+                        j = j - 1
+                    end
+                    expected[j] = value
+                end
+                table.sort(input)
+                assert(#input == #expected)
+                for i = 1, #expected do assert(input[i] == expected[i], "wrong sorted value at " .. i) end
+            end
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("primitive sort under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn gsub_counts_fast_replacements_and_advances_past_empty_table_matches() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local text, count = string.gsub("ababa", "a", 17, 2)
+            assert(text == "17b17ba" and count == 2)
+            text, count = string.gsub("ababa", "a", {a = "x"}, 2)
+            assert(text == "xbxba" and count == 2)
+            text, count = string.gsub("ab", "()", setmetatable({[1] = "<", [3] = ">"}, {}))
+            assert(text == "<ab>" and count == 3)
+            text, count = string.gsub("ab", "()", setmetatable({}, {__index = { [1] = "<", [3] = ">" }}))
+            assert(text == "<ab>" and count == 3)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("gsub under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn resumed_comparisons_keep_named_locals_and_release_each_temporary_operand() {
+    run_capture(
+        Limits::DEFAULT,
+        KEYS_A,
+        GcStress::Full,
+        r#"
+        local finalized = 0
+        local anchor = newproxy(true)
+        local mt = getmetatable(anchor)
+        mt.__gc = function() finalized = finalized + 1 end
+        mt.__eq = function() return coroutine.yield("compare") end
+        local function make() return newproxy(anchor) end
+        local function run(case)
+            local keep, left, right = 313, anchor, make()
+            if case == 1 then
+                if make() == right then return finalized, keep, left, right end
+            elseif case == 2 then
+                if left == make() then return finalized, keep, left, right end
+            else
+                if left == right then return finalized, keep, left, right end
+            end
+        end
+        for case = 1, 3 do
+            collectgarbage("collect")
+            local before = finalized
+            local thread = coroutine.create(run)
+            local ok, event = coroutine.resume(thread, case)
+            assert(ok and event == "compare")
+            local resumed, count, keep, left, right = coroutine.resume(thread, true)
+            assert(resumed and keep == 313 and rawequal(left, anchor) and type(right) == "userdata")
+            local expected = before + (case <= 2 and 1 or 0)
+            assert(count == expected, "wrong operand lifetime at case " .. case)
+        end
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn bytecode_reads_preserve_receivers_through_cold_fields_and_cached_tombstones() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local function method(self, offset) return self.answer + offset end
+            local object = {first = 0, answer = 17, method = method}
+            local function call(amount) return object:method(amount) end
+            assert(call(2) == 19)
+            assert(call(3) == 20)
+            object.method = nil
+            setmetatable(object, {__index = {method = method}})
+            assert(call(6) == 23)
+            local writes = 0
+            getmetatable(object).__newindex = function() writes = writes + 1 end
+            object.answer = 31
+            object.missing = true
+            assert(writes == 1 and call(6) == 37 and rawget(object, "missing") == nil)
+
+            local observed = setmetatable({}, {__mode = "v"})
+            local function receiver()
+                local table = {}
+                observed[1] = table
+                return table
+            end
+            local function argument()
+                collectgarbage("collect")
+                assert(observed[1] ~= nil, "method receiver lost before evaluating arguments")
+                return 19
+            end
+            local ok, err = pcall(function() receiver():absent(argument()) end)
+            assert(not ok and err:find("attempt to call method 'absent' (a nil value)", 1, true), err)
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("method lookup under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn primitive_coercion_and_comparison_preserve_operands_and_argument_errors() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r#"
+            local function arithmetic(text, rhs)
+                local bonus, sum, negative = 10, text + rhs, -text
+                return sum + bonus, negative
+            end
+            local function compare(a, b, equal)
+                return a < b, b < a, a < equal, a <= equal, a <= b, b <= a
+            end
+            local total, negative = arithmetic("12", 7)
+            assert(total == 29 and negative == -12)
+            for _, values in ipairs({{1, 2, 1}, {"alpha", "beta", "alpha"}}) do
+                local lt, reversed, same, le, lower, higher = compare(unpack(values))
+                assert(lt and not reversed and not same and le and lower and not higher)
+            end
+
+            local function invalid(operation)
+                local invalid = false
+                local result
+                if operation == 1 then result = 3 + invalid
+                elseif operation == 2 then result = -invalid
+                elseif operation == 3 then result = #invalid
+                elseif operation == 4 then result = invalid.field
+                else invalid.field = 12 end
+                return result
+            end
+            for operation = 1, 5 do
+                local ok, message = pcall(invalid, operation)
+                assert(not ok and message:find("local 'invalid' (a boolean value)", 1, true), message)
+            end
+            "#,
+        )
+        .unwrap_or_else(|error| panic!("primitive operations under {stress:?}: {error}"));
+    }
+}
+
+#[test]
+fn dead_coroutines_release_results_while_the_thread_handle_stays_live() {
+    for stress in GC_MODES {
+        run_capture(
+            Limits::DEFAULT,
+            KEYS_A,
+            stress,
+            r##"
+            local watched = setmetatable({}, {__mode = "v"})
+            local thread = coroutine.create(function()
+                local object, hole, flag = coroutine.yield("ready")
+                watched[1] = object
+                return object, hole, flag
+            end)
+            local ok, phase = coroutine.resume(thread)
+            assert(ok and phase == "ready")
+            local function complete(...)
+                local resumed, object, hole, flag = ...
+                assert(select("#", ...) == 4 and resumed and type(object) == "table" and hole == nil and flag == false)
+            end
+            complete(coroutine.resume(thread, {}, nil, false))
+            collectgarbage("collect")
+            assert(coroutine.status(thread) == "dead" and watched[1] == nil)
+
+            local tail = coroutine.create(function() return coroutine.yield("tail") end)
+            ok, phase = coroutine.resume(tail)
+            assert(ok and phase == "tail")
+            complete(coroutine.resume(tail, {}, nil, false))
+            "##,
+        )
+        .unwrap_or_else(|error| panic!("dead coroutine storage under {stress:?}: {error}"));
+    }
+}
+
 #[test]
 fn completed_comparison_does_not_root_its_discarded_result() {
     let source = r#"

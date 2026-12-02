@@ -108,6 +108,65 @@ fn a_call_from_a_host_callback_pays_both_boundary_crossings_and_one_for_the_call
     }
 }
 
+#[test]
+fn resumable_builtins_charge_host_calls_and_return_every_result_to_the_callback() {
+    let mut lua = interpreter(1 << 20);
+    let functions = lua
+        .exec(
+            "read_protected_call",
+            b"return tostring, pcall, function(value) return value, nil, value + 1 end",
+        )
+        .unwrap();
+    let [tostring, pcall, body] = functions.as_slice() else {
+        panic!("expected three functions");
+    };
+    let (tostring, pcall, body) = (*tostring, *pcall, *body);
+    let text = lua.string(b"already a string").unwrap();
+    let nested = lua
+        .function(
+            "nested",
+            Arc::new(move |vm, _| {
+                let before = vm.fuel_left();
+                assert_eq!(vm.call(tostring, &[text])?, [text]);
+                // 1 fuel entering, 1 for the native call, 1 returning.
+                assert_eq!(before - vm.fuel_left(), 3);
+                let results = vm.call(pcall, &[body, Value::Number(7.0)])?;
+                vm.results(&results)
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        lua.call(nested, &[]).unwrap(),
+        [
+            Value::Boolean(true),
+            Value::Number(7.0),
+            Value::Nil,
+            Value::Number(8.0)
+        ]
+    );
+}
+
+#[test]
+fn default_sort_fuel_counts_comparisons_and_writes_at_partition_edges() {
+    let mut lua = interpreter(1 << 20);
+    for (source, fuel) in [
+        ("return table.sort, {1, 2, 3, 4}", 13),
+        ("return table.sort, {4, 4, 4, 4}", 16),
+        (
+            "return table.sort, {'alphabetabcdefgh', 'alphabetabcdefgh'}",
+            4,
+        ),
+    ] {
+        let inputs = lua.exec("sort_inputs", source.as_bytes()).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        assert!(lua.call(inputs[0], &inputs[1..]).unwrap().is_empty());
+        // Host entry and native call, one per comparison, and one per write.
+        // The string comparison also pays for its sixteen bytes.
+        assert_eq!(before - lua.tick_fuel_left(), fuel, "{source}");
+    }
+}
+
 /// A block of ordinary code, about 280 bytes: `docs/embedding.md` quotes what loading it repeated costs.
 const ORDINARY: &str = "do
   local function clamp(value, low, high)
