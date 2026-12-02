@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::fuel::Fuel;
-use crate::proto::ProtoInstance;
+use crate::proto::Proto;
 use crate::table::{Table, WeakMode};
 use crate::value::{Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
@@ -648,7 +648,7 @@ impl std::fmt::Debug for NativeFn {
 #[derive(Debug)]
 pub(crate) enum Function {
     Lua {
-        proto: Arc<ProtoInstance>,
+        proto: Arc<Proto>,
         upvalues: Box<[LocalHandle]>,
         env: LocalHandle,
     },
@@ -790,10 +790,10 @@ pub(crate) enum Partial {
     /// A compiled prototype tree: constants from `const_idx`, then child `protos` from `child_idx`, with an
     /// iterative DFS parent stack bounded by `Limits::syntax_depth`.
     Proto {
-        proto: Arc<crate::proto::ProtoInstance>,
+        proto: Arc<crate::proto::Proto>,
         const_idx: usize,
         child_idx: usize,
-        parents: Vec<(Arc<crate::proto::ProtoInstance>, usize)>,
+        parents: Vec<(Arc<crate::proto::Proto>, usize)>,
     },
 }
 
@@ -1108,12 +1108,6 @@ const _: () = {
     assert!(std::mem::size_of::<Slot<SlotVal>>() <= CELL_SIZE);
     assert!(std::mem::size_of::<Slot<Userdata>>() <= USERDATA_SIZE);
     assert!(std::mem::size_of::<Slot<Table>>() <= TABLE_SIZE);
-};
-
-#[cfg(target_arch = "wasm32")]
-const _: () = {
-    assert!(std::mem::size_of::<Slot<Function>>() <= 48);
-    assert!(std::mem::size_of::<Slot<Userdata>>() <= 48);
 };
 
 /// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has

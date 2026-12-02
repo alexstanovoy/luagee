@@ -1,4 +1,4 @@
-# Pre-AOT benchmark platform
+# Benchmark platform
 
 Run the entire platform from the repository root. Use a quiet host or your
 scheduler's CPU reservation for measurements. The runner builds release
@@ -7,7 +7,7 @@ logical CPU where affinity is available.
 
 ```sh
 python3 -I tools/bench/bench.py --suite all --fetch --warmup 2 --runs 9 \
-  --engines luagee,luajit-interp,luajit-jit,lua51 --json-out temp/pre-aot.json
+  --engines luagee,luajit-interp,luajit-jit,lua51 --json-out temp/baseline.json
 ```
 
 On a fresh checkout, `--suite micro` builds and runs luagee offline with
@@ -78,11 +78,11 @@ output hashes, all samples, medians, inclusive interquartile ranges,
 extrema, fuel, peak RSS, per-workload ratios, and geometric means over
 available pairs. Ratios in a measurement report are elapsed times in
 numerator/denominator order. Read
-[the captured baseline](../../docs/bench_baseline_pre_aot.md) for the
-pre-AOT results.
+[the captured baseline](../../docs/bench_baseline.md) for the
+recorded baseline results.
 
 ```sh
-python3 -I tools/bench/bench.py --compare temp/pre-aot.json temp/candidate.json \
+python3 -I tools/bench/bench.py --compare temp/baseline.json temp/candidate.json \
   --fail-on-regression 10
 ```
 

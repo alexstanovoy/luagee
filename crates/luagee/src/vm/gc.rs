@@ -112,8 +112,7 @@ pub(super) struct WeakClearCursor {
 /// Platform-independent charge for an Arc and a child index kept by incremental prototype tracing.
 const PROTO_PARENT_BYTES: usize = 16;
 const _: () = assert!(
-    std::mem::size_of::<(std::sync::Arc<crate::proto::ProtoInstance>, usize)>()
-        <= PROTO_PARENT_BYTES
+    std::mem::size_of::<(std::sync::Arc<crate::proto::Proto>, usize)>() <= PROTO_PARENT_BYTES
 );
 
 /// The most units of one object traced at once.
@@ -589,7 +588,7 @@ impl Vm {
                             continue;
                         }
                         child.visited.store(epoch, Ordering::Relaxed);
-                        self.gc_protos += child.bytes;
+                        self.gc_protos += child.bytes();
                         self.heap.gray_value(SlotVal::String(child.source));
                         work += 1;
                         if !child.constants.is_empty() || !child.protos.is_empty() {
@@ -1696,7 +1695,7 @@ impl Vm {
                         heap.gray_value(SlotVal::Table(env));
                         let proto_work = if let Some(proto) = proto {
                             proto.visited.store(self.gc_epoch, Ordering::Relaxed);
-                            self.gc_protos += proto.bytes;
+                            self.gc_protos += proto.bytes();
                             heap.gray_value(SlotVal::String(proto.source));
                             if !proto.constants.is_empty() || !proto.protos.is_empty() {
                                 heap.partial = Some(Partial::Proto {

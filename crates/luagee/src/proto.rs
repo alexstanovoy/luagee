@@ -4,10 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 
-use crate::LuaError;
-use crate::heap::Heap;
-use crate::value::{LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
-use crate::vm::AotEntry;
+use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
 /// A register or a constant operand: below 256 a register, from 256 the constant `index - 256`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,87 +282,52 @@ pub(crate) struct LocalInfo {
     pub(crate) end: usize,
 }
 
-/// Constants before linking. String bytes and scalar values can be shared by independent VMs.
+/// A compiled function.
 #[derive(Debug)]
-pub(crate) enum Constant {
-    Nil,
-    Boolean(bool),
-    Number(f64),
-    String(Box<[u8]>),
-}
-
-/// A compiled function, independent of the heap that will execute it.
-#[derive(Debug)]
-pub(crate) struct ProtoTemplate {
-    pub(crate) code: Box<[Op]>,
-    pub(crate) lines: Box<[u32]>,
-    pub(crate) raw_constants: Box<[Constant]>,
-    pub(crate) children: Box<[Arc<ProtoTemplate>]>,
-    pub(crate) captures: Box<[Capture]>,
-    pub(crate) locals: Box<[LocalInfo]>,
-    pub(crate) upvalue_names: Box<[Box<[u8]>]>,
+pub(crate) struct Proto {
+    pub(crate) code: Vec<Op>,
+    pub(crate) lines: Vec<u32>,
+    /// Numbers, strings, booleans and nil.
+    pub(crate) constants: Vec<SlotVal>,
+    /// Per-site polymorphic table-entry slot hints for `GetGlobal`/`SetGlobal`/`GetField`/`SetField`/`SelfField`.
+    pub(crate) caches: Box<[AtomicU32]>,
+    pub(crate) protos: Vec<Arc<Proto>>,
+    pub(crate) captures: Vec<Capture>,
+    pub(crate) locals: Vec<LocalInfo>,
+    pub(crate) upvalue_names: Vec<Box<[u8]>>,
     pub(crate) params: u8,
     pub(crate) vararg: bool,
     pub(crate) registers: u8,
+    /// The chunk's name, as error positions print it.
     pub(crate) chunk: Arc<str>,
-    pub(crate) start_line: u32,
-    pub(crate) end_line: u32,
-    pub(crate) cache_count: u32,
-    pub(crate) bytes: usize,
-    pub(crate) tree_bytes: usize,
-    pub(crate) max_literal_bytes: usize,
-    pub(crate) aot: Option<AotEntry>,
-}
-
-/// A template linked into one VM. Closures share the instance and use its constant handles and cache hints.
-#[derive(Debug)]
-pub(crate) struct ProtoInstance {
-    pub(crate) template: Arc<ProtoTemplate>,
-    pub(crate) constants: Box<[SlotVal]>,
-    /// Per-site table-entry slot hints.
-    pub(crate) caches: Box<[AtomicU32]>,
-    pub(crate) protos: Box<[Arc<ProtoInstance>]>,
-    /// The original source name for debug.getinfo, retained by the collector.
+    /// The chunk's name as it was given (`@file`, `=name`, or the source itself): `debug.getinfo`'s `source`. The
+    /// collector keeps it with the function.
     pub(crate) source: LocalHandle,
-    /// The local GC epoch that last visited this instance.
+    pub(crate) line: u32,
+    pub(crate) end_line: u32,
+    /// The collector's mark: the collection that last visited this function's constants.
     pub(crate) visited: AtomicU64,
 }
 
-impl std::ops::Deref for ProtoInstance {
-    type Target = ProtoTemplate;
-
-    #[inline(always)]
-    fn deref(&self) -> &ProtoTemplate {
-        &self.template
-    }
-}
-
-// Target-independent charges cover both headers, including both Arcs, and each retained allocation.
-const PROTO_OVERHEAD: usize = 280;
-const RAW_CONSTANT_BYTES: usize = 24;
+// Fixed across targets; includes the native Rust header and Arc's strong/weak counters.
+const PROTO_OVERHEAD: usize = 256;
+/// What an upvalue's name takes beyond its bytes: the box's pointer and length in the proto's list.
 const NAME_OVERHEAD: usize = 16;
+/// What a `LocalInfo` entry takes beyond its name's bytes.
 const LOCAL_OVERHEAD: usize = 40;
-const _: () = assert!(
-    std::mem::size_of::<ProtoTemplate>()
-        + std::mem::size_of::<ProtoInstance>()
-        + 4 * std::mem::size_of::<usize>()
-        <= PROTO_OVERHEAD
-);
-const _: () = assert!(std::mem::size_of::<Constant>() <= RAW_CONSTANT_BYTES);
+const _: () =
+    assert!(std::mem::size_of::<Proto>() + 2 * std::mem::size_of::<usize>() <= PROTO_OVERHEAD);
 const _: () = assert!(std::mem::size_of::<LocalInfo>() <= LOCAL_OVERHEAD);
 
-impl ProtoTemplate {
-    pub(crate) fn storage_bytes(&self, constants: usize, literal_bytes: usize) -> usize {
+impl Proto {
+    /// The bytes this function's code, debug metadata, caches, and constants are counted as.
+    pub(crate) fn bytes(&self) -> usize {
         PROTO_OVERHEAD
             + self.code.len() * OP_BYTES
             + self.lines.len() * 4
-            + self.cache_count as usize * 4
-            + constants * (RAW_CONSTANT_BYTES + SLOT_BYTES)
-            + literal_bytes
-            + self.children.len() * 2 * LOCAL_HANDLE_BYTES
+            + self.caches.len() * 4
+            + self.constants.len() * SLOT_BYTES
             + self.captures.len() * 2
-            + self.chunk.len()
-            + 2 * LOCAL_HANDLE_BYTES
             + self
                 .locals
                 .iter()
@@ -376,43 +338,5 @@ impl ProtoTemplate {
                 .iter()
                 .map(|name| name.len() + NAME_OVERHEAD)
                 .sum::<usize>()
-    }
-}
-
-impl ProtoInstance {
-    /// Links a template after the VM has reserved its full tree footprint.
-    pub(crate) fn link(
-        template: Arc<ProtoTemplate>,
-        heap: &mut Heap,
-        source: LocalHandle,
-    ) -> Result<Arc<Self>, LuaError> {
-        let constants = template
-            .raw_constants
-            .iter()
-            .map(|constant| {
-                Ok(match constant {
-                    Constant::Nil => SlotVal::Nil,
-                    Constant::Boolean(value) => SlotVal::Boolean(*value),
-                    Constant::Number(value) => SlotVal::Number(*value),
-                    Constant::String(bytes) => SlotVal::String(heap.intern(bytes)?),
-                })
-            })
-            .collect::<Result<Box<[_]>, LuaError>>()?;
-        let protos = template
-            .children
-            .iter()
-            .map(|child| Self::link(child.clone(), heap, source))
-            .collect::<Result<Box<[_]>, LuaError>>()?;
-        let caches = (0..template.cache_count)
-            .map(|_| AtomicU32::new(0))
-            .collect();
-        Ok(Arc::new(Self {
-            template,
-            constants,
-            caches,
-            protos,
-            source,
-            visited: AtomicU64::new(0),
-        }))
     }
 }

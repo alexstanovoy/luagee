@@ -849,6 +849,18 @@ fn close_queue_orders_userdata_across_four_billion_allocations() {
     assert_eq!(heap.finalizers.get(1), Some(older));
 }
 
+#[test]
+fn charge_rejects_overflowing_memory_reservation() {
+    let mut heap = Heap::new(usize::MAX, [1, 2], 1);
+    heap.charge(64).expect("initial charge fits");
+    let before = heap.memory;
+    assert!(matches!(
+        heap.charge(usize::MAX),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert_eq!(heap.memory, before);
+}
+
 #[cfg(target_arch = "wasm32")]
 #[test]
 fn userdata_slot_preserves_wasm_layout() {

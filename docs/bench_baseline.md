@@ -1,4 +1,4 @@
-# Pre-AOT benchmark baseline
+# Benchmark baseline
 
 The three runtime source trees (`luagee`, `luagee_mlua`, and
 `luagee_capi`) match `67b289c` (unchanged through `97b3008`) byte for byte.
@@ -13,7 +13,7 @@ References were PUC Lua 5.1.5 and LuaJIT 2.1 at
 
 ```sh
 python3 -I tools/bench/bench.py --suite all --fetch --warmup 2 --runs 9 --cpu 12 \
-  --engines luagee,luajit-interp,luajit-jit,lua51 --json-out temp/pre-aot.json
+  --engines luagee,luajit-interp,luajit-jit,lua51 --json-out temp/baseline.json
 ```
 
 Each cell shows median wall time and IQR in milliseconds. The final column
@@ -81,15 +81,15 @@ The mlua callback consumed 3,000,008 fuel and peaked at
 3.30 MiB RSS. The table/userdata workload consumed
 4,500,017 fuel and peaked at 3.33 MiB RSS.
 
-## AOT bottlenecks to measure
+## Bottlenecks to measure
 
 - **Numeric and dispatch loops.** The bit mixer, matrix loop, and polymorphic
   method kernel took 66.6×, 7.3×, and 20.5× the LuaJIT
-  JIT-on time. These workloads isolate different opportunities for compiled
+  JIT-on time. These workloads isolate different opportunities for optimizing
   loops, numeric operations, closure calls, and metatable dispatch.
 - **Allocations and table churn.** Dellingr's closure kernel builds 15.5 million
   short-lived closures. It was luagee's longest micro workload at 1.40 s
-  and peaked at 275.75 MiB RSS. An AOT closure optimization can be checked
+  and peaked at 275.75 MiB RSS. Closure and allocator optimizations can be checked
   against both metrics. Dellingr's queue has the suite's highest fuel count.
   Its table-operation charges make Mfuel/s specific to the workload.
 - **Boundary overhead.** The facade took 5.7× the native callback

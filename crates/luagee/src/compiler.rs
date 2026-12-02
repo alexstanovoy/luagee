@@ -7,13 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 
 use crate::Limit;
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
 use crate::parser::{ParseError, ParsedChunk};
-use crate::proto::{ArithOp, Capture, Constant, LocalInfo, Op, ProtoTemplate, Rk};
+use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal};
 use crate::work::{self, Work};
 
@@ -30,14 +32,15 @@ const FIELDS_PER_FLUSH: u32 = 50;
 /// nested x upvalues), not by the size of the source, so it is paid for as it is done.
 pub(super) const CAPTURE_FUEL: u64 = 4;
 
-/// Compiles a chunk to VM-independent bytecode. The heap provides string interning and a budget while compiling.
+/// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
 pub(crate) fn compile(
     parsed: ParsedChunk,
     chunk: Arc<str>,
+    source: LocalHandle,
     heap: &mut Heap,
     max_depth: u32,
     max_upvalues: u8,
-) -> Compile<Arc<ProtoTemplate>> {
+) -> Compile<(Arc<Proto>, usize)> {
     let mut compiler = Compiler {
         heap,
         functions: Vec::new(),
@@ -45,22 +48,26 @@ pub(crate) fn compile(
         captured: parsed.captured,
         declared: 0,
         chunk,
+        source,
         depth: 0,
         max_depth,
         max_upvalues: usize::from(max_upvalues),
         charged_protos: 0,
     };
-    let result = compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line);
-    if result.is_ok() {
-        debug_assert_eq!(
-            compiler.declared,
-            compiler.captured.len(),
-            "capture tracker matched every declaration"
-        );
+    match compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line) {
+        Ok(proto) => {
+            debug_assert_eq!(
+                compiler.declared,
+                compiler.captured.len(),
+                "capture tracker matched every declaration"
+            );
+            Ok((proto, compiler.charged_protos))
+        }
+        Err(error) => {
+            compiler.heap.memory = compiler.heap.memory.saturating_sub(compiler.charged_protos);
+            Err(error)
+        }
     }
-    // The VM that links the template reserves the complete footprint.
-    compiler.heap.memory -= compiler.charged_protos;
-    result
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -147,12 +154,12 @@ struct FunctionState {
     code: Vec<Op>,
     lines: Vec<u32>,
     constants: Vec<SlotVal>,
-    cache_count: u32,
+    cache_count: usize,
     numbers: BTreeMap<u64, u32>,
     strings: BTreeMap<LocalHandle, u32>,
     nil: Option<u32>,
     booleans: [Option<u32>; 2],
-    protos: Vec<Arc<ProtoTemplate>>,
+    protos: Vec<Arc<Proto>>,
     captures: Vec<Capture>,
     /// The index of each upvalue by its name (the proto lists the names by index).
     upvalue_indices: BTreeMap<Name, u8>,
@@ -228,6 +235,7 @@ struct Compiler<'h> {
     captured: Vec<bool>,
     declared: usize,
     chunk: Arc<str>,
+    source: LocalHandle,
     depth: u32,
     max_depth: u32,
     /// `Limits::function_upvalues`: a function's captures may not outgrow it, so an upvalue's index fits its `u8`.
@@ -574,7 +582,7 @@ impl Compiler<'_> {
         body: &Block,
         line: u32,
         end_line: u32,
-    ) -> Compile<Arc<ProtoTemplate>> {
+    ) -> Compile<Arc<Proto>> {
         self.enter()?;
         self.functions.push(FunctionState::new(vararg, line));
         if params.len() > MAX_LOCALS {
@@ -593,55 +601,30 @@ impl Compiler<'_> {
             self.scope.end(&local.name);
         }
         let f = self.functions.pop().expect("the function being compiled");
-        let mut proto = ProtoTemplate {
-            code: f.code.into_boxed_slice(),
-            lines: f.lines.into_boxed_slice(),
-            raw_constants: Box::new([]),
-            cache_count: f.cache_count,
-            children: f.protos.into_boxed_slice(),
-            captures: f.captures.into_boxed_slice(),
-            locals: f.infos.into_boxed_slice(),
-            upvalue_names: upvalue_names(f.upvalue_indices).into_boxed_slice(),
+        let proto = Proto {
+            code: f.code,
+            lines: f.lines,
+            constants: f.constants,
+            caches: (0..f.cache_count)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            protos: f.protos,
+            captures: f.captures,
+            locals: f.infos,
+            upvalue_names: upvalue_names(f.upvalue_indices),
             params: params.len() as u8,
             vararg,
             registers: f.registers as u8,
             chunk: self.chunk.clone(),
-            start_line: line,
+            source: self.source,
+            line,
             end_line,
-            bytes: 0,
-            tree_bytes: 0,
-            max_literal_bytes: 0,
-            aot: None,
+            visited: AtomicU64::new(0),
         };
-        let mut literal_bytes = 0;
-        for &constant in &f.constants {
-            if let SlotVal::String(string) = constant {
-                let bytes = self.heap.string(string).len();
-                literal_bytes += bytes;
-                proto.max_literal_bytes = proto.max_literal_bytes.max(bytes);
-            }
-        }
-        proto.bytes = proto.storage_bytes(f.constants.len(), literal_bytes);
-        self.heap
-            .charge(proto.bytes)
-            .map_err(ParseError::from_limit)?;
-        self.charged_protos += proto.bytes;
-        proto.tree_bytes = proto.bytes;
-        for child in &proto.children {
-            proto.tree_bytes += child.tree_bytes;
-            proto.max_literal_bytes = proto.max_literal_bytes.max(child.max_literal_bytes);
-        }
-        proto.raw_constants = f
-            .constants
-            .into_iter()
-            .map(|value| match value {
-                SlotVal::Nil => Constant::Nil,
-                SlotVal::Boolean(value) => Constant::Boolean(value),
-                SlotVal::Number(value) => Constant::Number(value),
-                SlotVal::String(s) => Constant::String(self.heap.string(s).into()),
-                _ => unreachable!("a Lua constant"),
-            })
-            .collect();
+        let bytes = proto.bytes();
+        self.heap.charge(bytes).map_err(ParseError::from_limit)?;
+        self.charged_protos = self.charged_protos.saturating_add(bytes);
         self.leave();
         Ok(Arc::new(proto))
     }
@@ -1900,6 +1883,7 @@ mod tests {
     #[test]
     fn constants_beyond_u16_do_not_reserve_inline_caches() {
         let mut heap = Heap::new(1 << 24, [17, 19], 1);
+        let source = heap.intern(b"test").unwrap();
         let mut compiler = Compiler {
             heap: &mut heap,
             functions: vec![FunctionState::new(false, 1)],
@@ -1907,6 +1891,7 @@ mod tests {
             captured: Vec::new(),
             declared: 0,
             chunk: "test".into(),
+            source,
             depth: 0,
             max_depth: 100,
             max_upvalues: 60,

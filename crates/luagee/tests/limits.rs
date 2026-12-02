@@ -389,9 +389,9 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
     };
     let base_delta = measure(&without_captures);
     let captured_delta = measure(&with_captures);
-    // Difference: +10 outer NewCell ops (10 * 12) - 1 inner constant (40) + 10 captures (10 * 2)
-    // + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 420 bytes.
-    assert_eq!(captured_delta - base_delta, 420);
+    // Difference: +10 outer NewCell ops (10 * 12) - 1 inner constant (16) + 10 captures (10 * 2)
+    // + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 444 bytes.
+    assert_eq!(captured_delta - base_delta, 444);
 
     // Constant index 256 (257th constant) fits in Rk without allocating a scratch register at register 250.
     let mut source = String::from(
@@ -546,10 +546,10 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
         lua.memory() - before
     };
 
-    // Constant index 0 (`t.a`) adds one literal byte and a four-byte inline cache over `t[1]`.
+    // Constant index 0 (`t.a`) allocates an inline field cache slot (+4 bytes over `t[1]`).
     let index_num = measure(b"local t = {}; return t[1]", Some(b"a"));
     let index_field0 = measure(b"local t = {}; return t.a", Some(b"a"));
-    assert_eq!(index_field0 - index_num, 5);
+    assert_eq!(index_field0 - index_num, 4);
 
     // Repeated nil and boolean constants in RK position are deduplicated in the constant pool.
     let once = measure(
@@ -563,10 +563,10 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
     // Three extra `Eq + Jump` pairs (3 * 2 * 12 = 72 bytes) and zero extra constants.
     assert_eq!(twice - once, 72);
 
-    // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (120 bytes less than 3 numbers).
+    // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (48 bytes less than 3 numbers).
     let lits = measure(b"return nil, true, false", None);
     let nums = measure(b"return 1, 2, 3", None);
-    assert_eq!(nums - lits, 120);
+    assert_eq!(nums - lits, 48);
 }
 
 #[test]
