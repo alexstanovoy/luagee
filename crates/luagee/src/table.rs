@@ -140,6 +140,22 @@ impl Table {
         &mut self.array
     }
 
+    #[inline(always)]
+    pub(crate) fn has_hash(&self) -> bool {
+        !self.index.is_empty()
+    }
+
+    /// Appends `value` at `idx == self.array.len()` when spare array capacity exists and no hash entries can migrate.
+    #[inline(always)]
+    pub(crate) fn try_append_fast(&mut self, idx: usize, value: SlotVal) -> bool {
+        if idx == self.array.len() && idx < self.array.capacity() && self.entries.is_empty() {
+            self.array.push(value);
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     fn array_slot(&self, key: SlotVal) -> Option<usize> {
         let SlotVal::Number(n) = key else {
@@ -149,25 +165,31 @@ impl Table {
         (i <= self.array.len()).then_some(i)
     }
 
+    /// Finds `key` in the hash part, returning `Ok(entry_index)` or `Err(empty_index_slot)` for insertion.
     #[inline]
-    pub(crate) fn find(&self, key: SlotVal, hash: u64) -> Option<usize> {
-        if self.index.is_empty() {
-            return None;
-        }
+    fn probe(&self, key: SlotVal, hash: u64) -> Result<usize, usize> {
         let mask = self.index.len() - 1;
         let mut slot = hash as usize & mask;
         loop {
             let entry = self.index[slot];
             if entry == 0 {
-                return None;
+                return Err(slot);
             }
             let idx = entry as usize - 1;
             let found = &self.entries[idx];
             if found.hash == hash && found.key == key {
-                return Some(idx);
+                return Ok(idx);
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, key: SlotVal, hash: u64) -> Option<usize> {
+        if self.index.is_empty() {
+            return None;
+        }
+        self.probe(key, hash).ok()
     }
 
     /// Fast lookup for a key in the hash part, returning `(value, entry_slot)`.
@@ -217,16 +239,27 @@ impl Table {
             return Ok(None);
         }
         let hash = hash();
-        if let Some(e) = self.find(key, hash) {
-            self.entries[e].value = value;
-            return Ok(Some(e));
-        }
+        let empty_slot = if !self.index.is_empty() {
+            match self.probe(key, hash) {
+                Ok(e) => {
+                    self.entries[e].value = value;
+                    return Ok(Some(e));
+                }
+                Err(slot) => Some(slot),
+            }
+        } else {
+            None
+        };
         if value == SlotVal::Nil {
             return Ok(None);
         }
-        if self.entries.len().saturating_add(1).saturating_mul(2) > self.index.len() {
+        let rehashed = if self.entries.len().saturating_add(1).saturating_mul(2) > self.index.len()
+        {
             self.rehash(budget)?;
-        }
+            true
+        } else {
+            false
+        };
         self.reserve_entry(budget)?;
         let key = if key == SlotVal::Number(0.0) {
             SlotVal::Number(0.0)
@@ -235,7 +268,11 @@ impl Table {
         };
         let slot = self.entries.len();
         self.entries.push(Entry { key, value, hash });
-        self.place(slot);
+        if let (false, Some(index_slot)) = (rehashed, empty_slot) {
+            self.index[index_slot] = slot as u32 + 1;
+        } else {
+            self.place(slot);
+        }
         Ok(Some(slot))
     }
 
@@ -317,15 +354,107 @@ impl Table {
         unreachable!("a migration run cannot contain more distinct keys than the hash part")
     }
 
+    /// Demotes a sparse leading-nil array (e.g. a sliding-window queue) into the hash part on growth, preserving
+    /// exact insertion order (`1..=len` before existing hash entries) so `next`/`pairs` never scans dead prefixes.
+    fn try_demote_sparse_array(
+        &mut self,
+        append_value: SlotVal,
+        hasher: &KeyHasher,
+        budget: &mut WriteBudget<'_>,
+    ) -> Result<bool, LuaError> {
+        let array_len = self.array.len();
+        budget(1 + array_len as u64 / 8, 0)?;
+        let live_array = self.array.iter().filter(|v| !v.is_nil()).count();
+        if live_array.saturating_mul(2) > array_len {
+            return Ok(false);
+        }
+        if !self.entries.is_empty() {
+            budget(1 + self.entries.len() as u64 / 8, 0)?;
+        }
+        let live_hash = self.entries.iter().filter(|e| !e.value.is_nil()).count();
+        let total_live = live_array
+            .checked_add(live_hash)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(LuaError::Limit(Limit::Memory))?;
+        let index_size = total_live
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(LuaError::Limit(Limit::Memory))?
+            .max(4);
+        let entries_cap = if total_live <= self.entries.capacity() {
+            self.entries.capacity()
+        } else {
+            total_live
+                .checked_next_power_of_two()
+                .ok_or(LuaError::Limit(Limit::Memory))?
+                .max(4)
+        };
+        let entries_growth = entries_cap - self.entries.capacity();
+        let index_growth = index_size.saturating_sub(self.index.capacity());
+        let bytes = entries_growth
+            .checked_mul(ENTRY_BYTES)
+            .and_then(|b| b.checked_add(index_growth.checked_mul(4)?))
+            .ok_or(LuaError::Limit(Limit::Memory))?;
+        let work = array_len
+            .saturating_add(self.entries.len())
+            .saturating_add(index_size)
+            .saturating_add(self.index.len())
+            .saturating_add(total_live);
+        budget(1 + work as u64 / 8, bytes)?;
+        if index_growth > 0 {
+            self.index.reserve_exact(index_size - self.index.len());
+        }
+        let mut rebuilt = Vec::with_capacity(entries_cap);
+        for (i, &val) in self.array.iter().enumerate() {
+            if !val.is_nil() {
+                let k = (i + 1) as f64;
+                rebuilt.push(Entry {
+                    key: SlotVal::Number(k),
+                    value: val,
+                    hash: hasher.number(k),
+                });
+            }
+        }
+        for &entry in &self.entries {
+            if !entry.value.is_nil() {
+                rebuilt.push(entry);
+            }
+        }
+        let next_key = (array_len + 1) as f64;
+        rebuilt.push(Entry {
+            key: SlotVal::Number(next_key),
+            value: append_value,
+            hash: hasher.number(next_key),
+        });
+        self.array.clear();
+        self.entries = rebuilt;
+        self.index.clear();
+        self.index.resize(index_size, 0);
+        for e in 0..self.entries.len() {
+            self.place(e);
+        }
+        self.next_hint.set(0);
+        Ok(true)
+    }
+
     fn append(
         &mut self,
         value: SlotVal,
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
     ) -> Result<(), LuaError> {
+        if self.array.len() == self.array.capacity()
+            && self.array.len() >= 16
+            && self.array[0].is_nil()
+            && self.try_demote_sparse_array(value, hasher, budget)?
+        {
+            return Ok(());
+        }
         let count = self.migration_count(hasher, budget)?;
         // Moving a planned key looks it up again: paid before anything moves.
-        budget(count as u64, 0)?;
+        if count > 0 {
+            budget(count as u64, 0)?;
+        }
         let required = self
             .array
             .len()

@@ -299,3 +299,50 @@ fn table_new_is_refused_before_allocating(array: f64, room: usize) {
         );
     }
 }
+
+#[test]
+fn sliding_window_array_demotes_and_preserves_order_across_gc_modes() {
+    use crate::{GcStress, Keys, Limits, Lua};
+
+    let script = br#"
+        local q = { tag = "hdr" }
+        local head, tail = 1, 0
+        local acc = 0
+        for i = 1, 200 do
+            tail = tail + 1
+            q[tail] = { v = i }
+            if tail - head >= 8 then
+                acc = acc + q[head].v
+                q[head] = nil
+                head = head + 1
+            end
+            if i % 25 == 0 then
+                local order = {}
+                for k, v in pairs(q) do
+                    if type(k) == "number" then
+                        acc = acc + k + v.v
+                    else
+                        order[#order + 1] = k
+                    end
+                end
+                assert(#order == 1 and order[1] == "tag")
+            end
+        end
+        return acc
+    "#;
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(1 << 30)
+        .with_fuel_per_tick(1 << 30);
+    let mut results = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        for hash in [[0, 0], [17, 19]] {
+            let mut lua = Lua::new(limits, Keys { hash, random: 0 }).expect("state");
+            lua.set_gc_stress(stress);
+            let out = lua.exec("queue_demote", script).expect("runs");
+            results.push(out);
+        }
+    }
+    for out in &results[1..] {
+        assert_eq!(out, &results[0]);
+    }
+}

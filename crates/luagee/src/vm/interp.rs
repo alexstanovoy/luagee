@@ -1164,6 +1164,14 @@ impl Vm {
                                             }
                                             continue;
                                         }
+                                    } else if !has_meta
+                                        && !value.is_nil()
+                                        && state.fuel >= 2
+                                        && tbl.try_append_fast(idx, value)
+                                    {
+                                        state.fuel -= 2;
+                                        self.heap.barrier(value);
+                                        continue;
                                     }
                                 }
                             }

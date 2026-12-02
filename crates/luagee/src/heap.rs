@@ -2142,11 +2142,24 @@ impl Heap {
                         return value;
                     }
                 }
+                if !table.has_hash() {
+                    return SlotVal::Nil;
+                }
                 self.hasher.number(n)
             }
-            SlotVal::String(s) => self.strings.get(s).hash,
+            SlotVal::String(s) => {
+                if !table.has_hash() {
+                    return SlotVal::Nil;
+                }
+                self.strings.get(s).hash
+            }
             SlotVal::Nil => return SlotVal::Nil,
-            _ => self.key_hash(key),
+            _ => {
+                if !table.has_hash() {
+                    return SlotVal::Nil;
+                }
+                self.key_hash(key)
+            }
         };
         table.get_string_with_slot(key, hash).0
     }
@@ -2252,6 +2265,48 @@ impl Heap {
                     self.weak_dirty = true;
                 }
                 self.count_gray();
+            } else if new_array_len == 0 && old_array_len > 0 {
+                // Sparse array demotion rebuilt `entries` with live array items ahead of existing entries.
+                // Gray any shifted/moved strong references so an active `Partial::Table` cannot miss them.
+                let mode = self.weak_mode(t);
+                if mode != WeakMode::Both {
+                    let count = self.tables.get(t).entry_count();
+                    let mut grayed = false;
+                    for idx in 0..count {
+                        let (k, moved) = self.tables.get(t).entry(idx);
+                        match mode {
+                            WeakMode::Strong => {
+                                if k.is_gc_object() && self.gray_value(k) {
+                                    grayed = true;
+                                }
+                                if moved.is_gc_object() && self.gray_value(moved) {
+                                    grayed = true;
+                                }
+                            }
+                            WeakMode::Values => {
+                                if k.is_gc_object() && self.gray_value(k) {
+                                    grayed = true;
+                                }
+                                if matches!(moved, SlotVal::String(_)) && self.gray_value(moved) {
+                                    grayed = true;
+                                }
+                            }
+                            WeakMode::Keys => {
+                                if matches!(k, SlotVal::Number(_))
+                                    && moved.is_gc_object()
+                                    && self.gray_value(moved)
+                                {
+                                    grayed = true;
+                                }
+                            }
+                            WeakMode::Both => unreachable!(),
+                        }
+                    }
+                    if grayed {
+                        self.weak_dirty = true;
+                    }
+                    self.count_gray();
+                }
             }
         }
         if updating_mode {
