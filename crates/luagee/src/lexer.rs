@@ -390,18 +390,19 @@ impl<'a> Lexer<'a> {
             }
             b'u' if self.peek_at(1) == b'{' => {
                 self.at += 2;
+                let start = self.at;
                 let mut code = 0u32;
-                let mut digits = 0;
                 while let Some(digit) = (self.peek() as char).to_digit(16) {
                     code = code.saturating_mul(16).saturating_add(digit);
-                    digits += 1;
                     self.at += 1;
                 }
-                if digits == 0 || self.peek() != b'}' || code > 0x7fff_ffff {
+                if self.at == start || self.peek() != b'}' {
                     return Err(self.error("invalid escape sequence"));
                 }
+                let character =
+                    char::from_u32(code).ok_or_else(|| self.error("invalid escape sequence"))?;
                 self.at += 1;
-                utf8(code, out);
+                out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
             }
             b'0'..=b'9' => {
                 let mut value = 0u32;
@@ -444,24 +445,5 @@ impl<'a> Lexer<'a> {
         number::parse(&digits)
             .map(Token::Number)
             .ok_or_else(|| self.error(format!("malformed number near '{}'", crate::shown(text))))
-    }
-}
-
-/// Appends a code point as UTF-8, up to the 6-byte forms LuaJIT accepts.
-fn utf8(code: u32, out: &mut Vec<u8>) {
-    let (length, lead) = match code {
-        0..0x80 => {
-            out.push(code as u8);
-            return;
-        }
-        0x80..0x800 => (2, 0xc0),
-        0x800..0x1_0000 => (3, 0xe0),
-        0x1_0000..0x20_0000 => (4, 0xf0),
-        0x20_0000..0x400_0000 => (5, 0xf8),
-        _ => (6, 0xfc),
-    };
-    out.push(lead | (code >> (6 * (length - 1))) as u8);
-    for i in (0..length - 1).rev() {
-        out.push(0x80 | ((code >> (6 * i)) & 0x3f) as u8);
     }
 }
