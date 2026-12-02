@@ -5,11 +5,14 @@
 //! Host Rust callbacks, C-API callbacks, and `__gc` finalizers still enforce a bounded native nesting depth and
 //! refuse yields across the native boundary.
 
+#[cfg(test)]
+mod aot_tests;
 mod call;
 mod cont;
 mod coroutine;
 mod gc;
 mod interp;
+mod ops;
 #[cfg(test)]
 mod tests;
 
@@ -519,11 +522,13 @@ pub type PrintSink = Box<dyn FnMut(&[u8]) + Send>;
 pub(crate) const PROTO_CACHE_LEN: usize = 64;
 pub(crate) const HOST_CACHE_LEN: usize = 64;
 
+pub(super) type HostCache = [Option<Arc<crate::heap::HostFn>>; HOST_CACHE_LEN];
+
 /// Heap-allocated per-VM dispatch cache avoiding `Arc` refcount traffic on hot Lua/host calls
 /// without bloating recursive `Vm::run` stack frames.
 pub(crate) struct RunCache {
     pub(crate) protos: [Option<Arc<ProtoInstance>>; PROTO_CACHE_LEN],
-    pub(crate) hosts: [Option<Arc<crate::heap::HostFn>>; HOST_CACHE_LEN],
+    pub(crate) hosts: HostCache,
     pub(crate) epoch: u64,
 }
 
