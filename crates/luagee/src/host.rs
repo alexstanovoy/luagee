@@ -664,14 +664,17 @@ impl Vm {
 
     /// Metamethod-aware `#value` (`__len`).
     pub fn len(&mut self, value: Value) -> Result<Value, LuaError> {
-        self.with_metered_lua_fuel(|vm| {
-            vm.reentrant_op(|vm| {
-                vm.charge_fuel(1)?;
-                vm.validate(value)?;
-                let slot = vm.length(SlotVal::from_validated(value))?;
-                Ok(vm.to_value(slot))
-            })
-        })
+        let length = |vm: &mut Vm| {
+            vm.charge_fuel(1)?;
+            vm.validate(value)?;
+            let slot = vm.length(SlotVal::from_validated(value))?;
+            Ok(vm.to_value(slot))
+        };
+        // In Lua 5.1 strings and tables always use their raw length, including tables with __len.
+        match value {
+            Value::String(_) | Value::Table(_) => length(self),
+            _ => self.with_metered_lua_fuel(|vm| vm.reentrant_op(length)),
+        }
     }
 
     /// Integer-keyed raw table read `table[index]` without metamethods.
