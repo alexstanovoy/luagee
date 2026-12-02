@@ -31,6 +31,7 @@ pub(crate) struct RootSlots {
     live: usize,
     generation_floor: u32,
     highest_generation: u32,
+    issued_slots: u32,
 }
 
 impl RootSlots {
@@ -60,7 +61,13 @@ impl RootSlots {
                 heap.charge(bytes)?;
                 self.slots.reserve_exact(growth);
             }
-            let generation = self.generation_floor + 1;
+            // Only indexes issued before a slab reset need to exceed past generations.
+            let generation = if index < self.issued_slots {
+                self.generation_floor + 1
+            } else {
+                self.issued_slots = index + 1;
+                1
+            };
             self.slots.push(RootSlot {
                 value,
                 generation,
@@ -124,5 +131,34 @@ impl RootSlots {
         if self.slots.is_empty() {
             self.slots = Vec::new();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retired_slot_does_not_exhaust_the_generation_of_new_slots() {
+        let mut heap = Heap::new(1 << 20, [17, 19], 1);
+        let mut roots = RootSlots::default();
+        let first = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        roots.slots[0].generation = u32::MAX - 1;
+        roots.highest_generation = u32::MAX - 1;
+        roots.free(LocalHandle::new(u32::MAX - 1, first.index()));
+        roots.shrink_empty();
+
+        let last = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        assert_eq!(last, LocalHandle::new(u32::MAX, first.index()));
+        roots.free(last);
+        let fresh = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        assert_ne!(fresh.index(), last.index());
+        roots.free(fresh);
+        let recycled = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        assert_eq!(recycled.index(), fresh.index());
+        assert_ne!(recycled, fresh);
+        assert!(roots.get_mut(first).is_none());
+        assert!(roots.get_mut(last).is_none());
+        assert!(roots.get_mut(fresh).is_none());
     }
 }
