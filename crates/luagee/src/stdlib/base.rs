@@ -22,6 +22,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<(), LuaError> {
         ("loadfile", loadfile),
         ("loadstring", load),
         ("module", module),
+        ("newproxy", newproxy),
         ("next", next),
         ("pairs", pairs),
         ("pcall", pcall),
@@ -65,6 +66,7 @@ pub(super) fn open_base_only(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
         ("load", load),
         ("loadfile", loadfile),
         ("loadstring", load),
+        ("newproxy", newproxy),
         ("next", next),
         ("pairs", pairs),
         ("pcall", pcall),
@@ -164,17 +166,46 @@ fn assert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     })
 }
 
+/// Zero-sized marker payload for empty userdata created by `newproxy`.
+struct Proxy;
+
+fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    vm.check_args(args)?;
+    vm.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+    let metatable = match vm.arg_slot(args, 0) {
+        SlotVal::Nil | SlotVal::Boolean(false) => None,
+        SlotVal::Boolean(true) => {
+            let mt = vm.allocate_table(0, 0)?;
+            vm.heap.tables.get_mut(mt).proxy_meta = true;
+            Some(mt)
+        }
+        other => {
+            let valid = vm
+                .metatable(other)
+                .filter(|&mt| vm.heap.table(mt).proxy_meta);
+            match valid {
+                Some(mt) => Some(mt),
+                None => return Err(vm.arg_error(args, 0, "boolean or proxy expected")),
+            }
+        }
+    };
+    let ud = vm
+        .heap
+        .new_userdata_charged(Box::new(Proxy), metatable, 0)?;
+    vm.results_slots(&[SlotVal::Userdata(ud)])
+}
+
 fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // Shared, not copied: an invalid option can be a string of any length.
     let option = vm.opt_string_arc(args, 0)?;
     let option = option.as_deref().unwrap_or(b"collect");
     match option {
         b"collect" => {
-            vm.request_collection();
+            vm.collect()?;
             vm.results_slots(&[SlotVal::Number(0.0)])
         }
         b"step" => {
-            vm.request_collection();
+            vm.collect()?;
             vm.results_slots(&[SlotVal::Boolean(true)])
         }
         b"count" => {

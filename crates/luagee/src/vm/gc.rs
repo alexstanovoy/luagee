@@ -157,11 +157,6 @@ impl Vm {
         Ok(())
     }
 
-    /// `collectgarbage("collect")`: a whole collection at the next instruction.
-    pub(crate) fn request_collection(&mut self) {
-        self.gc_requested = true;
-        self.gc_threshold = 0;
-    }
     /// The collector's point between two instructions: a step of the collection under way, else the start of one
     /// when memory reached the threshold. A requested collection, a stress mode or memory past the cap run whole
     /// collections now. Fails when, after a collection, what is alive is still over the cap.

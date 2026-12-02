@@ -68,6 +68,8 @@ pub(crate) struct Table {
     /// Cached [`WeakMode`] parsed from this table's own `"__mode"` field (for O(1) lookup when used as a metatable).
     /// Fits in existing padding after `next_hint`, adding zero bytes to `Table` or `Slot<Table>`.
     pub(crate) meta_mode: WeakMode,
+    /// Whether this table was created as a `newproxy(true)` metatable (fits in existing padding; zero byte cost).
+    pub(crate) proxy_meta: bool,
 }
 
 /// Why `next` found no entry to return.
@@ -92,6 +94,7 @@ impl Table {
             metatable: None,
             next_hint: Cell::new(0),
             meta_mode: WeakMode::Strong,
+            proxy_meta: false,
         }
     }
 

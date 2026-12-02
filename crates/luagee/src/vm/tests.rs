@@ -2558,3 +2558,199 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
 }
+
+#[test]
+fn separate_finalizers_paused_by_fuel_resumes_atomically_with_exact_lifo_order() {
+    // 1. Repeated fuel-sliced resumption inside `gc_end_marking` across SeparateFinalizers,
+    //    CommitFinalizers, RemarkFinalizers, and ClearWeak (step_fuel must exceed peak `push_roots` cost).
+    for step_fuel in [26u64, 27, 30, 40] {
+        let mut lua = fresh_gc_lua();
+        lua.set_gc_stress(GcStress::Off);
+        lua.exec(
+            "setup",
+            br#"
+            fin_log = {}
+            wk = setmetatable({}, { __mode = "k" })
+            wv = setmetatable({}, { __mode = "v" })
+            local base = newproxy(true)
+            -- Make `base`'s metatable hold a table referencing all proxies (like lua-5.1-tests/gc.lua:213)
+            -- so premature rooting mid-separation would incorrectly prevent earlier proxies from finalizing!
+            local all = {}
+            getmetatable(base).all = all
+            getmetatable(base).__gc = function(o)
+                local id = wk[o]
+                assert(id ~= nil, "wk[o] missing for finalized userdata")
+                assert(wv[id] == nil, "wv[id] must be cleared before __gc")
+                fin_log[#fin_log + 1] = id
+            end
+            for i = 1, 60 do
+                local p = newproxy(base)
+                wk[p] = i
+                wv[i] = p
+                all[p] = i
+                -- Interleave non-finalizable proxies too.
+                local _ = newproxy(false)
+            end
+            wk[base] = 0
+            wv[0] = base
+            all[base] = 0
+            all, base = nil
+            "#,
+        )
+        .expect("setup");
+
+        // Start a collection and advance with tiny fuel slices so `gc_end_marking` pauses repeatedly
+        // across Mark, SeparateFinalizers, CommitFinalizers, RemarkFinalizers, and ClearWeak.
+        let vm = lua.vm();
+        vm.heap.fuel.left = 10_000;
+        vm.gc_start().expect("gc_start");
+        let mut saw_separate = false;
+        let mut saw_commit = false;
+        let mut saw_remark_or_clear = false;
+        let mut ticks = 0usize;
+        while vm.heap.phase != Phase::Idle {
+            ticks += 1;
+            assert!(ticks < 20_000, "step_fuel={step_fuel} stalled");
+            vm.heap.fuel.left = step_fuel;
+            match vm.gc_advance(usize::MAX) {
+                Ok(()) => {}
+                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => match vm.gc_atomic_stage {
+                    super::AtomicStage::SeparateFinalizers { .. } => saw_separate = true,
+                    super::AtomicStage::CommitFinalizers { .. } => saw_commit = true,
+                    super::AtomicStage::RemarkFinalizers | super::AtomicStage::ClearWeak => {
+                        saw_remark_or_clear = true;
+                    }
+                    super::AtomicStage::Mark => {}
+                },
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            step_fuel > 27 || saw_separate,
+            "step_fuel={step_fuel} should pause inside SeparateFinalizers"
+        );
+        assert!(
+            step_fuel > 26 || saw_commit,
+            "step_fuel={step_fuel} should pause inside CommitFinalizers"
+        );
+        assert!(
+            step_fuel > 27 || saw_remark_or_clear,
+            "step_fuel={step_fuel} should pause inside RemarkFinalizers/ClearWeak"
+        );
+        assert_eq!(vm.heap.finalizers.len(), 61, "all 61 proxies separated");
+
+        // Now run the pending finalizers and verify exact LIFO order [60, 59, ..., 1, 0].
+        lua.run_finalizers().expect("run_finalizers");
+        assert_eq!(lua.vm().heap.finalizers.len(), 0);
+        assert_eq!(lua.vm().heap.finalizers.bytes(), 0);
+        assert_eq!(lua.vm().heap.staged_finalizers.bytes(), 0);
+
+        let out = lua
+            .exec("check", b"return table.concat(fin_log, ',')")
+            .expect("check");
+        let expected: String = (0..=60)
+            .rev()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            lua.bytes(out[0]),
+            Some(expected.as_bytes()),
+            "step_fuel={step_fuel}"
+        );
+
+        // Next collect clears wk entries completely.
+        lua.collect().expect("second collect");
+        let empty = lua.exec("wk_empty", b"return next(wk) == nil").expect("wk");
+        assert_eq!(empty, vec![Value::Boolean(true)]);
+    }
+
+    // 2. Stop at EVERY fuel boundary during a script with finalizers + weak tables + ephemerons.
+    const FIN_SCRIPT: &str = "
+        local log = {}
+        local wk = setmetatable({}, { __mode = 'k' })
+        local wv = setmetatable({}, { __mode = 'v' })
+        local function make_batch()
+            local base = newproxy(true)
+            getmetatable(base).__gc = function(o)
+                local id = wk[o]
+                if id ~= nil then
+                    assert(wv[id] == nil)
+                    log[#log + 1] = id
+                end
+            end
+            local batch = {}
+            for i = 1, 10 do
+                local p = newproxy(base)
+                wk[p] = i
+                wv[i] = p
+                batch[i] = p
+            end
+            wk[base] = 0
+            wv[0] = base
+            batch[11] = base
+            return batch
+        end
+        local batch = make_batch()
+        batch = nil
+        collectgarbage()
+        assert(#log == 11 and log[1] == 10 and log[11] == 0)
+        collectgarbage()
+        assert(next(wk) == nil)
+    ";
+    for (stress, stride) in [
+        (GcStress::Off, 1),
+        (GcStress::Incremental, 1),
+        (GcStress::Full, 5),
+    ] {
+        resumes_after_every_fuel_stop(stress, FIN_SCRIPT, stride);
+    }
+}
+
+#[test]
+fn intrusive_unfinalized_userdata_list_stays_consistent_across_sweeps_separations_and_shrinks() {
+    let mut lua = fresh_gc_lua();
+    lua.set_gc_stress(GcStress::Off);
+    lua.exec(
+        "churn",
+        br#"
+        finalized = 0
+        local keep = {}
+        local base = newproxy(true)
+        getmetatable(base).__gc = function() finalized = finalized + 1 end
+        for round = 1, 6 do
+            for i = 1, 80 do
+                if i % 3 == 0 then
+                    local p = newproxy(base)
+                    if i % 6 == 0 then keep[#keep + 1] = p end
+                else
+                    local q = newproxy(false)
+                    if i % 4 == 0 then keep[#keep + 1] = q end
+                end
+            end
+            collectgarbage()
+        end
+        -- Drop half of `keep` and collect to trigger Arena::shrink() on userdata.
+        for i = 1, #keep, 2 do keep[i] = nil end
+        collectgarbage()
+        collectgarbage()
+        keep = nil
+        base = nil
+        collectgarbage()
+        collectgarbage()
+        "#,
+    )
+    .expect("churn");
+
+    let vm = lua.vm();
+    assert_eq!(
+        vm.heap.udata_head, None,
+        "all unfinalized userdata must have been unlinked"
+    );
+    assert_eq!(vm.heap.userdata.live(), 0, "all userdata slots freed");
+    assert_eq!(vm.heap.finalizers.len(), 0);
+    assert_eq!(vm.heap.finalizers.bytes(), 0);
+    // 6 rounds * floor(80 / 3) = 6 * 26 = 156 proxies + 1 base = 157 finalized.
+    let count = lua.exec("count", b"return finalized").expect("count");
+    assert_eq!(count, vec![Value::Number(157.0)]);
+}

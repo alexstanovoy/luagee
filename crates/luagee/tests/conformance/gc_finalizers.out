@@ -1,0 +1,18 @@
+basics	userdata	nil	userdata	nil	userdata	nil
+shared	true	true	table
+protected	locked	locked
+bad	number	false	true
+bad	string	false	true
+bad	table	false	true
+bad	userdata	false	true
+lifo1	30,29,28,27,26,25,24,23,22,21,20,19,18,17,16
+lifo2	30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0
+resurrect1	1	true
+resurrect_wv	nil	1
+resurrect2	1
+weak1	777,ok,nil,42,nil
+weak2	nil	nil
+no_gc	false	false
+live_mut	u3,new_u1
+callable	true
+reentrant	r2_start,r1,r2_end

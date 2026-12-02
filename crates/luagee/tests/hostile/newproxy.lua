@@ -1,2 +1,2 @@
--- expect: error nil value
-return newproxy(true)
+-- expect: error boolean or proxy expected
+return newproxy({})

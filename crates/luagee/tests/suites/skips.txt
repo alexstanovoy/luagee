@@ -26,7 +26,6 @@ skip lua-5.1-tests/errors.lua:103-105 -- luajit: LuaJIT names a function it tail
 skip lua-5.1-tests/errors.lua:111-111 -- io: io.stdin
 skip lua-5.1-tests/errors.lua:196-196 -- luajit: LuaJIT reads bytes from 0x80 up as letters of names, so "\255a = 1" compiles
 skip lua-5.1-tests/errors.lua:229-238 -- known: luagee checks a function's limits once the whole chunk has parsed, so this chunk, which has no `end`s either, fails on those first
-skip lua-5.1-tests/events.lua:301-320 -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
 skip lua-5.1-tests/events.lua:328-355 -- debug: debug.setmetatable on numbers, booleans and nil
 skip lua-5.1-tests/files.lua -- io: the io library and files
 skip lua-5.1-tests/literals.lua:160-173 -- os: os.setlocale
@@ -40,8 +39,6 @@ skip lua-5.1-tests/vararg.lua:44-46 -- luajit: LuaJIT has no implicit `arg` tabl
 skip lua-5.1-tests/verybig.lua -- io: writes the program it compiles to a file through io and os.tmpname
 skip lua-5.1-tests/gc.lua:97-115 -- gc: how many collectgarbage("step") calls a cycle takes (LuaJIT's steps differ from these too)
 skip lua-5.1-tests/gc.lua:161-161 -- gc: Lua 5.1 lacks ephemerons and expects unrooted a[t]=t cycles in __mode='k' to survive (3*lim); luagee implements ephemerons and collects them (2*lim)
-skip lua-5.1-tests/gc.lua:203-256 -- newproxy: userdata from newproxy, finalized by __gc
-skip lua-5.1-tests/gc.lua:287-310 -- newproxy: userdata from newproxy, finalized by __gc
 omit lua-5.1-tests/gc.lua:118-129 -- gc: waits for gcinfo() to fall under 1 MB after collectgarbage("stop") and "restart"; luagee's collector cannot be stopped, and its count includes the storage it keeps for reuse, so the wait would never end
 
 # luau-conformance: the scripts of Luau's conformance suite that are Lua 5.1; each must return "OK", as Luau's
@@ -83,8 +80,7 @@ skip luau-conformance/gc.luau:76-103 -- gc: how many collectgarbage("step") call
 omit luau-conformance/gc.luau:105-121 -- gc: waits for gcinfo() to fall under 1 MB after collectgarbage("stop") and "restart"; luagee's collector cannot be stopped, and its count includes the storage it keeps for reuse, so the wait would never end
 skip luau-conformance/gc.luau:153-153 -- gc: Lua 5.1/Luau test expects unrooted a[t]=t cycles in __mode='k' to survive (3*lim); luagee implements ephemerons and collects them (2*lim)
 skip luau-conformance/gc.luau:203-244 -- luau: setblockallocations, generalized iteration and table.create
-skip luau-conformance/gc.luau:246-290 -- newproxy: userdata from newproxy, finalized by __gc
-skip luau-conformance/gc.luau:326-349 -- newproxy: userdata from newproxy, finalized by __gc
+skip luau-conformance/gc.luau:246-290 -- luau: Luau intentionally does not call __gc finalizers (assert(false) inside __gc and uncaught __gc error)
 
 # luajit-test-cleanup: LuaJIT's test tree, each case (`do --- name`) run as its test.lua runs it. Metadata that leaves a
 # case out under LuaJIT 2.1 without LUAJIT_ENABLE_LUA52COMPAT leaves it out here too, but only as listed below.
@@ -105,15 +101,12 @@ omit luajit-test-cleanup/lib/contents.lua#5.2 string -- lua52: Lua 5.2 only
 omit luajit-test-cleanup/lib/contents.lua#5.2 table -- lua52: Lua 5.2 only
 omit luajit-test-cleanup/lib/contents.lua#5.2 package -- lua52: Lua 5.2 only
 omit luajit-test-cleanup/lib/string/dump.lua -- dump: string.dump
-skip luajit-test-cleanup/lang/meta/call.lua#userdata -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
 skip luajit-test-cleanup/lang/meta/call.lua#number -- debug: debug.setmetatable on numbers
 skip luajit-test-cleanup/lang/meta/call.lua#jit number -- debug: debug.setmetatable on numbers
-skip luajit-test-cleanup/lang/meta/index.lua#userdata -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
 skip luajit-test-cleanup/lang/meta/index.lua#string -- debug: debug.getmetatable
-skip luajit-test-cleanup/lang/meta/len.lua#userdata -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
 skip luajit-test-cleanup/lang/meta/len.lua#number -- debug: debug.setmetatable on numbers
 skip luajit-test-cleanup/lang/meta/debuginfo.lua#table metamethods -- debug: debug.getinfo's names
-skip luajit-test-cleanup/lang/meta/debuginfo.lua#userdata metamethods -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
+skip luajit-test-cleanup/lang/meta/debuginfo.lua#userdata metamethods -- debug: debug.setmetatable and debug.getinfo's names
 skip luajit-test-cleanup/lib/base/error.lua#default level in xpcall -- debug: debug.getlocal
 skip luajit-test-cleanup/lib/base/error.lua#level 2 in xpcall -- debug: debug.getlocal
 skip luajit-test-cleanup/lib/base/getfenv.lua#untitled -- debug: debug.setfenv
@@ -121,7 +114,6 @@ skip luajit-test-cleanup/lib/base/tonumber_tostring.lua#print calls overridden t
 skip luajit-test-cleanup/lib/string/metatable.lua#__index metamethod is string library -- debug: debug.getmetatable
 skip luajit-test-cleanup/lib/coroutine/yield.lua#assorted -- known: a coroutine cannot yield inside a metamethod (here __add)
 skip luajit-test-cleanup/lib/contents.lua#base -- sandbox: the sandbox has no io, os or arg
-skip luajit-test-cleanup/lib/contents.lua#pre-5.2 base -- newproxy: newproxy (luagee has no newproxy: userdata come from the host)
 skip luajit-test-cleanup/lib/contents.lua#pre-5.2 math -- luajit: LuaJIT 2.1 has neither math.mod nor math.log10 (this case fails on LuaJIT too)
 skip luajit-test-cleanup/lib/contents.lua#string -- dump: string.dump
 skip luajit-test-cleanup/lib/contents.lua#pre-5.2 string -- luajit: LuaJIT 2.1 has no string.gfind (this case fails on LuaJIT too)
