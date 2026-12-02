@@ -6,7 +6,7 @@ use crate::heap::{Function, NativeFn, Phase};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{DebugInfo, PcallOutcome, ResumeOutcome, ThreadStatus, ThreadStatusKind};
 use crate::{
-    Args, FuncId, HostFunction, Keys, Limit, Limits, LuaError, TableId, ThreadId, Value, Vm,
+    Args, FuncId, HostFunction, Keys, Limit, Limits, LuaError, RootId, TableId, ThreadId, Value, Vm,
 };
 
 impl Args {
@@ -507,64 +507,39 @@ impl Vm {
 
     // --- O(1) indexed root slots -----------------------------------------------------------------------------
 
-    /// Allocates an O(1) GC-traced root slot holding `value`, charged against the memory cap.
-    pub fn alloc_root(&mut self, value: Value) -> Result<u32, LuaError> {
+    /// Keeps a value reachable through an O(1) GC root charged against the memory cap.
+    pub fn alloc_root(&mut self, value: Value) -> Result<RootId, LuaError> {
         self.check_active()?;
         self.validate(value)?;
-        let slot = SlotVal::from_validated(value);
-        if let Some(id) = self.root_free_head {
-            let next = match self.root_slots[id as usize] {
-                crate::vm::RootSlot::Free(next) => next,
-                crate::vm::RootSlot::Occupied(_) => unreachable!("free list points to free slot"),
-            };
-            self.root_free_head = next;
-            self.root_live += 1;
-            self.heap.barrier(slot);
-            self.root_slots[id as usize] = crate::vm::RootSlot::Occupied(slot);
-            return Ok(id);
-        }
-        let idx =
-            u32::try_from(self.root_slots.len()).map_err(|_| LuaError::Limit(Limit::Memory))?;
-        if self.root_slots.len() == self.root_slots.capacity() {
-            let growth = self.root_slots.capacity().max(4);
-            let bytes = growth
-                .checked_mul(crate::vm::ROOT_SLOT_BYTES)
-                .ok_or(LuaError::Limit(Limit::Memory))?;
-            self.heap.charge(bytes)?;
-            self.root_slots.reserve_exact(growth);
-        }
-        self.heap.barrier(slot);
-        self.root_slots.push(crate::vm::RootSlot::Occupied(slot));
-        self.root_live += 1;
-        Ok(idx)
+        let local = self
+            .root_slots
+            .alloc(&mut self.heap, SlotVal::from_validated(value))?;
+        Ok(RootId {
+            owner: self.owner,
+            local,
+        })
     }
 
-    /// Overwrites an existing root slot with `value` behind the GC write barrier.
-    pub fn set_root(&mut self, id: u32, value: Value) -> Result<(), LuaError> {
+    /// Overwrites a live root from this interpreter behind the GC write barrier.
+    pub fn set_root(&mut self, id: RootId, value: Value) -> Result<(), LuaError> {
         self.check_active()?;
         self.validate(value)?;
-        let slot = SlotVal::from_validated(value);
-        let Some(crate::vm::RootSlot::Occupied(entry)) = self.root_slots.get_mut(id as usize)
-        else {
+        if id.owner != self.owner {
+            return Err(self.error("invalid root slot"));
+        }
+        let Some(entry) = self.root_slots.get_mut(id.local) else {
             return Err(self.error("invalid root slot"));
         };
+        let slot = SlotVal::from_validated(value);
         self.heap.barrier(slot);
         *entry = slot;
         Ok(())
     }
 
-    /// Releases a previously allocated root slot in O(1), clearing the slab when all slots are freed.
-    /// Releasing an already-freed or out-of-range slot is a safe no-op.
-    pub fn free_root(&mut self, id: u32) {
-        if let Some(entry @ crate::vm::RootSlot::Occupied(_)) = self.root_slots.get_mut(id as usize)
-        {
-            *entry = crate::vm::RootSlot::Free(self.root_free_head);
-            self.root_free_head = Some(id);
-            self.root_live -= 1;
-            if self.root_live == 0 {
-                self.root_slots.clear();
-                self.root_free_head = None;
-            }
+    /// Releases a root in O(1). A freed or foreign ID is ignored.
+    pub fn free_root(&mut self, id: RootId) {
+        if id.owner == self.owner {
+            self.root_slots.free(id.local);
         }
     }
 

@@ -71,6 +71,7 @@ mod module_name;
 pub mod number;
 mod parser;
 mod proto;
+mod root;
 mod stdlib;
 mod table;
 mod table_reads;
@@ -104,6 +105,7 @@ pub use loader::FolderLoader;
 pub use loader::Loader;
 pub use lua::{HostFunction, Keys, Lua};
 pub use module_name::{ModuleName, ModuleNameError};
+pub use root::RootId;
 pub use value::{FuncId, StrId, TableId, ThreadId, UserdataId, Value};
 pub use vm::{
     Args, DebugInfo, GcStress, LuaError, PcallOutcome, PrintSink, ResumeOutcome, ThreadStatusKind,
@@ -131,6 +133,7 @@ const _: () = {
     assert_send_sync::<FuncId>();
     assert_send_sync::<UserdataId>();
     assert_send_sync::<ThreadId>();
+    assert_send_sync::<RootId>();
     assert_send_sync::<Args>();
     assert_send_sync::<DebugInfo>();
     assert_send_sync::<PcallOutcome>();

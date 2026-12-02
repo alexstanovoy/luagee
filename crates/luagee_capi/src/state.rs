@@ -360,7 +360,7 @@ pub(crate) struct LightUserdata(pub(crate) usize);
 pub(crate) struct StackSlot {
     pub(crate) value: Value,
     /// O(1) GC root handle in `Vm::root_slots` (only allocated for GC heap objects).
-    pub(crate) root: Option<u32>,
+    pub(crate) root: Option<luagee::RootId>,
 }
 
 impl StackSlot {
@@ -1041,7 +1041,7 @@ impl SharedState {
     }
 
     /// Allocates a root slot for `value` if it is a GC object.
-    pub(crate) fn root_value(&self, value: Value) -> Result<Option<u32>, LuaError> {
+    pub(crate) fn root_value(&self, value: Value) -> Result<Option<luagee::RootId>, LuaError> {
         if !is_gc_value(value) {
             return Ok(None);
         }
@@ -1049,7 +1049,7 @@ impl SharedState {
     }
 
     /// Frees a root slot if present.
-    pub(crate) fn unroot_slot(&self, root: Option<u32>) {
+    pub(crate) fn unroot_slot(&self, root: Option<luagee::RootId>) {
         if let Some(id) = root {
             let _ = self.with_vm_host(|vm| {
                 vm.free_root(id);

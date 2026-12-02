@@ -1768,7 +1768,7 @@ fn free_root_double_free_does_not_corrupt_live_roots_and_set_root_rejects_freed(
             vm.free_root(id);
         }
         vm.gc_collect()?;
-        assert_eq!(vm.root_slots.capacity(), 0);
+        assert_eq!(vm.root_slots.bytes(), 0);
         Ok(())
     })
     .expect("root_slots shrink");
@@ -3267,16 +3267,20 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     let root_id = lua.vm().alloc_root(Value::Number(1.0)).expect("alloc root");
     lua.collect().expect("collect with root_slots");
     let mem_before_roots = lua.memory();
-    let old_roots_cap = lua.vm().root_slots.capacity();
-    lua.vm().root_slots.reserve_exact(old_roots_cap * 2);
-    let new_roots_cap = lua.vm().root_slots.capacity();
-    assert!(new_roots_cap > old_roots_cap);
+    let old_root_bytes = lua.vm().root_slots.bytes();
+    let more_roots = (0..4)
+        .map(|_| lua.vm().alloc_root(Value::Nil).expect("grow root slab"))
+        .collect::<Vec<_>>();
+    let new_root_bytes = lua.vm().root_slots.bytes();
+    assert!(new_root_bytes > old_root_bytes);
     lua.collect().expect("collect after root_slots growth");
-    let mem_after_roots = lua.memory();
     assert_eq!(
-        mem_after_roots - mem_before_roots,
-        (new_roots_cap - old_roots_cap) * super::ROOT_SLOT_BYTES
+        lua.memory() - mem_before_roots,
+        new_root_bytes - old_root_bytes
     );
+    for id in more_roots {
+        lua.vm().free_root(id);
+    }
     lua.vm().free_root(root_id);
 
     // Crossing the string intern rehash threshold (1024 -> 2048 entries) with a single extra string adds

@@ -41,19 +41,7 @@ const TRACEBACK_FRAMES: usize = 16;
 const FRAME_BYTES: usize = 112;
 /// The bytes a coroutine is counted as, beyond its stack.
 pub(crate) const THREAD_BYTES: usize = 256;
-/// Counted size of one host root slab slot (`RootSlot`).
-pub(crate) const ROOT_SLOT_BYTES: usize = 24;
 const _: () = assert!(std::mem::size_of::<Frame>() <= FRAME_BYTES);
-
-/// Entry in [`Vm::root_slots`]: either an occupied GC root or an intrusive free-list link.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RootSlot {
-    Free(Option<u32>),
-    Occupied(SlotVal),
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<RootSlot>() <= ROOT_SLOT_BYTES);
 
 /// The fuel an allocation costs beyond its instruction (a string, table or closure: made, counted, collected later).
 pub(crate) const ALLOCATION_FUEL: u64 = 4;
@@ -538,11 +526,7 @@ pub struct Vm {
     /// Temporary GC roots held across re-entrant native calls via [`RootGuard`].
     pub(crate) temp_roots: Vec<SlotVal>,
     /// O(1) indexed host root slab with intrusive free list (empty unless host allocates root slots).
-    pub(crate) root_slots: Vec<RootSlot>,
-    /// Head of intrusive free list in `root_slots`.
-    pub(crate) root_free_head: Option<u32>,
-    /// Number of currently occupied slots in `root_slots`.
-    pub(crate) root_live: usize,
+    pub(crate) root_slots: crate::root::RootSlots,
     pub(crate) limits: Limits,
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
@@ -960,9 +944,7 @@ impl Vm {
             names,
             pinned: Vec::new(),
             temp_roots: Vec::new(),
-            root_slots: Vec::new(),
-            root_free_head: None,
-            root_live: 0,
+            root_slots: crate::root::RootSlots::default(),
             limits,
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,
@@ -1019,9 +1001,7 @@ impl Vm {
             names: Names::retired_shell(),
             pinned: Vec::new(),
             temp_roots: Vec::new(),
-            root_slots: Vec::new(),
-            root_free_head: None,
-            root_live: 0,
+            root_slots: crate::root::RootSlots::default(),
             limits: Limits::DEFAULT,
             tick_fuel: 0,
             native_depth: 0,

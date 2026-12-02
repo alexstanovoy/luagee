@@ -287,10 +287,8 @@ impl Vm {
         for &value in &self.temp_roots {
             marked_any |= self.heap.gray_value(value);
         }
-        for slot in &self.root_slots {
-            if let super::RootSlot::Occupied(value) = *slot {
-                marked_any |= self.heap.gray_value(value);
-            }
+        for value in self.root_slots.values() {
+            marked_any |= self.heap.gray_value(value);
         }
         for idx in 0..root_finalizers_len {
             if let Some(id) = self.heap.finalizers.get(idx) {
@@ -1363,8 +1361,8 @@ impl Vm {
             SweepArena::Userdata => heap.userdata.end_sweep(crate::heap::USERDATA_SIZE),
             // Each thread's stack and frames (including the running thread's) were counted when its slot was swept.
             SweepArena::Threads => {
-                if self.gc_shrink && self.root_live == 0 && self.root_slots.capacity() > 0 {
-                    self.root_slots = Vec::new();
+                if self.gc_shrink {
+                    self.root_slots.shrink_empty();
                 }
                 if self.gc_shrink && heap.finalizers.is_empty() && heap.finalizers.bytes() > 0 {
                     let _ = heap.finalizers.release_bytes();
@@ -1377,7 +1375,7 @@ impl Vm {
                     + heap.staged_weak_clears.bytes()
                     + self.pinned.capacity() * SLOT_BYTES
                     + self.temp_roots.capacity() * SLOT_BYTES
-                    + self.root_slots.capacity() * super::ROOT_SLOT_BYTES
+                    + self.root_slots.bytes()
             }
             SweepArena::Done => unreachable!("checked above"),
         };
