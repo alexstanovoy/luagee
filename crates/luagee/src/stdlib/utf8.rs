@@ -293,3 +293,6 @@ fn offset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.results_slots(&[SlotVal::Nil])
     }
 }
+
+#[cfg(test)]
+mod tests;

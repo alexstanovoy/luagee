@@ -194,6 +194,169 @@ fn utf8_selective_opener_on_empty_lua() {
 }
 
 #[test]
+fn utf8_decodes_scalar_boundaries_and_rejects_a_bad_iterator_start() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    lua.exec(
+        "utf8_boundaries",
+        br##"
+        local edges = "\x7F\xC2\x80\xDF\xBF\xE0\xA0\x80\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"
+        local a, b, c, d, e, f = utf8.codepoint(edges, -#edges, #edges)
+        assert(a == 0x7f and b == 0x80 and c == 0x7ff and d == 0x800 and e == 0x10000 and f == 0x10ffff)
+
+        local iter, state = utf8.codes("\xC2")
+        local ok, err = pcall(iter, state, nil)
+        assert(not ok and err:find("invalid UTF-8 code", 1, true))
+        assert(select("#", iter("", nil)) == 0)
+        "##,
+    )
+    .expect("valid codepoints and iterator errors");
+}
+
+#[test]
+fn utf8_len_charges_once_per_sixteen_bytes_even_across_character_boundaries() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let inputs = lua
+        .exec(
+            "utf8_fuel_inputs",
+            br#"
+            local prefix = string.rep("x", 15)
+            local wide = utf8.char(0x1f600)
+            return utf8.len, prefix, prefix .. "x", prefix .. wide,
+                prefix .. wide .. string.rep("x", 12), prefix .. wide .. string.rep("x", 13)
+            "#,
+        )
+        .expect("utf8.len and inputs");
+    let mut fuel = |arg, points| {
+        let (result, spent) =
+            lua.call_with_budget(inputs[0], &[arg], 10_000, Limit::FuelPerCall, false);
+        assert_eq!(result, Ok(vec![Value::Number(points)]));
+        spent
+    };
+    let base = fuel(inputs[1], 15.0);
+    assert_eq!(fuel(inputs[2], 16.0), base + 1);
+    assert_eq!(fuel(inputs[3], 16.0), base + 1);
+    assert_eq!(fuel(inputs[4], 28.0), base + 1);
+    assert_eq!(fuel(inputs[5], 29.0), base + 2);
+}
+
+#[test]
+fn utf8_iterator_charges_by_blocks_of_skipped_continuations() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let inputs = lua
+        .exec(
+            "utf8_iterator_fuel",
+            br#"
+            local iter = utf8.codes("")
+            local function state(n) return "a" .. string.rep("\x80", n) .. "b" end
+            return iter, state(0), state(15), state(16), state(31), state(32)
+            "#,
+        )
+        .expect("iterator and states");
+    let mut fuel = |arg, position| {
+        let (result, spent) = lua.call_with_budget(
+            inputs[0],
+            &[arg, Value::Number(1.0)],
+            10_000,
+            Limit::FuelPerCall,
+            false,
+        );
+        assert_eq!(
+            result,
+            Ok(vec![Value::Number(position), Value::Number(98.0)])
+        );
+        spent
+    };
+    let base = fuel(inputs[1], 2.0);
+    assert_eq!(fuel(inputs[2], 17.0), base);
+    assert_eq!(fuel(inputs[3], 18.0), base + 1);
+    assert_eq!(fuel(inputs[4], 33.0), base + 1);
+    assert_eq!(fuel(inputs[5], 34.0), base + 2);
+}
+
+#[test]
+fn utf8_offset_zero_stops_at_the_first_byte_even_on_malformed_input() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let out = lua
+        .exec("utf8_offset_start", br#"return utf8.offset("\x80", 0, 1)"#)
+        .expect("offset stops at the first byte");
+    assert_eq!(out, [Value::Number(1.0)]);
+}
+
+#[test]
+fn utf8_offset_charges_by_blocks_of_scanned_bytes() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let inputs = lua
+        .exec(
+            "utf8_offset_fuel",
+            br#"
+            return utf8.offset, string.rep("a", 33), "a" .. string.rep("\x80", 32)
+            "#,
+        )
+        .expect("offset and inputs");
+    let [offset, ascii, continuation] = inputs.as_slice() else {
+        panic!("expected offset and two strings");
+    };
+    let mut fuel = |input, n: i32, start: i32, position: i32| {
+        let (result, spent) = lua.call_with_budget(
+            *offset,
+            &[
+                input,
+                Value::Number(f64::from(n)),
+                Value::Number(f64::from(start)),
+            ],
+            10_000,
+            Limit::FuelPerCall,
+            false,
+        );
+        assert_eq!(result, Ok(vec![Value::Number(f64::from(position))]));
+        spent
+    };
+    let base_zero = fuel(*continuation, 0, 1, 1);
+    let base_backward = fuel(*ascii, -1, 34, 33);
+    let base_forward = fuel(*ascii, 1, 1, 1);
+    for (scanned, expected_fuel) in [(15, 0), (16, 1), (31, 1), (32, 2)] {
+        assert_eq!(
+            fuel(*continuation, 0, scanned + 1, 1),
+            base_zero + expected_fuel
+        );
+        assert_eq!(
+            fuel(*ascii, -scanned, 34, 34 - scanned),
+            base_backward + expected_fuel
+        );
+        assert_eq!(
+            fuel(*ascii, scanned + 1, 1, scanned + 1),
+            base_forward + expected_fuel
+        );
+    }
+}
+
+#[test]
+fn utf8_codepoint_checks_the_exact_result_limit() {
+    let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
+    let inputs = lua
+        .exec(
+            "utf8_result_limit",
+            br#"return utf8.codepoint, string.rep("x", 8001)"#,
+        )
+        .expect("codepoint and input");
+    let result = lua
+        .call(
+            inputs[0],
+            &[inputs[1], Value::Number(1.0), Value::Number(8000.0)],
+        )
+        .expect("8000 results fit");
+    assert_eq!(result.len(), 8000);
+    assert!(result.iter().all(|value| *value == Value::Number(120.0)));
+    let error = lua
+        .call(
+            inputs[0],
+            &[inputs[1], Value::Number(1.0), Value::Number(8001.0)],
+        )
+        .expect_err("8001 results exceed the limit");
+    assert!(error.to_string().contains("string slice too long"));
+}
+
+#[test]
 fn utf8_hostile_fuel_memory_and_max_results_bounds() {
     // 1. MAX_RESULTS on utf8.codepoint:
     let mut lua = Lua::new(Limits::DEFAULT, KEYS).expect("lua");
