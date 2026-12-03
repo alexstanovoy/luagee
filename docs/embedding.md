@@ -1,12 +1,10 @@
-# Embedding luagee
+# Embedding `luagee`
 
-How a host creates an interpreter, bounds it, calls it, and lends it functions and data: keys, limits, fuel, handles, pinning, and userdata.
-Every fuel price is audited in [fuel_audit.md](fuel_audit.md). For alternative embedding layers, see [`luagee_mlua`](../crates/luagee_mlua/README.md) (`mlua`-compatible Rust facade, MSRV Rust 1.85) and [`luagee_capi`](../crates/luagee_capi/README.md) (Lua 5.1 C-API `cdylib` + `staticlib`, MSRV Rust 1.88 + C89 compiler). `luagee` itself builds on Rust 1.85 with zero external runtime dependencies.
+How a host creates an interpreter, configures bounds, executes scripts, and exposes trusted Rust functions and typed userdata. Every fuel price and memory accounting rule is documented in [fuel.md](fuel.md). For dialect scope and non-goals see [features.md](features.md); for determinism pins see [determinism.md](determinism.md). For alternative embedding layers, see [`luagee_mlua`](../crates/luagee_mlua/README.md) (`mlua` 0.10–0.12 compatible `Send + Sync` facade, MSRV Rust 1.85) and [`luagee_capi`](../crates/luagee_capi/README.md) (Lua 5.1 C API `cdylib` + `staticlib`, MSRV Rust 1.88 + C89 compiler). Core `luagee` builds on Rust 1.85 with zero runtime dependencies and implements `Send`.
 
-## Limits, errors, and host callbacks
+## Limits, errors, and `MathMode`
 
-`Limits` is `#[non_exhaustive]`, so adding a bound (`function_upvalues`, `math_mode`, etc.) breaks no embedder. Start from
-`Limits::DEFAULT` and change what differs, with the `const` methods `with_*` or by assigning fields:
+`Limits` is `#[non_exhaustive]`, so adding new bounds (`function_upvalues`, `math_mode`, etc.) preserves semver compatibility. Start from `Limits::DEFAULT` and override only what differs via `const` `with_*` builders or field assignment:
 
 ```rust
 use luagee::Limits;
@@ -17,55 +15,14 @@ limits.fuel_per_call = 1_000_000;
 assert_eq!(limits.fuel_per_call, 1_000_000);
 ```
 
-`Error`, `Limit`, `LimitsError` and `ModuleNameError` are `#[non_exhaustive]`: match them with a wildcard arm, and treat
-an error you do not know as a failed call (a script's call that ended in an `Error` has failed, whatever the kind). `Value`
-(the eight types of Lua), `LuaError` (a catchable error or an uncatchable limit) and `GcStress` (a set of modes) are
-closed on purpose and stay exhaustive.
+- **Uncatchable vs catchable bounds**: crossing fuel (`fuel_per_call`, `fuel_per_tick`), tracked `memory`, or `module_size` / `modules` budgets aborts execution immediately with an uncatchable `Error::Limit` (`pcall` and `xpcall` cannot catch it). Structural bounds (`call_depth`, `syntax_depth`, `pattern_depth`, `string_length`, `function_upvalues`) raise catchable Lua errors.
+- **Deterministic math default**: `Limits::math_mode` defaults to `MathMode::Deterministic` for bit-exact IEEE-754 binary64 transcendentals across `x86-64`, `aarch64`, and `wasm32`. Hosts that do not require cross-platform transcendental bit parity may opt into `MathMode::Native`.
+- **Exhaustiveness**: `Error`, `Limit`, `LimitsError`, and `ModuleNameError` are `#[non_exhaustive]` (always include a wildcard match arm and treat unknown variants as a failed call). `Value` (Lua's eight types), `LuaError` (catchable error or uncatchable limit), and `GcStress` are closed by design.
+- **Validation**: `Lua::new` rejects configurations too small to initialize an interpreter with `Error::InvalidLimits` (`memory < Limits::MIN_MEMORY` [64 KiB] or `string_length < Limits::MIN_STRING_LENGTH` [16]). `Limits::validate` checks limits without constructing a VM.
 
-`Lua::new` refuses limits that cannot hold an interpreter (`Error::InvalidLimits`, naming the field): a `memory` below
-`Limits::MIN_MEMORY` (64 KiB) and a `string_length` below `Limits::MIN_STRING_LENGTH` (16). Every other value is
-accepted and a script meets it as its own bound; `Limits::validate` checks without making an interpreter.
+## Host callbacks, pinning, and userdata
 
-Callback argument access (`Args::len/is_empty`, zero-based `Vm::arg`,
-`check_*`, `opt_integer`, `opt_string`, `arg_error`), `results`, `new_string`, and
-`bytes` let callbacks create empty tables, read/write raw fields, set table
-metatables, create typed userdata, and call Lua without refilling fuel or escaping
-the native recursion bound. `charge_fuel` charges application work before doing it.
-
-`Vm::pin/unpin` keep live handles across reentry and between calls.
-`Lua::pin` returns `Result<(), Error>` and `Lua::unpin` returns
-`Result<bool, Error>`: root storage is bounded; inside callbacks, scans and pinning
-also consume fuel. Outside calls, `Lua::pin/unpin` work even after script fuel was
-exhausted, like other setup operations. Duplicate pins
-require matching releases. `begin_tick` also refreshes the fuel available to host
-setup operations; callbacks cannot access it. Explicit host collection preserves
-the remaining fuel for subsequent setup operations.
-
-Host callbacks are trusted Rust code: bound their work, charge fuel before scans
-or copies, and propagate `LuaError::Limit` unchanged. The interpreter checks host
-result counts instead of allowing them to read caller stack slots. Callback
-arguments are valid only during that callback. Every heap handle must belong to
-the interpreter using it and remain live: pin values before reentry if Lua cannot
-reach them, including callback captures and fresh allocations. Nested call results
-and runtime error objects are automatically rooted until that callback returns;
-pin them to retain them longer. Release explicit roots on error paths too.
-Allocation alone does not collect;
-calling Lua can. Do not cache unpinned handles across calls or interpreters.
-
-A host that installs a large API or other data with host calls runs no instruction, so the collector never starts
-during setup, and its first threshold is one megabyte. Call `Lua::collect` once when setup is done: it runs outside any
-call's fuel and sets the next threshold from what is alive. Without it the first script call starts a whole collection
-and is billed for tracing the host's heap (`tests/host_collect.rs`).
-
-`Vm::userdata(data, metatable, retained_bytes)` accounts for the payload's inline
-size plus declared owned allocations (such as a vector's capacity), both before
-creation and after collection. The host must bound payload allocations before
-creating them and declare retained storage accurately. Lua handles inside a payload
-are not traced; root them separately. `userdata_ref::<T>` checks the actual Rust
-type, independent of the metatable. Seal private metatables with `__metatable`;
-scripts cannot change userdata metatables or manufacture typed payloads. The older
-`Lua::userdata(Box<dyn Any>, ...)` now counts the boxed payload's inline size too;
-use `Vm::userdata` when retaining additional owned allocation.
+Callbacks receive `&mut Vm` and `Args`, exposing zero-based argument inspection (`Args::len`, `Args::is_empty`, `Vm::arg`, `check_*`, `opt_integer`, `opt_string`, `arg_error`), value creation (`results`, `new_string`, `bytes`, empty tables, raw field reads/writes, metatables, typed userdata), reentrant `Vm::call`, and explicit `Vm::charge_fuel` to bill host work before performing it.
 
 ```rust
 use std::sync::Arc;
@@ -81,136 +38,25 @@ assert_eq!(lua.exec("example", b"return echo(7)")?, vec![Value::Number(7.0)]);
 Ok::<(), luagee::Error>(())
 ```
 
-### Handle liveness
+- **Trusted callback discipline**: bound host-side work, call `Vm::charge_fuel` before scans or copies, and propagate `LuaError::Limit` unchanged. The VM validates host result counts rather than letting callbacks inspect caller stack slots. Callback arguments are valid only for the duration of that callback.
+- **Rooting with `pin` / `unpin`**: every heap handle must belong to the active interpreter and remain live. Pin values via `Vm::pin` / `Lua::pin` before reentry whenever Lua cannot reach them (including callback captures and fresh allocations). Nested `Vm::call` results and runtime error objects remain rooted automatically until the enclosing callback returns; pin them to retain them longer, and release explicit pins on error paths too (`unpin` returns `Result<bool, Error>`; duplicate pins require matching releases). Outside script calls, `Lua::pin` / `Lua::unpin` work even after tick fuel is exhausted. Allocation alone never triggers GC; calling into Lua can. Never cache unpinned handles across calls or interpreters.
+- **Initial host setup collection**: installing a large host API runs no Lua instructions, so the collector never triggers during setup and starts with a 1 MiB threshold. Call `Lua::collect` once after host setup finishes: it runs outside script fuel and calibrates the next GC threshold from live bytes so the first script call is not billed for tracing the host API (`tests/host_collect.rs`).
+- **Typed userdata and mutable borrows**: `Vm::userdata(data, metatable, retained_bytes)` charges both the payload's inline Rust size and any declared owned heap capacity (such as a `Vec`'s capacity) before allocation and refunds it on collection. Bound owned payload sizes before constructing them and declare retained storage accurately. Lua handles stored inside userdata payloads are not traced automatically — root them separately. `userdata_ref::<T>` checks the concrete Rust type regardless of metatable; seal private metatables with `__metatable` so scripts cannot forge or replace them. `Lua::userdata_mut` and `Vm::userdata_mut` provide generation-checked mutable borrows without `RefCell` (end the Rust borrow before reentry, do not exceed declared retained bytes, and do not store unrooted handles).
 
-Heap handles carry slot generations. Collecting and reusing an arena slot never
-makes an old handle refer to the replacement. Once incremental marking finishes,
-handles to unreachable objects expire immediately — even before sweeping reaches
-their arena slots — so condemned objects cannot be read, mutated, pinned, or
-reintroduced into Lua while their children may already have been swept. Host reads of expired strings or
-userdata return `None`; writes, roots, calls and result/error ingress return a Lua
-error before a stale handle can enter the interpreter. Handles carry an independent
-process-local interpreter tag as well as slot generation. Foreign handles are rejected, including when two interpreters have
-identical keys. The tag is not exposed by script hashing, iteration or tostring.
-Only one monotonic identity counter is shared; script state remains isolated.
+## Handle liveness and interpreter isolation
 
-### Callback scope
+Heap handles carry both a slot generation and an independent process-local interpreter tag. Reclaiming and reusing an arena slot never aliases an older handle. As soon as incremental marking finishes, handles to unreachable objects expire immediately — even before sweeping visits their arena slots — so condemned objects cannot be read, mutated, pinned, or resurrected while their children are being swept.
 
-`Vm::call` is only available during a host callback. At top level use `Lua::call`,
-which accounts execution against `fuel_per_tick`; calling through `Lua::vm()`
-cannot bypass that accounting. `Args` carry an invocation serial: expired contexts
-produce nil from `arg` and a Lua error from checked readers instead of inspecting
-another callback's frame. Nested call results and runtime error values remain
-rooted on the charged callback stack until its return; pin anything retained past
-that point. `LuaError` and argument-error constructors must be used or propagated.
+Host reads of expired strings or userdata return `None`; writes, rooting, calls, and ingress of expired handles return a Lua error before stale references can enter the VM. Foreign handles from another `Lua` instance are rejected even when both interpreters share identical `Keys`. The interpreter tag uses a single monotonic process-local atomic counter that never wraps (exhaustion fails construction with `interpreter identity space exhausted`) and is never exposed through hashing, `pairs()`, or `tostring`.
 
-### Raw-write fuel
+## Callback scope, host boundaries, and fuel prepayment
 
-Table writes pay for lookup, copying, migration and rebuilding work, rather than
-the whole existing table on every write. Compaction pays even when capacity stays
-the same. Sequential list construction and hash-to-array migration have linear
-fuel cost; replacing an existing element has constant cost. The interpreter uses
-one mutation path and charges storage before reservation. Rebuild and migration
-budgets are checked before structural changes, so exhaustion leaves valid tables.
+- **Top-level vs callback execution**: `Vm::call` is available only inside host callbacks. Top-level execution always goes through `Lua::call` / `Lua::exec`, which enforces `fuel_per_tick`; `Lua::vm()` provides a fresh setup budget for trusted host initialization and cannot invoke Lua or consume/refill script tick fuel. `Lua::begin_tick` refreshes both script tick fuel and host setup fuel. `Lua::string`, `Lua::pin`, `Lua::load`, and `Lua::collect` run outside script fuel (subject to memory and string-length limits) even after a tick runs out of fuel.
+- **Invocation serials and stack lifetimes**: `Args` carries an invocation serial so expired callback contexts produce `nil` from `arg` and errors from checked readers rather than reading another frame. Repeated `Vm::call` results inside one callback stay rooted on charged stack storage until that callback returns; split long independent host loops into separate callbacks if that retention could hit the memory cap.
+- **Prepaid fuel across operations**: every script-sized operation (VM instructions, table migrations/rebuilds, stdlib scans, pattern matching, decimal formatting, error location/export, compilation tokens/upvalue captures, and incremental GC steps) charges fuel and memory **before** doing the work, refusing immediately if the budget cannot cover it. Table writes pay proportionally for lookup, migration, and rebuild work through one mutation path that checks budgets before structural mutation so exhaustion leaves tables intact. At host boundaries, `Lua::call` charges `1 + args / 8` to enter (plus 1 for a native callee, so an empty native call and an empty Lua return both cost 2), and `Vm::call` adds `1 + results / 8` on return. See [fuel.md](fuel.md) for the complete audited table and 149-probe release calibration.
 
-### Fuel paid before the work
+## Native stack bounds, panic boundaries, and memory layout
 
-Every place a script sizes the work is paid before the work, in proportion to it, and refused where the fuel left
-stops paying: [fuel_audit.md](fuel_audit.md) lists each one, its bound, its price and the test that holds
-it. Every arena grows through one bounded reservation before backing memory is allocated. These
-prices changed for scripts (fixtures run whole, so each includes the fill or loop around the operation):
-
-| Fixture | Before | After | Why |
-|---|---|---|---|
-| `t[1]=1` moving 999 keys from the hash part into the array | 5316 | 6315 | each moved key's second lookup, 1 a key |
-| `table.maxn` over 1000 live hash keys | 6319 | 5444 | slots looked at, 8 a fuel (was 1 a live key) |
-| `table.maxn` over a cleared array of 1000 | 7154 | 7279 | the nil tail it walks, 8 a fuel (was free) |
-| `table.maxn` over 1000 removed hash keys | 9323 | 9448 | removed entries it walks, 8 a fuel (were free) |
-| `table.foreachi(t, coroutine.running)`, 1000 items | 4153 | 5153 | a native calling a native pays 1 a call |
-| `table.foreach(t, coroutine.running)`, 1000 keys | 6323 | 7323 | as above |
-| `table.sort(t, rawequal)`, 1000 items | 21321 | 30394 | as above, a call a comparison |
-| `string.gsub(s, '.', type)`, 1000 bytes | 11895 | 12895 | as above, a call a match |
-| `assert(false, s)` from Lua, 1000-byte `s`, caught | 145 | 269 | locating a message copies and hashes it: 2 a 16 bytes |
-| `local t; return t.x` from Lua, caught | 13 | 16 | as above for its 40-byte message, less for naming `t` (below) |
-| calling a nil local, caught | 14 | 17 | locating the message, and naming `f` by what the scan looks at |
-| arithmetic on a nil local, caught | 13 | 18 | as above |
-| indexing a nil field (`t.a.b`), caught | 18 | 21 | as above |
-| `xpcall(error, type, 'x')`, 100 times | 1006 | 1106 | the handler `type` is a native called by a native: 1 a call |
-| `string.match('y', '[' .. 1000 bytes .. ']')` | 272 | 520 | each scan of a set, 1 a 16 bytes |
-| `string.find('y', 'abcdefghijklmnopq')` | 8 | 9 | deciding the pattern is plain, 1 a 16 bytes |
-| `string.match('y', '[' .. 1000 bytes)` (never closed), caught | 271 | 333 | the scan that finds it malformed, 1 a 16 bytes |
-| an error message of `n` bytes reaching the host | — | + `n / 16` | converting it to text |
-| naming the register of an error (`field 'x'`) | `1 + pc/8 + locals/8` | units looked at / 8 | what the scan looks at, the name's copy included (+3 to +5 in the rows above) |
-| `load`, `loadstring`, `require`, `dofile` of 1,276 bytes of ordinary code (`ORDINARY` in `tests/fuel_prices.rs`, 4 times) | 319 | 2,636 | every token read costs 8 (`TOKEN_FUEL`), after the quarter fuel a byte |
-| the same of 114,840 bytes (360 times) | 28,710 | 236,083 | as above: about 8 times, 2 fuel a byte; at the default `fuel_per_call` a call loads some 240 KB of such code (some 180 KB of the denser conformance scripts), so a host with larger modules raises it or loads them with `Lua::load`, which is outside script fuel |
-| the whole chunk `load(string.rep(unit, 1000))` of `--x\n` (comments), `a=a ` and `x={1,2,3}\n` | 1,513, 1,513, 3,763 | 1,521, 25,521, 75,771 | as above: a comment costs its bytes only, a token 8; these include building the source with `string.rep` |
-| a function taking an upvalue while it compiles (`load`, a chunk with nested functions) | 0 | 4 | the name is copied and indexed; a name used deep inside nested functions is taken by each of them, however short the source |
-| creating a closure of 8, 60 or 255 upvalues (one closure, the loop around it left out) | 5, 5, 5 | 6, 12, 36 | the cells it copies, 1 a 8 |
-| `collectgarbage()` over 1000 tables in a table | 10090 | 10299 | roots paid, a removed entry looked at counts |
-| `collectgarbage()` after 1100 garbage strings | 10298 | 10259 | a string found in a table's piece is marked there, not traced again |
-| `collectgarbage()` 64 frames deep (a tail call each: one frame) | 529 | 492 | marked or empty values no longer count as work |
-| `collectgarbage()` 64 frames deep, 5 nil locals a frame | 593 | 844 | every root is paid, nil registers included: 1 a 4 |
-| `table.new(4096, 4096)`, `table.new(0, 0)`, `table.clear` of 3 items | 14, 14, 29 | 15, 15, 30 | a collection that starts during the chunk pays for its roots |
-
-A host's own calls follow the same rule ([fuel_audit.md](fuel_audit.md), "Host boundaries"; pinned in
-`tests/fuel_prices.rs`): `Lua::call` costs `1 + args / 8` to cross, then the callee. A Lua function pays its
-instructions; a native function pays 1 for the call, so calling a native that does no paid work costs 2 and an empty
-Lua function (its return) costs 2 as well. `Vm::call` adds the results' `1 + results / 8`.
-
-Unchanged, and verified (`src/work/tests.rs`, `tests/fuel_prices.rs`): dense writes, length appends, fill
-and clear 7151, a numeric `for` 1006, `next` and `table.foreach` over empty slots (1 a slot), callbacks written in Lua,
-numeric coercion, a refused bytecode chunk. (A reader's pieces still prepay the quarter fuel a byte of the compile
-price; its tokens are paid as the lexer reads them, as for any source.) The
-collector's worklist now counts as memory while it holds values (`collectgarbage("count")` shows it during marking). A call refused for want
-of fuel now refuses before work it cannot pay for, so some refusals come earlier than they did; the exact price of a
-call still suffices and one less is refused.
-
-### Typed mutation and host stack use
-
-`Lua::userdata_mut` and `Vm::userdata_mut` provide a generation-checked typed
-mutable borrow, so a host can update payloads without a `RefCell`. The Rust borrow
-must end before reentry, and mutations must not grow owned allocations beyond the
-declared retained-byte charge or store unrooted Lua handles.
-
-The 200-level native limit includes host callbacks and calls through `Vm::call`;
-a callback forwarding into Lua uses two of those levels. Host Rust frames also
-consume native/wasm stack. Keep callbacks small and bound their own Rust recursion;
-the interpreter cannot bound arbitrary Rust code. The regression runner checks
-combined callback reentry and deep parsing on 1 MiB native stacks, 448 KiB wasmtime
-engine stacks and 512 KiB module stacks. The engine budget leaves 64 KiB below
-wasmtime's default while allowing more layout variation than the former 384 KiB
-gate. Embedders with larger callback frames need to verify
-their own stack margin.
-
-### Setup, panic boundaries, and memory layout
-
-`Lua::vm()` starts a fresh per-call budget for trusted host setup, independent of
-fuel left by the preceding script. Setup does not spend tick fuel and cannot run
-Lua through `Vm::call`; script execution always uses `Lua::call` and its tick
-accounting. Callbacks receive their active `Vm` directly without any refill.
-`Lua::string`, like `pin` and `load`, is trusted host setup outside script fuel;
-its memory and string-length limits still apply. It neither spends nor refills
-execution tick fuel, including after an exhausted tick.
-
-Call cleanup restores callback depth and invocation context even during host Rust
-unwinding. A Rust panic crossing an interpreter-call boundary retires it, including
-a panic inside a resumed coroutine or explicit collection. Catching a nested panic
-inside an outer callback cannot resume script execution. Discard the retired
-interpreter and create another one. Subsequent execution,
-loading and collection return an error. Normal Lua errors and limit exhaustion
-do not retire the interpreter.
-
-Results of repeated `Vm::call` operations within one callback remain rooted on
-charged stack storage until that callback returns, even if Rust drops its result
-vectors earlier. Long callback loops can therefore hit the memory cap; split
-independent work into separate callbacks when those lifetimes are unnecessary.
-
-Opaque interpreter tags keep host-boundary `Value` at 24 bytes while internal
-register slots (`SlotVal`) are 16 bytes, table entries (`Entry`) are 40 bytes,
-and bytecode instructions (`Op`) are 8 bytes. Slot, frame, capture, and container
-accounting use fixed cross-platform bounds with compile-time size checks.
-Interpreter tags use an atomic identity counter and need no clock, entropy source,
-thread, or filesystem; exhausting the process-local identity space fails
-construction with `interpreter identity space exhausted` (identities never wrap).
-Compiled prototypes use a fixed 256-byte header charge (`PROTO_OVERHEAD`),
-checked to cover the native Rust header and its `Arc` counters on every target.
+- **Native recursion and WASM stack safety**: native reentry (host callbacks, `Vm::call`, nested coroutine resumes, `load`, `string.format`, `__gc` finalizers) stops at 200 levels; a callback reentering Lua consumes two levels. Keep host callback frames compact and bound any Rust recursion inside them. Regression gates verify combined callback reentry and deep parsing under 1 MiB native stacks and under pinned `wasmtime` with 448 KiB engine stacks and 512 KiB WASM linear stacks.
+- **Panic retirement**: call cleanup restores callback depth and invocation context even across Rust unwinding. Any Rust panic crossing an interpreter boundary (including inside a resumed coroutine or explicit collection) permanently retires that `Lua` instance — catching the panic in an outer callback cannot resume execution. Discard a retired interpreter and create a fresh one; subsequent calls, loads, or collections return an error. Normal Lua errors and `Error::Limit` exhaustion never retire the interpreter.
+- **Fixed cross-platform layout accounting**: opaque tags keep host-boundary `Value` at **24 bytes**, internal VM register slots (`SlotVal`) at **16 bytes**, table entries (`Entry`) at **40 bytes**, bytecode instructions (`Op`) at **8 bytes**, and compiled prototype headers (`PROTO_OVERHEAD`) at **256 bytes** (covering the native Rust header and `Arc` counters across all supported targets). Every arena grows through a single bounded reservation checked against `Limits::memory` before backing storage is allocated, with compile-time size assertions keeping accounting deterministic across targets.

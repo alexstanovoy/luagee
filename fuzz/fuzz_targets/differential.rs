@@ -80,7 +80,7 @@ fn reference(source: &str) -> (Vec<u8>, bool) {
     (output.stdout, output.status.success())
 }
 
-/// The differences that are luagee's documented choices (`docs/differences.md`, "Known differences from LuaJIT"), by name.
+/// The differences that are luagee's documented choices (`docs/features.md`, "Known behavioral differences from LuaJIT"), by name.
 fn known_difference(source: &str, ours: &[u8], theirs: &[u8]) -> Option<&'static str> {
     luagee_fuzz::known_differential_difference(source, ours, theirs)
 }

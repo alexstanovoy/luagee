@@ -324,7 +324,7 @@ def input_digest(paths):
     return digest.hexdigest()
 
 
-# The external suites share the canonical digest pins in docs/determinism_pins.md.
+# The external suites share the canonical digest pins in docs/determinism.md.
 FACTORIO_SORTED = "356f3c80936ae75f2fcfbf179be72ed41a17c14e81e42f4aaf81adbc3480cf54"
 FAF_SORTED = "0527512eeec90578aeacc8b22342d4863b37e3781ef79417d531094faf101914"
 KIVIDB_SHA = "15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41"

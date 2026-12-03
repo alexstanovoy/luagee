@@ -61,7 +61,7 @@ ten results byte for byte and emits a short pinned success line.
 The Fennel source digest is engine-specific for PUC Lua's `%q`.
 mlcache checks an engine-specific raw stdout pin before hashing its
 canonical transcript with the raw map wire line removed. See the
-[suite pins](../../docs/determinism_pins.md#wave-2-external-suites).
+[suite pins](../../docs/determinism.md#wave-2-external-suites).
 
 Samples are fresh processes and include startup, compilation, and teardown
 of the workload. JIT warmup occurs inside each LuaJIT process. The external
@@ -82,14 +82,14 @@ available pairs. Ratios in a measurement report are elapsed times in
 numerator/denominator order. Read
 [docs/benchmarks.md](../../docs/benchmarks.md) for current `d490f9d` cross-engine
 `matrix9`, containment, and tail-latency results and
-[docs/determinism_pins.md](../../docs/determinism_pins.md) for verified determinism pins.
+[docs/determinism.md](../../docs/determinism.md) for verified determinism pins.
 
 ```sh
 python3 -I tools/bench/bench.py --compare temp/baseline.json temp/candidate.json \
   --fail-on-regression 10
 ```
 
-A/B time change is `(candidate / baseline - 1) × 100`. Speedup is
+A/B time change is `(candidate / baseline - 1) * 100`. Speedup is
 `baseline / candidate`. A positive time change is a regression, and the
 threshold is inclusive. Output digest mismatches always fail. The
 regression gate also rejects missing baseline pairs and changed workload

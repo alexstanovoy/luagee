@@ -45,7 +45,7 @@
 //! `move`/`new`/`clear`/`nkeys`/`isempty`/`isarray`/`clone`, `package.loaders`, and
 //! `coroutine.isyieldable`. Coroutines can yield across Lua metamethods, `pcall`/`xpcall`,
 //! `tostring`, `table.foreach`/`foreachi`/`move`/`sort`, and `string.gsub`; host callbacks,
-//! finalizers, and other non-resumable boundaries documented in `docs/differences.md` require
+//! finalizers, and other non-resumable boundaries documented in `docs/features.md` require
 //! synchronous completion. Weak tables (`__mode`) use deterministic Lua 5.2+ ephemeron semantics
 //! for weak keys, and userdata `__gc` finalizers run in reverse creation order under fuel and
 //! memory bounds.
@@ -57,7 +57,7 @@
 //! [`Limits`], [`Keys::random`], and crate version — never on [`Keys::hash`], host addresses,
 //! clocks, threads, or allocator behavior. Transcendental math is bit-exact across IEEE 754
 //! binary64 platforms (including `wasm32`) under the default [`MathMode::Deterministic`];
-//! [`MathMode::Native`] opts into platform libm. See `docs/determinism_pins.md` for verified pins and cross-engine checks.
+//! [`MathMode::Native`] opts into platform libm. See `docs/determinism.md` for verified pins and cross-engine checks.
 //!
 //! # Embedding
 //!

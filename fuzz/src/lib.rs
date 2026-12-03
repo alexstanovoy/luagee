@@ -198,7 +198,7 @@ fn check_interpreter(mut lua: Lua, source: &[u8], repetitions: usize) {
 }
 
 /// Known documented differences between `luagee` and the reference LuaJIT 2.1 interpreter
-/// (`docs/differences.md`, "Known differences from LuaJIT").
+/// (`docs/features.md`, "Known behavioral differences from LuaJIT").
 pub fn known_differential_difference(
     source: &str,
     ours: &[u8],

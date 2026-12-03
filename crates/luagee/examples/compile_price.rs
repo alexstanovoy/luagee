@@ -1,5 +1,5 @@
 //! Measures what compiling costs a token, for source shaped to make it dear, and prints the nanoseconds a fuel buys
-//! under the price in `src/parser.rs`: `docs/fuel_audit.md` quotes its table.
+//! under the price in `src/parser.rs`: `docs/fuel.md` summarizes its findings.
 //!
 //!     cargo run --release -p luagee --example compile_price
 //!

@@ -1,6 +1,6 @@
 # Developing, Verifying, and Testing `luagee`
 
-How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For determinism pins and embedding limits, see [determinism_pins.md](determinism_pins.md) and [embedding.md](embedding.md).
+How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For determinism pins and embedding limits, see [determinism.md](determinism.md) and [embedding.md](embedding.md).
 
 ## Fast Loop & Full Merge Gate
 
@@ -30,7 +30,7 @@ External tools (`wasmtime`, Binaryen `wasm-opt`) are pinned by version and SHA-2
 
 ## Extended Real-World Upstream Suites (`tools/extended_suites.sh`)
 
-`tools/extended_suites.sh all` runs **15 external suites** fetched from SHA-256-verified upstream archives into gitignored `temp/suites/` (keeping non-MIT/GPL/AGPL/proprietary upstream bytes out of git and Cargo crates) and enforces the pinned golden SHA-256 digests, exact fuel, and retained-memory counts recorded in [determinism_pins.md](determinism_pins.md):
+`tools/extended_suites.sh all` runs **15 external suites** fetched from SHA-256-verified upstream archives into gitignored `temp/suites/` (keeping non-MIT/GPL/AGPL/proprietary upstream bytes out of git and Cargo crates) and enforces the pinned golden SHA-256 digests, exact fuel, and retained-memory counts recorded in [determinism.md](determinism.md):
 
 - **Rust & `luagee_mlua` suites:**
   - `factorio` — 131K+ LOC `wube/factorio-data` + `serpent.lua` (`examples/factorio_suite.rs`): verifies hash-key independence (Seed A vs B), `x86-64` vs `wasm32-wasip1`, `GcStress::Off` vs `Incremental`, and sorted `data.raw` SHA-256 + prototype-count parity with LuaJIT `-joff`.
