@@ -308,15 +308,25 @@ impl Generator<'_, '_> {
             5 => {
                 self.source.push('{');
                 let count = self.u.int_in_range(0..=4)?;
-                for _ in 0..count {
+                let deterministic = self.dialect == Dialect::Deterministic;
+                for field in 0..count {
                     match self.u.int_in_range(0..=2)? {
                         0 => {}
-                        1 => self
-                            .source
-                            .push_str(&format!("k{} = ", self.u.int_in_range(0..=2)?)),
+                        1 => {
+                            let chosen = self.u.int_in_range(0..=2)?;
+                            let key = if deterministic { field } else { chosen };
+                            self.source.push_str(&format!("k{key} = "));
+                        }
                         _ => {
                             self.source.push('[');
+                            // LuaJIT and PUC Lua can apply repeated constructor keys in different orders.
+                            if deterministic {
+                                self.source.push_str(&format!("\"{field}:\" .. show("));
+                            }
                             self.expression(depth + 1)?;
+                            if deterministic {
+                                self.source.push(')');
+                            }
                             self.source.push_str("] = ");
                         }
                     }
@@ -475,5 +485,24 @@ impl Generator<'_, '_> {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_constructor_keeps_computed_keys_disjoint_from_list_positions() {
+        let mut bytes = Unstructured::new(&[5, 2, 2, 0, 0, 1, 0, 3, 0, 0, 0, 2, 1]);
+        let mut generator = Generator {
+            u: &mut bytes,
+            dialect: Dialect::Deterministic,
+            source: String::new(),
+            function: FUNCTIONS,
+            labels: 0,
+        };
+        generator.expression(0).expect("table constructor");
+        assert_eq!(generator.source, r#"{["0:" .. show(v1)] = nil, "a", }"#);
     }
 }
