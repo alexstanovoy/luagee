@@ -5,12 +5,12 @@
     "archive_sha256": "49c0e8a6ab522dd6a6345e9fc7f4f9d6049a8867502077ec83bb1f47d8e00dc1",
     "stdout_sha256": "7eb02a9b32895803a7cde9afdd4d077a75d5fd45b2d14ca007f8f63abe8dc529",
     "fuel": [
-      189210487,
-      521000043
+      189351627,
+      520999654
     ],
     "memory": [
-      19776410,
-      6974371
+      19778594,
+      6977227
     ],
     "lua51": true,
     "compress_sha256": "4d3b37be0791b87d7f415e7f5abdffeb720367419ee31b8bd9bacbe716e5ecaf",
@@ -23,12 +23,12 @@
     "bootstrap_sha256": "7d67db39a0736a1411fe7fdab7588a421fabe12385418a8fb997114bd16cea8d",
     "stdout_sha256": "4b768d8560c1ff4e40a3b2f4d6ad91cce52668c42f2a249f94532de172641fa1",
     "fuel": [
-      129118178,
-      309483150
+      134277820,
+      316878997
     ],
     "memory": [
-      9939521,
-      4590493
+      12120346,
+      4666996
     ],
     "lua51": true,
     "lua51_sha256": "dc7e417f520a66b94dcf835e2e3e2fbbd380b6b260d524c4bb266edc4a9c1d0b"
@@ -44,12 +44,12 @@
       "873659e34f64385846813df32346c6753eaa0a39ac714ef80f0f882a42f460d7"
     ],
     "fuel": [
-      1511980,
-      2079506
+      1516323,
+      2080696
     ],
     "memory": [
-      297652,
-      195692
+      299208,
+      199272
     ]
   },
   "jumper": {
@@ -58,12 +58,12 @@
     "archive_sha256": "a1c763f906ee1248a7baff66d7930ccb6cb37587f74f02225c6d1d8da3ad6a3d",
     "stdout_sha256": "03d02636480e1c321df6bcd9a5f8dbcc119ec89fd2e486f057a4ff1918428e19",
     "fuel": [
-      11225645,
-      31519886
+      11370627,
+      31660015
     ],
     "memory": [
-      3179774,
-      1420328
+      3186662,
+      1423960
     ],
     "lua51": true
   },
@@ -73,12 +73,12 @@
     "archive_sha256": "f74be2c67d131c9008b2e4d3a439b17c569a03b95edbf1715c53ff0038cd4aaa",
     "stdout_sha256": "dc040c889a13074d55509133b70473e239efe81e98cd850ed4a4479c29c0c559",
     "fuel": [
-      4184836,
-      8136456
+      4215904,
+      8153886
     ],
     "memory": [
-      4964678,
-      3821619
+      4966315,
+      3852715
     ],
     "lua51": true
   },
@@ -88,12 +88,12 @@
     "archive_sha256": "01f8a177fe50f3e004d5d9a5b1b7fdd979159db51f5d542f7e0ff0f165137cd9",
     "stdout_sha256": "5731a79f40cbf57ec52df24bac64b2f3146dfca6f8c87afac7a2c5bb3d85791d",
     "fuel": [
-      21623867,
-      51946641
+      22186204,
+      52321225
     ],
     "memory": [
-      1292937,
-      332365
+      1346361,
+      333509
     ]
   },
   "awesome": {
@@ -102,12 +102,12 @@
     "archive_sha256": "b2940c5d9340ade9c9e8b450deaed09e87d9a074448b79d8c345abd21abfa6b8",
     "stdout_sha256": "c3a0b22e55da90c8e99420e34bdbed6bd9fe224584a14629ecf201557ecd7641",
     "fuel": [
-      105591,
-      145236
+      106887,
+      146094
     ],
     "memory": [
-      182558,
-      165587
+      186146,
+      167687
     ],
     "lua51": true
   },

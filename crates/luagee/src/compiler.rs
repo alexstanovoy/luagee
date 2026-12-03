@@ -510,11 +510,11 @@ impl Compiler<'_> {
             info,
         });
         self.scope.declare(&name, (function, position));
-        let is_cell = capture == CaptureMode::Cell;
-        if is_cell {
+        let captured = capture != CaptureMode::None;
+        if captured {
             self.emit(Op::NewCell { a: register });
         }
-        Ok(is_cell)
+        Ok(captured)
     }
 
     fn resolve(&mut self, name: &Name) -> Compile<Var> {
@@ -525,7 +525,7 @@ impl Compiler<'_> {
                 let local = &self.functions[current].locals[position];
                 Ok(Var::Local(
                     local.register,
-                    local.capture == CaptureMode::Cell,
+                    local.capture != CaptureMode::None,
                 ))
             }
             // A local of an enclosing function: this function holds it as an upvalue, through the ones between.
@@ -862,7 +862,7 @@ impl Compiler<'_> {
                 self.f().line = body.line;
                 let register = self.alloc(1)?;
                 // A recursive function's cell must start empty even when this register held another local.
-                if self.captured[self.declared] == CaptureMode::Cell {
+                if self.captured[self.declared] != CaptureMode::None {
                     self.emit(Op::LoadNil {
                         a: register,
                         count: 0,

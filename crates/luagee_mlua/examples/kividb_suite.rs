@@ -50,7 +50,7 @@ const RANDOM_SEED: u64 = 0x6b69_7669_6462_0001;
 /// Pinned golden hashes verified across single-thread, multi-thread `Send`, Seed A/B, GcStress::Incremental, and `wasm32-wasip1`.
 const GOLDEN_TRANSCRIPT_SHA256: &str =
     "15ae776c7501b8cf9ea8b901932724ecbcd0db4263ea8f9379a8ee6cb466fb41";
-const GOLDEN_FUEL: u64 = 19_446;
+const GOLDEN_FUEL: u64 = 20_614;
 
 // =================================================================================================
 // Runtime Parser for Upstream `temp/suites/kividb/tests/{luascripting,parallel_scripts}.rs`

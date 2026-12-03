@@ -585,6 +585,10 @@ impl<T> Arena<T> {
     /// The slot size is a counted constant rather than `size_of`, so that the count is the same on every platform.
     pub(crate) fn end_sweep(&mut self, empty_slot: usize) -> usize {
         self.swept = usize::MAX;
+        self.storage_bytes(empty_slot)
+    }
+
+    pub(crate) fn storage_bytes(&self, empty_slot: usize) -> usize {
         (self.slots.capacity() - self.objects) * empty_slot + self.free.capacity() * 4
     }
 
@@ -650,7 +654,7 @@ impl std::fmt::Debug for NativeFn {
     }
 }
 
-/// Upvalues of a Lua closure: `SlotVal::Cell` for mutable captures, direct values for immutable ones.
+/// Shared upvalue cells of a Lua closure.
 /// Up to two upvalues live inline inside [`Function`] without a separate heap allocation.
 #[derive(Clone, Debug)]
 pub(crate) enum LuaUpvalues {
@@ -666,16 +670,6 @@ impl LuaUpvalues {
         match self {
             LuaUpvalues::Empty => &[],
             LuaUpvalues::One(v) => std::slice::from_ref(v),
-            LuaUpvalues::Two(vs) => vs,
-            LuaUpvalues::Heap(vs) => vs,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [SlotVal] {
-        match self {
-            LuaUpvalues::Empty => &mut [],
-            LuaUpvalues::One(v) => std::slice::from_mut(v),
             LuaUpvalues::Two(vs) => vs,
             LuaUpvalues::Heap(vs) => vs,
         }
@@ -1883,31 +1877,6 @@ impl Heap {
         self.userdata.get_mut(id).env = Some(env);
     }
 
-    /// Sets a Lua function's upvalue at `index` (behind the barrier), writing through a `Cell` when mutable
-    /// or updating the direct slot for an immutable capture; false if out of bounds or not Lua.
-    pub(crate) fn set_lua_upvalue(
-        &mut self,
-        id: LocalHandle,
-        index: usize,
-        value: SlotVal,
-    ) -> bool {
-        self.barrier(value);
-        match self.functions.get_mut(id) {
-            Function::Lua { upvalues, .. } => {
-                let Some(slot) = upvalues.as_mut_slice().get_mut(index) else {
-                    return false;
-                };
-                if let SlotVal::Cell(cell) = *slot {
-                    *self.cells.get_mut(cell) = value;
-                } else {
-                    *slot = value;
-                }
-                true
-            }
-            Function::Native { .. } => false,
-        }
-    }
-
     /// Sets a native function's upvalue at `index` (behind the barrier); false if out of bounds or not native.
     pub(crate) fn set_native_upvalue(
         &mut self,
@@ -2328,7 +2297,9 @@ impl Heap {
         let fuel = &mut self.fuel;
         let mut budget = |work, bytes| {
             fuel.spend(work)?;
-            let total = memory.saturating_add(bytes);
+            let total = memory
+                .checked_add(bytes)
+                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
             if total > ceiling {
                 return Err(LuaError::Limit(crate::Limit::Memory));
             }
@@ -2364,46 +2335,18 @@ impl Heap {
                 }
                 self.count_gray();
             } else if new_array_len == 0 && old_array_len > 0 {
-                // Sparse array demotion rebuilt `entries` with live array items ahead of existing entries.
-                // Gray any shifted/moved strong references so an active `Partial::Table` cannot miss them.
-                let mode = self.weak_mode(t);
-                if mode != WeakMode::Both {
-                    let count = self.tables.get(t).entry_count();
-                    let mut grayed = false;
-                    for idx in 0..count {
-                        let (k, moved) = self.tables.get(t).entry(idx);
-                        match mode {
-                            WeakMode::Strong => {
-                                if k.is_gc_object() && self.gray_value(k) {
-                                    grayed = true;
-                                }
-                                if moved.is_gc_object() && self.gray_value(moved) {
-                                    grayed = true;
-                                }
-                            }
-                            WeakMode::Values => {
-                                if k.is_gc_object() && self.gray_value(k) {
-                                    grayed = true;
-                                }
-                                if matches!(moved, SlotVal::String(_)) && self.gray_value(moved) {
-                                    grayed = true;
-                                }
-                            }
-                            WeakMode::Keys => {
-                                if matches!(k, SlotVal::Number(_))
-                                    && moved.is_gc_object()
-                                    && self.gray_value(moved)
-                                {
-                                    grayed = true;
-                                }
-                            }
-                            WeakMode::Both => unreachable!(),
-                        }
+                // Demotion can move untraced array values into the hash part ahead of the mark cursor.
+                if let Some(Partial::Table {
+                    id,
+                    entries,
+                    array,
+                    mode: WeakMode::Strong | WeakMode::Values,
+                }) = &mut self.partial
+                {
+                    if *id == t {
+                        *entries = self.tables.get(t).entry_count();
+                        *array = None;
                     }
-                    if grayed {
-                        self.weak_dirty = true;
-                    }
-                    self.count_gray();
                 }
             }
         }

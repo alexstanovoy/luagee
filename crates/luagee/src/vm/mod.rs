@@ -597,8 +597,6 @@ pub struct Vm {
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far (live objects plus empty arena storage).
     gc_kept: usize,
-    /// The counted bytes of live objects kept by the sweep (excluding empty arena storage).
-    gc_live_objects: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
     /// Current stage inside `gc_end_marking` (atomic mark end, finalizer separation, remark, weak clear).
@@ -625,8 +623,8 @@ pub struct Vm {
     /// Cached handles of the builtin `next` and `ipairs_aux` functions (matched by generation-safe `LocalHandle`).
     pub(crate) next_fn: Option<LocalHandle>,
     pub(crate) ipairs_fn: Option<LocalHandle>,
-    /// Set by `set_upvalue` / `set_function_env` so `Vm::run` refreshes its inline upvalue & env caches.
-    pub(crate) frame_cache_dirty: bool,
+    /// Mutation generation observed independently by each active interpreter loop.
+    pub(crate) frame_cache_epoch: u64,
 }
 
 /// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
@@ -737,12 +735,22 @@ impl VmBuf {
         if total > isize::MAX as usize {
             return Err(LuaError::Limit(Limit::Memory));
         }
-        vm.heap.add_transient(added)?;
-        self.reserved = self.reserved.saturating_add(added);
         let acc = self.uncharged.saturating_add(added);
         let fuel = (acc / 16) as u64;
         if fuel > 0 {
             vm.charge_fuel(fuel)?;
+        }
+        if total > self.reserved {
+            let preferred = self.reserved.saturating_mul(2).max(8);
+            let room = vm.heap.ceiling().saturating_sub(vm.heap.memory);
+            let capacity = preferred
+                .min(vm.limits.string_length)
+                .min(isize::MAX as usize)
+                .min(self.reserved.saturating_add(room))
+                .max(total);
+            vm.heap.add_transient(capacity - self.reserved)?;
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+            self.reserved = capacity;
         }
         self.uncharged = acc % 16;
         Ok(())
@@ -1017,7 +1025,6 @@ impl Vm {
             gc_shrink: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
-            gc_live_objects: 0,
             gc_protos: 0,
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
@@ -1036,7 +1043,7 @@ impl Vm {
             run_cache: None,
             next_fn: None,
             ipairs_fn: None,
-            frame_cache_dirty: false,
+            frame_cache_epoch: 0,
         })
     }
 
@@ -1078,7 +1085,6 @@ impl Vm {
             gc_shrink: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
-            gc_live_objects: 0,
             gc_protos: 0,
             gc_atomic_stage: AtomicStage::Mark,
             gc_ephemeron: None,
@@ -1097,7 +1103,7 @@ impl Vm {
             run_cache: None,
             next_fn: None,
             ipairs_fn: None,
-            frame_cache_dirty: false,
+            frame_cache_epoch: 0,
         }
     }
 
@@ -1557,13 +1563,15 @@ impl Vm {
         };
         let call = caller.pc.checked_sub(1)?;
         let proto = self.frame_proto(caller.function).clone();
-        let crate::proto::Op::Call { func, .. } = proto.code[call] else {
-            return None;
+        let (function, slot) = match proto.code[call] {
+            crate::proto::Op::Call { func, .. } => (func, func),
+            crate::proto::Op::ForEachCall { a, .. } => (a, a + 3),
+            _ => return None,
         };
-        if caller.base + usize::from(func) != frame.slot {
+        if caller.base + usize::from(slot) != frame.slot {
             return None;
         }
-        self.describe_register(&proto, call, func)
+        self.describe_register(&proto, call, function)
             .map(|(_, name)| name)
     }
 
@@ -1911,7 +1919,7 @@ impl Vm {
             crate::heap::Function::Native { .. } => return false,
         }
         self.heap.barrier(SlotVal::Table(table));
-        self.frame_cache_dirty = true;
+        self.frame_cache_epoch = self.frame_cache_epoch.wrapping_add(1);
         true
     }
 

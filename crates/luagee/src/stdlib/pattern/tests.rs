@@ -130,3 +130,41 @@ fn prefilter_capture_overflow_and_trailing_percent_gsub_match_lua_5_1() {
     )
     .expect("pattern edge cases pass");
 }
+
+#[test]
+fn compiled_sets_match_the_bytewise_parser_for_every_byte() {
+    use super::{CharSet, class_end, in_set};
+    for pattern in [
+        &b"[%a%c%d%g%l%p%s%u%w%x%z]"[..],
+        b"[%A%C%D%G%L%P%S%U%W%X%Z]",
+        b"[^%a%d%p%z]",
+        b"[]%-%%%]]",
+        b"[\x00-\xff]",
+        b"[\x3e-\xc1]",
+        b"[z-a%-]",
+    ] {
+        let end = class_end(pattern, 0).ok().expect("valid set");
+        let compiled = CharSet::compile(pattern, 0, end);
+        for byte in u8::MIN..=u8::MAX {
+            assert_eq!(
+                compiled.contains(byte),
+                in_set(byte, pattern, 0, end),
+                "{pattern:?}, {byte}"
+            );
+        }
+    }
+    for &class in &super::CLASS_LETTERS {
+        for class in [class, class.to_ascii_uppercase()] {
+            let pattern = [b'[', b'%', class, b']'];
+            let compiled = CharSet::compile(&pattern, 0, pattern.len());
+            for byte in u8::MIN..=u8::MAX {
+                assert_eq!(
+                    compiled.contains(byte),
+                    super::single_class(byte, class),
+                    "%{}, {byte}",
+                    char::from(class)
+                );
+            }
+        }
+    }
+}

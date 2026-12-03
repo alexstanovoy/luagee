@@ -24,7 +24,7 @@ const RANDOM_SEED: u64 = 0xfa01_fa02_fa03_fa04;
 
 /// Golden SHA-256 digest and fuel pin for the offline FAF-pattern lifecycle workload.
 const GOLDEN_SHA256: &str = "4737586562d74b142d8919bb28898520228a7daef55c62176c07f7469f3da387";
-const GOLDEN_FUEL: u64 = 37_704;
+const GOLDEN_FUEL: u64 = 38_415;
 
 const FAF_PATTERNS_SCRIPT: &str = r##"
 -- Minimal original class + state-machine + TrashBag + ephemeron simulation engine (pure Lua 5.1).

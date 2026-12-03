@@ -969,17 +969,15 @@ impl Vm {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                let raw = *upvalues.get(index)?;
-                let val = match raw {
-                    SlotVal::Cell(cell) => *self.heap.cells.get(cell),
-                    direct => direct,
+                let SlotVal::Cell(cell) = *upvalues.get(index)? else {
+                    unreachable!("a captured local lives in a cell");
                 };
                 let name = proto
                     .upvalue_names
                     .get(index)
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default();
-                Some((name, self.to_value(val)))
+                Some((name, self.to_value(*self.heap.cells.get(cell))))
             }
             Function::Native { upvalues, .. } => {
                 let val = *upvalues.get(index)?;
@@ -1007,16 +1005,16 @@ impl Vm {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                if upvalues.get(index).is_none() {
+                let Some(&SlotVal::Cell(cell)) = upvalues.get(index) else {
                     return Ok(None);
-                }
+                };
                 let name = proto
                     .upvalue_names
                     .get(index)
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default();
-                self.heap.set_lua_upvalue(local, index, slot);
-                self.frame_cache_dirty = true;
+                self.heap.set_cell(cell, slot);
+                self.frame_cache_epoch = self.frame_cache_epoch.wrapping_add(1);
                 Ok(Some(name))
             }
             Function::Native { .. } => {

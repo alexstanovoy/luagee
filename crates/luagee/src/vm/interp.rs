@@ -66,6 +66,7 @@ fn hot_field_lookup(
     ks: LocalHandle,
     hint: usize,
     index_name: LocalHandle,
+    fuel: &mut u64,
 ) -> Option<SlotVal> {
     match object {
         SlotVal::Table(t) => {
@@ -75,7 +76,7 @@ fn hot_field_lookup(
                     return Some(entry.value);
                 }
             }
-            if let Some(mt) = tbl.metatable {
+            if let Some(mt) = tbl.metatable.filter(|_| *fuel >= 2) {
                 let k_hash = heap.strings.get(ks).hash;
                 if tbl.lacks_string_fast(ks, k_hash) {
                     let index_hash = heap.strings.get(index_name).hash;
@@ -88,6 +89,7 @@ fn hot_field_lookup(
                             if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                                 && !entry.value.is_nil()
                             {
+                                *fuel -= 1;
                                 return Some(entry.value);
                             }
                         }
@@ -96,7 +98,7 @@ fn hot_field_lookup(
             }
             None
         }
-        SlotVal::Userdata(u) => {
+        SlotVal::Userdata(u) if *fuel >= 2 => {
             let mt = heap.userdata.get(u).metatable?;
             let index_hash = heap.strings.get(index_name).hash;
             let SlotVal::Table(methods) = heap
@@ -107,31 +109,38 @@ fn hot_field_lookup(
                 return None;
             };
             let entry = heap.tables.get(methods).entries_get(hint)?;
-            (matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil())
-                .then_some(entry.value)
+            if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
+                *fuel -= 1;
+                return Some(entry.value);
+            }
+            None
         }
         _ => None,
     }
 }
 
+/// Read-only-in-Lua bindings can be cached until a host upvalue write changes the VM epoch.
 #[inline(always)]
-fn fill_uv_inline(dst: &mut [SlotVal; 4], uv: &LuaUpvalues) {
-    match uv {
-        LuaUpvalues::Empty => {}
-        LuaUpvalues::One(v0) => dst[0] = *v0,
-        LuaUpvalues::Two([v0, v1]) => {
-            dst[0] = *v0;
-            dst[1] = *v1;
-        }
-        LuaUpvalues::Heap(vs) => {
-            dst[0] = vs[0];
-            dst[1] = vs[1];
-            dst[2] = vs[2];
-            if vs.len() >= 4 {
-                dst[3] = vs[3];
-            }
-        }
+fn fill_uv_inline(
+    dst: &mut [SlotVal; 4],
+    uv: &LuaUpvalues,
+    proto: &Proto,
+    heap: &crate::heap::Heap,
+) {
+    for ((slot, &value), capture) in dst.iter_mut().zip(uv.as_slice()).zip(&proto.captures) {
+        *slot = match capture {
+            Capture::ValueReg(_) | Capture::ValueUpval(_) => captured_value(heap, value),
+            Capture::CellReg(_) | Capture::CellUpval(_) => value,
+        };
     }
+}
+
+#[inline(always)]
+fn captured_value(heap: &crate::heap::Heap, value: SlotVal) -> SlotVal {
+    let SlotVal::Cell(cell) = value else {
+        unreachable!("a captured local lives in a cell");
+    };
+    *heap.cells.get(cell)
 }
 
 /// Leaf hot-path dispatch loop for non-allocating instructions (including fast Lua calls/returns
@@ -286,9 +295,14 @@ fn run_hot_loop(
                         unreachable!("field op always uses a string constant key")
                     };
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
-                    if let Some(val) =
-                        hot_field_lookup(heap, regs[usize::from(table)], ks, hint, vm.names.index)
-                    {
+                    if let Some(val) = hot_field_lookup(
+                        heap,
+                        regs[usize::from(table)],
+                        ks,
+                        hint,
+                        vm.names.index,
+                        &mut fuel,
+                    ) {
                         regs[usize::from(a)] = val;
                         pc += 1;
                         fuel -= 1;
@@ -307,7 +321,9 @@ fn run_hot_loop(
                         unreachable!("field op always uses a string constant key")
                     };
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
-                    if let Some(val) = hot_field_lookup(heap, receiver, ks, hint, vm.names.index) {
+                    if let Some(val) =
+                        hot_field_lookup(heap, receiver, ks, hint, vm.names.index, &mut fuel)
+                    {
                         let a = usize::from(a);
                         regs[a + 1] = receiver;
                         regs[a] = val;
@@ -704,81 +720,61 @@ fn run_hot_loop(
                     }
                     fuel -= 1;
                 }
-                Op::ForEachCall { a, results } => {
+                Op::ForEachCall { a, results } if fuel >= 2 => {
                     let slot = usize::from(a);
                     let res_n = usize::from(results);
-                    match regs[slot] {
-                        SlotVal::Function(f) if Some(f) == vm.ipairs_fn => {
-                            let (SlotVal::Table(t), SlotVal::Number(n)) =
-                                (regs[slot + 1], regs[slot + 2])
-                            else {
-                                break;
-                            };
-                            let i = n as i64;
-                            if i as f64 != n || i == i64::MAX {
-                                break;
-                            }
-                            let next_i = i + 1;
-                            let tbl = heap.tables.get(t);
-                            let val = if next_i >= 1 && (next_i as u64) <= tbl.array().len() as u64
-                            {
-                                tbl.array()[next_i as usize - 1]
-                            } else if !tbl.has_hash() {
-                                SlotVal::Nil
-                            } else {
-                                break;
-                            };
-                            if !val.is_nil() {
-                                let key = SlotVal::Number(next_i as f64);
-                                regs[slot + 2] = key;
-                                regs[slot + 3] = key;
-                                if res_n >= 2 {
-                                    regs[slot + 4] = val;
-                                }
-                                if res_n > 2 {
-                                    regs[slot + 5..slot + 3 + res_n].fill(SlotVal::Nil);
-                                }
-                                let Op::ForEachLoop { offset, .. } = code[pc + 1] else {
-                                    unreachable!("ForEachCall precedes ForEachLoop")
-                                };
-                                pc = (pc + 2).wrapping_add_signed(offset as isize);
-                            } else {
-                                regs[slot + 3..slot + 3 + res_n].fill(SlotVal::Nil);
-                                pc += 2;
-                            }
-                            fuel -= 1;
+                    let (SlotVal::Function(function), SlotVal::Table(table)) =
+                        (regs[slot], regs[slot + 1])
+                    else {
+                        break;
+                    };
+                    let control = regs[slot + 2];
+                    let tbl = heap.tables.get(table);
+                    let next = if Some(function) == vm.ipairs_fn {
+                        let SlotVal::Number(n) = control else {
+                            break;
+                        };
+                        let i = n as i64;
+                        if i as f64 != n || i == i64::MAX {
+                            break;
                         }
-                        SlotVal::Function(f) if Some(f) == vm.next_fn => {
-                            let SlotVal::Table(t) = regs[slot + 1] else {
-                                break;
-                            };
-                            let key = regs[slot + 2];
-                            let affordable = usize::try_from(fuel - 1).unwrap_or(usize::MAX);
-                            let Some((found, skipped)) = heap.table(t).next_fast(key, affordable)
-                            else {
-                                break;
-                            };
-                            fuel -= 1 + skipped as u64;
-                            if let Some((k, v)) = found {
-                                regs[slot + 2] = k;
-                                regs[slot + 3] = k;
-                                if res_n >= 2 {
-                                    regs[slot + 4] = v;
-                                }
-                                if res_n > 2 {
-                                    regs[slot + 5..slot + 3 + res_n].fill(SlotVal::Nil);
-                                }
-                                let Op::ForEachLoop { offset, .. } = code[pc + 1] else {
-                                    unreachable!("ForEachCall precedes ForEachLoop")
-                                };
-                                pc = (pc + 2).wrapping_add_signed(offset as isize);
-                            } else {
-                                regs[slot + 3..slot + 3 + res_n].fill(SlotVal::Nil);
-                                pc += 2;
-                            }
+                        let next = i + 1;
+                        let value = if next >= 1 && (next as u64) <= tbl.array().len() as u64 {
+                            tbl.array()[next as usize - 1]
+                        } else if !tbl.has_hash() {
+                            SlotVal::Nil
+                        } else {
+                            break;
+                        };
+                        (!value.is_nil()).then_some((SlotVal::Number(next as f64), value))
+                    } else if Some(function) == vm.next_fn {
+                        let affordable = usize::try_from(fuel - 2).unwrap_or(usize::MAX);
+                        let Some((found, skipped)) = tbl.next_fast(control, affordable) else {
+                            break;
+                        };
+                        fuel -= skipped as u64;
+                        found
+                    } else {
+                        break;
+                    };
+                    let results = slot + 3;
+                    // Ordinary calls clear all scratch registers above the results before the next GC point.
+                    regs[results..].fill(SlotVal::Nil);
+                    vm.top = hot.base + results + res_n;
+                    if let Some((key, value)) = next {
+                        regs[slot + 2] = key;
+                        regs[results] = key;
+                        if res_n >= 2 {
+                            regs[results + 1] = value;
                         }
-                        _ => break,
+                        let Op::ForEachLoop { offset, .. } = code[pc + 1] else {
+                            unreachable!("ForEachCall precedes ForEachLoop");
+                        };
+                        pc = (pc + 2).wrapping_add_signed(offset as isize);
+                    } else {
+                        pc += 2;
                     }
+                    fuel -= 2;
                 }
                 Op::Call {
                     func,
@@ -827,7 +823,7 @@ fn run_hot_loop(
                     };
                     let next_env = *next_env;
                     if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues);
+                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &vm.heap);
                         hot.frame_env = next_env;
                         hot.proto_slot = next_slot;
                         hot.func = callee;
@@ -888,7 +884,7 @@ fn run_hot_loop(
                     };
                     let next_env = *next_env;
                     if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues);
+                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &vm.heap);
                         hot.frame_env = next_env;
                         hot.proto_slot = next_slot;
                         hot.func = callee;
@@ -943,7 +939,7 @@ fn run_hot_loop(
                         if !matches!(&cache[s], Some(cached) if Arc::ptr_eq(cached, cp)) {
                             break;
                         }
-                        fill_uv_inline(&mut hot.uv_inline, cuv);
+                        fill_uv_inline(&mut hot.uv_inline, cuv, cp, &vm.heap);
                         hot.frame_env = *cenv;
                         hot.proto_slot = s;
                         hot.func = caller.function;
@@ -1578,6 +1574,8 @@ impl Vm {
                     .get(methods)
                     .get_string_with_slot(key, hash);
                 if !mval.is_nil() {
+                    self.charge_fuel(1)
+                        .map_err(|error| self.locate(error, Some(pc)))?;
                     if let Some(slot) = mslot {
                         proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
                     }
@@ -2187,6 +2185,7 @@ impl Vm {
         };
         let mut fallback_proto: Option<Arc<Proto>> = None;
         let mut cur_func: Option<LocalHandle> = None;
+        let mut frame_cache_epoch = self.frame_cache_epoch;
         let mut hot = HotFrame {
             func: self.globals,
             base: 0,
@@ -2225,8 +2224,9 @@ impl Vm {
                 let frame = self.frames.last().expect("a running frame");
                 (frame.function, frame.base, frame.pc)
             };
-            if cur_func != Some(frame_func) {
+            if cur_func != Some(frame_func) || frame_cache_epoch != self.frame_cache_epoch {
                 cur_func = Some(frame_func);
+                frame_cache_epoch = self.frame_cache_epoch;
                 let Function::Lua {
                     proto: next_proto,
                     upvalues: next_upvalues,
@@ -2236,7 +2236,7 @@ impl Vm {
                     unreachable!("a Lua frame")
                 };
                 hot.frame_env = *env;
-                fill_uv_inline(&mut hot.uv_inline, next_upvalues);
+                fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &self.heap);
                 if let Some(cache) = proto_cache.as_deref_mut() {
                     let slot = proto_cache_slot(next_proto);
                     if !matches!(&cache[slot], Some(cached) if Arc::ptr_eq(cached, next_proto)) {
@@ -2287,6 +2287,10 @@ impl Vm {
                 }};
             }
             loop {
+                if frame_cache_epoch != self.frame_cache_epoch {
+                    save_pc!(self, pc);
+                    continue 'frame;
+                }
                 if !need_gc
                     && !self.gc_requested
                     && self.gc_stress == super::GcStress::Off
@@ -2334,6 +2338,19 @@ impl Vm {
                     self.heap.fuel.left = fuel;
                     need_gc = self.check_gc_point(code, pc)?;
                     fuel = self.heap.fuel.left;
+                    if frame_cache_epoch != self.frame_cache_epoch {
+                        let Function::Lua {
+                            env,
+                            upvalues,
+                            proto,
+                        } = self.heap.functions.get(frame_func)
+                        else {
+                            unreachable!("a Lua frame");
+                        };
+                        hot.frame_env = *env;
+                        fill_uv_inline(&mut hot.uv_inline, upvalues, proto, &self.heap);
+                        frame_cache_epoch = self.frame_cache_epoch;
+                    }
                 }
                 let op = code[pc];
                 pc += 1;
@@ -2384,7 +2401,7 @@ impl Vm {
                         let val = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
-                            self.frame_upvalues(frame_func)[idx]
+                            captured_value(&self.heap, self.frame_upvalues(frame_func)[idx])
                         };
                         self.stack[base + usize::from(a)] = val;
                     }
@@ -2464,7 +2481,7 @@ impl Vm {
                         let object = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
-                            self.frame_upvalues(frame_func)[idx]
+                            captured_value(&self.heap, self.frame_upvalues(frame_func)[idx])
                         };
                         let key = proto.constants[usize::from(k)];
                         if let SlotVal::Table(t) = object {
@@ -2498,6 +2515,7 @@ impl Vm {
                                 if let Some(value) =
                                     self.try_get_userdata_field_fast(proto, u, key, cache)
                                 {
+                                    loc!(self.charge_fuel(1), pc);
                                     self.stack[base + usize::from(a)] = value;
                                 } else {
                                     meta_step!(
@@ -2637,6 +2655,7 @@ impl Vm {
                                 if let Some(method) =
                                     self.try_get_userdata_field_fast(proto, u, key, cache)
                                 {
+                                    loc!(self.charge_fuel(1), pc);
                                     self.stack[base + usize::from(a) + 1] = receiver;
                                     self.stack[base + usize::from(a)] = method;
                                 } else {
@@ -2900,11 +2919,6 @@ impl Vm {
                                 if loc!(self.call_builtin_op(f, slot, count, want, site), pc) {
                                     return Ok(self.suspend_yield(slot, want, fuel));
                                 }
-                                if self.frame_cache_dirty {
-                                    self.frame_cache_dirty = false;
-                                    cur_func = None;
-                                    continue 'frame;
-                                }
                             }
                             Function::Native {
                                 function: NativeFn::Resumable(builtin),
@@ -2938,11 +2952,6 @@ impl Vm {
                                     pc
                                 ) {
                                     return Ok(self.suspend_yield(slot, want, fuel));
-                                }
-                                if self.frame_cache_dirty {
-                                    self.frame_cache_dirty = false;
-                                    cur_func = None;
-                                    continue 'frame;
                                 }
                             }
                         }
@@ -3065,11 +3074,6 @@ impl Vm {
                             results,
                             host_cache.as_deref_mut(),
                         ));
-                        if self.frame_cache_dirty {
-                            self.frame_cache_dirty = false;
-                            cur_func = None;
-                            continue 'frame;
-                        }
                     }
                     Op::ForEachLoop { a, offset } => {
                         let a = base + usize::from(a);
@@ -3108,11 +3112,10 @@ impl Vm {
         self.heap.new_lua_function(captures, |functions| {
             crate::work::visit(crate::work::Work::Cells, captures);
             let resolve = |capture: Capture| match capture {
-                Capture::CellReg(r) => match stack[base + usize::from(r)] {
+                Capture::CellReg(r) | Capture::ValueReg(r) => match stack[base + usize::from(r)] {
                     v @ SlotVal::Cell(_) => v,
                     other => unreachable!("a captured local lives in a cell, found {other:?}"),
                 },
-                Capture::ValueReg(r) => stack[base + usize::from(r)],
                 Capture::CellUpval(u) | Capture::ValueUpval(u) => match functions.get(function) {
                     Function::Lua { upvalues, .. } => upvalues.as_slice()[usize::from(u)],
                     Function::Native { .. } => unreachable!("a Lua frame"),
@@ -3457,9 +3460,11 @@ impl Vm {
         };
         let proto = self.frame_proto(parent.function);
         match proto.code.get(pc) {
-            Some(&(Op::Call { func, .. } | Op::TailCall { func, .. })) => {
-                CallSite::Call { register: func }
-            }
+            Some(
+                &(Op::Call { func, .. }
+                | Op::TailCall { func, .. }
+                | Op::ForEachCall { a: func, .. }),
+            ) => CallSite::Call { register: func },
             _ => CallSite::Native,
         }
     }
@@ -3563,6 +3568,61 @@ mod tests {
                 "{stress:?}"
             );
         }
+    }
+
+    #[test]
+    fn fused_iterator_call_releases_the_previous_iterations_scratch_registers() {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [17, 19],
+                random: 0,
+            },
+        )
+        .expect("lua");
+        let Value::Function(function) = lua
+            .load(
+                "iterator",
+                b"for k in pairs({}) do local a, b, c = k, k, k end",
+            )
+            .expect("load")
+        else {
+            unreachable!("chunk")
+        };
+        let vm = lua.vm();
+        let function = function.0.to_local();
+        let proto = vm.frame_proto(function).clone();
+        let (pc, slot) = proto
+            .code
+            .iter()
+            .enumerate()
+            .find_map(|(pc, op)| match op {
+                Op::ForEachCall { a, results: 1 } => Some((pc, usize::from(*a))),
+                _ => None,
+            })
+            .expect("iterator opcode");
+        let state = vm.heap.new_table(0, 0).expect("iterator state");
+        vm.set_stack(usize::from(proto.registers))
+            .expect("registers");
+        vm.stack[slot] = SlotVal::Function(vm.next_fn.expect("builtin next"));
+        vm.stack[slot + 1] = SlotVal::Table(state);
+        vm.stack[slot + 4] = SlotVal::Table(state);
+        let mut hot = HotFrame {
+            func: function,
+            base: 0,
+            pc,
+            fuel: 2,
+            proto_slot: 0,
+            frame_env: vm.globals,
+            uv_inline: [SlotVal::Nil; 4],
+        };
+        run_hot_loop(vm, None, Some(&proto), &mut hot);
+        assert_eq!(hot.pc, pc + 2);
+        assert_eq!(
+            vm.stack[slot + 4],
+            SlotVal::Nil,
+            "scratch register was cleared"
+        );
     }
 
     #[test]

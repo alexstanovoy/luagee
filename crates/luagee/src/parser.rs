@@ -40,7 +40,7 @@ type Parse<T> = Result<T, ParseError>;
 pub(crate) enum CaptureMode {
     /// Never referenced by a nested function.
     None,
-    /// Captured by a nested function, but never reassigned after initialization: captured by value (no `Cell`).
+    /// Captured by a nested function and read-only in Lua after initialization. Frame reads may be cached.
     Value,
     /// Captured and reassigned (or recursive `local function`): lives in a shared mutable `Cell`.
     Cell,

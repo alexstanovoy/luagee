@@ -91,10 +91,18 @@ fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let slice_len = (end - start + 1) as usize;
     charge_copy(vm, slice_len)?;
     if start == 1 && end as usize == len {
-        return vm.results_slots(&[SlotVal::String(s_id)]);
+        let value = checked_string_identity(vm, s_id)?;
+        return vm.results_slots(&[value]);
     }
     let s = vm.heap.string_arc(s_id);
     vm.push_string(&s[start as usize - 1..end as usize])
+}
+
+fn checked_string_identity(vm: &mut Vm, string: LocalHandle) -> Result<SlotVal, LuaError> {
+    if vm.heap.string(string).len() > vm.limits.string_length {
+        return Err(vm.string_overflow());
+    }
+    Ok(SlotVal::String(string))
 }
 
 fn map_case(
@@ -107,7 +115,8 @@ fn map_case(
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
     if !vm.heap.string(s).iter().any(needs_change) {
-        return vm.results_slots(&[SlotVal::String(s)]);
+        let value = checked_string_identity(vm, s)?;
+        return vm.results_slots(&[value]);
     }
     if len <= 128 {
         let mut buf = [0u8; 128];
@@ -135,7 +144,8 @@ fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let len = vm.heap.string(s).len();
     charge_copy(vm, len)?;
     if len <= 1 {
-        return vm.results_slots(&[SlotVal::String(s)]);
+        let value = checked_string_identity(vm, s)?;
+        return vm.results_slots(&[value]);
     }
     if len <= 128 {
         let mut buf = [0u8; 128];
@@ -365,6 +375,9 @@ fn run_find(
     anchored: bool,
     check_captures: bool,
 ) -> Result<Option<(usize, usize)>, super::pattern::PatternError> {
+    if init > m.source.len() {
+        return Ok(None);
+    }
     if anchored {
         let Some(end) = m.run(init, 1)? else {
             return Ok(None);
@@ -558,17 +571,14 @@ pub(crate) fn gsub_sync(
     anchored: bool,
 ) -> Result<(SlotVal, i64), LuaError> {
     if max <= 0 {
-        return Ok((SlotVal::String(source_id), 0));
+        return Ok((checked_string_identity(vm, source_id)?, 0));
     }
     let p = usize::from(anchored);
     let repl_str = match replacement {
-        SlotVal::String(r) => {
-            let arc = vm.heap.string_arc(r);
-            let has_pct = arc.contains(&b'%');
-            Some((arc, has_pct))
-        }
+        SlotVal::String(r) => Some(vm.heap.string_arc(r)),
         _ => None,
     };
+    let mut has_pct = None;
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
@@ -629,7 +639,7 @@ pub(crate) fn gsub_sync(
                     s,
                     end,
                     replacement,
-                    repl_str.as_ref(),
+                    repl_str.as_deref().map(|bytes| (bytes, &mut has_pct)),
                 )?;
                 if end > s {
                     s = end;
@@ -653,7 +663,7 @@ pub(crate) fn gsub_sync(
             }
         }
         if count == 0 {
-            return Ok((SlotVal::String(source_id), 0));
+            return Ok((checked_string_identity(vm, source_id)?, 0));
         }
         if last_copied < source.len() {
             out.extend(vm, &source[last_copied..])?;
@@ -694,11 +704,11 @@ fn add_value_sync(
     start: usize,
     end: usize,
     replacement: SlotVal,
-    repl_str: Option<&(std::sync::Arc<[u8]>, bool)>,
+    repl_str: Option<(&[u8], &mut Option<bool>)>,
 ) -> Result<(), LuaError> {
     if let Some((r, has_pct)) = repl_str {
         vm.charge_fuel(r.len() as u64 / 4)?;
-        if !*has_pct {
+        if !*has_pct.get_or_insert_with(|| r.contains(&b'%')) {
             return out.extend(vm, r);
         }
         let mut i = 0usize;

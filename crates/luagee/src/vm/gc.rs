@@ -810,7 +810,6 @@ impl Vm {
         self.heap.phase = Phase::Sweeping;
         self.gc_arena = SweepArena::Strings;
         self.gc_kept = 0;
-        self.gc_live_objects = 0;
         self.heap.swept_delta = 0;
         Ok(())
     }
@@ -1304,7 +1303,6 @@ impl Vm {
             debug_assert_eq!(slots, step, "a paid step walks every slot it paid for");
             crate::work::visit(crate::work::Work::Collector, slots);
             self.gc_kept += kept;
-            self.gc_live_objects += kept;
         }
     }
 
@@ -1375,15 +1373,7 @@ impl Vm {
                 if self.gc_shrink && heap.finalizers.is_empty() && heap.finalizers.bytes() > 0 {
                     let _ = heap.finalizers.release_bytes();
                 }
-                heap.threads.end_sweep(THREAD_BYTES)
-                    + heap.gray.bytes()
-                    + heap.weak.bytes()
-                    + heap.finalizers.bytes()
-                    + heap.staged_finalizers.bytes()
-                    + heap.staged_weak_clears.bytes()
-                    + self.pinned.capacity() * SLOT_BYTES
-                    + self.temp_roots.capacity() * SLOT_BYTES
-                    + self.root_slots.bytes()
+                heap.threads.end_sweep(THREAD_BYTES) + self.gc_auxiliary_storage()
             }
             SweepArena::Done => unreachable!("checked above"),
         };
@@ -1391,11 +1381,32 @@ impl Vm {
         true
     }
 
+    fn gc_auxiliary_storage(&self) -> usize {
+        self.heap.gray.bytes()
+            + self.heap.weak.bytes()
+            + self.heap.finalizers.bytes()
+            + self.heap.staged_finalizers.bytes()
+            + self.heap.staged_weak_clears.bytes()
+            + self.pinned.capacity() * SLOT_BYTES
+            + self.temp_roots.capacity() * SLOT_BYTES
+            + self.root_slots.bytes()
+    }
+
     /// The end of the sweep: memory is what was kept, plus only what was charged in already-swept arenas/slots
     /// (avoiding double-counting objects that the sweep itself visited and counted in `gc_kept`).
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
         let live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
-        let live_objects = self.gc_live_objects + self.gc_protos + self.heap.swept_delta;
+        // Recompute empty storage after the last sweep step: allocations can reuse slots in earlier arenas.
+        let heap = &self.heap;
+        let storage = heap.strings.storage_bytes(crate::heap::STRING_OVERHEAD)
+            + heap.intern_size() * crate::heap::INTERN_ENTRY
+            + heap.tables.storage_bytes(crate::heap::TABLE_SIZE)
+            + heap.functions.storage_bytes(crate::heap::FUNCTION_SIZE)
+            + heap.cells.storage_bytes(crate::heap::CELL_SIZE)
+            + heap.userdata.storage_bytes(crate::heap::USERDATA_SIZE)
+            + heap.threads.storage_bytes(THREAD_BYTES)
+            + self.gc_auxiliary_storage();
+        let live_objects = live.saturating_sub(storage);
         self.heap.memory = live;
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;

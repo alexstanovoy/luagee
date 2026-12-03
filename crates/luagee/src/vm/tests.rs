@@ -4699,9 +4699,9 @@ fn paused_proto_parent_stack_is_counted_until_tracing_finishes() {
 }
 
 #[test]
-fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
+fn readonly_upvalue_cache_preserves_semantics_gc_and_host_mutation() {
     let script = br#"
-        -- Pure immutable captures (1, 2, and >2 upvalues) allocate zero cells.
+        -- Read-only captures exercise the one-, two-, and many-upvalue layouts.
         local function make_immutable()
             local t = {10, 20}
             local s = "tag"
@@ -4779,7 +4779,7 @@ fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
         lua.exec("value_uv", script).expect("script succeeds");
     }
 
-    // Pure immutable closure allocates zero cells.
+    // Read-only bindings keep shared cells for host reflection.
     let mut lua = Lua::new(
         Limits::DEFAULT,
         Keys {
@@ -4797,8 +4797,8 @@ fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
         .expect("exec")[0];
     assert_eq!(
         lua.vm().heap.cells.live(),
-        before_cells,
-        "immutable value-captured closure must not allocate cells"
+        before_cells + 2,
+        "one shared cell per captured binding"
     );
     assert_eq!(
         lua.vm().get_upvalue(f, 0),
@@ -4812,7 +4812,7 @@ fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
     );
     assert_eq!(lua.call(f, &[]).expect("call"), vec![Value::Number(60.0)]);
 
-    // Host set_upvalue mutating the currently executing frame's value-captured upvalue invalidates uv_inline.
+    // A host write to a read-only binding refreshes the active frame cache.
     let mutate = std::sync::Arc::new(|vm: &mut crate::Vm, args: crate::Args| {
         let target = vm.arg(args, 0);
         let new_val = vm.arg(args, 1);
@@ -4828,4 +4828,204 @@ fn value_captured_upvalues_preserve_semantics_gc_and_host_mutation() {
         )
         .expect("active mutate");
     assert_eq!(out, vec![Value::Number(1.0), Value::Number(99.0)]);
+}
+
+#[test]
+fn environment_changes_during_metamethods_and_nested_host_calls_are_visible() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let via_host = lua
+        .function(
+            "reenter",
+            std::sync::Arc::new(|vm, args| {
+                vm.call(vm.arg(args, 0), &[])?;
+                Ok(0)
+            }),
+        )
+        .expect("host");
+    lua.set_global("reenter", via_host).expect("global");
+    lua.exec(
+        "environment_changes",
+        br#"
+        local setfenv, assert, reenter = setfenv, assert, reenter
+        local old, new = { marker = 1 }, { marker = 2 }
+        local function via_meta()
+            local t = setmetatable({}, {__index = function()
+                setfenv(via_meta, new)
+            end})
+            local before = marker
+            local _ = t.absent
+            return before, marker
+        end
+        old.setmetatable = setmetatable
+        setfenv(via_meta, old)
+        local a, b = via_meta()
+        assert(a == 1 and b == 2, "metamethod should update caller environment")
+
+        local function via_host()
+            local before = marker
+            reenter(function() setfenv(via_host, new) end)
+            return before, marker
+        end
+        setfenv(via_host, old)
+        a, b = via_host()
+        assert(a == 1 and b == 2, "nested host call should update caller environment")
+    "#,
+    )
+    .expect("environment changes must be visible");
+}
+
+#[test]
+fn reflected_upvalue_write_updates_the_live_local_and_sibling_closures() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let mutate = lua
+        .function(
+            "mutate",
+            std::sync::Arc::new(|vm, args| {
+                let name = vm.set_upvalue(vm.arg(args, 0), 0, Value::Number(2.0))?;
+                assert_eq!(name.as_deref(), Some("x"));
+                Ok(0)
+            }),
+        )
+        .expect("host");
+    lua.set_global("mutate", mutate).expect("global");
+    let out = lua
+        .exec(
+            "reflected_upvalue",
+            br#"
+        local x = 1
+        local function first() return x end
+        local function second() return x end
+        mutate(first)
+        return x, first(), second()
+    "#,
+        )
+        .expect("script");
+    assert_eq!(out, vec![Value::Number(2.0); 3]);
+}
+
+#[test]
+fn cached_index_table_lookup_pays_for_the_metamethod_hop() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let values = lua
+        .exec(
+            "index_fuel",
+            br#"
+        local fields = { answer = 42 }
+        return function(t) return t.answer end, fields, setmetatable({}, {__index = fields})
+    "#,
+        )
+        .expect("setup");
+    for _ in 0..2 {
+        let mut prices = [0; 2];
+        for (object, price) in values[1..].iter().zip(&mut prices) {
+            lua.begin_tick();
+            let fuel = lua.tick_fuel_left();
+            assert_eq!(
+                lua.call(values[0], &[*object]).expect("read"),
+                vec![Value::Number(42.0)]
+            );
+            *price = fuel - lua.tick_fuel_left();
+        }
+        assert_eq!(prices[1], prices[0] + 1, "one table-valued __index hop");
+    }
+}
+
+#[test]
+fn string_identity_paths_enforce_the_current_string_limit() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let values = lua
+        .exec(
+            "string_limit",
+            br#"
+        local s = string.rep("A", 256)
+        return function() return string.sub(s, 1) end,
+               function() return string.upper(s) end,
+               function() return string.gsub(s, "z", "x") end,
+               function() return string.gsub(s, "A", "x", 0) end
+    "#,
+        )
+        .expect("setup");
+    lua.set_limits(Limits::DEFAULT.with_string_length(128))
+        .expect("lower string limit");
+    for function in values {
+        lua.begin_tick();
+        let error = lua.call(function, &[]).expect_err("oversized result");
+        assert!(error.to_string().contains("string length"), "{error}");
+    }
+}
+
+#[test]
+fn string_buffer_reserves_capacity_before_growing() {
+    let lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let mut vm = lua.into_vm();
+    vm.with_buf(|vm, out| {
+        let before = vm.heap.transient;
+        out.push(vm, b'a')?;
+        assert_eq!(vm.heap.transient - before, out.bytes.capacity());
+        out.extend(vm, &[b'a'; 129])?;
+        assert_eq!(vm.heap.transient - before, out.bytes.capacity());
+        Ok(())
+    })
+    .expect("buffer");
+    assert_eq!(vm.heap.transient, 0);
+}
+
+#[test]
+fn shrinking_swept_userdata_reduces_the_next_live_allocation_budget() {
+    let mut lua = fresh_gc_lua();
+    let size = 2 << 20;
+    let ud = lua.vm().userdata(0u8, None, size).expect("userdata");
+    lua.pin(ud).expect("root userdata");
+    lua.collect().expect("baseline collect");
+    let vm = lua.vm();
+    let before = vm.gc_threshold - vm.heap.memory;
+    assert!(before >= size);
+
+    enter_sweeping(&mut lua);
+    sweep_until_arena(&mut lua, super::SweepArena::Threads);
+    let vm = lua.vm();
+    let Value::Userdata(ud) = ud else {
+        unreachable!("userdata")
+    };
+    let id = ud.0.to_local();
+    let retained = vm.heap.userdata.get(id).bytes;
+    vm.resize_userdata_bytes(id, retained - 8192)
+        .expect("shrink userdata");
+    vm.gc_complete().expect("finish sweeping");
+    assert_eq!(vm.gc_threshold - vm.heap.memory, before - 8192);
 }

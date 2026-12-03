@@ -30,13 +30,9 @@ impl PatternError {
     }
 }
 
-/// Inline buffer for up to 8 pattern captures; spills to a heap box only when a pattern uses 9..=32 captures.
-const INLINE_CAPTURES: usize = 8;
-
-#[derive(Clone)]
+/// Fixed storage for Lua's bounded number of captures.
 pub(crate) struct CaptureBuf {
-    inline: [Capture; INLINE_CAPTURES],
-    extra: Option<Box<[Capture; MAX_CAPTURES - INLINE_CAPTURES]>>,
+    captures: [Capture; MAX_CAPTURES],
     len: usize,
 }
 
@@ -44,8 +40,7 @@ impl CaptureBuf {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            inline: [Capture::Position(0); INLINE_CAPTURES],
-            extra: None,
+            captures: [Capture::Position(0); MAX_CAPTURES],
             len: 0,
         }
     }
@@ -67,28 +62,13 @@ impl CaptureBuf {
 
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<Capture> {
-        if index >= self.len {
-            return None;
-        }
-        if index < INLINE_CAPTURES {
-            Some(self.inline[index])
-        } else {
-            Some(self.extra.as_ref().expect("extra captures")[index - INLINE_CAPTURES])
-        }
+        self.captures[..self.len].get(index).copied()
     }
 
     #[inline(always)]
     fn push(&mut self, cap: Capture) {
-        let i = self.len;
-        if i < INLINE_CAPTURES {
-            self.inline[i] = cap;
-        } else {
-            let extra = self.extra.get_or_insert_with(|| {
-                Box::new([Capture::Position(0); MAX_CAPTURES - INLINE_CAPTURES])
-            });
-            extra[i - INLINE_CAPTURES] = cap;
-        }
-        self.len = i + 1;
+        self.captures[self.len] = cap;
+        self.len += 1;
     }
 
     #[inline(always)]
@@ -98,11 +78,7 @@ impl CaptureBuf {
 
     #[inline(always)]
     fn set(&mut self, index: usize, cap: Capture) {
-        if index < INLINE_CAPTURES {
-            self.inline[index] = cap;
-        } else {
-            self.extra.as_mut().expect("extra captures")[index - INLINE_CAPTURES] = cap;
-        }
+        self.captures[index] = cap;
     }
 }
 

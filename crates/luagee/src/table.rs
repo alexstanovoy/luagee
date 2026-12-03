@@ -429,35 +429,33 @@ impl Table {
             .saturating_add(self.entries.len())
             .saturating_add(index_size)
             .saturating_add(self.index.len())
-            .saturating_add(total_live);
+            .saturating_add(total_live.saturating_mul(2));
         budget(1 + work as u64 / 8, bytes)?;
         if index_growth > 0 {
             self.index.reserve_exact(index_size - self.index.len());
         }
-        let mut rebuilt = Vec::with_capacity(entries_cap);
+        self.entries.retain(|entry| !entry.value.is_nil());
+        if entries_growth > 0 {
+            self.entries.reserve_exact(entries_cap - self.entries.len());
+        }
         for (i, &val) in self.array.iter().enumerate() {
             if !val.is_nil() {
                 let k = (i + 1) as f64;
-                rebuilt.push(Entry {
+                self.entries.push(Entry {
                     key: SlotVal::Number(k),
                     value: val,
                     hash: hasher.number(k),
                 });
             }
         }
-        for &entry in &self.entries {
-            if !entry.value.is_nil() {
-                rebuilt.push(entry);
-            }
-        }
+        self.entries.rotate_right(live_array);
         let next_key = (array_len + 1) as f64;
-        rebuilt.push(Entry {
+        self.entries.push(Entry {
             key: SlotVal::Number(next_key),
             value: append_value,
             hash: hasher.number(next_key),
         });
         self.array.clear();
-        self.entries = rebuilt;
         self.index.clear();
         self.index.resize(index_size, 0);
         for e in 0..self.entries.len() {

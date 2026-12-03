@@ -346,3 +346,37 @@ fn sliding_window_array_demotes_and_preserves_order_across_gc_modes() {
         assert_eq!(out, &results[0]);
     }
 }
+
+#[test]
+fn sparse_array_demotion_reuses_reserved_hash_storage() {
+    let mut table = Table::with_capacity(16, 16);
+    let hasher = KeyHasher::new([1, 2]);
+    let set = |table: &mut Table, key: f64, value| {
+        table
+            .set(
+                SlotVal::Number(key),
+                || hasher.number(key),
+                value,
+                &hasher,
+                &mut |_, bytes| {
+                    assert_eq!(bytes, 0, "all storage is already reserved");
+                    Ok(())
+                },
+            )
+            .expect("table write");
+    };
+    for index in 1..=16 {
+        set(&mut table, f64::from(index), SlotVal::Boolean(true));
+    }
+    set(&mut table, -1.0, SlotVal::Boolean(true));
+    for index in 1..=12 {
+        set(&mut table, f64::from(index), SlotVal::Nil);
+    }
+    let entries = table.entries.as_ptr();
+    let bytes = table.bytes();
+    set(&mut table, 17.0, SlotVal::Boolean(true));
+    assert!(table.array().is_empty());
+    assert_eq!(table.entries.as_ptr(), entries);
+    assert_eq!(table.bytes(), bytes);
+    assert_eq!(table.get_int(17, &hasher), SlotVal::Boolean(true));
+}

@@ -7,7 +7,7 @@
 //! # The sandbox
 //!
 //! A script is untrusted input, as a network peer is. Whatever it does, the host keeps running:
-//! - no `unsafe` code in this crate, and no dependencies: what runs a script is this crate and the standard library;
+//! - only safe Rust in this crate, and no dependencies: what runs a script is this crate and the standard library;
 //! - every call runs on fuel counted in VM instructions, and every library function pays fuel for the work it does
 //!   (bytes copied, pattern steps, values moved, comparisons, allocations, the collector's walks), so no input makes
 //!   it work for free; an interpreter's memory is capped by its own count, not the allocator's;
