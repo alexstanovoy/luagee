@@ -5029,3 +5029,39 @@ fn shrinking_swept_userdata_reduces_the_next_live_allocation_budget() {
     vm.gc_complete().expect("finish sweeping");
     assert_eq!(vm.gc_threshold - vm.heap.memory, before - 8192);
 }
+
+#[test]
+fn tail_calls_respect_a_call_depth_limit_lowered_by_a_host_callback() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("lua");
+    let lower = lua
+        .function(
+            "lower",
+            std::sync::Arc::new(|vm, _| {
+                vm.set_limits(vm.limits().with_call_depth(0))?;
+                Ok(0)
+            }),
+        )
+        .expect("host");
+    lua.set_global("lower", lower).expect("global");
+    let error = lua
+        .exec(
+            "tail",
+            br#"
+        local function f(n)
+            if n > 0 then return 42 end
+            lower()
+            return f(1)
+        end
+        return f(0)
+    "#,
+        )
+        .expect_err("tail call after lowering depth to zero");
+    assert!(error.to_string().contains("stack overflow"), "{error}");
+}

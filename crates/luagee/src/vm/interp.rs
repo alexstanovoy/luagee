@@ -851,6 +851,13 @@ fn run_hot_loop(
                     let SlotVal::Function(callee) = regs[usize::from(func)] else {
                         break;
                     };
+                    // A host can lower the limit while the frame is active. Protected continuations may
+                    // contribute to the depth, so let push_frame compute it when the upper bound is too high.
+                    if vm.frames.len().saturating_add(vm.conts.len())
+                        > vm.limits.call_depth as usize
+                    {
+                        break;
+                    }
                     let Function::Lua {
                         proto: next_proto,
                         upvalues: next_upvalues,
