@@ -192,8 +192,10 @@ class PlatformTests(unittest.TestCase):
         self.assertIn("numeric_matrix.lua", report["summaries"])
         self.assertNotIn("string_buffer.lua", report["summaries"])
         self.assertNotIn("host/rust_callback.lua", report["summaries"])
+        self.assertNotIn("latency/bit_mixer_tick.lua", report["summaries"])
         skips = {entry["workload"] for entry in report["skipped"]}
         self.assertEqual(skips, {"bit_mixer.lua", "string_buffer.lua", "table_reuse.lua", "table_shape.lua", "utf8_scan.lua"})
+        self.assertEqual(len(report["summaries"]) + len(skips), 20)
 
     def test_jit_mode_mismatch_fails_during_warmup(self):
         kernel = self.folder / "answer.lua"
@@ -229,9 +231,9 @@ class PlatformTests(unittest.TestCase):
         candidate = {"a": (1, 900, "a"), "b": (1.1, None, "b")}
         result = self.compare_reports(baseline, candidate, "--fail-on-regression", "10")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("| a | luagee | 2000.000 | 1000.000 | -50.00% | 2.000× | -100 | Match |", result.stdout)
-        self.assertIn("| b | luagee | 1000.000 | 1100.000 | +10.00% | 0.909× | — | Match |", result.stdout)
-        self.assertIn("2 matching pairs is 1.348×", result.stdout)
+        self.assertIn("| a | luagee | 2000.000 | 1000.000 | -50.00% | x2.000 | -100 | Match |", result.stdout)
+        self.assertIn("| b | luagee | 1000.000 | 1100.000 | +10.00% | x0.909 | — | Match |", result.stdout)
+        self.assertIn("2 matching pairs is x1.348", result.stdout)
         self.assertEqual(self.compare_reports(baseline, candidate, "--fail-on-regression", "9.99").returncode, 1)
 
     def test_compare_detects_output_change_and_missing_pairs(self):
@@ -327,19 +329,16 @@ class PlatformTests(unittest.TestCase):
             fetch.assert_not_called()
         self.assertEqual(previous.read_text(), "return true\n")
 
-    def test_bota_checks_canonical_match_without_performance_fields(self):
+    def test_micro_workloads_excludes_host_and_latency_directories(self):
         import bench
-        data = {"world_fingerprint": "42", "final_tick": 12}
-        digest = bench.sha256(b'{"final_tick":12,"world_fingerprint":"42"}')
-        manifest = self.folder / "arena.json"
-        manifest.write_text(json.dumps({"binary": "bota_arena", "args": ["--seed", "7"], "sha256": digest}))
-        invocation = bench.bota_workload(manifest).invocations["luagee"]
-        self.assertEqual(invocation.cwd, self.folder)
-        for timing in (1, 2):
-            actual = json.dumps({"match": data, "performance": {"wall_ns": timing}}).encode()
-            self.assertEqual(invocation.output.check(actual, b""), (digest, None))
-        with self.assertRaisesRegex(ValueError, "output SHA-256 mismatch"):
-            invocation.output.check(b'{"match":{"final_tick":1}}', b"")
+        args = SimpleNamespace(kernels=HERE, candidate=[])
+        skipped = []
+        workloads = dict(bench.micro_workloads(args, {"luagee": ["luagee"]}, skipped))
+        self.assertEqual(len(workloads), 20)
+        self.assertEqual(skipped, [])
+        for name in workloads:
+            self.assertFalse(name.startswith("host/"), name)
+            self.assertFalse(name.startswith("latency/"), name)
 
 
 if __name__ == "__main__":

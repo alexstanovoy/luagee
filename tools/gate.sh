@@ -3,8 +3,9 @@
 #
 #   tools/gate.sh
 #
-# Steps: ignored-audit (every #[ignore]d test has a step that runs it), wasm-audit (the library uses no host clock,
-# environment, threads, randomness or files outside the `fs` loader), fuzz-check (the fuzz targets compile), clippy
+# Steps: ignored-audit (every #[ignore]d test has a step that runs it), bench-tooling (unit tests for tools/bench),
+# wasm-audit (the library uses no host clock, environment, threads, randomness or files outside the `fs` loader),
+# fuzz-check (the fuzz targets compile), clippy
 # (all targets and features, -D warnings), test (profile test-release: unit tests, the conformance and hostile corpora,
 # the borrowed suites, the sandbox's bounds), wasm (the crate builds for wasm32-unknown-unknown without features,
 # warning-free), capi-test (builds luagee_capi cdylib+staticlib, checks exported symbols, compiles and runs c_smoke.c

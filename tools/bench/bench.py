@@ -100,7 +100,6 @@ class Output:
     stderr: bytes = b""
     fuel: bool = False
     summary: tuple[str, str, dict[str, str]] | None = None
-    bota_json: bool = False
     raw_sha256: tuple[str, ...] = ()
 
     @classmethod
@@ -135,10 +134,6 @@ class Output:
                     raise ValueError("missing or invalid fuel in suite summary")
                 fuel = int(fields["fuel"])
             digest = fields.get(digest_field)
-        elif self.bota_json:
-            result = json.loads(stdout)["match"]
-            canonical = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
-            digest = sha256(canonical)
         else:
             if self.exact is not None and stdout != self.exact:
                 raise ValueError(f"output mismatch: expected {self.exact[:160]!r}, got {stdout[:160]!r}")
@@ -244,7 +239,7 @@ def engines_and_build(args, target, skipped):
 def micro_workloads(args, commands, skipped):
     folder = args.kernels.resolve()
     scripts = sorted(script for script in folder.rglob("*.lua")
-                     if folder != HERE or script.relative_to(HERE).parts[0] != "host")
+                     if folder != HERE or script.relative_to(HERE).parts[0] not in ("host", "latency"))
     if not scripts:
         raise ValueError("no kernels found")
     for script in scripts:
@@ -387,10 +382,8 @@ def macro_workloads(args, target, commands, skipped, scratch):
             "macro", input_digest([bevy]),
             {"luagee": Invocation([str(examples / "bevy_suite"), "--bench"],
                                    Output(BEVY_SHA, fuel=True, summary=("bevy:", "sha256", {"sha256": BEVY_SHA})))})
-        if args.bota_arena:
-            yield "macro/bota_arena", bota_workload(args.bota_arena)
     else:
-        for name in ("valkey", "bevy_mod_scripting", *(["bota_arena"] if args.bota_arena else [])):
+        for name in ("valkey", "bevy_mod_scripting"):
             skipped.append({"workload": f"macro/{name}", "reason": "requires luagee"})
 
     yield from wave2_workloads(args, commands, skipped, scratch)
@@ -437,20 +430,6 @@ def wave2_workloads(args, commands, skipped, scratch):
                 output = Output(expected, fuel=fuel, raw_sha256=wave2.raw_pins(name, engine))
                 workload.invocations[engine] = Invocation([*command, str(folder / script)], output, env, folder)
             yield key, workload
-
-
-def bota_workload(config):
-    config = config.resolve()
-    definition = json.loads(config.read_text())
-    binary = (config.parent / definition["binary"]).resolve()
-    args = definition["args"]
-    digest = definition["sha256"]
-    if not SHA256.fullmatch(digest) or not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        raise ValueError("bota_arena manifest needs a SHA-256 and an array of arguments")
-    if "--parallel-teams" in args or "--summary-json" in args:
-        raise ValueError("bota_arena must run one team at a time and write its summary to stdout")
-    invocation = Invocation([str(binary), *args], Output(digest, bota_json=True), cwd=config.parent)
-    return Workload("macro", file_sha256(config), {"luagee": invocation})
 
 
 def read_output(process, deadline):
@@ -708,9 +687,9 @@ def print_measurement(report):
         print("|---|---|---:|")
         for kernel, row in report["ratios"].items():
             for pair, value in row.items():
-                print(f"| {kernel} | {pair} | {value:.3f}× |")
+                print(f"| {kernel} | {pair} | x{value:.3f} |")
         for pair, row in report["geometric_means"].items():
-            print(f"| Geometric mean ({row['workloads']}) | {pair} | {row['ratio']:.3f}× |")
+            print(f"| Geometric mean ({row['workloads']}) | {pair} | x{row['ratio']:.3f} |")
     for skipped in report["skipped"]:
         label = " / ".join(skipped[key] for key in ("workload", "engine") if key in skipped)
         print(f"Skipped {label}: {skipped['reason']}", file=sys.stderr)
@@ -771,12 +750,12 @@ def compare(before_path, after_path, threshold):
             elif delta > threshold and not math.isclose(delta, threshold, rel_tol=1e-12, abs_tol=1e-12):
                 failed = True
         print(f"| {name} | {engine} | {a[0] * 1000:.3f} | {b[0] * 1000:.3f} | {delta:+.2f}% | "
-              f"{speedup:.3f}× | {fuel} | {verdict} |")
+              f"x{speedup:.3f} | {fuel} | {verdict} |")
     if not speedups:
         failed = True
     else:
         print(f"\nGeometric mean speedup over {len(speedups)} matching pairs is "
-              f"{statistics.geometric_mean(speedups):.3f}×.")
+              f"x{statistics.geometric_mean(speedups):.3f}.")
     return 1 if failed else 0
 
 
@@ -791,7 +770,6 @@ def parse_args():
     parser.add_argument("--cpu", type=int, help="CPU for timed samples (default: first available)")
     parser.add_argument("--fetch", action="store_true", help="fetch missing pinned references and suite inputs")
     parser.add_argument("--no-build", action="store_true", help="use existing release Rust binaries and libraries")
-    parser.add_argument("--bota-arena", type=Path, metavar="MANIFEST")
     parser.add_argument("--kernels", type=Path, default=HERE)
     parser.add_argument("--json-out", "--output", dest="output", type=Path)
     parser.add_argument("--candidate", action="append", default=[], metavar="NAME=PATH")
@@ -811,8 +789,6 @@ def parse_args():
         parser.error("--candidate only works with micro and replaces engine selection")
     if args.source and not args.candidate:
         parser.error("--source requires --candidate")
-    if args.bota_arena and args.suite not in ("macro", "all"):
-        parser.error("--bota-arena requires macro or all")
     if args.wasm and args.suite not in ("micro", "all"):
         parser.error("--wasm requires micro or all")
     if args.fail_on_regression is not None and (

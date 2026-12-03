@@ -12,7 +12,7 @@
 #                                           artifacts/; an input slower than FUZZ_TIMEOUT seconds (default 30) is a hang
 #   fuzz/fuzz.sh replay                     every corpus and artifact input once through its target (no fuzzing)
 #
-# Targets: parse, run_bytes, run_structured, stdlib, differential, determinism (see each fuzz_targets/*.rs). Each keeps
+# Targets: parse, run_bytes, run_structured, stdlib, differential, determinism, host_api (see each fuzz_targets/*.rs). Each keeps
 # its corpus in fuzz/corpus/<target>, seeded from the test corpora, and writes what it finds to fuzz/artifacts/<target>.
 # The byte-input targets use the Lua token dictionary lua.dict. `differential` runs the reference interpreter that
 # tools/ref/build.sh builds (or $LUAGEE_REFERENCE).
