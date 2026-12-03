@@ -6,10 +6,20 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "A sandboxed Lua 5.1 interpreter with LuaJIT-compatible extensions, in safe Rust, for running untrusted scripts under hard limits: fuel, memory, string, depth and source bounds, no IO, no dependencies."
+description = "A deterministic, sandboxed Lua 5.1 + LuaJIT 2.1 interpreter in safe Rust with zero runtime dependencies and hard fuel, memory, string, depth, and source limits."
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+include = [
+    "/src/**",
+    "/examples/lua.rs",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/README.md",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["fs"]

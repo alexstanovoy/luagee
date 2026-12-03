@@ -1,13 +1,13 @@
 # `luagee_mlua`
 
-A safe, `Send + Sync`, `mlua`-compatible Rust facade over [`luagee`](../../README.md), the zero-dependency, deterministic, sandboxed Lua 5.1 + LuaJIT 2.1 interpreter.
+A safe, `Send + Sync`, `mlua`-compatible Rust facade over [`luagee`](https://crates.io/crates/luagee), the zero-dependency, deterministic, sandboxed Lua 5.1 + LuaJIT 2.1 interpreter.
 
 ## Key Properties
 
 - **100% safe Rust (`#![forbid(unsafe_code)]`)** and **0 external runtime dependencies** (only `std` and `luagee`). MSRV: Rust 1.85.
 - **Unconditionally `Send` and `Sync`:** no feature flags required; live `Lua` instances, handles, and `RegistryKey` caches migrate across OS threads with bit-identical results and fuel accounting (verified by the `kividb` and `bevy_mod_scripting` suites). Rust functions and userdata callbacks can reenter the VM on their owning thread.
 - **Safe VM lifetime:** handles root Lua values for garbage collection while any owning `Lua` clone is alive; fallible operations on detached handles return an error cleanly once the last owner drops.
-- **Full `luagee` sandbox & determinism:** `Limits::fuel_per_call`, `Limits::fuel_per_tick`, `Limits::memory`, and source budgets propagate as uncatchable `Error::Limit` (never catchable by Lua `pcall`). Call depth, syntax depth, pattern depth, and string length raise catchable Lua errors (`Error::RuntimeError` / `Error::SyntaxError`). Insertion-ordered `Table::pairs()` and bit-exact `MathMode::Deterministic` are enabled by default.
+- **Full `luagee` sandbox & determinism:** `Limits::fuel_per_call`, `Limits::fuel_per_tick`, `Limits::memory`, and source budgets propagate as uncatchable `Error::Limit` (never catchable by Lua `pcall`). Call depth, syntax depth, pattern depth, string length, and `function_upvalues` raise catchable Lua errors (`Error::RuntimeError` / `Error::SyntaxError`). Insertion-ordered `Table::pairs()` and bit-exact `MathMode::Deterministic` are enabled by default. For untrusted scripts, pass a secret host-generated SipHash key via `Lua::new_with_keys` or `Lua::new_with_limits_and_keys`.
 - **WebAssembly ready:** builds warning-free for `wasm32-unknown-unknown` with `--no-default-features` (optional `fs` feature enables `FolderLoader`).
 
 ## Quick Example

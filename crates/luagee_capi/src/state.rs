@@ -527,6 +527,11 @@ impl Drop for SharedState {
 
 /// Opaque Lua 5.1 thread / state handle passed across the C ABI.
 #[repr(C)]
+/// Opaque Lua 5.1 thread/interpreter handle passed across the C ABI.
+///
+/// Created by [`crate::lua_newstate`], [`crate::luaL_newstate`], [`crate::luagee_newstate_with_limits`],
+/// or [`crate::lua_newthread`]. Main states must be destroyed once with [`crate::lua_close`];
+/// coroutine thread handles remain valid until garbage-collected or until the main state is closed.
 pub struct lua_State {
     pub(crate) shared: *const SharedState,
     /// `None` for the main thread, `Some(tid)` for a coroutine thread.

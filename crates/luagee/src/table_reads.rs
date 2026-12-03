@@ -7,6 +7,7 @@ use std::sync::Arc;
 /// This trusted callback must do bounded work. It cannot access the VM, return a script value,
 /// or affect fuel. Wall/CPU profiling overhead is outside the script's resource accounting.
 pub type MissingReadObserver = Arc<dyn Fn(TableId, &[u8]) + Send + Sync>;
+/// Maximum number of tables that [`Vm::observe_missing_reads`] can watch at once.
 pub const MAX_OBSERVED_TABLES: usize = 16;
 pub(crate) struct TableReads {
     tables: Vec<LocalHandle>,

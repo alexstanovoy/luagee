@@ -43,35 +43,39 @@ pub enum MathMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-    /// The VM instructions one call from the host may run. Pattern matching charges its steps here too.
+    /// Fuel units one call from the host may spend across VM instructions, standard-library work, allocations,
+    /// compilation tokens, and incremental GC steps (default: `500_000`).
     pub fuel_per_call: u64,
-    /// The VM instructions all calls of one host tick may run, so that many small calls cannot add up to a stall.
+    /// Fuel units all calls of one host tick may spend across VM instructions, standard-library work, allocations,
+    /// compilation tokens, and incremental GC steps, so many small calls cannot add up to a stall
+    /// (default: `2_000_000`).
     pub fuel_per_tick: u64,
     /// The bytes one interpreter may hold, as its own accounting counts them (a value, a table slot, a string's bytes),
-    /// so that the cap does not depend on the allocator or the platform.
+    /// so that the cap does not depend on the allocator or the platform (default: 256 MiB, `256 << 20`).
     pub memory: usize,
-    /// The bytes of the longest string a script may build ("string length overflow").
+    /// The bytes of the longest string a script may build (`"string length overflow"`; default: 4 MiB, `4 << 20`).
     pub string_length: usize,
-    /// The Lua calls that may be running at once ("stack overflow"). Calls are frames on the interpreter's heap, never on
-    /// the Rust stack.
+    /// The Lua calls that may be running at once (`"stack overflow"`; default: `10_000`). Calls are frames on the
+    /// interpreter's heap, never on the Rust stack.
     pub call_depth: u32,
     /// How deeply source may nest (parentheses, blocks, table constructors), which bounds the parser's and the
-    /// compiler's recursion ("chunk has too many syntax levels"): up to 2 KiB of native stack a level.
+    /// compiler's recursion (`"chunk has too many syntax levels"`; default: `200`): up to 2 KiB of native stack a
+    /// level.
     pub syntax_depth: u32,
-    /// How deeply a string pattern's matcher may recurse (optional items, expansions, captures): "pattern too
-    /// complex". Some 0.3 KiB of native stack a level.
+    /// How deeply a string pattern's matcher may recurse (optional items, expansions, captures): `"pattern too
+    /// complex"` (default: `200`). Some 0.3 KiB of native stack a level.
     pub pattern_depth: u32,
-    /// The upvalues one function may capture ("function at line N has more than M upvalues"): 60 as in stock Lua 5.1
-    /// and LuaJIT, a script's nested functions counting as they do there. A byte because that is how wide an upvalue's
-    /// index is in the bytecode, so no value can name more than the representation holds (255 is stock Lua's own
-    /// hard maximum). Raise it to run scripts written for a runtime built with a larger limit; each closure then
-    /// holds up to this many cells, counted as memory and as fuel like any other closure.
+    /// The upvalues one function may capture (`"function at line N has more than M upvalues"`; default: `60`, matching
+    /// stock Lua 5.1 and LuaJIT). A byte because that is how wide an upvalue's index is in the bytecode, so no value
+    /// can name more than the representation holds (`255` is stock Lua's own hard maximum). Raise it to run scripts
+    /// written for a runtime built with a larger limit; each closure then holds up to this many cells, counted as
+    /// memory and as fuel like any other closure.
     pub function_upvalues: u8,
-    /// The bytes of one module's source.
+    /// The bytes of one module's source (default: 1 MiB, `1 << 20`).
     pub module_size: usize,
-    /// The bytes of all the source one interpreter loads.
+    /// The bytes of all the source one interpreter loads (default: 32 MiB, `32 << 20`).
     pub scripts_size: usize,
-    /// The modules one interpreter may load.
+    /// The modules one interpreter may load (default: `2048`).
     pub module_count: u32,
     /// How transcendental math functions are evaluated ([`MathMode::Deterministic`] by default).
     pub math_mode: MathMode,
@@ -137,7 +141,20 @@ impl Limits {
         Ok(())
     }
 
-    /// The defaults.
+    /// Default sandbox limits:
+    ///
+    /// - `fuel_per_call`: `500_000`
+    /// - `fuel_per_tick`: `2_000_000`
+    /// - `memory`: `256 << 20` (256 MiB)
+    /// - `string_length`: `4 << 20` (4 MiB)
+    /// - `call_depth`: `10_000`
+    /// - `syntax_depth`: `200`
+    /// - `pattern_depth`: `200`
+    /// - `function_upvalues`: `60`
+    /// - `module_size`: `1 << 20` (1 MiB)
+    /// - `scripts_size`: `32 << 20` (32 MiB)
+    /// - `module_count`: `2048`
+    /// - `math_mode`: [`MathMode::Deterministic`]
     pub const DEFAULT: Limits = Limits {
         fuel_per_call: 500_000,
         fuel_per_tick: 2_000_000,

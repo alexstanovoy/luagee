@@ -55,11 +55,22 @@ unsafe fn lua_pop(L: *mut lua_State, n: c_int) {
 // State creation & standard libraries
 // ---------------------------------------------------------------------------
 
+/// Creates a new Lua state with [`luagee::Limits::DEFAULT`], [`luagee::MathMode::Deterministic`],
+/// and deterministic default keys. Returns null on allocation failure.
+///
+/// # Safety
+///
+/// The returned `lua_State *`, if non-null, must eventually be destroyed once via [`crate::lua_close`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_newstate() -> *mut lua_State {
     create_state(default_limits(), DEFAULT_KEYS, None, core::ptr::null_mut())
 }
 
+/// Opens the sandboxed `base` and `coroutine` libraries, pushing `_G` and `coroutine` onto the stack (returns `2`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_base(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
@@ -84,6 +95,11 @@ pub unsafe extern "C-unwind" fn luaopen_base(L: *mut lua_State) -> c_int {
     2
 }
 
+/// Opens the sandboxed `package` library (`require`, `module`, `package.loaded`), pushing `package` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_package(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
@@ -120,31 +136,61 @@ pub unsafe extern "C-unwind" fn luaopen_package(L: *mut lua_State) -> c_int {
     1
 }
 
+/// Opens the `table` standard library, pushing `table` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_table(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_table)
 }
 
+/// Opens the `string` standard library (and string metatable), pushing `string` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_string(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_string)
 }
 
+/// Opens the `math` standard library, pushing `math` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_math(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_math)
 }
 
+/// Opens the sandboxed `debug` library (`traceback`, `getinfo`), pushing `debug` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_debug(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_debug)
 }
 
+/// Opens the LuaJIT `bit` library, pushing `bit` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_bit(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_bit)
 }
 
+/// Opens the Lua 5.3 `utf8` standard library, pushing `utf8` onto the stack (returns `1`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_utf8(L: *mut lua_State) -> c_int {
     open_single_lib(L, Vm::open_utf8)
@@ -169,6 +215,12 @@ fn open_single_lib(
     1
 }
 
+/// Opens all sandboxed standard libraries (`base`, `coroutine`, `package`, `table`, `string`, `math`, `debug`,
+/// `bit`, `utf8`) without `io` or `os`, restoring stack height.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_openlibs(L: *mut lua_State) {
     // SAFETY: Opens all sandboxed luagee standard libraries (no io/os) and restores stack height.
@@ -193,6 +245,11 @@ pub unsafe extern "C-unwind" fn luaL_openlibs(L: *mut lua_State) {
 // Error reporting & location
 // ---------------------------------------------------------------------------
 
+/// Pushes a string identifying the current position of the control at call-stack level `lvl`.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_where(L: *mut lua_State, lvl: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
@@ -210,6 +267,11 @@ pub unsafe extern "C-unwind" fn luaL_where(L: *mut lua_State, lvl: c_int) {
     }
 }
 
+/// Raises a located Lua error with the plain NUL-terminated message `msg` (never returns).
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `msg` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luagee_laux_error_str(
     L: *mut lua_State,
@@ -228,6 +290,11 @@ pub unsafe extern "C-unwind" fn luagee_laux_error_str(
     }
 }
 
+/// Raises a `"bad argument #<numarg> (<extramsg>)"` error via `extern "C-unwind"` (never returns).
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `extramsg` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_argerror(
     L: *mut lua_State,
@@ -243,6 +310,11 @@ pub unsafe extern "C-unwind" fn luaL_argerror(
     unsafe { luagee_laux_error_str(L, msg.as_ptr().cast::<c_char>()) }
 }
 
+/// Raises a type-mismatch argument error naming expected type `tname` via `extern "C-unwind"` (never returns).
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `tname` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_typerror(
     L: *mut lua_State,
@@ -266,6 +338,11 @@ pub unsafe extern "C-unwind" fn luaL_typerror(
 // Argument checking helpers
 // ---------------------------------------------------------------------------
 
+/// Grows the stack to hold at least `sz` more elements, raising a stack overflow error (with optional `msg`) on failure.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `msg` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checkstack(L: *mut lua_State, sz: c_int, msg: *const c_char) {
     // SAFETY: Caller passes a valid `lua_State *` and optional NUL-terminated `msg`.
@@ -279,6 +356,11 @@ pub unsafe extern "C-unwind" fn luaL_checkstack(L: *mut lua_State, sz: c_int, ms
     }
 }
 
+/// Checks that argument `narg` has Lua type tag `t`, raising [`luaL_typerror`] otherwise.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checktype(L: *mut lua_State, narg: c_int, t: c_int) {
     // SAFETY: Caller passes a valid `lua_State *`.
@@ -289,6 +371,11 @@ pub unsafe extern "C-unwind" fn luaL_checktype(L: *mut lua_State, narg: c_int, t
     }
 }
 
+/// Checks that argument `narg` exists (including `nil`), raising [`luaL_argerror`] if absent.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checkany(L: *mut lua_State, narg: c_int) {
     // SAFETY: Caller passes a valid `lua_State *`.
@@ -299,6 +386,11 @@ pub unsafe extern "C-unwind" fn luaL_checkany(L: *mut lua_State, narg: c_int) {
     }
 }
 
+/// Checks that argument `numArg` is a string (or number converted to string), optionally writing its byte length to `l`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `l` is non-null, it must be valid for writes of `usize`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checklstring(
     L: *mut lua_State,
@@ -315,6 +407,12 @@ pub unsafe extern "C-unwind" fn luaL_checklstring(
     }
 }
 
+/// Returns argument `numArg` as a string, or `def` if the argument is absent or `nil`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `def` is non-null, it must be a valid NUL-terminated C string.
+/// If `l` is non-null, it must be valid for writes of `usize`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_optlstring(
     L: *mut lua_State,
@@ -336,6 +434,11 @@ pub unsafe extern "C-unwind" fn luaL_optlstring(
     }
 }
 
+/// Checks that argument `numArg` is a number (or numeric string) and returns it.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checknumber(L: *mut lua_State, numArg: c_int) -> lua_Number {
     // SAFETY: Caller passes a valid `lua_State *`.
@@ -348,6 +451,11 @@ pub unsafe extern "C-unwind" fn luaL_checknumber(L: *mut lua_State, numArg: c_in
     }
 }
 
+/// Returns argument `nArg` as a number, or `def` if absent or `nil`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_optnumber(
     L: *mut lua_State,
@@ -365,6 +473,11 @@ pub unsafe extern "C-unwind" fn luaL_optnumber(
     }
 }
 
+/// Checks that argument `numArg` is a number and returns it truncated to `lua_Integer`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checkinteger(L: *mut lua_State, numArg: c_int) -> lua_Integer {
     // SAFETY: Caller passes a valid `lua_State *`.
@@ -377,6 +490,11 @@ pub unsafe extern "C-unwind" fn luaL_checkinteger(L: *mut lua_State, numArg: c_i
     }
 }
 
+/// Returns argument `nArg` as a `lua_Integer`, or `def` if absent or `nil`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_optinteger(
     L: *mut lua_State,
@@ -394,6 +512,13 @@ pub unsafe extern "C-unwind" fn luaL_optinteger(
     }
 }
 
+/// Checks that string argument `narg` (or default `def`) matches an entry in the null-terminated array `lst`
+/// and returns its 0-based index, raising [`luaL_argerror`] if not found.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `def` is non-null, it must be a valid NUL-terminated C string.
+/// If `lst` is non-null, it must point to a NULL-terminated array of valid NUL-terminated C string pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checkoption(
     L: *mut lua_State,
@@ -434,6 +559,12 @@ pub unsafe extern "C-unwind" fn luaL_checkoption(
 // Metatables & userdata typing
 // ---------------------------------------------------------------------------
 
+/// Creates a new metatable in the registry under key `tname` if absent (returning `1`), or pushes the existing
+/// value (returning `0`).
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `tname` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_newmetatable(
     L: *mut lua_State,
@@ -456,6 +587,12 @@ pub unsafe extern "C-unwind" fn luaL_newmetatable(
     }
 }
 
+/// Checks that argument `ud` is full userdata with registry metatable `tname` and returns its data pointer,
+/// raising [`luaL_typerror`] otherwise.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `tname` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_checkudata(
     L: *mut lua_State,
@@ -480,6 +617,11 @@ pub unsafe extern "C-unwind" fn luaL_checkudata(
     }
 }
 
+/// Pushes field `e` from the metatable of the object at `obj` (returning `1`), or returns `0` if absent.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `e` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_getmetafield(
     L: *mut lua_State,
@@ -506,6 +648,11 @@ pub unsafe extern "C-unwind" fn luaL_getmetafield(
     }
 }
 
+/// Calls metamethod `e` on the object at `obj`, pushing its single result (returning `1`), or returns `0` if absent.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `e` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_callmeta(
     L: *mut lua_State,
@@ -528,6 +675,12 @@ pub unsafe extern "C-unwind" fn luaL_callmeta(
 // Reference system (`luaL_ref` / `luaL_unref`)
 // ---------------------------------------------------------------------------
 
+/// Creates and returns a unique integer reference in table `t` for the popped top stack value
+/// (or [`LUA_REFNIL`] for `nil`).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_ref(L: *mut lua_State, t: c_int) -> c_int {
     // SAFETY: Caller passes valid `L` and table index `t`.
@@ -562,6 +715,11 @@ pub unsafe extern "C-unwind" fn luaL_ref(L: *mut lua_State, t: c_int) -> c_int {
     }
 }
 
+/// Releases reference `r` from table `t` so the referenced value can be collected and `r` may be reused.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_unref(L: *mut lua_State, t: c_int, r: c_int) {
     // `FREELIST_REF` is 0, `LUA_REFNIL` is -1, `LUA_NOREF` is -2; valid refs are strictly positive.
@@ -588,6 +746,12 @@ pub unsafe extern "C-unwind" fn luaL_unref(L: *mut lua_State, t: c_int, r: c_int
 // Module registration (`luaL_register` / `luaL_openlib` / `luaL_findtable`)
 // ---------------------------------------------------------------------------
 
+/// Walks or creates nested tables named by dotted path `fname` starting at table `idx`, pushing the final table
+/// and returning null on success or a pointer into `fname` at the conflicting non-table field.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `fname` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_findtable(
     L: *mut lua_State,
@@ -637,6 +801,13 @@ pub unsafe extern "C-unwind" fn luaL_findtable(
     }
 }
 
+/// Registers functions from null-terminated array `l` (each closed over `nup` upvalues on the stack) into
+/// module `libname` (or the table below the upvalues when `libname` is null).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `libname` is non-null, it must be a valid NUL-terminated
+/// C string. If `l` is non-null, it must point to a sentinel-terminated (`name == NULL`) array of `luaL_Reg`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_openlib(
     L: *mut lua_State,
@@ -702,6 +873,11 @@ pub unsafe extern "C-unwind" fn luaL_openlib(
     }
 }
 
+/// Opens a library by calling [`luaL_openlib`] with `0` upvalues.
+///
+/// # Safety
+///
+/// Same safety requirements as [`luaL_openlib`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_register(
     L: *mut lua_State,
@@ -716,6 +892,13 @@ pub unsafe extern "C-unwind" fn luaL_register(
 // Source loaders (`luaL_loadbuffer` / `luaL_loadstring` / `luaL_loadfile`)
 // ---------------------------------------------------------------------------
 
+/// Compiles Lua source bytes (`buff`, `sz`) as a chunk named `name`, pushing the compiled function or an error
+/// message. Binary bytecode chunks are rejected with [`crate::LUA_ERRSYNTAX`].
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `sz > 0` and `buff` is non-null, `buff` must point to
+/// at least `sz` readable bytes. If `name` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_loadbuffer(
     L: *mut lua_State,
@@ -746,6 +929,11 @@ pub unsafe extern "C" fn luaL_loadbuffer(
     load_source_bytes(tid, shared, &chunk_name, source)
 }
 
+/// Compiles a NUL-terminated Lua source string `s` as a chunk via [`luaL_loadbuffer`].
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `s` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_loadstring(L: *mut lua_State, s: *const c_char) -> c_int {
     if s.is_null() {
@@ -758,6 +946,13 @@ pub unsafe extern "C" fn luaL_loadstring(L: *mut lua_State, s: *const c_char) ->
     unsafe { luaL_loadbuffer(L, s, bytes.len(), s) }
 }
 
+/// Host-side helper that reads a Lua source file at `filename` (bounded by `Limits::module_size`, stripping a
+/// leading UTF-8 BOM and Unix `#!` line) and compiles it onto the stack.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `filename` is non-null, it must be a valid NUL-terminated
+/// path string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_loadfile(L: *mut lua_State, filename: *const c_char) -> c_int {
     // SAFETY: Caller passes valid `L` and NUL-terminated path `filename` (or null).
@@ -819,6 +1014,13 @@ pub unsafe extern "C" fn luaL_loadfile(L: *mut lua_State, filename: *const c_cha
 // String substitution helper (`luaL_gsub`)
 // ---------------------------------------------------------------------------
 
+/// Replaces every literal occurrence of `p` in `s` with `r`, pushes the resulting string onto `L`'s stack,
+/// and returns a NUL-terminated pointer to it.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. Any non-null `s`, `p`, or `r` must be a valid
+/// NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_gsub(
     L: *mut lua_State,
@@ -933,6 +1135,12 @@ unsafe fn adjust_stack(B: *mut luaL_Buffer) {
     }
 }
 
+/// Initializes a [`luaL_Buffer`] `B` bound to state `L`.
+///
+/// # Safety
+///
+/// `L` must be a valid live `lua_State` pointer. If `B` is non-null, it must point to valid writable storage for
+/// `luaL_Buffer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_buffinit(L: *mut lua_State, B: *mut luaL_Buffer) {
     if B.is_null() {
@@ -946,6 +1154,11 @@ pub unsafe extern "C" fn luaL_buffinit(L: *mut lua_State, B: *mut luaL_Buffer) {
     }
 }
 
+/// Flushes buffered bytes if needed and returns a writable pointer to [`LUAL_BUFFERSIZE`] bytes inside `B`.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`] and bound to a live `lua_State`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_prepbuffer(B: *mut luaL_Buffer) -> *mut c_char {
     if B.is_null() {
@@ -960,6 +1173,12 @@ pub unsafe extern "C-unwind" fn luaL_prepbuffer(B: *mut luaL_Buffer) -> *mut c_c
     }
 }
 
+/// Appends `l` bytes from `s` into buffer `B`.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`] with a live `lua_State`. If `l > 0` and `s` is
+/// non-null, `s` must point to at least `l` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_addlstring(B: *mut luaL_Buffer, s: *const c_char, l: usize) {
     if B.is_null() || l == 0 || s.is_null() {
@@ -984,6 +1203,12 @@ pub unsafe extern "C-unwind" fn luaL_addlstring(B: *mut luaL_Buffer, s: *const c
     }
 }
 
+/// Appends NUL-terminated string `s` into buffer `B`.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`]. If `s` is non-null, it must be a valid
+/// NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_addstring(B: *mut luaL_Buffer, s: *const c_char) {
     if B.is_null() || s.is_null() {
@@ -995,6 +1220,11 @@ pub unsafe extern "C-unwind" fn luaL_addstring(B: *mut luaL_Buffer, s: *const c_
     unsafe { luaL_addlstring(B, s, bytes.len()) };
 }
 
+/// Appends single byte `c` into buffer `B`.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`] with a live `lua_State`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_addchar(B: *mut luaL_Buffer, c: c_char) {
     if B.is_null() {
@@ -1010,6 +1240,11 @@ pub unsafe extern "C-unwind" fn luaL_addchar(B: *mut luaL_Buffer, c: c_char) {
     }
 }
 
+/// Pops the top value from `B->L` (converting numbers to strings) and appends its bytes into buffer `B`.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`] with a live `lua_State`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_addvalue(B: *mut luaL_Buffer) {
     if B.is_null() {
@@ -1041,6 +1276,11 @@ pub unsafe extern "C-unwind" fn luaL_addvalue(B: *mut luaL_Buffer) {
     }
 }
 
+/// Finishes building buffer `B`, leaving the concatenated final string on top of `B->L`'s stack.
+///
+/// # Safety
+///
+/// If `B` is non-null, it must be initialized via [`luaL_buffinit`] with a live `lua_State`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_pushresult(B: *mut luaL_Buffer) {
     if B.is_null() {

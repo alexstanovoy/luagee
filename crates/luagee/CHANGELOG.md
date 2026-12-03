@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
 - **Deterministic math by default.** `MathMode::Deterministic` is now the default in `Limits::DEFAULT` so transcendental math is bit-exact across IEEE 754 binary64 platforms unless a host opts into `MathMode::Native`.
 - **New embedding crates.** Added `luagee_mlua` (`#![forbid(unsafe_code)]`, `Send + Sync`, `mlua`-compatible Rust facade) and `luagee_capi` (Lua 5.1 C-API `cdylib` + `staticlib`, 126 exported symbols, strict C89 headers, `extern "C-unwind"` error model).
@@ -21,7 +21,7 @@
 
 ## 0.1.4 (2026-11-27)
 
-- **Table hot-path performance.** Replaced the full-capacity scan in `Table::next` with bounded range scans over live array and hash slices (`1.72×` faster sparse `next`/`pairs` traversal with identical traversal order and fuel accounting), specialized SipHash-2-4 for fixed-size 8-byte integer and pointer table keys (`1.11×` faster sparse ID lookups), and reused the cached string hash directly in `Table::get_str` (`1.05×` faster string-keyed field reads) with zero public API, fuel, memory, or determinism changes.
+- **Table hot-path performance.** Replaced the full-capacity scan in `Table::next` with bounded range scans over live array and hash slices (`x1.72` faster sparse `next`/`pairs` traversal with identical traversal order and fuel accounting), specialized SipHash-2-4 for fixed-size 8-byte integer and pointer table keys (`x1.11` faster sparse ID lookups), and reused the cached string hash directly in `Table::get_str` (`x1.05` faster string-keyed field reads) with zero public API, fuel, memory, or determinism changes.
 
 ## 0.1.3 (2026-11-23)
 
@@ -49,8 +49,8 @@ changes any behaviour of an existing host.
   not new and its behaviour is unchanged, so hosts that do not call it see no difference; `host_collect` pins that a
   collected heap costs the first call what an empty heap costs, at any size, and the same on every run.
 - **Documentation.** The README is now a one-screen introduction; the technical text moved, unchanged in substance, to
-  `docs/guarantees.md` (safety bounds and the determinism contract, with the non-guarantees), `docs/embedding.md`,
-  `docs/differences.md` and `docs/development.md`. The determinism contract states what a result depends on: source,
+  `docs/determinism.md` (safety bounds and the determinism contract), `docs/embedding.md`,
+  `docs/features.md` and `docs/development.md`. The determinism contract states what a result depends on: source,
   host calls, limits, random seed and crate version, and not the hash key, platform, addresses, time or threads (the
   math functions `^`, `exp`, `log` and the trigonometric ones use the platform's routines). The documentation of
   `Keys::hash` says the same.
@@ -72,10 +72,10 @@ It runs under WebAssembly (`wasm32-unknown-unknown`, `wasm32-wasip1`) on one thr
 - **Fuel.** Every VM instruction costs a fuel and every library function pays for its work, before it does it: bytes
   copied, pattern steps, values moved, allocations, the collector's walks, and compilation, which costs a quarter fuel a
   source byte and 8 fuel a token as the lexer reads it, and 4 fuel for each upvalue a function takes. The prices and the
-  measurements behind them are in `docs/fuel_audit.md` of the repository.
+  measurements behind them are in `docs/fuel.md` of the repository.
 - **Host boundaries.** Host functions are trusted Rust; `Lua::call`, `Vm::call`, handles, pinning and userdata are
   described in `docs/embedding.md`. `Error`, `Limit`, `LimitsError` and `ModuleNameError` are
   `#[non_exhaustive]`: match them with a wildcard arm that treats an unknown error as a failed call.
 - **Determinism.** The same keys and the same calls give the same output on every platform; the hash key and
   `math.random`'s seed come from the host.
-- **Differences from LuaJIT** are listed in `docs/differences.md`.
+- **Differences from LuaJIT** are listed in `docs/features.md`.

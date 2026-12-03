@@ -6,7 +6,9 @@ use crate::LimitsError;
 
 pub(crate) const RETIRED_MESSAGE: &str = "interpreter retired after a host callback panic";
 
-/// What ended a call into a script: the host gets this, never a panic, and the interpreter stays usable.
+/// What ended a call into a script: the host gets this, never a panic, and normal script errors or [`Error::Limit`]
+/// leave the interpreter usable (a Rust panic unwinding out of a host callback retires the interpreter, after which
+/// subsequent operations return [`Error::Runtime`]).
 ///
 /// More kinds may be added, so match it with a wildcard arm that treats an error you do not know as a failed call:
 ///
@@ -42,8 +44,9 @@ pub enum Error {
         traceback: Vec<String>,
     },
     /// The script ran out of fuel or memory, or loaded too much source: `pcall` cannot catch this, so a script cannot
-    /// retry its way past a bound. (The other bounds raise Lua's own catchable errors: "stack overflow", "string
-    /// length overflow", "pattern too complex", "chunk has too many syntax levels".)
+    /// retry its way past a bound. (The other bounds raise Lua's own catchable errors: `"stack overflow"`, `"string
+    /// length overflow"`, `"pattern too complex"`, `"chunk has too many syntax levels"`, and `"function at line N has
+    /// more than M upvalues"`.)
     Limit(Limit),
     /// [`Lua::new`](crate::Lua::new) was given limits that cannot hold an interpreter.
     InvalidLimits(LimitsError),

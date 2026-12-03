@@ -1,4 +1,4 @@
-//! Where `require` and `dofile` get source: a loader the host gives, and a folder loader confined to its root.
+//! Where `require`, `loadfile`, and `dofile` get source: a loader the host gives, and a folder loader confined to its root.
 
 use std::borrow::Cow;
 
@@ -12,7 +12,7 @@ pub enum ModuleSource<'a> {
     Source(Cow<'a, [u8]>),
 }
 
-/// The host's source of modules for `require` and `dofile`. The interpreter hands it a [`ModuleName`] (checked to
+/// The host's source of modules for `require`, `loadfile`, and `dofile`. The interpreter hands it a [`ModuleName`] (checked to
 /// name nothing outside a folder) and runs the bytes it returns; `None` is "module not found". A closure taking a
 /// `&ModuleName` is a loader.
 pub trait Loader: Send {

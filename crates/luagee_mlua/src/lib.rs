@@ -10,8 +10,9 @@
 //! - Value handles root Lua objects while any owning [`Lua`] clone is alive and fail cleanly on
 //!   detached handles once the last owner drops.
 //! - Full sandbox enforcement: fuel (`fuel_per_call`, `fuel_per_tick`), memory, and source budgets
-//!   propagate as uncatchable [`Error::Limit`]; call depth, syntax depth, pattern depth, and string
-//!   length bounds raise catchable Lua errors ([`Error::RuntimeError`] / [`Error::SyntaxError`]).
+//!   propagate as uncatchable [`Error::Limit`]; call depth, syntax depth, pattern depth, string
+//!   length, and `function_upvalues` bounds raise catchable Lua errors ([`Error::RuntimeError`] /
+//!   [`Error::SyntaxError`]).
 //!
 //! # Example
 //!
@@ -27,6 +28,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod conversion;
 mod data;

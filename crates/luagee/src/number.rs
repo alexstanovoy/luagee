@@ -229,7 +229,9 @@ pub fn neg(a: f64) -> f64 {
     -a
 }
 
-/// `a ^ b`.
+/// `a ^ b` using the platform's math routine ([`math::pow`]).
+///
+/// Use [`pow_with`] or [`det::pow`] for portable deterministic exponentiation.
 #[must_use]
 #[inline]
 pub fn pow(a: f64, b: f64) -> f64 {
@@ -552,7 +554,7 @@ fn power_of_two(exponent: i64) -> f64 {
 
 /// Numeric primitives and the platform's transcendental functions used by [`crate::MathMode::Native`].
 pub mod math {
-    /// `a ^ b`.
+    /// `a ^ b` using the platform's math routine.
     #[must_use]
     pub fn pow(a: f64, b: f64) -> f64 {
         a.powf(b)

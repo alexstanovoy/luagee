@@ -68,6 +68,9 @@ impl fmt::Debug for Lua {
 
 impl Lua {
     /// Creates a new sandboxed Lua interpreter using [`Limits::DEFAULT`] and deterministic default keys.
+    ///
+    /// Because the default SipHash key is a fixed public constant, hosts running untrusted scripts should prefer
+    /// [`Lua::new_with_keys`] or [`Lua::new_with_limits_and_keys`] with a secret host-generated [`Keys::hash`].
     #[must_use]
     pub fn new() -> Self {
         Self::new_with_limits_and_keys(Limits::DEFAULT, DEFAULT_KEYS)
@@ -75,6 +78,9 @@ impl Lua {
     }
 
     /// Creates a new sandboxed Lua interpreter with custom [`Limits`] and deterministic default keys.
+    ///
+    /// Hosts running untrusted scripts should prefer [`Lua::new_with_limits_and_keys`] with a secret host-generated
+    /// [`Keys::hash`].
     pub fn new_with_limits(limits: Limits) -> Result<Self> {
         Self::new_with_limits_and_keys(limits, DEFAULT_KEYS)
     }
@@ -110,7 +116,7 @@ impl Lua {
         })
     }
 
-    /// Refills the per-tick fuel budget (`Limits::fuel_per_tick`).
+    /// Refills the per-tick fuel budget ([`Limits::fuel_per_tick`]).
     pub fn begin_tick(&self) {
         self.with_vm(luagee::Lua::begin_tick);
     }
@@ -461,7 +467,7 @@ impl Lua {
         T::from_lua_multi(value, self)
     }
 
-    /// Sets the module [`Loader`] used by Lua `require` and `dofile`.
+    /// Sets the module [`Loader`] used by Lua `require`, `loadfile`, and `dofile`.
     pub fn set_loader(&self, loader: impl Loader + 'static) {
         self.with_vm(|lua| lua.set_loader(loader));
     }

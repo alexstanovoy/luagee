@@ -68,6 +68,12 @@ impl FmtBuilder {
     }
 }
 
+/// Internal formatting helper invoked by `src/varargs.c` to begin building a formatted Lua string.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. The returned pointer must be consumed once by
+/// [`luagee_fmt_finish`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_begin(L: *mut lua_State) -> *mut c_void {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
@@ -91,6 +97,12 @@ pub unsafe extern "C" fn luagee_fmt_begin(L: *mut lua_State) -> *mut c_void {
     Box::into_raw(builder).cast::<c_void>()
 }
 
+/// Internal formatting helper appending `len` raw bytes from `s` into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
+/// If `len > 0` and `s` is non-null, `s` must point to at least `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_bytes(
     L: *mut lua_State,
@@ -115,6 +127,12 @@ pub unsafe extern "C" fn luagee_fmt_append_bytes(
     builder.append_slice(L, slice)
 }
 
+/// Internal formatting helper appending a NUL-terminated C string `s` (or `"(null)"`) into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
+/// If `s` is non-null, it must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_cstr(
     L: *mut lua_State,
@@ -131,6 +149,11 @@ pub unsafe extern "C" fn luagee_fmt_append_cstr(
     builder.append_slice(L, bytes)
 }
 
+/// Internal formatting helper appending one character byte (`%c`) into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_char(
     L: *mut lua_State,
@@ -152,6 +175,11 @@ pub unsafe extern "C" fn luagee_fmt_append_char(
     builder.append_slice(L, &byte)
 }
 
+/// Internal formatting helper appending a signed decimal integer (`%d`) into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_int(
     L: *mut lua_State,
@@ -167,6 +195,11 @@ pub unsafe extern "C" fn luagee_fmt_append_int(
     builder.append_slice(L, text.as_bytes())
 }
 
+/// Internal formatting helper appending a Lua number (`%f`) formatted via `luagee::number::format` into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_number(
     L: *mut lua_State,
@@ -182,6 +215,11 @@ pub unsafe extern "C" fn luagee_fmt_append_number(
     builder.append_slice(L, text.as_bytes())
 }
 
+/// Internal formatting helper appending a pointer (`%p`) into `ctx`.
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder from [`luagee_fmt_begin`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fmt_append_ptr(
     L: *mut lua_State,
@@ -201,6 +239,12 @@ pub unsafe extern "C" fn luagee_fmt_append_ptr(
     }
 }
 
+/// Internal formatting helper finalizing `ctx`, pushing the Lua string onto `L`'s stack (or raising an error).
+///
+/// # Safety
+///
+/// `L` must be null or a live `lua_State`. `ctx` must be null or a live builder created by [`luagee_fmt_begin`] and
+/// not previously finalized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luagee_fmt_finish(
     L: *mut lua_State,
@@ -244,12 +288,31 @@ pub unsafe extern "C-unwind" fn luagee_fmt_finish(
 unsafe extern "C-unwind" {
     #[link_name = "luagee_c_pushvfstring"]
     fn luagee_c_pushvfstring_sym();
+    /// Formats a Lua 5.1 string (`%%`, `%s`, `%f`, `%p`, `%d`, `%c`), pushes it onto `L`'s stack, and returns a
+    /// NUL-terminated pointer to the pushed string.
+    ///
+    /// # Safety
+    ///
+    /// `L` must be null or a live `lua_State`. If `fmt` is non-null, it must be a valid NUL-terminated format string
+    /// whose specifiers match the variadic arguments.
     #[link_name = "luagee_c_pushfstring"]
     pub fn lua_pushfstring(L: *mut lua_State, fmt: *const c_char, ...) -> *const c_char;
+    /// Pushes caller location (`luaL_where(L, 1)`) concatenated with the formatted message and raises a Lua error
+    /// via `extern "C-unwind"` (never returns).
+    ///
+    /// # Safety
+    ///
+    /// `L` must be a live `lua_State`. If `fmt` is non-null, it must be a valid NUL-terminated format string whose
+    /// specifiers match the variadic arguments.
     #[link_name = "luagee_c_lerror"]
     pub fn luaL_error(L: *mut lua_State, fmt: *const c_char, ...) -> c_int;
 }
 
+/// Exported ABI trampoline forwarding `lua_pushvfstring` to the C89 variadic shim.
+///
+/// # Safety
+///
+/// Invoked through the C ABI matching `const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list argp)`.
 #[cfg(luagee_naked_varargs)]
 #[unsafe(export_name = "lua_pushvfstring")]
 #[unsafe(naked)]
@@ -262,6 +325,11 @@ pub unsafe extern "C-unwind" fn __luagee_abi_pushvfstring() {
     core::arch::naked_asm!("tail {target}", target = sym luagee_c_pushvfstring_sym);
 }
 
+/// Exported ABI trampoline forwarding `lua_pushfstring` to the C89 variadic shim.
+///
+/// # Safety
+///
+/// Invoked through the C ABI matching `const char *lua_pushfstring(lua_State *L, const char *fmt, ...)`.
 #[cfg(luagee_naked_varargs)]
 #[unsafe(export_name = "lua_pushfstring")]
 #[unsafe(naked)]
@@ -274,6 +342,11 @@ pub unsafe extern "C-unwind" fn __luagee_abi_pushfstring() {
     core::arch::naked_asm!("tail {target}", target = sym lua_pushfstring);
 }
 
+/// Exported ABI trampoline forwarding `luaL_error` to the C89 variadic shim.
+///
+/// # Safety
+///
+/// Invoked through the C ABI matching `int luaL_error(lua_State *L, const char *fmt, ...)`.
 #[cfg(luagee_naked_varargs)]
 #[unsafe(export_name = "luaL_error")]
 #[unsafe(naked)]
@@ -289,7 +362,21 @@ pub unsafe extern "C-unwind" fn __luagee_abi_lerror() {
 #[cfg(not(luagee_naked_varargs))]
 #[allow(improper_ctypes)]
 unsafe extern "C-unwind" {
+    /// Formats a Lua 5.1 string (`%%`, `%s`, `%f`, `%p`, `%d`, `%c`), pushes it onto `L`'s stack, and returns a
+    /// NUL-terminated pointer to the pushed string.
+    ///
+    /// # Safety
+    ///
+    /// `L` must be null or a live `lua_State`. If `fmt` is non-null, it must be a valid NUL-terminated format string
+    /// whose specifiers match the variadic arguments.
     pub fn lua_pushfstring(L: *mut lua_State, fmt: *const c_char, ...) -> *const c_char;
+    /// Pushes caller location (`luaL_where(L, 1)`) concatenated with the formatted message and raises a Lua error
+    /// via `extern "C-unwind"` (never returns).
+    ///
+    /// # Safety
+    ///
+    /// `L` must be a live `lua_State`. If `fmt` is non-null, it must be a valid NUL-terminated format string whose
+    /// specifiers match the variadic arguments.
     pub fn luaL_error(L: *mut lua_State, fmt: *const c_char, ...) -> c_int;
 }
 

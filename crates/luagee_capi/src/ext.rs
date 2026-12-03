@@ -64,6 +64,12 @@ fn keys_from_c(c: &luagee_Keys) -> Keys {
     }
 }
 
+/// Populates `out` with [`luagee::Limits::DEFAULT`], [`LUAGEE_MATH_DETERMINISTIC`], and
+/// `out->struct_size = size_of::<luagee_Limits>()`. No-op if `out` is null.
+///
+/// # Safety
+///
+/// If `out` is non-null, it must be valid for writes of `luagee_Limits`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_default_limits(out: *mut luagee_Limits) {
     if out.is_null() {
@@ -73,6 +79,14 @@ pub unsafe extern "C" fn luagee_default_limits(out: *mut luagee_Limits) {
     unsafe { *out = limits_to_c(default_limits()) };
 }
 
+/// Creates a new `lua_State` with explicit limits (`NULL` selects defaults) and SipHash/PRNG keys
+/// (`NULL` selects deterministic defaults).
+///
+/// Returns null if `limits` has a mismatched `struct_size`, invalid fields, or state creation fails.
+///
+/// # Safety
+///
+/// If `limits` or `keys` is non-null, it must point to a valid, properly aligned value for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_newstate_with_limits(
     limits: *const luagee_Limits,
@@ -96,6 +110,13 @@ pub unsafe extern "C" fn luagee_newstate_with_limits(
     create_state(lim, k, None, core::ptr::null_mut())
 }
 
+/// Validates `limits->struct_size` and updates sandbox limits on a live state.
+/// Returns `0` on success or `-1` on invalid arguments/limits.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `limits` is non-null, it must point to a readable
+/// `luagee_Limits`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_set_limits(
     L: *mut lua_State,
@@ -123,6 +144,13 @@ pub unsafe extern "C" fn luagee_set_limits(
     }
 }
 
+/// Copies the state's current sandbox limits into `out` after verifying `out->struct_size`.
+/// Returns `0` on success or `-1` on invalid arguments or size mismatch.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `out` is non-null, `out` must be valid for reads and
+/// writes of `luagee_Limits` with `out->struct_size` initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_get_limits(L: *mut lua_State, out: *mut luagee_Limits) -> c_int {
     if out.is_null() {
@@ -141,6 +169,13 @@ pub unsafe extern "C" fn luagee_get_limits(L: *mut lua_State, out: *mut luagee_L
     0
 }
 
+/// Updates the state's `math.random` seed and re-keys SipHash in place across all live strings and tables.
+/// Returns `0` on success or `-1` if `L` or `keys` is null.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer. If `keys` is non-null, it must point to a readable
+/// `luagee_Keys`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_set_keys(L: *mut lua_State, keys: *const luagee_Keys) -> c_int {
     if keys.is_null() {
@@ -160,6 +195,11 @@ pub unsafe extern "C" fn luagee_set_keys(L: *mut lua_State, keys: *const luagee_
     0
 }
 
+/// Returns the interpreter-accounted heap memory usage in bytes, or `0` if `L` is null.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_memory_used(L: *mut lua_State) -> usize {
     // SAFETY: Caller passes valid `L` (or null).
@@ -169,6 +209,11 @@ pub unsafe extern "C" fn luagee_memory_used(L: *mut lua_State) -> usize {
     shared.with_vm_ref(Vm::memory)
 }
 
+/// Returns the fuel spent in the current tick (including any in-progress callback), or `0` if `L` is null.
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_fuel_used(L: *mut lua_State) -> u64 {
     // SAFETY: Caller passes valid `L` (or null).
@@ -178,6 +223,11 @@ pub unsafe extern "C" fn luagee_fuel_used(L: *mut lua_State) -> u64 {
     shared.fuel_used()
 }
 
+/// Refills the current tick's fuel budget back to `fuel_per_tick` (equivalent to [`luagee::Lua::begin_tick`]).
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luagee_reset_tick_fuel(L: *mut lua_State) {
     // SAFETY: Caller passes valid `L` (or null).

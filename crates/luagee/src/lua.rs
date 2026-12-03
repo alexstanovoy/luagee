@@ -17,7 +17,8 @@ pub type HostFunction = Arc<crate::heap::HostFn>;
 pub struct Keys {
     /// The key of the table hash. It must be secret to the scripts and different for every interpreter (draw it from
     /// the host's entropy): a script that learned it could choose keys that collide. No result depends on it:
-    /// output, iteration order, fuel spent and memory counted are the same under every key (see `docs/determinism.md`).
+    /// output, iteration order, fuel spent and memory counted are the same under every key (see
+    /// [docs/determinism.md](https://github.com/alexstanovoy/luagee/blob/main/docs/determinism.md)).
     pub hash: [u64; 2],
     /// The seed of `math.random`'s stream: the same seed and calls give the same numbers.
     pub random: u64,
@@ -183,7 +184,7 @@ impl Lua {
         self.vm.print = Some(sink);
     }
 
-    /// What `require` and `dofile` read modules from; without one, no module is found.
+    /// What `require`, `loadfile`, and `dofile` read modules from; without one, no module is found.
     pub fn set_loader(&mut self, loader: impl crate::Loader + 'static) {
         self.vm.loader = Some(Box::new(loader));
     }
@@ -234,6 +235,9 @@ impl Lua {
     }
 
     /// Compiles source into a function (not run yet). The chunk name is what error positions print.
+    ///
+    /// At top level this runs outside script fuel (source, memory, and string-length limits still apply); inside a
+    /// host callback it charges the active fuel budget.
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
@@ -439,7 +443,8 @@ impl Lua {
             .0
     }
 
-    /// Evaluates `#value` honoring `__len` metamethods under the active call and tick fuel budgets.
+    /// Evaluates `#value` under the active call and tick fuel budgets. Following Lua 5.1, strings and tables always
+    /// use their raw length, while userdata honors `__len` metamethods.
     pub fn len(&mut self, value: Value) -> Result<Value, Error> {
         if self.vm.host_depth > 0 {
             self.ensure_active()?;
@@ -680,6 +685,9 @@ impl Lua {
     }
 
     /// A userdata value carrying host data, with a metatable (its methods and operators) or none.
+    ///
+    /// Charges the inline payload size (`size_of_val(data.as_ref())`) against [`Limits::memory`]; use
+    /// [`Lua::userdata_typed`] when the payload owns additional heap allocations that must also be accounted for.
     pub fn userdata(
         &mut self,
         data: Box<dyn std::any::Any + Send>,

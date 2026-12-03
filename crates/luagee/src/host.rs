@@ -287,9 +287,9 @@ impl Vm {
 
     /// Calls Lua from a callback under its current fuel, tick and native recursion bounds; no budget is refilled.
     /// Failed calls restore the caller's stack and frames, so a callback may handle a runtime error and continue.
-    /// Only callable inside a host callback; top-level callers use `Lua::call` for tick accounting.
-    /// Propagate `LuaError::Limit` unchanged. Results and runtime error values stay rooted until this callback ends.
-    /// Pin any value retained beyond the callback. Expired `Args` cannot read another callback's frame.
+    /// Only callable inside a host callback; top-level callers use [`Lua::call`](crate::Lua::call) for tick accounting.
+    /// Propagate [`LuaError::Limit`] unchanged. Results and runtime error values stay rooted until this callback ends.
+    /// Pin any value retained beyond the callback. Expired [`Args`] cannot read another callback's frame.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
         self.with_metered_lua_fuel(|vm| {
             vm.charge_fuel(0)?;
@@ -584,7 +584,7 @@ impl Vm {
         crate::stdlib::open_coroutine(self).map(|id| self.to_table_id(id))
     }
 
-    /// Opens the conflict-free `utf8` standard library.
+    /// Opens the Lua 5.3 `utf8` standard library.
     pub fn open_utf8(&mut self) -> Result<TableId, LuaError> {
         crate::stdlib::open_utf8(self).map(|id| self.to_table_id(id))
     }
@@ -636,7 +636,8 @@ impl Vm {
         })
     }
 
-    /// Metamethod-aware `#value` (`__len`).
+    /// Evaluates `#value`. Following Lua 5.1, strings and tables always use their raw length, while userdata honors
+    /// `__len` metamethods.
     pub fn len(&mut self, value: Value) -> Result<Value, LuaError> {
         let length = |vm: &mut Vm| {
             vm.charge_fuel(1)?;
@@ -805,6 +806,7 @@ impl Vm {
     }
 
     /// Sets the raw metatable of a table, userdata, or string behind the GC barrier.
+    /// Returns `Ok(true)` if updated, or `Ok(false)` for value types that do not carry a metatable here.
     pub fn set_value_metatable(
         &mut self,
         value: Value,
@@ -834,7 +836,8 @@ impl Vm {
         }
     }
 
-    /// Environment table of a Lua function, userdata, or thread (`None` for native functions without custom env).
+    /// Environment table of a Lua function, native function (the active thread's environment), userdata, or thread.
+    /// Returns `None` for other value types, stale/foreign handles, or a retired interpreter.
     #[must_use]
     pub fn get_fenv(&self, value: Value) -> Option<TableId> {
         if self.retired {
@@ -864,6 +867,7 @@ impl Vm {
     }
 
     /// Sets the environment table of a Lua function, userdata, or thread behind the GC barrier.
+    /// Returns `Ok(true)` if updated, or `Ok(false)` for native functions or unsupported value types.
     pub fn set_fenv(&mut self, value: Value, env: TableId) -> Result<bool, LuaError> {
         self.charge_fuel(1)?;
         self.validate(value)?;

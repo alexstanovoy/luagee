@@ -1,17 +1,17 @@
-//! The names `require` and `dofile` take, and the rule that keeps them inside the script folder.
+//! The names `require`, `loadfile`, and `dofile` take, and the rule that keeps them inside the script folder.
 
 use std::fmt;
 use std::str::FromStr;
 
 /// A module's name, checked to stay inside the folder the host loads scripts from.
 ///
-/// `require` and `dofile` never take a path: the host gets a `ModuleName` and reads `<folder>/<name>.lua` itself, so a
+/// `require`, `loadfile`, and `dofile` never take a path: the host gets a `ModuleName` and reads `<folder>/<name>.lua` itself, so a
 /// script cannot name a file outside the folder whatever string it builds. A name is components joined by `/`; empty
 /// components and `.` are dropped (`a//b/./c` is `a/b/c`), so the names scripts build by joining (`dir .. "/util/x"`)
 /// keep working. Anything that could leave the folder or mean something else on another system is refused rather
 /// than cleaned up: `..`, a leading `/`, `\`, `:`, a component starting with `.`, control characters.
 ///
-/// `require` turns `.` into `/` first, as Lua 5.1 does (`require "util.x"` is `util/x`); `dofile` does not.
+/// `require` turns `.` into `/` first, as Lua 5.1 does (`require "util.x"` is `util/x`); `loadfile` and `dofile` do not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleName {
     /// The components joined by `/`, without empty or `.` components.

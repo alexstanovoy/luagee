@@ -19,8 +19,9 @@
 //!   the call immediately with an uncatchable [`Error::Limit`]: `pcall` and `xpcall` cannot catch
 //!   it. The other bounds of [`Limits`] raise catchable Lua errors (every retry still pays fuel):
 //!   `"stack overflow"` (`call_depth`), `"C stack overflow"` (200 nested native callbacks/resumes),
-//!   `"string length overflow"` (`string_length`), `"pattern too complex"` (`pattern_depth`), and
-//!   `"chunk has too many syntax levels"` (`syntax_depth`);
+//!   `"string length overflow"` (`string_length`), `"pattern too complex"` (`pattern_depth`),
+//!   `"chunk has too many syntax levels"` (`syntax_depth`), and
+//!   `"function at line N has more than M upvalues"` (`function_upvalues`);
 //! - Lua call frames live on the interpreter's heap and all Rust recursion (parser, compiler,
 //!   pattern matcher, native reentry) is bounded so default limits stay within a 1 MiB native stack
 //!   and a 448 KiB WASI stack;
@@ -45,7 +46,8 @@
 //! `move`/`new`/`clear`/`nkeys`/`isempty`/`isarray`/`clone`, `package.loaders`, and
 //! `coroutine.isyieldable`. Coroutines can yield across Lua metamethods, `pcall`/`xpcall`,
 //! `tostring`, `table.foreach`/`foreachi`/`move`/`sort`, and `string.gsub`; host callbacks,
-//! finalizers, and other non-resumable boundaries documented in `docs/features.md` require
+//! finalizers, and other non-resumable boundaries documented in
+//! [docs/features.md](https://github.com/alexstanovoy/luagee/blob/main/docs/features.md) require
 //! synchronous completion. Weak tables (`__mode`) use deterministic Lua 5.2+ ephemeron semantics
 //! for weak keys, and userdata `__gc` finalizers run in reverse creation order under fuel and
 //! memory bounds.
@@ -57,16 +59,40 @@
 //! [`Limits`], [`Keys::random`], and crate version — never on [`Keys::hash`], host addresses,
 //! clocks, threads, or allocator behavior. Transcendental math is bit-exact across IEEE 754
 //! binary64 platforms (including `wasm32`) under the default [`MathMode::Deterministic`];
-//! [`MathMode::Native`] opts into platform libm. See `docs/determinism.md` for verified pins and cross-engine checks.
+//! [`MathMode::Native`] opts into platform libm. See
+//! [docs/determinism.md](https://github.com/alexstanovoy/luagee/blob/main/docs/determinism.md) for
+//! verified pins and cross-engine checks.
 //!
 //! # Embedding
 //!
 //! [`Lua::new`] creates an interpreter with the sandboxed standard library open (`Lua` is `Send`);
 //! [`Lua::load`] compiles source, [`Lua::call`] and [`Lua::exec`] run code under call and tick fuel
 //! budgets. Route `print` with [`Lua::set_print`] and modules with [`Lua::set_loader`]. For an
-//! `mlua`-compatible API see `luagee_mlua`; for C hosts see `luagee_capi`.
+//! `mlua`-compatible API see [`luagee_mlua`](https://docs.rs/luagee_mlua); for C hosts see
+//! [`luagee_capi`](https://docs.rs/luagee_capi).
+//!
+//! # Quick start
+//!
+//! ```
+//! use luagee::{Error, Keys, Limits, Lua};
+//!
+//! // Draw both from the host's entropy: scripts must never learn the hash key.
+//! let keys = Keys { hash: [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321], random: 42 };
+//! let mut lua = Lua::new(Limits::DEFAULT, keys)?;
+//! let results = lua.exec(
+//!     "squares",
+//!     b"local t = {} for i = 1, 3 do t[i] = i * i end return table.concat(t, ' ')",
+//! )?;
+//! assert_eq!(lua.bytes(results[0]), Some(&b"1 4 9"[..]));
+//!
+//! // A runaway script runs out of fuel; the interpreter stays usable afterwards.
+//! lua.begin_tick();
+//! assert!(matches!(lua.exec("loop", b"while true do end"), Err(Error::Limit(_))));
+//! # Ok::<(), Error>(())
+//! ```
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod ast;
 mod compiler;
