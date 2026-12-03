@@ -21,10 +21,12 @@ libraries using their respective headers.
 
 | Suite | Workloads |
 |---|---|
-| `micro` | Original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, and Wave A libraries |
-| `host` | The same Lua callback and table/userdata scripts through native Rust and the Send mlua facade, plus 500,000 protected C → Lua → C round trips |
+| `micro` | 20 pure-Lua kernels: original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, `string.buffer`, `utf8`, and table extensions |
+| `host` | The same Lua callback and table/userdata scripts through native Rust (`luagee`) and the `Send` facade (`luagee_mlua`), plus 500,000 protected C → Lua → C round trips (`luagee_capi`) |
 | `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, Valkey scripting, LibDeflate compression and decompression, Fennel, mlcache, Jumper, Teal, and Inspect |
 | `all` | All three suites |
+
+For per-tick responsiveness tail-latency percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs), run `examples/bench_latency` over the 8 workloads in `tools/bench/latency/*.lua`.
 
 PUC Lua 5.1.5 runs the portable micro kernels and C driver. Pinned LuaJIT
 adds `bit`, `string.buffer`, `table.new`, `table.clear`, Factorio, and FAF.
@@ -78,8 +80,9 @@ output hashes, all samples, medians, inclusive interquartile ranges,
 extrema, fuel, peak RSS, per-workload ratios, and geometric means over
 available pairs. Ratios in a measurement report are elapsed times in
 numerator/denominator order. Read
+[current benchmarks](../../docs/benchmarks.md) for current `d490f9d` results and
 [the captured baseline](../../docs/bench_baseline.md) for the
-recorded baseline results.
+pre-optimization `67b289c` baseline and verified output digests.
 
 ```sh
 python3 -I tools/bench/bench.py --compare temp/baseline.json temp/candidate.json \
@@ -105,14 +108,3 @@ python3 -I tools/bench/bench.py --candidate before=../before/target/release/exam
   --source before=../before --candidate after=../after/target/release/examples/lua \
   --source after=../after --json-out temp/standalone.json
 ```
-
-## Optional bota arena
-
-Pass `--bota-arena path/to/arena.json` with the macro or all profile. The
-manifest supplies `binary`, `args`, and the golden `sha256`, with paths
-resolved from the manifest directory. Use a release `bota_arena` executable
-and fixed local script packs, seed, map, and tick cap. Each run's SHA-256 is
-computed over the `match` JSON object serialized with sorted keys and
-compact separators, using Python's default ASCII escaping. The optional
-hook uses the provided executable's embedded runtime. Keep the fixture
-and its digest under your own version control.

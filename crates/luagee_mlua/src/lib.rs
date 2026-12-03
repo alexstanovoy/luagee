@@ -1,14 +1,17 @@
-//! Ergonomic `mlua`-compatible facade over the sandboxed deterministic `luagee` Lua 5.1 VM.
+//! Safe, `Send + Sync`, `mlua`-compatible Rust facade over the deterministic, sandboxed `luagee`
+//! Lua 5.1 + LuaJIT 2.1 interpreter.
 //!
 //! # Guarantees
-//! - `#![forbid(unsafe_code)]` and zero external runtime dependencies (only `std` and `luagee`).
-//! - Unconditionally `Send` (and `Sync`) without feature flags: live `Lua` instances and handles
-//!   move freely across threads while preserving bit-identical `luagee` determinism.
-//! - Same-thread reentry through Rust functions and userdata callbacks.
-//! - Value handles keep Lua objects reachable while a `Lua` owner is alive and allow
-//!   the interpreter to drop when all owning clones are gone.
-//! - Full sandbox enforcement: fuel, memory, depth, and source bounds propagate as uncatchable
-//!   [`Error::Limit`].
+//! - `#![forbid(unsafe_code)]` with zero external runtime dependencies (only `std` and `luagee`).
+//! - Unconditionally `Send` and `Sync` without feature flags: live [`Lua`] instances, handles, and
+//!   [`RegistryKey`] caches migrate across OS threads while preserving bit-identical `luagee`
+//!   determinism.
+//! - Same-thread reentry through Rust functions and [`UserData`] callbacks.
+//! - Value handles root Lua objects while any owning [`Lua`] clone is alive and fail cleanly on
+//!   detached handles once the last owner drops.
+//! - Full sandbox enforcement: fuel (`fuel_per_call`, `fuel_per_tick`), memory, and source budgets
+//!   propagate as uncatchable [`Error::Limit`]; call depth, syntax depth, pattern depth, and string
+//!   length bounds raise catchable Lua errors ([`Error::RuntimeError`] / [`Error::SyntaxError`]).
 //!
 //! # Example
 //!

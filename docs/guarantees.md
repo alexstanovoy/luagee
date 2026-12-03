@@ -26,8 +26,8 @@ It does **not** depend on:
   one, half, a third) or a memory limit cuts the run short. The programs are: 7 written for it (string keys with
   insertions, deletions, reinsertion and clearing during traversal; number keys through array/hash migration, floats,
   negatives and huge keys; table, function, coroutine and boolean keys with their `%p` identities; interning and
-  collection; error messages; random draws used as keys; metatables and coroutines), the 81 conformance scripts
-  and the 161 hostile scripts. Nothing differed. Table lookups pay no fuel for probes and the storage a table holds
+  collection; error messages; random draws used as keys; metatables and coroutines), the 93 conformance scripts
+  and the 166 hostile scripts. Nothing differed. Table lookups pay no fuel for probes and the storage a table holds
   depends on how many keys it has, never on where they hash;
 - the **platform** for the script-level operations defined below. Word size and byte order do not enter the
   interpreter's accounting. Transcendental math is platform-independent by default under `MathMode::Deterministic`;
@@ -59,7 +59,7 @@ in how long the index walks take. Fixing it is safe only where scripts cannot le
 - **Anything the embedder injects.** Its own functions, the clocks or entropy they read, when and how often it
   calls the interpreter and what it passes in are the embedder's; so is the point in wall time at which it gives up on a call.
 - **Other versions of this crate.** Fuel prices, memory figures, error wording and `%p` encodings may change between
-  versions (the 0.1 changes are listed in [embedding.md](embedding.md)). A recorded run is reproducible with the version that recorded it.
+  versions (see [embedding.md](embedding.md) and [fuel_audit.md](fuel_audit.md)). A recorded run is reproducible with the version that recorded it.
   Different Rust compiler versions are not tested against each other.
 - **Different `Limits`.** Limits are inputs: another limit gives another stopping point, and nothing is promised about how
   the costs of two runs under different limits relate.
@@ -87,20 +87,21 @@ A script is treated as hostile input. Whatever it does, the host keeps running:
   interpreter's heap), "C stack overflow" (native code calling back into Lua, a metamethod, a library callback or a
   coroutine resume, nests at most 200 deep, as Lua 5.1's C calls do), "string length overflow", "pattern too
   complex", "chunk has too many syntax levels".
-- All Rust recursion is bounded, and so is the native stack it takes. At the default limits the most a script can
-  make the interpreter use (`tests/hostile/deepest_native_nesting_*.lua`: native nesting at its bound, then the
-  deepest source and patterns at its top) is about 800 KiB on x86-64; under wasmtime, about 350 KiB of its 512 KiB
-  stack and 340 KiB of the module's 1 MiB stack. The tests check a 1 MiB native stack, and the gate the
-  corpora on three quarters of wasmtime's stack and half the module's. Raising `syntax_depth` or `pattern_depth`
-  takes more: up to 2 KiB of native stack a syntax level, 0.3 KiB a pattern level.
-- Table keys are hashed with a keyed SipHash the script never sees, so no script can choose keys that collide. The
+- All Rust recursion is bounded, and so is the native stack it takes. At default limits the deepest script-induced
+  nesting (`tests/hostile/deepest_native_nesting_*.lua`: native nesting at its bound, then deepest source and patterns
+  at its top) stays well inside a 1 MiB native stack on x86-64. The tests enforce a 1 MiB native stack, and
+  `tools/wasm.sh corpus` runs the corpora, borrowed suites, and 17,406 fuzz scripts under a 448 KiB `wasmtime` engine
+  stack (64 KiB below wasmtime's 512 KiB default) and a 512 KiB linear module stack. Raising `syntax_depth` or
+  `pattern_depth` takes more stack: up to 2 KiB of native stack per syntax level, 0.3 KiB per pattern level.
+- Table keys are hashed with a keyed SipHash-1-3 the script never sees, so no script can choose keys that collide. The
   hash key and `math.random`'s seed are separate, and both come from the host (see "The hash key" above).
-- No IO, OS, FFI, JIT or bytecode: `load`, `loadstring` and `dofile` take source text only. There is no
-  `string.dump`, `newproxy`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a `getinfo` that reports
-  a function's source and lines.
-- `require` and `dofile` name a module, never a path: `ModuleName` admits only names that stay inside a folder, and
-  the host's `Loader` reads it. The `fs` feature adds `FolderLoader`, which reads `<root>/<name>.lua` and refuses
-  symlinks, non-regular files and files past a size bound.
+- No IO, OS, FFI, JIT, or bytecode: `load`, `loadstring`, `loadfile`, and `dofile` accept source text only (rejecting
+  `\x1bLua` bytecode). There is no `string.dump`, `io`, `os`, `ffi`, or `jit`, and `debug` exposes only `traceback` and
+  `getinfo` (reporting a function's source and lines). `newproxy` is supported as bounded empty userdata with an
+  optional metatable and deterministic `__gc` finalization.
+- `require`, `loadfile`, and `dofile` name a module, never a path: `ModuleName` admits only names that stay inside a
+  folder, and the host's `Loader` reads it. The default `fs` feature adds `FolderLoader`, which reads
+  `<root>/<name>.lua` and refuses symlinks, non-regular files, and files past a size bound.
 - An error inside a script never panics the host, and the interpreter runs the next call.
 
 The hostile corpus (`crates/luagee/tests/hostile`) holds scripts that attack these bounds; each declares on its first

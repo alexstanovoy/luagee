@@ -1,11 +1,12 @@
 # `luagee_capi`
 
-Lua 5.1 C-API (`cdylib` + `staticlib` + `rlib`) over the `#![forbid(unsafe_code)]`, zero-dependency, sandboxed, deterministic `luagee` interpreter.
+Lua 5.1 C-API (`cdylib` + `staticlib` + `rlib`, **126 exported C symbols**) over the `#![forbid(unsafe_code)]`, zero-dependency, sandboxed, deterministic [`luagee`](../../README.md) interpreter.
 
-- **Core safety invariant:** all `unsafe` FFI code is strictly isolated in `crates/luagee_capi`; `crates/luagee` remains `#![forbid(unsafe_code)]` with zero dependencies.
-- **Zero external runtime dependencies:** depends only on `luagee` and Rust's `core`/`std`.
-- **Deterministic by default:** `lua_newstate()` / `luaL_newstate()` start with `Limits::DEFAULT` and `MathMode::Deterministic` (portable IEEE 754 binary64 transcendentals, insertion-ordered `pairs()`, seeded `math.random`).
+- **Strict safety boundary:** all `unsafe` FFI code is isolated inside `crates/luagee_capi`; `crates/luagee` remains `#![forbid(unsafe_code)]` with zero external runtime dependencies.
+- **Zero external Rust dependencies:** depends only on `luagee` and Rust's `core`/`std` (building requires Rust 1.88+ and a C89-capable C compiler `cc` for the variadic shim `src/varargs.c`).
+- **Deterministic by default:** `lua_newstate()` and `luaL_newstate()` start with `Limits::DEFAULT` and `MathMode::Deterministic` (bit-exact IEEE 754 binary64 transcendentals, insertion-ordered `pairs()`, seeded `math.random`).
 - **Sandboxed:** no `io`, `os`, `ffi`, `jit`, `string.dump`, or bytecode loading; hard fuel, memory, string, and recursion bounds enforced on every call.
+- **Real-world verified:** tested across GCC and Clang, `.so` and `.a`, `-fno-exceptions` and `-fexceptions`, strict C89 headers, and 5 upstream C-host suites (**OpenRA**, **Aergo**, **Luanti**, **RecoilEngine**, and **mpv**) with bit-identical golden SHA-256 parity against LuaJIT `-joff` and PUC Lua 5.1.5.
 
 ---
 
@@ -17,13 +18,13 @@ Build both shared (`libluagee_capi.so`) and static (`libluagee_capi.a`) librarie
 cargo build --release -p luagee_capi
 ```
 
-Headers live in `crates/luagee_capi/include/`:
+Public headers live in `crates/luagee_capi/include/`:
 
 - `luaconf.h` — Lua 5.1 ABI types (`double`, `ptrdiff_t`, `LUA_IDSIZE 60`, `LUAL_BUFFERSIZE 8192`)
-- `lua.h` — Core Lua 5.1 C-API (`LUA_VERSION_NUM 501`, strict C89 compatible) + standard macros + exported `lua_pushfstring` / `lua_pushvfstring`
+- `lua.h` — Core Lua 5.1 C-API (`LUA_VERSION_NUM 501`, strict C89 compatible), standard macros, exported `lua_pushfstring` / `lua_pushvfstring`
 - `lauxlib.h` — Auxiliary library (`luaL_*`, `luaL_Buffer`, standard macros, exported `luaL_error`, strict C89 compatible)
 - `lualib.h` — Sandboxed standard library openers (`luaL_openlibs`, `luaopen_*`)
-- `luagee_capi.h` — `luagee`-specific sandbox limits (`struct_size`-versioned `luagee_Limits`), keys, fuel, and memory controls
+- `luagee_capi.h` — `luagee`-specific sandbox limits (`struct_size`-versioned `luagee_Limits`), SipHash/PRNG keys, fuel, and memory controls
 
 ### Dynamic linking (`libluagee_capi.so`)
 
@@ -80,10 +81,10 @@ Instead, `luagee_capi` uses **`extern "C-unwind"`** (RFC 2945) with private unwi
 1. **Inside a `lua_CFunction` invoked by Lua:** `lua_error` unwinds across the C callback frame back into `luagee_capi`'s trampoline `catch_unwind` — *before* returning to `luagee`. The trampoline converts `LuaRaise` into a normal `Err(LuaError::Runtime)` (or `LuaLimitRaise` into `Err(LuaError::Limit)`), so no Rust panic ever crosses `luagee`'s `UnwindScope` or retires the interpreter.
 2. **Inside `lua_cpcall`:** `catch_unwind` catches `LuaRaise` / `LuaLimitRaise` and returns `LUA_ERRRUN` or `LUA_ERRMEM` with the error object on top of the stack.
 3. **Outside any protected boundary (`protected_depth == 0`):** invokes the panic handler registered with `lua_atpanic` (if any), prints the error to `stderr`, and calls `abort()` cleanly — no Rust panic ever leaks across `extern "C"` into a C caller.
-4. **Silent hook:** a one-time panic hook wrapper suppresses Rust's default stderr panic message solely for `LuaRaise` and `LuaLimitRaise`, leaving all genuine Rust panics untouched.
-5. **Limit errors (`luagee::Error::Limit`):** `Limit::Memory` maps to `LUA_ERRMEM` (using a pre-interned `"not enough memory"` string so OOM reporting needs zero allocation); fuel and other limits map to `LUA_ERRRUN` with a descriptive message on the stack. Lua's own `pcall` cannot catch `Limit` errors.
+4. **Silent hook:** a one-time panic hook wrapper suppresses Rust's default stderr panic output solely for `LuaRaise` and `LuaLimitRaise`, leaving genuine Rust panics untouched.
+5. **Limit errors (`luagee::Error::Limit`):** `Limit::Memory` maps to `LUA_ERRMEM` (using a pre-interned `"not enough memory"` string so OOM reporting needs zero allocation); fuel and source-budget limits map to `LUA_ERRRUN` with a descriptive message on the stack. Lua's own `pcall` cannot catch `Limit` errors.
 
-Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked both dynamically and statically.
+Tested under both GCC and Clang with `-fno-exceptions` and `-fexceptions`, linked both dynamically and statically (`tools/capi_test.sh`).
 
 ---
 
@@ -92,7 +93,7 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 | Symbol | Purpose |
 |---|---|
 | `luagee_default_limits(out)` | Populates `luagee_Limits` (`struct_size = sizeof(luagee_Limits)`) with `Limits::DEFAULT` and `LUAGEE_MATH_DETERMINISTIC`. |
-| `luagee_newstate_with_limits(limits, keys)` | Creates a new `lua_State` with explicit `struct_size`-validated limits and SipHash / PRNG keys (`NULL` selects defaults). |
+| `luagee_newstate_with_limits(limits, keys)` | Creates a new `lua_State` with `struct_size`-validated limits and SipHash / PRNG keys (`NULL` selects defaults). |
 | `luagee_set_limits(L, limits)` | Validates `struct_size` and updates fuel, memory, depth, source, and `math_mode` limits on a live state. |
 | `luagee_get_limits(L, out)` | Validates `out->struct_size` and reads the current limits into `out`. |
 | `luagee_set_keys(L, keys)` | Updates `math.random` seed and re-keys SipHash in place across all live strings and tables. |
@@ -102,7 +103,7 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 
 ---
 
-## Covered Lua 5.1 C-API Surface
+## Covered Lua 5.1 C-API Surface (126 Exported Symbols)
 
 | Category | Exported Symbols / Header Macros |
 |---|---|
@@ -120,7 +121,7 @@ Tested with GCC/Clang under both `-fno-exceptions` and `-fexceptions`, linked bo
 
 - **`lua_newuserdata` alignment:** buffers are 16-byte aligned and uniquely allocated even for `sz == 0`, with their size accounted against `Limits::memory`.
 - **`lua_pushlightuserdata`:** pointer-value equality (`==`, `rawequal`, table/registry keys) is preserved via weak generation-checked interning without pinning collected pointers.
-- **Weak tables & finalizers:** weak tables (`__mode = "k"`, `"v"`, `"kv"`) are supported with deterministic ephemeron semantics for weak keys; userdata `__gc` finalizers run deterministically in reverse creation order on GC collection and `lua_close` under bounded fuel and memory limits.
+- **Weak tables & finalizers:** weak tables (`__mode = "k"`, `"v"`, `"kv"`) use deterministic ephemeron semantics for weak keys; userdata `__gc` finalizers run deterministically in reverse creation order on GC collection and `lua_close` under bounded fuel and memory limits.
 - **No bytecode loading:** `lua_load` / `luaL_loadbuffer` / `luaL_loadfile` accept Lua source text only (rejecting `\x1bLua` bytecode with `LUA_ERRSYNTAX`).
-- **No `io` / `os`:** `luaL_openlibs` opens only `luagee`'s sandboxed libraries (`base`, `coroutine`, `package`, `table`, `string`, `math`, `debug`, `bit`). `luaL_loadfile` is a host-only C helper and is not exposed to Lua scripts.
+- **No `io` / `os`:** `luaL_openlibs` opens only `luagee`'s sandboxed libraries (`base`, `coroutine`, `package`, `table`, `string`, `math`, `debug`, `bit`, `utf8`). `luaL_loadfile` is a host-only C helper and is not exposed to Lua scripts.
 - **Custom allocators:** `lua_newstate(f, ud)` / `lua_setallocf` store `(f, ud)` for `lua_getallocf`, while actual heap allocation and accounting remain under `luagee`'s deterministic memory cap.

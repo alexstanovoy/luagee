@@ -1,15 +1,15 @@
 # Deterministic External Test Suites & Golden SHA-256 Pins
 
-Every suite listed below enforces bit-identical output SHA-256 digests and exact fuel consumption
-under `MathMode::Deterministic` across hash seeds (`Keys::hash` / `luagee_set_keys`), garbage
-collection stress modes (`GcStress::Off` vs `GcStress::Incremental`, or explicit `lua_gc`
-collection passes in C-API harnesses), cross-thread `Send` migration (where applicable),
-cross-architecture WebAssembly (`wasm32-wasip1` under pinned `wasmtime`, where applicable), C11
-compilers and link modes (GCC + Clang against both `libluagee_capi.so` and `libluagee_capi.a` for
-C-API suites), and reference LuaJIT `-joff` / PUC Lua 5.1.5 (where applicable).
+All **17 pinned real-world suites** (15 extended suites via `tools/extended_suites.sh` plus 2 offline in-repo suites) and their **34 SHA-256 pins** (golden output/transcript digests and verified upstream archives) enforce bit-identical output and exact fuel consumption under `MathMode::Deterministic` across:
 
-The runners and harnesses enforce the pins listed here. The offline suites also run under
-`tools/wasm.sh corpus`.
+- hash seeds (`Keys::hash` / `luagee_set_keys`),
+- garbage collection stress modes (`GcStress::Off` vs `GcStress::Incremental`, or explicit `lua_gc` collection passes in C-API harnesses),
+- cross-thread `Send` migration (where applicable),
+- cross-architecture WebAssembly (`wasm32-wasip1` under pinned `wasmtime`, where applicable),
+- C11 compilers and link modes (GCC + Clang against both `libluagee_capi.so` and `libluagee_capi.a` for C-API suites), and
+- reference LuaJIT `-joff` / PUC Lua 5.1.5 (where applicable).
+
+The runners and harnesses enforce every pin listed below. The offline suites also run under `tools/wasm.sh corpus`.
 
 ## Pinned Suites
 

@@ -1,4 +1,6 @@
-# Benchmark baseline
+# Benchmark baseline (pre-optimization `67b289c` capture)
+
+> **Historical baseline:** This document records the pre-optimization full-platform baseline captured at `67b289c` (unchanged through `97b3008`), along with the 28 canonical workload output SHA-256 digests enforced across engines. For current post-optimization (`d490f9d`) measurements — including `1.33×` faster `matrix9`, `1.40×` faster 20-kernel `micro`, `58×` lower closure-churn peak RSS (`236.3 → 4.1 MiB`), per-tick latency percentiles, and the 11-engine comparison — see [benchmarks.md](benchmarks.md).
 
 The three runtime source trees (`luagee`, `luagee_mlua`, and
 `luagee_capi`) match `67b289c` (unchanged through `97b3008`) byte for byte.
@@ -81,32 +83,15 @@ The mlua callback consumed 3,000,008 fuel and peaked at
 3.30 MiB RSS. The table/userdata workload consumed
 4,500,017 fuel and peaked at 3.33 MiB RSS.
 
-## Bottlenecks to measure
+## Baseline observations (pre-`d490f9d`)
 
-- **Numeric and dispatch loops.** The bit mixer, matrix loop, and polymorphic
-  method kernel took 66.6×, 7.3×, and 20.5× the LuaJIT
-  JIT-on time. These workloads isolate different opportunities for optimizing
-  loops, numeric operations, closure calls, and metatable dispatch.
-- **Allocations and table churn.** Dellingr's closure kernel builds 15.5 million
-  short-lived closures. It was luagee's longest micro workload at 1.40 s
-  and peaked at 275.75 MiB RSS. Closure and allocator optimizations can be checked
-  against both metrics. Dellingr's queue has the suite's highest fuel count.
-  Its table-operation charges make Mfuel/s specific to the workload.
-- **Boundary overhead.** The facade took 5.7× the native callback
-  time and 6.9× the native table/userdata time. The protected C loop
-  took 16.9× the LuaJIT interpreter time. These workloads can reveal
-  ABI and facade costs that remain after compiling Lua loops.
-- **Library and host costs.** Pattern building ran at 2.20× the
-  LuaJIT JIT-on time. Factorio ran at 0.53× the LuaJIT
-  interpreter time and 0.73× its JIT-on time. Factorio includes
-  loading stages, building the prototype tables, and serializing results.
-  The LuaJIT driver writes the canonical payload through stdout. The native
-  driver hashes it inside the process. Valkey includes
-  Tcl evaluation, a mock server, and RESP transcript recording. Profile these
-  drivers when separating Lua execution from end-to-end cost.
-- **Small workloads.** FAF, Bevy, kividb, and the fastest reference kernels
-  include process startup and host setup in their reported times. Compare
-  their IQRs before interpreting small A/B changes.
+Many of the micro-kernel and GC bottlenecks observed in this `67b289c` baseline were addressed in the `991210e → d490f9d` optimization series (see [benchmarks.md](benchmarks.md) for current CPU 2 numbers):
+
+- **Allocations, closures, and table churn (largely resolved at `d490f9d`).** In this baseline, `dellingr/closure.lua` peaked at `275.75 MiB` RSS and `dellingr/queue.lua` took `293.2 ms` (`14.14 MiB`). Live-object GC pacing and sparse leading-nil array demotion at `d490f9d` cut `dellingr/closure.lua` RSS to `4.1 MiB` and sped up `dellingr/queue.lua` by `4.3×` (`3.3 MiB` RSS), while `dellingr/same_obj_read.lua` sped up `3.4×` to beat both PUC Lua 5.1.5 and LuaJIT `-joff`.
+- **Numeric and dispatch loops (partially resolved, headroom remaining).** `loop.lua`, `table.lua`, and `numeric_matrix.lua` now beat PUC Lua 5.1.5 at `d490f9d`, while `bit_mixer.lua` and `coroutine_pingpong.lua` remain key remaining targets for pure-interpreter tuning.
+- **Boundary overhead.** In this baseline, `luagee_mlua` took `5.7×` the native `rust_callback` time and `6.9×` the native `rust_objects` time, and the protected C loop took `16.9×` the LuaJIT interpreter time. Native `bench_host` improved `1.08×` / `1.24×` at `d490f9d`; facade and C-ABI crossing overhead remain measurable targets.
+- **Library and macro host costs.** In this baseline, Factorio ran at `0.53×` LuaJIT `-joff` and `0.73×` LuaJIT JIT-on because the native driver hashes the canonical payload in-process while the LuaJIT driver serializes through stdout; Valkey includes Tcl evaluation, a mock server, and RESP transcript recording.
+- **Small workloads.** FAF, Bevy, kividb, and the fastest reference kernels include process startup and host setup in their reported times; compare IQRs before interpreting small A/B shifts.
 
 ## Verified output digests
 

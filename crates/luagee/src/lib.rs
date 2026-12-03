@@ -1,58 +1,70 @@
-//! A sandboxed Lua 5.1 interpreter in safe Rust, for running scripts nobody vouches for under hard limits.
+//! A strictly safe, auditable, fast, deterministic, fuel-metered, sandboxed Lua 5.1 + LuaJIT 2.1
+//! interpreter in zero-dependency Rust (`#![forbid(unsafe_code)]`).
 //!
-//! The language is Lua 5.1 with the extensions LuaJIT 2.1 adds to it (`goto`, the `bit` library, LuaJIT's number
-//! syntax), keeping 5.1's function environments (`setfenv`, `getfenv`, `module`). The host gives scripts whatever
-//! API they call, through host functions and userdata.
+//! The language targets Lua 5.1 with LuaJIT 2.1 extensions (`goto`, `bit`, `string.buffer`, LuaJIT
+//! number syntax and library behavior, plus Lua 5.3 `utf8` and `newproxy`), keeping 5.1 function
+//! environments (`setfenv`, `getfenv`, `module`). The host exposes capabilities explicitly through
+//! host functions, typed userdata, and a [`Loader`].
 //!
 //! # The sandbox
 //!
-//! A script is untrusted input, as a network peer is. Whatever it does, the host keeps running:
-//! - only safe Rust in this crate, and no dependencies: what runs a script is this crate and the standard library;
-//! - every call runs on fuel counted in VM instructions, and every library function pays fuel for the work it does
-//!   (bytes copied, pattern steps, values moved, comparisons, allocations, the collector's walks), so no input makes
-//!   it work for free; an interpreter's memory is capped by its own count, not the allocator's;
-//! - running out of fuel or memory, or loading too much source, ends the call with [`Error::Limit`]: no `pcall`
-//!   catches it, so no script retries its way past a bound. The other bounds of [`Limits`] raise Lua's own errors,
-//!   which a script may catch (every retry pays fuel): "stack overflow", "string length overflow", "pattern too
-//!   complex", "chunk has too many syntax levels";
-//! - Lua calls are frames on the interpreter's heap; Rust recursion (the parser, the compiler, a native function
-//!   calling Lua, the pattern matcher) is bounded: at the default limits no script makes it use 1 MiB of native stack,
-//!   so it runs on wasm's default stacks, on one thread;
-//! - table keys hash with a seeded SipHash a script never sees, so no script can make its keys collide;
-//! - no IO, no OS, no FFI, no JIT, no bytecode: `load`, `loadstring`, `loadfile` and `dofile` take source text only;
-//!   there is no `string.dump`, `io`, `os`, `ffi` or `jit`, and `debug` has only `traceback` and a `getinfo` that tells
-//!   a function's source and lines;
-//! - `require`, `loadfile` and `dofile` name a module, never a path: [`ModuleName`] admits only names that stay inside
-//!   the script folder, and the host reads it;
-//! - an error inside a script ends that call with an [`Error`]; it never panics the host, and the interpreter runs
-//!   the next call.
+//! Scripts are treated as hostile input. Whatever a script does, the host keeps running:
+//! - `#![forbid(unsafe_code)]` with zero external runtime dependencies: only this crate and Rust's
+//!   standard library execute script code;
+//! - every VM instruction, stdlib operation, allocation, compile token, and incremental GC step is
+//!   pre-charged in fuel before the work runs; memory is capped by the interpreter's own
+//!   platform-independent byte count, never the OS allocator;
+//! - crossing fuel ([`Limit::FuelPerCall`], [`Limit::FuelPerTick`]), memory ([`Limit::Memory`]), or
+//!   source budgets ([`Limit::ModuleSize`], [`Limit::ScriptsSize`], [`Limit::ModuleCount`]) ends
+//!   the call immediately with an uncatchable [`Error::Limit`]: `pcall` and `xpcall` cannot catch
+//!   it. The other bounds of [`Limits`] raise catchable Lua errors (every retry still pays fuel):
+//!   `"stack overflow"` (`call_depth`), `"C stack overflow"` (200 nested native callbacks/resumes),
+//!   `"string length overflow"` (`string_length`), `"pattern too complex"` (`pattern_depth`), and
+//!   `"chunk has too many syntax levels"` (`syntax_depth`);
+//! - Lua call frames live on the interpreter's heap and all Rust recursion (parser, compiler,
+//!   pattern matcher, native reentry) is bounded so default limits stay within a 1 MiB native stack
+//!   and a 448 KiB WASI stack;
+//! - table keys and interned strings hash with host-keyed SipHash-1-3 so untrusted scripts cannot
+//!   trigger hash collisions;
+//! - no `io`, `os`, `ffi`, `jit`, `string.dump`, or bytecode loading: `load`, `loadstring`,
+//!   `loadfile`, and `dofile` accept source text only, and `debug` exposes only `traceback` and
+//!   `getinfo` (source and lines);
+//! - `require`, `loadfile`, and `dofile` accept validated [`ModuleName`] identifiers resolved
+//!   exclusively through the host's [`Loader`] (or confined `FolderLoader` with default feature
+//!   `fs`), never raw filesystem paths;
+//! - script errors end the call with [`Error`], never panic the host, and leave the interpreter
+//!   usable for the next call.
 //!
 //! # The dialect
 //!
-//! LuaJIT 2.1's, checked against LuaJIT on a conformance corpus (`tests/conformance`) and by random
-//! programs (`tools/lua_diff`): its numbers (literals and `tonumber` with `0x` floats, `0b`, `inf`, `nan`; `%.14g`
-//! printing), its library extensions (`goto`, `bit`, `string.buffer`, `string.rep`'s separator, 64-bit `%d`/`%x`,
-//! `table.getn`, `foreach`, `maxn`, `table.new`, `table.clear`, `table.nkeys`, `table.isempty`, `table.isarray`,
-//! `table.clone`, `package.loaders`, and `coroutine.isyieldable`), plus the `utf8` library. Coroutines can yield
-//! through Lua metamethods, protected calls, `table.sort` comparators, and `string.gsub` replacements. Host callbacks,
-//! finalizers, and the other boundaries listed in `docs/differences.md` require synchronous completion.
-//! Userdata `__gc` finalizers run in reverse creation order under fuel and memory bounds. Weak tables (`__mode`) use
-//! deterministic ephemeron semantics for weak keys.
+//! Lua 5.1 with LuaJIT 2.1 extensions, verified against LuaJIT 2.1, PUC-Rio Lua 5.1, LuaJIT's
+//! test-cleanup suite, Lua 5.1-compatible Luau tests, differential fuzzing, and 17 real-world
+//! upstream Lua projects: `0x` hex floats, `0b` binary literals, `inf`/`nan`, `%.14g` formatting,
+//! `goto`, `bit`, `string.buffer` (`lj_serialize` wire format without FFI raw pointers), `utf8`,
+//! `newproxy`, `string.rep` separator, 64-bit `%d`/`%x`, `table.getn`/`foreach`/`foreachi`/`maxn`/
+//! `move`/`new`/`clear`/`nkeys`/`isempty`/`isarray`/`clone`, `package.loaders`, and
+//! `coroutine.isyieldable`. Coroutines can yield across Lua metamethods, `pcall`/`xpcall`,
+//! `tostring`, `table.foreach`/`foreachi`/`move`/`sort`, and `string.gsub`; host callbacks,
+//! finalizers, and other non-resumable boundaries documented in `docs/differences.md` require
+//! synchronous completion. Weak tables (`__mode`) use deterministic Lua 5.2+ ephemeron semantics
+//! for weak keys, and userdata `__gc` finalizers run in reverse creation order under fuel and
+//! memory bounds.
 //!
 //! # Determinism
 //!
-//! A call's results, errors, fuel spent and memory counted depend on the source, host calls, [`Limits`],
-//! [`Keys::random`] seed and crate version. Table iteration follows insertion history, [`Keys::hash`] seeds
-//! lookups, and addresses, clocks and threads are outside the script. Transcendental math is reproducible
-//! bit-for-bit across IEEE 754 binary64 targets under the default [`MathMode::Deterministic`];
-//! [`MathMode::Native`] opts into platform libm. The contract, including host-visible NaN payloads, is in
-//! `docs/guarantees.md` in the repository.
+//! A call's results, output, errors, tracebacks, `%p`/`tostring` identities, insertion-ordered
+//! `pairs()`, fuel spent, and memory counted depend strictly on source text, host calls,
+//! [`Limits`], [`Keys::random`], and crate version — never on [`Keys::hash`], host addresses,
+//! clocks, threads, or allocator behavior. Transcendental math is bit-exact across IEEE 754
+//! binary64 platforms (including `wasm32`) under the default [`MathMode::Deterministic`];
+//! [`MathMode::Native`] opts into platform libm. See `docs/guarantees.md` for the full contract.
 //!
-//! # Use
+//! # Embedding
 //!
-//! [`Lua::new`] makes an interpreter with the bounded standard library open; [`Lua::load`] compiles source,
-//! [`Lua::call`] runs a function under the call's and the tick's fuel. `print` writes where [`Lua::set_print`] says,
-//! and `require`/`dofile` read through the host's [`Loader`] ([`Lua::set_loader`]).
+//! [`Lua::new`] creates an interpreter with the sandboxed standard library open (`Lua` is `Send`);
+//! [`Lua::load`] compiles source, [`Lua::call`] and [`Lua::exec`] run code under call and tick fuel
+//! budgets. Route `print` with [`Lua::set_print`] and modules with [`Lua::set_loader`]. For an
+//! `mlua`-compatible API see `luagee_mlua`; for C hosts see `luagee_capi`.
 
 #![forbid(unsafe_code)]
 

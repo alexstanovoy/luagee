@@ -7,12 +7,14 @@ deliberately differs. For the safety and determinism guarantees see [guarantees.
 
 Lua 5.1 with the extensions LuaJIT 2.1 adds to it, as a long-lived LuaJIT 2.1 build accepts them:
 
-- `goto` and labels (LuaJIT's scoping rules), the `bit` library, `0x` hexadecimal floats, `0b` binary literals,
-  `\x`, `\z` and `\u{...}` escapes;
+- `goto` and labels (LuaJIT's scoping rules), the `bit` library, `string.buffer` (`require("string.buffer")`, exact
+  LuaJIT 2.1 `lj_serialize` wire format without FFI raw-pointer methods), Lua 5.3 `utf8`, `newproxy`, `0x` hexadecimal
+  floats, `0b` binary literals, `\x`, `\z`, and `\u{...}` escapes;
 - 5.1's function environments: `setfenv`, `getfenv`, `module` with `package.seeall`;
 - LuaJIT's library behaviour where it differs from PUC Lua 5.1: `tostring` and `%g` print `nan` for every NaN, `%d`
   and `%x` format 64-bit integers, `string.rep` takes a separator, `tonumber` reads `inf`/`nan`/`0b...`,
-  `table.getn`, `foreach`, `foreachi`, `maxn`, `table.move`, `table.new` and `table.clear` (from `require`), `coroutine.isyieldable`,
+  `table.getn`, `foreach`, `foreachi`, `maxn`, `table.move`, `table.new`, `table.clear`, `table.nkeys`, `table.isempty`,
+  `table.isarray`, and `table.clone` (from `require`), `coroutine.isyieldable`,
   and a coroutine may yield through all VM metamethods, `pcall`, `xpcall`, `tostring`, `table.foreach`, `table.foreachi`,
   `table.move`, `table.sort`, and `string.gsub`;
 - LuaJIT's wording of error messages, including the names of the variables involved (`attempt to call global 'f'
@@ -29,11 +31,13 @@ The conformance corpus (`crates/luagee/tests/conformance`) holds scripts with th
 luagee prints the same, byte for byte. `tools/lua_diff/lua_diff.py` re-records them from a LuaJIT build and compares
 the two on random programs.
 
-Three other implementations' test suites run as well (`crates/luagee/tests/suites`, each with its provenance and
-license): PUC-Rio's Lua 5.1 tests, LuaJIT's test-cleanup tree and the Luau conformance scripts that are Lua 5.1.
-`skips.txt` there lists what does not run as written, each with its reason: what the sandbox leaves out (`io`, `os`,
-most of `debug`, `string.dump`, `newproxy`), the places where LuaJIT, whose behaviour luagee follows,
-differs from PUC Lua or Luau, and the differences above.
+Four upstream test suites run offline in `crates/luagee/tests/suites` (each with its provenance and license):
+PUC-Rio's Lua 5.1 tests, LuaJIT's `test-cleanup` tree, the Lua 5.1-compatible Luau conformance scripts, and Valkey's
+`scripting.tcl` (178 cases / 579 runs), alongside `bevy_mod_scripting` under `crates/luagee_mlua/tests/suites` and 15
+extended real-world upstream suites in [determinism_pins.md](determinism_pins.md). `skips.txt` lists what does not run
+as written, each with its reason: what the sandbox leaves out (`io`, `os`, most of `debug`, `string.dump`, bytecode
+loading), the places where LuaJIT (whose behaviour `luagee` follows) differs from PUC Lua or Luau, and the differences
+below.
 
 ## Known differences from LuaJIT
 

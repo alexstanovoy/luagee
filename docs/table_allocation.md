@@ -17,7 +17,7 @@ before reservation; an allocator over-grant is also accounted before return.
 
 A capped reservation may not retain geometric amortisation. Its possible
 relocation is therefore charged before reserving: `1 + old_slots * slot_size /
-(VALUE_BYTES * VALUES_PER_FUEL)`, where the slot size is the arena's counted object size (`TABLE_SIZE` for tables). Ordinary geometric reservations retain their
+(SLOT_BYTES * VALUES_PER_FUEL)`, where the slot size is the arena's counted object size (`TABLE_SIZE` for tables). Ordinary geometric reservations retain their
 existing prices. Construction of the initial VM tables is trusted setup, outside
 script fuel; subsequent setup already runs with its own setup budget.
 

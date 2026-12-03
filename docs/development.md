@@ -1,48 +1,59 @@
-# Developing luagee
+# Developing, Verifying, and Testing `luagee`
 
-How to check, fuzz, benchmark and wasm-test the crate, and what each script does.
-For what the crate promises see [guarantees.md](guarantees.md).
+How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For the security and determinism contract, see [guarantees.md](guarantees.md).
 
-`tools/precheck.sh` is the quick loop (clippy, tests); `tools/gate.sh` is the merge gate (adds the wasm32 build and
-its audit, a fuzz smoke, the corpora under wasm, `cargo deny`, fmt). `fuzz/fuzz.sh` builds and runs the
-coverage-guided fuzz targets on stable Rust; `tools/bench/bench.py` times luagee against reference interpreters.
+## Fast Loop & Full Merge Gate
 
-`tools/wasm.sh corpus` runs the conformance, hostile and fuzz corpora and the borrowed suites (PUC-Rio Lua 5.1,
-LuaJIT-test-cleanup, Luau conformance, and Valkey `scripting.tcl`) under wasmtime for `wasm32-wasip1`, on one thread
-and less stack than wasm's defaults (`examples/corpus.rs`, which checks what `tests/corpus.rs` checks, for any folder
-of scripts of a kind, and runs `tests/suites.rs` without its threads). `tools/wasm.sh size` reports the size of a
-minimal embedding (`examples/embed.rs`), `tools/wasm.sh bench` the speed under wasmtime against native. Its tools
-(wasmtime, binaryen's `wasm-opt`) are pinned by version and sha256 and downloaded into `temp/`; the Rust targets come
-from rustup.
+- **`tools/precheck.sh`** — fast inner loop (`clippy`, workspace tests).
+- **`tools/gate.sh`** — full 12-step merge gate (stops at the first failure; nothing skips silently):
+  1. `ignored-audit` (`tools/ignored_audit.sh`): verifies every `#[ignore]`d test is wired to a runner.
+  2. `bench-tooling`: runs the 20 Python unit tests for `tools/bench/bench.py`.
+  3. `wasm-audit` (`tools/wasm_audit.sh`): proves `luagee` uses no host clock, environment, threads, OS randomness, or filesystem calls outside feature `fs`.
+  4. `fuzz-check` (`fuzz/fuzz.sh check`): compiles all **7 libFuzzer targets** (`determinism`, `differential`, `host_api`, `parse`, `run_bytes`, `run_structured`, `stdlib`).
+  5. `clippy`: `cargo clippy --workspace --all-targets --all-features -- -D warnings` (with `clippy::float_arithmetic = "deny"` outside `number`).
+  6. `test`: `cargo test --workspace --profile test-release --all-features` (**558 Rust tests**, 0 ignored — unit tests, 93 LuaJIT-matched conformance scripts, 166 hostile sandbox scripts, PUC-Rio Lua 5.1, LuaJIT-test-cleanup, Luau conformance, Valkey `scripting.tcl` [178 cases / 579 runs], `bevy_mod_scripting` [50 upstream scripts + multi-script `Send` ECS], `faf_patterns`, `GcStress::Incremental`/`Full`, and 1 MiB native stack checks).
+  7. `wasm`: warning-free release build of `luagee` and `luagee_mlua` for `wasm32-unknown-unknown --no-default-features`.
+  8. `capi-test` (`tools/capi_test.sh`): builds `libluagee_capi.so` and `libluagee_capi.a`, verifies **126 exported C symbols**, compiles all headers under strict C89 (`-std=c89 -pedantic -Wall -Wextra -Werror`), and runs `c_smoke.c` dynamically and statically under both `-fno-exceptions` and `-fexceptions`. Re-run with `env CC=clang tools/capi_test.sh` to verify under Clang.
+  9. `fuzz-smoke` (`fuzz/fuzz.sh smoke`): runs all 7 fuzz targets concurrently (`GATE_FUZZ_SECONDS`, default 20 s), including differential fuzzing against reference LuaJIT 2.1 `-joff` built from pinned source via `tools/ref/build.sh`.
+  10. `wasm-corpus` (`tools/wasm.sh corpus`): runs the conformance, hostile, borrowed suites, `bevy_suite`, pinned deterministic math bits, and all **17,406 WASI fuzz corpus scripts** under pinned `wasmtime` (`wasm32-wasip1`, single-threaded, 448 KiB engine stack / 512 KiB linear stack).
+  11. `deny`: `cargo deny check`.
+  12. `fmt`: `cargo fmt --check`.
 
-`tools/extended_suites.sh` runs 15 suites that fetch external corpora into gitignored `temp/suites/` and verify
-their pinned SHA-256. See [determinism_pins.md](determinism_pins.md) for the enforced pins. `tools/extended_suites.sh
-factorio` invokes `tools/suites/fetch_factorio.sh` (pinned `wube/factorio-data` + MIT `serpent.lua`), runs the full
-131K+ LOC Factorio data-stage through `examples/factorio_suite.rs` under `MathMode::Deterministic`, and verifies four
-hard invariants: hash-key independence (two `Keys::hash` seeds produce bit-identical `pairs()` SHA-256 and fuel),
-cross-platform determinism (native `x86-64` vs `wasm32-wasip1` under wasmtime), GC determinism (`GcStress::Off` vs
-`GcStress::Incremental`), and sorted `data.raw` SHA-256 + prototype count equivalence against reference LuaJIT (`-joff`,
-via `tools/suites/factorio_ref.lua`). `faf` and `kividb` run the SupCom FAF core modules and `kividb` Lua scripting &
-parallel `Send` suites under the same native/WASM/GC/seed invariants. `tools/extended_suites.sh capi` (also runnable
-individually as `openra`, `aergo`, `luanti`, `recoil`, and `mpv`)
-compiles C11 engine host harnesses (`tools/suites/*_capi_harness.c`) with both GCC and Clang against both
-`libluagee_capi.so` and `libluagee_capi.a`, fetches pinned SHA-256-verified upstream corpora into `temp/suites/` (never
-committing GPL/LGPL/upstream files), and verifies pinned golden SHA-256 transcripts, exact fuel counts,
-`luagee_set_keys` hash-key independence, applicable `lua_gc`/`lua_close` userdata `__gc` finalizer counts, and drop-in equivalence
-against reference `libluajit.a` (`-joff`) and `liblua.a` (PUC Lua 5.1.5) where applicable.
-`libdeflate`, `fennel`, `mlcache`, `jumper`, `teal`, `inspect`, and `awesome` compare staged Lua workloads under
-both hash seeds and GC modes on native and WASI, then check the reference interpreters. Run `all` for all 15 suites.
+## WebAssembly Tooling (`tools/wasm.sh`)
 
-`tools/mutants.sh` runs mutation testing with `cargo-mutants`, configured by `.cargo/mutants.toml` (which uses the
-`test-release` profile, runs workspace-wide `--lib --tests` across `luagee` and `luagee_capi` while skipping `--doc`
-and the 5 slow multi-pass `corpus.rs` tests, excludes non-library code, test-only `work.rs`, and internal `fmt::Debug`
-placeholders, and writes artifacts under gitignored `temp/mutants/`). If `cargo-mutants` is not in `PATH`, the script
-fetches a pinned, sha256-verified Linux `x86_64` release into `temp/tools/cargo-mutants/`. Modes: `tools/mutants.sh
-check` validates `.cargo/mutants.toml` and counts mutants without running tests; `tools/mutants.sh diff [BASE]` mutates
-only lines changed since `BASE` (default `HEAD`); `tools/mutants.sh critical` targets the security- and
-correctness-critical modules (`limits.rs`, `host.rs`, `vm/gc.rs`, `heap.rs`, `number/det/`); `tools/mutants.sh all`
-runs across the whole workspace (pass `-p luagee` or `-p luagee_capi` to narrow to one crate). Extra `cargo-mutants`
-flags (such as `--jobs`, `--file`, `--re`, `--test-workspace=false`) pass through; `MUTANTS_JOBS` overrides the default
-worker count (capped at 4), and when `CARGO_TARGET_DIR` is set per-worker scratch build trees are isolated under a
-per-run directory in `$CARGO_TARGET_DIR/mutants-scratch` (cleaned on exit, so parallel workers never race on a shared
-`target/`). Mutation testing is intentionally not part of `tools/gate.sh` so the merge gate stays fast.
+- `tools/wasm.sh corpus` — full WASI corpus, borrowed suites, `bevy_suite`, deterministic math bits, and fuzz corpus verification under pinned `wasmtime`.
+- `tools/wasm.sh deterministic` — runs `lua_deterministic_math_mode_produces_exact_pinned_bits` under `wasmtime` to verify bit-exact IEEE 754 binary64 transcendentals on `wasm32-wasip1`.
+- `tools/wasm.sh size` — measures minimal embedding (`examples/embed.rs`) binary sizes across `opt-level` `3`/`s`/`z` with `wasm-opt -Oz` and `gzip -9`.
+- `tools/wasm.sh bench` — interleaved native vs `wasmtime` benchmark comparison on `tools/bench`.
+
+External tools (`wasmtime`, Binaryen `wasm-opt`) are pinned by version and SHA-256 and downloaded into gitignored `temp/wasm-tools/`; missing Rust targets are installed via `rustup`.
+
+## Extended Real-World Upstream Suites (`tools/extended_suites.sh`)
+
+`tools/extended_suites.sh all` runs **15 external suites** fetched from SHA-256-verified upstream archives into gitignored `temp/suites/` (keeping non-MIT/GPL/AGPL/proprietary upstream bytes out of git and Cargo crates) and enforces the pinned golden SHA-256 digests, exact fuel, and retained-memory counts recorded in [determinism_pins.md](determinism_pins.md):
+
+- **Rust & `luagee_mlua` suites:**
+  - `factorio` — 131K+ LOC `wube/factorio-data` + `serpent.lua` (`examples/factorio_suite.rs`): verifies hash-key independence (Seed A vs B), `x86-64` vs `wasm32-wasip1`, `GcStress::Off` vs `Incremental`, and sorted `data.raw` SHA-256 + prototype-count parity with LuaJIT `-joff`.
+  - `faf` — SupCom Forged Alliance Forever core modules (`FAForever/fa`, `examples/faf_suite.rs`): same 4 invariants plus raw-iteration and ephemeron pins.
+  - `kividb` — `kividbio/kividb` Lua scripting and parallel-scripts suites (`luagee_mlua/examples/kividb_suite.rs`): verifies single-thread vs multi-thread `Send` migration, Seed A/B, GC stress, and `wasm32-wasip1`.
+- **C-API suites (`tools/extended_suites.sh capi`, or individually `openra`, `aergo`, `luanti`, `recoil`, `mpv`):**
+  - Compiles C11 host harnesses (`tools/suites/*_capi_harness.c`) with `-std=c11 -O2 -Wall -Wextra -Werror` under **both GCC and Clang** against **both `libluagee_capi.so` and `libluagee_capi.a`**, verifies pinned golden SHA-256 transcripts, exact fuel, `luagee_set_keys` hash-key independence, `lua_gc`/`lua_close` userdata `__gc` finalizer counts (`udata_gc`), and drop-in parity against reference `libluajit.a` (`-joff`) and `liblua.a` (PUC Lua 5.1.5).
+- **Wave-2 Lua suites (`libdeflate`, `fennel`, `mlcache`, `jumper`, `teal`, `inspect`, `awesome`):**
+  - Runs all 8 combinations of native `x86-64` / `wasm32-wasip1`, Seed A / Seed B, and default / incremental GC stress, verifies exact fuel and retained VM bytes against `tools/suites/wave2/pins.json`, and checks parity against reference LuaJIT `-joff` (and PUC Lua 5.1.5 where applicable).
+
+## Mutation Testing (`tools/mutants.sh`)
+
+`tools/mutants.sh` wraps `cargo-mutants` using `.cargo/mutants.toml` (`test-release` profile, workspace `--lib --tests` across `luagee` and `luagee_capi`, skipping `--doc` and the 5 slow multi-pass `corpus.rs` tests, excluding non-library code, test-only `work.rs`, and internal `fmt::Debug` placeholders). If `cargo-mutants` is not in `PATH`, the script fetches a pinned, SHA-256-verified Linux `x86_64` binary into `temp/tools/cargo-mutants/`.
+
+- `tools/mutants.sh check` — validates `.cargo/mutants.toml` and counts mutants without running tests (**11,599 mutants** at `d490f9d`).
+- `tools/mutants.sh diff [BASE]` — mutates only lines changed since `BASE` (default `HEAD`).
+- `tools/mutants.sh critical` — targets security- and correctness-critical modules (`limits.rs`, `host.rs`, `vm/gc.rs`, `heap.rs`, `number/det/`).
+- `tools/mutants.sh all` — full workspace mutation run (narrow with `-p luagee` or `-p luagee_capi`; `MUTANTS_JOBS` overrides worker count, capped at 4). When `CARGO_TARGET_DIR` is set, per-worker scratch trees are isolated under `$CARGO_TARGET_DIR/mutants-scratch` and cleaned on exit.
+
+Mutation testing is kept outside `tools/gate.sh` so the merge gate stays fast.
+
+## Fuzzing & Benchmarks
+
+- **`fuzz/fuzz.sh`** — builds and runs the 7 coverage-guided libFuzzer targets on stable Rust.
+- **`tools/bench/bench.py`** — times `luagee`, `luagee_mlua`, `luagee_capi`, PUC Lua 5.1.5, and LuaJIT 2.1 (`-joff` and JIT-on) across 20 micro kernels, 3 host-boundary benchmarks, and real-world macro suites (see [tools/bench/README.md](../tools/bench/README.md) and [benchmarks.md](benchmarks.md)).
+- **`examples/bench_latency.rs`** — measures per-tick responsiveness percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs) across the 8 workloads in `tools/bench/latency/*.lua`.
