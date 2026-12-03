@@ -12,15 +12,15 @@
 
 ## Cross-Engine Determinism Comparison (9-Test Suite)
 
-To verify determinism objectively across the Lua ecosystem, 17 configurations across 13 engines were tested under 5 fresh ASLR-enabled OS processes per check (plus explicit hash seeds `17` vs `104729` where supported), combined with a source-code audit for cross-platform `libm` vs portable bit-exact math and PRNG implementations:
+To verify determinism objectively across the Lua ecosystem, 22 configurations across 16 engines were tested under 5 fresh ASLR-enabled OS processes per check (plus explicit hash seeds `17` vs `104729` where supported), combined with a source-code audit for cross-platform `libm` vs portable bit-exact math and PRNG implementations:
 
 1. **`Pairs`**: insert 64 string + 64 mixed keys, delete half, reinsert 16, iterate with `pairs()` across 5 fresh OS processes (and across distinct hash seeds where configurable) — PASS if order is identical in every run.
 2. **`Pointers`**: `tostring({})`, `tostring(function() end)`, `tostring(coroutine)` across 5 ASLR processes — PASS if zero heap addresses leak.
-3. **`Math`**: 20 transcendental/power points (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`, `^`, `sqrt`) as IEEE-754 binary64 bits — PASS only if repeatable **and** backed by portable cross-platform math rather than host `libm`.
+3. **`Math`**: 20 transcendental/power points (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`, `^`, `sqrt`) — PASS only if repeatable **and** backed by portable cross-platform math rather than host `libm` (`moo` evaluates in Q48.16 fixed-point, saturating `e^100.5` at `2^47`; all other passing engines evaluate in IEEE-754 binary64).
 4. **`PRNG`**: `math.randomseed(42)` + 20 draws across 5 processes **and** portable algorithm with deterministic default boot seed (not host libc `rand()` or wall-clock boot seed).
 5. **`Ambient`**: default sandbox omits ambient nondeterministic OS sources (`os.time`, `os.clock`, `os.date`, `io`, `os.execute`).
 6. **`Fuel`**: fixed loop stops deterministically via an instruction/fuel budget (not wall-clock time or variable safepoints) across 5/5 processes.
-7. **`Memory`**: allocation loop under a 4 MiB cap stops cleanly via tracked heap limit at the **exact same completed allocation count** across 5/5 processes (OS process `VmHWM` naturally varies by a few pages under Linux ASLR across all 17 configurations; exact VM stop counts are shown in parentheses).
+7. **`Memory`**: allocation loop under a 4 MiB cap stops cleanly via tracked heap limit at the **exact same completed allocation count** across 5/5 processes (OS process `VmHWM` naturally varies by a few pages under Linux ASLR across all 22 configurations; exact VM stop counts are shown in parentheses).
 8. **`Keyed + ordered`**: table hashing defends against hash-flooding (host-keyed or randomized hashing) while keeping `pairs()` iteration order completely independent of the hash key.
 9. **`GC`**: allocation + weak-table / `__gc` finalizer transcript repeats identically across 5/5 processes (`N/A` where the runtime lacks Lua weak tables or `__gc`).
 
@@ -29,6 +29,8 @@ To verify determinism objectively across the Lua ecosystem, 17 configurations ac
 | **`luagee`** (`d490f9d`) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** (`16,384`) | **PASS** | **PASS** | **9/9** |
 | `moonseed` (`0.2.0`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS (`32,662`) | FAIL | PASS | 8/9 |
 | `slew` (`0.2.0`) | PASS | PASS | FAIL | PASS | PASS | PASS | PASS (`49,716`) | PASS | PASS | 8/9 |
+| `rustia` (`04e148c`, `deterministic`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS (`25,881`) | FAIL | N/A | 7/9 |
+| `moo` / `moo_sandbox` (`1.4.0`) | PASS | PASS | PASS *(Q48.16)* | PASS | PASS | FAIL *(safepoints)* | PASS (`32,768`) | FAIL | N/A | 6/9 |
 | `dellingr` (`0.8.0`) | PASS | PASS | PASS | PASS | PASS | PASS | FAIL *(no cap)* | FAIL | N/A | 6/9 |
 | `lunita` (`0.1.3`) | PASS | FAIL | FAIL | PASS | PASS | PASS | PASS (`12,691`) | PASS | N/A | 6/9 |
 | `rilua` (`0.1.30`) | PASS | PASS | FAIL | PASS | FAIL | PASS | PASS (`48,232`) | FAIL | PASS | 6/9 |
@@ -37,13 +39,15 @@ To verify determinism objectively across the Lua ecosystem, 17 configurations ac
 | `luajit_interp` (`-joff`) | FAIL | FAIL | FAIL | PASS | FAIL | PASS | PASS (`41,279`) | FAIL | PASS | 4/9 |
 | `luajit_jit` | FAIL | FAIL | FAIL | PASS | FAIL | FAIL | PASS (`41,251`) | FAIL | PASS | 3/9 |
 | `c_lua51` (`5.1.5`) | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | PASS (`32,768`) | FAIL | PASS | 3/9 |
+| `zenroom_capped` (`5.38.1`) | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | PASS (`32,768`) | FAIL | PASS | 3/9 |
 | `remedy_lua` (`0.4.1`) | FAIL | PASS | FAIL | FAIL | FAIL | PASS | PASS (`19,088`) | FAIL | N/A | 3/9 |
 | `omnilua_51` (`0.7.6`) | FAIL | FAIL | FAIL | PASS | FAIL | FAIL | FAIL *(no cap)* | FAIL | PASS | 2/9 |
 | `luars` (`0.26.3`) | PASS | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL *(no cap)* | FAIL | PASS | 2/9 |
 | `piccolo` (`0.3.3`) | FAIL | FAIL | FAIL | FAIL | PASS | PASS | FAIL *(no cap)* | FAIL | N/A | 2/9 |
 | `luau` / `luau_sandbox` (`0.748`) | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | PASS (`32,768`) | FAIL | N/A | 1/9 |
+| `zenroom` (`5.38.1`, default) | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL *(no cap)* | FAIL | PASS | 1/9 |
 
-Only `luagee`, `dellingr`, and `moonseed` ship portable cross-platform transcendental math instead of host `libm`; among those three, only `luagee` combines keyed hash-flood resistance with insertion-ordered `pairs()`, tracked memory limits, and Lua weak tables / `__gc`.
+Only `luagee`, `dellingr`, `moonseed`, `rustia` (via `libm`), and `moo` (Q48.16 fixed-point) ship portable cross-platform math instead of host `libm`; among all 16 runtimes, only `luagee` combines portable IEEE-754 math, keyed hash-flood resistance decoupled from insertion-ordered `pairs()`, tracked memory limits, instruction-counted fuel, and Lua weak tables / `__gc`. `Zenroom` builds PUC-Rio Lua 5.4 with `LUA_32BITS=1`, host `libm`, pointer-formatted `tostring`, address-hashed object keys in `pairs()`, and default `os`/`io` globals in Lua mode (even with `rngseed` set, `pairs()` and `tostring` still vary across ASLR processes).
 
 ## Pinned Real-World Suites (34 Golden SHA-256 Pins)
 
