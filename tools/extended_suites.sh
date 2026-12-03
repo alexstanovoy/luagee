@@ -267,7 +267,7 @@ run_luanti() {
         sha256 "" fuel \
         eb99fe9afa272233c322096cf7a7aeea4c757b8954227bed873bb6ed65c0cda9 \
         "" \
-        45577814 \
+        45577816 \
         25
 }
 
