@@ -34,7 +34,7 @@ Sorted by `matrix9` geometric-mean speed. All measurements come from one unified
 | **`luars`** (`sandbox` / default) | `0.26.3` (Rust) | Lua 5.5 | **x1.25 faster** | x1.27 faster | 5/9 · 2/9 | 10/11 · 3/11 | 208 `unsafe` · 3+6 deps |
 | **`Luau`** (`sandbox` / default) | `0.748` (C++) | Luau | **x1.12** / x1.06 faster | x1.19 / x1.12 faster | 1/9 | 10/11 | Native C++ |
 | **`PUC-Rio Lua 5.1.5`** | `5.1.5` (C) | Lua 5.1 | **x1.04 faster** | x1.03 faster | 3/9 | 8/11 | Native C |
-| **`luagee`** | **`0.1.5` (`d490f9d`, Rust)** | **Lua 5.1 + LuaJIT 2.1** | **x1.00 (baseline)** | **x1.00 (baseline)** | **9/9** | **11/11** | **`forbid`, 0 `unsafe` · 0 deps** |
+| **`luagee`** | **`1.0.0` (`d490f9d`, Rust)** | **Lua 5.1 + LuaJIT 2.1** | **x1.00 (baseline)** | **x1.00 (baseline)** | **9/9** | **11/11** | **`forbid`, 0 `unsafe` · 0 deps** |
 | **`remedy-lua`** | `0.4.1` (Rust) | Lua 5.4 superset | x1.03 slower | x1.04 faster | 3/9 | 10/11 | `deny`, 0 `unsafe` · 0 deps |
 | **`dellingr`** | `0.8.0` (Rust) | Lua 5.2/5.4 subset | x1.08 slower | x1.10 slower | 6/9 | 4/11 | 15 `unsafe` · 5+1 deps |
 | **`omnilua`** (`5.1` mode) | `0.7.6` (Rust) | Lua 5.1 | x1.44 slower | x1.38 slower | 2/9 | 3/11 | 0 VM / 5 API `unsafe` · 5+2 deps |
