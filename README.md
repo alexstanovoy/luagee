@@ -1,57 +1,57 @@
 # luagee
 
-**A strictly safe, auditable, fast, deterministic, fuel-metered, sandboxed Lua 5.1 + LuaJIT 2.1 interpreter in zero-dependency Rust.**
+Deterministic, safe, zero-dependency, resource-bounded, sandboxed, fast, small, and auditable Lua 5.1 + LuaJIT 2.1 pure bytecode interpreter.
 
-- `#![forbid(unsafe_code)]` core · **~30k LoC** (`30,199` lines) · **0** external runtime dependencies
-- Pure bytecode interpreter — no JIT, no AOT, no C toolchain required for Rust builds
-- Native (`Send`) + `wasm32-unknown-unknown` + `wasm32-wasip1`
-- Three first-class embedding interfaces: native Rust ([`luagee`](docs/embedding.md)), `mlua`-compatible Rust ([`luagee_mlua`](crates/luagee_mlua/README.md)), and Lua 5.1 C API ([`luagee_capi`](crates/luagee_capi/README.md))
+Most Lua runtimes force a trade-off between execution speed and complete hostile-input containment. `luagee` delivers C-Lua-class pure-interpreter performance alongside an adversarial sandbox, bit-exact determinism, zero `unsafe`, and zero runtime dependencies.
 
----
-
-## Why `luagee`
-
-- **Hard, uncatchable resource bounds.** Every VM instruction, stdlib operation, allocation, compile token, and incremental GC step is pre-charged in fuel before the work runs. Memory is capped by the interpreter's own platform-independent byte accounting, not the OS allocator. Crossing fuel (`fuel_per_call`, `fuel_per_tick`), memory, or source budgets stops execution immediately with an uncatchable `Error::Limit` — `pcall` and `xpcall` cannot catch or retry past it. String length, Lua call depth, native recursion depth (200 levels), syntax depth, and pattern depth raise catchable Lua errors, and bounded Rust recursion stays inside a 1 MiB native stack and a 448 KiB WASI stack.
-- **Zero ambient authority & hash-flood resistance.** No `io`, `os`, `ffi`, `jit`, `string.dump`, or bytecode loading (`\x1bLua` chunks are rejected). `require`, `loadfile`, and `dofile` accept validated `ModuleName` identifiers routed strictly through the host's `Loader` (or confined `FolderLoader` under default feature `fs`). Table keys and interned strings use host-keyed SipHash-1-3 so untrusted inputs cannot force hash collisions.
-- **Bit-exact determinism by default.** Outputs, errors, tracebacks, `%p`/`tostring` identities, insertion-ordered `pairs()`, `math.random` (xoshiro256\*\*), fuel spent, and memory counted depend strictly on source text, host calls, `Limits`, `Keys::random`, and crate version — never on `Keys::hash`, host addresses, clocks, threads, or allocator behavior. `MathMode::Deterministic` is the default, giving bit-identical IEEE 754 binary64 transcendentals across native and WebAssembly (`MathMode::Native` is opt-in).
-- **Complete Lua 5.1 + LuaJIT 2.1 dialect.** Supports `goto`, `bit`, `string.buffer` (`lj_serialize` wire format), Lua 5.3 `utf8`, `table.new`/`clear`/`move`/`nkeys`/`isempty`/`isarray`/`clone`, `newproxy`, function environments (`setfenv`/`getfenv`/`module`), deterministic weak tables with Lua 5.2+ ephemeron semantics, reverse-creation-order userdata `__gc` finalizers under fuel and memory bounds, and coroutine yielding across metamethods, `pcall`/`xpcall`, `tostring`, `table.foreach`/`foreachi`/`move`/`sort`, and `string.gsub`.
-- **Auditable, fast pure-Rust VM.** 16-byte `SlotVal` registers, 8-byte bytecode `Op`s, polymorphic inline caches for globals/fields/1-hop `__index`, precompiled pattern charsets, live-object GC pacing, and `clippy::float_arithmetic = "deny"` outside the `number` module.
+- **Deterministic**: Bit-exact determinism by default across platforms and architectures (`MathMode::Deterministic` portable IEEE-754 math, insertion-ordered `pairs()` independent of hash keys, handle-based `tostring`/`%p`, seeded `xoshiro256**` PRNG, deterministic GC and resource stops). Verified across 34 golden SHA-256 pins, 17 real-world upstream integrations, and extensive deterministic multi-hour gameplay simulations. See [Determinism & Cross-Engine Suite](docs/determinism_pins.md).
+- **Safe**: Strict `#![forbid(unsafe_code)]` policy without compromises. Zero tolerance for safety, resource-exhaustion, or corruption bugs; aggressively fuzzed and mutation-tested.
+- **Resource-bounded**: VM instructions, stdlib operations, allocations, compiler tokens, and incremental GC steps are pre-charged in fuel and tracked memory before the work runs; crossing fuel, memory, or source budgets stops execution immediately with an uncatchable `Error::Limit`. Structural bounds (call depth, syntax/pattern recursion, string length) raise catchable Lua errors.
+- **Sandboxed**: Zero ambient authority & hash-flood resistance. No `io`, `os`, `string.dump`, or bytecode loading. `require`, `loadfile`, and `dofile` accept validated `ModuleName` identifiers routed strictly through the host's `Loader` (or confined `FolderLoader` under default feature `fs`). Table keys and interned strings use host-keyed SipHash-1-3 so untrusted inputs cannot force hash collisions.
+- **Fast**: The fastest deterministic and full-sandbox Lua interpreter tested on `matrix9`, landing within 4% of PUC-Rio C Lua 5.1.5. See [Benchmarks](docs/benchmarks.md).
+- **Small & auditable**: ~30k LoC (`30,199` lines) with **zero** runtime dependencies, making `luagee` tiny and straightforward to audit.
+- **Complete Lua 5.1 + LuaJIT 2.1 dialect**: Full support for Lua 5.1 plus LuaJIT 2.1 extensions (`goto`, `bit`, `string.buffer`, `utf8`, `newproxy`, ephemeron weak tables, `__gc`, yielding across metamethods/`pcall`/`xpcall`/`table.sort`/`string.gsub`). See [Language differences](docs/differences.md).
+- **Portable targets**: Native (`Send`) + `wasm32-unknown-unknown` + `wasm32-wasip1`.
+- **Three first-class embedding interfaces**: Native Rust ([`luagee`](docs/embedding.md)), `mlua`-compatible Rust ([`luagee_mlua`](crates/luagee_mlua/README.md)), and Lua 5.1 C API ([`luagee_capi`](crates/luagee_capi/README.md)).
 
 ---
 
-## Performance & Sandbox Trade-Offs
+## Performance & Determinism Comparison
 
-Most Lua runtimes force a trade-off between execution speed and complete hostile-input containment. `luagee` delivers C-Lua-class pure-interpreter performance alongside a `11/11` adversarial sandbox, bit-exact determinism, zero `unsafe`, and zero runtime dependencies.
+Measured in one unified CCD1-isolated sweep (AMD Ryzen 9 9950X3D, pinned CPU 8, `rustc 1.99.1 --release`, alternating interleaved medians of 9 runs, 152/152 exact checksum matches) across all 9 `matrix9` workloads (`fib_rec`, `arith_loop`, `table_array`, `table_hash_str`, `table_sparse_next`, `alloc_gc_churn`, `string_ops`, `host_tick_callbacks`, `cold_compile`), a **9-test cross-engine determinism suite** (5 ASLR processes + source audit for portable math/PRNG/hashing), and an **11-test hostile-input containment suite**.
 
-### Broad Cross-Engine Snapshot (11 Engines, 16 Configurations)
+Multiplier is `luagee / runtime` geometric mean over `matrix9` (values `> 1.00×` are faster than `luagee`; `< 1.00×` are slower).
 
-Single-threaded 9-workload geometric mean relative to C PUC-Rio Lua 5.1.5 (lower is faster) and 11-test external adversarial sandbox stress score from the pinned `f35af37` cross-engine harness (`docs/benchmarks.md`):
+| Runtime | `matrix9` vs `luagee` | Determinism (9-test) | Containment (11-test) | Factual comparison vs `luagee` |
+| --- | ---: | :---: | :---: | --- |
+| **`LuaJIT 2.1` (JIT)** *(C/asm)* | **×2.84 faster** | 3/9 | 7/11 | Native tracing JIT, much faster peak speed; non-deterministic (`libm`, addresses, `pairs()`), active traces escape hook. |
+| **`LuaJIT 2.1` (`-joff`)** *(C/asm)* | **×1.53 faster** | 4/9 | 8/11 | Hand-tuned assembly interpreter; native FFI, host `libm`, address leaks, `pcall` catches hook error. |
+| **`luars` `0.26.3`** *(sandbox / default)* | **×1.25 faster** | 5/9 · 2/9 | 10/11 · 3/11 | Faster Lua 5.5 Rust VM; `208` `unsafe` blocks, 9 deps, host `libm`, pointer leaks, ReDoS uncapped. |
+| **`Luau` `0.748`** *(sandbox / default)* | **×1.12** / ×1.06 faster | 1/9 | 10/11 | Mature C++ VM with gradual typing; host `libm`, clocks, address formatting, `pcall` catches OOM, no `__gc`. |
+| **`PUC-Rio Lua 5.1.5`** *(C)* | **×1.04 faster** | 3/9 | 8/11 | Reference C interpreter (`luagee` beats it on 4/9 workloads); host `libm`/`rand()`, addresses, catchable limits. |
+| **`luagee`** *(Rust, `forbid(unsafe)`, 0 deps)* | **1.00× (baseline)** | **9/9** | **11/11** | **Only runtime passing 9/9 determinism + 11/11 containment with 0 `unsafe` and 0 runtime deps.** |
+| **`remedy-lua` `0.4.1`** *(Rust, `deny(unsafe)`)* | ×0.97 *(1.03× slower)* | 3/9 | 10/11 | Lua 5.4 superset with async host API & 0 deps (`1.04×` faster on 8 pure-Lua); host `libm`, clocks, seed-dependent `pairs()`, no `__gc`. |
+| **`dellingr` `0.8.0`** *(Rust)* | ×0.93 *(1.08× slower)* | 6/9 | 4/11 | Portable CORE-MATH & optional save-state; `15` `unsafe`, 6 deps, no heap cap, fixed hash, hangs `while true`, no `pcall`/coroutines/`__gc`. |
+| **`rilua` `0.1.30`** *(Rust)* | ×0.53 *(1.89× slower)* | 6/9 | 6/11 | PUC 5.1.1 binary-chunk compatibility, 0 deps; `89` `unsafe`, host `libm`, default `io`/`os`, unkeyed hash, catchable limits. |
+| **`omnilua` `0.7.6`** *(strict / `5.1`)* | ×0.50 / ×0.70 *(2.00× / 1.44× slower)* | 4/9 · 2/9 | **11/11** · 3/11 | Selectable Lua 5.1–5.5 dialects, full `11/11` in strict mode; 7 deps, host `libm`, pointer leaks, clocks in strict mode, 2× slower. |
+| **`moonseed` `0.2.0`** *(Rust, `forbid(unsafe)`)* | ×0.42 *(2.36× slower)* | 8/9 | **11/11** | Safe Lua 5.4 with portable math & VM checkpoint/restore; unkeyed table hash (fails hash-DoS decoupling), 2.36× slower. |
+| **`piccolo` `0.3.3`** *(Rust)* | ×0.32 *(3.10× slower, 8/9)* | 2/9 | 3/11 | Stackless resumable VM; `18` `unsafe`, 24 deps, no heap cap, omits `string.find`/`gsub`/`rep`, no weak tables/`__gc`. |
+| **`lunita` `0.1.3`** *(Rust)* | ×0.23 *(4.28× slower)* | 6/9 | 10/11 | Stackless hardened `piccolo` fork with keyed ordered tables; `17` `unsafe`, 16 deps, host `libm`, pointer leaks, no `__gc`, 4.28× slower. |
+| **`slew` `0.2.0`** *(Rust)* | ×0.13 *(7.53× slower)* | 8/9 | 7/11 | Safe fuel-suspendable Lua 5.4 with keyed ordered maps & `__gc`; host `libm`, ReDoS/depth gaps, 7.53× slower. |
 
-| Engine | Class | 9-Workload Geomean vs C Lua 5.1 (`f35af37` run) | External Sandbox Stress (11 Tests) | Notes |
-|---|---|---:|---:|---|
-| **LuaJIT 2.1 (JIT)** | C + tracing JIT | `0.19×` | — | Unsandboxed reference |
-| **LuaJIT 2.1 (`-joff`)** | C + asm interpreter | `0.42×` | — | Unsandboxed reference |
-| **`luars`** (default / `execute_sandboxed`) | Rust | `0.64×` | `3/11` / `9/11` | Default aborts/hangs; `execute_sandboxed` hangs ReDoS, poisons on deep recursion |
-| **`remedy-lua`** | Rust | `0.91×` | `10/11` | Unbounded syntax nesting (5,000 parens) |
-| **`dellingr`** (`v0.7.1`, costing on / off) | Rust | `0.94×` / `0.96×` | `4/7` | Hangs infinite loop, aborts on table bomb, no memory cap |
-| **PUC-Rio Lua 5.1.5** (`c_lua51`) | C interpreter | `1.00×` | — | Reference C interpreter |
-| **`luagee` (`f35af37`)** | **Safe Rust, 0 deps** | **`1.15×`** *(see `d490f9d` below)* | **`11/11`** | **Fastest `11/11` sandbox; `#![forbid(unsafe_code)]`; bit-exact deterministic** |
-| **`omnilua`** (5.1 / 5.4 / `strict`) | Rust | `1.33×` / `1.35×` / `1.91×` | `11/11` | Full sandbox under strict config |
-| **`rilua`** | Rust | `1.77×` | — | Pure Rust Lua 5.1 port |
-| **`moonseed`** | Rust | `2.01×` | `11/11` | `MemoryErrorPolicy::Terminal` |
-| **`piccolo`** | Rust | `2.90×` *(8/9)* | `7/9` | Omits `string.find` / `string.rep` |
-| **`lunita`** | Rust | `3.59×` | `10/11` | Hardened `piccolo` fork |
+Full per-workload tables, methodology, per-tick tail-latency percentiles (`bench_latency`), and source citations are in [docs/benchmarks.md](docs/benchmarks.md) and [docs/determinism_pins.md](docs/determinism_pins.md#cross-engine-determinism-comparison-9-test-suite).
 
-### Current `luagee` Speed, Tail Latency & Footprint (`d490f9d`, Idle CPU 2)
+### Where `luagee` Wins — and Where It Doesn't
 
-After the `991210e → d490f9d` pure-Rust VM, table, closure, pattern, and GC optimization passes (verified on pinned idle CPU 2, alternating interleaved medians of 9 runs — separate from the `f35af37` table above):
-
-- **On par with C PUC-Rio Lua 5.1.5:** **`1.065×`** geomean across the 8 pure-Lua `matrix9` workloads (`1.326×` faster than `991210e`), beating C Lua 5.1 on `table_array`, `table_hash_str`, `alloc_gc_churn`, and the 5-kernel `tools/bench/dellingr/*` set (**`0.913×`**, `1.10×` faster than C Lua 5.1).
-- **Ahead of both sandboxed and faster-tier Rust interpreters on `matrix9`:** faster than every other `11/11` sandbox-complete Rust engine, and **`0.884×`** (`1.13×` faster on landed `98cb0e5`/`d490f9d`; `0.859×` on `f604d5d`) against `dellingr v0.8.0` while keeping all `11/11` hostile sandbox bounds enabled.
-- **Broad suite gains:** **`1.403×`** geomean speedup across all 20 `tools/bench` micro kernels, **`2.106×`** on the 5 `tools/bench/dellingr/*` kernels (`same_obj_read` beats both PUC Lua 5.1.5 by `3.34×` and LuaJIT `-joff` by `1.10×`), and **`1.08×–1.24×`** faster Rust host-boundary calls (`bench_host`).
-- **Predictable per-tick tail latency & low RSS:** `bench_latency` cuts p99 latency by **26%** on recursive calls, **21%** on GC churn (`191.8 → 151.6 µs`), and **17–23%** on object dispatch; live-object GC pacing cuts closure-churn peak RSS **58×** (`236.3 → 4.1 MiB`) and Fennel retained VM memory **5.0×** (`61.0 → 12.1 MB` at `d490f9d`).
-
-See [docs/benchmarks.md](docs/benchmarks.md) for full tables, methodology, and per-tick latency percentiles.
+- **Stronger by facts:**
+  - **Unmatched determinism + containment + safety combination:** the only tested runtime scoring **9/9** on the determinism suite and **11/11** on hostile-input containment simultaneously, under `#![forbid(unsafe_code)]` and **0** runtime dependencies.
+  - **Fastest deterministic & full-sandbox interpreter:** faster on `matrix9` than `remedy-lua` (`1.03×`), `dellingr` (`1.08×`), `omnilua strict` (`2.00×`), `moonseed` (`2.36×`), `lunita` (`4.28×`), and `slew` (`7.53×`), while running within **3.7%** of C **PUC-Rio Lua 5.1.5** (beating it on 4/9 workloads) and **5.9%–11.6%** of C++ **Luau** (beating it on 5/9 workloads).
+  - **Tight memory footprint & broad embedding:** lowest peak RSS on the 4 MiB tracked-limit probe (`7.4 MiB` vs `10.7–20.1 MiB` for capped Rust peers), full native + `wasm32` support, and Rust / `mlua` / Lua 5.1 C-API interfaces out of the box.
+- **Weaker by facts:**
+  - **Interpreter-only ceiling:** `LuaJIT 2.1 (JIT)` is **2.84× faster** (`3.21×` on pure Lua), `LuaJIT (-joff)` assembly is **1.53× faster**, `luars` (`208` `unsafe`, Lua 5.5) is **1.25× faster**, C++ `Luau` is **1.06×–1.12× faster**, and C `PUC-Rio Lua 5.1.5` is **1.04× faster**.
+  - **Lua 5.1 + LuaJIT 2.1 dialect only:** no Lua 5.3/5.4/5.5 syntax (`64-bit integer` subtype, `//`, `& | ~ << >>`, `<const>`/`<close>`, `_ENV`) provided by `omnilua`, `moonseed`, `remedy-lua`, `luars`, or `slew`, and no gradual type checker like `Luau`.
+  - **No built-in VM checkpointing or async-first host suspension:** `moonseed` and `dellingr` include VM save-state serialization, and `piccolo`/`lunita`/`remedy-lua`/`slew` target stackless or `async` host suspension (`luagee` yields Lua coroutines across VM/stdlib frames, not across Rust/C host callbacks).
+  - **No ambient OS/FFI/bytecode loading:** intentionally excludes `io`, `os`, `ffi`, `string.dump`, and binary chunk loading (unlike general-purpose C Lua, LuaJIT, or `rilua`).
 
 ---
 
@@ -102,27 +102,23 @@ Run a script in the sandbox directly from a clone:
 cargo run --release -p luagee --example lua -- script.lua
 ```
 
----
-
 ## Development & Documentation
 
 - Fast check loop: `tools/precheck.sh` or `cargo test --profile test-release --all-features`
-- Full merge gate: `tools/gate.sh` (lints, 558 tests, `wasm32` build & audit, C-API GCC test, 7-target fuzz smoke, WASI corpus, `cargo deny`, `cargo fmt`)
+- Full merge gate: `tools/gate.sh` (lints, tests, `wasm32` build & audit, C-API GCC test, 7-target fuzz smoke, WASI corpus, `cargo deny`, `cargo fmt`)
 - Extended real-world suites (15/15): `tools/extended_suites.sh all`
 - Mutation testing: `tools/mutants.sh check` / `diff` / `critical` / `all`
 - Wasm build: `cargo build --release -p luagee -p luagee_mlua --no-default-features --target wasm32-unknown-unknown`
 
-Documentation index:
-[Guarantees](docs/guarantees.md) ·
-[Embedding](docs/embedding.md) ·
-[Language differences](docs/differences.md) ·
-[Benchmarks](docs/benchmarks.md) ·
-[Historical baseline](docs/bench_baseline.md) ·
-[Determinism pins](docs/determinism_pins.md) ·
-[Fuel & memory audit](docs/fuel_audit.md) ·
-[Arena reservations](docs/table_allocation.md) ·
-[Development](docs/development.md) ·
-[Benchmark tooling](tools/bench/README.md)
+Documentation:
+
+- [Benchmarks & containment](docs/benchmarks.md)
+- [Determinism pins & cross-engine suite](docs/determinism_pins.md)
+- [Embedding](docs/embedding.md)
+- [Language differences](docs/differences.md)
+- [Fuel & memory audit](docs/fuel_audit.md)
+- [Development](docs/development.md)
+- [Benchmark tooling](tools/bench/README.md)
 
 ## License
 

@@ -80,9 +80,9 @@ output hashes, all samples, medians, inclusive interquartile ranges,
 extrema, fuel, peak RSS, per-workload ratios, and geometric means over
 available pairs. Ratios in a measurement report are elapsed times in
 numerator/denominator order. Read
-[current benchmarks](../../docs/benchmarks.md) for current `d490f9d` results and
-[the captured baseline](../../docs/bench_baseline.md) for the
-pre-optimization `67b289c` baseline and verified output digests.
+[docs/benchmarks.md](../../docs/benchmarks.md) for current `d490f9d` cross-engine
+`matrix9`, containment, and tail-latency results and
+[docs/determinism_pins.md](../../docs/determinism_pins.md) for verified determinism pins.
 
 ```sh
 python3 -I tools/bench/bench.py --compare temp/baseline.json temp/candidate.json \

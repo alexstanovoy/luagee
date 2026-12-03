@@ -17,7 +17,7 @@ pub type HostFunction = Arc<crate::heap::HostFn>;
 pub struct Keys {
     /// The key of the table hash. It must be secret to the scripts and different for every interpreter (draw it from
     /// the host's entropy): a script that learned it could choose keys that collide. No result depends on it:
-    /// output, iteration order, fuel spent and memory counted are the same under every key (see `docs/guarantees.md`).
+    /// output, iteration order, fuel spent and memory counted are the same under every key (see `docs/determinism_pins.md`).
     pub hash: [u64; 2],
     /// The seed of `math.random`'s stream: the same seed and calls give the same numbers.
     pub random: u64,

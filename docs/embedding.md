@@ -117,7 +117,7 @@ budgets are checked before structural changes, so exhaustion leaves valid tables
 
 Every place a script sizes the work is paid before the work, in proportion to it, and refused where the fuel left
 stops paying: [fuel_audit.md](fuel_audit.md) lists each one, its bound, its price and the test that holds
-it. Every arena grows through one bounded reservation ([table_allocation.md](table_allocation.md)). These
+it. Every arena grows through one bounded reservation before backing memory is allocated. These
 prices changed for scripts (fixtures run whole, so each includes the fill or loop around the operation):
 
 | Fixture | Before | After | Why |

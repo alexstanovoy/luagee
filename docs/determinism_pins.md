@@ -100,3 +100,40 @@ profiles use `string.buffer`.
   The nine-event transcript includes ASS drawing output, typed option updates, and the sorted
   keys delivered to a registry-pinned property observer. Both references link their static
   libraries into the same C harness.
+
+---
+
+## Cross-Engine Determinism Comparison (9-Test Suite)
+
+To verify determinism objectively across the Lua runtime ecosystem, 17 configurations across 13 engines were tested under 5 fresh ASLR-enabled OS processes per check (plus explicit hash seeds `17` vs `104729` where supported) combined with a source-code audit for cross-platform `libm` vs portable bit-exact math and PRNG implementations:
+
+1. **`Pairs`**: Insert 64 string + 64 mixed keys, delete half, reinsert 16, iterate with `pairs()` across 5 fresh OS processes (and across distinct hash seeds where configurable) — PASS if order is identical in every run.
+2. **`Pointers`**: `tostring({})`, `tostring(function() end)`, `tostring(coroutine)` across 5 ASLR processes — PASS if zero heap addresses leak.
+3. **`Math`**: 20 transcendental/power points (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`, `^`, `sqrt`) as IEEE-754 binary64 bits — PASS only if repeatable **and** backed by portable cross-platform math rather than host `libm`.
+4. **`PRNG`**: `math.randomseed(42)` + 20 draws across 5 processes **and** portable algorithm with deterministic default boot seed (not host libc `rand()` or wall-clock boot seed).
+5. **`Ambient`**: Default sandbox omits ambient nondeterministic OS sources (`os.time`, `os.clock`, `os.date`, `io`, `os.execute`).
+6. **`Fuel`**: Fixed loop stops deterministically via an instruction/fuel budget (not wall-clock time or variable safepoints) across 5/5 processes.
+7. **`Memory`**: Allocation loop under a 4 MiB cap stops cleanly via tracked heap limit at the **exact same completed allocation count** across 5/5 processes (note: OS process `VmHWM` naturally varies by a few pages under Linux ASLR across all 17 configurations; exact VM stop counts are shown in parentheses).
+8. **`Keyed + ordered`**: Table hashing defends against hash-flooding (host-keyed or randomized hashing) while keeping `pairs()` iteration order completely independent of the hash key.
+9. **`GC`**: Allocation + weak-table / `__gc` finalizer transcript repeats identically across 5/5 processes (`N/A` where the runtime lacks Lua weak tables or `__gc`).
+
+| Configuration | Pairs | Pointers | Math | PRNG | Ambient | Fuel | Memory (stop count) | Keyed + ordered | GC | Score |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`luagee`** (`d490f9d`) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** (`16,384`) | **PASS** | **PASS** | **9/9** |
+| `moonseed` (`0.2.0`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS (`32,662`) | FAIL | PASS | 8/9 |
+| `slew` (`0.2.0`) | PASS | PASS | FAIL | PASS | PASS | PASS | PASS (`49,716`) | PASS | PASS | 8/9 |
+| `dellingr` (`0.8.0`) | PASS | PASS | PASS | PASS | PASS | PASS | FAIL *(no cap)* | FAIL | N/A | 6/9 |
+| `lunita` (`0.1.3`) | PASS | FAIL | FAIL | PASS | PASS | PASS | PASS (`12,691`) | PASS | N/A | 6/9 |
+| `rilua` (`0.1.30`) | PASS | PASS | FAIL | PASS | FAIL | PASS | PASS (`48,232`) | FAIL | PASS | 6/9 |
+| `luars_sandbox` (`0.26.3`) | PASS | FAIL | FAIL | FAIL | PASS | PASS | PASS (`35,341`) | FAIL | PASS | 5/9 |
+| `omnilua_sandbox` (`0.7.6`) | FAIL | FAIL | FAIL | PASS | FAIL | PASS | PASS (`28,699`) | FAIL | PASS | 4/9 |
+| `luajit_interp` (`-joff`) | FAIL | FAIL | FAIL | PASS | FAIL | PASS | PASS (`41,279`) | FAIL | PASS | 4/9 |
+| `luajit_jit` | FAIL | FAIL | FAIL | PASS | FAIL | FAIL | PASS (`41,251`) | FAIL | PASS | 3/9 |
+| `c_lua51` (`5.1.5`) | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | PASS (`32,768`) | FAIL | PASS | 3/9 |
+| `remedy_lua` (`0.4.1`) | FAIL | PASS | FAIL | FAIL | FAIL | PASS | PASS (`19,088`) | FAIL | N/A | 3/9 |
+| `omnilua_51` (`0.7.6`) | FAIL | FAIL | FAIL | PASS | FAIL | FAIL | FAIL *(no cap)* | FAIL | PASS | 2/9 |
+| `luars` (`0.26.3`) | PASS | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL *(no cap)* | FAIL | PASS | 2/9 |
+| `piccolo` (`0.3.3`) | FAIL | FAIL | FAIL | FAIL | PASS | PASS | FAIL *(no cap)* | FAIL | N/A | 2/9 |
+| `luau` / `luau_sandbox` (`0.748`) | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | PASS (`32,768`) | FAIL | N/A | 1/9 |
+
+Only `luagee`, `dellingr`, and `moonseed` ship portable cross-platform transcendental math instead of host `libm`; among those three, only `luagee` combines keyed hash-flood resistance with insertion-ordered `pairs()`, tracked memory limits, and Lua weak tables / `__gc`.

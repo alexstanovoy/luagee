@@ -1,7 +1,7 @@
 # Differences from the reference implementations
 
 What language and library behaviour luagee follows (Lua 5.1 with LuaJIT 2.1's extensions), how that is checked, and where it
-deliberately differs. For the safety and determinism guarantees see [guarantees.md](guarantees.md).
+deliberately differs. For determinism verification and resource accounting see [determinism_pins.md](determinism_pins.md) and [fuel_audit.md](fuel_audit.md).
 
 ## The dialect
 

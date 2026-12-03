@@ -57,7 +57,7 @@
 //! [`Limits`], [`Keys::random`], and crate version — never on [`Keys::hash`], host addresses,
 //! clocks, threads, or allocator behavior. Transcendental math is bit-exact across IEEE 754
 //! binary64 platforms (including `wasm32`) under the default [`MathMode::Deterministic`];
-//! [`MathMode::Native`] opts into platform libm. See `docs/guarantees.md` for the full contract.
+//! [`MathMode::Native`] opts into platform libm. See `docs/determinism_pins.md` for verified pins and cross-engine checks.
 //!
 //! # Embedding
 //!

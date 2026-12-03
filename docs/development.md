@@ -1,6 +1,6 @@
 # Developing, Verifying, and Testing `luagee`
 
-How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For the security and determinism contract, see [guarantees.md](guarantees.md).
+How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For determinism pins and embedding limits, see [determinism_pins.md](determinism_pins.md) and [embedding.md](embedding.md).
 
 ## Fast Loop & Full Merge Gate
 
