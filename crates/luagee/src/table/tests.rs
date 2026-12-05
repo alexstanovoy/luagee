@@ -235,14 +235,16 @@ fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() 
 #[should_panic(expected = "the next array key has no live hash entry")]
 fn nil_gap_write_detects_a_broken_storage_invariant() {
     let hasher = KeyHasher::new([1, 2]);
-    let mut table = Table::default();
-    table.entries.push(super::Entry {
+    let mut table = Table::with_capacity(0, 4);
+    table.entries[0] = super::Entry {
         key: SlotVal::Number(1.0),
         value: SlotVal::Number(7.0),
-        hash: hasher.number(1.0),
-    });
-    table.index = vec![0; 4];
-    table.place(0);
+        hash: hasher.number(1.0) as u32,
+        head: 0,
+        next: 0,
+    };
+    table.hash_len = 1;
+    table.rebuild_buckets();
     let _ = table.set(
         SlotVal::Number(1.0),
         || hasher.number(1.0),
@@ -379,4 +381,58 @@ fn sparse_array_demotion_reuses_reserved_hash_storage() {
     assert_eq!(table.entries.as_ptr(), entries);
     assert_eq!(table.bytes(), bytes);
     assert_eq!(table.get_int(17, &hasher), SlotVal::Boolean(true));
+}
+
+#[test]
+fn tmcache_and_index_slot_invalidate_on_dynamic_metatable_mutation() {
+    use crate::{Keys, Limits, Lua};
+
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [97, 131],
+            random: 0,
+        },
+    )
+    .unwrap();
+    let out = lua
+        .exec(
+            "tmcache_invalidation",
+            br#"
+            local mt = {}
+            local a = setmetatable({ x = 1 }, mt)
+            local b = setmetatable({ x = 1 }, mt)
+            -- Prime negative tmcache for __index, __newindex, and __eq.
+            assert(a.missing == nil)
+            assert(a ~= b)
+            a.y = 2
+            assert(a.y == 2)
+
+            -- Dynamically attach __eq, __index, and __newindex on the same metatable.
+            mt.__eq = function(l, r) return l.x == r.x end
+            assert(a == b)
+
+            local methods = { ping = function(self) return self.x + 10 end }
+            mt.__index = methods
+            assert(a:ping() == 11 and a:ping() == 11)
+
+            -- Rehash metatable with extra keys and verify __index still resolves cleanly.
+            for i = 1, 20 do mt["extra_" .. i] = i end
+            assert(a:ping() == 11)
+
+            local logged = nil
+            mt.__newindex = function(t, k, v) logged = k .. "=" .. tostring(v) end
+            a.fresh = 42
+            assert(logged == "fresh=42" and rawget(a, "fresh") == nil)
+
+            -- Clearing __eq and __index must take effect immediately.
+            mt.__eq = nil
+            assert(a ~= b)
+            mt.__index = nil
+            assert(a.ping == nil)
+            return true
+        "#,
+        )
+        .unwrap();
+    assert_eq!(out, vec![Value::Boolean(true)]);
 }

@@ -340,12 +340,7 @@ fn hot_field_lookup(
             if let Some(mt) = tbl.metatable.filter(|_| *fuel >= 2) {
                 let k_hash = heap.strings.get(ks).hash;
                 if tbl.lacks_string_fast(ks, k_hash) {
-                    let index_hash = heap.strings.get(index_name).hash;
-                    if let Some(SlotVal::Table(methods)) = heap
-                        .tables
-                        .get(mt)
-                        .get_string_direct(index_name, index_hash)
-                    {
+                    if let Some(methods) = heap.tables.get(mt).get_index_table_fast(index_name) {
                         if let Some(entry) = heap.tables.get(methods).entries_get(hint) {
                             if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                                 && !entry.value.is_nil()
@@ -361,14 +356,7 @@ fn hot_field_lookup(
         }
         SlotVal::Userdata(u) if *fuel >= 2 => {
             let mt = heap.userdata.get(u).metatable?;
-            let index_hash = heap.strings.get(index_name).hash;
-            let SlotVal::Table(methods) = heap
-                .tables
-                .get(mt)
-                .get_string_direct(index_name, index_hash)?
-            else {
-                return None;
-            };
+            let methods = heap.tables.get(mt).get_index_table_fast(index_name)?;
             let entry = heap.tables.get(methods).entries_get(hint)?;
             if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                 *fuel -= 1;
@@ -668,9 +656,13 @@ fn run_hot_loop(
                         break;
                     }
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let no_newindex =
+                        heap.tables.get(t).metatable.is_none_or(|mt| {
+                            heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
+                        });
                     if let Some(entry) = heap.tables.get_mut(t).entries_get_mut(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
-                            && !entry.value.is_nil()
+                            && (!entry.value.is_nil() || no_newindex)
                         {
                             entry.value = regs[usize::from(value)];
                             pc += 1;
@@ -691,16 +683,19 @@ fn run_hot_loop(
                         break;
                     };
                     let val = hot_rk!(value);
+                    let no_newindex =
+                        heap.tables.get(t).metatable.is_none_or(|mt| {
+                            heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
+                        });
                     let tbl = heap.tables.get_mut(t);
-                    let has_meta = tbl.metatable.is_some();
                     if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                        if fuel >= 2 && (!has_meta || !slot.is_nil()) {
+                        if fuel >= 2 && (no_newindex || !slot.is_nil()) {
                             *slot = val;
                             pc += 1;
                             fuel -= 2;
                             continue;
                         }
-                    } else if !has_meta
+                    } else if no_newindex
                         && !val.is_nil()
                         && fuel >= 3
                         && tbl.try_append_fast(idx, val)
@@ -867,14 +862,36 @@ fn run_hot_loop(
                     let y = hot_rk!(c);
                     let result = if x == y {
                         true
-                    } else if matches!(
-                        (x, y),
-                        (SlotVal::Table(_), SlotVal::Table(_))
-                            | (SlotVal::Userdata(_), SlotVal::Userdata(_))
-                    ) {
-                        break;
                     } else {
-                        false
+                        match (x, y) {
+                            (SlotVal::Table(t1), SlotVal::Table(t2)) => {
+                                let mt1 = heap.tables.get(t1).metatable;
+                                let mt2 = heap.tables.get(t2).metatable;
+                                if mt1.is_none_or(|m| {
+                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                }) || mt2.is_none_or(|m| {
+                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                }) {
+                                    false
+                                } else {
+                                    break;
+                                }
+                            }
+                            (SlotVal::Userdata(u1), SlotVal::Userdata(u2)) => {
+                                let mt1 = heap.userdata.get(u1).metatable;
+                                let mt2 = heap.userdata.get(u2).metatable;
+                                if mt1.is_none_or(|m| {
+                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                }) || mt2.is_none_or(|m| {
+                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                }) {
+                                    false
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => false,
+                        }
                     };
                     if clear & 1 != 0 {
                         regs[usize::from(b.0)] = SlotVal::Nil;
@@ -1273,7 +1290,7 @@ impl Vm {
                         watched = self.missing_namespace(t);
                     }
                     match self.heap.table(t).metatable {
-                        Some(mt) => self.heap.raw_get(mt, SlotVal::String(self.names.index)),
+                        Some(mt) => self.raw_get_tm(mt, crate::table::TM_INDEX, self.names.index),
                         None => {
                             self.report_missing(watched, key);
                             return Ok(SlotVal::Nil);
@@ -1323,7 +1340,7 @@ impl Vm {
                     let present = !self.heap.raw_get(t, key).is_nil();
                     let handler = match self.heap.table(t).metatable {
                         Some(mt) if !present => {
-                            self.heap.raw_get(mt, SlotVal::String(self.names.newindex))
+                            self.raw_get_tm(mt, crate::table::TM_NEWINDEX, self.names.newindex)
                         }
                         _ => SlotVal::Nil,
                     };
@@ -1843,8 +1860,13 @@ impl Vm {
             return Ok(CallStep::Done);
         }
         if let Some(mt) = self.heap.table(t).metatable {
-            if let SlotVal::Table(methods) =
-                self.heap.raw_get(mt, SlotVal::String(self.names.index))
+            if let Some(methods) = self
+                .heap
+                .tables
+                .get(mt)
+                .get_index_table(self.names.index, || {
+                    self.heap.strings.get(self.names.index).hash
+                })
             {
                 let (mval, mslot) = self
                     .heap
@@ -1878,10 +1900,13 @@ impl Vm {
         cache: u16,
     ) -> Option<SlotVal> {
         let mt = self.heap.userdata.get(u).metatable?;
-        let SlotVal::Table(methods) = self.heap.raw_get(mt, SlotVal::String(self.names.index))
-        else {
-            return None;
-        };
+        let methods = self
+            .heap
+            .tables
+            .get(mt)
+            .get_index_table(self.names.index, || {
+                self.heap.strings.get(self.names.index).hash
+            })?;
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
@@ -2036,7 +2061,12 @@ impl Vm {
         pc: usize,
         cache: Option<(&Proto, u16)>,
     ) -> Result<CallStep, LuaError> {
-        if self.heap.table(t).metatable.is_none() {
+        let no_newindex = self
+            .heap
+            .table(t)
+            .metatable
+            .is_none_or(|mt| self.heap.table(mt).lacks_tm(crate::table::TM_NEWINDEX));
+        if no_newindex {
             let written = self
                 .raw_set_checked(t, key, value)
                 .map_err(|e| self.locate(e, Some(pc)))?;

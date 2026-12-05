@@ -500,6 +500,46 @@ impl Names {
             self.empty,
         ]
     }
+
+    #[inline(always)]
+    pub(crate) fn tm_bit(&self, name: LocalHandle) -> Option<u8> {
+        use crate::table::*;
+        if name == self.index {
+            Some(TM_INDEX)
+        } else if name == self.newindex {
+            Some(TM_NEWINDEX)
+        } else if name == self.call {
+            Some(TM_CALL)
+        } else if name == self.eq {
+            Some(TM_EQ)
+        } else if name == self.tostring {
+            Some(TM_TOSTRING)
+        } else if name == self.add {
+            Some(TM_ADD)
+        } else if name == self.sub {
+            Some(TM_SUB)
+        } else if name == self.mul {
+            Some(TM_MUL)
+        } else if name == self.div {
+            Some(TM_DIV)
+        } else if name == self.modulo {
+            Some(TM_MOD)
+        } else if name == self.pow {
+            Some(TM_POW)
+        } else if name == self.unm {
+            Some(TM_UNM)
+        } else if name == self.concat {
+            Some(TM_CONCAT)
+        } else if name == self.len {
+            Some(TM_LEN)
+        } else if name == self.lt {
+            Some(TM_LT)
+        } else if name == self.le {
+            Some(TM_LE)
+        } else {
+            None
+        }
+    }
 }
 
 /// The host's sink for `print`.
@@ -1917,10 +1957,21 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn raw_get_tm(&self, mt: LocalHandle, tm: u8, name: LocalHandle) -> SlotVal {
+        self.heap
+            .tables
+            .get(mt)
+            .get_metamethod(tm, name, || self.heap.strings.get(name).hash)
+    }
+
     #[inline]
     pub(crate) fn metamethod(&self, value: SlotVal, name: LocalHandle) -> SlotVal {
         match self.metatable(value) {
-            Some(mt) => self.heap.raw_get(mt, SlotVal::String(name)),
+            Some(mt) => match self.names.tm_bit(name) {
+                Some(tm) => self.raw_get_tm(mt, tm, name),
+                None => self.heap.raw_get(mt, SlotVal::String(name)),
+            },
             None => SlotVal::Nil,
         }
     }

@@ -15,14 +15,47 @@ pub(crate) type WriteBudget<'a> = dyn FnMut(u64, usize) -> Result<(), LuaError> 
 #[cfg(test)]
 mod tests;
 
+/// Bit positions in `Table::tmcache` for the 16 Lua metamethods.
+pub(crate) const TM_INDEX: u8 = 0;
+pub(crate) const TM_NEWINDEX: u8 = 1;
+pub(crate) const TM_CALL: u8 = 2;
+pub(crate) const TM_ADD: u8 = 3;
+pub(crate) const TM_SUB: u8 = 4;
+pub(crate) const TM_MUL: u8 = 5;
+pub(crate) const TM_DIV: u8 = 6;
+pub(crate) const TM_MOD: u8 = 7;
+pub(crate) const TM_POW: u8 = 8;
+pub(crate) const TM_UNM: u8 = 9;
+pub(crate) const TM_CONCAT: u8 = 10;
+pub(crate) const TM_LEN: u8 = 11;
+pub(crate) const TM_EQ: u8 = 12;
+pub(crate) const TM_LT: u8 = 13;
+pub(crate) const TM_LE: u8 = 14;
+pub(crate) const TM_TOSTRING: u8 = 15;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
     pub(crate) key: SlotVal,
     pub(crate) value: SlotVal,
-    pub(crate) hash: u64,
+    /// Low 32 bits of the keyed SipHash-1-3 hash of `key`.
+    pub(crate) hash: u32,
+    /// 1-based head entry index for hash bucket == this slot's index (`0` = empty bucket).
+    pub(crate) head: u32,
+    /// 1-based next entry index in this entry's hash bucket chain (`0` = end of chain).
+    pub(crate) next: u32,
 }
 
-pub(crate) const ENTRY_BYTES: usize = 40;
+impl Entry {
+    pub(crate) const EMPTY: Entry = Entry {
+        key: SlotVal::Nil,
+        value: SlotVal::Nil,
+        hash: 0,
+        head: 0,
+        next: 0,
+    };
+}
+
+pub(crate) const ENTRY_BYTES: usize = 48;
 const _: () = assert!(std::mem::size_of::<Entry>() == ENTRY_BYTES);
 
 /// How a table's keys and values are treated by the collector, parsed from its metatable's `__mode` field.
@@ -58,17 +91,23 @@ impl WeakMode {
 pub(crate) struct Table {
     /// The values of the keys 1..=len; a `nil` inside is a hole.
     array: Vec<SlotVal>,
-    /// The other keys, in the order they arrived; a `nil` value is a removed key that keeps its place.
+    /// Combined hash storage (length is 0 or a power of two >= 4):
+    /// `entries[0..hash_len]` holds entries in strict insertion order (a `nil` value is a tombstone that
+    /// keeps its place for `next`), while `entries[b].head` is the 1-based head of hash bucket `b`.
     entries: Vec<Entry>,
-    /// Open addressing over `entries`: 0 is empty, else the entry's index + 1. A power of two, or empty.
-    index: Vec<u32>,
     pub(crate) metatable: Option<LocalHandle>,
+    /// Number of populated (live + tombstone) entries at the prefix of `entries`.
+    hash_len: u32,
     /// Hint for `next`/`pairs` cursor position in `entries` (purely a lookup speedup; never observable).
     next_hint: Cell<u32>,
+    /// Cached slot index of `"__index"` in `entries` (purely a lookup speedup; validated by key match).
+    index_slot: Cell<u32>,
+    /// Negative metamethod bitmask: bit `tm` is set iff this table definitely lacks metamethod `tm`.
+    /// Cleared to `0` whenever any hash entry is written or removed.
+    tmcache: Cell<u16>,
     /// Cached [`WeakMode`] parsed from this table's own `"__mode"` field (for O(1) lookup when used as a metatable).
-    /// Fits in existing padding after `next_hint`, adding zero bytes to `Table` or `Slot<Table>`.
     pub(crate) meta_mode: WeakMode,
-    /// Whether this table was created as a `newproxy(true)` metatable (fits in existing padding; zero byte cost).
+    /// Whether this table was created as a `newproxy(true)` metatable.
     pub(crate) proxy_meta: bool,
 }
 
@@ -85,36 +124,39 @@ impl Table {
     pub(crate) fn with_capacity(array: usize, hash: usize) -> Table {
         #[cfg(test)]
         tests::note_storage_construction();
-        let (entries, index) =
-            Self::hash_capacity(hash).expect("a table's planned storage is addressable");
-        Table {
+        let cap = Self::hash_capacity(hash).expect("a table's planned storage is addressable");
+        let table = Table {
             array: Vec::with_capacity(array),
-            entries: Vec::with_capacity(entries),
-            index: vec![0; index],
+            entries: vec![Entry::EMPTY; cap],
             metatable: None,
+            hash_len: 0,
             next_hint: Cell::new(0),
+            index_slot: Cell::new(0),
+            tmcache: Cell::new(0),
             meta_mode: WeakMode::Strong,
             proxy_meta: false,
-        }
+        };
+        debug_assert_eq!(
+            table.bytes(),
+            Self::planned_bytes(array, hash).expect("planned bytes")
+        );
+        table
     }
 
     /// The bytes `with_capacity(array, hash)` will hold, known before any of it is allocated.
     pub(crate) fn planned_bytes(array: usize, hash: usize) -> Option<usize> {
-        let (entries, index) = Self::hash_capacity(hash)?;
+        let cap = Self::hash_capacity(hash)?;
         crate::heap::TABLE_SIZE
             .checked_add(array.checked_mul(SLOT_BYTES)?)?
-            .checked_add(entries.checked_mul(ENTRY_BYTES)?)?
-            .checked_add(index.checked_mul(4)?)
+            .checked_add(cap.checked_mul(ENTRY_BYTES)?)
     }
 
-    /// The entries and index slots reserved for `hash` keys: none for none, else at least four entries (as growing
-    /// from empty gives) and an index at most half full.
-    fn hash_capacity(hash: usize) -> Option<(usize, usize)> {
+    /// The power-of-two entry/bucket capacity reserved for `hash` keys: none for none, else at least 4.
+    fn hash_capacity(hash: usize) -> Option<usize> {
         if hash == 0 {
-            return Some((0, 0));
+            return Some(0);
         }
-        let index = hash.checked_mul(2)?.checked_next_power_of_two()?.max(4);
-        Some((hash.max(4), index))
+        Some(hash.checked_next_power_of_two()?.max(4))
     }
 
     /// The bytes this table holds, as the interpreter counts them.
@@ -122,17 +164,110 @@ impl Table {
         crate::heap::TABLE_SIZE
             + self.array.capacity() * SLOT_BYTES
             + self.entries.capacity() * ENTRY_BYTES
-            + self.index.capacity() * 4
+    }
+
+    #[inline(always)]
+    pub(crate) fn lacks_tm(&self, tm: u8) -> bool {
+        self.tmcache.get() & (1u16 << tm) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_metamethod_slow(&self, tm: u8, name: LocalHandle, hash: u64) -> SlotVal {
+        let bit = 1u16 << tm;
+        if let Some(found) = self.find(SlotVal::String(name), hash) {
+            if tm == TM_INDEX {
+                self.index_slot.set(found as u32);
+            }
+            let val = self.entries[found].value;
+            if val.is_nil() {
+                self.tmcache.set(self.tmcache.get() | bit);
+            }
+            val
+        } else {
+            self.tmcache.set(self.tmcache.get() | bit);
+            SlotVal::Nil
+        }
+    }
+
+    /// Cached lookup of metamethod `tm` (`name`, `hash`) on a metatable, recording negative hits in `tmcache`.
+    #[inline(always)]
+    pub(crate) fn get_metamethod(
+        &self,
+        tm: u8,
+        name: LocalHandle,
+        hash: impl FnOnce() -> u64,
+    ) -> SlotVal {
+        let bit = 1u16 << tm;
+        if self.tmcache.get() & bit != 0 {
+            return SlotVal::Nil;
+        }
+        if self.hash_len == 0 {
+            self.tmcache.set(self.tmcache.get() | bit);
+            return SlotVal::Nil;
+        }
+        if tm == TM_INDEX {
+            let slot = self.index_slot.get() as usize;
+            if slot < self.hash_len as usize {
+                let entry = &self.entries[slot];
+                if matches!(entry.key, SlotVal::String(k) if k == name) {
+                    if entry.value.is_nil() {
+                        self.tmcache.set(self.tmcache.get() | bit);
+                        return SlotVal::Nil;
+                    }
+                    return entry.value;
+                }
+            }
+        }
+        self.get_metamethod_slow(tm, name, hash())
+    }
+
+    /// Fast lookup of `self["__index"]` when it is a table, using `tmcache` + `index_slot` without hashing on hits.
+    #[inline(always)]
+    pub(crate) fn get_index_table(
+        &self,
+        index_name: LocalHandle,
+        index_hash: impl FnOnce() -> u64,
+    ) -> Option<LocalHandle> {
+        match self.get_metamethod(TM_INDEX, index_name, index_hash) {
+            SlotVal::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Zero-call leaf fast path for `self["__index"]` in `run_hot_loop` (returns `None` on first miss so
+    /// `get_field_miss_cont` primes `index_slot`).
+    #[inline(always)]
+    pub(crate) fn get_index_table_fast(&self, index_name: LocalHandle) -> Option<LocalHandle> {
+        let slot = self.index_slot.get() as usize;
+        if slot < self.hash_len as usize {
+            let entry = &self.entries[slot];
+            if matches!(entry.key, SlotVal::String(k) if k == index_name) {
+                if let SlotVal::Table(t) = entry.value {
+                    return Some(t);
+                }
+            }
+        }
+        None
     }
 
     #[inline(always)]
     pub(crate) fn entries_get(&self, slot: usize) -> Option<&Entry> {
-        self.entries.get(slot)
+        if slot < self.hash_len as usize {
+            Some(&self.entries[slot])
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
     pub(crate) fn entries_get_mut(&mut self, slot: usize) -> Option<&mut Entry> {
-        self.entries.get_mut(slot)
+        if slot < self.hash_len as usize {
+            self.tmcache.set(0);
+            Some(&mut self.entries[slot])
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -142,13 +277,13 @@ impl Table {
 
     #[inline(always)]
     pub(crate) fn has_hash(&self) -> bool {
-        !self.index.is_empty()
+        self.hash_len > 0
     }
 
     /// Appends `value` at `idx == self.array.len()` when spare array capacity exists and no hash entries can migrate.
     #[inline(always)]
     pub(crate) fn try_append_fast(&mut self, idx: usize, value: SlotVal) -> bool {
-        if idx == self.array.len() && idx < self.array.capacity() && self.entries.is_empty() {
+        if idx == self.array.len() && idx < self.array.capacity() && self.hash_len == 0 {
             self.array.push(value);
             true
         } else {
@@ -165,31 +300,24 @@ impl Table {
         (i <= self.array.len()).then_some(i)
     }
 
-    /// Finds `key` in the hash part, returning `Ok(entry_index)` or `Err(empty_index_slot)` for insertion.
-    #[inline]
-    fn probe(&self, key: SlotVal, hash: u64) -> Result<usize, usize> {
-        let mask = self.index.len() - 1;
-        let mut slot = hash as usize & mask;
-        loop {
-            let entry = self.index[slot];
-            if entry == 0 {
-                return Err(slot);
-            }
-            let idx = entry as usize - 1;
-            let found = &self.entries[idx];
-            if found.hash == hash && found.key == key {
-                return Ok(idx);
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
+    /// Finds `key` in the hash part via its single-allocation bucket chain.
     #[inline]
     pub(crate) fn find(&self, key: SlotVal, hash: u64) -> Option<usize> {
-        if self.index.is_empty() {
+        if self.hash_len == 0 {
             return None;
         }
-        self.probe(key, hash).ok()
+        let h32 = hash as u32;
+        let mask = self.entries.len() - 1;
+        let mut idx = self.entries[(h32 as usize) & mask].head;
+        while idx != 0 {
+            let e = (idx - 1) as usize;
+            let entry = &self.entries[e];
+            if entry.hash == h32 && entry.key == key {
+                return Some(e);
+            }
+            idx = entry.next;
+        }
+        None
     }
 
     /// Fast lookup for a key in the hash part, returning `(value, entry_slot)`.
@@ -201,34 +329,50 @@ impl Table {
         }
     }
 
-    /// Single-probe primary-bucket lookup for a string key (no collision loop, zero function calls).
+    /// Direct bucket-chain lookup for a string key (zero second-array hop, handles collisions cleanly).
     #[inline(always)]
     pub(crate) fn get_string_direct(&self, key: LocalHandle, hash: u64) -> Option<SlotVal> {
-        if self.index.is_empty() {
+        if self.hash_len == 0 {
             return None;
         }
-        let slot = self.index[(hash as usize) & (self.index.len() - 1)];
-        if slot != 0 {
-            let entry = &self.entries[slot as usize - 1];
-            if matches!(entry.key, SlotVal::String(k) if k == key) && !entry.value.is_nil() {
-                return Some(entry.value);
+        let h32 = hash as u32;
+        let mut idx = self.entries[(h32 as usize) & (self.entries.len() - 1)].head;
+        while idx != 0 {
+            let entry = &self.entries[(idx - 1) as usize];
+            if entry.hash == h32 && matches!(entry.key, SlotVal::String(k) if k == key) {
+                return (!entry.value.is_nil()).then_some(entry.value);
             }
+            idx = entry.next;
         }
         None
     }
 
-    /// Returns `true` when `key` is definitely absent (or nil) in the hash part without probing past bucket 0.
+    /// Returns `true` when `key` is definitely absent (or nil) in the hash part (bounded chain walk).
     #[inline(always)]
     pub(crate) fn lacks_string_fast(&self, key: LocalHandle, hash: u64) -> bool {
-        if self.index.is_empty() {
+        if self.hash_len == 0 {
             return true;
         }
-        let slot = self.index[(hash as usize) & (self.index.len() - 1)];
-        if slot == 0 {
+        let h32 = hash as u32;
+        let mut idx = self.entries[(h32 as usize) & (self.entries.len() - 1)].head;
+        if idx == 0 {
             return true;
         }
-        let entry = &self.entries[slot as usize - 1];
-        matches!(entry.key, SlotVal::String(k) if k == key) && entry.value.is_nil()
+        let mut steps = 0u32;
+        loop {
+            let entry = &self.entries[(idx - 1) as usize];
+            if entry.hash == h32 && matches!(entry.key, SlotVal::String(k) if k == key) {
+                return entry.value.is_nil();
+            }
+            idx = entry.next;
+            if idx == 0 {
+                return true;
+            }
+            steps += 1;
+            if steps == 8 {
+                return false;
+            }
+        }
     }
 
     /// The value at the integer key `i`, without metamethods.
@@ -269,40 +413,34 @@ impl Table {
             return Ok(None);
         }
         let hash = hash();
-        let empty_slot = if !self.index.is_empty() {
-            match self.probe(key, hash) {
-                Ok(e) => {
-                    self.entries[e].value = value;
-                    return Ok(Some(e));
-                }
-                Err(slot) => Some(slot),
-            }
-        } else {
-            None
-        };
+        if let Some(e) = self.find(key, hash) {
+            self.entries[e].value = value;
+            self.tmcache.set(0);
+            return Ok(Some(e));
+        }
         if value == SlotVal::Nil {
             return Ok(None);
         }
-        let rehashed = if self.entries.len().saturating_add(1).saturating_mul(2) > self.index.len()
-        {
+        if self.hash_len as usize == self.entries.len() {
             self.rehash(budget)?;
-            true
-        } else {
-            false
-        };
-        self.reserve_entry(budget)?;
+        }
         let key = if key == SlotVal::Number(0.0) {
             SlotVal::Number(0.0)
         } else {
             key
         };
-        let slot = self.entries.len();
-        self.entries.push(Entry { key, value, hash });
-        if let (false, Some(index_slot)) = (rehashed, empty_slot) {
-            self.index[index_slot] = slot as u32 + 1;
-        } else {
-            self.place(slot);
-        }
+        let slot = self.hash_len as usize;
+        let h32 = hash as u32;
+        let bucket = (h32 as usize) & (self.entries.len() - 1);
+        let prev = self.entries[bucket].head;
+        let entry = &mut self.entries[slot];
+        entry.key = key;
+        entry.value = value;
+        entry.hash = h32;
+        entry.next = prev;
+        self.entries[bucket].head = slot as u32 + 1;
+        self.hash_len = slot as u32 + 1;
+        self.tmcache.set(0);
         Ok(Some(slot))
     }
 
@@ -316,20 +454,8 @@ impl Table {
         }
         if let Some(index) = self.find(key, hash) {
             self.entries[index].value = SlotVal::Nil;
+            self.tmcache.set(0);
         }
-    }
-
-    fn reserve_entry(&mut self, budget: &mut WriteBudget<'_>) -> Result<(), LuaError> {
-        if self.entries.len() < self.entries.capacity() {
-            return Ok(());
-        }
-        let growth = self.entries.capacity().max(4);
-        let bytes = growth
-            .checked_mul(ENTRY_BYTES)
-            .ok_or(LuaError::Limit(Limit::Memory))?;
-        budget(1 + self.entries.len() as u64 / 8, bytes)?;
-        self.entries.reserve_exact(growth);
-        Ok(())
     }
 
     fn reserve_array(
@@ -363,11 +489,12 @@ impl Table {
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
     ) -> Result<usize, LuaError> {
-        if self.entries.is_empty() {
+        let hlen = self.hash_len as usize;
+        if hlen == 0 {
             budget(1, 0)?;
             return Ok(0);
         }
-        for count in 0..=self.entries.len() {
+        for count in 0..=hlen {
             budget(1, 0)?;
             let next = self
                 .array
@@ -398,70 +525,88 @@ impl Table {
         if live_array.saturating_mul(2) > array_len {
             return Ok(false);
         }
-        if !self.entries.is_empty() {
-            budget(1 + self.entries.len() as u64 / 8, 0)?;
+        let old_hash_len = self.hash_len as usize;
+        if old_hash_len > 0 {
+            budget(1 + old_hash_len as u64 / 8, 0)?;
         }
-        let live_hash = self.entries.iter().filter(|e| !e.value.is_nil()).count();
+        let live_hash = self.entries[..old_hash_len]
+            .iter()
+            .filter(|e| !e.value.is_nil())
+            .count();
         let total_live = live_array
             .checked_add(live_hash)
             .and_then(|n| n.checked_add(1))
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        let index_size = total_live
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
+        let target_cap = total_live
+            .checked_next_power_of_two()
             .ok_or(LuaError::Limit(Limit::Memory))?
             .max(4);
-        let entries_cap = if total_live <= self.entries.capacity() {
-            self.entries.capacity()
-        } else {
-            total_live
-                .checked_next_power_of_two()
-                .ok_or(LuaError::Limit(Limit::Memory))?
-                .max(4)
-        };
-        let entries_growth = entries_cap - self.entries.capacity();
-        let index_growth = index_size.saturating_sub(self.index.capacity());
-        let bytes = entries_growth
+        let new_len = target_cap.max(self.entries.len());
+        let growth = new_len.saturating_sub(self.entries.capacity());
+        let bytes = growth
             .checked_mul(ENTRY_BYTES)
-            .and_then(|b| b.checked_add(index_growth.checked_mul(4)?))
             .ok_or(LuaError::Limit(Limit::Memory))?;
         let work = array_len
-            .saturating_add(self.entries.len())
-            .saturating_add(index_size)
-            .saturating_add(self.index.len())
+            .saturating_add(old_hash_len)
+            .saturating_add(new_len)
             .saturating_add(total_live.saturating_mul(2));
         budget(1 + work as u64 / 8, bytes)?;
-        if index_growth > 0 {
-            self.index.reserve_exact(index_size - self.index.len());
+        if growth > 0 {
+            self.entries.reserve_exact(new_len - self.entries.len());
         }
-        self.entries.retain(|entry| !entry.value.is_nil());
-        if entries_growth > 0 {
-            self.entries.reserve_exact(entries_cap - self.entries.len());
+        if new_len > self.entries.len() {
+            self.entries.resize(new_len, Entry::EMPTY);
         }
+        // Compact live hash entries in-place to 0..live_hash.
+        let mut write = 0usize;
+        for read in 0..old_hash_len {
+            let e = self.entries[read];
+            if !e.value.is_nil() {
+                self.entries[write] = Entry {
+                    key: e.key,
+                    value: e.value,
+                    hash: e.hash,
+                    head: 0,
+                    next: 0,
+                };
+                write += 1;
+            }
+        }
+        debug_assert_eq!(write, live_hash);
+        // Append live array entries after existing hash entries, then rotate so array keys precede hash keys.
         for (i, &val) in self.array.iter().enumerate() {
             if !val.is_nil() {
                 let k = (i + 1) as f64;
-                self.entries.push(Entry {
+                self.entries[write] = Entry {
                     key: SlotVal::Number(k),
                     value: val,
-                    hash: hasher.number(k),
-                });
+                    hash: hasher.number(k) as u32,
+                    head: 0,
+                    next: 0,
+                };
+                write += 1;
             }
         }
-        self.entries.rotate_right(live_array);
+        self.entries[..write].rotate_right(live_array);
         let next_key = (array_len + 1) as f64;
-        self.entries.push(Entry {
+        self.entries[write] = Entry {
             key: SlotVal::Number(next_key),
             value: append_value,
-            hash: hasher.number(next_key),
-        });
-        self.array.clear();
-        self.index.clear();
-        self.index.resize(index_size, 0);
-        for e in 0..self.entries.len() {
-            self.place(e);
+            hash: hasher.number(next_key) as u32,
+            head: 0,
+            next: 0,
+        };
+        write += 1;
+        debug_assert_eq!(write, total_live);
+        for slot in write..self.entries.len() {
+            self.entries[slot] = Entry::EMPTY;
         }
+        self.array.clear();
+        self.hash_len = write as u32;
+        self.rebuild_buckets();
         self.next_hint.set(0);
+        self.index_slot.set(0);
+        self.tmcache.set(0);
         Ok(true)
     }
 
@@ -504,64 +649,90 @@ impl Table {
     }
 
     fn rehash(&mut self, budget: &mut WriteBudget<'_>) -> Result<(), LuaError> {
-        budget(1 + self.entries.len() as u64 / 8, 0)?;
-        let live = self
-            .entries
+        let old_len = self.hash_len as usize;
+        budget(1 + old_len as u64 / 8, 0)?;
+        let live = self.entries[..old_len]
             .iter()
-            .filter(|e| e.value != SlotVal::Nil)
+            .filter(|e| !e.value.is_nil())
             .count();
-        let size = live
+        let target_cap = live
             .checked_add(1)
-            .and_then(|n| n.checked_mul(2))
             .and_then(usize::checked_next_power_of_two)
             .ok_or(LuaError::Limit(Limit::Memory))?
             .max(4);
-        let growth = size.saturating_sub(self.index.capacity());
+        let new_len = target_cap.max(self.entries.len());
+        let growth = new_len.saturating_sub(self.entries.capacity());
         let bytes = growth
-            .checked_mul(4)
+            .checked_mul(ENTRY_BYTES)
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        let work = self
-            .entries
-            .len()
-            .saturating_add(size)
-            .saturating_add(self.index.len())
-            .saturating_add(live);
+        let work = old_len
+            .saturating_add(new_len)
+            .saturating_add(live.saturating_mul(2));
         budget(1 + work as u64 / 8, bytes)?;
         if growth > 0 {
-            self.index.reserve_exact(size - self.index.len());
+            self.entries.reserve_exact(new_len - self.entries.len());
         }
-        self.entries.retain(|e| e.value != SlotVal::Nil);
-        self.index.clear();
-        self.index.resize(size, 0);
-        for e in 0..self.entries.len() {
-            self.place(e);
+        let mut write = 0usize;
+        for read in 0..old_len {
+            let e = self.entries[read];
+            if !e.value.is_nil() {
+                self.entries[write] = Entry {
+                    key: e.key,
+                    value: e.value,
+                    hash: e.hash,
+                    head: 0,
+                    next: 0,
+                };
+                write += 1;
+            }
         }
+        debug_assert_eq!(write, live);
+        for slot in write..self.entries.len() {
+            self.entries[slot] = Entry::EMPTY;
+        }
+        if new_len > self.entries.len() {
+            self.entries.resize(new_len, Entry::EMPTY);
+        }
+        self.hash_len = write as u32;
+        self.rebuild_buckets();
+        self.next_hint.set(0);
+        self.index_slot.set(0);
+        self.tmcache.set(0);
         Ok(())
     }
 
-    fn place(&mut self, entry: usize) {
-        let mask = self.index.len() - 1;
-        let mut slot = self.entries[entry].hash as usize & mask;
-        while self.index[slot] != 0 {
-            slot = (slot + 1) & mask;
+    fn rebuild_buckets(&mut self) {
+        let mask = self.entries.len() - 1;
+        for slot in 0..self.hash_len as usize {
+            let bucket = (self.entries[slot].hash as usize) & mask;
+            let prev = self.entries[bucket].head;
+            self.entries[slot].next = prev;
+            self.entries[bucket].head = slot as u32 + 1;
         }
-        self.index[slot] = entry as u32 + 1;
     }
 
-    /// Recomputes every entry's hash and rebuilds the open-addressing index in place (zero allocation).
+    /// Recomputes every entry's hash and rebuilds the bucket chains in place (zero allocation).
     pub(crate) fn rehash_in_place(&mut self, mut hash_of: impl FnMut(SlotVal) -> u64) {
-        if self.index.is_empty() {
+        if self.entries.is_empty() {
             return;
         }
-        self.index.fill(0);
-        for e in 0..self.entries.len() {
-            let key = self.entries[e].key;
+        for e in &mut self.entries {
+            e.head = 0;
+            e.next = 0;
+        }
+        let mask = self.entries.len() - 1;
+        for slot in 0..self.hash_len as usize {
+            let key = self.entries[slot].key;
             if key.is_nil() {
-                self.entries[e].hash = 0;
+                self.entries[slot].hash = 0;
                 continue;
             }
-            self.entries[e].hash = hash_of(key);
-            self.place(e);
+            let h32 = hash_of(key) as u32;
+            self.entries[slot].hash = h32;
+            let bucket = (h32 as usize) & mask;
+            let prev = self.entries[bucket].head;
+            self.entries[slot].next = prev;
+            self.entries[bucket].head = slot as u32 + 1;
         }
     }
 
@@ -635,7 +806,7 @@ impl Table {
                 Some(i) if i < self.array.len() => i + 1,
                 _ => {
                     let hint = self.next_hint.get() as usize;
-                    match self.entries.get(hint) {
+                    match self.entries_get(hint) {
                         Some(e) if e.key == key => self.array.len() + hint + 1,
                         _ => return None,
                     }
@@ -657,7 +828,7 @@ impl Table {
                 Some(i) if i < self.array.len() => i + 1,
                 _ => {
                     let hint = self.next_hint.get() as usize;
-                    let entry = match self.entries.get(hint) {
+                    let entry = match self.entries_get(hint) {
                         Some(e) if e.key == key => hint,
                         _ => self.find(key, hash()).ok_or(NextError::InvalidKey)?,
                     };
@@ -672,10 +843,11 @@ impl Table {
     /// table goes on.
     pub(crate) fn clear(&mut self) {
         self.array.fill(SlotVal::Nil);
-        for entry in &mut self.entries {
+        for entry in &mut self.entries[..self.hash_len as usize] {
             entry.value = SlotVal::Nil;
         }
         self.meta_mode = WeakMode::Strong;
+        self.tmcache.set(0);
     }
 
     /// Clears a dead weak array slot to `nil` during weak-table clearing.
@@ -695,11 +867,12 @@ impl Table {
             entry.key = SlotVal::Nil;
         }
         entry.value = SlotVal::Nil;
+        self.tmcache.set(0);
     }
 
     /// How many slots the table holds, set or not: the work of clearing it.
     pub(crate) fn slots(&self) -> usize {
-        self.array.len() + self.entries.len()
+        self.array.len() + self.hash_len as usize
     }
 
     /// The array part's values, for `unpack`, `concat` and the collector.
@@ -717,7 +890,7 @@ impl Table {
 
     /// How many hash entries the table holds, removed ones too: the collector's walk over them.
     pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.hash_len as usize
     }
 
     /// A hash entry's key and value (nil for a removed key), for the collector.
@@ -742,7 +915,7 @@ impl Table {
                 break;
             }
         }
-        for e in &self.entries {
+        for e in &self.entries[..self.hash_len as usize] {
             if visited == limit {
                 return None;
             }
@@ -774,7 +947,7 @@ impl Table {
                 count += 1;
             }
         }
-        for entry in &self.entries {
+        for entry in &self.entries[..self.hash_len as usize] {
             if visited == limit {
                 return None;
             }
@@ -801,7 +974,7 @@ impl Table {
                 return Some((false, visited));
             }
         }
-        for entry in &self.entries {
+        for entry in &self.entries[..self.hash_len as usize] {
             if visited == limit {
                 return None;
             }
@@ -821,7 +994,7 @@ impl Table {
     /// any live entry in `entries` implies either a non-positive-integer key or a hole at `L+1`.
     pub(crate) fn is_array_bounded(&self, limit: usize) -> Option<(bool, usize)> {
         let mut visited = 0usize;
-        for entry in &self.entries {
+        for entry in &self.entries[..self.hash_len as usize] {
             if visited == limit {
                 return None;
             }
@@ -863,7 +1036,7 @@ impl Table {
             }
         }
         let mut live_hash = 0usize;
-        for entry in &self.entries {
+        for entry in &self.entries[..self.hash_len as usize] {
             if visited == limit {
                 return None;
             }
@@ -884,13 +1057,21 @@ impl Table {
             dst.array.extend_from_slice(&self.array[..array_end]);
         }
         if live_hash > 0 {
-            for entry in &self.entries {
+            let mut slot = 0usize;
+            for entry in &self.entries[..self.hash_len as usize] {
                 if !entry.value.is_nil() {
-                    let slot = dst.entries.len();
-                    dst.entries.push(*entry);
-                    dst.place(slot);
+                    dst.entries[slot] = Entry {
+                        key: entry.key,
+                        value: entry.value,
+                        hash: entry.hash,
+                        head: 0,
+                        next: 0,
+                    };
+                    slot += 1;
                 }
             }
+            dst.hash_len = slot as u32;
+            dst.rebuild_buckets();
         }
         dst.meta_mode = self.meta_mode;
         dst

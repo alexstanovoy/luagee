@@ -2135,7 +2135,7 @@ impl Vm {
                         watched = self.missing_namespace(t);
                     }
                     match self.heap.table(t).metatable {
-                        Some(mt) => self.heap.raw_get(mt, SlotVal::String(self.names.index)),
+                        Some(mt) => self.raw_get_tm(mt, crate::table::TM_INDEX, self.names.index),
                         None => return Ok(IndexStep::Value(SlotVal::Nil, watched)),
                     }
                 }
@@ -2185,7 +2185,7 @@ impl Vm {
                     let present = !self.heap.raw_get(t, key).is_nil();
                     let handler = match self.heap.table(t).metatable {
                         Some(mt) if !present => {
-                            self.heap.raw_get(mt, SlotVal::String(self.names.newindex))
+                            self.raw_get_tm(mt, crate::table::TM_NEWINDEX, self.names.newindex)
                         }
                         _ => SlotVal::Nil,
                     };
