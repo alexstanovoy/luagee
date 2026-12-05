@@ -210,7 +210,29 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     match args.count {
         2 => {
             let value = vm.arg_slot(args, 1);
-            set(vm, t, n + 1, value)?;
+            let n_idx = n as usize;
+            let tbl = vm.heap.tables.get_mut(t);
+            if n_idx < tbl.array().len() {
+                vm.charge_fuel(1)?;
+                vm.heap.barrier(value);
+                if vm.heap.phase == crate::heap::Phase::Marking
+                    && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
+                {
+                    vm.heap.weak_dirty = true;
+                }
+                vm.heap.tables.get_mut(t).array_mut()[n_idx] = value;
+            } else if !value.is_nil() && vm.heap.fuel.left >= 2 && tbl.try_append_fast(n_idx, value)
+            {
+                vm.heap.fuel.left -= 2;
+                vm.heap.barrier(value);
+                if vm.heap.phase == crate::heap::Phase::Marking
+                    && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
+                {
+                    vm.heap.weak_dirty = true;
+                }
+            } else {
+                set(vm, t, n + 1, value)?;
+            }
         }
         3 => {
             let position = vm.check_integer(args, 1)?;
@@ -220,9 +242,44 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let moves = (i128::from(n) - i128::from(position) + 1)
                     .clamp(0, i128::from(u64::MAX)) as u64;
                 vm.charge_fuel(moves)?;
-                for i in (position..=n).rev() {
-                    let moved = get(vm, t, i);
-                    set(vm, t, i + 1, moved)?;
+                if position >= 1 {
+                    let pos_idx = (position - 1) as usize;
+                    let n_idx = n as usize;
+                    // Write the tail element `t[n + 1] = t[n]` through the full budgeted path so
+                    // array growth, hash migration, sparse demotion, and memory limits stay exact.
+                    let last = vm.heap.tables.get(t).array()[n_idx - 1];
+                    set(vm, t, n + 1, last)?;
+                    let remaining = moves - 1;
+                    if remaining > 0 {
+                        if n_idx <= vm.heap.tables.get(t).array().len() {
+                            vm.charge_fuel(remaining)?;
+                            if vm.heap.phase == crate::heap::Phase::Marking {
+                                if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
+                                    vm.heap.weak_dirty = true;
+                                }
+                                for idx in pos_idx..n_idx - 1 {
+                                    let moved = vm.heap.tables.get(t).array()[idx];
+                                    vm.heap.barrier(moved);
+                                }
+                            }
+                            vm.heap
+                                .tables
+                                .get_mut(t)
+                                .array_mut()
+                                .copy_within(pos_idx..n_idx - 1, pos_idx + 1);
+                        } else {
+                            // Sparse array was demoted to hash during `set(vm, t, n + 1, last)`.
+                            for i in (position..n).rev() {
+                                let moved = get(vm, t, i);
+                                set(vm, t, i + 1, moved)?;
+                            }
+                        }
+                    }
+                } else {
+                    for i in (position..=n).rev() {
+                        let moved = get(vm, t, i);
+                        set(vm, t, i + 1, moved)?;
+                    }
                 }
             }
             set(vm, t, position, value)?;
@@ -240,13 +297,26 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if position < 1 || position > n {
         return Ok(0);
     }
-    let removed = get(vm, t, position);
-    vm.charge_fuel((n - position).max(0) as u64)?;
-    for i in position..n {
-        let moved = get(vm, t, i + 1);
-        set(vm, t, i, moved)?;
+    let pos_idx = (position - 1) as usize;
+    let n_idx = n as usize;
+    let removed = vm.heap.tables.get(t).array()[pos_idx];
+    let moves = (n - position) as u64;
+    // Exact fuel parity: upfront shift fuel (`moves`) + `moves` writes + final nil write (`1`).
+    vm.charge_fuel(moves.saturating_mul(2).saturating_add(1))?;
+    if vm.heap.phase == crate::heap::Phase::Marking {
+        if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
+            vm.heap.weak_dirty = true;
+        }
+        for idx in (pos_idx + 1)..n_idx {
+            let moved = vm.heap.tables.get(t).array()[idx];
+            vm.heap.barrier(moved);
+        }
     }
-    set(vm, t, n, SlotVal::Nil)?;
+    let arr = vm.heap.tables.get_mut(t).array_mut();
+    if pos_idx + 1 < n_idx {
+        arr.copy_within(pos_idx + 1..n_idx, pos_idx);
+    }
+    arr[n_idx - 1] = SlotVal::Nil;
     vm.results_slots(&[removed])
 }
 
@@ -340,4 +410,65 @@ pub(crate) fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), Lu
     let (a, b) = (get(vm, t, i), get(vm, t, j));
     set(vm, t, i, b)?;
     set(vm, t, j, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{GcStress, Keys, Limits, Lua, Value};
+
+    #[test]
+    fn table_insert_and_remove_shifts_preserve_objects_order_and_gc_barriers() {
+        for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT,
+                Keys {
+                    hash: [31, 47],
+                    random: 0,
+                },
+            )
+            .unwrap();
+            lua.set_gc_stress(stress);
+            let out = lua
+                .exec(
+                    "table_shift",
+                    br#"
+                    local t = {}
+                    for i = 1, 40 do
+                        table.insert(t, { i })
+                    end
+                    assert(#t == 40)
+                    -- Insert at front, middle, and tail.
+                    table.insert(t, 1, { 0 })
+                    table.insert(t, 21, { 999 })
+                    table.insert(t, #t + 1, { 41 })
+                    assert(t[1][1] == 0 and t[2][1] == 1 and t[21][1] == 999 and t[43][1] == 41)
+                    -- Non-positive position uses hash fallback and shifts from 0..=#t0.
+                    local t0 = { [0] = { -2 }, { 10 } }
+                    table.insert(t0, 0, { -1 })
+                    assert(t0[0][1] == -1 and t0[1][1] == -2 and t0[2][1] == 10)
+                    -- Remove from front, middle, tail, and out-of-range.
+                    assert(table.remove(t, 1)[1] == 0)
+                    assert(table.remove(t, 20)[1] == 999)
+                    assert(table.remove(t)[1] == 41)
+                    assert(table.remove(t, 0) == nil)
+                    assert(table.remove(t, 999) == nil)
+                    assert(#t == 40)
+                    for i = 1, 40 do
+                        assert(t[i][1] == i, i)
+                    end
+                    -- Weak-value table shifted during GC still clears dead entries and preserves live ones.
+                    local zero, a, pinned, c = { 0 }, { 1 }, { 77 }, { 3 }
+                    local w = setmetatable({ a, pinned, c }, { __mode = "v" })
+                    table.insert(w, 1, zero)
+                    assert(table.remove(w, 1) == zero)
+                    a, c = nil, nil
+                    collectgarbage("collect")
+                    assert(w[1] == nil and w[2] == pinned and w[3] == nil)
+                    return true
+                "#,
+                )
+                .unwrap();
+            assert_eq!(out, vec![Value::Boolean(true)], "{stress:?}");
+        }
+    }
 }
