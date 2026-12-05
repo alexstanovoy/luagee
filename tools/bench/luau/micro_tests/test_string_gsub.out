@@ -1,0 +1,8 @@
+bench: string.gsub: remove spaces
+bench: string.gsub: replace newlines
+bench: string.gsub: replace word
+bench: string.gsub: no match
+bench: string.gsub: function replacement
+bench: string.gsub: short string
+bench: string.gsub: every character matches
+bench: string.gsub: separator prefix repeats

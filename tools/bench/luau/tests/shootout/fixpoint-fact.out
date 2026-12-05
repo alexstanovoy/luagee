@@ -1,0 +1,2 @@
+fixpoint-fact: fat10=3628800 inf=true
+bench: fixpoint-fact

@@ -1,0 +1,2 @@
+gc_kv: live=10000 sample=1000
+bench: GC: hashtable keys and values

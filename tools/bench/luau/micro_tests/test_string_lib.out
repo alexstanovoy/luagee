@@ -1,0 +1,4 @@
+bench: string: reverse/upper/lower (large)
+bench: string: reverse/upper/lower (unique)
+bench: string: rep (small)
+bench: string: rep (large)

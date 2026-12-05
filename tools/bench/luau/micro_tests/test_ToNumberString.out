@@ -1,0 +1,3 @@
+bench: tonumber
+bench: tostring
+bench: tostring-gc

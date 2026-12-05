@@ -1,0 +1,5 @@
+P2
+# mandelbrot set	-2	2	-2	2	64
+64	64	255
+109250
+bench: mandel
