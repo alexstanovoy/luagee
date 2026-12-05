@@ -24,7 +24,13 @@ libraries using their respective headers.
 | `micro` | 20 pure-Lua kernels: original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, `string.buffer`, `utf8`, and table extensions |
 | `host` | The same Lua callback and table/userdata scripts through native Rust (`luagee`) and the `Send` facade (`luagee_mlua`), plus 500,000 protected C → Lua → C round trips (`luagee_capi`) |
 | `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, Valkey scripting, LibDeflate compression and decompression, Fennel, mlcache, Jumper, Teal, and Inspect |
-| `all` | All three suites |
+| `awfy` | All 14 Are We Fast Yet benchmarks (`bounce`, `cd`, `deltablue`, `havlak`, `json`, `list`, `mandelbrot`, `nbody`, `permute`, `queens`, `richards`, `sieve`, `storage`, `towers`; see `tools/bench/awfy/SOURCES.md`) |
+| `luau` | 33 portable Luau `tests/` + `gc/` benchmarks (shootout, SunSpider, ZefBench, VibeMark67, core, GC; see `tools/bench/luau/SOURCES.md`) |
+| `luau-micro` | 42 portable Luau `micro_tests/` kernels (see `tools/bench/luau/SOURCES.md`) |
+| `luau-all` | Both `luau` and `luau-micro` (75 benchmarks) |
+| `all` | `micro`, `host`, and `macro` |
+
+Build all 22 cross-engine configurations from [docs/benchmarks.md](../../docs/benchmarks.md) into `temp/engines/` with `tools/bench/engines/build.sh` and run with `--engines matrix --allow-engine-failures --check-hash-seeds` to verify dual-hash-seed determinism on `luagee`, classify dialect/stdlib `n/a` skips explicitly, and exclude any engine failing verification or output matching from timing tables.
 
 For per-tick responsiveness tail-latency percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs), run `examples/bench_latency` over the 8 workloads in `tools/bench/latency/*.lua`.
 

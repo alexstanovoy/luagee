@@ -29,9 +29,36 @@ sys.path.insert(0, str(HERE.parent / "suites"))
 import wave2
 
 REF = ROOT / "temp/ref"
+ENGINES_DIR = ROOT / "temp/engines"
 SUITES = ROOT / "temp/suites"
 ENGINES = ("luagee", "luajit-interp", "luajit-jit", "lua51")
+MATRIX_ENGINES = (
+    "luagee",
+    "luajit-jit",
+    "luajit-interp",
+    "lua51",
+    "luau",
+    "luau-sandbox",
+    "moo",
+    "moo-sandbox",
+    "luars",
+    "luars-sandbox",
+    "remedy-lua",
+    "dellingr",
+    "omnilua-51",
+    "omnilua-sandbox",
+    "rilua",
+    "moonseed",
+    "piccolo",
+    "zenroom",
+    "zenroom-capped",
+    "lunita",
+    "rustia",
+    "slew",
+)
 JITS = ENGINES[1:3]
+HASH_SEEDS = ("17", "104729")
+MICRO_EXCLUDED_DIRS = ("host", "latency", "awfy", "luau", "engines")
 VERSION = 2
 FUEL_LIMIT = 1 << 40
 MEMORY_LIMIT = 512 << 20
@@ -187,12 +214,31 @@ def prepare_command(command):
 def references(args):
     luajit = REF / "luajit/src/luajit"
     lua51 = REF / "lua-5.1.5/src/lua"
-    if args.fetch and any(name != "luagee" for name in args.engines or ENGINES):
+    selected = args.engines or ENGINES
+    if args.fetch and any(name in ("luajit-interp", "luajit-jit", "lua51") for name in selected):
         prepare_command([ROOT / "tools/ref/build.sh"])
     return {
         "luajit-interp": [os.environ.get("LUAJIT") or str(luajit), "-joff"],
         "luajit-jit": [os.environ.get("LUAJIT") or str(luajit), "-jon"],
         "lua51": [os.environ.get("PUC_LUA") or str(lua51)],
+        "luau": [str(ENGINES_DIR / "luau_runner")],
+        "luau-sandbox": [str(ENGINES_DIR / "luau_runner"), "--sandbox"],
+        "moo": [str(ENGINES_DIR / "moo_runner")],
+        "moo-sandbox": [str(ENGINES_DIR / "moo_runner"), "--sandbox"],
+        "luars": [str(ENGINES_DIR / "luars_runner")],
+        "luars-sandbox": [str(ENGINES_DIR / "luars_runner"), "--sandbox"],
+        "remedy-lua": [str(ENGINES_DIR / "remedy_lua_runner")],
+        "dellingr": [str(ENGINES_DIR / "dellingr_runner")],
+        "omnilua-51": [str(ENGINES_DIR / "omnilua_runner"), "--51"],
+        "omnilua-sandbox": [str(ENGINES_DIR / "omnilua_runner"), "--sandbox"],
+        "rilua": [str(ENGINES_DIR / "rilua_runner")],
+        "moonseed": [str(ENGINES_DIR / "moonseed_runner")],
+        "piccolo": [str(ENGINES_DIR / "piccolo_runner")],
+        "zenroom": [str(ENGINES_DIR / "zenroom_runner")],
+        "zenroom-capped": [str(ENGINES_DIR / "zenroom_runner"), "--capped"],
+        "lunita": [str(ENGINES_DIR / "lunita_runner")],
+        "rustia": [str(ENGINES_DIR / "rustia_runner")],
+        "slew": [str(ENGINES_DIR / "slew_runner")],
     }
 
 
@@ -218,7 +264,7 @@ def engines_and_build(args, target, skipped):
         sources = {"luagee": ROOT} if "luagee" in commands else {}
         if "luagee" in commands and not args.no_build:
             examples = []
-            if args.suite in ("micro", "macro", "all") or args.wasm:
+            if args.suite in ("micro", "macro", "all", "awfy", "luau", "luau-micro", "luau-all") or args.wasm:
                 examples.extend(["--example", "lua"])
             if args.suite in ("host", "all"):
                 examples.extend(["--example", "bench_host", "--example", "bench_mlua"])
@@ -226,7 +272,7 @@ def engines_and_build(args, target, skipped):
                 examples.extend(["--example", "factorio_suite", "--example", "faf_suite",
                                  "--example", "corpus", "--example", "bevy_suite", "--example", "kividb_suite"])
             packages = ["-p", "luagee"]
-            if args.suite != "micro":
+            if args.suite in ("host", "macro", "all"):
                 packages.extend(["-p", "luagee_mlua"])
             prepare_command(["cargo", "build", "--release", "--locked", "--offline",
                              "--target-dir", target, *packages, *examples])
@@ -239,7 +285,7 @@ def engines_and_build(args, target, skipped):
 def micro_workloads(args, commands, skipped):
     folder = args.kernels.resolve()
     scripts = sorted(script for script in folder.rglob("*.lua")
-                     if folder != HERE or script.relative_to(HERE).parts[0] not in ("host", "latency"))
+                     if folder != HERE or script.relative_to(HERE).parts[0] not in MICRO_EXCLUDED_DIRS)
     if not scripts:
         raise ValueError("no kernels found")
     for script in scripts:
@@ -432,6 +478,206 @@ def wave2_workloads(args, commands, skipped, scratch):
             yield key, workload
 
 
+def suite_scripts(suite_name, folder, pattern, commands, args):
+    scripts = sorted(script for script in folder.rglob(pattern) if script.name != "bench_support.lua")
+    if not scripts:
+        raise ValueError(f"no {suite_name} workloads found in {folder}")
+    for script in scripts:
+        rel = script.relative_to(folder).as_posix()
+        name = f"{suite_name}/{rel}"
+        if getattr(args, "filter", None) and not re.search(args.filter, name):
+            continue
+        workload = Workload(suite_name, file_sha256(script))
+        lua_path = f"{script.parent.resolve()}/?.lua;;"
+        for engine, command in commands.items():
+            fuel = engine == "luagee" and not args.candidate
+            env = {"LUA_PATH": lua_path}
+            if fuel:
+                env["LUAGEE_BENCH_STATS"] = "1"
+            workload.invocations[engine] = Invocation(
+                [*command, str(script)], Output.adjacent(script, fuel=fuel), env, script.parent.resolve()
+            )
+        yield name, workload
+
+
+def awfy_workloads(args, commands):
+    yield from suite_scripts("awfy", HERE / "awfy", "run_*.lua", commands, args)
+
+
+def luau_workloads(args, commands, include_tests=True, include_micro=False):
+    base = HERE / "luau"
+    if include_tests:
+        for sub in ("tests", "gc"):
+            if (base / sub).is_dir():
+                for _, workload in suite_scripts("luau", base / sub, "*.lua", commands, args):
+                    script = Path(next(iter(workload.invocations.values())).command[-1])
+                    yield f"luau/{script.relative_to(base).as_posix()}", workload
+    if include_micro and (base / "micro_tests").is_dir():
+        for _, workload in suite_scripts("luau-micro", base / "micro_tests", "*.lua", commands, args):
+            script = Path(next(iter(workload.invocations.values())).command[-1])
+            yield f"luau/{script.relative_to(base).as_posix()}", workload
+
+
+def _line_from_stderr(stderr_text, script_path=None):
+    """Extract the Lua source line referenced by '<file>:<line>:' in stderr, if readable."""
+    match = re.search(r"@?([A-Za-z0-9_./-]+\.lua):(\d+):", stderr_text)
+    if not match:
+        return None
+    raw_file, lineno = match.group(1), int(match.group(2))
+    candidates = [Path(raw_file)]
+    if script_path is not None:
+        sp = Path(script_path)
+        candidates.extend([sp.parent / raw_file, sp.parent / Path(raw_file).name, sp])
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                lines = cand.read_text(errors="replace").splitlines()
+                if 1 <= lineno <= len(lines):
+                    return lines[lineno - 1]
+            except OSError:
+                continue
+    return None
+
+
+def _classify_source_line(line):
+    if re.search(r"\bassert\s*\(", line):
+        return "missing `assert` in stdlib"
+    if re.search(r"\b(?:pcall|xpcall)\s*\(", line):
+        return "missing `pcall`/`xpcall` in stdlib"
+    if re.search(r"\bmath\.pow\s*\(", line):
+        return "missing `math.pow` (removed in Lua 5.3/5.4)"
+    if re.search(r"(?<!\.)\bunpack\s*\(", line):
+        return "missing global `unpack` (Lua 5.2+/5.4 uses `table.unpack`)"
+    if re.search(r"\bgetfenv\s*\(", line):
+        return "missing `getfenv` (Lua 5.2+/5.4 dialect)"
+    if re.search(r"\bstring\.rep\s*\(", line):
+        return "missing `string.rep` in stdlib"
+    if re.search(r"\bstring\.format\s*\(", line):
+        return "missing `string.format` in stdlib"
+    if re.search(r"\bstring\.(?:gsub|find|match|gmatch)\s*\(", line):
+        return "missing `string` pattern library function"
+    if re.search(r"\bcoroutine\.", line):
+        return "missing `coroutine` library"
+    if re.search(r"\btable\.(?:insert|remove|sort|concat)\s*\(", line):
+        return "missing `table` library function"
+    if re.search(r"(?<!\.)\bload\s*\(", line):
+        return "missing `load` in stdlib"
+    return None
+
+
+def classify_na_reason(stderr_text, script_path=None, engine=None):
+    """Classify genuine dialect / missing-stdlib errors as explicit n/a reasons; return None for bugs/verification failures."""
+    text = stderr_text.strip()
+    lower = text.lower()
+    # Explicit verification / assertion failures are correctness failures, never n/a!
+    for fail_marker in (
+        "failed verification", "incorrect results", "benchmark failed", "bad checksum",
+        "checksum mismatch", "bad result", "wrong number of iterations", "test failed",
+        "assertion failed", "error: bad result", "wrong early hash", "wrong checksum",
+        "sha-1 empty string failed",
+    ):
+        if fail_marker in lower:
+            return None
+    if "module 'bit' not found" in lower or "attempt to index global 'bit'" in lower:
+        return "missing `bit`/`bit32` library (Lua 5.1)"
+    if "bit53.lua" in lower and ("invalid character '&'" in lower or "unexpected symbol" in lower or "syntax" in lower):
+        return "no Lua 5.3 bitwise operators or `bit`/`bit32` library"
+    if "hashindextable-53.lua" in lower or "mandelbrot-fn-53.lua" in lower:
+        if any(k in lower for k in ("invalid character", "unexpected symbol", "syntax", "expected")):
+            return "no Lua 5.3 bitwise operators"
+    if "long strings are not supported" in lower:
+        return "long string literals `[[...]]` unsupported in parser"
+    if "has more than 200 local variables" in lower:
+        return "exceeds Lua 5.1 200-local-variable limit"
+    if "bad argument #1 to 'load' (function expected" in lower:
+        return "Lua 5.1 `load` requires reader function (no string `load`)"
+    if (
+        ("to 'rep'" in lower or "to 'string.rep'" in lower)
+        and "number has no integer representation" in lower
+    ) or "expected integer string.rep count" in lower:
+        return "Lua 5.3/5.4 strict integer `string.rep` rejects float count"
+    if "global 'unpack'" in lower:
+        return "missing global `unpack` (Lua 5.2+/5.4 uses `table.unpack`)"
+    if "field 'pow'" in lower:
+        return "missing `math.pow` (removed in Lua 5.3/5.4)"
+    if "global 'assert'" in lower or ("attempt to call a nil value" in lower and "assert" in lower):
+        return "missing `assert` in stdlib"
+    if "global 'getfenv'" in lower or ("attempt to call" in lower and "getfenv" in lower):
+        return "missing `getfenv` (Lua 5.2+/5.4 dialect)"
+    if "global 'pcall'" in lower or "global 'xpcall'" in lower or ("attempt to call" in lower and ("pcall" in lower or "xpcall" in lower)):
+        return "missing `pcall`/`xpcall` in stdlib"
+    if "global 'coroutine'" in lower or ("attempt to index" in lower and "coroutine" in lower):
+        return "missing `coroutine` library"
+    if "field 'gsub'" in lower or "field 'find'" in lower or "field 'gmatch'" in lower or "field 'match'" in lower:
+        return "missing `string` pattern library function"
+    if "global 'load'" in lower or ("attempt to call" in lower and "load" in lower):
+        return "missing `load` in sandboxed stdlib"
+    if "global 'rawget'" in lower or "global '_g'" in lower:
+        return "missing `_G`/`rawget` in stdlib"
+    # Inspect the failing Lua source line when the engine reports file:line without naming the global/field.
+    if "attempt to call a nil value" in lower or "attempt to index a nil value" in lower:
+        line = _line_from_stderr(text, script_path)
+        if line is not None:
+            reason = _classify_source_line(line)
+            if reason is not None:
+                return reason
+    # Engines whose error messages omit file:line (moonseed, lunita, piccolo).
+    if script_path is not None:
+        sp = Path(script_path)
+        src = sp.read_text(errors="replace") if sp.is_file() else ""
+        if "luaerror(argument)" in lower and sp.name == "test_GC_hashtable_Keyval.lua":
+            return "Lua 5.3/5.4 strict integer `string.rep` rejects float count"
+        if "expected table, found nil" in lower and "rawget(_G" in src and engine in ("piccolo", "lunita"):
+            return "missing `_G` global table in stdlib"
+        if any(m in lower for m in ("luaerror(badcall)", "could not call a nil value", "expected function, found nil")):
+            if re.search(r"\bgetfenv\s*\(", src):
+                return "missing `getfenv` (Lua 5.2+/5.4 dialect)"
+            if re.search(r"\bmath\.pow\s*\(", src) and "math.pow or" not in src:
+                return "missing `math.pow` (removed in Lua 5.3/5.4)"
+            if re.search(r"(?<!\.)\bunpack\s*\(", src) and "table.unpack" not in src:
+                return "missing global `unpack` (Lua 5.2+/5.4 uses `table.unpack`)"
+            if re.search(r"\bcoroutine\.wrap\s*\(", src) and engine in ("lunita", "piccolo", "dellingr"):
+                return "missing `coroutine.wrap` in stdlib"
+            if engine == "piccolo":
+                missing_in_piccolo = (
+                    ("string.format", r"\bstring\.format\b"),
+                    ("string.rep", r"\bstring\.rep\b"),
+                    ("string.gsub", r"\bstring\.gsub\b"),
+                    ("string.find", r"\bstring\.find\b"),
+                    ("string.match", r"\bstring\.match\b"),
+                    ("string.gmatch", r"\bstring\.gmatch\b"),
+                    ("table.insert", r"\btable\.insert\b"),
+                    ("table.remove", r"\btable\.remove\b"),
+                    ("table.sort", r"\btable\.sort\b"),
+                    ("table.concat", r"\btable\.concat\b"),
+                    ("load", r"(?<!\.)\bload\s*\("),
+                )
+                found = [label for label, pat in missing_in_piccolo if re.search(pat, src)]
+                if found:
+                    return f"missing stdlib in piccolo ({', '.join(found[:3])})"
+    return None
+
+
+def run_raw(invocation, timeout, env):
+    """Execute invocation once without checking output, returning (rc, stdout, stderr, elapsed)."""
+    started = time.perf_counter()
+    deadline = started + timeout
+    with subprocess.Popen(invocation.command, cwd=invocation.cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env={**env, **invocation.env}, stdin=subprocess.DEVNULL,
+                          start_new_session=True) as process:
+        try:
+            stdout, stderr = read_output(process, deadline)
+            process.wait(timeout=max(0.001, deadline - time.perf_counter()))
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+    return process.returncode, bytes(stdout), bytes(stderr), time.perf_counter() - started
+
+
 def read_output(process, deadline):
     buffers = [bytearray(), bytearray()]
     with selectors.DefaultSelector() as selector:
@@ -459,7 +705,7 @@ def benchmark_environment():
                LC_ALL="C", TZ="UTC", RUST_TEST_THREADS="1")
     # Ignore user startup code, module search overrides and debug stress settings.
     for key in ("LUA_INIT", "LUA_PATH", "LUA_CPATH", "LUA_UPVALUES", "LUA_GC_STRESS", "LUAGEE_BENCH_STATS",
-                "FENNEL_PATH", "FENNEL_MACRO_PATH", "FENNEL_DEBUG"):
+                "LUA_HASH_SEED", "FENNEL_PATH", "FENNEL_MACRO_PATH", "FENNEL_DEBUG"):
         env.pop(key, None)
     return env
 
@@ -508,8 +754,15 @@ def build_sampler(scratch):
     return sampler
 
 def ratios(summaries):
-    pairs = (("luagee", "lua51"), ("luagee", "luajit-interp"), ("luagee", "luajit-jit"),
-             ("luagee_mlua", "luagee"))
+    pairs = [("luagee", "lua51"), ("luagee", "luajit-interp"), ("luagee", "luajit-jit"),
+             ("luagee_mlua", "luagee")]
+    seen = set(pairs)
+    for engines in summaries.values():
+        if "luagee" in engines:
+            for engine in engines:
+                if engine not in ("luagee", "luagee_mlua") and ("luagee", engine) not in seen:
+                    pairs.append(("luagee", engine))
+                    seen.add(("luagee", engine))
     by_workload = {}
     series = {}
     for kernel, engines in summaries.items():
@@ -527,10 +780,10 @@ def ratios(summaries):
 
 
 def summarize(samples, workloads):
-    grouped = {(name, engine): [] for name, workload in workloads.items() for engine in workload.invocations}
+    grouped = {}
     for sample in samples:
         if not sample["warmup"]:
-            grouped[sample["kernel"], sample["interpreter"]].append(sample)
+            grouped.setdefault((sample["kernel"], sample["interpreter"]), []).append(sample)
     summaries = {}
     for (name, engine), group in grouped.items():
         values = [sample["seconds"] for sample in group]
@@ -593,9 +846,95 @@ def collect_provenance(workloads, commands, sources):
     return source_records[ROOT], interpreters, invocations
 
 
+def check_luagee_hash_seeds(workloads, env, timeout):
+    """Run luagee twice with distinct hash seeds per workload and verify byte-identical output and fuel."""
+    records = {}
+    for name, workload in workloads.items():
+        if "luagee" not in workload.invocations:
+            continue
+        inv = workload.invocations["luagee"]
+        outputs = []
+        fuels = []
+        for seed in HASH_SEEDS:
+            rc, stdout, stderr, _ = run_raw(inv, timeout, {**env, "LUA_HASH_SEED": seed})
+            if rc != 0:
+                raise ValueError(f"{name}: luagee (hash_seed={seed}) failed ({rc}): {stderr[:400]!r}")
+            digest, fuel = inv.output.check(stdout, stderr)
+            outputs.append((stdout, digest))
+            fuels.append(fuel)
+        if outputs[0][0] != outputs[1][0]:
+            raise ValueError(
+                f"{name}: luagee hash-seed nondeterminism: seed {HASH_SEEDS[0]}={outputs[0][1]} != seed {HASH_SEEDS[1]}={outputs[1][1]}"
+            )
+        if fuels[0] != fuels[1]:
+            raise ValueError(
+                f"{name}: luagee hash-seed fuel mismatch: seed {HASH_SEEDS[0]}={fuels[0]} != seed {HASH_SEEDS[1]}={fuels[1]}"
+            )
+        records[name] = {"seeds": list(HASH_SEEDS), "stdout_sha256": outputs[0][1], "fuel": fuels[0], "identical": True}
+    return records
+
+
+def preflight_matrix(workloads, env, timeout, skipped, failures):
+    """Verify every (workload, engine) once; separate genuine n/a skips and correctness failures before timing."""
+    luagee_outputs = {}
+    for name, workload in workloads.items():
+        if "luagee" in workload.invocations:
+            inv = workload.invocations["luagee"]
+            rc, stdout, stderr, _ = run_raw(inv, timeout, env)
+            if rc != 0:
+                raise ValueError(f"{name}: luagee preflight failed ({rc}): {stderr[:400]!r}")
+            inv.output.check(stdout, stderr)
+            luagee_outputs[name] = stdout
+        active = {}
+        for engine, inv in workload.invocations.items():
+            if engine == "luagee":
+                active[engine] = inv
+                continue
+            try:
+                rc, stdout, stderr, _ = run_raw(inv, timeout, env)
+            except ValueError as error:
+                failures.append({"workload": name, "engine": engine, "kind": "timeout", "error": str(error)})
+                continue
+            if rc != 0:
+                err_text = stderr.decode("utf-8", errors="replace").strip()
+                out_text = stdout.decode("utf-8", errors="replace").strip()
+                script_path = Path(inv.command[-1]) if inv.command else None
+                reason = classify_na_reason(err_text, script_path=script_path, engine=engine)
+                if reason is not None:
+                    skipped.append({"workload": name, "engine": engine, "reason": reason,
+                                    "stderr": err_text[:240]})
+                else:
+                    failures.append({
+                        "workload": name, "engine": engine, "kind": "verification_or_runtime",
+                        "returncode": rc, "stderr": err_text[:400], "stdout": out_text[:400],
+                    })
+                continue
+            expected_bytes = luagee_outputs.get(name, inv.output.exact)
+            try:
+                inv.output.check(stdout, stderr)
+            except ValueError as error:
+                failures.append({
+                    "workload": name, "engine": engine, "kind": "output_mismatch",
+                    "error": str(error),
+                    "expected": (expected_bytes or b"").decode("utf-8", errors="replace")[:400],
+                    "got": stdout.decode("utf-8", errors="replace")[:400],
+                })
+                continue
+            if expected_bytes is not None and stdout != expected_bytes:
+                failures.append({
+                    "workload": name, "engine": engine, "kind": "output_mismatch_vs_luagee",
+                    "expected": expected_bytes.decode("utf-8", errors="replace")[:400],
+                    "got": stdout.decode("utf-8", errors="replace")[:400],
+                })
+                continue
+            active[engine] = inv
+        workload.invocations = active
+
+
 def measure(args, scratch):
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
     skipped = []
+    failures = []
     commands, sources = engines_and_build(args, target, skipped)
     selected = {}
     if args.suite in ("micro", "all"):
@@ -604,6 +943,14 @@ def measure(args, scratch):
         selected.update(host_workloads(args, target, commands, skipped, scratch))
     if args.suite in ("macro", "all"):
         selected.update(macro_workloads(args, target, commands, skipped, scratch))
+    if args.suite == "awfy":
+        selected.update(awfy_workloads(args, commands))
+    if args.suite == "luau":
+        selected.update(luau_workloads(args, commands, include_tests=True, include_micro=False))
+    if args.suite == "luau-micro":
+        selected.update(luau_workloads(args, commands, include_tests=False, include_micro=True))
+    if args.suite == "luau-all":
+        selected.update(luau_workloads(args, commands, include_tests=True, include_micro=True))
     workloads = {name: workload for name, workload in selected.items() if workload.invocations}
     if not workloads:
         raise ValueError("no available workloads for the selected suite and engines")
@@ -615,6 +962,15 @@ def measure(args, scratch):
         compiler_c = subprocess.check_output([*c_compiler(), "--version"], text=True, timeout=10)
     model = cpu_model()
     affinity = pin_cpu(args.cpu)
+    env = benchmark_environment()
+    hash_seed_checks = {}
+    if args.check_hash_seeds:
+        print(f"[hash-seeds] checking {len(workloads)} workloads on luagee...", file=sys.stderr, flush=True)
+        hash_seed_checks = check_luagee_hash_seeds(workloads, env, args.timeout)
+    if args.allow_engine_failures:
+        print(f"[preflight] verifying {len(workloads)} workloads x {len(commands)} engines...", file=sys.stderr, flush=True)
+        preflight_matrix(workloads, env, args.timeout, skipped, failures)
+        print(f"[preflight] done: skipped={len(skipped)} failures={len(failures)}", file=sys.stderr, flush=True)
     settings = {
         "suite": args.suite, "engines": list(commands), "fuel": FUEL_LIMIT, "memory_bytes": MEMORY_LIMIT,
         "runs": args.runs, "warmups": args.warmups, "timeout_seconds": args.timeout,
@@ -623,10 +979,13 @@ def measure(args, scratch):
     timestamp = datetime.now(timezone.utc).isoformat()
     samples = []
     known_fuel = {}
-    env = benchmark_environment()
-    for round_number in range(args.warmups + args.runs):
+    failed_pairs = set()
+    total_rounds = args.warmups + args.runs
+    for round_number in range(total_rounds):
+        phase = "warmup" if round_number < args.warmups else "measured"
+        print(f"[round {round_number + 1}/{total_rounds} ({phase})]", file=sys.stderr, flush=True)
         for kernel, workload in workloads.items():
-            order = list(workload.invocations)
+            order = [e for e in workload.invocations if (kernel, e) not in failed_pairs]
             if round_number % 2:
                 order.reverse()
             for engine in order:
@@ -636,12 +995,20 @@ def measure(args, scratch):
                     if previous != sample["fuel"]:
                         raise ValueError(f"fuel mismatch across samples: {previous} != {sample['fuel']}")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    if args.allow_engine_failures and engine != "luagee":
+                        failed_pairs.add((kernel, engine))
+                        failures.append({
+                            "workload": kernel, "engine": engine, "kind": "nondeterminism_or_runtime",
+                            "round": round_number, "error": str(error),
+                        })
+                        samples = [s for s in samples if not (s["kernel"] == kernel and s["interpreter"] == engine)]
+                        continue
                     raise ValueError(f"{kernel}: {engine}: {error}") from error
                 samples.append({"round": round_number, "warmup": round_number < args.warmups,
                                 "kernel": kernel, "interpreter": engine, "output_checked": True, **sample})
     summaries = summarize(samples, workloads)
     relative, means = ratios(summaries)
-    return {
+    report = {
         "schema_version": VERSION, "status": "passed", "timestamp": timestamp,
         "git_sha": source["revision"], "source": source, "compiler": compiler, "c_compiler": compiler_c,
         "machine": {"system": platform.system(), "release": platform.release(), "architecture": platform.machine(),
@@ -650,10 +1017,15 @@ def measure(args, scratch):
         "sampler_sha256": file_sha256(sampler) if sampler else None,
         "kernels": {name: {"suite": workload.suite, "sha256": workload.sha256,
                            "stdout_sha256": next(iter(workload.invocations.values())).output.sha256}
-                    for name, workload in workloads.items()},
+                    for name, workload in workloads.items() if workload.invocations},
         "samples": samples, "summaries": summaries, "ratios": relative, "geometric_means": means,
         "skipped": skipped,
     }
+    if failures or args.allow_engine_failures:
+        report["failures"] = failures
+    if hash_seed_checks:
+        report["hash_seed_checks"] = hash_seed_checks
+    return report
 
 
 def write_report(path, report):
@@ -693,6 +1065,9 @@ def print_measurement(report):
     for skipped in report["skipped"]:
         label = " / ".join(skipped[key] for key in ("workload", "engine") if key in skipped)
         print(f"Skipped {label}: {skipped['reason']}", file=sys.stderr)
+    for failure in report.get("failures", ()):
+        detail = failure.get("error") or failure.get("stderr") or failure.get("got") or ""
+        print(f"FAILED {failure['workload']} / {failure['engine']} ({failure['kind']}): {detail[:200]}", file=sys.stderr)
 
 
 def read_comparison(path):
@@ -762,14 +1137,19 @@ def compare(before_path, after_path, threshold):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("count", nargs="?", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--suite", choices=("micro", "host", "macro", "all"), default="micro")
-    parser.add_argument("--engines", nargs="+", metavar="ENGINE", help="space or comma separated engine names")
+    parser.add_argument("--suite", choices=("micro", "host", "macro", "all", "awfy", "luau", "luau-micro", "luau-all"), default="micro")
+    parser.add_argument("--engines", nargs="+", metavar="ENGINE", help="space or comma separated engine names (or 'matrix')")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmup", "--warmups", dest="warmups", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=120, help="per-process deadline in seconds")
     parser.add_argument("--cpu", type=int, help="CPU for timed samples (default: first available)")
     parser.add_argument("--fetch", action="store_true", help="fetch missing pinned references and suite inputs")
     parser.add_argument("--no-build", action="store_true", help="use existing release Rust binaries and libraries")
+    parser.add_argument("--filter", help="regex filter on workload names (for awfy/luau suites)")
+    parser.add_argument("--allow-engine-failures", action="store_true",
+                        help="record per-engine dialect skips (n/a) and correctness/determinism failures without aborting the matrix")
+    parser.add_argument("--check-hash-seeds", action="store_true",
+                        help="verify luagee produces identical output and fuel across two distinct hash seeds before timing")
     parser.add_argument("--kernels", type=Path, default=HERE)
     parser.add_argument("--json-out", "--output", dest="output", type=Path)
     parser.add_argument("--candidate", action="append", default=[], metavar="NAME=PATH")
@@ -780,9 +1160,16 @@ def parse_args():
     args = parser.parse_args()
     args.runs = args.count if args.count is not None else args.runs
     if args.engines is not None:
-        args.engines = [name for token in args.engines for name in token.split(",")]
-        if set(args.engines) - set(ENGINES) or len(set(args.engines)) != len(args.engines):
-            parser.error(f"--engines requires unique names from {', '.join(ENGINES)}")
+        expanded = []
+        for token in args.engines:
+            for name in token.split(","):
+                if name == "matrix":
+                    expanded.extend(MATRIX_ENGINES)
+                else:
+                    expanded.append(name)
+        args.engines = expanded
+        if set(args.engines) - set(MATRIX_ENGINES) or len(set(args.engines)) != len(args.engines):
+            parser.error(f"--engines requires unique names from {', '.join(MATRIX_ENGINES)} (or 'matrix')")
     if not 1 <= args.runs <= 100 or not 0 <= args.warmups <= 20 or not 0 < args.timeout <= 3600:
         parser.error("runs must be 1..100, warmup 0..20, timeout (0, 3600]")
     if args.candidate and (args.suite != "micro" or args.engines or args.fetch):

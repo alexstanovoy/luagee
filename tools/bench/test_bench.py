@@ -337,8 +337,66 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(len(workloads), 20)
         self.assertEqual(skipped, [])
         for name in workloads:
-            self.assertFalse(name.startswith("host/"), name)
-            self.assertFalse(name.startswith("latency/"), name)
+            for excluded in ("host/", "latency/", "awfy/", "luau/", "engines/"):
+                self.assertFalse(name.startswith(excluded), name)
+
+    def test_awfy_and_luau_suite_discovery(self):
+        import bench
+        args = SimpleNamespace(candidate=[], filter=None)
+        commands = {"luagee": ["luagee"], "lua51": ["lua"]}
+        awfy = dict(bench.awfy_workloads(args, commands))
+        self.assertEqual(len(awfy), 14)
+        luau_main = dict(bench.luau_workloads(args, commands, include_tests=True, include_micro=False))
+        self.assertEqual(len(luau_main), 33)
+        luau_micro = dict(bench.luau_workloads(args, commands, include_tests=False, include_micro=True))
+        self.assertEqual(len(luau_micro), 42)
+        for group in (awfy, luau_main, luau_micro):
+            for workload in group.values():
+                self.assertIn("LUA_PATH", workload.invocations["lua51"].env)
+                self.assertTrue(workload.invocations["luagee"].output.fuel)
+
+    def test_matrix_mode_separates_na_skips_from_correctness_failures_and_checks_hash_seeds(self):
+        kernel = self.folder / "answer.lua"
+        kernel.write_text("print(42)\n")
+        kernel.with_suffix(".out").write_text("42\n")
+        lua = self.fake_binary("release/examples/lua",
+                               "import os, sys\nprint(42)\n"
+                               "if os.environ.get('LUAGEE_BENCH_STATS') == '1': print('fuel=77', file=sys.stderr)")
+        jit_wrong = self.fake_binary("luajit",
+                                     "import sys\nprint(99 if sys.argv[1] == '-jon' else 42)")
+        puc_na = self.fake_binary("lua51",
+                                  "import sys\nprint(\"module 'bit' not found\", file=sys.stderr)\nraise SystemExit(1)")
+        output = self.folder / "matrix.json"
+        result = self.cli("--suite", "micro", "--engines", "luagee,luajit-interp,luajit-jit,lua51",
+                          "--warmup", 0, "--runs", 1, "--no-build", "--allow-engine-failures", "--check-hash-seeds",
+                          "--kernels", self.folder, "--json-out", output,
+                          env=dict(os.environ, LUAJIT=str(jit_wrong), PUC_LUA=str(puc_na),
+                                   CARGO_TARGET_DIR=str(lua.parents[2])))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text())
+        self.assertEqual(set(report["summaries"]["answer.lua"]), {"luagee", "luajit-interp"})
+        self.assertNotIn("luajit-jit", report["summaries"]["answer.lua"])
+        self.assertNotIn("lua51", report["summaries"]["answer.lua"])
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertEqual(report["failures"][0]["engine"], "luajit-jit")
+        self.assertEqual(report["failures"][0]["kind"], "output_mismatch")
+        self.assertEqual(len(report["skipped"]), 1)
+        self.assertEqual(report["skipped"][0]["engine"], "lua51")
+        self.assertIn("bit", report["skipped"][0]["reason"])
+        self.assertTrue(report["hash_seed_checks"]["answer.lua"]["identical"])
+
+    def test_classify_na_reason_distinguishes_dialect_skips_from_failures(self):
+        import bench
+        script = self.folder / "sample.lua"
+        script.write_text("local x = 1\nassert(x == 1)\n")
+        self.assertIsNotNone(bench.classify_na_reason("module 'bit' not found"))
+        self.assertIsNotNone(bench.classify_na_reason("long strings are not supported"))
+        self.assertIsNotNone(bench.classify_na_reason("bad argument #1 to 'load' (function expected, got string)"))
+        self.assertIsNotNone(bench.classify_na_reason("bad argument #2 to 'rep' (number has no integer representation)"))
+        self.assertIn("assert", bench.classify_na_reason(f"dellingr: @{script}:2: attempt to call a nil value", script, "dellingr"))
+        self.assertIsNone(bench.classify_na_reason("moo: mandelbrot failed verification"))
+        self.assertIsNone(bench.classify_na_reason("remedy_lua: Bad checksum 20828216.426"))
+        self.assertIsNone(bench.classify_na_reason("piccolo: runtime error: cannot multiply values", script, "piccolo"))
 
 
 if __name__ == "__main__":
