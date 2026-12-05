@@ -29,7 +29,6 @@ fn proto_cache_slot(proto: &Arc<Proto>) -> usize {
 }
 
 type HostCache = [Option<Arc<crate::heap::HostFn>>; super::HOST_CACHE_LEN];
-type ProtoCache = [Option<Arc<Proto>>; PROTO_CACHE_LEN];
 
 struct HotFrame {
     func: LocalHandle,
@@ -37,8 +36,19 @@ struct HotFrame {
     pc: usize,
     fuel: u64,
     proto_slot: usize,
+    proto_id: u32,
     frame_env: LocalHandle,
     uv_inline: [SlotVal; 4],
+}
+
+#[derive(Clone, Copy)]
+struct HotCtx {
+    index_name: LocalHandle,
+    mode_name: LocalHandle,
+    ipairs_fn: Option<LocalHandle>,
+    next_fn: Option<LocalHandle>,
+    call_depth: usize,
+    conts_len: usize,
 }
 
 #[inline(always)]
@@ -148,27 +158,26 @@ fn captured_value(heap: &crate::heap::Heap, value: SlotVal) -> SlotVal {
 /// `fuel` in registers with zero `LuaError` return slots; any slow path or allocation breaks out
 /// with `hot` updated for `Vm::run`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn run_hot_loop(
-    vm: &mut Vm,
-    proto_cache: Option<&ProtoCache>,
-    fallback_proto: Option<&Proto>,
+    protos: &[Option<Arc<Proto>>],
+    heap: &mut crate::heap::Heap,
+    stack: &mut Vec<SlotVal>,
+    frames: &mut Vec<Frame>,
+    top: &mut usize,
+    ctx: HotCtx,
     hot: &mut HotFrame,
 ) {
     let mut pc = hot.pc;
     let mut fuel = hot.fuel;
-    'hot_frame: loop {
-        let proto: &Proto = if let Some(cache) = proto_cache {
-            cache[hot.proto_slot].as_deref().expect("cached proto")
-        } else {
-            fallback_proto.expect("fallback proto")
-        };
+    'hot_frame: while let Some(proto) = protos.get(hot.proto_id as usize).and_then(Option::as_deref)
+    {
         let code = &proto.code[..];
         let consts = &proto.constants[..];
         let caches = &proto.caches[..];
         let uv_inline = &hot.uv_inline;
         let frame_env = hot.frame_env;
-        let regs = &mut vm.stack[hot.base..];
-        let heap = &mut vm.heap;
+        let regs = &mut stack[hot.base..];
         macro_rules! hot_rk {
             ($rk:expr) => {{
                 let raw = $rk.0;
@@ -300,7 +309,7 @@ fn run_hot_loop(
                         regs[usize::from(table)],
                         ks,
                         hint,
-                        vm.names.index,
+                        ctx.index_name,
                         &mut fuel,
                     ) {
                         regs[usize::from(a)] = val;
@@ -322,7 +331,7 @@ fn run_hot_loop(
                     };
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
                     if let Some(val) =
-                        hot_field_lookup(heap, receiver, ks, hint, vm.names.index, &mut fuel)
+                        hot_field_lookup(heap, receiver, ks, hint, ctx.index_name, &mut fuel)
                     {
                         let a = usize::from(a);
                         regs[a + 1] = receiver;
@@ -373,7 +382,7 @@ fn run_hot_loop(
                     let SlotVal::String(ks) = consts[usize::from(k)] else {
                         unreachable!("field op always uses a string constant key")
                     };
-                    if ks == vm.names.mode {
+                    if ks == ctx.mode_name {
                         break;
                     }
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
@@ -404,7 +413,7 @@ fn run_hot_loop(
                     let SlotVal::String(ks) = consts[usize::from(k)] else {
                         unreachable!("field op always uses a string constant key")
                     };
-                    if ks == vm.names.mode {
+                    if ks == ctx.mode_name {
                         break;
                     }
                     let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
@@ -730,7 +739,7 @@ fn run_hot_loop(
                     };
                     let control = regs[slot + 2];
                     let tbl = heap.tables.get(table);
-                    let next = if Some(function) == vm.ipairs_fn {
+                    let next = if Some(function) == ctx.ipairs_fn {
                         let SlotVal::Number(n) = control else {
                             break;
                         };
@@ -747,7 +756,7 @@ fn run_hot_loop(
                             break;
                         };
                         (!value.is_nil()).then_some((SlotVal::Number(next as f64), value))
-                    } else if Some(function) == vm.next_fn {
+                    } else if Some(function) == ctx.next_fn {
                         let affordable = usize::try_from(fuel - 2).unwrap_or(usize::MAX);
                         let Some((found, skipped)) = tbl.next_fast(control, affordable) else {
                             break;
@@ -760,7 +769,7 @@ fn run_hot_loop(
                     let results = slot + 3;
                     // Ordinary calls clear all scratch registers above the results before the next GC point.
                     regs[results..].fill(SlotVal::Nil);
-                    vm.top = hot.base + results + res_n;
+                    *top = hot.base + results + res_n;
                     if let Some((key, value)) = next {
                         regs[slot + 2] = key;
                         regs[results] = key;
@@ -784,9 +793,8 @@ fn run_hot_loop(
                     let SlotVal::Function(callee) = regs[usize::from(func)] else {
                         break;
                     };
-                    if !vm.conts.is_empty()
-                        || vm.frames.len() >= vm.limits.call_depth as usize
-                        || vm.frames.len() >= vm.frames.capacity()
+                    if frames.len().saturating_add(ctx.conts_len) >= ctx.call_depth
+                        || frames.len() >= frames.capacity()
                     {
                         break;
                     }
@@ -794,7 +802,7 @@ fn run_hot_loop(
                         proto: next_proto,
                         upvalues: next_upvalues,
                         env: next_env,
-                    } = vm.heap.functions.get(callee)
+                    } = heap.functions.get(callee)
                     else {
                         break;
                     };
@@ -806,32 +814,29 @@ fn run_hot_loop(
                     let params = usize::from(next_proto.params);
                     let registers = next_proto.registers;
                     let needed = first + usize::from(registers);
-                    if needed > vm.stack.capacity() {
+                    if needed > stack.capacity() {
                         break;
                     }
-                    let next_slot = if callee == hot.func {
-                        hot.proto_slot
+                    let next_proto_id = if callee == hot.func {
+                        hot.proto_id
                     } else {
-                        let Some(cache) = proto_cache else {
-                            break;
-                        };
-                        let s = proto_cache_slot(next_proto);
-                        if !matches!(&cache[s], Some(cached) if Arc::ptr_eq(cached, next_proto)) {
+                        let id = next_proto.pool_id.load(Ordering::Relaxed);
+                        if id == u32::MAX {
                             break;
                         }
-                        s
+                        id
                     };
                     let next_env = *next_env;
                     if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &vm.heap);
+                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
                         hot.frame_env = next_env;
-                        hot.proto_slot = next_slot;
+                        hot.proto_id = next_proto_id;
                         hot.func = callee;
                     }
                     let given = (usize::from(args) - 1).min(params);
-                    hot_fill_stack(&mut vm.stack, first + given, needed);
-                    vm.frames.last_mut().expect("a running frame").pc = pc + 1;
-                    vm.frames.push(Frame {
+                    hot_fill_stack(stack, first + given, needed);
+                    frames.last_mut().expect("a running frame").pc = pc + 1;
+                    frames.push(Frame {
                         function: callee,
                         pc: 0,
                         base: first,
@@ -853,56 +858,51 @@ fn run_hot_loop(
                     };
                     // A host can lower the limit while the frame is active. Protected continuations may
                     // contribute to the depth, so let push_frame compute it when the upper bound is too high.
-                    if vm.frames.len().saturating_add(vm.conts.len())
-                        > vm.limits.call_depth as usize
-                    {
+                    if frames.len().saturating_add(ctx.conts_len) > ctx.call_depth {
                         break;
                     }
                     let Function::Lua {
                         proto: next_proto,
                         upvalues: next_upvalues,
                         env: next_env,
-                    } = vm.heap.functions.get(callee)
+                    } = heap.functions.get(callee)
                     else {
                         break;
                     };
                     if next_proto.vararg {
                         break;
                     }
-                    let caller = *vm.frames.last().expect("a running frame");
+                    let caller = *frames.last().expect("a running frame");
                     let first = caller.slot + 1;
                     let params = usize::from(next_proto.params);
                     let registers = next_proto.registers;
                     let needed = first + usize::from(registers);
-                    if needed > vm.stack.capacity() {
+                    if needed > stack.capacity() {
                         break;
                     }
-                    let next_slot = if callee == hot.func {
-                        hot.proto_slot
+                    let next_proto_id = if callee == hot.func {
+                        hot.proto_id
                     } else {
-                        let Some(cache) = proto_cache else {
-                            break;
-                        };
-                        let s = proto_cache_slot(next_proto);
-                        if !matches!(&cache[s], Some(cached) if Arc::ptr_eq(cached, next_proto)) {
+                        let id = next_proto.pool_id.load(Ordering::Relaxed);
+                        if id == u32::MAX {
                             break;
                         }
-                        s
+                        id
                     };
                     let next_env = *next_env;
                     if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &vm.heap);
+                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
                         hot.frame_env = next_env;
-                        hot.proto_slot = next_slot;
+                        hot.proto_id = next_proto_id;
                         hot.func = callee;
                     }
                     let src = hot.base + usize::from(func);
                     let given = (usize::from(args) - 1).min(params);
                     for i in 0..=given {
-                        vm.stack[caller.slot + i] = vm.stack[src + i];
+                        stack[caller.slot + i] = stack[src + i];
                     }
-                    hot_fill_stack(&mut vm.stack, first + given, needed);
-                    let frame = vm.frames.last_mut().expect("a running frame");
+                    hot_fill_stack(stack, first + given, needed);
+                    let frame = frames.last_mut().expect("a running frame");
                     frame.function = callee;
                     frame.pc = 0;
                     frame.base = first;
@@ -915,50 +915,47 @@ fn run_hot_loop(
                 }
                 Op::Return { first, count } if count > 0 => {
                     let n = usize::from(count) - 1;
-                    if n >= VALUES_PER_FUEL || vm.frames.len() < 2 {
+                    if n >= VALUES_PER_FUEL || frames.len() < 2 {
                         break;
                     }
-                    let frame = *vm.frames.last().expect("a running frame");
+                    let frame = *frames.last().expect("a running frame");
                     if frame.flags != 0 || frame.want < 0 {
                         break;
                     }
-                    let caller = vm.frames[vm.frames.len() - 2];
+                    let caller = frames[frames.len() - 2];
                     let want = frame.want as usize;
                     let result_top = frame.slot + want;
                     let caller_top = caller.base + usize::from(caller.registers);
                     let target_len = caller_top.max(result_top);
-                    if target_len > vm.stack.capacity() {
+                    if target_len > stack.capacity() {
                         break;
                     }
                     if caller.function != hot.func {
-                        let Some(cache) = proto_cache else {
-                            break;
-                        };
                         let Function::Lua {
                             proto: cp,
                             upvalues: cuv,
                             env: cenv,
-                        } = vm.heap.functions.get(caller.function)
+                        } = heap.functions.get(caller.function)
                         else {
                             break;
                         };
-                        let s = proto_cache_slot(cp);
-                        if !matches!(&cache[s], Some(cached) if Arc::ptr_eq(cached, cp)) {
+                        let pid = cp.pool_id.load(Ordering::Relaxed);
+                        if pid == u32::MAX {
                             break;
                         }
-                        fill_uv_inline(&mut hot.uv_inline, cuv, cp, &vm.heap);
+                        fill_uv_inline(&mut hot.uv_inline, cuv, cp, heap);
                         hot.frame_env = *cenv;
-                        hot.proto_slot = s;
+                        hot.proto_id = pid;
                         hot.func = caller.function;
                     }
                     let src = hot.base + usize::from(first);
                     let kept = n.min(want);
                     for i in 0..kept {
-                        vm.stack[frame.slot + i] = vm.stack[src + i];
+                        stack[frame.slot + i] = stack[src + i];
                     }
-                    hot_fill_stack(&mut vm.stack, frame.slot + kept, target_len);
-                    vm.frames.pop();
-                    vm.top = result_top;
+                    hot_fill_stack(stack, frame.slot + kept, target_len);
+                    frames.pop();
+                    *top = result_top;
                     hot.base = caller.base;
                     pc = caller.pc;
                     fuel -= 1;
@@ -2199,6 +2196,7 @@ impl Vm {
             pc: 0,
             fuel: 0,
             proto_slot: 0,
+            proto_id: u32::MAX,
             frame_env: self.globals,
             uv_inline: [SlotVal::Nil; 4],
         };
@@ -2234,26 +2232,35 @@ impl Vm {
             if cur_func != Some(frame_func) || frame_cache_epoch != self.frame_cache_epoch {
                 cur_func = Some(frame_func);
                 frame_cache_epoch = self.frame_cache_epoch;
-                let Function::Lua {
-                    proto: next_proto,
-                    upvalues: next_upvalues,
-                    env,
-                } = self.heap.functions.get(frame_func)
-                else {
-                    unreachable!("a Lua frame")
-                };
-                hot.frame_env = *env;
-                fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &self.heap);
-                if let Some(cache) = proto_cache.as_deref_mut() {
-                    let slot = proto_cache_slot(next_proto);
-                    if !matches!(&cache[slot], Some(cached) if Arc::ptr_eq(cached, next_proto)) {
-                        RunCache::store_proto(&mut cache[slot], next_proto);
+                let (pid, env_h) = {
+                    let Function::Lua {
+                        proto: next_proto,
+                        upvalues: next_upvalues,
+                        env,
+                    } = self.heap.functions.get(frame_func)
+                    else {
+                        unreachable!("a Lua frame")
+                    };
+                    fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, &self.heap);
+                    if let Some(cache) = proto_cache.as_deref_mut() {
+                        let slot = proto_cache_slot(next_proto);
+                        if !matches!(&cache[slot], Some(cached) if Arc::ptr_eq(cached, next_proto))
+                        {
+                            RunCache::store_proto(&mut cache[slot], next_proto);
+                        }
+                        hot.proto_slot = slot;
+                    } else if !matches!(&fallback_proto, Some(cached) if Arc::ptr_eq(cached, next_proto))
+                    {
+                        RunCache::store_proto(&mut fallback_proto, next_proto);
                     }
-                    hot.proto_slot = slot;
-                } else if !matches!(&fallback_proto, Some(cached) if Arc::ptr_eq(cached, next_proto))
-                {
-                    RunCache::store_proto(&mut fallback_proto, next_proto);
-                }
+                    (next_proto.pool_id.load(Ordering::Relaxed), *env)
+                };
+                hot.frame_env = env_h;
+                hot.proto_id = if pid == u32::MAX {
+                    self.register_function_protos(frame_func)
+                } else {
+                    pid
+                };
             }
             hot.func = frame_func;
             hot.base = base;
@@ -2298,7 +2305,7 @@ impl Vm {
                     save_pc!(self, pc);
                     continue 'frame;
                 }
-                if !need_gc
+                let can_hot = !need_gc
                     && !self.gc_requested
                     && self.gc_stress == super::GcStress::Off
                     && self.heap.phase == crate::heap::Phase::Idle
@@ -2311,14 +2318,25 @@ impl Vm {
                             | Op::SetList { .. }
                             | Op::VarArg { .. }
                             | Op::NewCell { .. }
-                    )
-                {
+                    );
+                if can_hot {
                     hot.pc = pc;
                     hot.fuel = fuel;
+                    let ctx = HotCtx {
+                        index_name: self.names.index,
+                        mode_name: self.names.mode,
+                        ipairs_fn: self.ipairs_fn,
+                        next_fn: self.next_fn,
+                        call_depth: self.limits.call_depth as usize,
+                        conts_len: self.conts.len(),
+                    };
                     run_hot_loop(
-                        self,
-                        proto_cache.as_deref(),
-                        fallback_proto.as_deref(),
+                        &self.proto_pool,
+                        &mut self.heap,
+                        &mut self.stack,
+                        &mut self.frames,
+                        &mut self.top,
+                        ctx,
                         &mut hot,
                     );
                     pc = hot.pc;
@@ -2328,14 +2346,28 @@ impl Vm {
                         if hot.func != frame_func {
                             cur_func = Some(hot.func);
                             frame_func = hot.func;
-                            proto = if let Some(cache) = proto_cache.as_deref() {
-                                cache[hot.proto_slot].as_deref().expect("cached proto")
-                            } else {
-                                fallback_proto.as_deref().expect("fallback proto")
-                            };
-                            code = &proto.code[..];
+                            let next_proto = self.proto_pool[hot.proto_id as usize]
+                                .as_ref()
+                                .expect("registered proto");
+                            if let Some(cache) = proto_cache.as_deref_mut() {
+                                let slot = proto_cache_slot(next_proto);
+                                if !matches!(&cache[slot], Some(cached) if Arc::ptr_eq(cached, next_proto))
+                                {
+                                    RunCache::store_proto(&mut cache[slot], next_proto);
+                                }
+                                hot.proto_slot = slot;
+                            } else if !matches!(&fallback_proto, Some(cached) if Arc::ptr_eq(cached, next_proto))
+                            {
+                                RunCache::store_proto(&mut fallback_proto, next_proto);
+                            }
                         }
                     }
+                    proto = if let Some(cache) = proto_cache.as_deref() {
+                        cache[hot.proto_slot].as_deref().expect("cached proto")
+                    } else {
+                        fallback_proto.as_deref().expect("fallback proto")
+                    };
+                    code = &proto.code[..];
                 }
                 if fuel == 0 {
                     return Err(self.out_of_fuel_at(pc));
@@ -3614,16 +3646,34 @@ mod tests {
         vm.stack[slot] = SlotVal::Function(vm.next_fn.expect("builtin next"));
         vm.stack[slot + 1] = SlotVal::Table(state);
         vm.stack[slot + 4] = SlotVal::Table(state);
+        let proto_id = vm.register_proto(&proto);
         let mut hot = HotFrame {
             func: function,
             base: 0,
             pc,
             fuel: 2,
             proto_slot: 0,
+            proto_id,
             frame_env: vm.globals,
             uv_inline: [SlotVal::Nil; 4],
         };
-        run_hot_loop(vm, None, Some(&proto), &mut hot);
+        let ctx = HotCtx {
+            index_name: vm.names.index,
+            mode_name: vm.names.mode,
+            ipairs_fn: vm.ipairs_fn,
+            next_fn: vm.next_fn,
+            call_depth: vm.limits.call_depth as usize,
+            conts_len: vm.conts.len(),
+        };
+        run_hot_loop(
+            &vm.proto_pool,
+            &mut vm.heap,
+            &mut vm.stack,
+            &mut vm.frames,
+            &mut vm.top,
+            ctx,
+            &mut hot,
+        );
         assert_eq!(hot.pc, pc + 2);
         assert_eq!(
             vm.stack[slot + 4],
@@ -3803,5 +3853,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results, vec![Value::Boolean(true)]);
+    }
+
+    #[test]
+    fn run_cache_activates_and_proto_pool_sweeps_dead_chunks() {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [13, 29],
+                random: 0,
+            },
+        )
+        .unwrap();
+
+        // Executing a chunk via Lua::exec activates RunCache (native_depth == 1) and populates proto_pool.
+        let out = lua
+            .exec(
+                "pool_life",
+                br#"
+                local function keep_fn(x) return x + 1 end
+                local function drop_fn(x) return x * 2 end
+                keep = keep_fn
+                -- Also exercise hot-loop calls inside pcall and inside a coroutine.
+                local ok, r1 = pcall(function() return keep_fn(drop_fn(10)) end)
+                assert(ok and r1 == 21)
+                local co = coroutine.create(function(v)
+                    local function step(n) return n + 3 end
+                    coroutine.yield(step(v))
+                    return step(v + 1)
+                end)
+                local ok1, y1 = coroutine.resume(co, 5)
+                local ok2, y2 = coroutine.resume(co)
+                assert(ok1 and y1 == 8 and ok2 and y2 == 9)
+                return r1 + y1 + y2
+            "#,
+            )
+            .unwrap();
+        assert_eq!(out, vec![Value::Number(38.0)]);
+        assert!(
+            lua.vm().run_cache.is_some(),
+            "RunCache must be allocated and retained after Lua::exec"
+        );
+        let before = lua
+            .vm()
+            .proto_pool
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert!(before >= 4, "expected registered chunk + nested protos");
+
+        // Collect: only `keep` survives; the dead chunk root, drop_fn, pcall closure, and coroutine closures are evicted.
+        lua.collect().unwrap();
+        let after = lua
+            .vm()
+            .proto_pool
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert_eq!(after, 1, "only live closure proto should remain in pool");
+
+        // Surviving closure still executes via its stable pool_id.
+        let out2 = lua.exec("use_keep", b"return keep(41)").unwrap();
+        assert_eq!(out2, vec![Value::Number(42.0)]);
+
+        // Unlink and collect: pool becomes empty.
+        lua.set_global("keep", Value::Nil).unwrap();
+        lua.collect().unwrap();
+        assert!(lua.vm().proto_pool.is_empty());
     }
 }

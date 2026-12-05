@@ -14,6 +14,7 @@ mod interp;
 mod tests;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::Limit;
 use crate::Limits;
@@ -620,6 +621,13 @@ pub struct Vm {
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
     pub(crate) run_cache: Option<Box<RunCache>>,
+    /// Compiled prototypes split out of `Heap` so `run_hot_loop` can index `Proto`s by stable
+    /// `pool_id` with disjoint borrows across `Heap`/`stack`/`frames` at any `native_depth`.
+    pub(crate) proto_pool: Vec<Option<Arc<Proto>>>,
+    /// `gc_epoch` when each `proto_pool` slot was registered (guards newly compiled protos from
+    /// eviction at the end of an in-flight collection).
+    pub(crate) proto_epochs: Vec<u64>,
+    pub(crate) proto_free: Vec<u32>,
     /// Cached handles of the builtin `next` and `ipairs_aux` functions (matched by generation-safe `LocalHandle`).
     pub(crate) next_fn: Option<LocalHandle>,
     pub(crate) ipairs_fn: Option<LocalHandle>,
@@ -1041,6 +1049,9 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
+            proto_pool: Vec::new(),
+            proto_epochs: Vec::new(),
+            proto_free: Vec::new(),
             next_fn: None,
             ipairs_fn: None,
             frame_cache_epoch: 0,
@@ -1101,9 +1112,98 @@ impl Vm {
             print: None,
             loader: None,
             run_cache: None,
+            proto_pool: Vec::new(),
+            proto_epochs: Vec::new(),
+            proto_free: Vec::new(),
             next_fn: None,
             ipairs_fn: None,
             frame_cache_epoch: 0,
+        }
+    }
+
+    /// Registers a single compiled prototype in `self.proto_pool`, returning its stable slot ID.
+    pub(crate) fn register_proto(&mut self, proto: &Arc<Proto>) -> u32 {
+        let existing = proto.pool_id.load(Ordering::Relaxed);
+        if existing != u32::MAX {
+            return existing;
+        }
+        let id = if let Some(slot) = self.proto_free.pop() {
+            let idx = slot as usize;
+            self.proto_pool[idx] = Some(Arc::clone(proto));
+            self.proto_epochs[idx] = self.gc_epoch;
+            slot
+        } else {
+            let idx = self.proto_pool.len();
+            let Ok(slot) = u32::try_from(idx) else {
+                return u32::MAX;
+            };
+            if slot == u32::MAX {
+                return u32::MAX;
+            }
+            self.proto_pool.push(Some(Arc::clone(proto)));
+            self.proto_epochs.push(self.gc_epoch);
+            slot
+        };
+        proto.pool_id.store(id, Ordering::Relaxed);
+        id
+    }
+
+    /// Iteratively registers a prototype and all of its nested child prototypes in `self.proto_pool`.
+    pub(crate) fn register_proto_tree(&mut self, root: &Arc<Proto>) -> u32 {
+        let root_id = self.register_proto(root);
+        if !root.protos.is_empty() {
+            let mut pending: Vec<&Arc<Proto>> = root.protos.iter().collect();
+            while let Some(proto) = pending.pop() {
+                self.register_proto(proto);
+                pending.extend(proto.protos.iter());
+            }
+        }
+        root_id
+    }
+
+    /// Ensures the Lua function's prototype tree is registered in `self.proto_pool`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn register_function_protos(&mut self, function: LocalHandle) -> u32 {
+        let crate::heap::Function::Lua { proto, .. } = self.heap.functions.get(function) else {
+            return u32::MAX;
+        };
+        let root = Arc::clone(proto);
+        self.register_proto_tree(&root)
+    }
+
+    /// Evicts prototypes not visited in the completed GC cycle (and not registered during it).
+    pub(crate) fn sweep_proto_pool(&mut self) {
+        let epoch = self.gc_epoch;
+        for i in 0..self.proto_pool.len() {
+            let evict = match self.proto_pool[i].as_deref() {
+                Some(p) => {
+                    p.visited.load(Ordering::Relaxed) != epoch && self.proto_epochs[i] != epoch
+                }
+                None => false,
+            };
+            if evict {
+                if let Some(p) = self.proto_pool[i].take() {
+                    p.pool_id.store(u32::MAX, Ordering::Relaxed);
+                }
+                self.proto_free.push(i as u32);
+            }
+        }
+        let before = self.proto_pool.len();
+        while matches!(self.proto_pool.last(), Some(None)) {
+            self.proto_pool.pop();
+            self.proto_epochs.pop();
+        }
+        let after = self.proto_pool.len();
+        if after < before {
+            self.proto_free.retain(|&id| (id as usize) < after);
+        }
+        if self.gc_shrink
+            || (self.proto_pool.capacity() > 64 && after * 4 < self.proto_pool.capacity())
+        {
+            self.proto_pool.shrink_to_fit();
+            self.proto_epochs.shrink_to_fit();
+            self.proto_free.shrink_to_fit();
         }
     }
 

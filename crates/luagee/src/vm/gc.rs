@@ -1410,6 +1410,7 @@ impl Vm {
         self.heap.memory = live;
         self.heap.swept_delta = 0;
         self.heap.phase = Phase::Idle;
+        self.sweep_proto_pool();
         self.gc_shrink = false;
         if let Some(cache) = self.run_cache.as_mut() {
             cache.clear(self.gc_epoch);

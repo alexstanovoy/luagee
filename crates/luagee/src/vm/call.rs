@@ -629,7 +629,7 @@ impl Vm {
     /// `self.exec_cont_base`.
     pub(crate) fn execute(&mut self) -> Result<Exec, LuaError> {
         let mut cache = self.run_cache.take();
-        if cache.is_none() && self.native_depth == 0 {
+        if cache.is_none() && self.native_depth <= 1 {
             cache = Some(super::RunCache::boxed(self.gc_epoch));
         }
         let outcome = loop {
