@@ -14,7 +14,7 @@ mod utf8;
 
 use std::sync::Arc;
 
-use crate::heap::{Function, NativeFn, ResumableBuiltin};
+use crate::heap::{FastBuiltin, Function, NativeFn, ResumableBuiltin};
 use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
 use crate::vm::{Args, LuaError, Vm};
 
@@ -135,6 +135,22 @@ impl Vm {
         self.set_field(table, name, function)
     }
 
+    /// Sets `table[name]` to a fast-path-eligible builtin (inline in `run_hot_loop`, slow fallback `f`).
+    pub(crate) fn register_fast(
+        &mut self,
+        table: LocalHandle,
+        name: &'static str,
+        fast: FastBuiltin,
+        f: Native,
+    ) -> Result<(), LuaError> {
+        let function = Function::Native {
+            function: NativeFn::Fast(fast, f),
+            upvalues: Box::new([]),
+        };
+        let handle = SlotVal::Function(self.heap.new_function(function)?);
+        self.set_field(table, name, handle)
+    }
+
     /// Sets `table[name]` to a resumable builtin dispatched via VM continuation frames.
     pub(crate) fn register_resumable(
         &mut self,
@@ -179,16 +195,20 @@ impl Vm {
         self.library_with_resumable(name, functions, &[])
     }
 
-    /// A library table in the globals pre-sized for both regular and resumable builtins.
-    pub(crate) fn library_with_resumable(
+    /// A library table in the globals pre-sized for regular, fast-inline, and resumable builtins.
+    pub(crate) fn library_with_fast(
         &mut self,
         name: &str,
         functions: &[(&'static str, Native)],
+        fast: &[(&'static str, FastBuiltin, Native)],
         resumable: &[(&'static str, ResumableBuiltin)],
     ) -> Result<LocalHandle, LuaError> {
-        let table = self.allocate_table(0, functions.len() + resumable.len())?;
+        let table = self.allocate_table(0, functions.len() + fast.len() + resumable.len())?;
         for &(field, f) in functions {
             self.register(table, field, f)?;
+        }
+        for &(field, kind, f) in fast {
+            self.register_fast(table, field, kind, f)?;
         }
         for &(field, builtin) in resumable {
             self.register_resumable(table, field, builtin)?;
@@ -196,6 +216,16 @@ impl Vm {
         self.set_field(self.globals, name, SlotVal::Table(table))?;
         self.set_field(self.loaded, name, SlotVal::Table(table))?;
         Ok(table)
+    }
+
+    /// A library table in the globals pre-sized for both regular and resumable builtins.
+    pub(crate) fn library_with_resumable(
+        &mut self,
+        name: &str,
+        functions: &[(&'static str, Native)],
+        resumable: &[(&'static str, ResumableBuiltin)],
+    ) -> Result<LocalHandle, LuaError> {
+        self.library_with_fast(name, functions, &[], resumable)
     }
 
     /// The name a native error message gives the running function.

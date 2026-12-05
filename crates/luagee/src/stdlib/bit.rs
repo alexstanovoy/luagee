@@ -1,34 +1,46 @@
 //! LuaJIT's `bit` library: 32-bit operations on the doubles' integer values.
 
+use crate::heap::FastBuiltin;
 use crate::number::to_bit;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
-    vm.library(
+    vm.library_with_fast(
         "bit",
+        &[("tohex", tohex)],
         &[
-            ("tobit", |vm, a| unary(vm, a, |x| x)),
-            ("tohex", tohex),
-            ("bnot", |vm, a| unary(vm, a, |x| !x)),
-            ("band", |vm, a| fold(vm, a, |x, y| x & y)),
-            ("bor", |vm, a| fold(vm, a, |x, y| x | y)),
-            ("bxor", |vm, a| fold(vm, a, |x, y| x ^ y)),
-            ("lshift", |vm, a| {
+            ("tobit", FastBuiltin::BitToBit, |vm, a| unary(vm, a, |x| x)),
+            ("bnot", FastBuiltin::BitBnot, |vm, a| unary(vm, a, |x| !x)),
+            ("band", FastBuiltin::BitBand, |vm, a| {
+                fold(vm, a, |x, y| x & y)
+            }),
+            ("bor", FastBuiltin::BitBor, |vm, a| {
+                fold(vm, a, |x, y| x | y)
+            }),
+            ("bxor", FastBuiltin::BitBxor, |vm, a| {
+                fold(vm, a, |x, y| x ^ y)
+            }),
+            ("lshift", FastBuiltin::BitLshift, |vm, a| {
                 shift(vm, a, |x, n| ((x as u32) << n) as i32)
             }),
-            ("rshift", |vm, a| {
+            ("rshift", FastBuiltin::BitRshift, |vm, a| {
                 shift(vm, a, |x, n| ((x as u32) >> n) as i32)
             }),
-            ("arshift", |vm, a| shift(vm, a, |x, n| x >> n)),
-            ("rol", |vm, a| {
+            ("arshift", FastBuiltin::BitArshift, |vm, a| {
+                shift(vm, a, |x, n| x >> n)
+            }),
+            ("rol", FastBuiltin::BitRol, |vm, a| {
                 shift(vm, a, |x, n| (x as u32).rotate_left(n) as i32)
             }),
-            ("ror", |vm, a| {
+            ("ror", FastBuiltin::BitRor, |vm, a| {
                 shift(vm, a, |x, n| (x as u32).rotate_right(n) as i32)
             }),
-            ("bswap", |vm, a| unary(vm, a, i32::swap_bytes)),
+            ("bswap", FastBuiltin::BitBswap, |vm, a| {
+                unary(vm, a, i32::swap_bytes)
+            }),
         ],
+        &[],
     )
 }
 

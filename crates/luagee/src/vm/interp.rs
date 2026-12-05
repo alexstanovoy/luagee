@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::heap::{Function, LuaUpvalues, NativeFn, ResumableBuiltin};
+use crate::heap::{FastBuiltin, Function, LuaUpvalues, NativeFn, ResumableBuiltin};
 use crate::number;
 use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
 use crate::value::{LocalHandle, SlotVal, Value};
@@ -49,6 +49,257 @@ struct HotCtx {
     next_fn: Option<LocalHandle>,
     call_depth: usize,
     conts_len: usize,
+    math_mode: crate::MathMode,
+    can_fast_builtin: bool,
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_fast_builtin_call(
+    fast: FastBuiltin,
+    heap: &crate::heap::Heap,
+    regs: &mut [SlotVal],
+    f_idx: usize,
+    argc: usize,
+    want: usize,
+    fuel: u64,
+    math_mode: crate::MathMode,
+) -> Option<u64> {
+    if f_idx + want > regs.len() || f_idx + 1 + argc > regs.len() {
+        return None;
+    }
+    let (res, spent) = eval_fast_builtin(
+        fast,
+        heap,
+        &regs[f_idx + 1..f_idx + 1 + argc],
+        fuel,
+        math_mode,
+    )?;
+    if let (Some(val), true) = (res, want >= 1) {
+        regs[f_idx] = val;
+        regs[f_idx + 1..].fill(SlotVal::Nil);
+    } else {
+        regs[f_idx..].fill(SlotVal::Nil);
+    }
+    Some(spent)
+}
+
+#[inline(always)]
+fn eval_fast_builtin(
+    fast: FastBuiltin,
+    heap: &crate::heap::Heap,
+    call_args: &[SlotVal],
+    fuel: u64,
+    math_mode: crate::MathMode,
+) -> Option<(Option<SlotVal>, u64)> {
+    match fast {
+        FastBuiltin::BitToBit => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(f64::from(number::to_bit(x)))), 1))
+        }
+        FastBuiltin::BitBnot => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(f64::from(!number::to_bit(x)))), 1))
+        }
+        FastBuiltin::BitBswap => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((
+                Some(SlotVal::Number(f64::from(number::to_bit(x).swap_bytes()))),
+                1,
+            ))
+        }
+        FastBuiltin::BitBand | FastBuiltin::BitBor | FastBuiltin::BitBxor => {
+            let Some(&SlotVal::Number(first)) = call_args.first() else {
+                return None;
+            };
+            let total_fuel = 1 + (call_args.len() as u64 / 4);
+            if fuel < total_fuel {
+                return None;
+            }
+            let mut acc = number::to_bit(first);
+            match fast {
+                FastBuiltin::BitBand => {
+                    for &arg in &call_args[1..] {
+                        let SlotVal::Number(y) = arg else {
+                            return None;
+                        };
+                        acc &= number::to_bit(y);
+                    }
+                }
+                FastBuiltin::BitBor => {
+                    for &arg in &call_args[1..] {
+                        let SlotVal::Number(y) = arg else {
+                            return None;
+                        };
+                        acc |= number::to_bit(y);
+                    }
+                }
+                _ => {
+                    for &arg in &call_args[1..] {
+                        let SlotVal::Number(y) = arg else {
+                            return None;
+                        };
+                        acc ^= number::to_bit(y);
+                    }
+                }
+            }
+            Some((Some(SlotVal::Number(f64::from(acc))), total_fuel))
+        }
+        FastBuiltin::BitLshift
+        | FastBuiltin::BitRshift
+        | FastBuiltin::BitArshift
+        | FastBuiltin::BitRol
+        | FastBuiltin::BitRor => {
+            if call_args.len() < 2 {
+                return None;
+            }
+            let (SlotVal::Number(x), SlotVal::Number(n)) = (call_args[0], call_args[1]) else {
+                return None;
+            };
+            let x = number::to_bit(x);
+            let s = (number::to_bit(n) & 31) as u32;
+            let res = match fast {
+                FastBuiltin::BitLshift => ((x as u32) << s) as i32,
+                FastBuiltin::BitRshift => ((x as u32) >> s) as i32,
+                FastBuiltin::BitArshift => x >> s,
+                FastBuiltin::BitRol => (x as u32).rotate_left(s) as i32,
+                _ => (x as u32).rotate_right(s) as i32,
+            };
+            Some((Some(SlotVal::Number(f64::from(res))), 1))
+        }
+        FastBuiltin::StringByte => {
+            let Some(&SlotVal::String(s)) = call_args.first() else {
+                return None;
+            };
+            if call_args.len() >= 3 && !call_args[2].is_nil() {
+                return None;
+            }
+            let idx = match call_args.get(1) {
+                None | Some(SlotVal::Nil) => 1i64,
+                Some(&SlotVal::Number(n)) => i64::from(number::to_int32_indefinite(n)),
+                _ => return None,
+            };
+            let bytes = heap.string(s);
+            let len = bytes.len();
+            let first = if idx < 0 {
+                (len as i64 + idx + 1).max(0)
+            } else {
+                idx
+            };
+            let start = first.max(1);
+            let end = first.min(len as i64);
+            if start > end {
+                Some((None, 1))
+            } else if fuel < 2 {
+                None
+            } else {
+                Some((
+                    Some(SlotVal::Number(f64::from(bytes[start as usize - 1]))),
+                    2,
+                ))
+            }
+        }
+        FastBuiltin::StringLen => {
+            let Some(&SlotVal::String(s)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(heap.string(s).len() as f64)), 1))
+        }
+        FastBuiltin::MathAbs => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::abs(x))), 1))
+        }
+        FastBuiltin::MathFloor => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::floor(x))), 1))
+        }
+        FastBuiltin::MathCeil => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::ceil(x))), 1))
+        }
+        FastBuiltin::MathSqrt => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::sqrt(x))), 1))
+        }
+        FastBuiltin::MathRad => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::rad(x))), 1))
+        }
+        FastBuiltin::MathDeg => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            Some((Some(SlotVal::Number(number::math::deg(x))), 1))
+        }
+        FastBuiltin::MathSin => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            let res = if math_mode == crate::MathMode::Deterministic {
+                number::det::sin(x)
+            } else {
+                number::math::sin(x)
+            };
+            Some((Some(SlotVal::Number(res)), 1))
+        }
+        FastBuiltin::MathCos => {
+            let Some(&SlotVal::Number(x)) = call_args.first() else {
+                return None;
+            };
+            let res = if math_mode == crate::MathMode::Deterministic {
+                number::det::cos(x)
+            } else {
+                number::math::cos(x)
+            };
+            Some((Some(SlotVal::Number(res)), 1))
+        }
+        FastBuiltin::MathMin | FastBuiltin::MathMax => {
+            let Some(&SlotVal::Number(mut best)) = call_args.first() else {
+                return None;
+            };
+            let total_fuel = 1 + (call_args.len() as u64 / 4);
+            if fuel < total_fuel {
+                return None;
+            }
+            if fast == FastBuiltin::MathMin {
+                for &arg in &call_args[1..] {
+                    let SlotVal::Number(x) = arg else {
+                        return None;
+                    };
+                    if x < best {
+                        best = x;
+                    }
+                }
+            } else {
+                for &arg in &call_args[1..] {
+                    let SlotVal::Number(x) = arg else {
+                        return None;
+                    };
+                    if x > best {
+                        best = x;
+                    }
+                }
+            }
+            Some((Some(SlotVal::Number(best)), total_fuel))
+        }
+    }
 }
 
 #[inline(always)]
@@ -790,70 +1041,93 @@ fn run_hot_loop(
                     args,
                     results,
                 } if args > 0 && results > 0 => {
-                    let SlotVal::Function(callee) = regs[usize::from(func)] else {
+                    let f_idx = usize::from(func);
+                    let SlotVal::Function(callee) = regs[f_idx] else {
                         break;
                     };
-                    if frames.len().saturating_add(ctx.conts_len) >= ctx.call_depth
-                        || frames.len() >= frames.capacity()
-                    {
-                        break;
-                    }
-                    let Function::Lua {
-                        proto: next_proto,
-                        upvalues: next_upvalues,
-                        env: next_env,
-                    } = heap.functions.get(callee)
-                    else {
-                        break;
-                    };
-                    if next_proto.vararg {
-                        break;
-                    }
-                    let slot = hot.base + usize::from(func);
-                    let first = slot + 1;
-                    let params = usize::from(next_proto.params);
-                    let registers = next_proto.registers;
-                    let needed = first + usize::from(registers);
-                    if needed > stack.capacity() {
-                        break;
-                    }
-                    let next_proto_id = if callee == hot.func {
-                        hot.proto_id
-                    } else {
-                        let id = next_proto.pool_id.load(Ordering::Relaxed);
-                        if id == u32::MAX {
-                            break;
+                    match heap.functions.get(callee) {
+                        Function::Lua {
+                            proto: next_proto,
+                            upvalues: next_upvalues,
+                            env: next_env,
+                        } => {
+                            if frames.len().saturating_add(ctx.conts_len) >= ctx.call_depth
+                                || frames.len() >= frames.capacity()
+                                || next_proto.vararg
+                            {
+                                break;
+                            }
+                            let slot = hot.base + f_idx;
+                            let first = slot + 1;
+                            let params = usize::from(next_proto.params);
+                            let registers = next_proto.registers;
+                            let needed = first + usize::from(registers);
+                            if needed > stack.capacity() {
+                                break;
+                            }
+                            let next_proto_id = if callee == hot.func {
+                                hot.proto_id
+                            } else {
+                                let id = next_proto.pool_id.load(Ordering::Relaxed);
+                                if id == u32::MAX {
+                                    break;
+                                }
+                                id
+                            };
+                            let next_env = *next_env;
+                            if callee != hot.func {
+                                fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
+                                hot.frame_env = next_env;
+                                hot.proto_id = next_proto_id;
+                                hot.func = callee;
+                            }
+                            let given = (usize::from(args) - 1).min(params);
+                            hot_fill_stack(stack, first + given, needed);
+                            frames.last_mut().expect("a running frame").pc = pc + 1;
+                            frames.push(Frame {
+                                function: callee,
+                                pc: 0,
+                                base: first,
+                                slot,
+                                want: i32::from(results) - 1,
+                                registers,
+                                flags: 0,
+                                varargs: (0, 0),
+                                metamethod: None,
+                            });
+                            hot.base = first;
+                            pc = 0;
+                            fuel -= 1;
+                            continue 'hot_frame;
                         }
-                        id
-                    };
-                    let next_env = *next_env;
-                    if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
-                        hot.frame_env = next_env;
-                        hot.proto_id = next_proto_id;
-                        hot.func = callee;
+                        Function::Native {
+                            function: NativeFn::Fast(fast, _),
+                            ..
+                        } if ctx.can_fast_builtin => {
+                            let argc = usize::from(args) - 1;
+                            let want = usize::from(results) - 1;
+                            let Some(spent) = exec_fast_builtin_call(
+                                *fast,
+                                heap,
+                                regs,
+                                f_idx,
+                                argc,
+                                want,
+                                fuel,
+                                ctx.math_mode,
+                            ) else {
+                                break;
+                            };
+                            *top = hot.base + f_idx + want;
+                            pc += 1;
+                            fuel -= spent;
+                        }
+                        _ => break,
                     }
-                    let given = (usize::from(args) - 1).min(params);
-                    hot_fill_stack(stack, first + given, needed);
-                    frames.last_mut().expect("a running frame").pc = pc + 1;
-                    frames.push(Frame {
-                        function: callee,
-                        pc: 0,
-                        base: first,
-                        slot,
-                        want: i32::from(results) - 1,
-                        registers,
-                        flags: 0,
-                        varargs: (0, 0),
-                        metamethod: None,
-                    });
-                    hot.base = first;
-                    pc = 0;
-                    fuel -= 1;
-                    continue 'hot_frame;
                 }
                 Op::TailCall { func, args } if args > 0 => {
-                    let SlotVal::Function(callee) = regs[usize::from(func)] else {
+                    let f_idx = usize::from(func);
+                    let SlotVal::Function(callee) = regs[f_idx] else {
                         break;
                     };
                     // A host can lower the limit while the frame is active. Protected continuations may
@@ -896,7 +1170,7 @@ fn run_hot_loop(
                         hot.proto_id = next_proto_id;
                         hot.func = callee;
                     }
-                    let src = hot.base + usize::from(func);
+                    let src = hot.base + f_idx;
                     let given = (usize::from(args) - 1).min(params);
                     for i in 0..=given {
                         stack[caller.slot + i] = stack[src + i];
@@ -2083,7 +2357,7 @@ impl Vm {
                     .map_err(|e| self.locate(e, Some(pc)))
             }
             Function::Native {
-                function: NativeFn::Builtin(f),
+                function: NativeFn::Builtin(f) | NativeFn::Fast(_, f),
                 ..
             } => {
                 let f = *f;
@@ -2329,6 +2603,8 @@ impl Vm {
                         next_fn: self.next_fn,
                         call_depth: self.limits.call_depth as usize,
                         conts_len: self.conts.len(),
+                        math_mode: self.limits.math_mode,
+                        can_fast_builtin: self.native_depth < super::MAX_NATIVE_DEPTH,
                     };
                     run_hot_loop(
                         &self.proto_pool,
@@ -2950,7 +3226,7 @@ impl Vm {
                                 continue 'frame;
                             }
                             Function::Native {
-                                function: NativeFn::Builtin(f),
+                                function: NativeFn::Builtin(f) | NativeFn::Fast(_, f),
                                 ..
                             } => {
                                 let f = *f;
@@ -3664,6 +3940,8 @@ mod tests {
             next_fn: vm.next_fn,
             call_depth: vm.limits.call_depth as usize,
             conts_len: vm.conts.len(),
+            math_mode: vm.limits.math_mode,
+            can_fast_builtin: vm.native_depth < crate::vm::MAX_NATIVE_DEPTH,
         };
         run_hot_loop(
             &vm.proto_pool,
@@ -3920,5 +4198,75 @@ mod tests {
         lua.set_global("keep", Value::Nil).unwrap();
         lua.collect().unwrap();
         assert!(lua.vm().proto_pool.is_empty());
+    }
+
+    #[test]
+    fn fast_inline_builtins_preserve_semantics_coercions_math_mode_and_fuel() {
+        for mode in [crate::MathMode::Deterministic, crate::MathMode::Native] {
+            let mut lua = Lua::new(
+                Limits::DEFAULT.with_math_mode(mode),
+                Keys {
+                    hash: [53, 71],
+                    random: 0,
+                },
+            )
+            .unwrap();
+            let out = lua
+                .exec(
+                    "fast_builtins",
+                    br#"
+                    -- bit.* 1-arg, 2-arg, 4-arg fold, shifts, rotates, bswap, non-finite, coercion fallback
+                    assert(bit.tobit(0xffffffff) == -1)
+                    assert(bit.tobit(0/0) == 0 and bit.tobit(1/0) == 0)
+                    assert(bit.bnot(0) == -1)
+                    assert(bit.bswap(0x12345678) == 0x78563412)
+                    assert(bit.band(0xff, 0x0f) == 0x0f)
+                    assert(bit.bor(1, 2, 4, 8, 16) == 31)
+                    assert(bit.bxor(0xaa, 0x55, 0xff, 0x0f) == 0x0f)
+                    assert(bit.lshift(1, 5) == 32 and bit.rshift(-1, 24) == 255)
+                    assert(bit.arshift(-16, 2) == -4)
+                    assert(bit.rol(0x12345678, 8) == 0x34567812)
+                    assert(bit.ror(0x12345678, 8) == 0x78123456)
+                    assert(bit.band("15", 6) == 6) -- string coercion fallback
+                    local ok_bit = pcall(bit.band)
+                    assert(not ok_bit)
+
+                    -- string.byte & string.len (1-arg, 2-arg, negative, out-of-range, 3-arg multi-byte fallback, coercion)
+                    local s = "ABC"
+                    assert(string.len(s) == 3 and string.len(1234) == 4)
+                    assert(string.byte(s) == 65)
+                    assert(string.byte(s, 2) == 66 and string.byte(s, -1) == 67)
+                    assert(string.byte(s, 2.9) == 66)
+                    assert(string.byte(s, 0) == nil and string.byte(s, 99) == nil)
+                    local b1, b2, b3 = string.byte(s, 1, 3)
+                    assert(b1 == 65 and b2 == 66 and b3 == 67)
+                    local x, y = string.byte(s, 1)
+                    assert(x == 65 and y == nil)
+                    local n1, n2 = string.byte(s, 99)
+                    assert(n1 == nil and n2 == nil)
+                    assert(string.byte(987, 2) == 56) -- number coercion fallback
+
+                    -- math.* unary, extremum, NaN, and sin/cos
+                    assert(math.abs(-7.5) == 7.5 and math.floor(3.9) == 3 and math.ceil(3.1) == 4)
+                    assert(math.sqrt(9) == 3)
+                    assert(math.min(5, 2, 9, -1, 4) == -1)
+                    assert(math.max(5, 2, 9, -1, 4) == 9)
+                    local nan = 0 / 0
+                    assert(math.min(3, nan) == 3 and math.max(3, nan) == 3)
+                    assert(math.min(nan, 3) ~= math.min(nan, 3))
+                    assert(math.abs("-4") == 4) -- coercion fallback
+                    assert(math.sin(0) == 0 and math.cos(0) == 1)
+                    assert(math.deg(math.rad(180)) == 180)
+                    return math.sin(1.25), math.cos(1.25)
+                "#,
+                )
+                .unwrap();
+            let (exp_sin, exp_cos) = if mode == crate::MathMode::Deterministic {
+                (number::det::sin(1.25), number::det::cos(1.25))
+            } else {
+                (number::math::sin(1.25), number::math::cos(1.25))
+            };
+            assert_eq!(out, vec![Value::Number(exp_sin), Value::Number(exp_cos)]);
+        }
     }
 }

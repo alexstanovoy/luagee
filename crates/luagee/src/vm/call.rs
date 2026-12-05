@@ -432,7 +432,7 @@ impl Vm {
         };
         let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
         let (builtin, cached_host) = match native {
-            NativeFn::Builtin(f) => (Some(*f), None),
+            NativeFn::Builtin(f) | NativeFn::Fast(_, f) => (Some(*f), None),
             NativeFn::Resumable(_) => {
                 unreachable!("resumable builtins dispatch via start_resumable_builtin")
             }

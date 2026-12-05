@@ -641,9 +641,39 @@ pub(crate) enum ResumableBuiltin {
 }
 
 /// A native function: a builtin, a resumable builtin, or the host's.
+/// Leaf standard-library builtins that `run_hot_loop` can evaluate inline for direct scalar arguments,
+/// falling back to the paired slow-path `Native` function on coercions, wrong arity, or limit boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastBuiltin {
+    BitToBit,
+    BitBnot,
+    BitBand,
+    BitBor,
+    BitBxor,
+    BitLshift,
+    BitRshift,
+    BitArshift,
+    BitRol,
+    BitRor,
+    BitBswap,
+    StringByte,
+    StringLen,
+    MathAbs,
+    MathFloor,
+    MathCeil,
+    MathSqrt,
+    MathMin,
+    MathMax,
+    MathSin,
+    MathCos,
+    MathRad,
+    MathDeg,
+}
+
 #[derive(Clone)]
 pub(crate) enum NativeFn {
     Builtin(fn(&mut Vm, Args) -> Result<usize, LuaError>),
+    Fast(FastBuiltin, fn(&mut Vm, Args) -> Result<usize, LuaError>),
     Resumable(ResumableBuiltin),
     Host(Arc<HostFn>),
 }

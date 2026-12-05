@@ -3,27 +3,29 @@
 
 use super::base::MAX_RESULTS;
 use super::pattern::{Capture, CaptureBuf, FirstItem, Matcher, is_plain};
-use crate::heap::{Function, ResumableBuiltin};
+use crate::heap::{FastBuiltin, Function, ResumableBuiltin};
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
-    let string = vm.library_with_resumable(
+    let string = vm.library_with_fast(
         "string",
         &[
-            ("byte", byte),
             ("char", char),
             ("find", find),
             ("format", format),
             ("gmatch", gmatch),
-            ("len", len),
             ("lower", lower),
             ("match", match_),
             ("rep", rep),
             ("reverse", reverse),
             ("sub", sub),
             ("upper", upper),
+        ],
+        &[
+            ("byte", FastBuiltin::StringByte, byte),
+            ("len", FastBuiltin::StringLen, len),
         ],
         &[("gsub", ResumableBuiltin::StringGsub)],
     )?;

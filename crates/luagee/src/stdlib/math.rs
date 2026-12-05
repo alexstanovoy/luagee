@@ -2,6 +2,7 @@
 //! the numeric rule's one table; `random` from the host-seeded stream.
 
 use crate::MathMode;
+use crate::heap::FastBuiltin;
 use crate::number::{self, det, math};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
@@ -30,38 +31,51 @@ macro_rules! mode_fn {
 }
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
-    let table = vm.library(
+    let table = vm.library_with_fast(
         "math",
         &[
-            ("abs", |vm, a| unary(vm, a, math::abs)),
             mode_fn!(acos),
             mode_fn!(asin),
             mode_fn!(atan),
             mode_fn!("atan2", binary, det::atan2, math::atan2),
-            ("ceil", |vm, a| unary(vm, a, math::ceil)),
-            mode_fn!(cos),
             mode_fn!(cosh),
-            ("deg", |vm, a| unary(vm, a, math::deg)),
             mode_fn!(exp),
-            ("floor", |vm, a| unary(vm, a, math::floor)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
             mode_fn!("log", log_with, det::ln, math::ln),
             mode_fn!(log10),
-            ("max", |vm, a| extremum(vm, a, |x, best| x > best)),
-            ("min", |vm, a| extremum(vm, a, |x, best| x < best)),
             ("modf", modf),
             mode_fn!("pow", binary, det::pow, number::pow),
-            ("rad", |vm, a| unary(vm, a, math::rad)),
             ("random", random),
             ("randomseed", randomseed),
-            mode_fn!(sin),
             mode_fn!(sinh),
-            ("sqrt", |vm, a| unary(vm, a, math::sqrt)),
             mode_fn!(tan),
             mode_fn!(tanh),
         ],
+        &[
+            ("abs", FastBuiltin::MathAbs, |vm, a| unary(vm, a, math::abs)),
+            ("ceil", FastBuiltin::MathCeil, |vm, a| {
+                unary(vm, a, math::ceil)
+            }),
+            ("cos", FastBuiltin::MathCos, mode_fn!(cos).1),
+            ("deg", FastBuiltin::MathDeg, |vm, a| unary(vm, a, math::deg)),
+            ("floor", FastBuiltin::MathFloor, |vm, a| {
+                unary(vm, a, math::floor)
+            }),
+            ("max", FastBuiltin::MathMax, |vm, a| {
+                extremum(vm, a, |x, best| x > best)
+            }),
+            ("min", FastBuiltin::MathMin, |vm, a| {
+                extremum(vm, a, |x, best| x < best)
+            }),
+            ("rad", FastBuiltin::MathRad, |vm, a| unary(vm, a, math::rad)),
+            ("sin", FastBuiltin::MathSin, mode_fn!(sin).1),
+            ("sqrt", FastBuiltin::MathSqrt, |vm, a| {
+                unary(vm, a, math::sqrt)
+            }),
+        ],
+        &[],
     )?;
     vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;
     vm.set_field(table, "huge", SlotVal::Number(f64::INFINITY))?;
