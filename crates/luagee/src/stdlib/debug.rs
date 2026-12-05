@@ -59,9 +59,7 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             } else if let Some(frame) = vm.frame_at_level(level) {
                 let line = vm
                     .frame_proto(frame.function)
-                    .lines
-                    .get(frame.pc.saturating_sub(1))
-                    .copied();
+                    .line_at(frame.pc.saturating_sub(1));
                 (Some(frame.function), line)
             } else {
                 return vm.results_slots(&[SlotVal::Nil]);

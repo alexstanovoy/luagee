@@ -15,7 +15,22 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statem
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
 use crate::parser::{CaptureMode, ParseError, ParsedChunk};
-use crate::proto::{ArithOp, Capture, LocalInfo, Op, PIC_EMPTY, Proto, Rk, TableTemplate};
+use crate::proto::{
+    AUX_LINE_BIT, ArithOp, CMP_EQ, CMP_LE, CMP_LT, Capture, FieldSite, LocalInfo, OP_ADD_KR,
+    OP_ADD_RK, OP_ADD_RR, OP_ARITH_AUX, OP_CALL, OP_CLOSURE, OP_CLOSURE_LONG, OP_CMP_AUX,
+    OP_CONCAT, OP_DIV_KR, OP_DIV_RK, OP_DIV_RR, OP_DUPTABLE, OP_DUPTABLE_LONG, OP_EQ_RK, OP_EQ_RR,
+    OP_FOREACH_CALL, OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, OP_FORLOOP, OP_FORLOOP_LONG,
+    OP_FORLOOP1, OP_FORLOOP1_LONG, OP_FORPREP, OP_GETCELL, OP_GETFIELD, OP_GETFIELD_LONG,
+    OP_GETGLOBAL, OP_GETGLOBAL_LONG, OP_GETTABLE_AUX, OP_GETTABLE_K, OP_GETTABLE_R, OP_GETUPVAL,
+    OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG, OP_GETUPVAL_VAL, OP_JUMP, OP_LE_KR, OP_LE_RK,
+    OP_LE_RR, OP_LEN, OP_LOADBOOL, OP_LOADK, OP_LOADK_LONG, OP_LOADNIL, OP_LT_KR, OP_LT_RK,
+    OP_LT_RR, OP_MOD_RK, OP_MOD_RR, OP_MOVE, OP_MUL_KR, OP_MUL_RK, OP_MUL_RR, OP_NEG, OP_NEWCELL,
+    OP_NEWTABLE, OP_NEWTABLE_LONG, OP_NOT, OP_RETURN, OP_SELFFIELD, OP_SELFFIELD_LONG,
+    OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD, OP_SETFIELD_LONG, OP_SETGLOBAL, OP_SETGLOBAL_LONG,
+    OP_SETLIST, OP_SETLIST_LONG, OP_SETTABLE_AUX, OP_SETTABLE_KR, OP_SETTABLE_RK, OP_SETTABLE_RR,
+    OP_SETUPVAL, OP_SUB_KR, OP_SUB_RK, OP_SUB_RR, OP_TAILCALL, OP_TEST, OP_VARARG, Op, PIC_EMPTY,
+    Proto, Rk, TableTemplate, cmp_flags, test_flags,
+};
 use crate::value::{LocalHandle, SlotVal};
 use crate::work::{self, Work};
 
@@ -154,7 +169,7 @@ struct FunctionState {
     code: Vec<Op>,
     lines: Vec<u32>,
     constants: Vec<SlotVal>,
-    cache_count: usize,
+    sites: Vec<LocalHandle>,
     templates: Vec<TableTemplate>,
     numbers: BTreeMap<u64, u32>,
     strings: BTreeMap<LocalHandle, u32>,
@@ -182,7 +197,7 @@ impl FunctionState {
             code: Vec::new(),
             lines: Vec::new(),
             constants: Vec::new(),
-            cache_count: 0,
+            sites: Vec::new(),
             templates: Vec::new(),
             numbers: BTreeMap::new(),
             strings: BTreeMap::new(),
@@ -309,40 +324,67 @@ impl Compiler<'_> {
         f.code.len() - 1
     }
 
-    fn alloc_cache(&mut self) -> Option<u16> {
+    fn emit_aux(&mut self, op: Op, aux: u32) -> usize {
         let f = self.f();
-        let slot = u16::try_from(f.cache_count).ok()?;
-        f.cache_count += 1;
+        let pc = f.code.len();
+        let line = f.line;
+        f.code.push(op);
+        f.lines.push(line);
+        f.code.push(Op::aux(aux));
+        f.lines.push(line | AUX_LINE_BIT);
+        pc
+    }
+
+    fn emit_load_k(&mut self, a: u8, k: u32) {
+        if let Ok(k16) = u16::try_from(k) {
+            self.emit(Op::ad(OP_LOADK, a, k16));
+        } else {
+            self.emit_aux(Op::a_only(OP_LOADK_LONG, a), k);
+        }
+    }
+
+    fn alloc_site(&mut self, k: u32) -> Option<u16> {
+        let _ = u16::try_from(k).ok()?;
+        let f = self.f();
+        let Some(SlotVal::String(ks)) = f.constants.get(k as usize).copied() else {
+            return None;
+        };
+        let slot = u16::try_from(f.sites.len()).ok()?;
+        f.sites.push(ks);
         Some(slot)
     }
 
-    fn cached_key(&mut self, k: u32) -> Option<(u16, u16)> {
-        Some((u16::try_from(k).ok()?, self.alloc_cache()?))
+    fn emit_field_site(&mut self, op_short: u8, op_long: u8, a: u8, b: u8, site: u16) {
+        if let Ok(s8) = u8::try_from(site) {
+            self.emit(Op::abc(op_short, a, b, s8));
+        } else {
+            self.emit_aux(Op::ab(op_long, a, b), u32::from(site));
+        }
     }
 
     fn emit_get_global(&mut self, a: u8, k: u32) {
-        if let Some((k16, cache)) = self.cached_key(k) {
-            self.emit(Op::GetGlobal { a, k: k16, cache });
+        if let Some(site) = self.alloc_site(k) {
+            self.emit(Op::ad(OP_GETGLOBAL, a, site));
         } else {
-            self.emit(Op::GetGlobalLong { a, k });
+            self.emit_aux(Op::a_only(OP_GETGLOBAL_LONG, a), k);
         }
     }
 
     fn emit_set_global(&mut self, b: u8, k: u32) {
-        if let Some((k16, cache)) = self.cached_key(k) {
-            self.emit(Op::SetGlobal { b, k: k16, cache });
+        if let Some(site) = self.alloc_site(k) {
+            self.emit(Op::ad(OP_SETGLOBAL, b, site));
         } else {
-            self.emit(Op::SetGlobalLong { b, k });
+            self.emit_aux(Op::a_only(OP_SETGLOBAL_LONG, b), k);
         }
     }
 
-    fn string_key_index(&mut self, key: Rk) -> Option<u16> {
+    fn string_key_index(&mut self, key: Rk) -> Option<u32> {
         if key.0 < Rk::CONSTANT {
             return None;
         }
         let idx = usize::from(key.0 - Rk::CONSTANT);
         if matches!(self.f().constants.get(idx), Some(SlotVal::String(_))) {
-            u16::try_from(idx).ok()
+            u32::try_from(idx).ok()
         } else {
             None
         }
@@ -350,29 +392,44 @@ impl Compiler<'_> {
 
     fn emit_get_table(&mut self, a: u8, table: u8, key: Rk) {
         if let Some(k) = self.string_key_index(key) {
-            if let Some(cache) = self.alloc_cache() {
-                self.emit(Op::GetField { a, table, k, cache });
+            if let Some(site) = self.alloc_site(k) {
+                self.emit_field_site(OP_GETFIELD, OP_GETFIELD_LONG, a, table, site);
                 return;
             }
         }
-        self.emit(Op::GetTable { a, table, key });
+        if key.0 < Rk::CONSTANT {
+            self.emit(Op::abc(OP_GETTABLE_R, a, table, key.0 as u8));
+        } else if let Ok(k8) = u8::try_from(key.0 - Rk::CONSTANT) {
+            self.emit(Op::abc(OP_GETTABLE_K, a, table, k8));
+        } else {
+            self.emit_aux(Op::ab(OP_GETTABLE_AUX, a, table), u32::from(key.0));
+        }
     }
 
     fn emit_set_table(&mut self, table: u8, key: Rk, value: Rk) {
         if value.0 < Rk::CONSTANT {
             if let Some(k) = self.string_key_index(key) {
-                if let Some(cache) = self.alloc_cache() {
-                    self.emit(Op::SetField {
-                        table,
-                        value: value.0 as u8,
-                        k,
-                        cache,
-                    });
+                if let Some(site) = self.alloc_site(k) {
+                    self.emit_field_site(OP_SETFIELD, OP_SETFIELD_LONG, table, value.0 as u8, site);
                     return;
                 }
             }
         }
-        self.emit(Op::SetTable { table, key, value });
+        if key.0 < Rk::CONSTANT && value.0 < Rk::CONSTANT {
+            self.emit(Op::abc(OP_SETTABLE_RR, table, key.0 as u8, value.0 as u8));
+        } else if key.0 < Rk::CONSTANT
+            && let Ok(k8) = u8::try_from(value.0 - Rk::CONSTANT)
+        {
+            self.emit(Op::abc(OP_SETTABLE_RK, table, key.0 as u8, k8));
+        } else if value.0 < Rk::CONSTANT
+            && key.0 >= Rk::CONSTANT
+            && let Ok(k8) = u8::try_from(key.0 - Rk::CONSTANT)
+        {
+            self.emit(Op::abc(OP_SETTABLE_KR, table, k8, value.0 as u8));
+        } else {
+            let aux = u32::from(key.0) | (u32::from(value.0) << 16);
+            self.emit_aux(Op::a_only(OP_SETTABLE_AUX, table), aux);
+        }
     }
 
     fn pc(&mut self) -> usize {
@@ -380,20 +437,39 @@ impl Compiler<'_> {
     }
 
     fn jump(&mut self) -> usize {
-        self.emit(Op::Jump { offset: 0 })
+        self.emit(Op::jump(0))
     }
 
     /// Points the jump at `from` to `to`.
     fn patch(&mut self, from: usize, to: usize) {
-        let offset = to as i64 - from as i64 - 1;
-        let offset = i32::try_from(offset).expect("a function shorter than 2^31 instructions");
-        match &mut self.f().code[from] {
-            Op::Jump { offset: o }
-            | Op::ForPrep { offset: o, .. }
-            | Op::ForLoop { offset: o, .. }
-            | Op::ForLoop1 { offset: o, .. }
-            | Op::ForEachLoop { offset: o, .. } => *o = offset,
-            other => unreachable!("patching {other:?}"),
+        let code = &mut self.f().code;
+        match code[from].op() {
+            OP_JUMP => {
+                let offset = to as i64 - from as i64 - 1;
+                assert!(
+                    (-(1 << 23)..(1 << 23)).contains(&offset),
+                    "jump offset exceeds 24-bit signed range"
+                );
+                code[from] = Op::jump(offset as i32);
+            }
+            OP_FORPREP => {
+                let offset = to as i64 - from as i64 - 2;
+                let offset =
+                    i32::try_from(offset).expect("a function shorter than 2^31 instructions");
+                code[from + 1] = Op::aux(offset as u32);
+            }
+            other => unreachable!("patching opcode {other}"),
+        }
+    }
+
+    fn emit_loop_back(&mut self, op_short: u8, op_long: u8, a: u8, target: usize) {
+        let here = self.pc();
+        let back = (here + 1) - target;
+        if let Ok(d) = u16::try_from(back) {
+            self.emit(Op::ad(op_short, a, d));
+        } else {
+            let offset = (target as i64 - (here as i64 + 2)) as i32;
+            self.emit_aux(Op::a_only(op_long, a), offset as u32);
         }
     }
 
@@ -514,7 +590,7 @@ impl Compiler<'_> {
         self.scope.declare(&name, (function, position));
         let captured = capture != CaptureMode::None;
         if captured {
-            self.emit(Op::NewCell { a: register });
+            self.emit(Op::a_only(OP_NEWCELL, register));
         }
         Ok(captured)
     }
@@ -616,7 +692,7 @@ impl Compiler<'_> {
         }
         self.block(body, false, false)?;
         self.f().line = if line == 0 { 0 } else { end_line };
-        self.emit(Op::Return { first: 0, count: 1 });
+        self.emit(Op::ab(OP_RETURN, 0, 1));
         // The parameters are in no block: they end with the function.
         let f = self.functions.last().expect("the function being compiled");
         for local in f.locals.iter().rev() {
@@ -627,8 +703,13 @@ impl Compiler<'_> {
             code: f.code,
             lines: f.lines.into_boxed_slice(),
             constants: f.constants,
-            caches: (0..f.cache_count)
-                .map(|_| AtomicU64::new(PIC_EMPTY))
+            sites: f
+                .sites
+                .into_iter()
+                .map(|key| FieldSite {
+                    key,
+                    pic: AtomicU64::new(PIC_EMPTY),
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             templates: f.templates.into_boxed_slice(),
@@ -867,19 +948,13 @@ impl Compiler<'_> {
                 let register = self.alloc(1)?;
                 // A recursive function's cell must start empty even when this register held another local.
                 if self.captured[self.declared] != CaptureMode::None {
-                    self.emit(Op::LoadNil {
-                        a: register,
-                        count: 0,
-                    });
+                    self.emit(Op::ab(OP_LOADNIL, register, 0));
                 }
                 let captured = self.declare_local(name.clone(), register)?;
                 if captured {
                     let temp = self.alloc(1)?;
                     self.closure(body, temp)?;
-                    self.emit(Op::SetCell {
-                        cell: register,
-                        b: temp,
-                    });
+                    self.emit(Op::ab(OP_SETCELL, register, temp));
                 } else {
                     self.closure(body, register)?;
                 }
@@ -1001,24 +1076,24 @@ impl Compiler<'_> {
             Some(step) => self.expr_to_reg(step, r)?,
             None => {
                 let k = self.constant(SlotVal::Number(1.0))?;
-                self.emit(Op::LoadK { a: r, k });
+                self.emit_load_k(r, k);
             }
         }
         self.f().line = line;
-        let prep = self.emit(Op::ForPrep { a: base, offset: 0 });
+        let prep = self.emit_aux(Op::a_only(OP_FORPREP, base), 0);
         self.begin_block(true, false);
         let body_start = self.pc();
         let register = self.alloc(1)?;
         self.declare_local(var.clone(), register)?;
         self.block(body, false, false)?;
         self.f().line = line;
-        let back = self.emit(if step.is_none() {
-            Op::ForLoop1 { a: base, offset: 0 }
+        if step.is_none() {
+            self.emit_loop_back(OP_FORLOOP1, OP_FORLOOP1_LONG, base, body_start);
         } else {
-            Op::ForLoop { a: base, offset: 0 }
-        });
-        self.patch(back, body_start);
-        self.patch(prep, back + 1);
+            self.emit_loop_back(OP_FORLOOP, OP_FORLOOP_LONG, base, body_start);
+        }
+        let after_loop = self.pc();
+        self.patch(prep, after_loop);
         self.end_block()?;
         self.set_free(u32::from(base));
         Ok(())
@@ -1053,12 +1128,8 @@ impl Compiler<'_> {
         self.f().line = call_line;
         let f = self.alloc(3)?;
         self.set_free(u32::from(f));
-        self.emit(Op::ForEachCall {
-            a: base,
-            results: names.len() as u8,
-        });
-        let back = self.emit(Op::ForEachLoop { a: base, offset: 0 });
-        self.patch(back, body_start);
+        self.emit(Op::ab(OP_FOREACH_CALL, base, names.len() as u8));
+        self.emit_loop_back(OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, base, body_start);
         self.end_block()?;
         self.set_free(u32::from(base));
         Ok(())
@@ -1067,20 +1138,14 @@ impl Compiler<'_> {
     fn emit_store_var(&mut self, var: Var, source: u8) {
         match var {
             Var::Local(register, false) => {
-                self.emit(Op::Move {
-                    a: register,
-                    b: source,
-                });
+                self.emit(Op::ab(OP_MOVE, register, source));
             }
             Var::Local(register, true) => {
-                self.emit(Op::SetCell {
-                    cell: register,
-                    b: source,
-                });
+                self.emit(Op::ab(OP_SETCELL, register, source));
             }
             Var::Upvalue(upvalue, is_cell) => {
                 debug_assert!(is_cell, "assigned upvalues are always cells");
-                self.emit(Op::SetUpvalue { upvalue, b: source });
+                self.emit(Op::ab(OP_SETUPVAL, upvalue, source));
             }
             Var::Global(k) => {
                 self.emit_set_global(source, k);
@@ -1138,10 +1203,7 @@ impl Compiler<'_> {
                         copy
                     } else {
                         let copy = self.alloc(1)?;
-                        self.emit(Op::Move {
-                            a: copy,
-                            b: register,
-                        });
+                        self.emit(Op::ab(OP_MOVE, copy, register));
                         *saved = Some(copy);
                         copy
                     };
@@ -1163,10 +1225,11 @@ impl Compiler<'_> {
         }
         // The frame is scanned for GC roots even after the compiler reclaims these slots.
         if saved_key_start < first {
-            self.emit(Op::LoadNil {
-                a: saved_key_start,
-                count: first - saved_key_start - 1,
-            });
+            self.emit(Op::ab(
+                OP_LOADNIL,
+                saved_key_start,
+                first - saved_key_start - 1,
+            ));
         }
         self.set_free(base);
         Ok(())
@@ -1177,19 +1240,13 @@ impl Compiler<'_> {
             if matches!(single.kind, ExprKind::Call(..) | ExprKind::Method(..)) {
                 let base = self.alloc(0)?;
                 let args = self.call_setup(single)?;
-                self.emit(Op::TailCall { func: base, args });
-                self.emit(Op::Return {
-                    first: base,
-                    count: 0,
-                });
+                self.emit(Op::ab(OP_TAILCALL, base, args));
+                self.emit(Op::ab(OP_RETURN, base, 0));
                 return Ok(());
             }
             if let ExprKind::Name(name) = &single.kind {
                 if let Var::Local(register, false) = self.resolve(name)? {
-                    self.emit(Op::Return {
-                        first: register,
-                        count: 2,
-                    });
+                    self.emit(Op::ab(OP_RETURN, register, 2));
                     return Ok(());
                 }
             }
@@ -1198,16 +1255,10 @@ impl Compiler<'_> {
         let open = values.last().is_some_and(Expr::is_multi);
         if open {
             self.expr_list_open(values)?;
-            self.emit(Op::Return {
-                first: base,
-                count: 0,
-            });
+            self.emit(Op::ab(OP_RETURN, base, 0));
         } else {
             self.expr_list(values, values.len())?;
-            self.emit(Op::Return {
-                first: base,
-                count: values.len() as u8 + 1,
-            });
+            self.emit(Op::ab(OP_RETURN, base, values.len() as u8 + 1));
         }
         Ok(())
     }
@@ -1236,10 +1287,7 @@ impl Compiler<'_> {
         let given = values.len();
         if given < count {
             let first = self.alloc((count - given) as u32)?;
-            self.emit(Op::LoadNil {
-                a: first,
-                count: (count - given - 1) as u8,
-            });
+            self.emit(Op::ab(OP_LOADNIL, first, (count - given - 1) as u8));
         }
         self.set_free(base + count as u32);
         Ok(())
@@ -1279,16 +1327,11 @@ impl Compiler<'_> {
         self.set_free(base);
         let a = self.alloc(2)?;
         let k = self.string_constant(name)?;
-        if let Some((k16, cache)) = self.cached_key(k) {
-            self.emit(Op::SelfField {
-                a,
-                object,
-                k: k16,
-                cache,
-            });
+        if let Some(site) = self.alloc_site(k) {
+            self.emit_field_site(OP_SELFFIELD, OP_SELFFIELD_LONG, a, object, site);
         } else {
             let key = self.rk_constant(k)?;
-            self.emit(Op::SelfMethod { a, object, key });
+            self.emit_aux(Op::ab(OP_SELFMETHOD_AUX, a, object), u32::from(key.0));
         }
         self.set_free(base + 2);
         Ok(())
@@ -1314,11 +1357,7 @@ impl Compiler<'_> {
     fn call(&mut self, e: &Expr, want: Want) -> Compile<()> {
         let base = self.alloc(0)?;
         let args = self.call_setup(e)?;
-        self.emit(Op::Call {
-            func: base,
-            args,
-            results: want.encode(),
-        });
+        self.emit(Op::abc(OP_CALL, base, args, want.encode()));
         self.set_free(u32::from(base));
         Ok(())
     }
@@ -1335,10 +1374,7 @@ impl Compiler<'_> {
                     ));
                 }
                 let a = self.alloc(0)?;
-                self.emit(Op::VarArg {
-                    a,
-                    count: want.encode(),
-                });
+                self.emit(Op::ab(OP_VARARG, a, want.encode()));
             }
             _ => self.call(e, want)?,
         }
@@ -1379,7 +1415,7 @@ impl Compiler<'_> {
             return Ok(Rk(Rk::CONSTANT + k as u16));
         }
         let r = self.alloc(1)?;
-        self.emit(Op::LoadK { a: r, k });
+        self.emit_load_k(r, k);
         Ok(Rk(u16::from(r)))
     }
 
@@ -1417,18 +1453,14 @@ impl Compiler<'_> {
         if let Some(value) = self.constant_of(e)? {
             match value {
                 SlotVal::Nil => {
-                    self.emit(Op::LoadNil { a: reg, count: 0 });
+                    self.emit(Op::ab(OP_LOADNIL, reg, 0));
                 }
                 SlotVal::Boolean(b) => {
-                    self.emit(Op::LoadBool {
-                        a: reg,
-                        value: b,
-                        skip: false,
-                    });
+                    self.emit(Op::abc(OP_LOADBOOL, reg, u8::from(b), 0));
                 }
                 _ => {
                     let k = self.constant(value)?;
-                    self.emit(Op::LoadK { a: reg, k });
+                    self.emit_load_k(reg, k);
                 }
             }
             self.set_free(saved);
@@ -1449,7 +1481,7 @@ impl Compiler<'_> {
             {
                 let temp = self.alloc(1)?;
                 self.expr_to_reg(e, temp)?;
-                self.emit(Op::Move { a: reg, b: temp });
+                self.emit(Op::ab(OP_MOVE, reg, temp));
             }
             ExprKind::Dots => {
                 self.set_free(u32::from(reg));
@@ -1464,23 +1496,17 @@ impl Compiler<'_> {
             ExprKind::Name(name) => match self.resolve(name)? {
                 Var::Local(register, false) => {
                     if register != reg {
-                        self.emit(Op::Move {
-                            a: reg,
-                            b: register,
-                        });
+                        self.emit(Op::ab(OP_MOVE, reg, register));
                     }
                 }
                 Var::Local(register, true) => {
-                    self.emit(Op::GetCell {
-                        a: reg,
-                        cell: register,
-                    });
+                    self.emit(Op::ab(OP_GETCELL, reg, register));
                 }
                 Var::Upvalue(upvalue, true) => {
-                    self.emit(Op::GetUpvalue { a: reg, upvalue });
+                    self.emit(Op::ab(OP_GETUPVAL, reg, upvalue));
                 }
                 Var::Upvalue(upvalue, false) => {
-                    self.emit(Op::GetUpvalueVal { a: reg, upvalue });
+                    self.emit(Op::ab(OP_GETUPVAL_VAL, reg, upvalue));
                 }
                 Var::Global(k) => {
                     self.emit_get_global(reg, k);
@@ -1490,19 +1516,18 @@ impl Compiler<'_> {
                 if let (ExprKind::Name(obj), ExprKind::String(field)) = (&table.kind, &key.kind) {
                     if let Var::Upvalue(upvalue, false) = self.resolve(obj)? {
                         let k = self.string_constant(field)?;
-                        if let Ok(k) = u16::try_from(k) {
-                            if let Some(cache) = self.alloc_cache() {
-                                self.f().line = e.line;
-                                self.emit(Op::GetUpvalueField {
-                                    a: reg,
-                                    upvalue,
-                                    k,
-                                    cache,
-                                });
-                                self.set_free(saved);
-                                self.leave();
-                                return Ok(());
-                            }
+                        if let Some(site) = self.alloc_site(k) {
+                            self.f().line = e.line;
+                            self.emit_field_site(
+                                OP_GETUPVAL_FIELD,
+                                OP_GETUPVAL_FIELD_LONG,
+                                reg,
+                                upvalue,
+                                site,
+                            );
+                            self.set_free(saved);
+                            self.leave();
+                            return Ok(());
                         }
                     }
                 }
@@ -1516,9 +1541,9 @@ impl Compiler<'_> {
                 let b = self.expr_to_any(inner)?;
                 self.f().line = e.line;
                 self.emit(match op {
-                    UnOp::Neg => Op::Neg { a: reg, b },
-                    UnOp::Not => Op::Not { a: reg, b },
-                    UnOp::Len => Op::Len { a: reg, b },
+                    UnOp::Neg => Op::ab(OP_NEG, reg, b),
+                    UnOp::Not => Op::ab(OP_NOT, reg, b),
+                    UnOp::Len => Op::ab(OP_LEN, reg, b),
                 });
             }
             ExprKind::Binary(op, _, _) => match op {
@@ -1526,17 +1551,9 @@ impl Compiler<'_> {
                 BinOp::Concat => self.concat_to_reg(e, reg)?,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let jumps = self.jump_if(e, true)?;
-                    self.emit(Op::LoadBool {
-                        a: reg,
-                        value: false,
-                        skip: true,
-                    });
+                    self.emit(Op::abc(OP_LOADBOOL, reg, 0, 1));
                     self.patch_here(jumps);
-                    self.emit(Op::LoadBool {
-                        a: reg,
-                        value: true,
-                        skip: false,
-                    });
+                    self.emit(Op::abc(OP_LOADBOOL, reg, 1, 0));
                 }
                 _ => self.arith_to_reg(e, reg)?,
             },
@@ -1587,11 +1604,7 @@ impl Compiler<'_> {
                         self.method_setup(base, result, name)?;
                     }
                     let args = self.call_arguments(base, args, suffix.line)?;
-                    self.emit(Op::Call {
-                        func: result,
-                        args,
-                        results: Want::Fixed(1).encode(),
-                    });
+                    self.emit(Op::abc(OP_CALL, result, args, Want::Fixed(1).encode()));
                     written = result;
                 }
                 _ => unreachable!("a suffix"),
@@ -1599,7 +1612,7 @@ impl Compiler<'_> {
             self.set_free(base + 1);
         }
         if written != reg {
-            self.emit(Op::Move { a: reg, b: written });
+            self.emit(Op::ab(OP_MOVE, reg, written));
         }
         Ok(())
     }
@@ -1629,90 +1642,66 @@ impl Compiler<'_> {
             } else {
                 temp.expect("a temporary for a chain")
             };
-            self.emit(
-                match (op, accumulator.0 < Rk::CONSTANT, c.0 < Rk::CONSTANT) {
-                    (ArithOp::Add, true, true) => Op::AddRR {
-                        a,
-                        b: accumulator.0 as u8,
-                        c: c.0 as u8,
-                    },
-                    (ArithOp::Add, true, false) => Op::AddRK {
-                        a,
-                        b: accumulator.0 as u8,
-                        k: c.0 - Rk::CONSTANT,
-                    },
-                    (ArithOp::Add, ..) => Op::Add {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                    (ArithOp::Sub, true, true) => Op::SubRR {
-                        a,
-                        b: accumulator.0 as u8,
-                        c: c.0 as u8,
-                    },
-                    (ArithOp::Sub, true, false) => Op::SubRK {
-                        a,
-                        b: accumulator.0 as u8,
-                        k: c.0 - Rk::CONSTANT,
-                    },
-                    (ArithOp::Sub, ..) => Op::Sub {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                    (ArithOp::Mul, true, true) => Op::MulRR {
-                        a,
-                        b: accumulator.0 as u8,
-                        c: c.0 as u8,
-                    },
-                    (ArithOp::Mul, true, false) => Op::MulRK {
-                        a,
-                        b: accumulator.0 as u8,
-                        k: c.0 - Rk::CONSTANT,
-                    },
-                    (ArithOp::Mul, ..) => Op::Mul {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                    (ArithOp::Div, true, true) => Op::DivRR {
-                        a,
-                        b: accumulator.0 as u8,
-                        c: c.0 as u8,
-                    },
-                    (ArithOp::Div, true, false) => Op::DivRK {
-                        a,
-                        b: accumulator.0 as u8,
-                        k: c.0 - Rk::CONSTANT,
-                    },
-                    (ArithOp::Div, ..) => Op::Div {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                    (ArithOp::Mod, true, true) => Op::ModRR {
-                        a,
-                        b: accumulator.0 as u8,
-                        c: c.0 as u8,
-                    },
-                    (ArithOp::Mod, true, false) => Op::ModRK {
-                        a,
-                        b: accumulator.0 as u8,
-                        k: c.0 - Rk::CONSTANT,
-                    },
-                    (ArithOp::Mod, ..) => Op::Mod {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                    (ArithOp::Pow, ..) => Op::Pow {
-                        a,
-                        b: accumulator,
-                        c,
-                    },
-                },
-            );
+            let b_reg = accumulator.0 < Rk::CONSTANT;
+            let c_reg = c.0 < Rk::CONSTANT;
+            let b_k8 = if !b_reg {
+                u8::try_from(accumulator.0 - Rk::CONSTANT).ok()
+            } else {
+                None
+            };
+            let c_k8 = if !c_reg {
+                u8::try_from(c.0 - Rk::CONSTANT).ok()
+            } else {
+                None
+            };
+            match (op, b_reg, c_reg, b_k8, c_k8) {
+                (ArithOp::Add, true, true, _, _) => {
+                    self.emit(Op::abc(OP_ADD_RR, a, accumulator.0 as u8, c.0 as u8));
+                }
+                (ArithOp::Add, true, false, _, Some(k8)) => {
+                    self.emit(Op::abc(OP_ADD_RK, a, accumulator.0 as u8, k8));
+                }
+                (ArithOp::Add, false, true, Some(k8), _) => {
+                    self.emit(Op::abc(OP_ADD_KR, a, k8, c.0 as u8));
+                }
+                (ArithOp::Sub, true, true, _, _) => {
+                    self.emit(Op::abc(OP_SUB_RR, a, accumulator.0 as u8, c.0 as u8));
+                }
+                (ArithOp::Sub, true, false, _, Some(k8)) => {
+                    self.emit(Op::abc(OP_SUB_RK, a, accumulator.0 as u8, k8));
+                }
+                (ArithOp::Sub, false, true, Some(k8), _) => {
+                    self.emit(Op::abc(OP_SUB_KR, a, k8, c.0 as u8));
+                }
+                (ArithOp::Mul, true, true, _, _) => {
+                    self.emit(Op::abc(OP_MUL_RR, a, accumulator.0 as u8, c.0 as u8));
+                }
+                (ArithOp::Mul, true, false, _, Some(k8)) => {
+                    self.emit(Op::abc(OP_MUL_RK, a, accumulator.0 as u8, k8));
+                }
+                (ArithOp::Mul, false, true, Some(k8), _) => {
+                    self.emit(Op::abc(OP_MUL_KR, a, k8, c.0 as u8));
+                }
+                (ArithOp::Div, true, true, _, _) => {
+                    self.emit(Op::abc(OP_DIV_RR, a, accumulator.0 as u8, c.0 as u8));
+                }
+                (ArithOp::Div, true, false, _, Some(k8)) => {
+                    self.emit(Op::abc(OP_DIV_RK, a, accumulator.0 as u8, k8));
+                }
+                (ArithOp::Div, false, true, Some(k8), _) => {
+                    self.emit(Op::abc(OP_DIV_KR, a, k8, c.0 as u8));
+                }
+                (ArithOp::Mod, true, true, _, _) => {
+                    self.emit(Op::abc(OP_MOD_RR, a, accumulator.0 as u8, c.0 as u8));
+                }
+                (ArithOp::Mod, true, false, _, Some(k8)) => {
+                    self.emit(Op::abc(OP_MOD_RK, a, accumulator.0 as u8, k8));
+                }
+                _ => {
+                    let aux = u32::from(accumulator.0) | (u32::from(c.0) << 16);
+                    self.emit_aux(Op::ab(OP_ARITH_AUX, a, op as u8), aux);
+                }
+            }
             accumulator = Rk(u16::from(a));
             let keep = temp.map_or(saved, |t| u32::from(t) + 1);
             self.set_free(keep);
@@ -1736,11 +1725,7 @@ impl Compiler<'_> {
         }
         let last = first + (operands.len() - 1) as u8;
         self.f().line = e.line;
-        self.emit(Op::Concat {
-            a: reg,
-            first,
-            last,
-        });
+        self.emit(Op::abc(OP_CONCAT, reg, first, last));
         Ok(())
     }
 
@@ -1769,17 +1754,13 @@ impl Compiler<'_> {
         let mut ends = Vec::new();
         for right in rights {
             // `and` stops at the first false value, `or` at the first true one.
-            self.emit(Op::Test {
-                a: target,
-                expect: op == BinOp::Or,
-                clear: false,
-            });
+            self.emit(Op::ab(OP_TEST, target, test_flags(op == BinOp::Or, false)));
             ends.push(self.jump());
             self.expr_to_reg(right, target)?;
         }
         self.patch_here(ends);
         if target != reg {
-            self.emit(Op::Move { a: reg, b: target });
+            self.emit(Op::ab(OP_MOVE, reg, target));
         }
         Ok(())
     }
@@ -1832,12 +1813,12 @@ impl Compiler<'_> {
                 right,
             ) => {
                 let (kind, swap, negate) = match op {
-                    BinOp::Eq => (0u8, false, false),
-                    BinOp::Ne => (0, false, true),
-                    BinOp::Lt => (1, false, false),
-                    BinOp::Le => (2, false, false),
-                    BinOp::Gt => (1, true, false),
-                    _ => (2, true, false),
+                    BinOp::Eq => (CMP_EQ, false, false),
+                    BinOp::Ne => (CMP_EQ, false, true),
+                    BinOp::Lt => (CMP_LT, false, false),
+                    BinOp::Le => (CMP_LE, false, false),
+                    BinOp::Gt => (CMP_LT, true, false),
+                    _ => (CMP_LE, true, false),
                 };
                 let b = self.expr_to_rk(left)?;
                 let c = self.expr_to_rk(right)?;
@@ -1846,36 +1827,54 @@ impl Compiler<'_> {
                     | (u8::from(c.0 < Rk::CONSTANT && u32::from(c.0) >= saved) << 1);
                 self.f().line = e.line;
                 let expect = when != negate;
-                self.emit(match kind {
-                    0 => Op::Eq {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    },
-                    1 => Op::Lt {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    },
-                    _ => Op::Le {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    },
-                });
+                if b.0 < Rk::CONSTANT && c.0 < Rk::CONSTANT {
+                    let opcode = match kind {
+                        CMP_EQ => OP_EQ_RR,
+                        CMP_LT => OP_LT_RR,
+                        _ => OP_LE_RR,
+                    };
+                    self.emit(Op::abc(
+                        opcode,
+                        cmp_flags(expect, clear),
+                        b.0 as u8,
+                        c.0 as u8,
+                    ));
+                } else if b.0 < Rk::CONSTANT
+                    && let Ok(k8) = u8::try_from(c.0 - Rk::CONSTANT)
+                {
+                    let opcode = match kind {
+                        CMP_EQ => OP_EQ_RK,
+                        CMP_LT => OP_LT_RK,
+                        _ => OP_LE_RK,
+                    };
+                    self.emit(Op::abc(opcode, cmp_flags(expect, clear), b.0 as u8, k8));
+                } else if c.0 < Rk::CONSTANT
+                    && b.0 >= Rk::CONSTANT
+                    && let Ok(k8) = u8::try_from(b.0 - Rk::CONSTANT)
+                {
+                    if kind == CMP_EQ {
+                        // Constants are never tables/userdata, so `K == R` never triggers `__eq` and is symmetric.
+                        let swapped_clear = (clear >> 1) & 1;
+                        self.emit(Op::abc(
+                            OP_EQ_RK,
+                            cmp_flags(expect, swapped_clear),
+                            c.0 as u8,
+                            k8,
+                        ));
+                    } else {
+                        let opcode = if kind == CMP_LT { OP_LT_KR } else { OP_LE_KR };
+                        self.emit(Op::abc(opcode, cmp_flags(expect, clear), k8, c.0 as u8));
+                    }
+                } else {
+                    let aux = u32::from(b.0) | (u32::from(c.0) << 16);
+                    self.emit_aux(Op::ab(OP_CMP_AUX, cmp_flags(expect, clear), kind), aux);
+                }
                 vec![self.jump()]
             }
             _ => {
                 let a = self.expr_to_any(e)?;
                 let clear = u32::from(a) >= saved;
-                self.emit(Op::Test {
-                    a,
-                    expect: when,
-                    clear,
-                });
+                self.emit(Op::ab(OP_TEST, a, test_flags(when, clear)));
                 vec![self.jump()]
             }
         };
@@ -1884,13 +1883,17 @@ impl Compiler<'_> {
         Ok(jumps)
     }
 
+    fn emit_set_list(&mut self, table: u8, count: u8, start: u32) {
+        if let Ok(s8) = u8::try_from(start) {
+            self.emit(Op::abc(OP_SETLIST, table, count, s8));
+        } else {
+            self.emit_aux(Op::ab(OP_SETLIST_LONG, table, count), start);
+        }
+    }
+
     fn flush_list(&mut self, table: u8, pending: &mut u32, stored: &mut u32) {
         if *pending > 0 {
-            self.emit(Op::SetList {
-                table,
-                count: *pending as u8 + 1,
-                start: *stored + 1,
-            });
+            self.emit_set_list(table, *pending as u8 + 1, *stored + 1);
             *stored += *pending;
             *pending = 0;
             self.set_free(u32::from(table) + 1);
@@ -1942,7 +1945,11 @@ impl Compiler<'_> {
             };
             self.expr_to_next(value)?;
         }
-        self.emit(Op::DupTable { a: reg, template });
+        if let Ok(t16) = u16::try_from(template) {
+            self.emit(Op::ad(OP_DUPTABLE, reg, t16));
+        } else {
+            self.emit_aux(Op::a_only(OP_DUPTABLE_LONG, reg), template);
+        }
         self.set_free(u32::from(reg) + 1);
         Ok(true)
     }
@@ -1956,11 +1963,14 @@ impl Compiler<'_> {
             .filter(|f| matches!(f, Field::Positional(_)))
             .count();
         let hash = fields.len() - array;
-        self.emit(Op::NewTable {
-            a: reg,
-            array: array.min(u16::MAX as usize) as u16,
-            hash: hash.min(u16::MAX as usize) as u16,
-        });
+        let a16 = array.min(u16::MAX as usize) as u16;
+        let h16 = hash.min(u16::MAX as usize) as u16;
+        if let (Ok(a8), Ok(h8)) = (u8::try_from(a16), u8::try_from(h16)) {
+            self.emit(Op::abc(OP_NEWTABLE, reg, a8, h8));
+        } else {
+            let aux = u32::from(a16) | (u32::from(h16) << 16);
+            self.emit_aux(Op::a_only(OP_NEWTABLE_LONG, reg), aux);
+        }
         let mut pending = 0u32;
         let mut stored = 0u32;
         for (i, field) in fields.iter().enumerate() {
@@ -1969,11 +1979,7 @@ impl Compiler<'_> {
                     let last = i + 1 == fields.len();
                     if last && value.is_multi() {
                         self.multi(value, Want::All)?;
-                        self.emit(Op::SetList {
-                            table: reg,
-                            count: 0,
-                            start: stored + 1,
-                        });
+                        self.emit_set_list(reg, 0, stored + 1);
                         self.set_free(u32::from(reg) + 1);
                         return Ok(());
                     }
@@ -2011,10 +2017,11 @@ impl Compiler<'_> {
         let index = f.protos.len() as u32;
         f.protos.push(proto);
         f.line = body.line;
-        self.emit(Op::Closure {
-            a: reg,
-            proto: index,
-        });
+        if let Ok(p16) = u16::try_from(index) {
+            self.emit(Op::ad(OP_CLOSURE, reg, p16));
+        } else {
+            self.emit_aux(Op::a_only(OP_CLOSURE_LONG, reg), index);
+        }
         Ok(())
     }
 }
@@ -2046,11 +2053,12 @@ mod tests {
             .f()
             .constants
             .resize(long as usize, SlotVal::Number(0.0));
+        compiler.f().constants[last_cached as usize] = SlotVal::String(source);
         compiler.emit_get_global(0, last_cached);
         compiler.emit_get_global(0, long);
         compiler.emit_set_global(0, long);
         assert!(compiler.method_setup(0, 0, b"method").is_ok());
-        assert_eq!(compiler.f().cache_count, 1);
+        assert_eq!(compiler.f().sites.len(), 1);
     }
 
     #[test]
@@ -2078,7 +2086,11 @@ mod tests {
             panic!("expected Lua prototype");
         };
         assert!(
-            !proto.code.iter().any(|op| matches!(op, Op::Move { .. })),
+            !proto
+                .code
+                .iter()
+                .enumerate()
+                .any(|(i, op)| !proto.is_aux(i) && op.op() == OP_MOVE),
             "final index in a suffix chain should write directly into the target local: {:?}",
             proto.code
         );

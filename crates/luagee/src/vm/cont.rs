@@ -9,7 +9,6 @@
 use crate::Limit;
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::proto::Op;
 use crate::stdlib::string::{capture_value, gsub_sync, matcher};
 use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
@@ -566,27 +565,7 @@ impl Vm {
                 let caller = *self.frames.last().expect("caller frame");
                 let (b, c, clear, new_pc) = {
                     let proto = self.frame_proto(caller.function);
-                    let (b, c, expect, clear) = match proto.code[caller.pc - 1] {
-                        Op::Eq {
-                            b,
-                            c,
-                            expect,
-                            clear,
-                        }
-                        | Op::Lt {
-                            b,
-                            c,
-                            expect,
-                            clear,
-                        }
-                        | Op::Le {
-                            b,
-                            c,
-                            expect,
-                            clear,
-                        } => (b, c, expect, clear),
-                        _ => unreachable!("MetaCompare always resumes after Eq/Lt/Le"),
-                    };
+                    let (b, c, expect, clear) = proto.decode_compare(caller.pc);
                     let new_pc = Self::follow_jump(&proto.code, caller.pc, truth == expect);
                     (b, c, clear, new_pc)
                 };

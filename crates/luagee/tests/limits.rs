@@ -389,9 +389,9 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
     };
     let base_delta = measure(&without_captures);
     let captured_delta = measure(&with_captures);
-    // Difference: +10 outer NewCell ops (10 * 12) - 1 inner constant (16)
-    // + 10 captures (10 * 2) + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 444 bytes.
-    assert_eq!(captured_delta - base_delta, 444);
+    // Difference: +10 outer NewCell ops (10 * 8) - 1 inner constant (16)
+    // + 10 captures (10 * 2) + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 404 bytes.
+    assert_eq!(captured_delta - base_delta, 404);
 
     // Constant index 256 (257th constant) fits in Rk without allocating a scratch register at register 250.
     let mut source = String::from(
@@ -546,10 +546,10 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
         lua.memory() - before
     };
 
-    // Constant index 0 (`t.a`) allocates a 4-entry inline field cache slot (+8 bytes over `t[1]`).
+    // Constant index 0 (`t.a`) allocates a 16-byte FieldSite (key + 4-entry PIC) over `t[1]`.
     let index_num = measure(b"local t = {}; return t[1]", Some(b"a"));
     let index_field0 = measure(b"local t = {}; return t.a", Some(b"a"));
-    assert_eq!(index_field0 - index_num, 8);
+    assert_eq!(index_field0 - index_num, 16);
 
     // Repeated nil and boolean constants in RK position are deduplicated in the constant pool.
     let once = measure(
@@ -560,8 +560,8 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
         b"local x; if x == nil and x == nil and x == true and x == true and x == false and x == false then end",
         None,
     );
-    // Three extra `Eq + Jump` pairs (3 * 2 * 12 = 72 bytes) and zero extra constants.
-    assert_eq!(twice - once, 72);
+    // Three extra `Eq + Jump` pairs (3 * 2 * 8 = 48 bytes) and zero extra constants.
+    assert_eq!(twice - once, 48);
 
     // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (48 bytes less than 3 numbers).
     let lits = measure(b"return nil, true, false", None);

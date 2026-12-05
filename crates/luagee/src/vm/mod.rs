@@ -1318,7 +1318,7 @@ impl Vm {
 
     /// `chunk:line` of a frame's current instruction.
     fn position(proto: &Proto, pc: usize) -> String {
-        let line = proto.lines.get(pc).copied().unwrap_or(proto.line);
+        let line = proto.line_at(pc).unwrap_or(proto.line);
         format!("{}:{}", proto.chunk, line)
     }
 
@@ -1703,9 +1703,10 @@ impl Vm {
         };
         let call = caller.pc.checked_sub(1)?;
         let proto = self.frame_proto(caller.function).clone();
-        let (function, slot) = match proto.code[call] {
-            crate::proto::Op::Call { func, .. } => (func, func),
-            crate::proto::Op::ForEachCall { a, .. } => (a, a + 3),
+        let op = proto.code[call];
+        let (function, slot) = match op.op() {
+            crate::proto::OP_CALL => (op.a(), op.a()),
+            crate::proto::OP_FOREACH_CALL => (op.a(), op.a() + 3),
             _ => return None,
         };
         if caller.base + usize::from(slot) != frame.slot {

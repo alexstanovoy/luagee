@@ -5,7 +5,21 @@ use std::sync::atomic::Ordering;
 
 use crate::heap::{FastBuiltin, Function, LuaUpvalues, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::proto::{ArithOp, Capture, Op, Proto, Rk, pic_record};
+use crate::proto::{
+    ArithOp, CMP_EQ, CMP_LT, Capture, OP_ADD_KR, OP_ADD_RK, OP_ADD_RR, OP_ARITH_AUX, OP_CALL,
+    OP_CLOSURE, OP_CLOSURE_LONG, OP_CMP_AUX, OP_CONCAT, OP_DIV_KR, OP_DIV_RK, OP_DIV_RR,
+    OP_DUPTABLE, OP_DUPTABLE_LONG, OP_EQ_RK, OP_EQ_RR, OP_FOREACH_CALL, OP_FOREACH_LOOP,
+    OP_FOREACH_LOOP_LONG, OP_FORLOOP, OP_FORLOOP_LONG, OP_FORLOOP1, OP_FORLOOP1_LONG, OP_FORPREP,
+    OP_GETCELL, OP_GETFIELD, OP_GETFIELD_LONG, OP_GETGLOBAL, OP_GETGLOBAL_LONG, OP_GETTABLE_AUX,
+    OP_GETTABLE_K, OP_GETTABLE_R, OP_GETUPVAL, OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG,
+    OP_GETUPVAL_VAL, OP_HOT_END, OP_JUMP, OP_LE_KR, OP_LE_RK, OP_LE_RR, OP_LEN, OP_LOADBOOL,
+    OP_LOADK, OP_LOADK_LONG, OP_LOADNIL, OP_LT_KR, OP_LT_RK, OP_LT_RR, OP_MOD_RK, OP_MOD_RR,
+    OP_MOVE, OP_MUL_KR, OP_MUL_RK, OP_MUL_RR, OP_NEG, OP_NEWCELL, OP_NEWTABLE, OP_NEWTABLE_LONG,
+    OP_NOT, OP_RETURN, OP_SELFFIELD, OP_SELFFIELD_LONG, OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD,
+    OP_SETFIELD_LONG, OP_SETGLOBAL, OP_SETGLOBAL_LONG, OP_SETLIST, OP_SETLIST_LONG,
+    OP_SETTABLE_AUX, OP_SETTABLE_KR, OP_SETTABLE_RK, OP_SETTABLE_RR, OP_SETUPVAL, OP_SUB_KR,
+    OP_SUB_RK, OP_SUB_RR, OP_TAILCALL, OP_TEST, OP_VARARG, Op, Proto, Rk, pic_record,
+};
 use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
@@ -513,99 +527,161 @@ fn run_hot_loop(
     {
         let code = &proto.code[..];
         let consts = &proto.constants[..];
-        let caches = &proto.caches[..];
+        let sites = &proto.sites[..];
         let uv_inline = &hot.uv_inline;
         let frame_env = hot.frame_env;
         let regs = &mut stack[hot.base..];
-        macro_rules! hot_rk {
-            ($rk:expr) => {{
-                let raw = $rk.0;
-                if raw >= Rk::CONSTANT {
-                    consts[usize::from(raw - Rk::CONSTANT)]
-                } else {
-                    regs[usize::from(raw)]
+        macro_rules! hot_get_table {
+            ($a:expr, $table:expr, $key:expr) => {{
+                let SlotVal::Table(t) = regs[usize::from($table)] else {
+                    break 'hot_frame;
+                };
+                match $key {
+                    SlotVal::Number(n) => {
+                        if let Some(idx) = number::to_array_index(n) {
+                            if let Some(&val) = heap.tables.get(t).array().get(idx) {
+                                if !val.is_nil() {
+                                    regs[usize::from($a)] = val;
+                                    pc += 1;
+                                    fuel -= 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        break 'hot_frame;
+                    }
+                    SlotVal::String(s) => {
+                        let tbl = heap.tables.get(t);
+                        let hash = heap.strings.get(s).hash;
+                        if let Some(val) = tbl.get_string_direct(s, hash) {
+                            regs[usize::from($a)] = val;
+                            pc += 1;
+                            fuel -= 1;
+                            continue;
+                        }
+                        break 'hot_frame;
+                    }
+                    _ => break 'hot_frame,
                 }
             }};
         }
-        macro_rules! hot_arith {
-            ($a:expr, $b:expr, $c:expr, $fast:expr) => {{
-                let x = hot_rk!($b);
-                let y = hot_rk!($c);
-                if let (SlotVal::Number(x), SlotVal::Number(y)) = (x, y) {
-                    regs[usize::from($a)] = SlotVal::Number(($fast)(x, y));
-                    pc += 1;
-                    fuel -= 1;
-                } else {
+        macro_rules! hot_set_table {
+            ($table:expr, $key:expr, $val:expr) => {{
+                let SlotVal::Table(t) = regs[usize::from($table)] else {
                     break 'hot_frame;
+                };
+                let SlotVal::Number(n) = $key else {
+                    break 'hot_frame;
+                };
+                let Some(idx) = number::to_array_index(n) else {
+                    break 'hot_frame;
+                };
+                let val = $val;
+                let no_newindex = heap
+                    .tables
+                    .get(t)
+                    .metatable
+                    .is_none_or(|mt| heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX));
+                let tbl = heap.tables.get_mut(t);
+                if let Some(slot) = tbl.array_mut().get_mut(idx) {
+                    if fuel >= 2 && (no_newindex || !slot.is_nil()) {
+                        *slot = val;
+                        pc += 1;
+                        fuel -= 2;
+                        continue;
+                    }
+                } else if no_newindex && !val.is_nil() && fuel >= 3 && tbl.try_append_fast(idx, val)
+                {
+                    pc += 1;
+                    fuel -= 3;
+                    continue;
                 }
+                break 'hot_frame;
             }};
         }
         while fuel > 0 {
-            match code[pc] {
-                Op::Move { a, b } => {
-                    regs[usize::from(a)] = regs[usize::from(b)];
+            let op = code[pc];
+            match op.op() {
+                OP_MOVE => {
+                    regs[usize::from(op.a())] = regs[usize::from(op.b())];
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::LoadK { a, k } => {
-                    regs[usize::from(a)] = consts[k as usize];
+                OP_LOADK => {
+                    regs[usize::from(op.a())] = consts[usize::from(op.d())];
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::LoadBool { a, value, skip } => {
-                    regs[usize::from(a)] = SlotVal::Boolean(value);
-                    pc += 1 + usize::from(skip);
+                OP_LOADBOOL => {
+                    regs[usize::from(op.a())] = SlotVal::Boolean(op.b() != 0);
+                    pc += 1 + usize::from(op.c() != 0);
                     fuel -= 1;
                 }
-                Op::GetCell { a, cell } => {
-                    let SlotVal::Cell(cell) = regs[usize::from(cell)] else {
+                OP_LOADNIL => {
+                    let a = usize::from(op.a());
+                    regs[a..=a + usize::from(op.b())].fill(SlotVal::Nil);
+                    pc += 1;
+                    fuel -= 1;
+                }
+                OP_GETCELL => {
+                    let SlotVal::Cell(cell) = regs[usize::from(op.b())] else {
                         unreachable!("a cell register")
                     };
-                    regs[usize::from(a)] = *heap.cells.get(cell);
+                    regs[usize::from(op.a())] = *heap.cells.get(cell);
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::SetCell { cell, b } => {
-                    let SlotVal::Cell(cell) = regs[usize::from(cell)] else {
+                OP_SETCELL => {
+                    let SlotVal::Cell(cell) = regs[usize::from(op.a())] else {
                         unreachable!("a cell register")
                     };
-                    *heap.cells.get_mut(cell) = regs[usize::from(b)];
+                    *heap.cells.get_mut(cell) = regs[usize::from(op.b())];
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::GetUpvalue { a, upvalue } if upvalue < 4 => {
+                OP_GETUPVAL => {
+                    let upvalue = op.b();
+                    if upvalue >= 4 {
+                        break;
+                    }
                     let SlotVal::Cell(cell) = uv_inline[usize::from(upvalue)] else {
                         unreachable!("a cell upvalue")
                     };
-                    regs[usize::from(a)] = *heap.cells.get(cell);
+                    regs[usize::from(op.a())] = *heap.cells.get(cell);
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::GetUpvalueVal { a, upvalue } if upvalue < 4 => {
-                    regs[usize::from(a)] = uv_inline[usize::from(upvalue)];
+                OP_GETUPVAL_VAL => {
+                    let upvalue = op.b();
+                    if upvalue >= 4 {
+                        break;
+                    }
+                    regs[usize::from(op.a())] = uv_inline[usize::from(upvalue)];
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::SetUpvalue { upvalue, b } if upvalue < 4 => {
+                OP_SETUPVAL => {
+                    let upvalue = op.a();
+                    if upvalue >= 4 {
+                        break;
+                    }
                     let SlotVal::Cell(cell) = uv_inline[usize::from(upvalue)] else {
                         unreachable!("a cell upvalue")
                     };
-                    *heap.cells.get_mut(cell) = regs[usize::from(b)];
+                    *heap.cells.get_mut(cell) = regs[usize::from(op.b())];
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::GetGlobal { a, k, cache } => {
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
+                OP_GETGLOBAL => {
+                    let site = &sites[usize::from(op.d())];
+                    let ks = site.key;
                     let tbl = heap.tables.get(frame_env);
-                    let hint =
-                        (caches[usize::from(cache)].load(Ordering::Relaxed) & 0xffff) as usize;
+                    let hint = (site.pic.load(Ordering::Relaxed) & 0xffff) as usize;
                     if let Some(entry) = tbl.entries_get(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                             && !entry.value.is_nil()
                         {
-                            regs[usize::from(a)] = entry.value;
+                            regs[usize::from(op.a())] = entry.value;
                             pc += 1;
                             fuel -= 1;
                             continue;
@@ -613,121 +689,21 @@ fn run_hot_loop(
                     }
                     break;
                 }
-                Op::GetUpvalueField {
-                    a,
-                    upvalue,
-                    k,
-                    cache,
-                } if upvalue < 4 => {
-                    let SlotVal::Table(t) = uv_inline[usize::from(upvalue)] else {
-                        break;
-                    };
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
-                    let tbl = heap.tables.get(t);
-                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
-                    if let Some(val) = pic_get_entry(tbl, ks, packed) {
-                        regs[usize::from(a)] = val;
-                        pc += 1;
-                        fuel -= 1;
-                        continue;
-                    }
-                    break;
-                }
-                Op::GetField { a, table, k, cache } => {
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
-                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
-                    if let Some(val) = hot_field_lookup(
-                        heap,
-                        regs[usize::from(table)],
-                        ks,
-                        packed,
-                        ctx.index_name,
-                        &mut fuel,
-                    ) {
-                        regs[usize::from(a)] = val;
-                        pc += 1;
-                        fuel -= 1;
-                        continue;
-                    }
-                    break;
-                }
-                Op::SelfField {
-                    a,
-                    object,
-                    k,
-                    cache,
-                } => {
-                    let receiver = regs[usize::from(object)];
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
-                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
-                    if let Some(val) =
-                        hot_field_lookup(heap, receiver, ks, packed, ctx.index_name, &mut fuel)
-                    {
-                        let a = usize::from(a);
-                        regs[a + 1] = receiver;
-                        regs[a] = val;
-                        pc += 1;
-                        fuel -= 1;
-                        continue;
-                    }
-                    break;
-                }
-                Op::GetTable { a, table, key } => {
-                    let SlotVal::Table(t) = regs[usize::from(table)] else {
-                        break;
-                    };
-                    let key = hot_rk!(key);
-                    match key {
-                        SlotVal::Number(n) => {
-                            if let Some(idx) = number::to_array_index(n) {
-                                if let Some(&val) = heap.tables.get(t).array().get(idx) {
-                                    if !val.is_nil() {
-                                        regs[usize::from(a)] = val;
-                                        pc += 1;
-                                        fuel -= 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        SlotVal::String(s) => {
-                            let tbl = heap.tables.get(t);
-                            let hash = heap.strings.get(s).hash;
-                            if let Some(val) = tbl.get_string_direct(s, hash) {
-                                regs[usize::from(a)] = val;
-                                pc += 1;
-                                fuel -= 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                Op::SetGlobal { b, k, cache } => {
+                OP_SETGLOBAL => {
                     if fuel < 2 {
                         break;
                     }
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
+                    let site = &sites[usize::from(op.d())];
+                    let ks = site.key;
                     if ks == ctx.mode_name {
                         break;
                     }
-                    let hint =
-                        (caches[usize::from(cache)].load(Ordering::Relaxed) & 0xffff) as usize;
+                    let hint = (site.pic.load(Ordering::Relaxed) & 0xffff) as usize;
                     if let Some(entry) = heap.tables.get_mut(frame_env).entries_get_mut(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                             && !entry.value.is_nil()
                         {
-                            entry.value = regs[usize::from(b)];
+                            entry.value = regs[usize::from(op.a())];
                             pc += 1;
                             fuel -= 2;
                             continue;
@@ -735,25 +711,56 @@ fn run_hot_loop(
                     }
                     break;
                 }
-                Op::SetField {
-                    table,
-                    value,
-                    k,
-                    cache,
-                } => {
+                OP_GETUPVAL_FIELD => {
+                    let upvalue = op.b();
+                    if upvalue >= 4 {
+                        break;
+                    }
+                    let SlotVal::Table(t) = uv_inline[usize::from(upvalue)] else {
+                        break;
+                    };
+                    let site = &sites[usize::from(op.c())];
+                    let tbl = heap.tables.get(t);
+                    let packed = site.pic.load(Ordering::Relaxed);
+                    if let Some(val) = pic_get_entry(tbl, site.key, packed) {
+                        regs[usize::from(op.a())] = val;
+                        pc += 1;
+                        fuel -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                OP_GETFIELD => {
+                    let site = &sites[usize::from(op.c())];
+                    let packed = site.pic.load(Ordering::Relaxed);
+                    if let Some(val) = hot_field_lookup(
+                        heap,
+                        regs[usize::from(op.b())],
+                        site.key,
+                        packed,
+                        ctx.index_name,
+                        &mut fuel,
+                    ) {
+                        regs[usize::from(op.a())] = val;
+                        pc += 1;
+                        fuel -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                OP_SETFIELD => {
                     if fuel < 2 {
                         break;
                     }
-                    let SlotVal::Table(t) = regs[usize::from(table)] else {
+                    let SlotVal::Table(t) = regs[usize::from(op.a())] else {
                         break;
                     };
-                    let SlotVal::String(ks) = consts[usize::from(k)] else {
-                        unreachable!("field op always uses a string constant key")
-                    };
+                    let site = &sites[usize::from(op.c())];
+                    let ks = site.key;
                     if ks == ctx.mode_name {
                         break;
                     }
-                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
+                    let packed = site.pic.load(Ordering::Relaxed);
                     let no_newindex =
                         heap.tables.get(t).metatable.is_none_or(|mt| {
                             heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
@@ -762,7 +769,7 @@ fn run_hot_loop(
                         heap.tables.get_mut(t),
                         ks,
                         packed,
-                        regs[usize::from(value)],
+                        regs[usize::from(op.b())],
                         no_newindex,
                     ) {
                         pc += 1;
@@ -771,194 +778,234 @@ fn run_hot_loop(
                     }
                     break;
                 }
-                Op::SetTable { table, key, value } => {
-                    let SlotVal::Table(t) = regs[usize::from(table)] else {
-                        break;
-                    };
-                    let SlotVal::Number(n) = hot_rk!(key) else {
-                        break;
-                    };
-                    let Some(idx) = number::to_array_index(n) else {
-                        break;
-                    };
-                    let val = hot_rk!(value);
-                    let no_newindex =
-                        heap.tables.get(t).metatable.is_none_or(|mt| {
-                            heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
-                        });
-                    let tbl = heap.tables.get_mut(t);
-                    if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                        if fuel >= 2 && (no_newindex || !slot.is_nil()) {
-                            *slot = val;
-                            pc += 1;
-                            fuel -= 2;
-                            continue;
-                        }
-                    } else if no_newindex
-                        && !val.is_nil()
-                        && fuel >= 3
-                        && tbl.try_append_fast(idx, val)
-                    {
+                OP_SELFFIELD => {
+                    let receiver = regs[usize::from(op.b())];
+                    let site = &sites[usize::from(op.c())];
+                    let packed = site.pic.load(Ordering::Relaxed);
+                    if let Some(val) = hot_field_lookup(
+                        heap,
+                        receiver,
+                        site.key,
+                        packed,
+                        ctx.index_name,
+                        &mut fuel,
+                    ) {
+                        let a = usize::from(op.a());
+                        regs[a + 1] = receiver;
+                        regs[a] = val;
                         pc += 1;
-                        fuel -= 3;
+                        fuel -= 1;
                         continue;
                     }
                     break;
                 }
-                Op::Add { a, b, c } => hot_arith!(a, b, c, number::add),
-                Op::AddRR { a, b, c } => {
+                OP_GETTABLE_R => hot_get_table!(op.a(), op.b(), regs[usize::from(op.c())]),
+                OP_GETTABLE_K => hot_get_table!(op.a(), op.b(), consts[usize::from(op.c())]),
+                OP_SETTABLE_RR => {
+                    hot_set_table!(op.a(), regs[usize::from(op.b())], regs[usize::from(op.c())])
+                }
+                OP_SETTABLE_RK => hot_set_table!(
+                    op.a(),
+                    regs[usize::from(op.b())],
+                    consts[usize::from(op.c())]
+                ),
+                OP_SETTABLE_KR => hot_set_table!(
+                    op.a(),
+                    consts[usize::from(op.b())],
+                    regs[usize::from(op.c())]
+                ),
+                OP_ADD_RR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], regs[usize::from(c)])
+                        (regs[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::add(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::AddRK { a, b, k } => {
+                OP_ADD_RK => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], consts[usize::from(k)])
+                        (regs[usize::from(op.b())], consts[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::add(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Sub { a, b, c } => hot_arith!(a, b, c, number::sub),
-                Op::SubRR { a, b, c } => {
+                OP_ADD_KR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], regs[usize::from(c)])
+                        (consts[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::sub(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::SubRK { a, b, k } => {
+                OP_SUB_RR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], consts[usize::from(k)])
+                        (regs[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::sub(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Mul { a, b, c } => hot_arith!(a, b, c, number::mul),
-                Op::MulRR { a, b, c } => {
+                OP_SUB_RK => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], regs[usize::from(c)])
+                        (regs[usize::from(op.b())], consts[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::mul(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::MulRK { a, b, k } => {
+                OP_SUB_KR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], consts[usize::from(k)])
+                        (consts[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::mul(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Div { a, b, c } => hot_arith!(a, b, c, number::div),
-                Op::DivRR { a, b, c } => {
+                OP_MUL_RR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], regs[usize::from(c)])
+                        (regs[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::div(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::DivRK { a, b, k } => {
+                OP_MUL_RK => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], consts[usize::from(k)])
+                        (regs[usize::from(op.b())], consts[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::div(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Mod { a, b, c } => hot_arith!(a, b, c, number::modulo),
-                Op::ModRR { a, b, c } => {
+                OP_MUL_KR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], regs[usize::from(c)])
+                        (consts[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::modulo(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::ModRK { a, b, k } => {
+                OP_DIV_RR => {
                     if let (SlotVal::Number(x), SlotVal::Number(y)) =
-                        (regs[usize::from(b)], consts[usize::from(k)])
+                        (regs[usize::from(op.b())], regs[usize::from(op.c())])
                     {
-                        regs[usize::from(a)] = SlotVal::Number(number::modulo(x, y));
+                        regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Neg { a, b } => {
-                    if let SlotVal::Number(x) = regs[usize::from(b)] {
-                        regs[usize::from(a)] = SlotVal::Number(number::neg(x));
+                OP_DIV_RK => {
+                    if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(op.b())], consts[usize::from(op.c())])
+                    {
+                        regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
                         pc += 1;
                         fuel -= 1;
                     } else {
                         break;
                     }
                 }
-                Op::Not { a, b } => {
-                    regs[usize::from(a)] = SlotVal::Boolean(!regs[usize::from(b)].is_truthy());
+                OP_DIV_KR => {
+                    if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (consts[usize::from(op.b())], regs[usize::from(op.c())])
+                    {
+                        regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
+                        pc += 1;
+                        fuel -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                OP_MOD_RR => {
+                    if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(op.b())], regs[usize::from(op.c())])
+                    {
+                        regs[usize::from(op.a())] = SlotVal::Number(number::modulo(x, y));
+                        pc += 1;
+                        fuel -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                OP_MOD_RK => {
+                    if let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(op.b())], consts[usize::from(op.c())])
+                    {
+                        regs[usize::from(op.a())] = SlotVal::Number(number::modulo(x, y));
+                        pc += 1;
+                        fuel -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                OP_NEG => {
+                    if let SlotVal::Number(x) = regs[usize::from(op.b())] {
+                        regs[usize::from(op.a())] = SlotVal::Number(number::neg(x));
+                        pc += 1;
+                        fuel -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                OP_NOT => {
+                    regs[usize::from(op.a())] =
+                        SlotVal::Boolean(!regs[usize::from(op.b())].is_truthy());
                     pc += 1;
                     fuel -= 1;
                 }
-                Op::Len { a, b } => match regs[usize::from(b)] {
+                OP_LEN => match regs[usize::from(op.b())] {
                     SlotVal::Table(t) => {
-                        regs[usize::from(a)] = SlotVal::Number(heap.table(t).border() as f64);
+                        regs[usize::from(op.a())] = SlotVal::Number(heap.table(t).border() as f64);
                         pc += 1;
                         fuel -= 1;
                     }
                     SlotVal::String(s) => {
-                        regs[usize::from(a)] = SlotVal::Number(heap.string(s).len() as f64);
+                        regs[usize::from(op.a())] = SlotVal::Number(heap.string(s).len() as f64);
                         pc += 1;
                         fuel -= 1;
                     }
                     _ => break,
                 },
-                Op::Jump { offset } => {
-                    pc = (pc + 1).wrapping_add_signed(offset as isize);
+                OP_JUMP => {
+                    pc = (pc + 1).wrapping_add_signed(op.sbx24() as isize);
                     fuel -= 1;
                 }
-                Op::Eq {
-                    b,
-                    c,
-                    expect,
-                    clear,
-                } => {
-                    let x = hot_rk!(b);
-                    let y = hot_rk!(c);
+                OP_EQ_RR => {
+                    let flags = op.a();
+                    let b = op.b();
+                    let c = op.c();
+                    let x = regs[usize::from(b)];
+                    let y = regs[usize::from(c)];
                     let result = if x == y {
                         true
                     } else {
@@ -992,62 +1039,131 @@ fn run_hot_loop(
                             _ => false,
                         }
                     };
-                    if clear & 1 != 0 {
-                        regs[usize::from(b.0)] = SlotVal::Nil;
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
                     }
-                    if clear & 2 != 0 {
-                        regs[usize::from(c.0)] = SlotVal::Nil;
+                    if flags & 4 != 0 {
+                        regs[usize::from(c)] = SlotVal::Nil;
                     }
-                    pc = Vm::follow_jump(code, pc + 1, result == expect);
+                    pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
                     fuel -= 1;
                 }
-                Op::Lt {
-                    b,
-                    c,
-                    expect,
-                    clear,
-                } => {
-                    let (SlotVal::Number(x), SlotVal::Number(y)) = (hot_rk!(b), hot_rk!(c)) else {
+                OP_EQ_RK => {
+                    // Constants are never tables/userdata, so `==` cannot invoke `__eq`.
+                    let flags = op.a();
+                    let b = op.b();
+                    let result = regs[usize::from(b)] == consts[usize::from(op.c())];
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
+                    }
+                    pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
+                    fuel -= 1;
+                }
+                OP_LT_RR => {
+                    let flags = op.a();
+                    let b = op.b();
+                    let c = op.c();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(b)], regs[usize::from(c)])
+                    else {
                         break;
                     };
-                    if clear & 1 != 0 {
-                        regs[usize::from(b.0)] = SlotVal::Nil;
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
                     }
-                    if clear & 2 != 0 {
-                        regs[usize::from(c.0)] = SlotVal::Nil;
+                    if flags & 4 != 0 {
+                        regs[usize::from(c)] = SlotVal::Nil;
                     }
-                    pc = Vm::follow_jump(code, pc + 1, (x < y) == expect);
+                    pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
                     fuel -= 1;
                 }
-                Op::Le {
-                    b,
-                    c,
-                    expect,
-                    clear,
-                } => {
-                    let (SlotVal::Number(x), SlotVal::Number(y)) = (hot_rk!(b), hot_rk!(c)) else {
+                OP_LT_RK => {
+                    let flags = op.a();
+                    let b = op.b();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(b)], consts[usize::from(op.c())])
+                    else {
                         break;
                     };
-                    if clear & 1 != 0 {
-                        regs[usize::from(b.0)] = SlotVal::Nil;
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
                     }
-                    if clear & 2 != 0 {
-                        regs[usize::from(c.0)] = SlotVal::Nil;
-                    }
-                    pc = Vm::follow_jump(code, pc + 1, (x <= y) == expect);
+                    pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
                     fuel -= 1;
                 }
-                Op::Test { a, expect, clear } => {
-                    let slot = &mut regs[usize::from(a)];
+                OP_LT_KR => {
+                    let flags = op.a();
+                    let c = op.c();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (consts[usize::from(op.b())], regs[usize::from(c)])
+                    else {
+                        break;
+                    };
+                    if flags & 4 != 0 {
+                        regs[usize::from(c)] = SlotVal::Nil;
+                    }
+                    pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
+                    fuel -= 1;
+                }
+                OP_LE_RR => {
+                    let flags = op.a();
+                    let b = op.b();
+                    let c = op.c();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(b)], regs[usize::from(c)])
+                    else {
+                        break;
+                    };
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
+                    }
+                    if flags & 4 != 0 {
+                        regs[usize::from(c)] = SlotVal::Nil;
+                    }
+                    pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
+                    fuel -= 1;
+                }
+                OP_LE_RK => {
+                    let flags = op.a();
+                    let b = op.b();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (regs[usize::from(b)], consts[usize::from(op.c())])
+                    else {
+                        break;
+                    };
+                    if flags & 2 != 0 {
+                        regs[usize::from(b)] = SlotVal::Nil;
+                    }
+                    pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
+                    fuel -= 1;
+                }
+                OP_LE_KR => {
+                    let flags = op.a();
+                    let c = op.c();
+                    let (SlotVal::Number(x), SlotVal::Number(y)) =
+                        (consts[usize::from(op.b())], regs[usize::from(c)])
+                    else {
+                        break;
+                    };
+                    if flags & 4 != 0 {
+                        regs[usize::from(c)] = SlotVal::Nil;
+                    }
+                    pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
+                    fuel -= 1;
+                }
+                OP_TEST => {
+                    let flags = op.b();
+                    let slot = &mut regs[usize::from(op.a())];
                     let truthy = slot.is_truthy();
-                    if clear {
+                    if flags & 2 != 0 {
                         *slot = SlotVal::Nil;
                     }
-                    pc = Vm::follow_jump(code, pc + 1, truthy == expect);
+                    pc = Vm::follow_jump(code, pc + 1, truthy == ((flags & 1) != 0));
                     fuel -= 1;
                 }
-                Op::ForPrep { a, offset } => {
-                    let a = usize::from(a);
+                OP_FORPREP => {
+                    let a = usize::from(op.a());
+                    let offset = code[pc + 1].raw() as i32;
                     let s = &mut regs[a..a + 4];
                     let (SlotVal::Number(start), SlotVal::Number(limit), SlotVal::Number(step)) =
                         (s[0], s[1], s[2])
@@ -1056,14 +1172,14 @@ fn run_hot_loop(
                     };
                     if number::for_in_range(start, limit, step) {
                         s[3] = SlotVal::Number(start);
-                        pc += 1;
+                        pc += 2;
                     } else {
-                        pc = (pc + 1).wrapping_add_signed(offset as isize);
+                        pc = (pc + 2).wrapping_add_signed(offset as isize);
                     }
                     fuel -= 1;
                 }
-                Op::ForLoop { a, offset } => {
-                    let a = usize::from(a);
+                OP_FORLOOP => {
+                    let a = usize::from(op.a());
                     let s = &mut regs[a..a + 4];
                     let (SlotVal::Number(index), SlotVal::Number(limit), SlotVal::Number(step)) =
                         (s[0], s[1], s[2])
@@ -1074,14 +1190,14 @@ fn run_hot_loop(
                     s[0] = SlotVal::Number(index);
                     if number::for_in_range(index, limit, step) {
                         s[3] = SlotVal::Number(index);
-                        pc = (pc + 1).wrapping_add_signed(offset as isize);
+                        pc = (pc + 1) - usize::from(op.d());
                     } else {
                         pc += 1;
                     }
                     fuel -= 1;
                 }
-                Op::ForLoop1 { a, offset } => {
-                    let a = usize::from(a);
+                OP_FORLOOP1 => {
+                    let a = usize::from(op.a());
                     let s = &mut regs[a..a + 4];
                     let (SlotVal::Number(index), SlotVal::Number(limit)) = (s[0], s[1]) else {
                         unreachable!("the loop's prep made numbers")
@@ -1090,15 +1206,18 @@ fn run_hot_loop(
                     s[0] = SlotVal::Number(index);
                     if index <= limit {
                         s[3] = SlotVal::Number(index);
-                        pc = (pc + 1).wrapping_add_signed(offset as isize);
+                        pc = (pc + 1) - usize::from(op.d());
                     } else {
                         pc += 1;
                     }
                     fuel -= 1;
                 }
-                Op::ForEachCall { a, results } if fuel >= 2 => {
-                    let slot = usize::from(a);
-                    let res_n = usize::from(results);
+                OP_FOREACH_CALL => {
+                    if fuel < 2 {
+                        break;
+                    }
+                    let slot = usize::from(op.a());
+                    let res_n = usize::from(op.b());
                     let (SlotVal::Function(function), SlotVal::Table(table)) =
                         (regs[slot], regs[slot + 1])
                     else {
@@ -1137,26 +1256,46 @@ fn run_hot_loop(
                     // Ordinary calls clear all scratch registers above the results before the next GC point.
                     regs[results..].fill(SlotVal::Nil);
                     *top = hot.base + results + res_n;
+                    let loop_op = code[pc + 1];
                     if let Some((key, value)) = next {
                         regs[slot + 2] = key;
                         regs[results] = key;
                         if res_n >= 2 {
                             regs[results + 1] = value;
                         }
-                        let Op::ForEachLoop { offset, .. } = code[pc + 1] else {
-                            unreachable!("ForEachCall precedes ForEachLoop");
+                        pc = if loop_op.op() == OP_FOREACH_LOOP {
+                            (pc + 2) - usize::from(loop_op.d())
+                        } else {
+                            debug_assert_eq!(loop_op.op(), OP_FOREACH_LOOP_LONG);
+                            (pc + 3).wrapping_add_signed(code[pc + 2].raw() as i32 as isize)
                         };
-                        pc = (pc + 2).wrapping_add_signed(offset as isize);
                     } else {
-                        pc += 2;
+                        pc += if loop_op.op() == OP_FOREACH_LOOP {
+                            2
+                        } else {
+                            3
+                        };
                     }
                     fuel -= 2;
                 }
-                Op::Call {
-                    func,
-                    args,
-                    results,
-                } if args > 0 && results > 0 => {
+                OP_FOREACH_LOOP => {
+                    let a = usize::from(op.a());
+                    let control = regs[a + 3];
+                    if !control.is_nil() {
+                        regs[a + 2] = control;
+                        pc = (pc + 1) - usize::from(op.d());
+                    } else {
+                        pc += 1;
+                    }
+                    fuel -= 1;
+                }
+                OP_CALL => {
+                    let func = op.a();
+                    let args = op.b();
+                    let results = op.c();
+                    if args == 0 || results == 0 {
+                        break;
+                    }
                     let f_idx = usize::from(func);
                     let SlotVal::Function(callee) = regs[f_idx] else {
                         break;
@@ -1241,7 +1380,12 @@ fn run_hot_loop(
                         _ => break,
                     }
                 }
-                Op::TailCall { func, args } if args > 0 => {
+                OP_TAILCALL => {
+                    let func = op.a();
+                    let args = op.b();
+                    if args == 0 {
+                        break;
+                    }
                     let f_idx = usize::from(func);
                     let SlotVal::Function(callee) = regs[f_idx] else {
                         break;
@@ -1303,7 +1447,12 @@ fn run_hot_loop(
                     fuel -= 1;
                     continue 'hot_frame;
                 }
-                Op::Return { first, count } if count > 0 => {
+                OP_RETURN => {
+                    let first = op.a();
+                    let count = op.b();
+                    if count == 0 {
+                        break;
+                    }
                     let n = usize::from(count) - 1;
                     if n >= VALUES_PER_FUEL || frames.len() < 2 {
                         break;
@@ -1350,17 +1499,6 @@ fn run_hot_loop(
                     pc = caller.pc;
                     fuel -= 1;
                     continue 'hot_frame;
-                }
-                Op::ForEachLoop { a, offset } => {
-                    let a = usize::from(a);
-                    let control = regs[a + 3];
-                    if !control.is_nil() {
-                        regs[a + 2] = control;
-                        pc = (pc + 1).wrapping_add_signed(offset as isize);
-                    } else {
-                        pc += 1;
-                    }
-                    fuel -= 1;
                 }
                 _ => break,
             }
@@ -1888,14 +2026,11 @@ impl Vm {
         &self,
         proto: &Proto,
         t: LocalHandle,
-        key: SlotVal,
-        cache: u16,
+        site_idx: usize,
     ) -> Option<SlotVal> {
-        let SlotVal::String(ks) = key else {
-            unreachable!("field op always uses a string constant key")
-        };
-        let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
-        pic_get_entry(self.heap.tables.get(t), ks, packed)
+        let site = &proto.sites[site_idx];
+        let packed = site.pic.load(Ordering::Relaxed);
+        pic_get_entry(self.heap.tables.get(t), site.key, packed)
     }
 
     #[cold]
@@ -1931,18 +2066,17 @@ impl Vm {
         proto: &Proto,
         pc: usize,
         t: LocalHandle,
-        key: SlotVal,
-        cache: u16,
+        site_idx: usize,
         dst: u8,
         self_receiver: Option<SlotVal>,
     ) -> Result<CallStep, LuaError> {
-        let SlotVal::String(s) = key else {
-            unreachable!("field op always uses a string constant key")
-        };
+        let site = &proto.sites[site_idx];
+        let s = site.key;
+        let key = SlotVal::String(s);
         let hash = self.heap.strings.get(s).hash;
         let (value, found) = self.heap.tables.get(t).get_string_with_slot(key, hash);
         if let Some(slot) = found {
-            pic_record(&proto.caches[usize::from(cache)], slot);
+            pic_record(&site.pic, slot);
         }
         if !value.is_nil() {
             let base = self.frames.last().expect("a running frame").base;
@@ -1970,7 +2104,7 @@ impl Vm {
                     self.charge_fuel(1)
                         .map_err(|error| self.locate(error, Some(pc)))?;
                     if let Some(slot) = mslot {
-                        pic_record(&proto.caches[usize::from(cache)], slot);
+                        pic_record(&site.pic, slot);
                     }
                     let base = self.frames.last().expect("a running frame").base;
                     if let Some(receiver) = self_receiver {
@@ -1997,7 +2131,7 @@ impl Vm {
                             self.charge_fuel(2)
                                 .map_err(|error| self.locate(error, Some(pc)))?;
                             if let Some(slot) = bslot {
-                                pic_record(&proto.caches[usize::from(cache)], slot);
+                                pic_record(&site.pic, slot);
                             }
                             let base = self.frames.last().expect("a running frame").base;
                             if let Some(receiver) = self_receiver {
@@ -2018,8 +2152,7 @@ impl Vm {
         &self,
         proto: &Proto,
         u: LocalHandle,
-        key: SlotVal,
-        cache: u16,
+        site_idx: usize,
     ) -> Option<SlotVal> {
         let mt = self.heap.userdata.get(u).metatable?;
         let methods = self
@@ -2029,19 +2162,18 @@ impl Vm {
             .get_index_table(self.names.index, || {
                 self.heap.strings.get(self.names.index).hash
             })?;
-        let SlotVal::String(ks) = key else {
-            unreachable!("field op always uses a string constant key")
-        };
-        let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
+        let site = &proto.sites[site_idx];
+        let ks = site.key;
+        let packed = site.pic.load(Ordering::Relaxed);
         let tbl = self.heap.tables.get(methods);
         if let Some(val) = pic_get_entry(tbl, ks, packed) {
             return Some(val);
         }
         let hash = self.heap.strings.get(ks).hash;
-        let (val, slot) = tbl.get_string_with_slot(key, hash);
+        let (val, slot) = tbl.get_string_with_slot(SlotVal::String(ks), hash);
         if !val.is_nil() {
             if let Some(slot) = slot {
-                pic_record(&proto.caches[usize::from(cache)], slot);
+                pic_record(&site.pic, slot);
             }
             return Some(val);
         }
@@ -2144,16 +2276,14 @@ impl Vm {
         &mut self,
         proto: &Proto,
         t: LocalHandle,
-        key: SlotVal,
         value: SlotVal,
-        cache: u16,
+        site_idx: usize,
         has_fuel: bool,
     ) -> bool {
-        let SlotVal::String(ks) = key else {
-            unreachable!("field op always uses a string constant key")
-        };
+        let site = &proto.sites[site_idx];
+        let ks = site.key;
         if has_fuel && ks != self.names.mode {
-            let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
+            let packed = site.pic.load(Ordering::Relaxed);
             if pic_set_entry(self.heap.tables.get_mut(t), ks, packed, value, false) {
                 self.heap.barrier(value);
                 if self.heap.phase == crate::heap::Phase::Marking
@@ -2175,7 +2305,7 @@ impl Vm {
         key: SlotVal,
         value: SlotVal,
         pc: usize,
-        cache: Option<(&Proto, u16)>,
+        site: Option<(&Proto, usize)>,
     ) -> Result<CallStep, LuaError> {
         let no_newindex = self
             .heap
@@ -2186,8 +2316,8 @@ impl Vm {
             let written = self
                 .raw_set_checked(t, key, value)
                 .map_err(|e| self.locate(e, Some(pc)))?;
-            if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
-                pic_record(&proto.caches[usize::from(cache_idx)], slot);
+            if let (Some(slot), Some((proto, site_idx))) = (written, site) {
+                pic_record(&proto.sites[site_idx].pic, slot);
             }
             return Ok(CallStep::Done);
         }
@@ -2197,8 +2327,8 @@ impl Vm {
             .map_err(|e| self.locate(e, Some(pc)))?
         {
             SetIndexStep::Written(written) => {
-                if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
-                    pic_record(&proto.caches[usize::from(cache_idx)], slot);
+                if let (Some(slot), Some((proto, site_idx))) = (written, site) {
+                    pic_record(&proto.sites[site_idx].pic, slot);
                 }
                 Ok(CallStep::Done)
             }
@@ -2278,13 +2408,7 @@ impl Vm {
         let defer = !self.gc_requested
             && self.gc_stress == super::GcStress::Off
             && self.heap.memory <= self.heap.cap
-            && matches!(
-                code[pc],
-                Op::Test { clear: true, .. }
-                    | Op::Eq { clear: 1.., .. }
-                    | Op::Lt { clear: 1.., .. }
-                    | Op::Le { clear: 1.., .. }
-            );
+            && code[pc].clears_condition_temp();
         if defer {
             return Ok(true);
         }
@@ -2726,24 +2850,6 @@ impl Vm {
                     }
                 }};
             }
-            macro_rules! arith_op {
-                ($a:expr, $b:expr, $c:expr, $op:ident, $fast:expr) => {{
-                    let x = self.rk(proto, base, $b);
-                    let y = self.rk(proto, base, $c);
-                    if let (SlotVal::Number(x), SlotVal::Number(y)) = (x, y) {
-                        self.stack[base + usize::from($a)] = SlotVal::Number(($fast)(x, y));
-                    } else {
-                        meta_step!(self.arith_slow_cont(
-                            proto,
-                            pc,
-                            ArithOp::$op,
-                            $a,
-                            ($b, $c),
-                            (x, y),
-                        ));
-                    }
-                }};
-            }
             loop {
                 if frame_cache_epoch != self.frame_cache_epoch {
                     save_pc!(self, pc);
@@ -2754,16 +2860,7 @@ impl Vm {
                     && self.gc_stress == super::GcStress::Off
                     && self.heap.phase == crate::heap::Phase::Idle
                     && fuel > 0
-                    && !matches!(
-                        code[pc],
-                        Op::NewTable { .. }
-                            | Op::DupTable { .. }
-                            | Op::Closure { .. }
-                            | Op::Concat { .. }
-                            | Op::SetList { .. }
-                            | Op::VarArg { .. }
-                            | Op::NewCell { .. }
-                    );
+                    && code[pc].op() < OP_HOT_END;
                 if can_hot {
                     hot.pc = pc;
                     hot.fuel = fuel;
@@ -2840,38 +2937,46 @@ impl Vm {
                 }
                 let op = code[pc];
                 pc += 1;
-                match op {
-                    Op::Move { a, b } => {
-                        self.stack[base + usize::from(a)] = self.stack[base + usize::from(b)]
+                match op.op() {
+                    OP_MOVE => {
+                        self.stack[base + usize::from(op.a())] =
+                            self.stack[base + usize::from(op.b())]
                     }
-                    Op::LoadK { a, k } => {
-                        self.stack[base + usize::from(a)] = proto.constants[k as usize]
+                    OP_LOADK => {
+                        self.stack[base + usize::from(op.a())] =
+                            proto.constants[usize::from(op.d())]
                     }
-                    Op::LoadBool { a, value, skip } => {
-                        self.stack[base + usize::from(a)] = SlotVal::Boolean(value);
-                        if skip {
+                    OP_LOADK_LONG => {
+                        let k = code[pc].raw();
+                        pc += 1;
+                        self.stack[base + usize::from(op.a())] = proto.constants[k as usize];
+                    }
+                    OP_LOADBOOL => {
+                        self.stack[base + usize::from(op.a())] = SlotVal::Boolean(op.b() != 0);
+                        if op.c() != 0 {
                             pc += 1;
                         }
                     }
-                    Op::LoadNil { a, count } => {
-                        let a = base + usize::from(a);
-                        self.stack[a..=a + usize::from(count)].fill(SlotVal::Nil);
+                    OP_LOADNIL => {
+                        let a = base + usize::from(op.a());
+                        self.stack[a..=a + usize::from(op.b())].fill(SlotVal::Nil);
                     }
-                    Op::NewCell { a } => synced!(self.exec_new_cell(base, pc, a))?,
-                    Op::GetCell { a, cell } => {
-                        let SlotVal::Cell(cell) = self.stack[base + usize::from(cell)] else {
+                    OP_NEWCELL => synced!(self.exec_new_cell(base, pc, op.a()))?,
+                    OP_GETCELL => {
+                        let SlotVal::Cell(cell) = self.stack[base + usize::from(op.b())] else {
                             unreachable!("a cell register")
                         };
-                        self.stack[base + usize::from(a)] = *self.heap.cells.get(cell);
+                        self.stack[base + usize::from(op.a())] = *self.heap.cells.get(cell);
                     }
-                    Op::SetCell { cell, b } => {
-                        let SlotVal::Cell(cell) = self.stack[base + usize::from(cell)] else {
+                    OP_SETCELL => {
+                        let SlotVal::Cell(cell) = self.stack[base + usize::from(op.a())] else {
                             unreachable!("a cell register")
                         };
-                        self.heap.set_cell(cell, self.stack[base + usize::from(b)]);
+                        self.heap
+                            .set_cell(cell, self.stack[base + usize::from(op.b())]);
                     }
-                    Op::GetUpvalue { a, upvalue } => {
-                        let idx = usize::from(upvalue);
+                    OP_GETUPVAL => {
+                        let idx = usize::from(op.b());
                         let uv = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
@@ -2880,19 +2985,19 @@ impl Vm {
                         let SlotVal::Cell(cell) = uv else {
                             unreachable!("a cell upvalue")
                         };
-                        self.stack[base + usize::from(a)] = *self.heap.cells.get(cell);
+                        self.stack[base + usize::from(op.a())] = *self.heap.cells.get(cell);
                     }
-                    Op::GetUpvalueVal { a, upvalue } => {
-                        let idx = usize::from(upvalue);
+                    OP_GETUPVAL_VAL => {
+                        let idx = usize::from(op.b());
                         let val = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
                             captured_value(&self.heap, self.frame_upvalues(frame_func)[idx])
                         };
-                        self.stack[base + usize::from(a)] = val;
+                        self.stack[base + usize::from(op.a())] = val;
                     }
-                    Op::SetUpvalue { upvalue, b } => {
-                        let idx = usize::from(upvalue);
+                    OP_SETUPVAL => {
+                        let idx = usize::from(op.a());
                         let uv = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
@@ -2901,12 +3006,13 @@ impl Vm {
                         let SlotVal::Cell(cell) = uv else {
                             unreachable!("a cell upvalue")
                         };
-                        self.heap.set_cell(cell, self.stack[base + usize::from(b)]);
+                        self.heap
+                            .set_cell(cell, self.stack[base + usize::from(op.b())]);
                     }
-                    Op::GetGlobal { a, k, cache } => {
-                        let key = proto.constants[usize::from(k)];
-                        if let Some(value) =
-                            self.try_get_field_fast(proto, hot.frame_env, key, cache)
+                    OP_GETGLOBAL => {
+                        let a = op.a();
+                        let site_idx = usize::from(op.d());
+                        if let Some(value) = self.try_get_field_fast(proto, hot.frame_env, site_idx)
                         {
                             self.stack[base + usize::from(a)] = value;
                         } else {
@@ -2914,14 +3020,16 @@ impl Vm {
                                 proto,
                                 pc,
                                 hot.frame_env,
-                                key,
-                                cache,
+                                site_idx,
                                 a,
                                 None,
                             ));
                         }
                     }
-                    Op::GetGlobalLong { a, k } => {
+                    OP_GETGLOBAL_LONG => {
+                        let a = op.a();
+                        let k = code[pc].raw();
+                        pc += 1;
                         let key = proto.constants[k as usize];
                         let value = self.heap.raw_get(hot.frame_env, key);
                         if !value.is_nil() {
@@ -2930,17 +3038,12 @@ impl Vm {
                             meta_step!(self.get_table_miss_cont(hot.frame_env, key, pc, a, None));
                         }
                     }
-                    Op::SetGlobal { b, k, cache } => {
-                        let key = proto.constants[usize::from(k)];
-                        let value = self.stack[base + usize::from(b)];
-                        if self.try_set_field_fast(
-                            proto,
-                            hot.frame_env,
-                            key,
-                            value,
-                            cache,
-                            fuel > 0,
-                        ) {
+                    OP_SETGLOBAL => {
+                        let site_idx = usize::from(op.d());
+                        let key = SlotVal::String(proto.sites[site_idx].key);
+                        let value = self.stack[base + usize::from(op.a())];
+                        if self.try_set_field_fast(proto, hot.frame_env, value, site_idx, fuel > 0)
+                        {
                             fuel -= 1;
                         } else {
                             meta_step!(self.set_table_slow_cont(
@@ -2948,34 +3051,40 @@ impl Vm {
                                 key,
                                 value,
                                 pc,
-                                Some((proto, cache)),
+                                Some((proto, site_idx)),
                             ));
                         }
                     }
-                    Op::SetGlobalLong { b, k } => {
+                    OP_SETGLOBAL_LONG => {
+                        let k = code[pc].raw();
+                        pc += 1;
                         let key = proto.constants[k as usize];
-                        let value = self.stack[base + usize::from(b)];
+                        let value = self.stack[base + usize::from(op.a())];
                         meta_step!(self.set_table_slow_cont(hot.frame_env, key, value, pc, None));
                     }
-                    Op::GetUpvalueField {
-                        a,
-                        upvalue,
-                        k,
-                        cache,
-                    } => {
+                    OP_GETUPVAL_FIELD | OP_GETUPVAL_FIELD_LONG => {
+                        let a = op.a();
+                        let upvalue = op.b();
+                        let site_idx = if op.op() == OP_GETUPVAL_FIELD {
+                            usize::from(op.c())
+                        } else {
+                            let s = code[pc].raw() as usize;
+                            pc += 1;
+                            s
+                        };
                         let idx = usize::from(upvalue);
                         let object = if idx < 4 {
                             hot.uv_inline[idx]
                         } else {
                             captured_value(&self.heap, self.frame_upvalues(frame_func)[idx])
                         };
-                        let key = proto.constants[usize::from(k)];
+                        let key = SlotVal::String(proto.sites[site_idx].key);
                         if let SlotVal::Table(t) = object {
-                            if let Some(value) = self.try_get_field_fast(proto, t, key, cache) {
+                            if let Some(value) = self.try_get_field_fast(proto, t, site_idx) {
                                 self.stack[base + usize::from(a)] = value;
                             } else {
                                 meta_step!(
-                                    self.get_field_miss_cont(proto, pc, t, key, cache, a, None,)
+                                    self.get_field_miss_cont(proto, pc, t, site_idx, a, None,)
                                 );
                             }
                         } else {
@@ -2984,22 +3093,31 @@ impl Vm {
                             );
                         }
                     }
-                    Op::GetField { a, table, k, cache } => {
+                    OP_GETFIELD | OP_GETFIELD_LONG => {
+                        let a = op.a();
+                        let table = op.b();
+                        let site_idx = if op.op() == OP_GETFIELD {
+                            usize::from(op.c())
+                        } else {
+                            let s = code[pc].raw() as usize;
+                            pc += 1;
+                            s
+                        };
                         let object = self.stack[base + usize::from(table)];
-                        let key = proto.constants[usize::from(k)];
+                        let key = SlotVal::String(proto.sites[site_idx].key);
                         match object {
                             SlotVal::Table(t) => {
-                                if let Some(value) = self.try_get_field_fast(proto, t, key, cache) {
+                                if let Some(value) = self.try_get_field_fast(proto, t, site_idx) {
                                     self.stack[base + usize::from(a)] = value;
                                 } else {
-                                    meta_step!(self.get_field_miss_cont(
-                                        proto, pc, t, key, cache, a, None,
-                                    ));
+                                    meta_step!(
+                                        self.get_field_miss_cont(proto, pc, t, site_idx, a, None,)
+                                    );
                                 }
                             }
                             SlotVal::Userdata(u) => {
                                 if let Some(value) =
-                                    self.try_get_userdata_field_fast(proto, u, key, cache)
+                                    self.try_get_userdata_field_fast(proto, u, site_idx)
                                 {
                                     loc!(self.charge_fuel(1), pc);
                                     self.stack[base + usize::from(a)] = value;
@@ -3018,9 +3136,110 @@ impl Vm {
                             }
                         }
                     }
-                    Op::GetTable { a, table, key } => {
+                    OP_SETFIELD | OP_SETFIELD_LONG => {
+                        let table = op.a();
+                        let val_reg = op.b();
+                        let site_idx = if op.op() == OP_SETFIELD {
+                            usize::from(op.c())
+                        } else {
+                            let s = code[pc].raw() as usize;
+                            pc += 1;
+                            s
+                        };
                         let object = self.stack[base + usize::from(table)];
-                        let key = self.rk(proto, base, key);
+                        let key = SlotVal::String(proto.sites[site_idx].key);
+                        let value = self.stack[base + usize::from(val_reg)];
+                        if let SlotVal::Table(t) = object {
+                            if self.try_set_field_fast(proto, t, value, site_idx, fuel > 0) {
+                                fuel -= 1;
+                            } else {
+                                meta_step!(self.set_table_slow_cont(
+                                    t,
+                                    key,
+                                    value,
+                                    pc,
+                                    Some((proto, site_idx)),
+                                ));
+                            }
+                        } else {
+                            meta_step!(
+                                self.set_index_named_cont(proto, pc, object, key, value, table,)
+                            );
+                        }
+                    }
+                    OP_SELFFIELD | OP_SELFFIELD_LONG => {
+                        let a = op.a();
+                        let object = op.b();
+                        let site_idx = if op.op() == OP_SELFFIELD {
+                            usize::from(op.c())
+                        } else {
+                            let s = code[pc].raw() as usize;
+                            pc += 1;
+                            s
+                        };
+                        let receiver = self.stack[base + usize::from(object)];
+                        let key = SlotVal::String(proto.sites[site_idx].key);
+                        match receiver {
+                            SlotVal::Table(t) => {
+                                if let Some(method) = self.try_get_field_fast(proto, t, site_idx) {
+                                    self.stack[base + usize::from(a) + 1] = receiver;
+                                    self.stack[base + usize::from(a)] = method;
+                                } else {
+                                    meta_step!(self.get_field_miss_cont(
+                                        proto,
+                                        pc,
+                                        t,
+                                        site_idx,
+                                        a,
+                                        Some(receiver),
+                                    ));
+                                }
+                            }
+                            SlotVal::Userdata(u) => {
+                                if let Some(method) =
+                                    self.try_get_userdata_field_fast(proto, u, site_idx)
+                                {
+                                    loc!(self.charge_fuel(1), pc);
+                                    self.stack[base + usize::from(a) + 1] = receiver;
+                                    self.stack[base + usize::from(a)] = method;
+                                } else {
+                                    meta_step!(self.index_named_cont(
+                                        proto,
+                                        pc,
+                                        receiver,
+                                        key,
+                                        object,
+                                        a,
+                                        Some(receiver),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                meta_step!(self.index_named_cont(
+                                    proto,
+                                    pc,
+                                    receiver,
+                                    key,
+                                    object,
+                                    a,
+                                    Some(receiver),
+                                ));
+                            }
+                        }
+                    }
+                    OP_GETTABLE_R | OP_GETTABLE_K | OP_GETTABLE_AUX => {
+                        let a = op.a();
+                        let table = op.b();
+                        let key = match op.op() {
+                            OP_GETTABLE_R => self.stack[base + usize::from(op.c())],
+                            OP_GETTABLE_K => proto.constants[usize::from(op.c())],
+                            _ => {
+                                let k = Rk(code[pc].raw() as u16);
+                                pc += 1;
+                                self.rk(proto, base, k)
+                            }
+                        };
+                        let object = self.stack[base + usize::from(table)];
                         if let SlotVal::Table(t) = object {
                             if let SlotVal::Number(n) = key {
                                 if let Some(idx) = number::to_array_index(n) {
@@ -3044,37 +3263,31 @@ impl Vm {
                             );
                         }
                     }
-                    Op::SetField {
-                        table,
-                        value,
-                        k,
-                        cache,
-                    } => {
-                        let object = self.stack[base + usize::from(table)];
-                        let key = proto.constants[usize::from(k)];
-                        let value = self.stack[base + usize::from(value)];
-                        if let SlotVal::Table(t) = object {
-                            if self.try_set_field_fast(proto, t, key, value, cache, fuel > 0) {
-                                fuel -= 1;
-                            } else {
-                                meta_step!(self.set_table_slow_cont(
-                                    t,
-                                    key,
-                                    value,
-                                    pc,
-                                    Some((proto, cache)),
-                                ));
+                    OP_SETTABLE_RR | OP_SETTABLE_RK | OP_SETTABLE_KR | OP_SETTABLE_AUX => {
+                        let table = op.a();
+                        let (key, value) = match op.op() {
+                            OP_SETTABLE_RR => (
+                                self.stack[base + usize::from(op.b())],
+                                self.stack[base + usize::from(op.c())],
+                            ),
+                            OP_SETTABLE_RK => (
+                                self.stack[base + usize::from(op.b())],
+                                proto.constants[usize::from(op.c())],
+                            ),
+                            OP_SETTABLE_KR => (
+                                proto.constants[usize::from(op.b())],
+                                self.stack[base + usize::from(op.c())],
+                            ),
+                            _ => {
+                                let aux = code[pc].raw();
+                                pc += 1;
+                                (
+                                    self.rk(proto, base, Rk((aux & 0xffff) as u16)),
+                                    self.rk(proto, base, Rk((aux >> 16) as u16)),
+                                )
                             }
-                        } else {
-                            meta_step!(
-                                self.set_index_named_cont(proto, pc, object, key, value, table,)
-                            );
-                        }
-                    }
-                    Op::SetTable { table, key, value } => {
+                        };
                         let object = self.stack[base + usize::from(table)];
-                        let key = self.rk(proto, base, key);
-                        let value = self.rk(proto, base, value);
                         if let (SlotVal::Table(t), SlotVal::Number(n)) = (object, key) {
                             if let Some(idx) = number::to_array_index(n) {
                                 if fuel > 0 {
@@ -3108,73 +3321,33 @@ impl Vm {
                         }
                         meta_step!(self.exec_set_table_slow(proto, pc, object, key, value, table));
                     }
-                    Op::NewTable { a, array, hash } => {
-                        synced!(self.exec_new_table(base, pc, a, array, hash))?;
+                    OP_NEWTABLE | OP_NEWTABLE_LONG => {
+                        let (array, hash) = if op.op() == OP_NEWTABLE {
+                            (u16::from(op.b()), u16::from(op.c()))
+                        } else {
+                            let aux = code[pc].raw();
+                            pc += 1;
+                            ((aux & 0xffff) as u16, (aux >> 16) as u16)
+                        };
+                        synced!(self.exec_new_table(base, pc, op.a(), array, hash))?;
                     }
-                    Op::DupTable { a, template } => {
-                        synced!(self.exec_dup_table(proto, base, pc, a, template))?;
+                    OP_DUPTABLE | OP_DUPTABLE_LONG => {
+                        let template = if op.op() == OP_DUPTABLE {
+                            u32::from(op.d())
+                        } else {
+                            let t = code[pc].raw();
+                            pc += 1;
+                            t
+                        };
+                        synced!(self.exec_dup_table(proto, base, pc, op.a(), template))?;
                     }
-                    Op::SelfField {
-                        a,
-                        object,
-                        k,
-                        cache,
-                    } => {
+                    OP_SELFMETHOD_AUX => {
+                        let aux = code[pc].raw();
+                        pc += 1;
+                        let a = op.a();
+                        let object = op.b();
                         let receiver = self.stack[base + usize::from(object)];
-                        let key = proto.constants[usize::from(k)];
-                        match receiver {
-                            SlotVal::Table(t) => {
-                                if let Some(method) = self.try_get_field_fast(proto, t, key, cache)
-                                {
-                                    self.stack[base + usize::from(a) + 1] = receiver;
-                                    self.stack[base + usize::from(a)] = method;
-                                } else {
-                                    meta_step!(self.get_field_miss_cont(
-                                        proto,
-                                        pc,
-                                        t,
-                                        key,
-                                        cache,
-                                        a,
-                                        Some(receiver),
-                                    ));
-                                }
-                            }
-                            SlotVal::Userdata(u) => {
-                                if let Some(method) =
-                                    self.try_get_userdata_field_fast(proto, u, key, cache)
-                                {
-                                    loc!(self.charge_fuel(1), pc);
-                                    self.stack[base + usize::from(a) + 1] = receiver;
-                                    self.stack[base + usize::from(a)] = method;
-                                } else {
-                                    meta_step!(self.index_named_cont(
-                                        proto,
-                                        pc,
-                                        receiver,
-                                        key,
-                                        object,
-                                        a,
-                                        Some(receiver),
-                                    ));
-                                }
-                            }
-                            _ => {
-                                meta_step!(self.index_named_cont(
-                                    proto,
-                                    pc,
-                                    receiver,
-                                    key,
-                                    object,
-                                    a,
-                                    Some(receiver),
-                                ));
-                            }
-                        }
-                    }
-                    Op::SelfMethod { a, object, key } => {
-                        let receiver = self.stack[base + usize::from(object)];
-                        let key = self.rk(proto, base, key);
+                        let key = self.rk(proto, base, Rk(aux as u16));
                         meta_step!(self.index_named_cont(
                             proto,
                             pc,
@@ -3185,51 +3358,100 @@ impl Vm {
                             Some(receiver),
                         ));
                     }
-                    Op::Add { a, b, c } => arith_op!(a, b, c, Add, number::add),
-                    Op::AddRR { a, b, c } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Add, number::add)
+                    OP_ADD_RR | OP_ADD_RK | OP_ADD_KR | OP_SUB_RR | OP_SUB_RK | OP_SUB_KR
+                    | OP_MUL_RR | OP_MUL_RK | OP_MUL_KR | OP_DIV_RR | OP_DIV_RK | OP_DIV_KR
+                    | OP_MOD_RR | OP_MOD_RK | OP_ARITH_AUX => {
+                        let a = op.a();
+                        let (arith_op, b, c) = match op.op() {
+                            OP_ADD_RR => {
+                                (ArithOp::Add, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
+                            }
+                            OP_ADD_RK => (
+                                ArithOp::Add,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_ADD_KR => (
+                                ArithOp::Add,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            OP_SUB_RR => {
+                                (ArithOp::Sub, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
+                            }
+                            OP_SUB_RK => (
+                                ArithOp::Sub,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_SUB_KR => (
+                                ArithOp::Sub,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            OP_MUL_RR => {
+                                (ArithOp::Mul, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
+                            }
+                            OP_MUL_RK => (
+                                ArithOp::Mul,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_MUL_KR => (
+                                ArithOp::Mul,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            OP_DIV_RR => {
+                                (ArithOp::Div, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
+                            }
+                            OP_DIV_RK => (
+                                ArithOp::Div,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_DIV_KR => (
+                                ArithOp::Div,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            OP_MOD_RR => {
+                                (ArithOp::Mod, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
+                            }
+                            OP_MOD_RK => (
+                                ArithOp::Mod,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            _ => {
+                                let aux = code[pc].raw();
+                                pc += 1;
+                                (
+                                    ArithOp::from_u8(op.b()),
+                                    Rk((aux & 0xffff) as u16),
+                                    Rk((aux >> 16) as u16),
+                                )
+                            }
+                        };
+                        let x = self.rk(proto, base, b);
+                        let y = self.rk(proto, base, c);
+                        if let (SlotVal::Number(x), SlotVal::Number(y)) = (x, y) {
+                            self.stack[base + usize::from(a)] =
+                                SlotVal::Number(self.arith_numbers(arith_op, x, y));
+                        } else {
+                            meta_step!(self.arith_slow_cont(
+                                proto,
+                                pc,
+                                arith_op,
+                                a,
+                                (b, c),
+                                (x, y),
+                            ));
+                        }
                     }
-                    Op::AddRK { a, b, k } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Add, number::add)
-                    }
-                    Op::Sub { a, b, c } => arith_op!(a, b, c, Sub, number::sub),
-                    Op::SubRR { a, b, c } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Sub, number::sub)
-                    }
-                    Op::SubRK { a, b, k } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Sub, number::sub)
-                    }
-                    Op::Mul { a, b, c } => arith_op!(a, b, c, Mul, number::mul),
-                    Op::MulRR { a, b, c } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Mul, number::mul)
-                    }
-                    Op::MulRK { a, b, k } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Mul, number::mul)
-                    }
-                    Op::Div { a, b, c } => arith_op!(a, b, c, Div, number::div),
-                    Op::DivRR { a, b, c } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Div, number::div)
-                    }
-                    Op::DivRK { a, b, k } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(Rk::CONSTANT + k), Div, number::div)
-                    }
-                    Op::Mod { a, b, c } => arith_op!(a, b, c, Mod, number::modulo),
-                    Op::ModRR { a, b, c } => {
-                        arith_op!(a, Rk(u16::from(b)), Rk(u16::from(c)), Mod, number::modulo)
-                    }
-                    Op::ModRK { a, b, k } => {
-                        arith_op!(
-                            a,
-                            Rk(u16::from(b)),
-                            Rk(Rk::CONSTANT + k),
-                            Mod,
-                            number::modulo
-                        )
-                    }
-                    Op::Pow { a, b, c } => arith_op!(a, b, c, Pow, |x, y| {
-                        number::pow_with(self.limits.math_mode, x, y)
-                    }),
-                    Op::Neg { a, b } => {
+                    OP_NEG => {
+                        let a = op.a();
+                        let b = op.b();
                         let val = self.stack[base + usize::from(b)];
                         if let SlotVal::Number(x) = val {
                             self.stack[base + usize::from(a)] = SlotVal::Number(number::neg(x));
@@ -3237,11 +3459,13 @@ impl Vm {
                             meta_step!(self.negate_slow_cont(proto, pc, a, b, val));
                         }
                     }
-                    Op::Not { a, b } => {
-                        self.stack[base + usize::from(a)] =
-                            SlotVal::Boolean(!self.stack[base + usize::from(b)].is_truthy());
+                    OP_NOT => {
+                        self.stack[base + usize::from(op.a())] =
+                            SlotVal::Boolean(!self.stack[base + usize::from(op.b())].is_truthy());
                     }
-                    Op::Len { a, b } => {
+                    OP_LEN => {
+                        let a = op.a();
+                        let b = op.b();
                         let val = self.stack[base + usize::from(b)];
                         match val {
                             SlotVal::Table(t) => {
@@ -3257,125 +3481,130 @@ impl Vm {
                             }
                         }
                     }
-                    Op::Concat { a, first, last } => {
+                    OP_CONCAT => {
                         save_pc!(self, pc);
+                        let last = op.c();
                         let accumulated = self.stack[base + usize::from(last)];
-                        meta_step!(self.concat_step_cont(a, first, last, accumulated));
+                        meta_step!(self.concat_step_cont(op.a(), op.b(), last, accumulated));
                     }
-                    Op::Jump { offset } => pc = pc.wrapping_add_signed(offset as isize),
-                    Op::Eq {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    } => {
+                    OP_JUMP => pc = pc.wrapping_add_signed(op.sbx24() as isize),
+                    OP_EQ_RR | OP_EQ_RK | OP_LT_RR | OP_LT_RK | OP_LT_KR | OP_LE_RR | OP_LE_RK
+                    | OP_LE_KR | OP_CMP_AUX => {
+                        let flags = op.a();
+                        let (kind, b, c) = match op.op() {
+                            OP_EQ_RR => (CMP_EQ, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
+                            OP_EQ_RK => (
+                                CMP_EQ,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_LT_RR => (CMP_LT, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
+                            OP_LT_RK => (
+                                CMP_LT,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_LT_KR => (
+                                CMP_LT,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            OP_LE_RR => (2u8, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
+                            OP_LE_RK => (
+                                2u8,
+                                Rk(u16::from(op.b())),
+                                Rk(Rk::CONSTANT + u16::from(op.c())),
+                            ),
+                            OP_LE_KR => (
+                                2u8,
+                                Rk(Rk::CONSTANT + u16::from(op.b())),
+                                Rk(u16::from(op.c())),
+                            ),
+                            _ => {
+                                let aux = code[pc].raw();
+                                pc += 1;
+                                (op.b(), Rk((aux & 0xffff) as u16), Rk((aux >> 16) as u16))
+                            }
+                        };
                         let x = self.rk(proto, base, b);
                         let y = self.rk(proto, base, c);
-                        let result = if x == y {
-                            true
-                        } else if matches!(
-                            (x, y),
-                            (SlotVal::Table(_), SlotVal::Table(_))
-                                | (SlotVal::Userdata(_), SlotVal::Userdata(_))
-                        ) {
-                            match synced!(self.eq_slow_cont(pc, x, y))? {
-                                None => false,
-                                Some(CallStep::Done) => {
-                                    pc = self.frames.last().expect("a running frame").pc;
-                                    continue;
-                                }
-                                Some(CallStep::Frame) => continue 'frame,
-                                Some(CallStep::Yielded) => {
-                                    self.heap.fuel.left = fuel;
-                                    return Ok(Exec::Yielded);
+                        let result = match kind {
+                            CMP_EQ => {
+                                if x == y {
+                                    true
+                                } else if matches!(
+                                    (x, y),
+                                    (SlotVal::Table(_), SlotVal::Table(_))
+                                        | (SlotVal::Userdata(_), SlotVal::Userdata(_))
+                                ) {
+                                    match synced!(self.eq_slow_cont(pc, x, y))? {
+                                        None => false,
+                                        Some(CallStep::Done) => {
+                                            pc = self.frames.last().expect("a running frame").pc;
+                                            continue;
+                                        }
+                                        Some(CallStep::Frame) => continue 'frame,
+                                        Some(CallStep::Yielded) => {
+                                            self.heap.fuel.left = fuel;
+                                            return Ok(Exec::Yielded);
+                                        }
+                                    }
+                                } else {
+                                    false
                                 }
                             }
-                        } else {
-                            false
-                        };
-                        if clear & 1 != 0 {
-                            self.stack[base + usize::from(b.0)] = SlotVal::Nil;
-                        }
-                        if clear & 2 != 0 {
-                            self.stack[base + usize::from(c.0)] = SlotVal::Nil;
-                        }
-                        pc = Self::follow_jump(code, pc, result == expect);
-                    }
-                    Op::Lt {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    } => {
-                        let x = self.rk(proto, base, b);
-                        let y = self.rk(proto, base, c);
-                        let result = match (x, y) {
-                            (SlotVal::Number(x), SlotVal::Number(y)) => x < y,
-                            _ => match synced!(self.lt_slow_cont(pc, x, y))? {
-                                Ok(v) => v,
-                                Err(CallStep::Done) => {
-                                    pc = self.frames.last().expect("a running frame").pc;
-                                    continue;
-                                }
-                                Err(CallStep::Frame) => continue 'frame,
-                                Err(CallStep::Yielded) => {
-                                    self.heap.fuel.left = fuel;
-                                    return Ok(Exec::Yielded);
-                                }
+                            CMP_LT => match (x, y) {
+                                (SlotVal::Number(x), SlotVal::Number(y)) => x < y,
+                                _ => match synced!(self.lt_slow_cont(pc, x, y))? {
+                                    Ok(v) => v,
+                                    Err(CallStep::Done) => {
+                                        pc = self.frames.last().expect("a running frame").pc;
+                                        continue;
+                                    }
+                                    Err(CallStep::Frame) => continue 'frame,
+                                    Err(CallStep::Yielded) => {
+                                        self.heap.fuel.left = fuel;
+                                        return Ok(Exec::Yielded);
+                                    }
+                                },
+                            },
+                            _ => match (x, y) {
+                                (SlotVal::Number(x), SlotVal::Number(y)) => x <= y,
+                                _ => match synced!(self.le_slow_cont(pc, x, y))? {
+                                    Ok(v) => v,
+                                    Err(CallStep::Done) => {
+                                        pc = self.frames.last().expect("a running frame").pc;
+                                        continue;
+                                    }
+                                    Err(CallStep::Frame) => continue 'frame,
+                                    Err(CallStep::Yielded) => {
+                                        self.heap.fuel.left = fuel;
+                                        return Ok(Exec::Yielded);
+                                    }
+                                },
                             },
                         };
-                        if clear & 1 != 0 {
+                        if flags & 2 != 0 {
                             self.stack[base + usize::from(b.0)] = SlotVal::Nil;
                         }
-                        if clear & 2 != 0 {
+                        if flags & 4 != 0 {
                             self.stack[base + usize::from(c.0)] = SlotVal::Nil;
                         }
-                        pc = Self::follow_jump(code, pc, result == expect);
+                        pc = Self::follow_jump(code, pc, result == ((flags & 1) != 0));
                     }
-                    Op::Le {
-                        b,
-                        c,
-                        expect,
-                        clear,
-                    } => {
-                        let x = self.rk(proto, base, b);
-                        let y = self.rk(proto, base, c);
-                        let result = match (x, y) {
-                            (SlotVal::Number(x), SlotVal::Number(y)) => x <= y,
-                            _ => match synced!(self.le_slow_cont(pc, x, y))? {
-                                Ok(v) => v,
-                                Err(CallStep::Done) => {
-                                    pc = self.frames.last().expect("a running frame").pc;
-                                    continue;
-                                }
-                                Err(CallStep::Frame) => continue 'frame,
-                                Err(CallStep::Yielded) => {
-                                    self.heap.fuel.left = fuel;
-                                    return Ok(Exec::Yielded);
-                                }
-                            },
-                        };
-                        if clear & 1 != 0 {
-                            self.stack[base + usize::from(b.0)] = SlotVal::Nil;
-                        }
-                        if clear & 2 != 0 {
-                            self.stack[base + usize::from(c.0)] = SlotVal::Nil;
-                        }
-                        pc = Self::follow_jump(code, pc, result == expect);
-                    }
-                    Op::Test { a, expect, clear } => {
-                        let slot = &mut self.stack[base + usize::from(a)];
+                    OP_TEST => {
+                        let flags = op.b();
+                        let slot = &mut self.stack[base + usize::from(op.a())];
                         let truthy = slot.is_truthy();
-                        if clear {
+                        if flags & 2 != 0 {
                             *slot = SlotVal::Nil;
                         }
-                        pc = Self::follow_jump(code, pc, truthy == expect);
+                        pc = Self::follow_jump(code, pc, truthy == ((flags & 1) != 0));
                     }
-                    Op::Call {
-                        func,
-                        args,
-                        results,
-                    } => {
+                    OP_CALL => {
+                        let func = op.a();
+                        let args = op.b();
+                        let results = op.c();
                         let slot = base + usize::from(func);
                         let count = if args == 0 {
                             self.top - slot - 1
@@ -3445,13 +3674,13 @@ impl Vm {
                             }
                         }
                     }
-                    Op::TailCall { func, args } => {
+                    OP_TAILCALL => {
                         match synced!(self.exec_tail_call(
                             proto,
                             pc,
                             base,
-                            func,
-                            args,
+                            op.a(),
+                            op.b(),
                             host_cache.as_deref_mut(),
                         ))? {
                             ReturnStep::Continue => continue 'frame,
@@ -3465,8 +3694,9 @@ impl Vm {
                             }
                         }
                     }
-                    Op::Return { first, count } => {
-                        let first = base + usize::from(first);
+                    OP_RETURN => {
+                        let first = base + usize::from(op.a());
+                        let count = op.b();
                         let count = if count == 0 {
                             self.top - first
                         } else {
@@ -3505,8 +3735,10 @@ impl Vm {
                             }
                         }
                     }
-                    Op::ForPrep { a, offset } => {
-                        let a = base + usize::from(a);
+                    OP_FORPREP => {
+                        let offset = code[pc].raw() as i32;
+                        pc += 1;
+                        let a = base + usize::from(op.a());
                         let (start, limit, step) =
                             match (self.stack[a], self.stack[a + 1], self.stack[a + 2]) {
                                 (
@@ -3526,8 +3758,25 @@ impl Vm {
                             pc = pc.wrapping_add_signed(offset as isize);
                         }
                     }
-                    Op::ForLoop { a, offset } => {
-                        let a = base + usize::from(a);
+                    OP_FORLOOP => {
+                        let a = base + usize::from(op.a());
+                        let s = &mut self.stack[a..a + 4];
+                        let (SlotVal::Number(index), SlotVal::Number(limit), SlotVal::Number(step)) =
+                            (s[0], s[1], s[2])
+                        else {
+                            unreachable!("the loop's prep made numbers")
+                        };
+                        let index = number::add(index, step);
+                        s[0] = SlotVal::Number(index);
+                        if number::for_in_range(index, limit, step) {
+                            s[3] = SlotVal::Number(index);
+                            pc -= usize::from(op.d());
+                        }
+                    }
+                    OP_FORLOOP_LONG => {
+                        let offset = code[pc].raw() as i32;
+                        pc += 1;
+                        let a = base + usize::from(op.a());
                         let s = &mut self.stack[a..a + 4];
                         let (SlotVal::Number(index), SlotVal::Number(limit), SlotVal::Number(step)) =
                             (s[0], s[1], s[2])
@@ -3541,8 +3790,23 @@ impl Vm {
                             pc = pc.wrapping_add_signed(offset as isize);
                         }
                     }
-                    Op::ForLoop1 { a, offset } => {
-                        let a = base + usize::from(a);
+                    OP_FORLOOP1 => {
+                        let a = base + usize::from(op.a());
+                        let s = &mut self.stack[a..a + 4];
+                        let (SlotVal::Number(index), SlotVal::Number(limit)) = (s[0], s[1]) else {
+                            unreachable!("the loop's prep made numbers")
+                        };
+                        let index = number::add(index, 1.0);
+                        s[0] = SlotVal::Number(index);
+                        if index <= limit {
+                            s[3] = SlotVal::Number(index);
+                            pc -= usize::from(op.d());
+                        }
+                    }
+                    OP_FORLOOP1_LONG => {
+                        let offset = code[pc].raw() as i32;
+                        pc += 1;
+                        let a = base + usize::from(op.a());
                         let s = &mut self.stack[a..a + 4];
                         let (SlotVal::Number(index), SlotVal::Number(limit)) = (s[0], s[1]) else {
                             unreachable!("the loop's prep made numbers")
@@ -3554,37 +3818,54 @@ impl Vm {
                             pc = pc.wrapping_add_signed(offset as isize);
                         }
                     }
-                    Op::ForEachCall { a, results } => {
+                    OP_FOREACH_CALL => {
                         meta_step!(self.exec_foreach_call_slow(
                             proto,
                             pc,
                             base,
-                            a,
-                            results,
+                            op.a(),
+                            op.b(),
                             host_cache.as_deref_mut(),
                         ));
                     }
-                    Op::ForEachLoop { a, offset } => {
-                        let a = base + usize::from(a);
+                    OP_FOREACH_LOOP => {
+                        let a = base + usize::from(op.a());
+                        let control = self.stack[a + 3];
+                        if !control.is_nil() {
+                            self.stack[a + 2] = control;
+                            pc -= usize::from(op.d());
+                        }
+                    }
+                    OP_FOREACH_LOOP_LONG => {
+                        let offset = code[pc].raw() as i32;
+                        pc += 1;
+                        let a = base + usize::from(op.a());
                         let control = self.stack[a + 3];
                         if !control.is_nil() {
                             self.stack[a + 2] = control;
                             pc = pc.wrapping_add_signed(offset as isize);
                         }
                     }
-                    Op::SetList {
-                        table,
-                        count,
-                        start,
-                    } => {
-                        synced!(self.exec_set_list(base, pc, table, count, start))?;
+                    OP_SETLIST => {
+                        synced!(self.exec_set_list(base, pc, op.a(), op.b(), u32::from(op.c()),))?;
                     }
-                    Op::Closure { a, proto: index } => {
-                        synced!(self.exec_closure(proto, base, pc, a, index))?;
+                    OP_SETLIST_LONG => {
+                        let start = code[pc].raw();
+                        pc += 1;
+                        synced!(self.exec_set_list(base, pc, op.a(), op.b(), start))?;
                     }
-                    Op::VarArg { a, count } => {
-                        synced!(self.exec_vararg(base, pc, a, count))?;
+                    OP_CLOSURE => {
+                        synced!(self.exec_closure(proto, base, pc, op.a(), u32::from(op.d())))?;
                     }
+                    OP_CLOSURE_LONG => {
+                        let index = code[pc].raw();
+                        pc += 1;
+                        synced!(self.exec_closure(proto, base, pc, op.a(), index))?;
+                    }
+                    OP_VARARG => {
+                        synced!(self.exec_vararg(base, pc, op.a(), op.b()))?;
+                    }
+                    _ => unreachable!("unknown opcode {}", op.op()),
                 }
             }
         }
@@ -3649,10 +3930,9 @@ impl Vm {
     #[inline(always)]
     pub(super) fn follow_jump(code: &[Op], pc: usize, jump: bool) -> usize {
         if jump {
-            let Op::Jump { offset } = code[pc] else {
-                unreachable!("a test is followed by a jump")
-            };
-            (pc + 1).wrapping_add_signed(offset as isize)
+            let op = code[pc];
+            debug_assert_eq!(op.op(), OP_JUMP, "a test is followed by a jump");
+            (pc + 1).wrapping_add_signed(op.sbx24() as isize)
         } else {
             pc + 1
         }
@@ -3701,120 +3981,119 @@ impl Vm {
                 .filter(|l| afford(l.name.len()))
                 .map(|l| l.name.clone())
         };
+        let string_name = |s: LocalHandle| {
+            let bytes = self.heap.string(s);
+            afford(bytes.len()).then(|| bytes.to_vec())
+        };
         let constant = |k: usize| match proto.constants[k] {
-            SlotVal::String(s) if afford(self.heap.string(s).len()) => {
-                Some(self.heap.string(s).to_vec())
-            }
+            SlotVal::String(s) => string_name(s),
             _ => None,
         };
         let mut register = register;
         let mut i = pc.min(proto.code.len());
+        if proto.is_aux(i) {
+            i -= 1;
+        }
         'register: loop {
             if let Some(name) = local_name(register) {
                 return Some(("local", name.into_vec()));
             }
             while i > 0 {
+                i -= 1;
+                if proto.is_aux(i) {
+                    continue;
+                }
                 if !afford(1) {
                     return None;
                 }
-                i -= 1;
                 let r = usize::from(register);
                 let within = |first: u8, count: usize| {
                     usize::from(first) <= r && r < usize::from(first) + count
                 };
-                match proto.code[i] {
-                    Op::GetGlobal { a, k, .. } if a == register => {
-                        return constant(usize::from(k)).map(|n| ("global", n));
+                let op = proto.code[i];
+                let a = op.a();
+                match op.op() {
+                    OP_GETGLOBAL if a == register => {
+                        return string_name(proto.sites[usize::from(op.d())].key)
+                            .map(|n| ("global", n));
                     }
-                    Op::GetGlobalLong { a, k } if a == register => {
-                        return constant(k as usize).map(|n| ("global", n));
+                    OP_GETGLOBAL_LONG if a == register => {
+                        return constant(proto.code[i + 1].raw() as usize).map(|n| ("global", n));
                     }
-                    Op::GetField { a, k, .. } | Op::GetUpvalueField { a, k, .. }
-                        if a == register =>
-                    {
-                        return constant(usize::from(k)).map(|n| ("field", n));
+                    OP_GETFIELD | OP_GETUPVAL_FIELD if a == register => {
+                        return string_name(proto.sites[usize::from(op.c())].key)
+                            .map(|n| ("field", n));
                     }
-                    Op::GetTable { a, key, .. } if a == register => {
+                    OP_GETFIELD_LONG | OP_GETUPVAL_FIELD_LONG if a == register => {
+                        return string_name(proto.sites[proto.code[i + 1].raw() as usize].key)
+                            .map(|n| ("field", n));
+                    }
+                    OP_GETTABLE_R if a == register => return None,
+                    OP_GETTABLE_K if a == register => {
+                        return constant(usize::from(op.c())).map(|n| ("field", n));
+                    }
+                    OP_GETTABLE_AUX if a == register => {
+                        let key = Rk(proto.code[i + 1].raw() as u16);
                         return (key.0 >= Rk::CONSTANT)
                             .then(|| {
                                 constant(usize::from(key.0 - Rk::CONSTANT)).map(|n| ("field", n))
                             })
                             .flatten();
                     }
-                    Op::SelfField { a, k, .. } if a == register => {
-                        return constant(usize::from(k)).map(|n| ("method", n));
+                    OP_SELFFIELD if a == register => {
+                        return string_name(proto.sites[usize::from(op.c())].key)
+                            .map(|n| ("method", n));
                     }
-                    Op::SelfMethod { a, key, .. } if a == register => {
+                    OP_SELFFIELD_LONG if a == register => {
+                        return string_name(proto.sites[proto.code[i + 1].raw() as usize].key)
+                            .map(|n| ("method", n));
+                    }
+                    OP_SELFMETHOD_AUX if a == register => {
+                        let key = Rk(proto.code[i + 1].raw() as u16);
                         return (key.0 >= Rk::CONSTANT)
                             .then(|| {
                                 constant(usize::from(key.0 - Rk::CONSTANT)).map(|n| ("method", n))
                             })
                             .flatten();
                     }
-                    Op::GetUpvalue { a, upvalue } | Op::GetUpvalueVal { a, upvalue }
-                        if a == register =>
-                    {
+                    OP_GETUPVAL | OP_GETUPVAL_VAL if a == register => {
                         return proto
                             .upvalue_names
-                            .get(usize::from(upvalue))
+                            .get(usize::from(op.b()))
                             .filter(|n| afford(n.len()))
                             .map(|n| ("upvalue", n.to_vec()));
                     }
-                    Op::GetCell { a, cell } if a == register => {
-                        return local_name(cell).map(|n| ("local", n.into_vec()));
+                    OP_GETCELL if a == register => {
+                        return local_name(op.b()).map(|n| ("local", n.into_vec()));
                     }
-                    Op::Move { a, b } if a == register => {
-                        register = b;
+                    OP_MOVE if a == register => {
+                        register = op.b();
                         continue 'register;
                     }
-                    Op::LoadK { a, .. }
-                    | Op::LoadBool { a, .. }
-                    | Op::NewCell { a }
-                    | Op::NewTable { a, .. }
-                    | Op::DupTable { a, .. }
-                    | Op::Add { a, .. }
-                    | Op::AddRR { a, .. }
-                    | Op::AddRK { a, .. }
-                    | Op::Sub { a, .. }
-                    | Op::SubRR { a, .. }
-                    | Op::SubRK { a, .. }
-                    | Op::Mul { a, .. }
-                    | Op::MulRR { a, .. }
-                    | Op::MulRK { a, .. }
-                    | Op::Div { a, .. }
-                    | Op::DivRR { a, .. }
-                    | Op::DivRK { a, .. }
-                    | Op::Mod { a, .. }
-                    | Op::ModRR { a, .. }
-                    | Op::ModRK { a, .. }
-                    | Op::Pow { a, .. }
-                    | Op::Neg { a, .. }
-                    | Op::Not { a, .. }
-                    | Op::Len { a, .. }
-                    | Op::Concat { a, .. }
-                    | Op::Closure { a, .. }
+                    OP_LOADK | OP_LOADK_LONG | OP_LOADBOOL | OP_NEWCELL | OP_NEWTABLE
+                    | OP_NEWTABLE_LONG | OP_DUPTABLE | OP_DUPTABLE_LONG | OP_ADD_RR | OP_ADD_RK
+                    | OP_ADD_KR | OP_SUB_RR | OP_SUB_RK | OP_SUB_KR | OP_MUL_RR | OP_MUL_RK
+                    | OP_MUL_KR | OP_DIV_RR | OP_DIV_RK | OP_DIV_KR | OP_MOD_RR | OP_MOD_RK
+                    | OP_ARITH_AUX | OP_NEG | OP_NOT | OP_LEN | OP_CONCAT | OP_CLOSURE
+                    | OP_CLOSURE_LONG
                         if a == register =>
                     {
                         return None;
                     }
-                    Op::SelfMethod { a, .. } | Op::SelfField { a, .. } if within(a, 2) => {
+                    OP_SELFMETHOD_AUX | OP_SELFFIELD | OP_SELFFIELD_LONG if within(a, 2) => {
                         return None;
                     }
-                    Op::LoadNil { a, count } if within(a, usize::from(count) + 1) => return None,
-                    Op::ForPrep { a, .. } | Op::ForLoop { a, .. } | Op::ForLoop1 { a, .. }
+                    OP_LOADNIL if within(a, usize::from(op.b()) + 1) => return None,
+                    OP_FORPREP | OP_FORLOOP | OP_FORLOOP_LONG | OP_FORLOOP1 | OP_FORLOOP1_LONG
                         if within(a, 4) =>
                     {
                         return None;
                     }
-                    Op::ForEachCall { a, results } if within(a + 3, usize::from(results)) => {
+                    OP_FOREACH_CALL if within(a + 3, usize::from(op.b())) => {
                         return None;
                     }
-                    Op::ForEachLoop { a, .. } if within(a, 4) => return None,
-                    Op::Call { func: a, .. }
-                    | Op::TailCall { func: a, .. }
-                    | Op::VarArg { a, .. }
-                        if usize::from(a) <= r =>
-                    {
+                    OP_FOREACH_LOOP | OP_FOREACH_LOOP_LONG if within(a, 4) => return None,
+                    OP_CALL | OP_TAILCALL | OP_VARARG if usize::from(a) <= r => {
                         return None;
                     }
                     _ => {}
@@ -3848,11 +4127,10 @@ impl Vm {
                     self.frame_proto(caller.function).clone(),
                     caller.pc.checked_sub(1)?,
                 );
-                let (Op::Call { func, .. }
-                | Op::TailCall { func, .. }
-                | Op::ForEachCall { a: func, .. }) = *proto.code.get(pc)?
-                else {
-                    return None;
+                let op = *proto.code.get(pc)?;
+                let func = match op.op() {
+                    OP_CALL | OP_TAILCALL | OP_FOREACH_CALL => op.a(),
+                    _ => return None,
                 };
                 self.describe_register(&proto, pc, func)
             }
@@ -3950,11 +4228,9 @@ impl Vm {
         };
         let proto = self.frame_proto(parent.function);
         match proto.code.get(pc) {
-            Some(
-                &(Op::Call { func, .. }
-                | Op::TailCall { func, .. }
-                | Op::ForEachCall { a: func, .. }),
-            ) => CallSite::Call { register: func },
+            Some(op) if matches!(op.op(), OP_CALL | OP_TAILCALL | OP_FOREACH_CALL) => {
+                CallSite::Call { register: op.a() }
+            }
             _ => CallSite::Native,
         }
     }
@@ -4033,13 +4309,13 @@ mod tests {
             let code = &mut Arc::get_mut(proto).unwrap().code;
             let closure = code
                 .iter()
-                .rposition(|op| matches!(op, Op::Closure { .. }))
+                .rposition(|op| matches!(op.op(), OP_CLOSURE | OP_CLOSURE_LONG))
                 .unwrap();
-            let Op::NewCell { a } = code[closure - 1] else {
-                panic!("captured local declaration")
-            };
+            let new_cell = code[closure - 1];
+            assert_eq!(new_cell.op(), OP_NEWCELL, "captured local declaration");
+            let a = new_cell.a();
             // Stop just before the closure is built, while the fresh cell's initial value is live.
-            code[closure] = Op::Return { first: a, count: 2 };
+            code[closure] = Op::ab(OP_RETURN, a, 2);
             vm.push(SlotVal::Function(function)).unwrap();
             vm.push_frame(function, 0, 0, 1, FRAME_BOUNDARY).unwrap();
             assert!(matches!(vm.execute(), Ok(Exec::Returned)));
@@ -4086,9 +4362,9 @@ mod tests {
             .code
             .iter()
             .enumerate()
-            .find_map(|(pc, op)| match op {
-                Op::ForEachCall { a, results: 1 } => Some((pc, usize::from(*a))),
-                _ => None,
+            .find_map(|(pc, op)| {
+                (!proto.is_aux(pc) && op.op() == OP_FOREACH_CALL && op.b() == 1)
+                    .then_some((pc, usize::from(op.a())))
             })
             .expect("iterator opcode");
         let state = vm.heap.new_table(0, 0).expect("iterator state");
