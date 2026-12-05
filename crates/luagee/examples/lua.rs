@@ -35,14 +35,16 @@ fn main() {
         .with_fuel_per_tick(fuel)
         .with_memory(memory)
         .with_function_upvalues(function_upvalues);
-    let mut lua = Lua::new(
-        limits,
-        luagee::Keys {
-            hash: [0, 0],
-            random: 0,
-        },
-    )
-    .expect("an interpreter");
+    let hash_seed = setting("LUA_HASH_SEED", 0);
+    let hash = if hash_seed == 0 {
+        [0, 0]
+    } else {
+        [
+            hash_seed,
+            hash_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfedc_ba98_7654_3210,
+        ]
+    };
+    let mut lua = Lua::new(limits, luagee::Keys { hash, random: 0 }).expect("an interpreter");
     match std::env::var("LUA_GC_STRESS").as_deref() {
         Ok("full") => lua.set_gc_stress(GcStress::Full),
         Ok("incremental") => lua.set_gc_stress(GcStress::Incremental),
