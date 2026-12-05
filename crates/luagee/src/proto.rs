@@ -1,8 +1,7 @@
 //! Compiled functions: compact 8-byte register bytecode, 16-byte constants, inline field caches, and line numbers.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 
@@ -327,6 +326,11 @@ pub(crate) enum Op {
         a: u8,
         proto: u32,
     },
+    /// Builds a record table in `R[a]` from `Proto::templates[template]` and `R[a + 1..=a + k]`.
+    DupTable {
+        a: u8,
+        template: u32,
+    },
     /// `R[a..] = ...`, `count - 1` of them (0: all, setting the top).
     VarArg {
         a: u8,
@@ -356,19 +360,59 @@ pub(crate) struct LocalInfo {
     pub(crate) end: usize,
 }
 
+/// Compile-time record table template for `Op::DupTable`: distinct interned string keys
+/// (also rooted in `Proto::constants`).
+#[derive(Debug)]
+pub(crate) struct TableTemplate {
+    pub(crate) keys: Box<[LocalHandle]>,
+}
+
+/// Sentinel empty 4-lane polymorphic inline cache (`[0xFFFF; 4]`).
+pub(crate) const PIC_EMPTY: u64 = u64::MAX;
+
+/// Records a `u16`-range table entry slot into a 4-lane polymorphic inline cache (MRU in lane 0).
+#[inline]
+pub(crate) fn pic_record(cell: &AtomicU64, slot: usize) {
+    let Ok(s) = u16::try_from(slot) else {
+        return;
+    };
+    if s == u16::MAX {
+        return;
+    }
+    let cur = cell.load(Ordering::Relaxed);
+    let s0 = (cur & 0xffff) as u16;
+    if s0 == s {
+        return;
+    }
+    let s1 = ((cur >> 16) & 0xffff) as u16;
+    let s2 = ((cur >> 32) & 0xffff) as u16;
+    let s3 = ((cur >> 48) & 0xffff) as u16;
+    let next = if s1 == s {
+        u64::from(s) | (u64::from(s0) << 16) | (u64::from(s2) << 32) | (u64::from(s3) << 48)
+    } else if s2 == s {
+        u64::from(s) | (u64::from(s0) << 16) | (u64::from(s1) << 32) | (u64::from(s3) << 48)
+    } else {
+        u64::from(s) | (u64::from(s0) << 16) | (u64::from(s1) << 32) | (u64::from(s2) << 48)
+    };
+    cell.store(next, Ordering::Relaxed);
+}
+
 /// A compiled function.
 #[derive(Debug)]
 pub(crate) struct Proto {
     pub(crate) code: Vec<Op>,
-    pub(crate) lines: Vec<u32>,
+    pub(crate) lines: Box<[u32]>,
     /// Numbers, strings, booleans and nil.
     pub(crate) constants: Vec<SlotVal>,
-    /// Per-site polymorphic table-entry slot hints for `GetGlobal`/`SetGlobal`/`GetField`/`SetField`/`SelfField`.
-    pub(crate) caches: Box<[AtomicU32]>,
+    /// Per-site 4-entry polymorphic table-entry slot hints (`4 × u16`, `0xFFFF` = empty) for
+    /// `GetGlobal`/`SetGlobal`/`GetField`/`SetField`/`SelfField`/`GetUpvalueField`.
+    pub(crate) caches: Box<[AtomicU64]>,
+    /// Compile-time record table templates referenced by `Op::DupTable`.
+    pub(crate) templates: Box<[TableTemplate]>,
     pub(crate) protos: Vec<Arc<Proto>>,
-    pub(crate) captures: Vec<Capture>,
-    pub(crate) locals: Vec<LocalInfo>,
-    pub(crate) upvalue_names: Vec<Box<[u8]>>,
+    pub(crate) captures: Box<[Capture]>,
+    pub(crate) locals: Box<[LocalInfo]>,
+    pub(crate) upvalue_names: Box<[Box<[u8]>]>,
     pub(crate) params: u8,
     pub(crate) vararg: bool,
     pub(crate) registers: u8,
@@ -401,8 +445,13 @@ impl Proto {
         PROTO_OVERHEAD
             + self.code.len() * OP_BYTES
             + self.lines.len() * 4
-            + self.caches.len() * 4
+            + self.caches.len() * 8
             + self.constants.len() * SLOT_BYTES
+            + self
+                .templates
+                .iter()
+                .map(|t| 16 + t.keys.len() * 8)
+                .sum::<usize>()
             + self.captures.len() * 2
             + self
                 .locals

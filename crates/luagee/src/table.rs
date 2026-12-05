@@ -143,6 +143,39 @@ impl Table {
         table
     }
 
+    /// Builds a record table directly from distinct string keys and values (skipping nil values so
+    /// insertion order and `next()` invalid-key behavior match `NewTable` + `SetField` exactly).
+    pub(crate) fn from_record(
+        keys: &[LocalHandle],
+        values: &[SlotVal],
+        index_name: LocalHandle,
+        hash_of: impl Fn(LocalHandle) -> u64,
+    ) -> Table {
+        let mut table = Table::with_capacity(0, keys.len());
+        let mask = table.entries.len() - 1;
+        let mut slot = 0usize;
+        for (&ks, &val) in keys.iter().zip(values) {
+            if val.is_nil() {
+                continue;
+            }
+            let h32 = hash_of(ks) as u32;
+            let bucket = (h32 as usize) & mask;
+            let prev = table.entries[bucket].head;
+            let entry = &mut table.entries[slot];
+            entry.key = SlotVal::String(ks);
+            entry.value = val;
+            entry.hash = h32;
+            entry.next = prev;
+            table.entries[bucket].head = slot as u32 + 1;
+            if ks == index_name {
+                table.index_slot.set(slot as u32);
+            }
+            slot += 1;
+        }
+        table.hash_len = slot as u32;
+        table
+    }
+
     /// The bytes `with_capacity(array, hash)` will hold, known before any of it is allocated.
     pub(crate) fn planned_bytes(array: usize, hash: usize) -> Option<usize> {
         let cap = Self::hash_capacity(hash)?;
@@ -169,6 +202,11 @@ impl Table {
     #[inline(always)]
     pub(crate) fn lacks_tm(&self, tm: u8) -> bool {
         self.tmcache.get() & (1u16 << tm) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_tmcache(&self) {
+        self.tmcache.set(0);
     }
 
     #[cold]

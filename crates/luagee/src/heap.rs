@@ -1995,6 +1995,47 @@ impl Heap {
         )
     }
 
+    /// Allocates and populates a record table directly from a `TableTemplate` (`Op::DupTable`).
+    pub(crate) fn new_record_table(
+        &mut self,
+        keys: &[LocalHandle],
+        values: &[SlotVal],
+        index_name: LocalHandle,
+    ) -> Result<LocalHandle, LuaError> {
+        let bytes =
+            Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let ceiling = self.ceiling();
+        let strings = &self.strings;
+        let id = alloc_in_arena(
+            &mut self.tables,
+            &mut self.memory,
+            ceiling,
+            &mut self.fuel,
+            (self.phase, &mut self.swept_delta),
+            (bytes, bytes, TABLE_SIZE),
+            || {
+                let table = Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash);
+                debug_assert_eq!(
+                    table.bytes(),
+                    bytes,
+                    "a new record table holds the storage planned for it"
+                );
+                table
+            },
+        )?;
+        if self.phase == Phase::Marking {
+            for &val in values {
+                if !val.is_nil() {
+                    self.barrier(val);
+                }
+            }
+            for &ks in keys {
+                self.barrier(SlotVal::String(ks));
+            }
+        }
+        Ok(id)
+    }
+
     /// Shallow-clones table `src` into a fresh table with exact planned storage `(array_end, live_hash)` and no
     /// metatable, maintaining GC marking and sweep-delta invariants.
     pub(crate) fn clone_table(

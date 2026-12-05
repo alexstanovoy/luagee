@@ -15,7 +15,7 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statem
 use crate::heap::Heap;
 use crate::lexer::SyntaxError;
 use crate::parser::{CaptureMode, ParseError, ParsedChunk};
-use crate::proto::{ArithOp, Capture, LocalInfo, Op, Proto, Rk};
+use crate::proto::{ArithOp, Capture, LocalInfo, Op, PIC_EMPTY, Proto, Rk, TableTemplate};
 use crate::value::{LocalHandle, SlotVal};
 use crate::work::{self, Work};
 
@@ -155,6 +155,7 @@ struct FunctionState {
     lines: Vec<u32>,
     constants: Vec<SlotVal>,
     cache_count: usize,
+    templates: Vec<TableTemplate>,
     numbers: BTreeMap<u64, u32>,
     strings: BTreeMap<LocalHandle, u32>,
     nil: Option<u32>,
@@ -182,6 +183,7 @@ impl FunctionState {
             lines: Vec::new(),
             constants: Vec::new(),
             cache_count: 0,
+            templates: Vec::new(),
             numbers: BTreeMap::new(),
             strings: BTreeMap::new(),
             nil: None,
@@ -623,16 +625,17 @@ impl Compiler<'_> {
         let f = self.functions.pop().expect("the function being compiled");
         let proto = Proto {
             code: f.code,
-            lines: f.lines,
+            lines: f.lines.into_boxed_slice(),
             constants: f.constants,
             caches: (0..f.cache_count)
-                .map(|_| AtomicU32::new(0))
+                .map(|_| AtomicU64::new(PIC_EMPTY))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            templates: f.templates.into_boxed_slice(),
             protos: f.protos,
-            captures: f.captures,
-            locals: f.infos,
-            upvalue_names: upvalue_names(f.upvalue_indices),
+            captures: f.captures.into_boxed_slice(),
+            locals: f.infos.into_boxed_slice(),
+            upvalue_names: upvalue_names(f.upvalue_indices).into_boxed_slice(),
             params: params.len() as u8,
             vararg,
             registers: f.registers as u8,
@@ -1894,7 +1897,60 @@ impl Compiler<'_> {
         }
     }
 
+    fn try_dup_table(&mut self, fields: &[Field], reg: u8) -> Compile<bool> {
+        let len = fields.len();
+        if len == 0
+            || len > 16
+            || self.free() != u32::from(reg) + 1
+            || u32::from(reg) + 1 + len as u32 > MAX_REGISTERS
+        {
+            return Ok(false);
+        }
+        // Check eligibility before interning anything: all fields must be distinct string literal keys
+        // (excluding "__mode" and "__gc" which need full raw_set_budgeted metatable hooks).
+        let mut raw_keys: Vec<&[u8]> = Vec::with_capacity(len);
+        for field in fields {
+            let Field::Keyed(key_expr, _) = field else {
+                return Ok(false);
+            };
+            let ExprKind::String(bytes) = &key_expr.kind else {
+                return Ok(false);
+            };
+            let bytes: &[u8] = bytes.as_ref();
+            if bytes == b"__mode" || bytes == b"__gc" {
+                return Ok(false);
+            }
+            if raw_keys.contains(&bytes) {
+                return Ok(false);
+            }
+            raw_keys.push(bytes);
+        }
+        let mut keys = Vec::with_capacity(len);
+        for bytes in raw_keys {
+            let ks = self.heap.intern(bytes).map_err(ParseError::from_limit)?;
+            // Root every template key in `Proto::constants` so GC traces it automatically.
+            let _ = self.constant(SlotVal::String(ks))?;
+            keys.push(ks);
+        }
+        let template = self.f().templates.len() as u32;
+        self.f().templates.push(TableTemplate {
+            keys: keys.into_boxed_slice(),
+        });
+        for field in fields {
+            let Field::Keyed(_, value) = field else {
+                unreachable!("checked above")
+            };
+            self.expr_to_next(value)?;
+        }
+        self.emit(Op::DupTable { a: reg, template });
+        self.set_free(u32::from(reg) + 1);
+        Ok(true)
+    }
+
     fn table(&mut self, fields: &[Field], reg: u8) -> Compile<()> {
+        if self.try_dup_table(fields, reg)? {
+            return Ok(());
+        }
         let array = fields
             .iter()
             .filter(|f| matches!(f, Field::Positional(_)))

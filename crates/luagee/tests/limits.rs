@@ -546,10 +546,10 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
         lua.memory() - before
     };
 
-    // Constant index 0 (`t.a`) allocates an inline field cache slot (+4 bytes over `t[1]`).
+    // Constant index 0 (`t.a`) allocates a 4-entry inline field cache slot (+8 bytes over `t[1]`).
     let index_num = measure(b"local t = {}; return t[1]", Some(b"a"));
     let index_field0 = measure(b"local t = {}; return t.a", Some(b"a"));
-    assert_eq!(index_field0 - index_num, 4);
+    assert_eq!(index_field0 - index_num, 8);
 
     // Repeated nil and boolean constants in RK position are deduplicated in the constant pool.
     let once = measure(

@@ -5065,3 +5065,148 @@ fn tail_calls_respect_a_call_depth_limit_lowered_by_a_host_callback() {
         .expect_err("tail call after lowering depth to zero");
     assert!(error.to_string().contains("stack overflow"), "{error}");
 }
+
+#[test]
+fn pic_four_way_polymorphic_two_hop_index_and_tombstone_tmcache_are_deterministic() {
+    let script = br#"
+        -- 4-way polymorphic own-table read/write + 5th-shape fallback
+        local objs = {
+            { x = 10, a = 1 },
+            { b = 2, x = 20 },
+            { c = 3, d = 4, x = 30 },
+            { e = 5, f = 6, g = 7, x = 40 },
+            { h = 8, i = 9, j = 10, k = 11, x = 50 },
+        }
+        local function sum_x(list)
+            local s = 0
+            for round = 1, 8 do
+                for idx = 1, #list do
+                    local o = list[idx]
+                    s = s + o.x
+                    o.x = o.x + 1
+                end
+            end
+            return s
+        end
+        local s1 = sum_x(objs)
+
+        -- 2-hop __index inheritance + derived override
+        local Base = {}
+        Base.__index = Base
+        function Base:ping(k) return self.id * 10 + k end
+        function Base:only_base() return self.id + 100 end
+
+        local SubA = setmetatable({}, Base)
+        SubA.__index = SubA
+        function SubA:ping(k) return self.id * 100 + k end
+
+        local SubB = setmetatable({}, Base)
+        SubB.__index = SubB
+
+        local insts = {
+            setmetatable({ id = 1 }, SubA),
+            setmetatable({ id = 2 }, SubB),
+            setmetatable({ a = 0, id = 3 }, SubA),
+            setmetatable({ a = 0, b = 0, id = 4 }, SubB),
+        }
+        local s2 = 0
+        for round = 1, 6 do
+            for idx = 1, #insts do
+                local it = insts[idx]
+                s2 = s2 + it:ping(round) + it:only_base()
+            end
+        end
+
+        -- Tombstone resurrection on a metatable must invalidate negative tmcache
+        local mt = { __eq = function(u, v) return u.v == v.v end }
+        local u = setmetatable({ v = 7 }, mt)
+        local v = setmetatable({ v = 7 }, mt)
+        assert(u == v)
+        mt.__eq = nil
+        assert(u ~= v)
+        mt.__eq = function(a, b) return a.v == b.v end
+        assert(u == v)
+
+        return s1, s2
+    "#;
+    let mut reference: Option<(Vec<Value>, u64)> = None;
+    for (hash, stress) in [
+        ([17, 31], GcStress::Off),
+        ([104_729, 999_983], GcStress::Off),
+        ([17, 31], GcStress::Incremental),
+    ] {
+        let mut lua = Lua::new(Limits::DEFAULT, Keys { hash, random: 7 }).expect("lua");
+        lua.set_gc_stress(stress);
+        let out = lua.exec("pic", script).expect("runs");
+        let fuel = Limits::DEFAULT.fuel_per_tick - lua.tick_fuel_left();
+        if let Some((ref_out, ref_fuel)) = &reference {
+            assert_eq!(&out, ref_out);
+            if stress == GcStress::Off {
+                assert_eq!(fuel, *ref_fuel);
+            }
+        } else {
+            reference = Some((out, fuel));
+        }
+    }
+}
+
+#[test]
+fn dup_table_matches_record_semantics_rekey_and_gc() {
+    let script = br#"
+        local function make(a, b, c)
+            return { x = a, y = b, z = c }
+        end
+        local t = make(10, nil, 30)
+        local keys = {}
+        for k, v in pairs(t) do
+            keys[#keys + 1] = k .. "=" .. tostring(v)
+        end
+        local ok = pcall(next, t, "y")
+        assert(not ok, "nil field must not create a live/tombstone entry")
+
+        -- Fallback cases: duplicate keys and __mode
+        local dup = { a = 1, a = 2 }
+        assert(dup.a == 2)
+        local weak = setmetatable({}, { __mode = "v" })
+        weak.k = {}
+        collectgarbage("collect")
+        assert(weak.k == nil)
+
+        return table.concat(keys, ","), t.x + t.z
+    "#;
+    for (hash, stress) in [
+        ([1, 2], GcStress::Off),
+        ([987_654, 321_098], GcStress::Incremental),
+        ([1, 2], GcStress::Full),
+    ] {
+        let mut lua = Lua::new(Limits::DEFAULT, Keys { hash, random: 9 }).expect("lua");
+        lua.set_gc_stress(stress);
+        let res = lua.exec("dup_table", script).expect("runs");
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[1], Value::Number(40.0));
+        assert_eq!(lua.bytes(res[0]).expect("bytes"), b"x=10,z=30");
+    }
+
+    // Rekey must keep record tables created by Op::DupTable lookup-consistent.
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [11, 22],
+            random: 33,
+        },
+    )
+    .expect("lua");
+    lua.exec(
+        "rekey_setup",
+        b"rec = { alpha = 1, beta = 2, gamma = 3, delta = 4 }",
+    )
+    .expect("setup");
+    lua.vm().heap.rekey([999_991, 888_887]);
+    let sum = lua
+        .exec(
+            "rekey_check",
+            b"return rec.alpha + rec.beta + rec.gamma + rec.delta",
+        )
+        .expect("check");
+    assert_eq!(sum, vec![Value::Number(10.0)]);
+}

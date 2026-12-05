@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use crate::heap::{FastBuiltin, Function, LuaUpvalues, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::proto::{ArithOp, Capture, Op, Proto, Rk};
+use crate::proto::{ArithOp, Capture, Op, Proto, Rk, pic_record};
 use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
@@ -321,46 +321,146 @@ fn hot_fill_stack(stack: &mut Vec<SlotVal>, nil_from: usize, target_len: usize) 
 }
 
 #[inline(always)]
+fn pic_get_entry_poly(tbl: &crate::table::Table, ks: LocalHandle, packed: u64) -> Option<SlotVal> {
+    let mut rest = packed >> 16;
+    for _ in 0..3 {
+        let s = (rest & 0xffff) as usize;
+        if s == 0xffff {
+            break;
+        }
+        if let Some(entry) = tbl.entries_get(s) {
+            if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
+                return Some(entry.value);
+            }
+        }
+        rest >>= 16;
+    }
+    None
+}
+
+#[inline(always)]
+fn pic_get_entry(tbl: &crate::table::Table, ks: LocalHandle, packed: u64) -> Option<SlotVal> {
+    let s0 = (packed & 0xffff) as usize;
+    if let Some(entry) = tbl.entries_get(s0) {
+        if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
+            return Some(entry.value);
+        }
+    }
+    if (packed >> 16) as u16 != u16::MAX {
+        return pic_get_entry_poly(tbl, ks, packed);
+    }
+    None
+}
+
+#[inline(always)]
+fn pic_set_entry(
+    tbl: &mut crate::table::Table,
+    ks: LocalHandle,
+    packed: u64,
+    value: SlotVal,
+    allow_nil: bool,
+) -> bool {
+    let s0 = (packed & 0xffff) as usize;
+    if let Some(entry) = tbl.entries_get_mut(s0) {
+        if matches!(entry.key, SlotVal::String(ek) if ek == ks)
+            && (!entry.value.is_nil() || allow_nil)
+        {
+            let was_nil = entry.value.is_nil();
+            entry.value = value;
+            if was_nil {
+                tbl.clear_tmcache();
+            }
+            return true;
+        }
+    }
+    let mut rest = packed >> 16;
+    if (rest as u16) != u16::MAX {
+        for _ in 0..3 {
+            let s = (rest & 0xffff) as usize;
+            if s == 0xffff {
+                break;
+            }
+            if let Some(entry) = tbl.entries_get_mut(s) {
+                if matches!(entry.key, SlotVal::String(ek) if ek == ks)
+                    && (!entry.value.is_nil() || allow_nil)
+                {
+                    let was_nil = entry.value.is_nil();
+                    entry.value = value;
+                    if was_nil {
+                        tbl.clear_tmcache();
+                    }
+                    return true;
+                }
+            }
+            rest >>= 16;
+        }
+    }
+    false
+}
+
+#[inline(always)]
 fn hot_field_lookup(
     heap: &crate::heap::Heap,
     object: SlotVal,
     ks: LocalHandle,
-    hint: usize,
+    packed: u64,
     index_name: LocalHandle,
     fuel: &mut u64,
 ) -> Option<SlotVal> {
+    let s0 = (packed & 0xffff) as usize;
     match object {
         SlotVal::Table(t) => {
             let tbl = heap.tables.get(t);
-            if let Some(entry) = tbl.entries_get(hint) {
+            if let Some(entry) = tbl.entries_get(s0) {
                 if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                     return Some(entry.value);
                 }
             }
-            if let Some(mt) = tbl.metatable.filter(|_| *fuel >= 2) {
-                let k_hash = heap.strings.get(ks).hash;
-                if tbl.lacks_string_fast(ks, k_hash) {
-                    if let Some(methods) = heap.tables.get(mt).get_index_table_fast(index_name) {
-                        if let Some(entry) = heap.tables.get(methods).entries_get(hint) {
-                            if matches!(entry.key, SlotVal::String(ek) if ek == ks)
-                                && !entry.value.is_nil()
-                            {
-                                *fuel -= 1;
-                                return Some(entry.value);
-                            }
-                        }
-                    }
+            let poly = (packed >> 16) as u16 != u16::MAX;
+            if poly {
+                if let Some(val) = pic_get_entry_poly(tbl, ks, packed) {
+                    return Some(val);
                 }
+            }
+            let mt = tbl.metatable?;
+            if *fuel < 2 {
+                return None;
+            }
+            let k_hash = heap.strings.get(ks).hash;
+            if !tbl.lacks_string_fast(ks, k_hash) {
+                return None;
+            }
+            let methods = heap.tables.get(mt).get_index_table_fast(index_name)?;
+            let mtbl = heap.tables.get(methods);
+            if let Some(entry) = mtbl.entries_get(s0) {
+                if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
+                    *fuel -= 1;
+                    return Some(entry.value);
+                }
+            }
+            if poly {
+                if let Some(val) = pic_get_entry_poly(mtbl, ks, packed) {
+                    *fuel -= 1;
+                    return Some(val);
+                }
+            }
+            let mt2 = mtbl.metatable?;
+            if *fuel < 3 || !mtbl.lacks_string_fast(ks, k_hash) {
+                return None;
+            }
+            let base = heap.tables.get(mt2).get_index_table_fast(index_name)?;
+            if let Some(val) = pic_get_entry(heap.tables.get(base), ks, packed) {
+                *fuel -= 2;
+                return Some(val);
             }
             None
         }
         SlotVal::Userdata(u) if *fuel >= 2 => {
             let mt = heap.userdata.get(u).metatable?;
             let methods = heap.tables.get(mt).get_index_table_fast(index_name)?;
-            let entry = heap.tables.get(methods).entries_get(hint)?;
-            if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
+            if let Some(val) = pic_get_entry(heap.tables.get(methods), ks, packed) {
                 *fuel -= 1;
-                return Some(entry.value);
+                return Some(val);
             }
             None
         }
@@ -499,7 +599,8 @@ fn run_hot_loop(
                         unreachable!("field op always uses a string constant key")
                     };
                     let tbl = heap.tables.get(frame_env);
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let hint =
+                        (caches[usize::from(cache)].load(Ordering::Relaxed) & 0xffff) as usize;
                     if let Some(entry) = tbl.entries_get(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                             && !entry.value.is_nil()
@@ -525,16 +626,12 @@ fn run_hot_loop(
                         unreachable!("field op always uses a string constant key")
                     };
                     let tbl = heap.tables.get(t);
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
-                    if let Some(entry) = tbl.entries_get(hint) {
-                        if matches!(entry.key, SlotVal::String(ek) if ek == ks)
-                            && !entry.value.is_nil()
-                        {
-                            regs[usize::from(a)] = entry.value;
-                            pc += 1;
-                            fuel -= 1;
-                            continue;
-                        }
+                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
+                    if let Some(val) = pic_get_entry(tbl, ks, packed) {
+                        regs[usize::from(a)] = val;
+                        pc += 1;
+                        fuel -= 1;
+                        continue;
                     }
                     break;
                 }
@@ -542,12 +639,12 @@ fn run_hot_loop(
                     let SlotVal::String(ks) = consts[usize::from(k)] else {
                         unreachable!("field op always uses a string constant key")
                     };
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
                     if let Some(val) = hot_field_lookup(
                         heap,
                         regs[usize::from(table)],
                         ks,
-                        hint,
+                        packed,
                         ctx.index_name,
                         &mut fuel,
                     ) {
@@ -568,9 +665,9 @@ fn run_hot_loop(
                     let SlotVal::String(ks) = consts[usize::from(k)] else {
                         unreachable!("field op always uses a string constant key")
                     };
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
                     if let Some(val) =
-                        hot_field_lookup(heap, receiver, ks, hint, ctx.index_name, &mut fuel)
+                        hot_field_lookup(heap, receiver, ks, packed, ctx.index_name, &mut fuel)
                     {
                         let a = usize::from(a);
                         regs[a + 1] = receiver;
@@ -624,7 +721,8 @@ fn run_hot_loop(
                     if ks == ctx.mode_name {
                         break;
                     }
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let hint =
+                        (caches[usize::from(cache)].load(Ordering::Relaxed) & 0xffff) as usize;
                     if let Some(entry) = heap.tables.get_mut(frame_env).entries_get_mut(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                             && !entry.value.is_nil()
@@ -655,20 +753,21 @@ fn run_hot_loop(
                     if ks == ctx.mode_name {
                         break;
                     }
-                    let hint = caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+                    let packed = caches[usize::from(cache)].load(Ordering::Relaxed);
                     let no_newindex =
                         heap.tables.get(t).metatable.is_none_or(|mt| {
                             heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
                         });
-                    if let Some(entry) = heap.tables.get_mut(t).entries_get_mut(hint) {
-                        if matches!(entry.key, SlotVal::String(ek) if ek == ks)
-                            && (!entry.value.is_nil() || no_newindex)
-                        {
-                            entry.value = regs[usize::from(value)];
-                            pc += 1;
-                            fuel -= 2;
-                            continue;
-                        }
+                    if pic_set_entry(
+                        heap.tables.get_mut(t),
+                        ks,
+                        packed,
+                        regs[usize::from(value)],
+                        no_newindex,
+                    ) {
+                        pc += 1;
+                        fuel -= 2;
+                        continue;
                     }
                     break;
                 }
@@ -1795,14 +1894,8 @@ impl Vm {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
-        let tbl = self.heap.tables.get(t);
-        let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
-        if let Some(entry) = tbl.entries_get(hint) {
-            if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
-                return Some(entry.value);
-            }
-        }
-        None
+        let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
+        pic_get_entry(self.heap.tables.get(t), ks, packed)
     }
 
     #[cold]
@@ -1849,7 +1942,7 @@ impl Vm {
         let hash = self.heap.strings.get(s).hash;
         let (value, found) = self.heap.tables.get(t).get_string_with_slot(key, hash);
         if let Some(slot) = found {
-            proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
+            pic_record(&proto.caches[usize::from(cache)], slot);
         }
         if !value.is_nil() {
             let base = self.frames.last().expect("a running frame").base;
@@ -1877,7 +1970,7 @@ impl Vm {
                     self.charge_fuel(1)
                         .map_err(|error| self.locate(error, Some(pc)))?;
                     if let Some(slot) = mslot {
-                        proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
+                        pic_record(&proto.caches[usize::from(cache)], slot);
                     }
                     let base = self.frames.last().expect("a running frame").base;
                     if let Some(receiver) = self_receiver {
@@ -1885,6 +1978,35 @@ impl Vm {
                     }
                     self.stack[base + usize::from(dst)] = mval;
                     return Ok(CallStep::Done);
+                }
+                if let Some(mt2) = self.heap.table(methods).metatable {
+                    if let Some(base_methods) = self
+                        .heap
+                        .tables
+                        .get(mt2)
+                        .get_index_table(self.names.index, || {
+                            self.heap.strings.get(self.names.index).hash
+                        })
+                    {
+                        let (bval, bslot) = self
+                            .heap
+                            .tables
+                            .get(base_methods)
+                            .get_string_with_slot(key, hash);
+                        if !bval.is_nil() {
+                            self.charge_fuel(2)
+                                .map_err(|error| self.locate(error, Some(pc)))?;
+                            if let Some(slot) = bslot {
+                                pic_record(&proto.caches[usize::from(cache)], slot);
+                            }
+                            let base = self.frames.last().expect("a running frame").base;
+                            if let Some(receiver) = self_receiver {
+                                self.stack[base + usize::from(dst) + 1] = receiver;
+                            }
+                            self.stack[base + usize::from(dst)] = bval;
+                            return Ok(CallStep::Done);
+                        }
+                    }
                 }
             }
         }
@@ -1910,18 +2032,16 @@ impl Vm {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
-        let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
+        let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
         let tbl = self.heap.tables.get(methods);
-        if let Some(entry) = tbl.entries_get(hint) {
-            if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
-                return Some(entry.value);
-            }
+        if let Some(val) = pic_get_entry(tbl, ks, packed) {
+            return Some(val);
         }
         let hash = self.heap.strings.get(ks).hash;
         let (val, slot) = tbl.get_string_with_slot(key, hash);
         if !val.is_nil() {
             if let Some(slot) = slot {
-                proto.caches[usize::from(cache)].store(slot as u32, Ordering::Relaxed);
+                pic_record(&proto.caches[usize::from(cache)], slot);
             }
             return Some(val);
         }
@@ -2032,20 +2152,16 @@ impl Vm {
         let SlotVal::String(ks) = key else {
             unreachable!("field op always uses a string constant key")
         };
-        let hint = proto.caches[usize::from(cache)].load(Ordering::Relaxed) as usize;
         if has_fuel && ks != self.names.mode {
-            let tbl = self.heap.tables.get_mut(t);
-            if let Some(entry) = tbl.entries_get_mut(hint) {
-                if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
-                    entry.value = value;
-                    self.heap.barrier(value);
-                    if self.heap.phase == crate::heap::Phase::Marking
-                        && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
-                    {
-                        self.heap.weak_dirty = true;
-                    }
-                    return true;
+            let packed = proto.caches[usize::from(cache)].load(Ordering::Relaxed);
+            if pic_set_entry(self.heap.tables.get_mut(t), ks, packed, value, false) {
+                self.heap.barrier(value);
+                if self.heap.phase == crate::heap::Phase::Marking
+                    && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
+                {
+                    self.heap.weak_dirty = true;
                 }
+                return true;
             }
         }
         false
@@ -2071,7 +2187,7 @@ impl Vm {
                 .raw_set_checked(t, key, value)
                 .map_err(|e| self.locate(e, Some(pc)))?;
             if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
-                proto.caches[usize::from(cache_idx)].store(slot as u32, Ordering::Relaxed);
+                pic_record(&proto.caches[usize::from(cache_idx)], slot);
             }
             return Ok(CallStep::Done);
         }
@@ -2082,7 +2198,7 @@ impl Vm {
         {
             SetIndexStep::Written(written) => {
                 if let (Some(slot), Some((proto, cache_idx))) = (written, cache) {
-                    proto.caches[usize::from(cache_idx)].store(slot as u32, Ordering::Relaxed);
+                    pic_record(&proto.caches[usize::from(cache_idx)], slot);
                 }
                 Ok(CallStep::Done)
             }
@@ -2203,6 +2319,30 @@ impl Vm {
             .allocate_table(usize::from(array), usize::from(hash))
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[base + usize::from(a)] = SlotVal::Table(t);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_dup_table(
+        &mut self,
+        proto: &Proto,
+        base: usize,
+        pc: usize,
+        a: u8,
+        template: u32,
+    ) -> Result<(), LuaError> {
+        let keys = &proto.templates[template as usize].keys;
+        let k = keys.len();
+        self.charge_fuel(ALLOCATION_FUEL + k as u64)
+            .map_err(|e| self.locate(e, Some(pc)))?;
+        let a = base + usize::from(a);
+        let values = &self.stack[a + 1..=a + k];
+        let t = self
+            .heap
+            .new_record_table(keys, values, self.names.index)
+            .map_err(|e| self.locate(e, Some(pc)))?;
+        self.stack[a] = SlotVal::Table(t);
+        self.stack[a + 1..=a + k].fill(SlotVal::Nil);
         Ok(())
     }
 
@@ -2617,6 +2757,7 @@ impl Vm {
                     && !matches!(
                         code[pc],
                         Op::NewTable { .. }
+                            | Op::DupTable { .. }
                             | Op::Closure { .. }
                             | Op::Concat { .. }
                             | Op::SetList { .. }
@@ -2969,6 +3110,9 @@ impl Vm {
                     }
                     Op::NewTable { a, array, hash } => {
                         synced!(self.exec_new_table(base, pc, a, array, hash))?;
+                    }
+                    Op::DupTable { a, template } => {
+                        synced!(self.exec_dup_table(proto, base, pc, a, template))?;
                     }
                     Op::SelfField {
                         a,
@@ -3466,7 +3610,7 @@ impl Vm {
                     Function::Native { .. } => unreachable!("a Lua frame"),
                 },
             };
-            let upvalues = match child.captures.as_slice() {
+            let upvalues = match &*child.captures {
                 [] => LuaUpvalues::Empty,
                 [c0] => LuaUpvalues::One(resolve(*c0)),
                 [c0, c1] => LuaUpvalues::Two([resolve(*c0), resolve(*c1)]),
@@ -3627,6 +3771,7 @@ impl Vm {
                     | Op::LoadBool { a, .. }
                     | Op::NewCell { a }
                     | Op::NewTable { a, .. }
+                    | Op::DupTable { a, .. }
                     | Op::Add { a, .. }
                     | Op::AddRR { a, .. }
                     | Op::AddRK { a, .. }
