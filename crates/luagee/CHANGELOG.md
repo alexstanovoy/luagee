@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1
+
+- **Safe pure-Rust VM & table layout optimizations (`perf-1`, `#![forbid(unsafe_code)]`).**
+  - Compact 4-byte `Op` bytecode encoding and 16-byte `FieldSite` dispatch (`ProtoPool` split from `Heap`, fixed `RunCache` `native_depth` guard).
+  - Compact single-`Vec` chained table storage with negative metamethod cache (`tmcache`), 4-entry polymorphic inline caches, 2-hop `__index` inline caching, and `Op::DupTable` record templates.
+  - Inlined `bit.*`, `string.byte`/`len`, and `math.*` hot-loop fast paths, plus `copy_within` array shifts for `table.insert` / `table.remove`.
+  - Isolated CCD1 speedups vs `1.0.0`: **x1.30** geometric mean on AWFY (14), **x1.16** on Luau `tests/`+`gc/` (33), **x1.33** on Luau `micro_tests/` (42), and **x1.05** on `luagee`'s micro suite (20), with 100% bit-identical stdout SHA-256 and dual-hash-seed determinism (`89/89` workloads).
+- **Accounting note.** Compact table storage and `Op::DupTable` slightly lower fuel and tracked-memory counts on table-heavy workloads; corpus and extended-suite pins have been updated accordingly.
+- **Benchmark suites & docs.** Wired the AWFY (14) and Luau (33 + 42) multi-engine benchmark suites into `tools/bench/bench.py` and updated `README.md` / `docs/benchmarks.md` across all 4 suites (98 workloads × 22 configurations).
+
 ## 1.0.0
 
 - **Deterministic math by default.** `MathMode::Deterministic` is now the default in `Limits::DEFAULT` so transcendental math is bit-exact across IEEE 754 binary64 platforms unless a host opts into `MathMode::Native`.

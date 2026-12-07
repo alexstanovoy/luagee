@@ -26,7 +26,7 @@ all-features = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-luagee = { version = "1.0.0", path = "../luagee", default-features = false }
+luagee = { version = "1.0.1", path = "../luagee", default-features = false }
 
 [lints]
 workspace = true

@@ -21,7 +21,7 @@ What `luagee` supports today, what it does not support, what it deliberately exc
 
 - **Bit-exact cross-platform determinism**: `MathMode::Deterministic` (default) uses portable IEEE-754 binary64 transcendentals without platform `libm` or FMA drift (opt into platform `libm` with `MathMode::Native`). Table `pairs()` follows insertion order independent of hash keys, `tostring`/`%p` format typed arena handles instead of memory addresses, and `math.random` uses host-seeded `xoshiro256**`.
 - **Hostile-input containment (`11/11`)**: pre-charged fuel per VM instruction, stdlib operation, allocation, compile token, and GC step; interpreter-tracked heap cap; uncatchable `Error::Limit` on fuel/memory/source exhaustion; catchable Lua errors on call depth, syntax/pattern recursion, and string length; host-keyed SipHash-1-3 hash-flood defense; validated `ModuleName` routing through the host's `Loader` (or confined `FolderLoader` under default feature `fs`).
-- **Safety and footprint**: `#![forbid(unsafe_code)]` core VM (~30k LoC) with zero runtime dependencies.
+- **Safety and footprint**: `#![forbid(unsafe_code)]` core VM (~32k LoC) with zero runtime dependencies.
 - **Targets and interfaces**: native (`Send`) + `wasm32-unknown-unknown` + `wasm32-wasip1`, exposed through native Rust (`luagee`), `mlua`-compatible Rust (`luagee_mlua`), and Lua 5.1 C API (`luagee_capi`, 126 exported symbols, strict C89 headers).
 
 ## What is not supported

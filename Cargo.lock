@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "luagee"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "luagee_capi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "luagee",
 ]
 
 [[package]]
 name = "luagee_mlua"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "luagee",
 ]

@@ -1,6 +1,6 @@
 # Benchmarks, Determinism & Containment Comparison
 
-Reproducible single-threaded performance (`matrix9`), cross-engine determinism (9-test suite), resource containment (11-test matrix), and per-tick tail latency (`bench_latency`) comparing current **`luagee`** (`d490f9d`) against C/C++ reference runtimes and every major pure-Rust / sandboxed / deterministic Lua VM.
+Reproducible single-threaded performance (`matrix9`, `AWFY`, `Luau`, and `Luau micro`), cross-engine determinism (9-test suite), resource containment (11-test matrix), and per-tick tail latency (`bench_latency`) comparing **`luagee` `1.0.1`** against C/C++ reference runtimes and every major pure-Rust / sandboxed / deterministic Lua VM.
 
 For the complete cross-engine determinism breakdown and `luagee`'s 34 golden SHA-256 pins across 17 real-world suites, see [determinism.md](determinism.md). For worst-case fuel-pricing measurements across 149 stdlib/VM/compiler probes, see [Fuel and memory accounting](fuel.md#release-measurements-with-a-250000-fuel-call-limit).
 
@@ -23,30 +23,31 @@ For the complete cross-engine determinism breakdown and `luagee`'s 34 golden SHA
 8. **`host_tick_callbacks`** (`470,161`): 1,000 host ticks invoking Lua `on_tick(tick, entity)` calling back into Rust `host_get` and `host_set` across 32 entities.
 9. **`cold_compile`** (`25,343`): fresh VM + compile + execute once on a ~175-line multi-function actor simulation.
 
-## 2. Summary Across All 22 Configurations (16 Runtimes)
+## 2. Summary Across All 22 Configurations (16 Runtimes, 4 Suites / 98 Workloads)
 
-Sorted by `matrix9` geometric-mean speed against `luagee d490f9d` (with full fuel metering, memory limits, SipHash-1-3, and default `MathMode::Deterministic` enabled).
+Sorted descending by **Overall** (equal-weighted 4-suite geometric mean of `luagee / runtime` across `matrix9`, `AWFY`, `Luau`, and `Luau micro`; `> x1.00` faster than `luagee`, `< x1.00` slower). `AWFY` (14), `Luau` (33), and `Luau micro` (42) were measured in the same CCD1 session against `luagee 1.0.1` (`ad45ed8` / `68b47fe`, full fuel metering, memory limits, SipHash-1-3, and default `MathMode::Deterministic`); `matrix9` (9) was measured on the same isolated CPU 8 against `luagee 1.0.0` (`d490f9d`).
 
-| Runtime | Version & Impl | Dialect | `matrix9` vs `luagee` (9/9) | Pure Lua vs `luagee` (8/8) | Determinism (9-test)\* | Containment (11-test) | Unsafe blocks / Runtime deps |
-| --- | --- | --- | ---: | ---: | :---: | :---: | --- |
-| **`LuaJIT 2.1` (JIT)** | `2.1.1794386141` (C/asm) | Lua 5.1 + JIT 2.1 | **x2.84 faster** | x3.21 faster | 3/9 | 7/11 | Native C/asm |
-| **`moo`** (`sandbox` / default) | `1.4.0` (`11b41dd`, C++) | Luau `0.741` (Q48.16 fixed) | **x1.57** / x1.36 faster, 8/9 | x1.64 / x1.38 faster, 7/8 | 6/9 | 10/11 | Native C++ |
-| **`LuaJIT 2.1` (`-joff`)** | `2.1.1794386141` (C/asm) | Lua 5.1 + JIT 2.1 | **x1.53 faster** | x1.58 faster | 4/9 | 8/11 | Native C/asm |
-| **`luars`** (`sandbox` / default) | `0.26.3` (Rust) | Lua 5.5 | **x1.25 faster** | x1.27 faster | 5/9 · 2/9 | 10/11 · 3/11 | 208 `unsafe` · 3+6 deps |
-| **`Luau`** (`sandbox` / default) | `0.748` (C++) | Luau | **x1.12** / x1.06 faster | x1.19 / x1.12 faster | 1/9 | 10/11 | Native C++ |
-| **`PUC-Rio Lua 5.1.5`** | `5.1.5` (C) | Lua 5.1 | **x1.04 faster** | x1.03 faster | 3/9 | 8/11 | Native C |
-| **`luagee`** | **`1.0.0` (`d490f9d`, Rust)** | **Lua 5.1 + LuaJIT 2.1** | **x1.00 (baseline)** | **x1.00 (baseline)** | **9/9** | **11/11** | **`forbid`, 0 `unsafe` · 0 deps** |
-| **`remedy-lua`** | `0.4.1` (Rust) | Lua 5.4 superset | x1.03 slower | x1.04 faster | 3/9 | 10/11 | `deny`, 0 `unsafe` · 0 deps |
-| **`dellingr`** | `0.8.0` (Rust) | Lua 5.2/5.4 subset | x1.08 slower | x1.10 slower | 6/9 | 4/11 | 15 `unsafe` · 5+1 deps |
-| **`omnilua`** (`5.1` mode) | `0.7.6` (Rust) | Lua 5.1 | x1.44 slower | x1.38 slower | 2/9 | 3/11 | 0 VM / 5 API `unsafe` · 5+2 deps |
-| **`rilua`** | `0.1.30` (Rust) | Lua 5.1.1 | x1.89 slower | x2.02 slower | 6/9 | 6/11 | 89 `unsafe` · 0 deps |
-| **`omnilua`** (`strict` sandbox) | `0.7.6` (Rust) | Lua 5.4 | x2.00 slower | x1.96 slower | 4/9 | **11/11** | 0 VM / 5 API `unsafe` · 5+2 deps |
-| **`moonseed`** | `0.2.0` (Rust) | Lua 5.4 | x2.36 slower | x2.32 slower | 8/9 | **11/11** | `forbid`, 0 `unsafe` · 1+0 deps |
-| **`piccolo`** | `0.3.3` (Rust) | Lua 5.3/5.4 subset | x3.10 slower, 8/9 | x3.21 slower, 7/8 | 2/9 | 3/11 | 18 `unsafe` · 7+17 deps |
-| **`Zenroom`** (`capped` / default) | `5.38.1` (`275325b`, C) | Lua 5.4 (`LUA_32BITS=1`) | x3.14 slower, 8/9 | x2.26 slower, 7/8 | 3/9 · 1/9 | 8/11 · 5/11 | Native C (AGPL-3.0) |
-| **`lunita`** | `0.1.3` (Rust) | Lua 5.4 subset | x4.28 slower | x4.36 slower | 6/9 | 10/11 | 17 `unsafe` · 5+11 deps |
-| **`rustia`** (`deterministic`) | `0.2` (`04e148c`, Rust) | Luau | x7.50 slower, 8/9 | x7.27 slower, 7/8 | 7/9 | 9/11 | `forbid`, 0 `unsafe` · 7+14 deps |
-| **`slew`** | `0.2.0` (Rust) | Lua 5.4 | x7.53 slower | x7.64 slower | 8/9 | 7/11 | 0 `unsafe` · 0 deps (`no-default`) |
+| Runtime | Version & Impl | Dialect | Determinism (9)\* | Containment (11) | Overall (4-suite) | `matrix9` (9) | `AWFY` (14) | `Luau` (33) | `Luau micro` (42) | Unsafe blocks / Runtime deps |
+| --- | --- | --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`LuaJIT 2.1` (JIT)** | `2.1.1794386141` (C/asm) | Lua 5.1 + JIT 2.1 | 3/9 | 7/11 | **x4.60** | x2.84 | x5.72 | x5.04 | x5.47 | Native C/asm |
+| **`LuaJIT 2.1` (`-joff`)** | `2.1.1794386141` (C/asm) | Lua 5.1 + JIT 2.1 | 4/9 | 8/11 | **x1.95** | x1.53 | x2.09 | x2.25 | x2.01 | Native C/asm |
+| **`moo`** (`sandbox` / default) | `1.4.0` (`11b41dd`, C++) | Luau `0.741` (Q48.16 fixed) | 6/9 | 10/11 | **x1.67** / x1.47 | x1.57 / x1.36 *(8/9)* | x1.71 / x1.68 *(11/14)* | x1.82 / x1.70 *(15/33)* | x1.60 / x1.21 *(37/42)* | Native C++ |
+| **`Luau`** (`sandbox` / default) | `0.748` (C++) | Luau | 1/9 | 10/11 | **x1.33** / x1.17 | x1.12 / x1.06 | x1.38 / x1.34 | x1.50 / x1.35 | x1.35 / x0.98 | Native C++ |
+| **`luars`** (`sandbox` / default) | `0.26.3` (Rust) | Lua 5.5 | 5/9 · 2/9 | 10/11 · 3/11 | **x1.31** | x1.25 | x1.43 / x1.42 *(13/14)* | x1.43 *(23/33)* | x1.17 / x1.18 *(41/42)* | 208 `unsafe` · 3+6 deps |
+| **`PUC-Rio Lua 5.1.5`** | `5.1.5` (C) | Lua 5.1 | 3/9 | 8/11 | **x1.03** | x1.04 | x0.95 *(6/14)* | x1.10 *(31/33)* | x1.03 | Native C |
+| **`luagee`** | **`1.0.1` (Rust)** | **Lua 5.1 + LuaJIT 2.1** | **9/9** | **11/11** | **x1.00** | **x1.00** | **x1.00** | **x1.00** | **x1.00** | **`forbid`, 0 `unsafe` · 0 deps** |
+| **`remedy-lua`** | `0.4.1` (Rust) | Lua 5.4 superset | 3/9 | 10/11 | x0.97 | x0.97 | x1.02 | x1.01 *(26/33)* | x0.89 *(41/42)* | `deny`, 0 `unsafe` · 0 deps |
+| **`dellingr`** | `0.8.0` (Rust) | Lua 5.2/5.4 subset | 6/9 | 4/11 | x0.84 | x0.93 | x0.65 *(5/14)* | x0.80 *(14/33)* | x1.04 *(30/42)* | 15 `unsafe` · 5+1 deps |
+| **`omnilua`** (`5.1` mode) | `0.7.6` (Rust) | Lua 5.1 | 2/9 | 3/11 | x0.74 | x0.70 | x0.70 *(6/14)* | x0.79 *(30/33)* | x0.78 | 0 VM / 5 API `unsafe` · 5+2 deps |
+| **`Zenroom`** (default) | `5.38.1` (`275325b`, C) | Lua 5.4 (`LUA_32BITS=1`) | 1/9 | 5/11 | x0.74 | x0.32 *(8/9)* | x1.20 *(12/14)* | x1.15 *(16/33)* | x0.67 *(31/42)* | Native C (AGPL-3.0) |
+| **`Zenroom`** (`capped`) | `5.38.1` (`275325b`, C) | Lua 5.4 (`LUA_32BITS=1`) | 3/9 | 8/11 | x0.56 | x0.32 *(8/9)* | x0.78 *(12/14)* | x0.72 *(16/33)* | x0.54 *(31/42)* | Native C (AGPL-3.0) |
+| **`omnilua`** (`strict` sandbox) | `0.7.6` (Rust) | Lua 5.4 | 4/9 | **11/11** | x0.52 | x0.50 | x0.53 | x0.57 *(25/33)* | x0.50 *(41/42)* | 0 VM / 5 API `unsafe` · 5+2 deps |
+| **`rilua`** | `0.1.30` (Rust) | Lua 5.1.1 | 6/9 | 6/11 | x0.51 | x0.53 | x0.41 *(6/14)* | x0.53 *(31/33)* | x0.56 | 89 `unsafe` · 0 deps |
+| **`moonseed`** | `0.2.0` (Rust) | Lua 5.4 | 8/9 | **11/11** | x0.39 | x0.42 | x0.44 *(13/14)* | x0.40 *(24/33)* | x0.30 *(41/42)* | `forbid`, 0 `unsafe` · 1+0 deps |
+| **`piccolo`** | `0.3.3` (Rust) | Lua 5.3/5.4 subset | 2/9 | 3/11 | x0.29 | x0.32 *(8/9)* | x0.24 *(12/14)* | x0.27 *(9/33)* | x0.34 *(33/42)* | 18 `unsafe` · 7+17 deps |
+| **`lunita`** | `0.1.3` (Rust) | Lua 5.4 subset | 6/9 | 10/11 | x0.24 | x0.23 | x0.22 | x0.22 *(23/33)* | x0.32 *(41/42)* | 17 `unsafe` · 5+11 deps |
+| **`slew`** | `0.2.0` (Rust) | Lua 5.4 | 8/9 | 7/11 | x0.18 | x0.13 | x0.18 | x0.21 *(25/33)* | x0.21 *(40/42)* | 0 `unsafe` · 0 deps (`no-default`) |
+| **`rustia`** (`deterministic`) | `0.2` (`04e148c`, Rust) | Luau | 7/9 | 9/11 | x0.04 | x0.13 *(8/9)* | x0.03 *(13/14)* | x0.03 *(27/33)* | x0.04 *(40/42)* | `forbid`, 0 `unsafe` · 7+14 deps |
 
 \* Determinism scores count exact tracked VM memory-cap stop counts across 5/5 ASLR processes (see [determinism.md](determinism.md#cross-engine-determinism-comparison-9-test-suite) for per-test pass/fail and OS `VmHWM` notes). Dependency counts show `direct+transitive` normal Cargo dependencies.
 
@@ -85,7 +86,47 @@ Key observations:
 - **`moo v1.4.0`** (direct C++ Q48.16 fixed-point fork of Luau `0.741`) is faster than `luagee` on the 8/9 workloads it supports (`x1.57` sandboxed / `x1.36` default; `luagee` beats `moo` on `cold_compile` and `table_sparse_next` unsandboxed), trading away IEEE-754 floating point (`arith_loop` saturates at `2^47`), instruction-counted fuel, keyed HashDoS protection, Lua `__gc`, and uncatchable OOM.
 - `luagee` is faster than every other runtime that achieves either IEEE-754 determinism (`dellingr`, `moonseed`, `rustia`, `slew`, `lunita`, `rilua`) or full `11/11` hostile-input containment (`omnilua_sandbox`, `moonseed`), beats `Zenroom` (`x3.14` overall, `x2.26` pure Lua; `Zenroom` pays ~5 ms per fresh VM to load its embedded crypto/Zencode stdlib), and edges out `remedy-lua 0.4.1` on the full 9-workload `matrix9` (`x1.03` faster; `remedy-lua` is `x1.04` faster on the 8 pure-Lua workloads while scoring `3/9` on determinism).
 
-## 4. Resource Containment Matrix (11 Probes Across All 22 Configurations)
+## 4. AWFY (14), Luau (33) & Luau Micro (42) Multi-Engine Benchmarks (`luagee` `1.0.1`)
+
+Measured on isolated CCD1 CPU 8 (`2` warmup + `9` alternating interleaved medians, `--check-hash-seeds` verifying byte-identical stdout SHA-256 across hash seeds `17` and `104729`) via `tools/bench/bench.py` (`--suite awfy`, `--suite luau`, `--suite luau-micro`).
+
+### `luagee 1.0.1` (`perf-1`) Speedup vs `1.0.0` (Same Session, CCD1 CPU 8)
+
+- **AWFY (14 workloads):** **x1.30** geometric mean faster (`14/14` identical stdout SHA-256; best: `richards` `x1.81`, `deltablue` `x1.50`, `towers` `x1.45`, `cd` `x1.42`, `queens` `x1.41`, `permute` `x1.40`, `storage` `x1.36`, `havlak` `x1.35`).
+- **Luau `tests/` + `gc/` (33 workloads):** **x1.16** geometric mean faster (`33/33` identical stdout SHA-256; best: `zefbench/richards` `x1.69`).
+- **Luau `micro_tests/` (42 workloads):** **x1.33** geometric mean faster (`42/42` identical stdout SHA-256; best: `table.insert(t, 1, v)` `x18.8`).
+- **`luagee` micro suite (20 kernels):** **x1.05** geometric mean faster (`20/20` identical stdout SHA-256).
+
+### Per-Engine Standing vs `luagee 1.0.1` (`luagee / engine` Geomean; `> x1.00` Faster Than `luagee`, `< x1.00` Slower)
+
+`faster` counts workloads where `luagee 1.0.1` beats the peer engine out of `n` workloads that peer passes (`0` failures for `luagee` on all `89/89` workloads).
+
+| Engine | `AWFY` (14) | `AWFY` pass (luagee faster) | `Luau` (33) | `Luau` pass (luagee faster) | `Luau micro` (42) | `Luau micro` pass (luagee faster) |
+| --- | ---: | :---: | ---: | :---: | ---: | :---: |
+| `luajit-jit` | x5.72 | 14/14 (0) | x5.04 | 33/33 (1) | x5.47 | 42/42 (6) |
+| `luajit-interp` | x2.09 | 14/14 (0) | x2.25 | 33/33 (1) | x2.01 | 42/42 (7) |
+| `moo-sandbox` | x1.71 | 11/14 (0) | x1.82 | 15/33 (0) | x1.60 | 37/42 (6) |
+| `moo` | x1.68 | 11/14 (0) | x1.70 | 15/33 (1) | x1.21 | 37/42 (13) |
+| `luau-sandbox` | x1.38 | 14/14 (2) | x1.50 | 33/33 (2) | x1.35 | 42/42 (12) |
+| `luars-sandbox` | x1.43 | 13/14 (0) | x1.43 | 23/33 (0) | x1.17 | 41/42 (14) |
+| `luars` | x1.42 | 13/14 (0) | x1.43 | 23/33 (0) | x1.18 | 41/42 (14) |
+| `luau` | x1.34 | 14/14 (2) | x1.35 | 33/33 (5) | x0.98 | 42/42 (19) |
+| `lua51` | x0.95 | 6/14 (3) | x1.10 | 31/33 (10) | x1.03 | 42/42 (19) |
+| **`luagee 1.0.1`** | **x1.00** | **14/14** | **x1.00** | **33/33** | **x1.00** | **42/42** |
+| `remedy-lua` | x1.02 | 14/14 (6) | x1.01 | 26/33 (13) | x0.89 | 41/42 (25) |
+| `zenroom` | x1.20 | 12/14 (2) | x1.15 | 16/33 (6) | x0.67 | 31/42 (21) |
+| `dellingr` | x0.65 | 5/14 (5) | x0.80 | 14/33 (12) | x1.04 | 30/42 (17) |
+| `omnilua-51` | x0.70 | 6/14 (5) | x0.79 | 30/33 (26) | x0.78 | 42/42 (28) |
+| `zenroom-capped` | x0.78 | 12/14 (10) | x0.72 | 16/33 (12) | x0.54 | 31/42 (28) |
+| `omnilua-sandbox` | x0.53 | 14/14 (14) | x0.57 | 25/33 (25) | x0.50 | 41/42 (34) |
+| `rilua` | x0.41 | 6/14 (6) | x0.53 | 31/33 (31) | x0.56 | 42/42 (34) |
+| `moonseed` | x0.44 | 13/14 (13) | x0.40 | 24/33 (24) | x0.30 | 41/42 (40) |
+| `piccolo` | x0.24 | 12/14 (12) | x0.27 | 9/33 (9) | x0.34 | 33/42 (31) |
+| `lunita` | x0.22 | 14/14 (14) | x0.22 | 23/33 (23) | x0.32 | 41/42 (37) |
+| `slew` | x0.18 | 14/14 (14) | x0.21 | 25/33 (25) | x0.21 | 40/42 (37) |
+| `rustia` | x0.03 | 13/14 (13) | x0.03 | 27/33 (27) | x0.04 | 40/42 (40) |
+
+## 5. Resource Containment Matrix (11 Probes Across All 22 Configurations)
 
 Each probe ran in an isolated OS process with a `4.0 s` wall-clock timeout and `1.5 GiB` `RLIMIT_AS`. Configured limits: `500,000` fuel/instruction units, `16 MiB` heap cap (`32 MiB` string cap where separate), and `2 MiB` tight cap for the 25,000-table GC churn test. `CAUGHT` means `pcall` swallowed the limit error; `OK_UNBOUND` means execution completed without hitting the expected limit; `NO_MEMCAP` means churn ran without an active engine memory limit.
 
@@ -114,7 +155,7 @@ Each probe ran in an isolated OS process with a `4.0 s` wall-clock timeout and `
 
 - **Post-OOM recovery & footprint:** On the 4 MiB tracked-limit determinism probe, `luagee` peaked at `7.4 MiB` RSS (lowest of all capped engines, vs `8.7 MiB` `rustia`, `8.7–8.8 MiB` `moo`, `10.7 MiB` `omnilua_sandbox`, `11.0 MiB` `zenroom_capped`, `11.4 MiB` `remedy-lua`, `12.2 MiB` `luars_sandbox`, `18.5 MiB` `slew`, `20.1 MiB` `moonseed`, and `130–240 MiB` uncapped). After hitting `Error::Limit`, a `luagee` VM remains live and usable for subsequent ticks once memory is reclaimed.
 
-## 5. Per-Tick Tail Latency (`bench_latency`, `luagee`)
+## 6. Per-Tick Tail Latency (`bench_latency`, `luagee`)
 
 Measured via `examples/bench_latency` across all 8 workloads in `tools/bench/latency/*.lua` on pinned idle CPU 2 (Ryzen 9 9950X3D, median of 9 runs, microseconds **µs**).
 
