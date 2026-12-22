@@ -5,7 +5,7 @@
 name = "luagee_fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "BSD-3-Clause"
 publish = false
 
 [package.metadata]
