@@ -5,6 +5,8 @@
 #                          hostile corpora, the borrowed suites (tests/suites.rs) and every fuzz/corpus/* folder (each
 #                          input run as a script), on one thread and less stack than wasm's defaults: what the merge
 #                          gate runs, including deterministic math's pinned binary64 results
+#   tools/wasm.sh aot      the programs compiled ahead of time (crates/luagee_aot/tests) for wasm32-wasip1, under
+#                          wasmtime: on other hardware, with pointers of half the size, they print the same
 #   tools/wasm.sh deterministic  run just the deterministic math pinned-bits test under wasmtime
 #   tools/wasm.sh runner    install the WASI target if needed and print the pinned wasmtime path
 #   tools/wasm.sh size     the size of a minimal host embedding luagee (release, then wasm-opt -Oz)
@@ -109,6 +111,18 @@ corpus)
     done
     [ "$fuzzed" = 1 ] || echo "wasm.sh: no fuzz corpus yet (fuzz/fuzz.sh smoke seeds one); the gate runs that first"
     ;;
+aot)
+    need_target
+    runtime=$(wasmtime)
+    # A module holds a whole corpus and starts once for each program: it is compiled once.
+    printf '[cache]\ndirectory = "%s"\n' "$tools/cache" > "$tools/cache.toml"
+    # Lua's calls nest on the engine's stack, thousands deep.
+    ulimit -s "$(ulimit -H -s)"
+    LUAGEE_AOT_TARGET=$target \
+        LUAGEE_AOT_RUNNER="$runtime run -C cache=y -C cache-config=$tools/cache.toml -W max-wasm-stack=1000000000" \
+        cargo test --locked --profile test-release -p luagee_aot --test programs --test patterns --test loops --test calls --test numbers \
+            --test order --test branches --test objects --test states --test tables --test values --test corpora --test suites
+    ;;
 size)
     rustup target list --installed | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
     optimizer=$(wasm_opt)
@@ -140,7 +154,7 @@ bench)
     python3 -I tools/bench/bench.py --engines luagee --no-build --json-out temp/wasm_bench.json --wasm "$wasm_cmd"
     ;;
 *)
-    sed -n '2,12p' "$0"
+    sed -n '2,14p' "$0"
     exit 2
     ;;
 esac

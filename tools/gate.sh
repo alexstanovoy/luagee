@@ -5,16 +5,16 @@
 #
 # Steps: ignored-audit (every #[ignore]d test has a step that runs it), bench-tooling (unit tests for tools/bench),
 # wasm-audit (the library uses no host clock, environment, threads, randomness or files outside the `fs` loader),
-# fuzz-check (the fuzz targets compile), clippy
-# (all targets and features, -D warnings), test (profile test-release: unit tests, the conformance and hostile corpora,
-# the borrowed suites, the sandbox's bounds), wasm (the crate builds for wasm32-unknown-unknown without features,
-# warning-free), capi-test (builds luagee_capi cdylib+staticlib, checks exported symbols, compiles and runs c_smoke.c
-# dynamically and statically under -fno-exceptions and -fexceptions), fuzz-smoke (every fuzz target at once,
-# GATE_FUZZ_SECONDS each, seeded from the corpora; the
-# differential target against the reference LuaJIT that tools/ref/build.sh builds from pinned sources), wasm-corpus
-# (the corpora, the borrowed suites and the fuzz corpora under wasmtime for wasm32-wasip1 on one thread, see
-# tools/wasm.sh: it fetches its pinned, checksummed wasmtime and the Rust target when missing), deny, then fmt (last:
-# it changes no code).
+# fuzz-check (the fuzz targets compile), clippy (all targets and features, -D warnings), test (profile test-release:
+# unit tests, the conformance and hostile corpora, the borrowed suites, the sandbox's bounds; the conformance corpus,
+# the suites and the benchmarks compiled ahead of time by luagee_aot), wasm (luagee, luagee_mlua and the runtime
+# of compiled programs build for wasm32-unknown-unknown without features, warning-free), capi-test (builds luagee_capi
+# cdylib+staticlib, checks exported symbols, compiles and runs c_smoke.c dynamically and statically under
+# -fno-exceptions and -fexceptions), fuzz-smoke (every fuzz target at once, GATE_FUZZ_SECONDS each, seeded from the
+# corpora; the differential target against the reference LuaJIT that tools/ref/build.sh builds from pinned sources),
+# wasm-corpus (the corpora, the borrowed suites and the fuzz corpora under wasmtime for wasm32-wasip1 on one thread, see
+# tools/wasm.sh: it fetches its pinned, checksummed wasmtime and the Rust target when missing), wasm-aot (the programs
+# compiled ahead of time, for the same target), deny, then fmt (last: it changes no code).
 # A step that does not run fails the gate; nothing is skipped quietly.
 # Environment:
 #   GATE_STEP_LOG=FILE   append the seconds each step took to FILE (tab separated)
@@ -50,10 +50,11 @@ step fuzz-check fuzz/fuzz.sh check
 step clippy cargo clippy --workspace --all-targets --all-features -- -D warnings
 step test cargo test --workspace --profile test-release --all-features
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
-step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua --no-default-features --target wasm32-unknown-unknown
+step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua -p luagee_aot --no-default-features --target wasm32-unknown-unknown
 step capi-test tools/capi_test.sh
 step fuzz-smoke fuzz/fuzz.sh smoke "${GATE_FUZZ_SECONDS:-20}"
 step wasm-corpus tools/wasm.sh corpus
+step wasm-aot tools/wasm.sh aot
 step deny cargo deny check
 step fmt cargo fmt --check
 echo "GATE-OK"

@@ -1,27 +1,29 @@
 # Developing, Verifying, and Testing `luagee`
 
-How to run the fast inner loop, the full 12-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For determinism pins and embedding limits, see [determinism.md](determinism.md) and [embedding.md](embedding.md).
+How to run the fast inner loop, the full 13-step merge gate, WebAssembly verification, differential fuzzing, all 15 extended real-world upstream suites, mutation testing, and benchmarks. For determinism pins and embedding limits, see [determinism.md](determinism.md) and [embedding.md](embedding.md).
 
 ## Fast Loop & Full Merge Gate
 
 - **`tools/precheck.sh`** — fast inner loop (`clippy`, workspace tests).
-- **`tools/gate.sh`** — full 12-step merge gate (stops at the first failure; nothing skips silently):
+- **`tools/gate.sh`** — full 13-step merge gate (stops at the first failure; nothing skips silently):
   1. `ignored-audit` (`tools/ignored_audit.sh`): verifies every `#[ignore]`d test is wired to a runner.
-  2. `bench-tooling`: runs the 20 Python unit tests for `tools/bench/bench.py`.
+  2. `bench-tooling`: runs the 27 Python unit tests for `tools/bench/bench.py` and `tools/suites/static.py`.
   3. `wasm-audit` (`tools/wasm_audit.sh`): proves `luagee` uses no host clock, environment, threads, OS randomness, or filesystem calls outside feature `fs`.
   4. `fuzz-check` (`fuzz/fuzz.sh check`): compiles all **7 libFuzzer targets** (`determinism`, `differential`, `host_api`, `parse`, `run_bytes`, `run_structured`, `stdlib`).
   5. `clippy`: `cargo clippy --workspace --all-targets --all-features -- -D warnings` (with `clippy::float_arithmetic = "deny"` outside `number`).
-  6. `test`: `cargo test --workspace --profile test-release --all-features` (**558 Rust tests**, 0 ignored — unit tests, 93 LuaJIT-matched conformance scripts, 166 hostile sandbox scripts, PUC-Rio Lua 5.1, LuaJIT-test-cleanup, Luau conformance, Valkey `scripting.tcl` [178 cases / 579 runs], `bevy_mod_scripting` [50 upstream scripts + multi-script `Send` ECS], `faf_patterns`, `GcStress::Incremental`/`Full`, and 1 MiB native stack checks).
-  7. `wasm`: warning-free release build of `luagee` and `luagee_mlua` for `wasm32-unknown-unknown --no-default-features`.
+  6. `test`: `cargo test --workspace --profile test-release --all-features` (**558 Rust tests**, 0 ignored — unit tests, 93 LuaJIT-matched conformance scripts, 166 hostile sandbox scripts, PUC-Rio Lua 5.1, LuaJIT-test-cleanup, Luau conformance, Valkey `scripting.tcl` [178 cases / 579 runs], `bevy_mod_scripting` [50 upstream scripts + multi-script `Send` ECS], `faf_patterns`, `GcStress::Incremental`/`Full`, and 1 MiB native stack checks; then the conformance corpus, the suites and the benchmarks again, compiled ahead of time by [`luagee_aot`](../crates/luagee_aot/README.md#tests) and compared with the interpreter).
+  7. `wasm`: warning-free release build of `luagee`, `luagee_mlua` and the runtime of `luagee_aot`'s programs for `wasm32-unknown-unknown --no-default-features`.
   8. `capi-test` (`tools/capi_test.sh`): builds `libluagee_capi.so` and `libluagee_capi.a`, verifies **126 exported C symbols**, compiles all headers under strict C89 (`-std=c89 -pedantic -Wall -Wextra -Werror`), and runs `c_smoke.c` dynamically and statically under both `-fno-exceptions` and `-fexceptions`. Re-run with `env CC=clang tools/capi_test.sh` to verify under Clang.
   9. `fuzz-smoke` (`fuzz/fuzz.sh smoke`): runs all 7 fuzz targets concurrently (`GATE_FUZZ_SECONDS`, default 20 s), including differential fuzzing against reference LuaJIT 2.1 `-joff` built from pinned source via `tools/ref/build.sh`.
   10. `wasm-corpus` (`tools/wasm.sh corpus`): runs the conformance, hostile, borrowed suites, `bevy_suite`, pinned deterministic math bits, and all **17,406 WASI fuzz corpus scripts** under pinned `wasmtime` (`wasm32-wasip1`, single-threaded, 448 KiB engine stack / 512 KiB linear stack).
-  11. `deny`: `cargo deny check`.
-  12. `fmt`: `cargo fmt --check`.
+  11. `wasm-aot` (`tools/wasm.sh aot`): compiles the conformance corpus, the suites and the benchmarks ahead of time for `wasm32-wasip1` and compares what they print under `wasmtime` with the interpreter.
+  12. `deny`: `cargo deny check`.
+  13. `fmt`: `cargo fmt --check`.
 
 ## WebAssembly Tooling (`tools/wasm.sh`)
 
 - `tools/wasm.sh corpus` — full WASI corpus, borrowed suites, `bevy_suite`, deterministic math bits, and fuzz corpus verification under pinned `wasmtime`.
+- `tools/wasm.sh aot` — the programs of `crates/luagee_aot/tests` compiled ahead of time for `wasm32-wasip1`: on another instruction set, with pointers of half the size, they print the same.
 - `tools/wasm.sh deterministic` — runs `lua_deterministic_math_mode_produces_exact_pinned_bits` under `wasmtime` to verify bit-exact IEEE 754 binary64 transcendentals on `wasm32-wasip1`.
 - `tools/wasm.sh size` — measures minimal embedding (`examples/embed.rs`) binary sizes across `opt-level` `3`/`s`/`z` with `wasm-opt -Oz` and `gzip -9`.
 - `tools/wasm.sh bench` — interleaved native vs `wasmtime` benchmark comparison on `tools/bench`.
