@@ -30,6 +30,15 @@ libraries using their respective headers.
 | `luau-all` | Both `luau` and `luau-micro` (75 benchmarks) |
 | `all` | `micro`, `host`, and `macro` |
 
+`--engines luagee-aot,luagee-aot-fuel` measures the ahead-of-time compiler
+([`luagee_aot`](../../crates/luagee_aot/README.md)), without and with fuel.
+Each workload is compiled to an executable before sampling starts; its
+compile time is printed and is no part of the samples. With these engines
+`macro` gains `factorio_static` and `faf_static`: the same suites with the
+modules that their drivers load written out as files (`tools/suites/static.py`),
+run by every engine and checked against the original driver's output. Fennel
+is skipped, because it compiles Lua at run time.
+
 Build all 22 cross-engine configurations from [docs/benchmarks.md](../../docs/benchmarks.md) into `temp/engines/` with `tools/bench/engines/build.sh` and run with `--engines matrix --allow-engine-failures --check-hash-seeds` to verify dual-hash-seed determinism on `luagee`, classify dialect/stdlib `n/a` skips explicitly, and exclude any engine failing verification or output matching from timing tables.
 
 For per-tick responsiveness tail-latency percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs), run `examples/bench_latency` over the 8 workloads in `tools/bench/latency/*.lua`.

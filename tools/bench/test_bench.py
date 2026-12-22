@@ -288,6 +288,47 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(fennel["luajit-interp"].env["LUA_PATH"], "./?.lua")
         self.assertEqual({row["workload"] for row in skips}, {"macro/mlcache", "macro/inspect"})
 
+    def test_compiled_engines_run_what_the_compiler_can_take(self):
+        import bench
+
+        def stage(name, folder, fetch):
+            folder.mkdir()
+            return True
+
+        commands = {"luajit-jit": ["luajit"], "luagee-aot": ["compiler"], "luagee-aot-fuel": ["compiler", "--fuel"]}
+        skips = []
+        with (patch.object(bench.wave2, "stage_suite", side_effect=stage),
+              patch.object(bench.static, "edit_teal") as edit_teal,
+              patch.object(bench.wave2, "run_script", return_value=(b"", b"")) as preflight,
+              patch.object(bench.wave2, "write_libdeflate_streams")):
+            workloads = dict(bench.wave2_workloads(SimpleNamespace(fetch=False, timeout=10), commands, skips, self.folder))
+        edit_teal.assert_called_once_with(self.folder / "teal")
+        # The streams a benchmark is checked against come from an engine that runs source.
+        self.assertEqual(preflight.call_args.args[0][0], "luajit")
+        self.assertEqual({row["engine"] for row in skips if row["workload"] == "macro/fennel"}, set(bench.AOT_ENGINES))
+        self.assertEqual(set(workloads["macro/fennel"].invocations), {"luajit-jit"})
+        self.assertEqual(set(workloads["macro/teal"].invocations), set(commands))
+        self.assertEqual(workloads["macro/teal"].invocations["luagee-aot-fuel"].command[:2], ["compiler", "--fuel"])
+
+    def test_programs_are_compiled_once_and_their_executables_are_what_is_timed(self):
+        import bench
+
+        compiler = self.folder / "compiler"
+        compiler.write_text(f"#!{sys.executable}\nimport pathlib, sys\nout = pathlib.Path(sys.argv[2])\n"
+                            "assert sys.argv[1] == '-o' and sys.argv[-1] == 'answer.lua', sys.argv\n"
+                            f"out.write_text('#!{sys.executable}\\nprint(' + str(40 + len(sys.argv) - 3) + ')\\n')\nout.chmod(0o700)\n")
+        compiler.chmod(0o700)
+        output = bench.Output(bench.sha256(b"41\n"), exact=b"41\n")
+        workload = bench.Workload("micro", "", {
+            "luagee": bench.Invocation(["lua", "answer.lua"], output, cwd=self.folder),
+            "luagee-aot": bench.Invocation([str(compiler), "answer.lua"], output, cwd=self.folder)})
+        bench.compile_programs({"answer.lua": workload}, self.folder / "aot")
+        self.assertEqual(workload.invocations["luagee"].command, ["lua", "answer.lua"])
+        self.assertEqual(bench.run(workload.invocations["luagee-aot"], 5, dict(os.environ), None)["stdout_sha256"], output.sha256)
+        workload.invocations["luagee-aot"] = bench.Invocation(["false"], output, cwd=self.folder)
+        with self.assertRaisesRegex(ValueError, "answer.lua: luagee-aot"):
+            bench.compile_programs({"answer.lua": workload}, self.folder / "aot")
+
     def test_mlcache_requires_engine_specific_raw_pin_before_canonical_hash(self):
         import bench
 
