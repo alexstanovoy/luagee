@@ -1,0 +1,979 @@
+//! Running a compiled program from Rust.
+//!
+//! The types and methods have the names and meanings of the interpreter's own embedding interface (`luagee`), so a
+//! host changes where it imports them from. What differs is where code comes from: [`Lua::load`] finds the chunk that
+//! was compiled ahead of time from the same name and text, and refuses any other.
+//!
+//! A host function is given values, never references into the program; what it keeps beyond its call it [pins].
+//!
+//! Lua's calls are calls of Rust functions here, so a program needs the stack for as many of them as its limits allow:
+//! a host runs it on a thread with [`stack_size`] bytes.
+//!
+//! [pins]: Vm::pin
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+pub use luagee::{
+    Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError, number,
+};
+
+use crate::rt::{
+    self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, NATIVE, Program, Proto, R, UserData,
+};
+
+pub use crate::rt::{Args, PrintSink};
+
+/// The most stack one call of a compiled function takes.
+const CALL_STACK: usize = 100 << 10;
+
+/// The stack a thread needs to run programs under some limits. Pages it never reaches cost nothing.
+#[must_use]
+pub fn stack_size(limits: &Limits) -> usize {
+    (limits.call_depth.min(CALL_DEPTH / CALL) as usize + 100) * CALL_STACK
+}
+
+/// An object of one interpreter, by its value.
+macro_rules! handles {
+    ($($(#[$doc:meta])* $name:ident),*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(rt::Value);
+    )*};
+}
+
+handles!(
+    /// A string.
+    StrId,
+    /// A table.
+    TableId,
+    /// A function.
+    FuncId,
+    /// A userdata.
+    UserdataId,
+    /// A coroutine.
+    ThreadId
+);
+
+/// A Lua value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Value {
+    #[default]
+    Nil,
+    Boolean(bool),
+    Number(f64),
+    String(StrId),
+    Table(TableId),
+    Function(FuncId),
+    Userdata(UserdataId),
+    Thread(ThreadId),
+}
+
+impl From<rt::Value> for Value {
+    #[inline]
+    fn from(v: rt::Value) -> Value {
+        match v {
+            _ if v.is_num() => Value::Number(v.f()),
+            rt::NIL => Value::Nil,
+            rt::TRUE => Value::Boolean(true),
+            rt::FALSE => Value::Boolean(false),
+            _ if v.is_str() => Value::String(StrId(v)),
+            _ if v.is_table() => Value::Table(TableId(v)),
+            _ if v.is_func() => Value::Function(FuncId(v)),
+            _ if v.is_user() => Value::Userdata(UserdataId(v)),
+            _ => Value::Thread(ThreadId(v)),
+        }
+    }
+}
+
+impl From<Value> for rt::Value {
+    #[inline]
+    fn from(v: Value) -> rt::Value {
+        match v {
+            Value::Nil => rt::NIL,
+            Value::Boolean(b) => rt::Value::bool(b),
+            Value::Number(n) => rt::Value::num(n),
+            Value::String(StrId(v))
+            | Value::Table(TableId(v))
+            | Value::Function(FuncId(v))
+            | Value::Userdata(UserdataId(v))
+            | Value::Thread(ThreadId(v)) => v,
+        }
+    }
+}
+
+impl Args {
+    #[must_use]
+    #[inline]
+    pub fn len(self) -> usize {
+        self.n
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.n == 0
+    }
+}
+
+/// Why a host function gives up. The raised value itself waits in the interpreter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum LuaError {
+    Runtime,
+    /// Nothing in the program can catch it.
+    Limit(Limit),
+}
+
+/// When the collector runs besides when it is due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GcStress {
+    #[default]
+    Off,
+    Incremental,
+    Full,
+}
+
+/// A function of the host: it reads its arguments, gives its results to [`Vm::results`] and returns that count.
+pub type HostFunction = Arc<dyn Fn(&mut Vm<'_>, Args) -> Result<usize, LuaError> + Send + Sync>;
+
+/// The state as a host function sees it.
+pub struct Vm<'a> {
+    vm: &'a mut rt::Vm,
+    /// Where the running function's results go.
+    base: usize,
+}
+
+/// The code of every host function: which one it is, its first captured value says.
+fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
+    let at = vm.funcs[me.at()].up[0].f() as usize;
+    let function = vm.x.hosted[at].clone();
+    let depth = vm.depth;
+    if depth >= CALL_DEPTH {
+        return Err(rt::Thrown);
+    }
+    // Nothing the host can see happens once the fuel has ended.
+    vm.pay(1)?;
+    vm.depth = depth + CALL;
+    vm.x.hosting += 1;
+    let n = function(
+        &mut Vm {
+            vm: &mut *vm,
+            base: a.base,
+        },
+        a,
+    );
+    vm.x.hosting -= 1;
+    vm.depth = depth;
+    n.map_err(|_| rt::Thrown)
+}
+
+impl Vm<'_> {
+    #[inline]
+    fn spent<T>(&self, result: R<T>) -> Result<T, LuaError> {
+        result.map_err(|_| {
+            if self.vm.is_spent() {
+                LuaError::Limit(Limit::FuelPerCall)
+            } else {
+                LuaError::Runtime
+            }
+        })
+    }
+
+    /// Spends fuel for the host's own work, if the program counts any.
+    ///
+    /// # Errors
+    ///
+    /// The end of the fuel.
+    #[inline]
+    pub fn charge_fuel(&mut self, fuel: u64) -> Result<(), LuaError> {
+        let paid = self.vm.pay(usize::try_from(fuel).unwrap_or(usize::MAX));
+        self.spent(paid)
+    }
+
+    /// Argument `i`, nil when it was not given.
+    #[must_use]
+    #[inline]
+    pub fn arg(&self, args: Args, i: usize) -> Value {
+        self.vm.arg(args, i).into()
+    }
+
+    /// Gives a host function's results.
+    ///
+    /// # Errors
+    ///
+    /// The table of globals, which code is not told that it may be given.
+    #[inline]
+    pub fn results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
+        self.check_given(values)?;
+        let a = Args {
+            base: self.base,
+            n: values.len(),
+        };
+        if a.base + a.n + rt::MARGIN > self.vm.stack.len() {
+            self.vm.stretch(a.base + a.n);
+        }
+        for (place, value) in self.vm.stack[a.base..].iter_mut().zip(values) {
+            *place = (*value).into();
+        }
+        Ok(values.len())
+    }
+
+    /// An error with a message, placed where the program called the function.
+    pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
+        _ = self.vm.error(message);
+        LuaError::Runtime
+    }
+
+    /// `bad argument #i to 'name' (message)`.
+    pub fn arg_error(&mut self, _: Args, i: usize, message: impl Into<String>) -> LuaError {
+        _ = self.vm.arg_error(i, message);
+        LuaError::Runtime
+    }
+
+    /// # Errors
+    ///
+    /// An argument that was not given.
+    #[inline]
+    pub fn check_any(&mut self, args: Args, i: usize) -> Result<Value, LuaError> {
+        let value = self.vm.check_any(args, i);
+        self.spent(value).map(Value::from)
+    }
+
+    /// # Errors
+    ///
+    /// An argument that is no number.
+    #[inline]
+    pub fn check_number(&mut self, args: Args, i: usize) -> Result<f64, LuaError> {
+        let n = self.vm.check_num(args, i);
+        self.spent(n)
+    }
+
+    /// # Errors
+    ///
+    /// An argument that is no number.
+    #[inline]
+    pub fn check_integer(&mut self, args: Args, i: usize) -> Result<i64, LuaError> {
+        let n = self.vm.check_int(args, i);
+        self.spent(n)
+    }
+
+    /// An integer argument, or the default when it is nil or was not given.
+    ///
+    /// # Errors
+    ///
+    /// Any other argument that is no number.
+    #[inline]
+    pub fn opt_integer(&mut self, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
+        let n = self.vm.opt_int(args, i, default);
+        self.spent(n)
+    }
+
+    /// # Errors
+    ///
+    /// An argument that is neither string nor number.
+    #[inline]
+    pub fn check_string(&mut self, args: Args, i: usize) -> Result<StrId, LuaError> {
+        let s = self.vm.check_str(args, i);
+        self.spent(s).map(StrId)
+    }
+
+    /// A string argument, or None when it is nil or was not given.
+    ///
+    /// # Errors
+    ///
+    /// Any other argument that is no number either.
+    #[inline]
+    pub fn opt_string(&mut self, args: Args, i: usize) -> Result<Option<StrId>, LuaError> {
+        match self.arg(args, i) {
+            Value::Nil => Ok(None),
+            _ => self.check_string(args, i).map(Some),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// An argument that is no table.
+    #[inline]
+    pub fn check_table(&mut self, args: Args, i: usize) -> Result<TableId, LuaError> {
+        let t = self.vm.check_table(args, i);
+        self.spent(t).map(TableId)
+    }
+
+    /// The bytes of a string.
+    #[must_use]
+    pub fn bytes(&self, value: Value) -> Option<&[u8]> {
+        let Value::String(StrId(s)) = value else {
+            return None;
+        };
+        Some(if s.is_short() {
+            short_text(s)
+        } else {
+            self.vm.strs[s.at()].bytes()
+        })
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+        Ok(self.vm.str(bytes).into())
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    #[inline]
+    pub fn new_table(&mut self) -> Result<TableId, LuaError> {
+        Ok(TableId(self.vm.new_table(0)))
+    }
+
+    /// `rawget`.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    #[inline]
+    pub fn raw_get(&mut self, table: TableId, key: Value) -> Result<Value, LuaError> {
+        Ok(self.vm.get(table.0, key.into()).into())
+    }
+
+    /// `rawset`.
+    ///
+    /// # Errors
+    ///
+    /// A key that is nil or NaN.
+    #[inline]
+    pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
+        let set = self.vm.set(table.0, key.into(), value.into());
+        self.vm.tables[table.0.at()].absent.set(0);
+        self.spent(set)
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn raw_get_field(&mut self, table: TableId, name: &[u8]) -> Result<Value, LuaError> {
+        let name = self.vm.str(name).into();
+        self.raw_get(table, name)
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn raw_set_field(
+        &mut self,
+        table: TableId,
+        name: &[u8],
+        value: Value,
+    ) -> Result<(), LuaError> {
+        let name = self.vm.str(name).into();
+        self.raw_set(table, name, value)
+    }
+
+    /// The entry after `key`, or the first one after nil.
+    ///
+    /// # Errors
+    ///
+    /// A key the table does not have.
+    pub fn raw_next(
+        &mut self,
+        table: TableId,
+        key: Value,
+    ) -> Result<Option<(Value, Value)>, LuaError> {
+        let next = self.vm.next(table.0, key.into());
+        Ok(self.spent(next)?.map(|(k, v)| (k.into(), v.into())))
+    }
+
+    /// `table[index]`, as `rawget` reads it.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    #[inline]
+    pub fn raw_get_i(&mut self, table: TableId, index: i64) -> Result<Value, LuaError> {
+        self.raw_get(table, Value::Number(index as f64))
+    }
+
+    /// `table[index] = value`, as `rawset` does it.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    #[inline]
+    pub fn raw_set_i(&mut self, table: TableId, index: i64, value: Value) -> Result<(), LuaError> {
+        self.raw_set(table, Value::Number(index as f64), value)
+    }
+
+    /// `#table`, without metamethods.
+    #[must_use]
+    #[inline]
+    pub fn table_len(&self, table: TableId) -> Option<usize> {
+        usize::try_from(self.vm.t(table.0).border()).ok()
+    }
+
+    /// The metatable of a table, a userdata or a string.
+    #[must_use]
+    pub fn get_metatable(&self, value: Value) -> Option<TableId> {
+        let meta = self.vm.meta(value.into());
+        (meta != 0).then(|| TableId(rt::Value::table(meta)))
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn set_metatable(
+        &mut self,
+        table: TableId,
+        metatable: Option<TableId>,
+    ) -> Result<(), LuaError> {
+        self.vm
+            .set_meta(table.0, metatable.map_or(rt::NIL, |meta| meta.0));
+        Ok(())
+    }
+
+    /// A value of the host as an opaque object. The bytes it holds besides are not counted.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn userdata<T: Send + 'static>(
+        &mut self,
+        data: T,
+        metatable: Option<TableId>,
+        _: usize,
+    ) -> Result<Value, LuaError> {
+        let meta = metatable.map_or(0, |meta| meta.0.at() as u32);
+        Ok(self
+            .vm
+            .new_user(meta, UserData::Host(Box::new(data)))
+            .into())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn userdata_ref<T: 'static>(&self, value: Value) -> Option<&T> {
+        let Value::Userdata(UserdataId(user)) = value else {
+            return None;
+        };
+        match &self.vm.x.users[user.at()].data {
+            UserData::Host(data) => data.downcast_ref(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn userdata_mut<T: 'static>(&mut self, value: Value) -> Option<&mut T> {
+        let Value::Userdata(UserdataId(user)) = value else {
+            return None;
+        };
+        match &mut self.vm.x.users[user.at()].data {
+            UserData::Host(data) => data.downcast_mut(),
+            _ => None,
+        }
+    }
+
+    /// Keeps a value alive until as many [`unpin`](Vm::unpin)s.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn pin(&mut self, value: Value) -> Result<(), LuaError> {
+        self.vm.x.pins.push(value.into());
+        Ok(())
+    }
+
+    /// Whether the value was pinned.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn unpin(&mut self, value: Value) -> Result<bool, LuaError> {
+        let value = value.into();
+        let at = self.vm.x.pins.iter().rposition(|pin| *pin == value);
+        at.map(|at| self.vm.x.pins.swap_remove(at));
+        Ok(at.is_some())
+    }
+
+    /// Calls a function from a host function, under what is left of its fuel.
+    ///
+    /// # Errors
+    ///
+    /// What the function raised.
+    pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
+        let f = function.into();
+        self.check_call(f, args)?;
+        let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
+        let top = self.vm.top;
+        let a = self.vm.args(&given);
+        let called = self.vm.nested(f, a);
+        self.vm.top = top;
+        let called = called.map_err(|e| self.vm.nowhere(e));
+        let n = self.spent(called)?;
+        Ok(self.vm.stack[a.base..a.base + n]
+            .iter()
+            .map(|v| (*v).into())
+            .collect())
+    }
+
+    /// Whether the host may call a function so: its code relies on what the compiler was told of its arguments and its
+    /// globals.
+    fn check_call(&mut self, f: rt::Value, args: &[Value]) -> Result<(), LuaError> {
+        self.check_given(args)?;
+        let func = self.vm.funcs.get(f.at()).filter(|_| f.is_func());
+        let proto = func.and_then(|f| Some((f, self.vm.x.program.protos.get(f.proto as usize)?)));
+        let why = match proto {
+            Some((_, proto)) if !proto.exported => "was not compiled for the host to call",
+            Some((func, proto))
+                if proto.globals == Globals::Own && func.env == GLOBALS.at() as u32 =>
+            {
+                "was compiled to have globals of its own"
+            }
+            _ => return Ok(()),
+        };
+        let place = proto.map_or_else(String::new, |(_, proto)| self.place(proto));
+        Err(self.error(format!("{place} {why}")))
+    }
+
+    /// Code finds its globals where the compiler put them, and only some of them in their table.
+    #[inline]
+    fn check_given(&mut self, values: &[Value]) -> Result<(), LuaError> {
+        if values.contains(&Value::Table(TableId(GLOBALS))) && !self.vm.x.program.gives_globals {
+            return Err(self.error("a compiled program cannot be given the table of its globals"));
+        }
+        Ok(())
+    }
+
+    /// What names a compiled function in a message.
+    fn place(&self, proto: &Proto) -> String {
+        let source = luagee::aot::chunk_id(self.vm.x.program.texts.get(proto.source));
+        format!("the function at {source}:{}", proto.line)
+    }
+
+    /// A new function from a chunk's code, with the program's globals.
+    ///
+    /// # Errors
+    ///
+    /// A value that is no compiled function.
+    pub fn instantiate_chunk(&mut self, chunk: Value) -> Result<Value, LuaError> {
+        let model = match chunk {
+            Value::Function(FuncId(f)) => &self.vm.funcs[f.at()],
+            _ => return Err(self.error("Lua function expected")),
+        };
+        if model.proto >= NATIVE {
+            return Err(self.error("Lua function expected"));
+        }
+        let copy = Func::new(model.entry, model.quick, model.proto);
+        Ok(self.vm.new_func(copy).into())
+    }
+
+    /// The table of the program's globals.
+    #[must_use]
+    #[inline]
+    pub fn globals(&self) -> TableId {
+        TableId(GLOBALS)
+    }
+
+    /// What is left to spend: no end of it if the program does not count.
+    #[must_use]
+    pub fn fuel_left(&self) -> u64 {
+        u64::try_from(self.vm.fuel.left()).unwrap_or(0)
+    }
+
+    /// The function running a value's own code: [`Lua::function`] from inside a call.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn new_function(&mut self, _: &'static str, f: HostFunction) -> Result<Value, LuaError> {
+        self.vm.x.hosted.push(f);
+        let mut func = Func::new(enter, rt::spill, NATIVE);
+        func.up[0] = rt::Value::int(self.vm.x.hosted.len() as i64 - 1);
+        Ok(self.vm.new_func(func).into())
+    }
+}
+
+/// The bytes of a string that lies in its value: kept once for all interpreters, for as long as the process lives.
+/// There are few: the names of at most five bytes that a host asks about.
+fn short_text(s: rt::Value) -> &'static [u8] {
+    static TEXTS: OnceLock<Mutex<HashMap<u64, &'static [u8]>>> = OnceLock::new();
+    let mut texts = TEXTS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    texts.entry(s.0).or_insert_with(|| {
+        let (bytes, len) = s.short_bytes();
+        Box::leak(Box::from(&bytes[..len]))
+    })
+}
+
+static PROGRAM: Mutex<Option<&'static Program>> = Mutex::new(None);
+
+/// Names the program that [`Lua::new`] opens from now on.
+pub fn install(program: &'static Program) {
+    *PROGRAM.lock().unwrap_or_else(PoisonError::into_inner) = Some(program);
+}
+
+#[cfg(feature = "send")]
+const _: () = {
+    const fn moves<T: Send>() {}
+    moves::<Lua>();
+};
+
+/// An interpreter's state without the interpreter: a compiled program, and the values it works on.
+pub struct Lua {
+    vm: rt::Vm,
+    limits: Limits,
+    tick: u64,
+}
+
+impl Lua {
+    /// Opens the [`install`]ed program.
+    ///
+    /// # Errors
+    ///
+    /// No program was installed.
+    pub fn new(limits: Limits, keys: Keys) -> Result<Lua, Error> {
+        let program = *PROGRAM.lock().unwrap_or_else(PoisonError::into_inner);
+        match program {
+            Some(program) => Ok(Lua::open(program, limits, keys)),
+            None => Err(runtime("no compiled program was installed")),
+        }
+    }
+
+    /// Opens a program: its globals, before any of its code ran.
+    #[must_use]
+    pub fn open(program: &'static Program, limits: Limits, keys: Keys) -> Lua {
+        let mut vm = rt::Vm::new(program, keys.hash[0] ^ keys.hash[1].rotate_left(32));
+        vm.x.random = luagee::aot::Random::new(keys.random);
+        Lua {
+            vm,
+            limits,
+            tick: limits.fuel_per_tick,
+        }
+    }
+
+    /// The state for calls that need no call of the program around them.
+    pub fn vm(&mut self) -> Vm<'_> {
+        let base = self.vm.top;
+        Vm {
+            vm: &mut self.vm,
+            base,
+        }
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Replaces the limits, and gives a tick the fuel they say.
+    ///
+    /// # Errors
+    ///
+    /// Limits the interpreter would not accept.
+    pub fn set_limits(&mut self, limits: Limits) -> Result<(), Error> {
+        limits.validate().map_err(Error::InvalidLimits)?;
+        self.limits = limits;
+        self.tick = limits.fuel_per_tick;
+        Ok(())
+    }
+
+    /// The chunk that was compiled from this name and text.
+    ///
+    /// # Errors
+    ///
+    /// A text that does not parse, or that was not compiled ahead of time.
+    pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
+        let text = rt::fingerprint(source);
+        let program = self.vm.x.program;
+        if let Some(found) = program
+            .chunks
+            .iter()
+            .find(|c| c.text == text && c.name == chunk)
+        {
+            return Ok(self
+                .vm
+                .new_func(Func::new(found.entry, found.quick, found.proto))
+                .into());
+        }
+        luagee::Lua::new(
+            self.limits,
+            Keys {
+                hash: [0; 2],
+                random: 0,
+            },
+        )?
+        .load(chunk, source)?;
+        Err(runtime(&format!(
+            "chunk {chunk:?} was not compiled ahead of time"
+        )))
+    }
+
+    /// Runs the program's main chunk.
+    ///
+    /// # Errors
+    ///
+    /// What it raised.
+    pub fn run(&mut self, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let main = rt::Value::func(self.vm.x.program.main_index);
+        self.enter(
+            main,
+            args,
+            self.limits.fuel_per_call,
+            Limit::FuelPerCall,
+            true,
+        )
+        .0
+    }
+
+    /// Loads a chunk and calls it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`load`](Lua::load) and [`call`](Lua::call).
+    pub fn exec(&mut self, chunk: &str, source: &[u8]) -> Result<Vec<Value>, Error> {
+        let function = self.load(chunk, source)?;
+        self.call(function, &[])
+    }
+
+    /// Calls a function under the fuel of a call and of the tick.
+    ///
+    /// # Errors
+    ///
+    /// What it raised.
+    pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let (budget, limit) = match self.limits.fuel_per_call <= self.tick {
+            true => (self.limits.fuel_per_call, Limit::FuelPerCall),
+            false => (self.tick, Limit::FuelPerTick),
+        };
+        self.call_with_budget(function, args, budget, limit, true).0
+    }
+
+    /// Calls a function under a budget of its own; what it spent is returned too.
+    pub fn call_with_budget(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        budget: u64,
+        limit: Limit,
+        charge_tick: bool,
+    ) -> (Result<Vec<Value>, Error>, u64) {
+        if let Err(error) = self.vm().check_call(function.into(), args) {
+            return (Err(self.taken(error, limit)), 0);
+        }
+        self.enter(function.into(), args, budget, limit, charge_tick)
+    }
+
+    fn enter(
+        &mut self,
+        f: rt::Value,
+        args: &[Value],
+        budget: u64,
+        limit: Limit,
+        charge_tick: bool,
+    ) -> (Result<Vec<Value>, Error>, u64) {
+        let (result, spent) = self.with_budget(budget, limit, |vm| {
+            let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
+            let a = vm.vm.args(&given);
+            let called = vm.vm.nested(f, a).and_then(|n| vm.vm.burn(0).map(|()| n));
+            let called = called.map_err(|e| vm.vm.nowhere(e));
+            let n = vm.spent(called)?;
+            Ok(vm.vm.stack[a.base..a.base + n]
+                .iter()
+                .map(|v| (*v).into())
+                .collect())
+        });
+        if charge_tick {
+            self.tick = self.tick.saturating_sub(spent);
+        }
+        self.vm.flush();
+        (result, spent)
+    }
+
+    /// Runs the host's code under a budget. A program that does not count fuel has no end of it, and spends none.
+    pub fn with_budget<T>(
+        &mut self,
+        budget: u64,
+        limit: Limit,
+        f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>,
+    ) -> (Result<T, Error>, u64) {
+        let budget = match self.vm.x.program.counts {
+            true => i64::try_from(budget).unwrap_or(rt::ENDLESS),
+            false => rt::ENDLESS,
+        };
+        self.vm.fuel.fill(budget);
+        self.vm.depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
+        let top = self.vm.top;
+        let result = f(&mut self.vm());
+        self.vm.top = top;
+        let spent = if self.vm.x.program.counts {
+            budget - self.vm.fuel.left().max(0)
+        } else {
+            0
+        };
+        let result = result.map_err(|error| self.taken(error, limit));
+        self.vm.fuel.fill(rt::ENDLESS);
+        (result, spent.unsigned_abs())
+    }
+
+    /// The error as the host gets it.
+    fn taken(&mut self, error: LuaError, limit: Limit) -> Error {
+        if let LuaError::Limit(_) = error {
+            return Error::Limit(limit);
+        }
+        self.vm.fuel.fill(rt::ENDLESS);
+        let error = self.vm.caught(rt::Thrown).unwrap_or(rt::NIL);
+        runtime(&self.vm.uncaught(error))
+    }
+
+    fn gives<T>(&mut self, f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>) -> Result<T, Error> {
+        f(&mut self.vm()).map_err(|error| self.taken(error, Limit::FuelPerCall))
+    }
+
+    /// Gives a tick its fuel.
+    pub fn begin_tick(&mut self) {
+        self.tick = self.limits.fuel_per_tick;
+    }
+
+    #[must_use]
+    pub fn tick_fuel_left(&self) -> u64 {
+        self.tick
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
+        Ok(self.vm.str(bytes).into())
+    }
+
+    /// The bytes of a string.
+    #[must_use]
+    pub fn bytes(&self, value: Value) -> Option<&[u8]> {
+        let Value::String(StrId(s)) = value else {
+            return None;
+        };
+        Some(if s.is_short() {
+            short_text(s)
+        } else {
+            self.vm.strs[s.at()].bytes()
+        })
+    }
+
+    #[must_use]
+    pub fn globals(&self) -> TableId {
+        TableId(GLOBALS)
+    }
+
+    /// A global, as `rawget` reads it.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn global(&mut self, name: &str) -> Result<Value, Error> {
+        self.gives(|vm| vm.raw_get_field(vm.globals(), name.as_bytes()))
+    }
+
+    /// Sets a global. The program was compiled for the globals it was told of: one it was not has no effect on code
+    /// that names it.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn set_global(&mut self, name: &str, value: Value) -> Result<(), Error> {
+        self.gives(|vm| vm.raw_set_field(vm.globals(), name.as_bytes(), value))
+    }
+
+    /// A function value that calls the host.
+    ///
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn function(&mut self, name: &'static str, f: HostFunction) -> Result<Value, Error> {
+        self.gives(|vm| vm.new_function(name, f))
+    }
+
+    /// Gives a function other globals.
+    ///
+    /// # Errors
+    ///
+    /// A value that is no compiled function, or one compiled to have the program's globals.
+    pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
+        let func = match function {
+            Value::Function(FuncId(f)) => &mut self.vm.funcs[f.at()],
+            _ => return Err(runtime("Lua function expected")),
+        };
+        let Some(proto) = self.vm.x.program.protos.get(func.proto as usize) else {
+            return Err(runtime("Lua function expected"));
+        };
+        if proto.globals == Globals::Program {
+            return Err(runtime(&format!(
+                "{} was compiled to have the program's globals",
+                self.vm().place(proto)
+            )));
+        }
+        func.env = env.0.at() as u32;
+        Ok(())
+    }
+
+    /// The table of a compiled function's globals.
+    #[must_use]
+    pub fn env(&self, function: Value) -> Option<TableId> {
+        let Value::Function(FuncId(f)) = function else {
+            return None;
+        };
+        let func = &self.vm.funcs[f.at()];
+        (func.proto < NATIVE).then(|| TableId(rt::Value::table(func.env)))
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn pin(&mut self, value: Value) -> Result<(), Error> {
+        self.gives(|vm| vm.pin(value))
+    }
+
+    /// # Errors
+    ///
+    /// None: the type is the interpreter's.
+    pub fn unpin(&mut self, value: Value) -> Result<bool, Error> {
+        self.gives(|vm| vm.unpin(value))
+    }
+
+    /// Collects what nobody can reach.
+    ///
+    /// # Errors
+    ///
+    /// What a finalizer raised.
+    pub fn collect(&mut self) -> Result<(), Error> {
+        let collected = self.vm.collect(&[]);
+        collected.map_err(|_| self.taken(LuaError::Runtime, Limit::FuelPerCall))
+    }
+
+    pub fn set_gc_stress(&mut self, stress: GcStress) {
+        self.vm.set_stress(stress != GcStress::Off);
+    }
+
+    /// The bytes in use, as the runtime counts them.
+    #[must_use]
+    pub fn memory(&self) -> usize {
+        usize::try_from(self.vm.memory()).unwrap_or(0)
+    }
+
+    /// Where `print` writes, a line at a time; without one it writes nothing.
+    pub fn set_print(&mut self, sink: PrintSink) {
+        self.vm.x.sink = Some(sink);
+    }
+
+    /// Modules are compiled in: a loader has nothing to do.
+    pub fn set_loader(&mut self, _: impl Loader + 'static) {}
+}
+
+fn runtime(message: &str) -> Error {
+    Error::Runtime {
+        message: message.to_owned(),
+        traceback: Vec::new(),
+    }
+}

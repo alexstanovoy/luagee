@@ -1,0 +1,341 @@
+//! What only generated code calls: table constructors, value lists, the steps of `pairs`.
+
+use super::call::Args;
+use super::error::{R, Site, Thrown};
+use super::value::{NIL, Value};
+use super::{MARGIN, Tm, Vm, fuel, lib};
+
+/// Where a `pairs` loop is: a position, good as long as the array part keeps its length.
+#[derive(Clone, Copy, Debug)]
+pub struct Cursor {
+    position: usize,
+    len: usize,
+    key: Value,
+}
+
+impl Default for Cursor {
+    fn default() -> Cursor {
+        Cursor {
+            position: 0,
+            len: usize::MAX,
+            key: NIL,
+        }
+    }
+}
+
+/// An integer argument that is not there: no number is this one.
+pub const UNSET: i64 = i64::MIN + 1;
+
+impl Vm {
+    /// The next key and value of a `pairs` loop.
+    #[inline(always)]
+    pub fn advance(&self, t: Value, at: &mut Cursor) -> Option<(Value, Value)> {
+        let table = &self.tables[t.at()];
+        if at.len != table.arr.len() && at.position > 0 {
+            // The loop's body grew the array part: find the key again.
+            at.position = table.position(at.key, self.seed)?;
+        }
+        let from = at.position;
+        let Some((key, value, position)) = table.at(from) else {
+            self.spend(table.slots().saturating_sub(from));
+            return None;
+        };
+        self.spend(position - from - 1);
+        *at = Cursor {
+            position,
+            len: table.arr.len(),
+            key,
+        };
+        Some((key, value))
+    }
+
+    /// Sets a constant field kept as a hash entry.
+    #[inline(always)]
+    pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) {
+        let table = &mut self.tables[t.at()];
+        if let Some(entry) = table.hash.get_mut(hint)
+            && entry.key == key
+        {
+            entry.value = value;
+            return;
+        }
+        self.put(t, key, value);
+    }
+
+    /// A table with room for `keys` hash entries, holding `items` at 1..n.
+    pub fn make_table(&mut self, layout: u32, more: usize, items: &[Value], keys: usize) -> Value {
+        let t = self.table_of(items);
+        let table = &mut self.tables[t.at()];
+        table.layout = layout;
+        table.more = self.x.spare.fields(more);
+        table.hash = self.x.spare.hash(keys);
+        let storage = more * 8 + size_of_val(&*table.hash);
+        self.allocated(storage as isize);
+        t
+    }
+
+    /// Fills the reserved table of a constructor that runs once.
+    pub fn init_table(
+        &mut self,
+        index: usize,
+        layout: u32,
+        more: usize,
+        items: &[Value],
+        keys: usize,
+    ) {
+        let table = &mut self.tables[index];
+        table.layout = layout;
+        table.more = vec![NIL; more].into();
+        table.hash = self.x.spare.hash(keys);
+        table.arr = items.to_vec();
+    }
+
+    /// Stores values on the stack in a new table after its first `count` items.
+    pub fn extend(&mut self, t: Value, count: usize, base: usize, n: usize) {
+        self.allocated((n * 8) as isize);
+        let table = &mut self.tables[t.at()];
+        let values = &self.stack[base..base + n];
+        let whole = values.iter().position(|v| *v == NIL).unwrap_or(n);
+        let whole = if table.arr.len() == count && !table.is_numbered() {
+            whole
+        } else {
+            0
+        };
+        table.arr.extend_from_slice(&values[..whole]);
+        for i in whole..n {
+            self.put_int(t, (count + i + 1) as i64, self.stack[base + i]);
+        }
+    }
+
+    /// Puts values in front of `n` others already on the stack.
+    pub fn gather(&mut self, first: &[Value], base: usize, n: usize) -> Args {
+        let to = self.top;
+        let count = first.len() + n;
+        let end = to.max(base) + count;
+        if end + MARGIN > self.stack.len() {
+            self.stretch(end);
+        }
+        self.stack.copy_within(base..base + n, to + first.len());
+        self.stack[to..to + first.len()].copy_from_slice(first);
+        Args { base: to, n: count }
+    }
+
+    /// Moves a function's results to where its caller looks for them.
+    #[inline]
+    pub fn place(&mut self, to: usize, base: usize, n: usize) -> usize {
+        if to != base {
+            self.stack.copy_within(base..base + n, to);
+        }
+        n
+    }
+
+    /// Whether `v.name` can be read at all.
+    #[inline(always)]
+    pub fn is_indexed(&self, v: Value) -> bool {
+        v.is_table() || v.is_str() || self.metamethod(v, Tm::Index) != NIL
+    }
+
+    /// The check before an index, where only a table will do.
+    #[inline(never)]
+    pub fn expect_table(&mut self, v: Value, site: &Site) -> R<()> {
+        if v.is_table() {
+            Ok(())
+        } else {
+            Err(self.fail_on(site, 0, "index", v))
+        }
+    }
+
+    /// Stores constants: a table, a key and a value at a time.
+    pub fn put_all(&mut self, stores: &[Value]) {
+        let (stores, _) = stores.as_chunks();
+        for &[t, key, value] in stores {
+            self.put(t, key, value);
+        }
+    }
+
+    #[cold]
+    pub fn not_callable(&mut self, f: Value, site: &Site) -> Thrown {
+        self.fail_on(site, 0, "call", f)
+    }
+
+    /// The error of a failed `assert(...)`.
+    #[cold]
+    pub fn assertion(&mut self, values: &[Value], site: &Site) -> Thrown {
+        let thrown = match values.get(1) {
+            None => self.error("assertion failed!"),
+            Some(&message) if message.is_str() || message.is_num() => {
+                let mut text = Vec::new();
+                self.append(&mut text, message);
+                self.error(text)
+            }
+            Some(&message) => self.raise(message),
+        };
+        self.at(thrown, site)
+    }
+
+    /// `table.concat(t, separator, first, last)`, up to the end when `last` is [`UNSET`].
+    pub fn concat_all(&mut self, t: Value, separator: Value, first: i64, last: i64) -> R<Value> {
+        let last = (last != UNSET).then_some(last);
+        let (scratch, len) = separator.short_bytes();
+        if separator.is_short() {
+            return self.table_concat(t, &scratch[..len], first, last);
+        }
+        let separator = self.text(separator);
+        self.table_concat(t, &separator, first, last)
+    }
+
+    /// `module(name)`: the module's table, made and named if there is none.
+    pub fn module(&mut self, name: Value, site: &Site) -> R<Value> {
+        if !name.is_str() {
+            return Err(self.arg_error(0, format!("string expected, got {}", name.type_name())));
+        }
+        let mut t = self.get(lib::LOADED, name);
+        if !t.is_table() {
+            // `a.b.c` is a field of a field of a global; tables on the way are made.
+            t = super::GLOBALS;
+            for part in self.text(name).split(|b| *b == b'.') {
+                let key = self.str(part);
+                let mut next = self.get(t, key);
+                if next == NIL {
+                    next = self.table_with(0, 1);
+                    self.put(t, key, next);
+                }
+                if !next.is_table() {
+                    let shown = String::from_utf8_lossy(&self.text(name)).into_owned();
+                    return Err(self.error(format!("name conflict for module '{shown}'")));
+                }
+                t = next;
+            }
+            self.put(lib::LOADED, name, t);
+        }
+        let key = self.str(b"_NAME");
+        if self.index(t, key, site)? == NIL {
+            let text = self.text(name);
+            let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
+            let package = self.str(&text[..package]);
+            self.set_field(t, "_M", t);
+            self.set_field(t, "_NAME", name);
+            self.set_field(t, "_PACKAGE", package);
+        }
+        Ok(t)
+    }
+
+    /// `setfenv(1, env)` of the function that asks.
+    pub fn set_globals(&mut self, me: Value, env: Value) -> R<()> {
+        if !env.is_table() {
+            return Err(self.arg_error(1, format!("table expected, got {}", env.type_name())));
+        }
+        self.funcs[me.at()].env = env.at() as u32;
+        Ok(())
+    }
+
+    /// The error of `load` for what is neither text nor a function.
+    #[cold]
+    pub fn not_source(&mut self, given: Value) -> Thrown {
+        self.arg_error(0, format!("function expected, got {}", given.type_name()))
+    }
+
+    /// What `dofile` and `loadfile` say of a name that is none of the program's files.
+    #[cold]
+    pub fn no_file(&mut self, given: Value, opening: bool) -> Value {
+        let name = self.text(given);
+        let opening = if opening {
+            [b"cannot open '", &name[..], b"': "].concat()
+        } else {
+            Vec::new()
+        };
+        self.str(&[&opening[..], b"module '", &name, b"' not found"].concat())
+    }
+
+    /// The error of a call that the program was compiled without.
+    #[cold]
+    pub fn reached(&mut self) -> Thrown {
+        self.error("this call was compiled as one the program never gets to")
+    }
+}
+
+/// The body of a function no call reaches.
+#[cold]
+pub fn uncalled(vm: &mut Vm, _: Value, _: Args) -> R<usize> {
+    Err(vm.error("a call the compiler did not foresee"))
+}
+
+/// How a program runs as a process. No result depends on the seed, or on when the collector runs: tests change both to
+/// show it.
+struct Settings {
+    seed: u64,
+    /// Everything dead is collected at every chance.
+    stress: bool,
+    /// How much fuel there is, for a program that counts it, and whether to tell what it spent.
+    fuel: i64,
+    tells: bool,
+}
+
+impl Settings {
+    fn from_environment() -> Settings {
+        let number = |name| std::env::var(name).ok();
+        Settings {
+            seed: number("LUAGEE_AOT_SEED")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0x5bd1_e995_9d1b_5fc7),
+            stress: std::env::var_os("LUAGEE_AOT_STRESS").is_some(),
+            fuel: number("LUAGEE_AOT_FUEL")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(fuel::ENDLESS),
+            tells: std::env::var_os("LUAGEE_BENCH_STATS").is_some(),
+        }
+    }
+}
+
+/// Runs a program as a process: its output goes to stdout, an error nobody caught to stderr.
+pub fn run(
+    program: &'static super::Program,
+    args: impl Iterator<Item = String>,
+) -> std::process::ExitCode {
+    let settings = Settings::from_environment();
+    let args: Vec<Vec<u8>> = args.map(String::into_bytes).collect();
+    let body = move || {
+        let failed = run_main(program, &args, &settings);
+        // The process ends here: giving its memory back piece by piece would only take time.
+        std::process::exit(i32::from(failed));
+    };
+    if cfg!(target_family = "wasm") {
+        body();
+    }
+    // Lua's calls nest deeper than a main thread's stack may be. Pages it never reaches cost nothing.
+    let stack = crate::host::stack_size(&luagee::Limits::DEFAULT);
+    let thread = std::thread::Builder::new().stack_size(stack).spawn(body);
+    match thread.map(std::thread::JoinHandle::join) {
+        Ok(Ok(())) => std::process::ExitCode::SUCCESS,
+        _ => std::process::ExitCode::FAILURE,
+    }
+}
+
+/// Runs a program's main chunk; whether it ended with an error.
+fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Settings) -> bool {
+    let mut vm = Vm::new(program, settings.seed);
+    vm.x.is_process = true;
+    vm.set_stress(settings.stress);
+    vm.fuel.fill(settings.fuel);
+    let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
+    let a = vm.args(&values);
+    vm.top = a.base + a.n;
+    let main = Value::func(program.main_index);
+    vm.entered(main);
+    let outcome = (program.main)(&mut vm, main, a).and_then(|_| vm.burn(0));
+    let spent = settings.fuel - vm.fuel.left().max(0);
+    let failed = outcome.is_err();
+    if let Err(thrown) = outcome {
+        let message = match vm.caught(thrown) {
+            Ok(error) => vm.uncaught(error),
+            Err(_) => "out of fuel".to_owned(),
+        };
+        vm.flush();
+        eprintln!("{message}");
+    }
+    vm.flush();
+    if program.counts && settings.tells {
+        eprintln!("fuel={spent}");
+    }
+    failed
+}

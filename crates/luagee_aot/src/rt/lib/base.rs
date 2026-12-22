@@ -1,0 +1,694 @@
+//! The base library. What loads code is the compiler's: those functions exist here only to say so.
+
+use super::super::call::{Args, Entry};
+use super::super::error::{Kind, R, Thrown};
+use super::super::fuel::{BYTES, VALUES};
+use super::super::table::PROXY;
+use super::super::value::{FALSE, NIL, TRUE, Value};
+use super::super::{GLOBALS, NATIVE, Tm, UserData, Vm, num};
+use super::LOADED;
+
+/// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
+pub const MAX_RESULTS: usize = 8000;
+
+pub const FUNCTIONS: &[(&str, Entry)] = &[
+    ("assert", assert),
+    ("collectgarbage", collectgarbage),
+    ("dofile", dynamic),
+    ("error", error),
+    ("gcinfo", gcinfo),
+    ("getfenv", getfenv),
+    ("getmetatable", getmetatable),
+    ("load", load),
+    ("loadfile", dynamic),
+    ("loadstring", load),
+    ("newproxy", newproxy),
+    ("print", print),
+    ("rawequal", rawequal),
+    ("rawget", rawget),
+    ("rawset", rawset),
+    ("select", select),
+    ("setfenv", setfenv),
+    ("setmetatable", setmetatable),
+    ("tonumber", tonumber),
+    ("type", type_),
+    ("unpack", unpack),
+    ("pcall", pcall),
+    ("tostring", tostring),
+    ("xpcall", xpcall),
+    ("next", next),
+    ("pairs", pairs),
+    ("ipairs", ipairs),
+    ("module", dynamic),
+    ("require", require),
+];
+
+pub const PACKAGE: &[(&str, Entry)] = &[("seeall", seeall)];
+
+pub const HIDDEN: &[(&str, Entry)] = &[
+    ("ipairs_aux", ipairs_step),
+    ("gmatch_aux", super::string::gmatch_step),
+    ("codes_aux", super::utf8::codes_step),
+    ("wrap", super::coroutine::wrap_step),
+];
+
+/// `load` of anything but text or a function; the compiler turns the others into calls, or refuses them.
+fn load(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
+    let source = vm.arg(a, 0);
+    if source.is_str() || source.is_func() {
+        dynamic(vm, this, a)
+    } else {
+        Err(vm.type_error(a, 0, "function"))
+    }
+}
+
+/// As above, for what takes a name.
+fn dynamic(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    if !vm.arg(a, 0).is_func() {
+        vm.check_str(a, 0)?;
+    }
+    Err(vm.error("source text is compiled ahead of time: this call cannot load any"))
+}
+
+/// `require` of a module already loaded or preloaded; the compiler turns every other one into a call.
+fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let name = vm.check_str(a, 0)?;
+    let loaded = vm.get(LOADED, name);
+    if loaded.truthy() {
+        return vm.ret(a, &[loaded]);
+    }
+    let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
+    if !preload.is_table() {
+        return Err(vm.error("'package.preload' must be a table"));
+    }
+    let mut loader = vm.get(preload, name);
+    if loader == NIL {
+        let text = vm.text(name);
+        let own =
+            vm.x.program
+                .modules
+                .iter()
+                .find(|(module, _)| *module == text);
+        loader = own.map_or(NIL, |(_, f)| Value::func(*f));
+    }
+    if loader == NIL {
+        let module = vm.library_module(name);
+        if module != NIL {
+            vm.put(LOADED, name, module);
+            return vm.ret(a, &[module]);
+        }
+        let mut text = b"module '".to_vec();
+        vm.append(&mut text, name);
+        text.extend_from_slice(b"' not found:\n\tno field package.preload['");
+        vm.append(&mut text, name);
+        let path = String::from_utf8_lossy(&vm.text(name)).replace('.', "/");
+        let missing = match path.parse::<luagee::ModuleName>() {
+            Ok(_) => format!("']\n\tno module '{path}'"),
+            Err(why) => format!("']\n\tbad module name '{path}': {why}"),
+        };
+        text.extend_from_slice(missing.as_bytes());
+        return Err(vm.error(text));
+    }
+    let result = vm.invoke(loader, &[name])?;
+    vm.loaded(name, result).and_then(|v| vm.ret(a, &[v]))
+}
+
+impl Vm {
+    /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
+    fn library_module(&mut self, name: Value) -> Value {
+        let text = self.text(name);
+        if text == b"string.buffer" {
+            return super::BUFFER;
+        }
+        let extension = std::str::from_utf8(&text)
+            .ok()
+            .and_then(|text| text.strip_prefix("table."));
+        let Some((extension, f)) =
+            extension.and_then(|e| Some((e, super::function("table.*", e)?)))
+        else {
+            return NIL;
+        };
+        let table = super::library("table").unwrap_or(NIL);
+        self.set_field(table, extension, f);
+        f
+    }
+
+    /// Ends a `require`: what the module gave, or left in `package.loaded`, or true.
+    pub fn loaded(&mut self, name: Value, result: Value) -> R<Value> {
+        if result != NIL {
+            self.put(LOADED, name, result);
+        }
+        let mut value = self.get(LOADED, name);
+        if value == NIL {
+            value = TRUE;
+            self.put(LOADED, name, value);
+        }
+        Ok(value)
+    }
+}
+
+fn assert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    if vm.check_any(a, 0)?.truthy() {
+        return Ok(a.n);
+    }
+    let message = vm.arg(a, 1);
+    if a.n < 2 {
+        return Err(vm.error("assertion failed!"));
+    }
+    if message.is_num() {
+        let text = vm.num_str(message.f());
+        let text = vm.text(text);
+        return Err(vm.error(text));
+    }
+    if message.is_str() {
+        let text = vm.text(message);
+        return Err(vm.error(text));
+    }
+    Err(vm.raise(message))
+}
+
+fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let model = vm.arg(a, 0);
+    let meta = match model {
+        NIL | FALSE => 0,
+        TRUE => {
+            let meta = vm.table_with(0, 0);
+            vm.tm(meta).flags |= PROXY;
+            meta.at() as u32
+        }
+        _ => match vm.meta(model) {
+            meta if meta != 0 && vm.tables[meta as usize].flags & PROXY != 0 => meta,
+            _ => return Err(vm.arg_error(0, "boolean or proxy expected")),
+        },
+    };
+    let user = vm.new_user(meta, UserData::None);
+    vm.ret(a, &[user])
+}
+
+fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let option = vm.opt_text(a, 0)?;
+    let result = match option.as_slice() {
+        b"" | b"collect" => {
+            vm.collect_now()?;
+            Value::int(0)
+        }
+        b"step" => {
+            vm.collect_now()?;
+            TRUE
+        }
+        b"count" => Value::num(num::div(vm.memory() as f64, 1024.0)),
+        b"stop" | b"restart" => Value::int(0),
+        b"setpause" | b"setstepmul" => Value::int(200),
+        _ => {
+            let shown = String::from_utf8_lossy(&option).into_owned();
+            return Err(vm.arg_error(0, format!("invalid option '{shown}'")));
+        }
+    };
+    vm.ret(a, &[result])
+}
+
+impl Vm {
+    /// A collection the program asks for: no allocation paid for it.
+    fn collect_now(&mut self) -> R<()> {
+        self.pay(self.collection_work())?;
+        self.collect(&[])
+    }
+}
+
+fn gcinfo(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let kilobytes = vm.memory() / 1024;
+    vm.ret(a, &[Value::int(kilobytes as i64)])
+}
+
+fn error(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let level = vm.opt_int(a, 1, 1)?;
+    let value = vm.arg(a, 0);
+    Err(vm.error_value(value, level))
+}
+
+impl Vm {
+    /// `error(value, level)`: a string gets the position of the caller `level` calls up.
+    #[cold]
+    pub fn error_value(&mut self, value: Value, level: i64) -> Thrown {
+        let thrown = self.raise(value);
+        if level <= 0 || !(value.is_str() || value.is_num()) {
+            return thrown;
+        }
+        // A pending error whose message is already the value.
+        _ = self.error("");
+        self.x.err = value;
+        self.thrown(Kind::Pending(level as u64))
+    }
+}
+
+fn getfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let f = vm.arg(a, 0);
+    let env = match f.is_func() && vm.funcs[f.at()].proto < NATIVE {
+        true => Value::table(vm.funcs[f.at()].env),
+        false => GLOBALS,
+    };
+    vm.ret(a, &[env])
+}
+
+/// `setfenv` of a function value; levels are the compiler's.
+fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let env = vm.check_table(a, 1)?;
+    let f = vm.arg(a, 0);
+    if !f.is_func() {
+        vm.check_num(a, 0)?;
+        return Err(vm.arg_error(0, "invalid level"));
+    }
+    if vm.funcs[f.at()].proto >= NATIVE {
+        return Err(vm.error("'setfenv' cannot change environment of given object"));
+    }
+    vm.funcs[f.at()].env = env.at() as u32;
+    vm.ret(a, &[f])
+}
+
+fn getmetatable(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let value = vm.check_any(a, 0)?;
+    let meta = vm.getmetatable(value);
+    vm.ret(a, &[meta])
+}
+
+fn setmetatable(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let meta = vm.arg(a, 1);
+    if !(meta.is_table() || (meta == NIL && a.n >= 2)) {
+        return Err(vm.arg_error(1, "nil or table expected"));
+    }
+    vm.setmetatable(t, meta)?;
+    vm.ret(a, &[t])
+}
+
+impl Vm {
+    pub fn getmetatable(&self, value: Value) -> Value {
+        match self.meta(value) {
+            0 => NIL,
+            meta => match self.metamethod_of(meta, Tm::Metatable) {
+                NIL => Value::table(meta),
+                shown => shown,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn setmetatable(&mut self, t: Value, meta: Value) -> R<()> {
+        let current = self.t(t).meta;
+        if current != 0 && self.metamethod_of(current, Tm::Metatable) != NIL {
+            return Err(self.error("cannot change a protected metatable"));
+        }
+        self.set_meta(t, meta);
+        Ok(())
+    }
+
+    /// The key and value after `key`; None at the end.
+    pub fn next(&mut self, t: Value, key: Value) -> R<Option<(Value, Value)>> {
+        let key = if key.is_long() {
+            self.find_canonical(key).unwrap_or(key)
+        } else {
+            key
+        };
+        let Some(position) = self.t(t).position(key, self.seed) else {
+            return Err(self.error("invalid key to 'next'"));
+        };
+        let next = self.t(t).at(position);
+        let after = next.map_or(self.t(t).slots(), |(_, _, after)| after - 1);
+        self.spend(after.saturating_sub(position));
+        Ok(next.map(|(k, v, _)| (k, v)))
+    }
+
+    /// `tostring`.
+    #[inline]
+    pub fn tostring(&mut self, v: Value) -> R<Value> {
+        if v.is_str() {
+            return Ok(v);
+        }
+        if v.is_num() {
+            return Ok(self.num_str(v.f()));
+        }
+        self.tostring_slow(v)
+    }
+
+    #[inline(never)]
+    fn tostring_slow(&mut self, v: Value) -> R<Value> {
+        let handler = self.metamethod(v, Tm::ToString);
+        if handler != NIL {
+            return self.invoke(handler, &[v]);
+        }
+        Ok(self.tostring_raw(v))
+    }
+
+    /// `tostring` without metamethods.
+    pub fn tostring_raw(&mut self, v: Value) -> Value {
+        match v {
+            _ if v.is_str() => v,
+            _ if v.is_num() => self.num_str(v.f()),
+            NIL => Value::short(b"nil"),
+            FALSE => Value::short(b"false"),
+            TRUE => Value::short(b"true"),
+            _ => {
+                let builtin = v.is_func() && self.funcs[v.at()].proto >= NATIVE;
+                let builtin = if builtin { "builtin: " } else { "" };
+                let text = format!("{}: {builtin}{}", v.type_name(), identity(v));
+                self.str(text.as_bytes())
+            }
+        }
+    }
+}
+
+/// What tells an object from every other, for `tostring` and `%p`.
+pub fn identity(v: Value) -> String {
+    let tag = match v {
+        _ if v.is_str() => 1,
+        _ if v.is_table() => 2,
+        _ if v.is_func() => 3,
+        _ if v.is_user() => 4,
+        _ if v.is_thread() => 5,
+        _ => return "NULL".to_owned(),
+    };
+    format!("0x{tag}{:012x}", v.0 & 0xffff_ffff_ffff)
+}
+
+fn ipairs_step(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let i = vm.check_int(a, 1)?.wrapping_add(1);
+    match vm.t(t).get_int(i, vm.seed) {
+        NIL => vm.ret(a, &[NIL]),
+        value => vm.ret(a, &[Value::int(i), value]),
+    }
+}
+
+fn ipairs(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    vm.check_any(a, 0)?;
+    let t = vm.check_table(a, 0)?;
+    let step = super::function("", "ipairs_aux").unwrap_or(NIL);
+    vm.ret(a, &[step, t, Value::int(0)])
+}
+
+fn next(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let key = vm.arg(a, 1);
+    match vm.next(t, key)? {
+        Some((key, value)) => vm.ret(a, &[key, value]),
+        None => vm.ret(a, &[NIL]),
+    }
+}
+
+fn pairs(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    vm.check_any(a, 0)?;
+    let t = vm.check_table(a, 0)?;
+    let next = super::function("_G", "next").unwrap_or(NIL);
+    vm.ret(a, &[next, t, NIL])
+}
+
+fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    vm.burn(0)?;
+    let mut line = Vec::new();
+    for i in 0..a.n {
+        if i > 0 {
+            line.push(b'\t');
+        }
+        let shown = vm.tostring(vm.arg(a, i))?;
+        if !vm.append(&mut line, shown) {
+            return Err(vm.error("'tostring' must return a string to 'print'"));
+        }
+    }
+    line.push(b'\n');
+    vm.write(&line);
+    Ok(0)
+}
+
+/// How a shell shows the end of a program that a signal ended because nobody reads what it writes.
+const UNREAD: i32 = 141;
+
+impl Vm {
+    /// Writes to the program's output: where the host takes it, or the standard output of a process of its own.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.spend(bytes.len() / BYTES);
+        if let Some(sink) = &mut self.x.sink {
+            sink(bytes);
+        } else if self.x.is_process {
+            self.x.out.extend_from_slice(bytes);
+            if self.x.out.len() >= 1 << 16 {
+                self.flush();
+            }
+        }
+    }
+
+    pub fn flush(&mut self) {
+        use std::io::{ErrorKind, Write};
+        let text = std::mem::take(&mut self.x.out);
+        let written = std::io::stdout().write_all(&text);
+        if written.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
+            std::process::exit(UNREAD);
+        }
+    }
+}
+
+fn rawequal(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let (x, y) = (vm.check_any(a, 0)?, vm.check_any(a, 1)?);
+    let equal = vm.raw_eq(x, y);
+    vm.ret(a, &[Value::bool(equal)])
+}
+
+fn rawget(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let key = vm.check_any(a, 1)?;
+    let value = vm.get(t, key);
+    vm.ret(a, &[value])
+}
+
+fn rawset(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let (key, value) = (vm.check_any(a, 1)?, vm.check_any(a, 2)?);
+    vm.set(t, key, value)?;
+    vm.ret(a, &[t])
+}
+
+fn select(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let rest = a.n.saturating_sub(1) as i64;
+    let which = vm.arg(a, 0);
+    if which.is_str() && vm.bytes(which, &mut [0; 8]).first() == Some(&b'#') {
+        return vm.ret(a, &[Value::int(rest)]);
+    }
+    let n = vm.check_int32(a, 0)?;
+    let first = if n < 0 { rest + n } else { n - 1 };
+    if n == 0 || first < 0 {
+        return Err(vm.arg_error(0, "index out of range"));
+    }
+    let kept = (rest - first.min(rest)) as usize;
+    let from = a.base + a.n - kept;
+    vm.spend(kept / VALUES);
+    vm.stack.copy_within(from..from + kept, a.base);
+    Ok(kept)
+}
+
+impl Vm {
+    /// `select(n, ...)`: the part of the varargs it gives.
+    pub fn select(&mut self, va: Args, n: i64) -> R<Args> {
+        let first = if n < 0 { va.n as i64 + n } else { n - 1 };
+        if n == 0 || first < 0 {
+            return Err(self.arg_error(0, "index out of range"));
+        }
+        let skipped = va.n.min(first as usize);
+        Ok(Args {
+            base: va.base + skipped,
+            n: va.n - skipped,
+        })
+    }
+}
+
+fn tonumber(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let value = vm.check_any(a, 0)?;
+    let base = vm.opt_int(a, 1, 10)?;
+    if base == 10 {
+        let n = vm.coerce(value).map_or(NIL, Value::num);
+        return vm.ret(a, &[n]);
+    }
+    let s = vm.check_str(a, 0)?;
+    if !(2..=36).contains(&base) {
+        return Err(vm.arg_error(1, "base out of range"));
+    }
+    let n = luagee::aot::parse_in_base(vm.bytes(s, &mut [0; 8]), base as u32);
+    vm.ret(a, &[n.map_or(NIL, Value::num)])
+}
+
+/// The name of a value's type, as a string value.
+pub fn type_name(v: Value) -> Value {
+    match v {
+        _ if v.is_num() => Value::heap_str(9, false),
+        _ if v.is_str() => Value::heap_str(7, false),
+        _ if v.is_table() => Value::short(b"table"),
+        _ if v.is_func() => Value::heap_str(8, false),
+        _ if v == NIL => Value::short(b"nil"),
+        _ if v.is_bool() => Value::heap_str(10, false),
+        _ if v.is_user() => Value::heap_str(11, false),
+        _ => Value::heap_str(12, false),
+    }
+}
+
+fn type_(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let value = vm.check_any(a, 0)?;
+    vm.ret(a, &[type_name(value)])
+}
+
+fn unpack(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let first = vm.opt_int(a, 1, 1)?;
+    let last = match vm.arg(a, 2) {
+        NIL => vm.t(t).border(),
+        _ => vm.check_int(a, 2)?,
+    };
+    vm.unpack(t, first, last, a.base)
+}
+
+impl Vm {
+    /// The first values of `unpack(t)`, with nils behind the last.
+    #[inline]
+    pub fn unpacked<const N: usize>(&mut self, t: Value) -> R<[Value; N]> {
+        let count = self.t(t).border() as usize;
+        if count >= MAX_RESULTS {
+            return Err(self.error("too many results to unpack"));
+        }
+        self.spend(count / VALUES);
+        let items = &self.tables[t.at()].arr;
+        Ok(std::array::from_fn(|i| match items.get(i) {
+            Some(value) if i < count => *value,
+            _ => NIL,
+        }))
+    }
+
+    /// Puts `t[first..=last]` at `stack[base..]`.
+    pub fn unpack(&mut self, t: Value, first: i64, last: i64, base: usize) -> R<usize> {
+        if first > last {
+            return Ok(0);
+        }
+        let count = last.wrapping_sub(first).wrapping_add(1) as u64;
+        if count == 0 || count >= MAX_RESULTS as u64 {
+            return Err(self.error("too many results to unpack"));
+        }
+        let count = count as usize;
+        self.spend(count / VALUES);
+        self.reserve(count + base.saturating_sub(self.top));
+        let table = &self.tables[t.at()];
+        let from = num::place(first);
+        if let Some(values) = table.arr.get(from..from.wrapping_add(count)) {
+            self.stack[base..base + count].copy_from_slice(values);
+            return Ok(count);
+        }
+        for (i, slot) in self.stack[base..base + count].iter_mut().enumerate() {
+            *slot = table.get_int(first + i as i64, self.seed);
+        }
+        Ok(count)
+    }
+}
+
+fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let f = vm.check_any(a, 0)?;
+    let inner = Args {
+        base: a.base + 1,
+        n: a.n - 1,
+    };
+    vm.top = inner.base;
+    let calls = vm.trace_depth();
+    let outcome = vm.nested(f, inner);
+    let given = vm.protected(a, outcome);
+    vm.trace_cut(calls);
+    given
+}
+
+impl Vm {
+    /// The results of a protected call whose own are at `a.base + 1..`.
+    pub(in super::super) fn protected(&mut self, a: Args, outcome: R<usize>) -> R<usize> {
+        match outcome {
+            Ok(n) => {
+                self.stack[a.base] = TRUE;
+                Ok(n + 1)
+            }
+            Err(thrown) => {
+                let error = self.caught(thrown)?;
+                self.ret(a, &[FALSE, error])
+            }
+        }
+    }
+
+    /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
+    pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
+        let error = self.caught(thrown)?;
+        if self.x.deep {
+            return Ok(self.str(b"error in error handling"));
+        }
+        match self.nested_quick(handler, &[error]) {
+            Err(thrown) if self.is_spent() => Err(thrown),
+            Err(thrown) => {
+                _ = self.caught(thrown)?;
+                Ok(self.str(b"error in error handling"))
+            }
+            given => given,
+        }
+    }
+
+    /// The same with the result on the stack.
+    pub fn handle_error(&mut self, handler: Value, thrown: Thrown) -> R<usize> {
+        let base = self.top;
+        let given = self.handled(handler, thrown)?;
+        self.ret(Args { base, n: 1 }, &[given])
+    }
+}
+
+fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let f = vm.arg(a, 0);
+    let handler = vm.arg(a, 1);
+    if !handler.is_func() {
+        return Err(vm.type_error(a, 1, "function"));
+    }
+    let inner = Args {
+        base: a.base + 2,
+        n: a.n - 2,
+    };
+    vm.top = inner.base;
+    let calls = vm.trace_depth();
+    let outcome = vm.nested(f, inner);
+    let n = match outcome {
+        Ok(n) => {
+            vm.stack[a.base] = TRUE;
+            n
+        }
+        Err(thrown) => {
+            vm.top = inner.base;
+            let n = vm.handle_error(handler, thrown)?;
+            vm.trace_cut(calls);
+            vm.stack[a.base] = FALSE;
+            n
+        }
+    };
+    vm.stack.copy_within(inner.base..inner.base + n, a.base + 1);
+    Ok(n + 1)
+}
+
+/// `tostring` as a function: everything `__tostring` returns.
+fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let value = vm.check_any(a, 0)?;
+    match vm.metamethod(value, Tm::ToString) {
+        NIL => {
+            let text = vm.tostring_raw(value);
+            vm.ret(a, &[text])
+        }
+        handler => vm
+            .nested(handler, Args { n: 1, ..a })
+            .map_err(|e| vm.nowhere(e)),
+    }
+}
+
+/// `package.seeall(module)`: the globals show through the module's table.
+fn seeall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let module = vm.check_table(a, 0)?;
+    let mut meta = Value::table(vm.t(module).meta);
+    if meta.at() == 0 {
+        meta = vm.table_with(0, 1);
+        vm.set_meta(module, meta);
+    }
+    vm.put(meta, Tm::Index.name(), GLOBALS);
+    Ok(0)
+}

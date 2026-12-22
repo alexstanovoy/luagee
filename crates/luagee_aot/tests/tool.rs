@@ -1,0 +1,188 @@
+//! The tool itself: what it says, what it writes, and what it never writes over.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A new folder with some files in it.
+fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("tool")
+        .join(name);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).expect("the files of the last run go");
+    }
+    std::fs::create_dir_all(folder.join("src")).expect("a folder");
+    for (file, text) in files {
+        std::fs::write(folder.join(file), text).expect("a file");
+    }
+    folder
+}
+
+/// The exit code of a command run in a folder, and what it says on standard output and standard error.
+fn run(folder: &Path, command: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let ended = Command::new(command)
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .expect("the command runs");
+    let text = |bytes| String::from_utf8(bytes).expect("text");
+    (ended.status.code(), text(ended.stdout), text(ended.stderr))
+}
+
+fn tool(folder: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let tool = std::env::var_os("CARGO_BIN_EXE_luagee-aot").expect("cargo says where it is");
+    run(folder, Path::new(&tool), args)
+}
+
+#[track_caller]
+fn fails(folder: &Path, args: &[&str], message: &str) {
+    let expected = (Some(1), String::new(), format!("{message}\n"));
+    assert_eq!(tool(folder, args), expected, "{args:?}");
+}
+
+#[test]
+fn a_program_is_built_beside_its_source_and_over_the_last_one() {
+    let folder = folder("built", &[]);
+    for word in ["first", "second"] {
+        let text = format!("print('{word}', ...) error('and its end')");
+        std::fs::write(folder.join("main.lua"), text).expect("the source");
+        let quiet = (Some(0), String::new(), String::new());
+        assert_eq!(tool(&folder, &["-O", "1", "main.lua"]), quiet);
+        let (code, printed, said) = run(&folder, &folder.join("main"), &["a", "b c"]);
+        assert_eq!((code, printed), (Some(1), format!("{word}\ta\tb c\n")));
+        assert_eq!(said, "main.lua:1: and its end\n");
+    }
+}
+
+#[test]
+fn a_program_ends_when_nobody_reads_its_output_any_more() {
+    let folder = folder("endless", &[("main.lua", "while true do print('y') end")]);
+    let quiet = (Some(0), String::new(), String::new());
+    assert_eq!(tool(&folder, &["-O", "1", "--fuel", "main.lua"]), quiet);
+    let mut program = Command::new(folder.join("main"))
+        // It would end with this, but in another way.
+        .env("LUAGEE_AOT_FUEL", "100000000")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the program runs");
+    let mut line = [0; 2];
+    let mut output = program.stdout.take().expect("its output");
+    output.read_exact(&mut line).expect("a line");
+    drop(output);
+    assert_eq!(
+        (&line, program.wait().expect("it ends").code()),
+        (b"y\n", Some(141))
+    );
+}
+
+#[test]
+fn a_file_that_is_no_executable_is_never_replaced() {
+    let files = [
+        ("script", "print('a source without an extension')"),
+        ("main.lua", "return require('module')"),
+        ("module.lua", "return 1"),
+        ("notes.txt", "not to be lost"),
+    ];
+    let folder = folder("kept", &files);
+    let named = |file| ["-o", file, "main.lua"];
+    fails(
+        &folder,
+        &["script"],
+        "script is there already, and is no executable: name another file with -o",
+    );
+    for (file, _) in files {
+        let message =
+            format!("{file} is there already, and is no executable: name another file with -o");
+        fails(&folder, &named(file), &message);
+    }
+    fails(
+        &folder,
+        &named("src"),
+        "src is there already, and is no executable: name another file with -o",
+    );
+    for (file, text) in files {
+        assert_eq!(
+            std::fs::read_to_string(folder.join(file)).expect("it is there"),
+            text
+        );
+    }
+}
+
+#[test]
+fn a_project_is_only_written_into_a_folder_of_its_own() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"another\"\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("main.lua", "print('built')"),
+    ];
+    let folder = folder("projects", &files);
+    for own in [".", "src"] {
+        let args = ["--project", own, "-o", "main", "main.lua"];
+        let message = format!("cannot write the project: {own} has other files in it");
+        fails(&folder, &args, &message);
+    }
+    for (file, text) in files {
+        assert_eq!(
+            std::fs::read_to_string(folder.join(file)).expect("it is there"),
+            text
+        );
+    }
+    for _ in 0..2 {
+        let made = tool(
+            &folder,
+            &["-O", "1", "--project", "new", "-o", "main", "main.lua"],
+        );
+        assert_eq!(made, (Some(0), String::new(), String::new()));
+    }
+    assert_eq!(run(&folder, &folder.join("main"), &[]).1, "built\n");
+}
+
+#[test]
+fn help_is_what_was_asked_for_and_wrong_options_are_not() {
+    let folder = folder("options", &[("main.lua", "")]);
+    for asks in ["--help", "-h"] {
+        let (code, printed, said) = tool(&folder, &[asks]);
+        assert_eq!((code, said), (Some(0), String::new()));
+        assert!(
+            printed.starts_with("usage: luagee-aot [options] FILE.lua...\n"),
+            "{printed}"
+        );
+        for wrong in [
+            &[][..],
+            &["--wrong", "main.lua"],
+            &["-O", "4", "main.lua"],
+            &["main.lua", "-o"],
+        ] {
+            assert_eq!(
+                tool(&folder, wrong),
+                (Some(2), String::new(), printed.clone()),
+                "{wrong:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_is_wrong_with_the_source_is_told_in_one_line() {
+    let files = [
+        ("open.lua", "print('a'\nprint('b')"),
+        ("asked.lua", "\nreturn loadstring(...)()"),
+    ];
+    let folder = folder("wrong", &files);
+    fails(
+        &folder,
+        &["open.lua"],
+        "error: open.lua:2: ')' expected (to close '(' at line 1) near 'print'",
+    );
+    fails(
+        &folder,
+        &["asked.lua"],
+        "error: asked.lua:2: source text that is not a constant: `...`",
+    );
+    fails(
+        &folder,
+        &["no.lua"],
+        "cannot read no.lua: No such file or directory (os error 2)",
+    );
+}

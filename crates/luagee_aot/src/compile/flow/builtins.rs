@@ -1,0 +1,1554 @@
+//! What the library's functions take and give: the tables they change, the functions they call.
+
+use super::super::hir::{Expr, FuncId, Kind, Name};
+use super::super::ty::{
+    self, BUILTIN, FALSE, FUNC, FUNCTION, HOST, LISTED, NIL, NUM, Num, Obj, STR, TABLE, TRUE, Ty,
+};
+use std::sync::LazyLock;
+
+use super::super::Source;
+use super::host;
+use super::{Class, Failure, Flow, GLOBALS, Given, Many};
+use crate::rt::{Value, lib};
+
+/// A library function as an object of the analysis.
+pub fn builtin(library: &str, name: &str) -> Obj {
+    BUILTIN + lib::function(library, name).map_or(0, |f| f.at()) as Obj
+}
+
+const SIZE: f64 = 4_294_967_295.0;
+
+/// Global functions to which neither the length of a table nor the order of its keys shows.
+const BLIND: [&str; 8] = [
+    "assert",
+    "getmetatable",
+    "ipairs",
+    "rawequal",
+    "rawget",
+    "rawset",
+    "setmetatable",
+    "type",
+];
+
+impl Flow<'_> {
+    /// Makes the classes of the library's tables, whose numbers are those tables' indexes.
+    pub(super) fn open_library(&mut self) {
+        for _ in 0..lib::TABLES {
+            let c = self.new_class(None);
+            self.classes[c].once = true;
+            self.classes[c].fixed = true;
+        }
+        self.seed_library();
+    }
+
+    pub(super) fn seed_library(&mut self) {
+        let mut index = 1;
+        for (i, (_, functions)) in lib::LIBRARIES.iter().enumerate() {
+            for (name, _) in *functions {
+                if i < lib::GLOBAL_LIBRARIES {
+                    self.seed(i + 1, name, &Ty::obj(BUILTIN + index));
+                }
+                index += 1;
+            }
+        }
+        for (i, (library, _)) in lib::LIBRARIES[..lib::GLOBAL_LIBRARIES].iter().enumerate() {
+            self.seed(GLOBALS, library, &Ty::obj(i as Obj + 1));
+            self.seed(lib::LOADED.at(), library, &Ty::obj(i as Obj + 1));
+        }
+        self.seed(
+            GLOBALS,
+            "_VERSION",
+            &Ty::string(&Name::from(&b"Lua 5.1"[..])),
+        );
+        let math = lib::library("math").map_or(0, Value::at);
+        self.seed(math, "pi", &Ty::num(Num::of(std::f64::consts::PI)));
+        self.seed(math, "huge", &Ty::num(Num::of(f64::INFINITY)));
+        let utf8 = lib::library("utf8").map_or(0, Value::at);
+        self.seed(utf8, "charpattern", &Ty::STR);
+        let package = lib::library("package").map_or(0, Value::at);
+        self.seed(package, "loaded", &Ty::obj(lib::LOADED.at() as Obj));
+        self.seed(package, "preload", &Ty::obj(lib::PRELOAD.at() as Obj));
+        self.seed(package, "loaders", &Ty::obj(lib::LOADERS.at() as Obj));
+        for (i, (name, _)) in super::lib::buffer::FUNCTIONS.iter().enumerate() {
+            let table = if i < 3 { lib::BUFFER } else { lib::BUFFER_META };
+            let f = Ty::obj(builtin("string.buffer", name));
+            self.seed(table.at(), name.trim_end(), &f);
+            if *name == "tostring" {
+                self.seed(table.at(), "__tostring", &f);
+            }
+        }
+        self.seed(
+            lib::BUFFER_META.at(),
+            "__index",
+            &Ty::obj(lib::BUFFER_META.at() as Obj),
+        );
+        let string = lib::library("string").map_or(0, Value::at);
+        self.seed(lib::STRING_META.at(), "__index", &Ty::obj(string as Obj));
+        self.seed_host();
+    }
+
+    /// A field a table has from the start.
+    pub(super) fn seed(&mut self, c: usize, name: &str, ty: &Ty) {
+        let name = Name::from(name.as_bytes());
+        let loc = self.field(c, &name);
+        self.join(loc, ty);
+        self.join(self.classes[c].all, ty);
+        self.classes[c].born.insert(name.clone());
+        let known = self.classes[c].given.get(&name).map(|given| given.stored);
+        let stored = known.unwrap_or_else(|| self.new_loc());
+        self.classes[c].given.insert(
+            name,
+            Given {
+                first: ty.clone(),
+                stored,
+            },
+        );
+    }
+
+    fn fresh(&mut self, site: usize) -> usize {
+        let c = self.class_at(site);
+        self.classes[c].foreign = true;
+        self.class(c)
+    }
+
+    /// Calls whose meaning is in their place: the loaders, and what asks for the calling function.
+    pub(super) fn special_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
+        if f.functions().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
+            self.unreached.insert(e.id);
+            return Many::one(Ty::BOTTOM);
+        }
+        // A loader that may be nil is still that loader, or an error.
+        let only = f
+            .functions()
+            .first()
+            .copied()
+            .filter(|_| f.objects().len() == 1);
+        match only.and_then(|f| self.host_function(f)) {
+            Some(host::Given::Require) => return self.require(e, args, &given),
+            Some(host::Given::DoFile) => return self.load_file(e, "dofile", args, &given),
+            _ => {}
+        }
+        let Some(function) = only.filter(|f| (BUILTIN..HOST).contains(f)) else {
+            // `require` by value shows its names as well as any call does.
+            let loader = f
+                .functions()
+                .iter()
+                .any(|f| is_loader(*f) && *f != builtin("_G", "require"));
+            if loader || (!given.get(0).has(FUNC) && f.functions().iter().any(|f| is_level(*f))) {
+                let what = if loader {
+                    "a loader"
+                } else {
+                    "getfenv or setfenv of a level"
+                };
+                let message = format!("{what} called through a value that may be another function");
+                // What the program itself calls a loader is one.
+                let spelled = self
+                    .spelled(e)
+                    .is_some_and(|name| LOADERS.iter().any(|loader| loader.as_bytes() == name));
+                let certain = spelled && given.get(0).strings().is_none();
+                self.report(e.id, &message, certain);
+            }
+            return self.call(f, &given, e.id, false);
+        };
+        let Some((library, name)) = lib::describe(Value::func(function - BUILTIN)) else {
+            return Many::none();
+        };
+        match (library, name) {
+            ("_G", "require") => self.require(e, args, &given),
+            ("_G", "load" | "loadstring") => self.load(e, args, &given),
+            ("_G", "dofile" | "loadfile") => self.load_file(e, name, args, &given),
+            ("_G", "module") => self.module(e, &given),
+            ("_G", "setfenv") if !given.get(0).has(FUNC) => {
+                let env = given.get(1).keep(TABLE);
+                let mut found = Ty::BOTTOM;
+                for f in self.at_level(e, &given, "setfenv") {
+                    self.join(self.infos[f].env, &env);
+                    self.infos[f].names_itself = true;
+                    found.join(&Ty::obj(FUNCTION + f as Obj));
+                }
+                Many::one(found)
+            }
+            ("_G", "getfenv") if !given.get(0).has(FUNC) => {
+                if given.get(0).num.constant() == Some(0.0) {
+                    return Many::one(Ty::obj(GLOBALS as Obj));
+                }
+                let mut env = Ty::BOTTOM;
+                for f in self.at_level(e, &given, "getfenv") {
+                    self.infos[f].names_itself = true;
+                    env.join(&self.read(self.infos[f].env));
+                }
+                Many::one(env)
+            }
+            // The function that asks for itself needs no record of the calls.
+            ("debug", "getinfo")
+                if given.get(0).num.constant() == Some(1.0) && given.get(0).only(NUM) =>
+            {
+                self.infos[self.cur].names_itself = true;
+                let own = Ty::obj(FUNCTION + self.cur as Obj);
+                self.call(f, &Many::one(own), e.id, false)
+            }
+            _ => self.call(f, &given, e.id, false),
+        }
+    }
+
+    /// The expression numbered `site` asks for something only a run could tell.
+    pub(super) fn fail(&mut self, site: usize, what: &str) {
+        self.report(site, what, true);
+    }
+
+    /// It may ask for that, as far as the values that reach it are known.
+    pub(super) fn doubt(&mut self, site: usize, what: &str) {
+        self.report(site, what, false);
+    }
+
+    fn report(&mut self, site: usize, what: &str, certain: bool) {
+        let failure = Failure {
+            f: self.cur,
+            site,
+            what: what.to_owned(),
+            certain,
+        };
+        // What reaches `anyone` is reported where it comes from.
+        if self.cur != self.anyone && !self.failures.contains(&failure) {
+            self.failures.push(failure);
+        }
+    }
+
+    /// Whether the program's author says that a call is never reached.
+    fn is_vouched(&self, e: &Expr, args: &[Expr]) -> bool {
+        let file = &self.hir.chunks[self.hir.funcs[self.cur].chunk].shown;
+        let shown = args.first().map_or(e.line, |arg| arg.line);
+        self.vouched
+            .iter()
+            .any(|(name, line)| name == file && (*line == e.line || *line == shown))
+    }
+
+    /// The name a call gives its function.
+    fn spelled<'e>(&'e self, call: &'e Expr) -> Option<&'e [u8]> {
+        let Kind::Call(callee, _) = &call.kind else {
+            return None;
+        };
+        match &callee.kind {
+            Kind::Global(name) => Some(name),
+            Kind::Var(var) => Some(&self.hir.vars[*var].name),
+            Kind::Index(_, key) => match &key.kind {
+                Kind::Str(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The functions a level names: the one that asks, or those that call it.
+    fn at_level(&mut self, e: &Expr, given: &Many, what: &str) -> Vec<FuncId> {
+        let level = given.get(0);
+        if level.only(NIL) || level.num.constant() == Some(1.0) {
+            return vec![self.cur];
+        }
+        if level.num.constant() != Some(2.0) {
+            self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
+            return Vec::new();
+        }
+        let info = &mut self.infos[self.cur];
+        if !std::mem::replace(&mut info.asks_caller, true) {
+            info.asked = info.callers.iter().map(|caller| caller.func).collect();
+        }
+        let info = &self.infos[self.cur];
+        if info.asked.contains(&self.anyone) || info.callers.iter().any(|caller| !caller.direct) {
+            self.fail(
+                e.id,
+                &format!(
+                    "{what} of the calling function, which may be one of the library or the host"
+                ),
+            );
+        }
+        self.infos[self.cur].asked.clone()
+    }
+
+    // --- loading --------------------------------------------------------------------------------------------
+
+    /// The names of the modules or files a path can be: its own constants, or every one that begins as it does.
+    pub(super) fn chunk_names(&mut self, site: usize, path: &Ty, what: &str) -> Vec<Name> {
+        if let Some(names) = path.strings() {
+            return names.to_vec();
+        }
+        let stems = path
+            .stems()
+            .filter(|stems| stems.iter().all(|stem| !stem.is_empty()))
+            .unwrap_or_default()
+            .to_vec();
+        let mut names = Vec::new();
+        for stem in &stems {
+            let stem = String::from_utf8_lossy(stem);
+            let found = if what.starts_with("require") {
+                self.resolver.modules(&stem)
+            } else {
+                self.resolver.files(&stem)
+            };
+            match found {
+                // As with a single name: a program may try a module it can do without.
+                Some(found) if found.is_empty() && what.starts_with("require") => {}
+                Some(found) if found.is_empty() => {
+                    self.fail(site, &format!("{what}, none of which begins with '{stem}'"))
+                }
+                Some(found) => names.extend(found.iter().map(|name| Name::from(name.as_bytes()))),
+                None => self.fail(site, &format!("{what} whose name is not a constant")),
+            }
+        }
+        if stems.is_empty() {
+            self.fail(site, &format!("{what} whose name is not a constant"));
+        }
+        names
+    }
+
+    fn require(&mut self, e: &Expr, args: &[Expr], given: &Many) -> Many {
+        let path = given.get(0);
+        let mut result = Ty::BOTTOM;
+        if !path.is_bottom() {
+            // Which of several modules it is, the library finds.
+            let several = path.one_string().is_none();
+            self.by_value |= several;
+            for name in self.chunk_names(args.first().unwrap_or(e).id, &path, "require of a module")
+            {
+                result.join(&self.required(&name, e.id, several));
+            }
+        }
+        Many::one(result)
+    }
+
+    /// The value of a module, whose code is found and compiled. `by_value`: `require` itself was not in sight.
+    pub(super) fn required(&mut self, name: &Name, site: usize, by_value: bool) -> Ty {
+        let loaded = self.read_field(lib::LOADED.at(), name);
+        if let Some((library, _)) = lib::LIBRARIES[..lib::GLOBAL_LIBRARIES]
+            .iter()
+            .find(|l| l.0.as_bytes() == &name[..])
+        {
+            return Ty::obj(lib::library(library).map_or(0, Value::at) as Obj);
+        }
+        if &name[..] == b"string.buffer" {
+            return Ty::obj(lib::BUFFER.at() as Obj);
+        }
+        if let Some(extension) = name.strip_prefix(b"table.") {
+            let extension = String::from_utf8_lossy(extension);
+            if lib::function("table.*", &extension).is_some() {
+                let f = Ty::obj(builtin("table.*", &extension));
+                let table = lib::library("table").map_or(0, Value::at);
+                self.set_own(
+                    table,
+                    &Ty::string(&Name::from(extension.as_bytes())),
+                    &f,
+                    site,
+                );
+                return f;
+            }
+        }
+        // A loader the program put into `package.preload` comes before any file.
+        let package = lib::library("package").map_or(0, Value::at);
+        let preload = self.read_field(package, &Name::from(&b"preload"[..]));
+        let mut preloaded = Ty::BOTTOM;
+        for c in self.classes_of(&preload) {
+            preloaded.join(&self.read_field(c, name));
+        }
+        if preloaded.has(FUNC) {
+            let given = self.call(&preloaded, &Many::one(Ty::string(name)), site, true);
+            return self.module_value(name, &loaded, &given);
+        }
+        let f = match self.modules.get(name) {
+            Some(f) => *f,
+            None => match self.resolver.module(&String::from_utf8_lossy(name)) {
+                Some(source) => match self.chunk(site, &source) {
+                    Some(f) => {
+                        self.modules.insert(name.clone(), f);
+                        f
+                    }
+                    None => return Ty::BOTTOM,
+                },
+                None if loaded.is_bottom() => {
+                    // A program may try a module it can do without: that is an error at run time.
+                    self.modules.remove(name);
+                    return Ty::BOTTOM;
+                }
+                None => return loaded,
+            },
+        };
+        self.infos[f].once = !self.infos[f].repeats;
+        // A host may give it the name in a form of its own.
+        let hosted = self.outside.is_some();
+        let own = if hosted { Ty::STR } else { Ty::string(name) };
+        let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
+        self.module_value(name, &loaded, &given.unwrap_or_default())
+    }
+
+    fn read_field(&mut self, c: usize, name: &Name) -> Ty {
+        let loc = self.field(c, name);
+        self.read(loc)
+    }
+
+    /// What `require` gives: the module's value, or what it left in `package.loaded`, or true.
+    fn module_value(&mut self, name: &Name, loaded: &Ty, given: &Many) -> Ty {
+        let own = given.get(0);
+        let mut value = own.without(NIL);
+        if own.has(NIL) {
+            value.join(loaded);
+            if loaded.is_bottom() || loaded.has(NIL) {
+                value.join(&Ty::tags(TRUE));
+            }
+        }
+        let loc = self.field(lib::LOADED.at(), name);
+        self.join(loc, &value);
+        value
+    }
+
+    /// Compiles a chunk into the program.
+    fn chunk(&mut self, site: usize, source: &Source) -> Option<FuncId> {
+        let key = (Name::from(&source.name[..]), Name::from(&source.text[..]));
+        let f = match self.sources.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let f = self.hir.add_chunk(&source.text, &source.name);
+                self.adopt();
+                self.sources.insert(key, f.clone());
+                f
+            }
+        };
+        match f {
+            Ok(f) => {
+                // Though its host may run it with others, here it has the program's globals.
+                self.join(self.infos[f].env, &Ty::obj(GLOBALS as Obj));
+                Some(f)
+            }
+            Err(message) => {
+                self.fail(site, &format!("a file that does not compile: {message}"));
+                None
+            }
+        }
+    }
+
+    /// `loadstring` or `load` of constant source: a function like any other, or nil and the message.
+    fn load(&mut self, e: &Expr, args: &[Expr], given: &Many) -> Many {
+        let source = given.get(0);
+        if source.is_bottom() {
+            return Many::one(Ty::BOTTOM);
+        }
+        let shown = args.first().unwrap_or(e);
+        if !source.has(STR | NUM | FUNC) {
+            // An error like any other wrong argument's.
+            return Many::one(Ty::BOTTOM);
+        }
+        let Some(texts) = source_texts(&source) else {
+            self.fail(shown.id, "source text that is not a constant");
+            return Many::one(Ty::BOTTOM);
+        };
+        let name = given.get(1);
+        let mut results = Vec::new();
+        for text in texts {
+            let chunk = match name.one_string() {
+                Some(name) => name.clone(),
+                None if name.only(NIL) => text.clone(),
+                None => {
+                    self.fail(
+                        args.get(1).unwrap_or(e).id,
+                        "a chunk name that is not a constant",
+                    );
+                    return Many::one(Ty::BOTTOM);
+                }
+            };
+            let key = (chunk.clone(), text.clone());
+            let known = match self.sources.get(&key) {
+                Some(known) => known.clone(),
+                None => {
+                    let f = self.hir.add_chunk(&text, &chunk);
+                    self.adopt();
+                    self.sources.insert(key, f.clone());
+                    f
+                }
+            };
+            results.push(match known {
+                Ok(f) => {
+                    let env = Ty::obj(GLOBALS as Obj);
+                    self.join(self.infos[f].env, &env);
+                    Many::one(Ty::obj(FUNCTION + f as Obj))
+                }
+                Err(message) => {
+                    Many::list(vec![Ty::NIL, Ty::string(&Name::from(message.as_bytes()))])
+                }
+            });
+        }
+        Many::either(results)
+    }
+
+    fn load_file(&mut self, e: &Expr, what: &str, args: &[Expr], given: &Many) -> Many {
+        self.load_files((e.id, args.first().unwrap_or(e).id), what, &given.get(0))
+    }
+
+    /// `dofile` or `loadfile` of the files a path can be; the path is shown as the expression numbered `shown`.
+    pub(super) fn load_files(
+        &mut self,
+        (site, shown): (usize, usize),
+        what: &str,
+        path: &Ty,
+    ) -> Many {
+        if path.is_bottom() {
+            return Many::one(Ty::BOTTOM);
+        }
+        let names = self.chunk_names(shown, path, &format!("{what} of a file"));
+        let mut result: Option<Many> = None;
+        for name in names {
+            let Some(source) = self.resolver.file(&String::from_utf8_lossy(&name)) else {
+                self.fail(
+                    site,
+                    &format!(
+                        "{what} of a file that is not there: {}",
+                        String::from_utf8_lossy(&name)
+                    ),
+                );
+                continue;
+            };
+            let Some(f) = self.chunk(site, &source) else {
+                continue;
+            };
+            let files = self.files.entry(site).or_default();
+            if !files.contains(&(name.clone(), f)) {
+                files.push((name.clone(), f));
+            }
+            // The module `require` gives for the same file may run besides.
+            self.infos[f].repeats |= self.modules.values().any(|module| *module == f);
+            self.infos[f].once &= !self.infos[f].repeats;
+            let given = match what {
+                "loadfile" => Some(Many::one(Ty::obj(FUNCTION + f as Obj))),
+                _ => self.call_function(
+                    f,
+                    &Many::none(),
+                    site,
+                    self.outside.is_some() || path.one_string().is_none(),
+                ),
+            };
+            match (&mut result, given) {
+                (Some(result), Some(given)) => result.join(&given),
+                (None, given) => result = given,
+                _ => {}
+            }
+        }
+        let mut result = result.unwrap_or_else(|| Many::one(Ty::BOTTOM));
+        if what == "loadfile" && path.one_string().is_none() {
+            // The name may be none of theirs.
+            result.join(&Many::list(vec![Ty::NIL, Ty::STR]));
+        }
+        result
+    }
+
+    /// `module(name, ...)`: the calling chunk's globals become the module's table.
+    fn module(&mut self, e: &Expr, given: &Many) -> Many {
+        // Without a name it is an error of the run; `module(...)` is given it by `require`.
+        let name = given.get(0).keep(STR | NUM);
+        if name.is_bottom() {
+            return Many::none();
+        }
+        let Some(name) = name.one_string().cloned() else {
+            self.fail(e.id, "module with a name that is not a constant");
+            return Many::none();
+        };
+        // The table is what `package.loaded` has, or what is found at the name's path, or a new one.
+        let loaded = self.field(lib::LOADED.at(), &name);
+        let mut table = self.read(loaded).keep(TABLE);
+        let mut parents = vec![GLOBALS];
+        let mut path = name.split(|b| *b == b'.').peekable();
+        while let Some(part) = path.next() {
+            let part = Name::from(part);
+            let mut next = Ty::BOTTOM;
+            for parent in parents {
+                let made = match (path.peek(), self.packages.get(&(parent, part.clone()))) {
+                    (None, _) => self.fresh(e.id),
+                    (_, Some(made)) => self.class(*made),
+                    _ => self.new_class(None),
+                };
+                self.packages.insert((parent, part.clone()), made);
+                let found = self
+                    .read_field(parent, &part)
+                    .keep(TABLE)
+                    .or(&Ty::obj(made as Obj));
+                self.set_own(parent, &Ty::string(&part), &found, e.id);
+                next.join(&found);
+            }
+            parents = self.classes_of(&next);
+        }
+        for c in parents {
+            table.join(&Ty::obj(c as Obj));
+        }
+        for class in self.classes_of(&table) {
+            for (field, ty) in [
+                ("_M", table.clone()),
+                ("_NAME", Ty::string(&name)),
+                ("_PACKAGE", Ty::STR),
+            ] {
+                self.set_own(class, &Ty::string(&Name::from(field.as_bytes())), &ty, e.id);
+            }
+            self.classes[class].dynamic = true;
+        }
+        self.set_own(lib::LOADED.at(), &Ty::string(&name), &table, e.id);
+        self.join(self.infos[self.cur].env, &table);
+        for option in given.vals.iter().skip(1) {
+            self.call(option, &Many::one(table.clone()), e.id, true);
+        }
+        Many::none()
+    }
+
+    // --- everything else ------------------------------------------------------------------------------------
+
+    /// What a library function gives for its arguments; None when it cannot return.
+    pub(super) fn builtin(&mut self, index: Obj, args: &Many, site: usize) -> Option<Many> {
+        let (library, name) = lib::describe(Value::func(index))?;
+        if let ("_G", "collectgarbage") | ("coroutine", "resume") | ("", "wrap") = (library, name) {
+            self.collects.insert(site);
+        }
+        if !(library == "_G" && BLIND.contains(&name)) {
+            args.vals
+                .iter()
+                .chain(&args.rest)
+                .for_each(|arg| self.measure(arg));
+        }
+        Some(match library {
+            "_G" => return self.base(name, args, site),
+            "string" => self.string(name, args, site),
+            "table" | "table.*" => self.table_function(name, args, site),
+            "math" => Many::one(Ty::num(self.math(name, args)?)).with(name),
+            "bit" if name == "tohex" => Many::one(Ty::STR),
+            "bit" => Many::one(Ty::int(-2_147_483_648.0, 2_147_483_647.0)),
+            "coroutine" => self.coroutine(name, args, site),
+            "debug" if name == "getinfo" => {
+                let mut func = args.get(0).keep(FUNC);
+                if !args.get(0).only(FUNC) {
+                    self.traced = true;
+                    func.join(&self.running());
+                }
+                let c = self.fresh(site);
+                for field in ["source", "short_src", "what"] {
+                    self.set_own(
+                        c,
+                        &Ty::string(&Name::from(field.as_bytes())),
+                        &Ty::STR,
+                        site,
+                    );
+                }
+                for field in ["linedefined", "lastlinedefined", "currentline"] {
+                    self.set_own(
+                        c,
+                        &Ty::string(&Name::from(field.as_bytes())),
+                        &Ty::int(-1.0, SIZE),
+                        site,
+                    );
+                }
+                self.set_own(c, &Ty::string(&Name::from(&b"func"[..])), &func, site);
+                self.classes[c].listed = true;
+                Many::one(Ty::obj(c as Obj).or(&Ty::NIL))
+            }
+            "debug" => {
+                self.traced = true;
+                Many::one(args.get(0).or(&Ty::STR))
+            }
+            "utf8" => match name {
+                "char" => Many::one(Ty::STR),
+                "codes" => Many::list(vec![Ty::obj(builtin("", "codes_aux")), Ty::STR, Ty::NIL]),
+                "len" => Many {
+                    vals: vec![Ty::int(0.0, SIZE).or(&Ty::NIL), Ty::int(1.0, SIZE)],
+                    min: 1,
+                    rest: None,
+                },
+                "offset" => Many::one(Ty::int(0.0, SIZE).or(&Ty::NIL)),
+                _ => Many::any(Ty::int(0.0, 1_114_111.0)),
+            },
+            "package" => {
+                let meta = self.fresh(site);
+                self.set_own(
+                    meta,
+                    &Ty::string(&Name::from(&b"__index"[..])),
+                    &Ty::obj(GLOBALS as Obj),
+                    site,
+                );
+                for c in self.classes_of(&args.get(0)) {
+                    self.classes[c].bare = true;
+                    self.join(self.classes[c].meta, &Ty::obj(meta as Obj));
+                }
+                Many::none()
+            }
+            "string.buffer" => self.buffer(name, args, site),
+            _ => self.hidden(name, args, site),
+        })
+    }
+
+    fn base(&mut self, name: &str, args: &Many, site: usize) -> Option<Many> {
+        let first = args.get(0);
+        Some(match name {
+            "assert" => {
+                let error = args.get(1);
+                self.join(self.thrown, &error.without(NIL));
+                let mut given = args.clone();
+                if let Some(ty) = given.vals.first_mut() {
+                    *ty = ty.when(true);
+                }
+                given
+            }
+            "error" => {
+                self.join(self.thrown, &first);
+                if first.has(STR) {
+                    self.join(self.thrown, &Ty::STR);
+                }
+                return None;
+            }
+            "collectgarbage" => Many::one(Ty::num(Num::ANY).or(&Ty::BOOL)),
+            "gcinfo" => Many::one(Ty::int(0.0, SIZE)),
+            "getfenv" | "setfenv" if first.has(NUM) && first.num.constant() != Some(0.0) => {
+                self.doubt(
+                    site,
+                    &format!("{name} of a level, called by another function"),
+                );
+                Many::none()
+            }
+            "getfenv" => {
+                let mut env = Ty::BOTTOM;
+                for f in first.functions() {
+                    if *f < BUILTIN {
+                        env.join(&self.read(self.infos[(*f - FUNCTION) as usize].env));
+                    }
+                }
+                Many::one(env.or(&Ty::obj(GLOBALS as Obj)))
+            }
+            "setfenv" => {
+                let env = args.get(1).keep(TABLE);
+                for f in first.functions() {
+                    if *f < BUILTIN {
+                        self.join(self.infos[(*f - FUNCTION) as usize].env, &env);
+                    }
+                }
+                Many::one(first.keep(FUNC))
+            }
+            "getmetatable" => {
+                let mut metas = Ty::NIL;
+                for c in self.classes_of(&first) {
+                    let meta = self.read(self.classes[c].meta);
+                    metas.join(&meta);
+                    for m in self.classes_of(&meta) {
+                        let shown = self.own_field(m, &Name::from(&b"__metatable"[..]), site);
+                        metas.join(&shown);
+                    }
+                }
+                if first.has(STR) {
+                    metas.join(&Ty::obj(lib::STRING_META.at() as Obj));
+                }
+                if first.has(ty::USER) {
+                    metas.join(&self.read(self.classes[0].meta));
+                    metas.join(&Ty::STR);
+                }
+                Many::one(metas)
+            }
+            "setmetatable" => {
+                let meta = args.get(1).keep(TABLE | NIL);
+                let born = self.births.contains(&site);
+                for c in self.classes_of(&first) {
+                    let direct = born || self.is_made_here(c, site);
+                    self.classes[c].bare |= !direct || meta.has(NIL);
+                    let place = self.classes[c].meta;
+                    self.write(place, &meta.keep(TABLE), site);
+                    if meta.has(NIL) {
+                        // Taking it away is a write as well.
+                        self.locs[place].writes = 2;
+                    }
+                }
+                Many::one(first.keep(TABLE))
+            }
+            "newproxy" => {
+                let meta = self.fresh(site);
+                self.join(self.classes[0].meta, &Ty::obj(meta as Obj));
+                self.classes[meta].once = false;
+                // From here on the collector may call the finalizer at any time.
+                let user = Ty::tags(ty::USER);
+                let finalizer = self.own_field(meta, &Name::from(&b"__gc"[..]), site);
+                self.call(&finalizer, &Many::one(user.clone()), site, true);
+                Many::one(user)
+            }
+            "print" => {
+                for ty in args.vals.iter().chain(&args.rest) {
+                    self.meta_call(&[ty], "__tostring", &[ty], site);
+                }
+                Many::none()
+            }
+            "tostring" => {
+                let mut shown = Many::one(if first.one_string().is_some() {
+                    first.clone()
+                } else {
+                    Ty::STR
+                });
+                if let Some(given) = self.meta_calls(&[&first], "__tostring", &[&first], site) {
+                    shown.join(&given);
+                }
+                shown
+            }
+            "rawequal" => Many::one(Ty::BOOL),
+            "rawget" => {
+                let key = args.get(1);
+                let mut ty = Ty::BOTTOM;
+                for c in self.classes_of(&first) {
+                    let own = match key.one_string() {
+                        Some(name) => self.own_field(c, &name.clone(), site),
+                        None => self.own_key(c, &key),
+                    };
+                    ty.join(&own);
+                }
+                Many::one(ty)
+            }
+            "rawset" => {
+                for c in self.classes_of(&first) {
+                    self.set_own(c, &args.get(1), &args.get(2), site);
+                }
+                Many::one(first.keep(TABLE))
+            }
+            "select" => {
+                if first.one_string().is_some_and(|s| s.starts_with(b"#")) {
+                    return Some(Many::one(Ty::int(0.0, LISTED)));
+                }
+                if let (Some(n), true) = (first.num.constant(), first.only(NUM))
+                    && (1.0..=LISTED).contains(&n)
+                {
+                    return Some(args.skip(n as usize));
+                }
+                let mut all = Ty::BOTTOM;
+                args.vals
+                    .iter()
+                    .skip(1)
+                    .chain(&args.rest)
+                    .for_each(|ty| _ = all.join(ty));
+                if first.has(STR) {
+                    all.join(&Ty::int(0.0, LISTED));
+                }
+                Many::any(all)
+            }
+            "tonumber" => {
+                let mut ty = Ty::BOTTOM;
+                let plain = args.exact() == Some(1);
+                if first.has(NUM) {
+                    ty.join(&if plain {
+                        first.keep(NUM)
+                    } else {
+                        Ty::num(Num::ANY)
+                    });
+                }
+                if !first.only(NUM) || !plain {
+                    ty.join(&Ty::num(Num::ANY).or(&Ty::NIL));
+                }
+                Many::one(ty)
+            }
+            "type" => Many::one(self.type_names(&first)),
+            "unpack" => {
+                let mut ty = Ty::NIL;
+                for c in self.classes_of(&first) {
+                    ty.join(&self.read(self.classes[c].elem));
+                }
+                Many::any(ty)
+            }
+            "pcall" => {
+                let mut given = self.call(&first, &args.skip(1), site, false);
+                if first.only(FUNC)
+                    && first.single() == Some(builtin("_G", "require"))
+                    && args
+                        .get(1)
+                        .one_string()
+                        .is_some_and(|name| lib::is_module(name))
+                {
+                    given.vals.insert(0, Ty::bool(true));
+                    given.min += 1;
+                    return Some(given);
+                }
+                self.protected(given, true)
+            }
+            // Through `pcall`, or a value: a module that is missing is an error of the run.
+            "require" => {
+                let mut result = Ty::BOTTOM;
+                if first.has(STR) {
+                    for name in self.chunk_names(site, &first.keep(STR), "require of a module") {
+                        result.join(&self.required(&name, site, true));
+                    }
+                }
+                self.by_value = true;
+                return (!result.is_bottom()).then(|| Many::one(result));
+            }
+            "load" | "loadstring" | "loadfile" | "dofile" | "module" => {
+                // Anything else is an error like any other wrong argument's.
+                if !first.has(STR | FUNC) {
+                    return None;
+                }
+                self.doubt(
+                    site,
+                    &format!(
+                        "{name} called by another function, which does not show what it loads"
+                    ),
+                );
+                Many::none()
+            }
+            "xpcall" => {
+                let error = self.read(self.thrown);
+                let handled = self.call(&args.get(1), &Many::one(error), site, true);
+                let given = self.call(&first, &args.skip(2), site, false);
+                let mut given = self.protected(given, false);
+                // The handler's first value, or the words for an error in it.
+                let failed = handled.get(0).or(&Ty::STR);
+                given.vals[1].join(&failed);
+                self.outcome = self.outcome.take().map(|(given, _)| (given, failed));
+                given
+            }
+            "next" => {
+                let (key, value) = self.list(&first);
+                let ends = if key.is_bottom() { Ty::BOTTOM } else { value };
+                Many {
+                    vals: vec![key.or(&Ty::NIL), ends],
+                    min: 1,
+                    rest: None,
+                }
+            }
+            "pairs" => Many::list(vec![
+                Ty::obj(builtin("_G", "next")),
+                first.keep(TABLE),
+                Ty::NIL,
+            ]),
+            "ipairs" => Many::list(vec![
+                Ty::obj(builtin("", "ipairs_aux")),
+                first.keep(TABLE),
+                Ty::int(0.0, 0.0),
+            ]),
+            _ => Many::none(),
+        })
+    }
+
+    /// `pcall`'s results: true and the call's, or false and the error.
+    fn protected(&mut self, given: Many, raised: bool) -> Many {
+        let error = self.read(self.thrown);
+        self.outcome = Some((given.clone(), error.clone()));
+        // What never returns only ever fails.
+        let mut vals = vec![if given.diverges() {
+            Ty::bool(false)
+        } else {
+            Ty::BOOL
+        }];
+        let min = (given.min + 1).min(2);
+        vals.extend(given.vals);
+        if vals.len() < 2 {
+            vals.push(given.rest.clone().unwrap_or_default());
+        }
+        if raised {
+            vals[1].join(&error);
+        }
+        Many {
+            vals,
+            min,
+            rest: given.rest,
+        }
+    }
+
+    /// Whether a class's tables are made by an argument of the call at `site`.
+    fn is_made_here(&self, c: usize, site: usize) -> bool {
+        // The constructor is the call's first argument when its number falls between the callee's and the call's.
+        let Class { ctor, .. } = &self.classes[c];
+        ctor.is_some_and(|ctor| self.first_args.get(&site) == Some(&ctor))
+    }
+
+    fn type_names(&self, ty: &Ty) -> Ty {
+        let kinds = [
+            (NIL, "nil"),
+            (ty::BOOL, "boolean"),
+            (NUM, "number"),
+            (STR, "string"),
+            (TABLE, "table"),
+            (FUNC, "function"),
+            (ty::USER, "userdata"),
+            (ty::THREAD, "thread"),
+        ];
+        let mut names = Ty::BOTTOM;
+        for (tags, name) in kinds {
+            if ty.has(tags) {
+                names.join(&Ty::string(&Name::from(name.as_bytes())));
+            }
+        }
+        names
+    }
+
+    /// What a function of `string` gives for constants, as the interpreter answers it.
+    fn evaluate(&mut self, name: &str, args: &Many) -> Option<Many> {
+        const PURE: [&str; 8] = [
+            "format", "gsub", "lower", "match", "rep", "reverse", "sub", "upper",
+        ];
+        if !PURE.contains(&name) || args.exact()? == 0 {
+            return None;
+        }
+        // A call without the text itself fails, and gives nothing.
+        let mut args = args.vals.clone();
+        args[0] = args[0].without(NIL);
+        if args[0].is_bottom() {
+            return Some(Many::one(Ty::BOTTOM));
+        }
+        let constant = |ty: &Ty| {
+            ty.one_string().is_some()
+                || ty.only(NIL)
+                || (ty.only(NUM) && ty.num.constant().is_some())
+        };
+        if !args.iter().all(constant) {
+            return None;
+        }
+        let limits = luagee::Limits::DEFAULT
+            .with_fuel_per_call(1 << 16)
+            .with_memory(1 << 22);
+        let mut lua = luagee::Lua::new(
+            limits,
+            luagee::Keys {
+                hash: [0, 0],
+                random: 0,
+            },
+        )
+        .ok()?;
+        let mut given = Vec::new();
+        for ty in &args {
+            given.push(match (ty.one_string(), ty.num.constant()) {
+                (Some(text), _) => lua.string(text).ok()?,
+                (None, Some(n)) => luagee::Value::Number(n),
+                _ => luagee::Value::Nil,
+            });
+        }
+        let (library, name) = (
+            lua.global("string").ok()?,
+            lua.string(name.as_bytes()).ok()?,
+        );
+        let function = lua.index(library, name).ok()?;
+        let results = lua.call(function, &given).ok()?;
+        let known = |value: &luagee::Value| match value {
+            luagee::Value::Number(n) => Some(Ty::num(Num::of(*n))),
+            luagee::Value::Nil => Some(Ty::NIL),
+            _ => lua
+                .bytes(*value)
+                .filter(|text| text.len() <= 1 << 12)
+                .map(|text| Ty::string(&text.into())),
+        };
+        Some(Many::list(
+            results.iter().map(known).collect::<Option<_>>()?,
+        ))
+    }
+
+    fn string(&mut self, name: &str, args: &Many, site: usize) -> Many {
+        if let Some(known) = self.evaluate(name, args) {
+            return known;
+        }
+        let position = || Ty::int(1.0, SIZE).or(&Ty::NIL);
+        match name {
+            "byte" => {
+                let byte = Ty::int(0.0, 255.0);
+                match args.exact() {
+                    Some(1 | 2) => Many {
+                        vals: vec![byte],
+                        min: 0,
+                        rest: None,
+                    },
+                    _ => Many::any(byte),
+                }
+            }
+            "len" => Many::one(Ty::int(0.0, SIZE)),
+            "find" => {
+                let captures = args.get(1).one_string().map(|p| captures(p));
+                let plain = args.get(3).has(!(NIL | FALSE)) || captures == Some(0);
+                let vals = vec![position(), Ty::int(0.0, SIZE)];
+                let capture = Ty::STR.or(&Ty::int(1.0, SIZE));
+                Many {
+                    vals: vals
+                        .into_iter()
+                        .chain((0..captures.unwrap_or(0)).map(|_| capture.clone()))
+                        .collect(),
+                    min: 1,
+                    rest: (!plain && captures.is_none()).then_some(capture),
+                }
+            }
+            "match" => {
+                let capture = Ty::STR.or(&Ty::int(1.0, SIZE)).or(&Ty::NIL);
+                match args.get(1).one_string() {
+                    // Position captures are the only ones that are numbers.
+                    Some(p) => {
+                        let one = if has_position(p) {
+                            capture
+                        } else {
+                            Ty::STR.or(&Ty::NIL)
+                        };
+                        Many {
+                            vals: vec![one; captures(p).max(1)],
+                            min: 1,
+                            rest: None,
+                        }
+                    }
+                    None => Many {
+                        vals: vec![capture.clone()],
+                        min: 1,
+                        rest: Some(capture),
+                    },
+                }
+            }
+            "gmatch" => {
+                let one = args
+                    .get(1)
+                    .one_string()
+                    .map(|p| (captures(p).max(1), has_position(p)));
+                self.join(self.classes[0].keys, &Ty::STR);
+                let known = self.matches.entry(site).or_insert(one);
+                if *known != one {
+                    *known = None;
+                }
+                Many::one(Ty::obj(builtin("", "gmatch_aux")))
+            }
+            "gsub" => {
+                let by = args.get(2);
+                let capture = Ty::STR.or(&Ty::int(1.0, SIZE));
+                if by.has(FUNC) {
+                    let count = args.get(1).one_string().map(|p| captures(p).max(1));
+                    let one = match args.get(1).one_string() {
+                        Some(p) if !has_position(p) => Ty::STR,
+                        _ => capture.clone(),
+                    };
+                    let given = match count {
+                        Some(n) => Many::list(vec![one; n]),
+                        None => Many {
+                            vals: vec![capture.clone()],
+                            min: 1,
+                            rest: Some(capture.clone()),
+                        },
+                    };
+                    self.call(&by.keep(FUNC), &given, site, true);
+                }
+                if by.has(TABLE) {
+                    self.get_key(&by.keep(TABLE), &capture, site);
+                }
+                Many::list(vec![Ty::STR, Ty::int(0.0, SIZE)])
+            }
+            "format" => {
+                for ty in args.vals.iter().chain(&args.rest) {
+                    self.meta_call(&[ty], "__tostring", &[ty], site);
+                }
+                Many::one(Ty::STR)
+            }
+            _ => Many::one(Ty::STR),
+        }
+    }
+
+    fn table_function(&mut self, name: &str, args: &Many, site: usize) -> Many {
+        let t = args.get(0).keep(TABLE);
+        let classes = self.classes_of(&t);
+        let int = Ty::int(0.0, SIZE);
+        match name {
+            "concat" => Many::one(Ty::STR),
+            "getn" | "nkeys" => {
+                if name == "nkeys" {
+                    self.list(&t);
+                }
+                Many::one(int)
+            }
+            "maxn" => {
+                self.list(&t);
+                Many::one(Ty::num(Num::ANY))
+            }
+            "insert" => {
+                let value = match args.exact() {
+                    Some(2) => args.get(1),
+                    Some(3) => args.get(2),
+                    _ => args.get(1).or(&args.get(2)),
+                };
+                for c in classes {
+                    self.set_own(c, &Ty::int(1.0, SIZE), &value, site);
+                }
+                Many::none()
+            }
+            "remove" => {
+                let mut ty = Ty::BOTTOM;
+                for c in classes {
+                    ty.join(&self.read(self.classes[c].elem));
+                }
+                Many {
+                    vals: vec![ty],
+                    min: 0,
+                    rest: None,
+                }
+            }
+            "sort" => {
+                let mut elem = Ty::BOTTOM;
+                for c in classes {
+                    elem.join(&self.read(self.classes[c].elem));
+                }
+                let less = args.get(1);
+                // Holes and a wrong order function let nil through.
+                let given = Many::list(vec![elem.clone(), elem.clone()]);
+                if less.has(FUNC) {
+                    self.call(&less.keep(FUNC), &given, site, true);
+                }
+                if less.has(NIL) && elem.has(TABLE | ty::USER) {
+                    self.compared(&elem, &elem, "__lt", site);
+                }
+                Many::none()
+            }
+            "foreach" | "foreachi" => {
+                let (key, value) = match name {
+                    "foreach" => self.list(&t),
+                    _ => (
+                        Ty::int(1.0, SIZE),
+                        self.get_key(&t, &Ty::int(1.0, SIZE), site),
+                    ),
+                };
+                let given = self.call(
+                    &args.get(1).keep(FUNC),
+                    &Many::list(vec![key, value]),
+                    site,
+                    true,
+                );
+                Many {
+                    vals: vec![given.get(0).without(NIL)],
+                    min: 0,
+                    rest: None,
+                }
+            }
+            "move" => {
+                let to = if args.get(4).has(TABLE) {
+                    args.get(4).keep(TABLE)
+                } else {
+                    t.clone()
+                };
+                let key = Ty::within(SIZE);
+                let mut value = Ty::BOTTOM;
+                for c in &classes {
+                    value.join(&self.own_key(*c, &key));
+                }
+                for c in self.classes_of(&to) {
+                    self.set_own(c, &key, &value, site);
+                }
+                self.compared(&to, &t, "__eq", site);
+                Many::one(to)
+            }
+            "new" => {
+                let c = self.fresh(site);
+                Many::one(Ty::obj(c as Obj))
+            }
+            "clone" => {
+                let copy = self.fresh(site);
+                self.classes[copy].dynamic = true;
+                let (keys, values) = self.list(&t);
+                if !keys.is_bottom() {
+                    self.set_own(copy, &keys, &values, site);
+                }
+                Many::one(Ty::obj(copy as Obj))
+            }
+            "clear" => {
+                for c in classes {
+                    self.classes[c].listed = true;
+                    self.classes[c].born.clear();
+                    // A field made later must bring this function back: reading `all` does.
+                    self.read(self.classes[c].all);
+                    for (_, loc) in self.classes[c].fields.clone() {
+                        self.write(loc, &Ty::NIL, site);
+                        self.locs[loc].writes = 2;
+                    }
+                }
+                Many::none()
+            }
+            _ => {
+                self.list(&t);
+                Many::one(Ty::BOOL)
+            }
+        }
+    }
+
+    /// The number a math function gives; None for one that gives none.
+    fn math(&mut self, name: &str, args: &Many) -> Option<Num> {
+        let number = |i: usize| {
+            let ty = args.get(i);
+            if ty.has(NUM) && !ty.has(STR) {
+                ty.num
+            } else {
+                Num::ANY
+            }
+        };
+        let unit = Num {
+            neg_zero: true,
+            nan: true,
+            ..Num::ANY
+        };
+        let a = number(0);
+        if args.get(0).is_bottom() {
+            return None;
+        }
+        Some(match name {
+            "floor" => a.floor(),
+            "ceil" => a.ceil(),
+            "abs" => a.abs(),
+            "sqrt" => a.sqrt(),
+            "max" | "min" => {
+                if args.rest.is_some() {
+                    return Some(Num::ANY);
+                }
+                (1..args.vals.len()).fold(a, |n, i| n.pick(number(i), name == "max"))
+            }
+            "fmod" => {
+                let b = number(1);
+                if a.lo >= 0.0 && b.lo > 0.0 && !a.neg_zero {
+                    a.remainder(b)
+                } else {
+                    Num::ANY
+                }
+            }
+            "random" => match args.exact() {
+                Some(0) => Num {
+                    lo: 0.0,
+                    hi: 1.0,
+                    frac: true,
+                    neg_zero: false,
+                    nan: false,
+                },
+                Some(1) => span(Num::of(1.0), a),
+                Some(2) => span(a, number(1)),
+                _ => Num::ANY,
+            },
+            "sin" | "cos" => Num {
+                lo: -1.0,
+                hi: 1.0,
+                ..unit
+            },
+            _ => unit,
+        })
+    }
+
+    fn coroutine(&mut self, name: &str, args: &Many, site: usize) -> Many {
+        let first = args.get(0);
+        match name {
+            "create" | "wrap" => {
+                let into = self.read(self.into);
+                let mut bodies = first.keep(FUNC);
+                let given = self.call(&bodies, &Many::any(into.clone()), site, true);
+                self.give(self.out, &given);
+                if bodies.functions().iter().any(|f| *f >= BUILTIN) {
+                    // `coroutine.wrap(pcall)`: what is passed in is called there.
+                    bodies.join(&into.keep(FUNC));
+                }
+                self.bodies.extend(
+                    bodies
+                        .functions()
+                        .iter()
+                        .filter(|f| **f < BUILTIN)
+                        .map(|f| (f - FUNCTION) as FuncId),
+                );
+                Many::one(match name {
+                    "create" => Ty::tags(ty::THREAD),
+                    _ => Ty::obj(builtin("", "wrap")),
+                })
+            }
+            "resume" => {
+                self.give(self.into, &args.skip(1));
+                let (given, error) = (self.read(self.out), self.read(self.thrown));
+                let out = given.clone().or(&error);
+                self.outcome = Some((Many::any(given), error.or(&Ty::STR)));
+                Many {
+                    vals: vec![Ty::BOOL],
+                    min: 1,
+                    rest: Some(out),
+                }
+            }
+            "yield" => {
+                self.yields.insert(site);
+                self.give(self.out, args);
+                let into = self.read(self.into);
+                Many::any(into)
+            }
+            "status" => Many::one(Ty::STR),
+            "running" => Many::one(Ty::tags(ty::THREAD | NIL)),
+            _ => {
+                self.yields.insert(site);
+                Many::one(Ty::BOOL)
+            }
+        }
+    }
+
+    fn give(&mut self, loc: usize, values: &Many) {
+        for ty in values.vals.iter().chain(&values.rest) {
+            self.join(loc, ty);
+        }
+    }
+
+    fn buffer(&mut self, name: &str, args: &Many, site: usize) -> Many {
+        match name {
+            "new" => {
+                for ty in &args.vals {
+                    let options = ty.keep(TABLE);
+                    for field in ["dict", "metatable"] {
+                        self.get_field(&options, &Name::from(field.as_bytes()), site);
+                    }
+                }
+                Many::one(Ty::tags(ty::USER))
+            }
+            "decode" | "decode " => {
+                // Whatever was encoded: a table of a class of its own, with anything in it.
+                let c = self.fresh(site);
+                let ty = Ty::tags(NIL | ty::BOOL | NUM | STR).or(&Ty::obj(c as Obj));
+                (self.classes[c].dynamic, self.classes[c].listed) = (true, true);
+                self.classes[c].bare = true;
+                let key = Ty::tags(NUM | STR | ty::BOOL).or(&Ty::obj(c as Obj));
+                self.set_own(c, &key, &ty.without(NIL), site);
+                let metas = self.read(self.classes[0].other);
+                self.join(self.classes[c].meta, &metas);
+                Many::one(ty)
+            }
+            "get" => Many::any(Ty::STR),
+            "tostring" | "encode" | "__concat" => {
+                self.encoded(&args.get(0));
+                Many::one(Ty::STR)
+            }
+            "__len" => Many::one(Ty::int(0.0, SIZE)),
+            _ => {
+                for ty in args.vals.iter().skip(1).chain(&args.rest) {
+                    self.meta_call(&[ty], "__tostring", &[ty], site);
+                    self.encoded(ty);
+                }
+                Many::one(Ty::tags(ty::USER))
+            }
+        }
+    }
+
+    /// A serialized value's tables are listed, all the way down.
+    fn encoded(&mut self, ty: &Ty) {
+        let mut next = self.classes_of(ty);
+        let mut seen = super::super::map::HashSet::default();
+        while let Some(c) = next.pop() {
+            if seen.insert(c) {
+                let (keys, values) = self.list(&Ty::obj(c as Obj));
+                next.extend(self.classes_of(&keys.or(&values)));
+            }
+        }
+    }
+
+    fn hidden(&mut self, name: &str, args: &Many, site: usize) -> Many {
+        match name {
+            "ipairs_aux" => {
+                let value = self.get_key(&args.get(0).keep(TABLE), &Ty::int(1.0, SIZE), site);
+                Many {
+                    vals: vec![Ty::int(1.0, SIZE).or(&Ty::NIL), value.without(NIL)],
+                    min: 1,
+                    rest: None,
+                }
+            }
+            "gmatch_aux" => {
+                let capture = |position| {
+                    if position {
+                        Ty::STR.or(&Ty::int(1.0, SIZE))
+                    } else {
+                        Ty::STR
+                    }
+                };
+                Many::either(self.matches.values().map(|one| match one {
+                    Some((n, position)) => Many {
+                        vals: vec![capture(*position); *n],
+                        min: 0,
+                        rest: None,
+                    },
+                    None => Many::any(capture(true)),
+                }))
+            }
+            "codes_aux" => Many {
+                vals: vec![Ty::int(1.0, SIZE).or(&Ty::NIL), Ty::int(0.0, 1_114_111.0)],
+                min: 0,
+                rest: None,
+            },
+            // A wrapped coroutine.
+            _ => {
+                self.give(self.into, args);
+                let out = self.read(self.out);
+                Many::any(out)
+            }
+        }
+    }
+}
+
+const LOADERS: [&str; 6] = [
+    "require",
+    "load",
+    "loadstring",
+    "dofile",
+    "loadfile",
+    "module",
+];
+
+/// The texts `load` may be given, when all are known. A number is text too.
+pub fn source_texts(source: &Ty) -> Option<Vec<Name>> {
+    match source.num.constant() {
+        Some(n) if source.only(NUM) => Some(vec![luagee::number::format(n).as_bytes().into()]),
+        _ => source
+            .strings()
+            .filter(|_| !source.has(FUNC | NUM))
+            .map(<[Name]>::to_vec),
+    }
+}
+
+pub(super) fn is_loader(f: Obj) -> bool {
+    static FUNCTIONS: LazyLock<[Obj; LOADERS.len()]> =
+        LazyLock::new(|| LOADERS.map(|name| builtin("_G", name)));
+    f >= BUILTIN && FUNCTIONS.contains(&f)
+}
+
+/// Functions that say first whether the call they make failed.
+pub(super) fn is_protected(f: Obj) -> bool {
+    [("_G", "pcall"), ("_G", "xpcall"), ("coroutine", "resume")]
+        .iter()
+        .any(|(library, name)| builtin(library, name) == f)
+}
+
+/// Functions that take the level of a calling function.
+fn is_level(f: Obj) -> bool {
+    ["getfenv", "setfenv"]
+        .iter()
+        .any(|name| builtin("_G", name) == f)
+}
+
+/// The integers `math.random(low, high)` picks from.
+fn span(low: Num, high: Num) -> Num {
+    let (low, high) = (low.floor(), high.floor());
+    Num {
+        lo: low.lo,
+        hi: high.hi.max(low.lo),
+        frac: low.is_int() && !high.is_int(),
+        neg_zero: false,
+        nan: !low.is_int() || !high.is_int(),
+    }
+}
+
+/// How many captures a pattern has.
+pub fn captures(pattern: &[u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'%' => i += 1,
+            b'[' => {
+                // A set: its first `]` right after the bracket is part of it.
+                i += 1 + usize::from(pattern.get(i + 1) == Some(&b'^'));
+                i += 1;
+                while i < pattern.len() && pattern[i] != b']' {
+                    i += 1 + usize::from(pattern[i] == b'%');
+                }
+            }
+            b'(' => count += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    count
+}
+
+fn has_position(pattern: &[u8]) -> bool {
+    pattern.windows(2).any(|pair| pair == b"()")
+}
+
+impl Many {
+    /// The functions of `math` that give more than one number, or none.
+    fn with(mut self, name: &str) -> Many {
+        match name {
+            "modf" | "frexp" => Many::list(vec![self.vals.swap_remove(0), Ty::num(Num::ANY)]),
+            "randomseed" => Many::none(),
+            _ => self,
+        }
+    }
+}

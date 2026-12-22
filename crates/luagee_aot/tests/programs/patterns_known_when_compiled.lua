@@ -1,0 +1,21 @@
+-- Patterns that are constants become code of their own; it finds what the matcher finds.
+print(string.find("hello world", "o w"), string.find("hello", "l+"), ("k12=34"):match("k(%d+)=(%d+)"))
+print(string.match("  trim me  ", "^%s*(.-)%s*$") .. "|", ("  x y "):match("^()%s*$"), ("   "):match("^()%s*$"))
+print(string.gsub("hello world", "(%w+)", "<%1>"), string.gsub("abc", "", "-"), string.gsub("abc", "b*", "x"))
+print(string.gsub("hello world", "o", "0", 1), string.gsub("abc", "%w", "%0%0"), string.gsub("abc", "%w", "%%%0"))
+for k, v in string.gmatch("a=1, b=2, c=3", "(%w+)=(%w+)") do io = (io or "") .. k .. v end print(io)
+for p in ("one two"):gmatch("()%a+") do print(p) end
+for w in ("abc"):gmatch("") do print("[" .. w .. "]") end
+print(string.find("a.b", ".", 1, true), string.find("a+b", "+", 1, true), string.find("abc", "b", -1), string.find("abc", "b", -2), string.find("abc", "", 10), string.find("abc", "", 4))
+print(string.match("THE (quick) fox", "%((%a+)%)"), string.match("f(a(b)c)d", "%b()"), string.gsub("THE (quick) fox", "%f[%a]%a+", string.lower))
+print(string.gsub("hello", "l", {l = "L"}), string.gsub("hello", "(h)(e)", function(a, b) return b .. a end), string.gsub("$name is", "%$(%w+)", {name = "bob"}))
+print(string.match("key = value", "^(%w+)%s*=%s*(%w+)$"), string.match("abcabc", "(abc)%1"), string.match("x", "y?x"), string.match("[[x]]", "%[%[(.-)%]%]"))
+print(string.gsub("abc def", "%w+", function(w) if w == "abc" then return nil end return #w end))
+print(pcall(string.gsub, "x", "x", "%2"), pcall(function() return string.gsub("x", "x", "%2") end))
+print(pcall(function() return string.gsub("x", "(x", "") end), pcall(function() return string.find("x", "[a") end))
+print(string.find("aXb", "%u"), string.find("a\0b", "%z"), string.match("0x1F", "^0[xX](%x+)$"), string.match("2024-01-02", "(%d+)-(%d+)-(%d+)"))
+print(string.gsub("a,b,,c", ",", ";"), string.gsub("  a  b  ", "^%s+", ""), string.gsub("path/to/file", "[^/]+$", ""))
+print(string.match("abc", ".-"), string.match("abc", ".-$"), string.match("aaa", "a-b"), string.match("aab", "a-b"), string.find("aaab", "a*ab"))
+print(("x"):rep(3):gsub("x", "%0y"), ("test123"):find("%a+()%d+()"), string.match("ab12", "%a*%d*$"), string.match("", ".*"), string.match("", ".+"))
+print(string.gsub(12, "%d", "x"), string.find(123, 2), string.gsub("abc", "a", 1), string.match(1.5, "%d$"))
+local function f(s) return s:match("^(.-)=(.*)$") end print(f("a=b=c")) print(f("abc")) print((f("k=v")))

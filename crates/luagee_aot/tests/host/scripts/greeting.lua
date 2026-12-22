@@ -1,0 +1,3 @@
+-- A chunk is called with values, and gives values.
+local who, times = ...
+return ("hello " .. who .. "! "):rep(times), select("#", ...)

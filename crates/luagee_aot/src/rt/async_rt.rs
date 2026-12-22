@@ -1,0 +1,541 @@
+//! Coroutines: a compiled function that may yield also exists as an `async fn`, whose state machine Rust builds.
+//!
+//! A suspended coroutine is its future and its own value stack. The one [`Vm`] moves into the cell its coroutine's
+//! code borrows it from for as long as the coroutine runs, so ordinary code still holds a plain `&mut Vm`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+use super::call::Args;
+use super::error::{R, Site, Thrown};
+pub use super::share::Body;
+use super::share::{Lent, Shared};
+use super::value::{NIL, Value};
+use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, Step, Vm};
+
+/// Where a coroutine's code finds the [`Vm`] while it runs: the one place all coroutines share, which names the cell
+/// the state is in. That changes only when code that holds the state itself, no cell, resumes a coroutine; coroutines
+/// that resume one another find it where they left it. No borrow lives across an `await`.
+pub type Cx = Shared<Place>;
+pub struct Place(Lent<Shared<Lent<Vm>>>);
+
+impl Place {
+    #[inline(always)]
+    pub fn cell(&self) -> Shared<Lent<Vm>> {
+        self.0.borrow().clone()
+    }
+
+    #[inline(always)]
+    pub fn with<T>(&self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        f(&mut self.cell().borrow_mut())
+    }
+}
+
+/// [`Entry`](super::Entry) for a function that may yield.
+pub type Entry = fn(Cx, Value, Args) -> Body;
+
+/// Where a coroutine's first arguments are, above its function.
+const BOTTOM: usize = 1;
+
+/// How deep coroutines may resume one another: each level is a native frame.
+const NESTING: u32 = 200;
+
+/// What a coroutine costs in bytes, about: its state and the start of its stack.
+const THREAD_SIZE: isize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Suspended,
+    /// It runs, or waits for one it resumed.
+    Active,
+    Dead,
+}
+
+#[repr(align(64))]
+pub struct Thread {
+    pub status: Status,
+    pub(super) mark: u8,
+    /// What to call, until the first resume.
+    function: Value,
+    /// Its code, when it was resumed and did not end.
+    body: Option<Body>,
+    /// Its values; while it is active, those of the one that resumed it.
+    stack: Box<[Value]>,
+    top: usize,
+    /// Where the next resume puts its values; in a free place, the next one.
+    at: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<Thread>() == 64,
+    "a resume touches one cache line of threads"
+);
+
+impl Thread {
+    pub(super) fn main() -> Thread {
+        Thread::new(NIL, Status::Active)
+    }
+
+    fn new(function: Value, status: Status) -> Thread {
+        Thread {
+            status,
+            function,
+            body: None,
+            stack: Box::default(),
+            top: BOTTOM,
+            at: BOTTOM,
+            mark: 0,
+        }
+    }
+
+    pub(super) fn children(&self, gray: &mut Vec<Value>) {
+        gray.push(self.function);
+        gray.extend_from_slice(&self.stack[..self.top.min(self.stack.len())]);
+    }
+
+    /// Drops what a dead coroutine holds.
+    pub(super) fn release(&mut self) {
+        *self = Thread::new(NIL, Status::Dead);
+    }
+
+    /// Makes a dead one lead to the next free place.
+    pub(super) fn link(&mut self, next: u32) {
+        self.at = next as usize;
+    }
+}
+
+/// Suspends the running coroutine until the next resume.
+struct Suspend(bool);
+
+impl Future for Suspend {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Suspends the running coroutine, which gave up the [`Vm`] with [`Vm::part`], until it is resumed.
+#[inline(always)]
+pub fn pause() -> impl Future<Output = ()> {
+    Suspend(false)
+}
+
+/// `coroutine.yield` of the values at `a`; those of the next resume take their place.
+pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
+    cx.with(|vm| vm.part(a.base, a.n));
+    pause().await;
+    Ok(cx.with(|vm| vm.passed()))
+}
+
+/// [`Vm::resume`] from a coroutine's own code: the state stays in its cell.
+pub fn resume(cx: &Cx, co: Value, a: Args) -> R<Result<usize, Value>> {
+    let cell = cx.cell();
+    let mut vm = cell.borrow_mut();
+    let mut run = match vm.begin(co, a) {
+        Ok(run) => run,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    drop(vm);
+    let polled = advance(&mut run.body);
+    cell.borrow_mut().settle(run, polled)
+}
+
+/// Calls the function `coroutine.wrap` made for a coroutine.
+pub fn call_wrapped(cx: &Cx, f: Value, a: Args) -> R<usize> {
+    let co = cx.with(|vm| vm.funcs[f.at()].up[0]);
+    // Its caller's position goes in front of a string error, as Lua 5.1 does.
+    resume(cx, co, a)?.map_err(|error| cx.with(|vm| vm.error_value(error, 1)))
+}
+
+/// [`Vm::call`] of a function that may yield.
+pub async fn call(cx: &Cx, f: Value, a: Args) -> R<usize> {
+    enter(cx, f, a, 0).await
+}
+
+/// [`Vm::nested`] of a function that may yield.
+pub async fn nested(cx: &Cx, f: Value, a: Args) -> R<usize> {
+    cx.with(|vm| vm.entered(f));
+    let outcome = enter(cx, f, a, CALL).await;
+    cx.with(|vm| vm.left(&outcome));
+    outcome
+}
+
+/// A call `deeper` than the running code.
+async fn enter(cx: &Cx, f: Value, a: Args, deeper: u32) -> R<usize> {
+    enum Entered {
+        Done(usize),
+        Running(Body, Args, u32),
+    }
+    let entered = cx.with(|vm| {
+        let depth = vm.depth;
+        if deeper > 0 && depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
+        let (f, a) = vm.callable(f, a)?;
+        vm.depth = depth + deeper;
+        let Some(entry) = vm.resumable(f) else {
+            let n = vm.call(f, a);
+            vm.depth = depth;
+            return n.map(Entered::Done);
+        };
+        vm.top = a.base + a.n;
+        Ok(Entered::Running(entry(cx.clone(), f, a), a, depth))
+    })?;
+    match entered {
+        Entered::Done(n) => Ok(n),
+        Entered::Running(body, a, depth) => {
+            let n = body.await;
+            cx.with(|vm| (vm.top, vm.depth) = (a.base, depth));
+            n
+        }
+    }
+}
+
+/// `pcall` of a function that may yield.
+pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
+    let f = cx.with(|vm| vm.check_any(a, 0))?;
+    let inner = Args {
+        base: a.base + 1,
+        n: a.n - 1,
+    };
+    let calls = cx.with(|vm| vm.trace_depth());
+    let outcome = nested(cx, f, inner).await;
+    cx.with(|vm| {
+        vm.top = a.base;
+        let given = vm.protected(a, outcome);
+        vm.trace_cut(calls);
+        given
+    })
+}
+
+/// The first result of a nested call that may yield.
+pub async fn invoke(cx: &Cx, f: Value, values: &[Value]) -> R<Value> {
+    let a = cx.with(|vm| vm.args(values));
+    let n = nested(cx, f, a).await?;
+    Ok(cx.with(|vm| vm.result(a, n)))
+}
+
+/// [`Vm::finish`] of a metamethod that may yield.
+pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
+    match step {
+        Step::Value(value) => Ok(value),
+        Step::Call(handler, args, n, event) => {
+            cx.with(|vm| vm.handles(event, site));
+            let a = cx.with(|vm| vm.args(&args[..n]));
+            let n = nested(cx, handler, a).await;
+            let n = n.map_err(|e| cx.with(|vm| vm.at(e, &site.of_event(event))))?;
+            Ok(cx.with(|vm| vm.result(a, n)))
+        }
+    }
+}
+
+/// [`Vm::concat`] whose metamethods may yield.
+pub async fn concat(cx: &Cx, parts: &[Value], site: &Site) -> R<Value> {
+    let a = cx.with(|vm| vm.args(parts));
+    cx.with(|vm| vm.top = a.base + a.n);
+    let mut n = a.n;
+    loop {
+        let step = cx.with(|vm| vm.concat_step(a.base, &mut n, site))?;
+        if let Step::Value(joined) = step {
+            cx.with(|vm| vm.top = a.base);
+            return Ok(joined);
+        }
+        let value = finish(cx, step, site).await?;
+        cx.with(|vm| vm.stack[a.base + n - 1] = value);
+    }
+}
+
+/// A coroutine about to run, and who resumed it.
+struct Run {
+    co: Value,
+    /// Always there: swapped in and out, so that nothing is dropped on the way.
+    body: Option<Body>,
+    from: u32,
+    depth: u32,
+    /// Where the resumer's values are, and those the coroutine gives go.
+    at: Args,
+}
+
+impl Vm {
+    /// The coroutine form of a function, if it may yield.
+    #[inline]
+    pub fn resumable(&self, f: Value) -> Option<Entry> {
+        match self.funcs[f.at()].proto {
+            native @ NATIVE.. => super::lib::coroutine::resumable(Value::func(native - NATIVE)),
+            proto => self.x.program.protos[proto as usize].resumable,
+        }
+    }
+
+    pub fn new_thread(&mut self, function: Value) -> Value {
+        self.allocated(THREAD_SIZE);
+        let thread = Thread::new(function, Status::Suspended);
+        let index = self.x.free.threads.next;
+        if index == 0 {
+            self.x.threads.push(thread);
+            return Value::thread(self.x.threads.len() as u32 - 1);
+        }
+        self.x.free.threads.next = self.x.threads[index as usize].at as u32;
+        self.x.threads[index as usize] = thread;
+        self.forget_trace(Value::thread(index));
+        Value::thread(index)
+    }
+
+    pub fn status(&self, co: Value) -> Status {
+        self.x.threads[co.at()].status
+    }
+
+    /// Leaves `n` values from `base` on for whoever resumed the running coroutine.
+    #[inline(always)]
+    pub fn part(&mut self, base: usize, n: usize) {
+        self.x.transfer = Args { base, n };
+        self.top = base;
+    }
+
+    /// How many values the resume brought, in the place of those the coroutine left.
+    #[inline(always)]
+    pub fn passed(&self) -> usize {
+        self.x.transfer.n
+    }
+
+    /// Runs a coroutine until it yields or ends. The values at `a` go in, those it gives take their place; an error
+    /// it ends with is the inner `Err`.
+    pub fn resume(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
+        let mut run = match self.begin(co, a) {
+            Ok(run) => run,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        // The place's own cell is free unless this code was itself called by a coroutine, which holds it.
+        let polled = match self.x.home.take() {
+            Some(cell) => {
+                let polled = self.lend(&cell, &mut run.body);
+                self.x.home = Some(cell);
+                polled
+            }
+            None => {
+                let place = self.shared_place();
+                let cell = self
+                    .x
+                    .cells
+                    .pop()
+                    .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
+                let outer = place.0.replace(cell.clone());
+                let polled = self.lend(&cell, &mut run.body);
+                place.0.replace(outer);
+                self.x.cells.push(cell);
+                polled
+            }
+        };
+        self.settle(run, polled)
+    }
+
+    /// Runs a coroutine's code with the state in a cell. What stays the same for long is swapped, and what was written
+    /// just now is handed over by itself: read back at once as part of something wider it would have to reach the
+    /// cache first.
+    #[inline(always)]
+    fn lend(&mut self, cell: &Lent<Vm>, body: &mut Option<Body>) -> Poll<R<usize>> {
+        {
+            let mut inner = cell.borrow_mut();
+            exchange(self, &mut inner);
+            (inner.seed, inner.debt) = (self.seed, self.debt);
+            inner.fuel.fill(self.fuel.left());
+            (inner.top, inner.depth) = (self.top, self.depth);
+            std::mem::swap(&mut inner.stack, &mut self.stack);
+        }
+        let polled = advance(body);
+        let mut inner = cell.borrow_mut();
+        exchange(self, &mut inner);
+        (self.debt, self.top) = (inner.debt, inner.top);
+        self.fuel.fill(inner.fuel.left());
+        std::mem::swap(&mut inner.stack, &mut self.stack);
+        polled
+    }
+
+    /// The place coroutines find the state at.
+    fn shared_place(&mut self) -> Cx {
+        if let Some(place) = &self.x.place {
+            return place.clone();
+        }
+        let cell = Shared::new(Lent::new(Vm::hollow()));
+        let place = Shared::new(Place(Lent::new(cell.clone())));
+        (self.x.place, self.x.home) = (Some(place.clone()), Some(cell));
+        place
+    }
+
+    /// Makes a coroutine the running one: its stack is the current one, with the values at `a` where it expects them.
+    #[inline(always)]
+    fn begin(&mut self, co: Value, a: Args) -> Result<Run, Value> {
+        let nested = self.x.nesting >= NESTING;
+        let thread = &mut self.x.threads[co.at()];
+        if thread.status != Status::Suspended || nested {
+            return Err(self.cannot_resume(co));
+        }
+        let given = Args {
+            base: thread.at,
+            n: a.n,
+        };
+        if thread.stack.is_empty() {
+            thread.stack = self.x.stacks.pop().unwrap_or_default();
+        }
+        if given.base + given.n + MARGIN > thread.stack.len() {
+            super::stretch(&mut thread.stack, given.base + given.n);
+        }
+        copy(
+            &mut thread.stack,
+            given.base,
+            &self.stack[a.base..a.base + a.n],
+        );
+        let (mut body, depth) = (None, self.depth);
+        std::mem::swap(&mut body, &mut thread.body);
+        let starts = body.is_none();
+        if starts {
+            body = Some(self.start(co, given));
+        }
+        let x = &mut *self.x;
+        (x.nesting, x.transfer) = (x.nesting + 1, given);
+        let from = std::mem::replace(&mut x.current, co.at() as u32);
+        let thread = &mut x.threads[co.at()];
+        thread.status = Status::Active;
+        self.top = std::mem::replace(&mut thread.top, a.base);
+        std::mem::swap(&mut self.stack, &mut thread.stack);
+        Vm::swap_trace(x, co);
+        if starts {
+            self.trace_cut(0);
+            self.entered(self.stack[0]);
+        }
+        Ok(Run {
+            co,
+            body,
+            from,
+            depth,
+            at: a,
+        })
+    }
+
+    /// The first resume: the function's value stays at the bottom of the stack, which keeps it alive.
+    #[inline(never)]
+    fn start(&mut self, co: Value, given: Args) -> Body {
+        self.depth += CALL;
+        let place = self.shared_place();
+        let thread = &mut self.x.threads[co.at()];
+        let f = thread.function;
+        thread.stack[0] = f;
+        thread.top = given.base + given.n;
+        let entry = self
+            .resumable(f)
+            .unwrap_or(|cx, f, given| Box::pin(async move { cx.with(|vm| vm.call(f, given)) }));
+        entry(place, f, given)
+    }
+
+    /// Goes back to the one that resumed the running coroutine, with the values that gave.
+    #[inline(always)]
+    fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
+        self.depth = run.depth;
+        let out = match polled {
+            Poll::Pending => self.x.transfer,
+            Poll::Ready(Ok(n)) => Args { base: BOTTOM, n },
+            Poll::Ready(Err(thrown)) => return self.broken(&run, thrown),
+        };
+        let thread = leave(&mut self.x, &mut self.stack, &mut self.top, &run);
+        if run.at.base + out.n + MARGIN > self.stack.len() {
+            super::stretch(&mut self.stack, run.at.base + out.n);
+        }
+        copy(
+            &mut self.stack,
+            run.at.base,
+            &thread.stack[out.base..out.base + out.n],
+        );
+        if polled.is_pending() {
+            (thread.status, thread.at) = (Status::Suspended, out.base);
+            std::mem::swap(&mut thread.body, &mut run.body);
+        } else {
+            thread.status = Status::Dead;
+            let stack = std::mem::take(&mut thread.stack);
+            self.keep_stack(stack);
+            self.forget_trace(run.co);
+        }
+        Ok(Ok(out.n))
+    }
+
+    /// Keeps a stack nobody needs for the next coroutine: a few of them, of the size most have.
+    fn keep_stack(&mut self, stack: Box<[Value]>) {
+        if self.x.stacks.len() < 64 && stack.len() <= 1024 {
+            self.x.stacks.push(stack);
+        }
+    }
+
+    #[cold]
+    fn broken(&mut self, run: &Run, thrown: Thrown) -> R<Result<usize, Value>> {
+        let error = self.caught(thrown);
+        leave(&mut self.x, &mut self.stack, &mut self.top, run).release();
+        self.forget_trace(run.co);
+        Ok(Err(error?))
+    }
+
+    #[cold]
+    fn cannot_resume(&mut self, co: Value) -> Value {
+        let refused = match self.status(co) {
+            Status::Suspended => "C stack overflow",
+            Status::Dead => "cannot resume dead coroutine",
+            Status::Active if co.at() == self.x.current as usize => {
+                "cannot resume running coroutine"
+            }
+            Status::Active => "cannot resume non-suspended coroutine",
+        };
+        self.str(refused.as_bytes())
+    }
+}
+
+/// Makes the resumer's stack the current one again.
+#[inline(always)]
+fn leave<'t>(
+    x: &'t mut super::Cold,
+    stack: &mut Box<[Value]>,
+    top: &mut usize,
+    run: &Run,
+) -> &'t mut Thread {
+    (x.current, x.nesting) = (run.from, x.nesting - 1);
+    Vm::swap_trace(x, run.co);
+    let thread = &mut x.threads[run.co.at()];
+    std::mem::swap(top, &mut thread.top);
+    std::mem::swap(stack, &mut thread.stack);
+    thread
+}
+
+/// Runs a coroutine's code up to its next pause.
+#[inline(always)]
+fn advance(body: &mut Option<Body>) -> Poll<R<usize>> {
+    let Some(body) = body else {
+        unreachable!("a coroutine that runs has code");
+    };
+    body.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Swaps what two states hold for long: by itself, whole cache lines at a time; inlined, it would be word by word.
+#[inline(never)]
+fn exchange(a: &mut Vm, b: &mut Vm) {
+    use std::mem::swap;
+    swap(&mut a.tables, &mut b.tables);
+    swap(&mut a.funcs, &mut b.funcs);
+    swap(&mut a.cells, &mut b.cells);
+    swap(&mut a.strs, &mut b.strs);
+    swap(&mut a.s, &mut b.s);
+    swap(&mut a.n, &mut b.n);
+    swap(&mut a.x, &mut b.x);
+}
+
+/// Copies values to a place on a stack: one of them, mostly.
+#[inline(always)]
+fn copy(stack: &mut [Value], at: usize, values: &[Value]) {
+    match values {
+        [] => {}
+        [one] => stack[at] = *one,
+        _ => stack[at..at + values.len()].copy_from_slice(values),
+    }
+}

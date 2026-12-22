@@ -1,0 +1,145 @@
+//! Number kernels, and the one runtime module where floating-point arithmetic is written. Every operation is a single
+//! IEEE-754 binary64 one, or a deterministic kernel of the interpreter's `number` module.
+#![allow(
+    clippy::float_arithmetic,
+    reason = "Lua's numbers are doubles; the runtime's arithmetic is kept here"
+)]
+
+pub use luagee::number::{
+    self, add, for_in_range, mul, neg, parse, sub, to_array_index, to_int32_indefinite, truncate,
+};
+
+/// The one NaN whose bits a program can see (seeds and serialized numbers).
+pub const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+
+/// 3 * 2^51: a double this large has its last bit worth one, so adding an integer of at most 2^51 to it leaves that
+/// integer in the low bits.
+const UNITS: f64 = 6_755_399_441_055_744.0;
+
+/// The integer a double holds, when that is at most 2^51 in magnitude; anything for other doubles. Quicker than a cast,
+/// which first makes sure of the range.
+#[inline(always)]
+pub const fn int(n: f64) -> i64 {
+    (n + UNITS).to_bits().wrapping_sub(UNITS.to_bits()) as i64
+}
+
+/// The integer a double is, if it is one of at most 2^51 in magnitude.
+#[inline(always)]
+pub fn exact(n: f64) -> Option<i64> {
+    let i = int(n);
+    (i as f64 == n).then_some(i)
+}
+
+/// [`to_int32_indefinite`] of an integer.
+#[inline(always)]
+pub fn int32(n: i64) -> i64 {
+    i64::from(i32::try_from(n).unwrap_or(i32::MIN))
+}
+
+/// Where an array has the item of an integer key: past every end for keys no array has.
+#[inline(always)]
+pub fn place(key: i64) -> usize {
+    let at = key.wrapping_sub(1);
+    if cfg!(target_pointer_width = "64") {
+        at as usize
+    } else {
+        usize::try_from(at).unwrap_or(usize::MAX)
+    }
+}
+
+/// `a / b`. LLVM 23.1.0 to 23.1.5, which Rust 1.100 has, takes `0.0 / x` for zero where it can tell that `x` is not NaN,
+/// though it may be zero: a division by zero is kept out of its sight.
+#[inline(always)]
+pub fn div(a: f64, b: f64) -> f64 {
+    if b == 0.0 { by_zero(a, b) } else { a / b }
+}
+
+#[cold]
+#[inline(never)]
+fn by_zero(a: f64, b: f64) -> f64 {
+    if a == 0.0 || a.is_nan() {
+        return NAN;
+    }
+    f64::INFINITY.copysign(a) * 1.0_f64.copysign(b)
+}
+
+/// `a % b`: what is left of `a` after the multiple of `b` below it.
+#[inline(always)]
+pub fn modulo(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        return NAN;
+    }
+    // The interpreter's form finds the floor of most quotients without a call; here it is one instruction.
+    if cfg!(any(target_feature = "sse4.1", target_arch = "aarch64")) {
+        a - (a / b).floor() * b
+    } else {
+        number::modulo(a, b)
+    }
+}
+
+/// The integer remainder with the divisor's sign (`b` is not zero).
+#[inline(always)]
+pub fn imod(a: i64, b: i64) -> i64 {
+    let r = a.wrapping_rem(b);
+    if r != 0 && (r ^ b) < 0 { r + b } else { r }
+}
+
+/// `floor(a / b)` of integers (`b` is not zero).
+#[inline(always)]
+pub fn idiv(a: i64, b: i64) -> i64 {
+    let q = a.wrapping_div(b);
+    if a.wrapping_rem(b) != 0 && (a ^ b) < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// `x ^ y`, with the exponents programs write most answered without the general kernel, to the same bits.
+#[inline(always)]
+pub fn power(x: f64, y: f64) -> f64 {
+    if y == 2.0 {
+        return x * x;
+    }
+    if y == 0.5 && x > 0.0 && x < f64::INFINITY {
+        return x.sqrt();
+    }
+    number::det::pow(x, y)
+}
+
+/// The bit operations' argument: the number modulo 2^32, as `bit.tobit` rounds it.
+#[inline(always)]
+pub fn bits(n: f64) -> i32 {
+    let i = int(n);
+    if i as f64 == n {
+        i as i32
+    } else {
+        number::to_bit(n)
+    }
+}
+
+/// The last integer an integer `for` can reach before a limit that is any number. It is so far from the ends of `i64`
+/// that the distance to any counter is one too.
+#[inline(always)]
+pub fn bound(limit: f64, up: bool) -> i64 {
+    const FAR: f64 = (1_i64 << 62) as f64;
+    let limit = match (limit.is_nan(), up) {
+        // No round begins.
+        (true, true) => -FAR,
+        (true, false) => FAR,
+        (false, true) => limit.floor(),
+        (false, false) => limit.ceil(),
+    };
+    limit.clamp(-FAR, FAR) as i64
+}
+
+/// `math.max`/`math.min` of two numbers, as C's comparison picks them.
+#[inline(always)]
+pub fn max(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+#[inline(always)]
+pub fn min(a: f64, b: f64) -> f64 {
+    if a > b { b } else { a }
+}

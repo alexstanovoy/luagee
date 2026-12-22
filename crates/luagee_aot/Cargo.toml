@@ -1,0 +1,102 @@
+[package]
+name = "luagee_aot"
+description = "Ahead-of-time compiler from Lua 5.1 / LuaJIT-dialect source to safe Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+keywords = ["lua", "compiler", "aot", "transpiler", "luajit"]
+categories = ["compilers", "development-tools"]
+
+[features]
+default = ["compiler"]
+# The transpiler and its command line; a transpiled program needs the runtime (`rt`) alone.
+compiler = []
+# Programs can count fuel (those compiled with `--fuel`); without it the runtime has nothing to count with.
+fuel = []
+# Interpreters may move between threads. A coroutine's resume then costs several times more.
+send = []
+
+[dependencies]
+luagee = { path = "../luagee", version = "1.0.1", default-features = false }
+
+[dev-dependencies]
+luagee = { path = "../luagee", default-features = false, features = ["fs"] }
+
+[[bin]]
+name = "luagee-aot"
+path = "src/main.rs"
+required-features = ["compiler"]
+
+[[test]]
+name = "branches"
+required-features = ["compiler"]
+
+[[test]]
+name = "calls"
+required-features = ["compiler"]
+
+[[test]]
+name = "corpora"
+required-features = ["compiler"]
+
+[[test]]
+name = "fuel"
+required-features = ["compiler"]
+
+[[test]]
+name = "host"
+required-features = ["compiler"]
+
+[[test]]
+name = "loops"
+required-features = ["compiler"]
+
+[[test]]
+name = "numbers"
+required-features = ["compiler"]
+
+[[test]]
+name = "objects"
+required-features = ["compiler"]
+
+[[test]]
+name = "order"
+required-features = ["compiler"]
+
+[[test]]
+name = "patterns"
+required-features = ["compiler"]
+
+[[test]]
+name = "programs"
+required-features = ["compiler"]
+
+[[test]]
+name = "refusals"
+required-features = ["compiler"]
+
+[[test]]
+name = "states"
+required-features = ["compiler"]
+
+[[test]]
+name = "suites"
+required-features = ["compiler"]
+
+[[test]]
+name = "tables"
+required-features = ["compiler"]
+
+[[test]]
+name = "tool"
+required-features = ["compiler"]
+
+[[test]]
+name = "values"
+required-features = ["compiler"]
+
+[lints]
+workspace = true

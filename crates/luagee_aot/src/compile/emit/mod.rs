@@ -1,0 +1,1992 @@
+//! Prints the program as one Rust module.
+//!
+//! Every step of an expression that touches the [`Vm`](crate::rt::Vm) is a `let` of its own, in Lua's order; pure
+//! arithmetic nests. What a function needs (the state, the depth, whether it can fail) is known only once all bodies
+//! are printed, so calls and signatures are printed as marks and filled in at the end: a function that cannot fail
+//! returns its value itself, and one that touches no state takes none, which lets LLVM treat it as arithmetic.
+
+mod access;
+mod calls;
+mod early;
+mod effects;
+mod expr;
+mod fuel;
+mod library;
+mod loops;
+mod parts;
+mod pattern;
+
+use std::fmt::Write;
+use std::ops::Range;
+
+use super::flow::Flow;
+use super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
+use super::map::{HashMap, HashSet};
+use super::plan::{Plan, Repr, Ret, Store};
+use super::ty::{self, FALSE, HEAP, NIL, NUM, Num, STR, Ty};
+use crate::rt::{SHORT_MAX, Value, lib};
+
+/// The values of a native frame that takes the stack room of one unit of depth.
+const FRAME: u32 = 100;
+
+/// Whether code is a value written out that is never collected. A table or function made once has a fixed index too, but
+/// goes when nothing holds it.
+fn is_constant(code: &str) -> bool {
+    let object = ["Value(0xfffc", "Value(0xfffd", "Value(0xfffe"]
+        .iter()
+        .any(|tag| code.starts_with(tag));
+    !object && code.starts_with("Value(0x") || ["NIL", "FALSE", "TRUE"].contains(&code)
+}
+
+/// Options of the generated code.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Count fuel at every call and every round of a loop.
+    pub fuel: bool,
+    /// Keep the calls under way for the errors a host sees, also when the program itself never asks for them.
+    pub trace: bool,
+    /// Calls the program never gets to, by file and line: what one would load need not be known, and to get there is an
+    /// error at run time.
+    pub unreached: Vec<(String, u32)>,
+    /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
+    pub longest: Option<usize>,
+}
+
+/// A value the generated code holds: pure code for it, good until the statement ends.
+#[derive(Clone, Debug)]
+struct Val {
+    code: String,
+    repr: Repr,
+    ty: Ty,
+}
+
+impl Val {
+    /// Whether it is an integer an `i64` holds, whatever form it is in now.
+    fn is_int(&self) -> bool {
+        Repr::of(&self.ty) == Repr::Int
+    }
+}
+
+/// The values of a list.
+enum Values {
+    List(Vec<Val>),
+    /// `n` values at `stack[base..]`.
+    Stack {
+        base: String,
+        n: String,
+    },
+    /// The same, but the function's own varargs: nothing may be written there.
+    Varargs {
+        base: String,
+        n: String,
+    },
+}
+
+/// A function's printed body and what running it takes.
+#[derive(Default)]
+struct Text {
+    head: String,
+    body: String,
+    calls: Vec<FuncId>,
+    vm: bool,
+    depth: bool,
+    throws: bool,
+    /// It can fail with an error its caller must place.
+    pending: bool,
+    /// Where it calls a function on a cycle of calls, itself perhaps: what a stack overflow is blamed on.
+    recursion: Option<String>,
+    /// It has slots on the shadow stack to give back.
+    framed: bool,
+    /// It calls itself in tail position: a loop.
+    repeats: bool,
+    is_async: bool,
+}
+
+/// The longest code of a function that is unrolled into itself.
+const UNROLLED: usize = 3000;
+
+/// Marks the final pass replaces.
+const MARK: char = '\u{1}';
+const END: char = '\u{2}';
+
+/// Where a statement of a function's own block ends.
+const CUT: char = '\u{4}';
+
+pub struct Emit<'a, 'f> {
+    flow: &'a Flow<'f>,
+    plan: &'a Plan,
+    options: &'a Options,
+    strings: Vec<Name>,
+    keys: HashMap<Name, usize>,
+    /// Texts besides the constant strings, by their numbers after those.
+    texts: Vec<Name>,
+    text_of: HashMap<Vec<Name>, usize>,
+    /// A chunk's text, a line, and where the operands' names begin and how many there are.
+    sites: Vec<Site>,
+    site_of: HashMap<Site, usize>,
+    datas: Vec<Vec<String>>,
+    /// Compiled patterns, by their text and whether a `^` anchors it.
+    patterns: Vec<((Name, bool), String)>,
+    // The function being printed.
+    cur: FuncId,
+    twin: bool,
+    text: Text,
+    temps: usize,
+    /// Shadow stack slots in use, and the most in this statement and ever.
+    slots: usize,
+    peak: usize,
+    most_slots: usize,
+    /// Objects loops hold that no variable names.
+    hidden: Vec<String>,
+    /// The reads made before the loops being printed.
+    early: Vec<(early::Path, Val)>,
+    again: Option<Again>,
+    scope: Vec<VarId>,
+    /// Variables declared before a labelled block they are set in.
+    hoisted: HashSet<VarId>,
+    /// The numbers of the loops being printed, for `break`.
+    loops: Vec<usize>,
+    /// How to jump to each label from where it can be seen, and the loop a jump back ends a round of.
+    jumps: HashMap<usize, (String, Option<usize>)>,
+    /// The next block printed is a function's own.
+    outermost: bool,
+    /// What the next call printed is for.
+    wanted: Wanted,
+    /// The call being printed is in tail position: its errors are its caller's caller's.
+    in_tail: bool,
+    /// The call being printed is a protected one, made here: its error is not passed on.
+    protecting: Option<String>,
+    /// Functions called through their value: they need entries that take any arguments.
+    by_value: HashSet<FuncId>,
+    /// Functions whose calls can be left out when nobody uses their results.
+    pure: HashSet<FuncId>,
+}
+
+/// A read whose place among the hash entries of a table the same statement writes to.
+struct Again {
+    read: usize,
+    /// The value written, by its number.
+    write: usize,
+    /// The variable that keeps the place.
+    place: String,
+}
+
+/// How a call's results are used.
+#[derive(Clone, Copy)]
+struct Wanted {
+    /// They are the function's own results.
+    tail: bool,
+    /// Their number shows.
+    open: bool,
+    /// This many are used at most.
+    most: usize,
+}
+
+impl Default for Wanted {
+    fn default() -> Wanted {
+        Wanted {
+            tail: false,
+            open: false,
+            most: usize::MAX,
+        }
+    }
+}
+
+type Site = (usize, u32, usize, usize);
+
+/// Prints a program.
+pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
+    let mut emit = Emit {
+        flow,
+        plan,
+        options,
+        strings: Vec::new(),
+        keys: HashMap::default(),
+        texts: Vec::new(),
+        text_of: HashMap::default(),
+        sites: Vec::new(),
+        site_of: HashMap::default(),
+        datas: Vec::new(),
+        patterns: Vec::new(),
+        cur: 0,
+        twin: false,
+        text: Text::default(),
+        temps: 0,
+        slots: 0,
+        peak: 0,
+        most_slots: 0,
+        hidden: Vec::new(),
+        early: Vec::new(),
+        again: None,
+        scope: Vec::new(),
+        hoisted: HashSet::default(),
+        loops: Vec::new(),
+        jumps: HashMap::default(),
+        outermost: false,
+        wanted: Wanted::default(),
+        in_tail: false,
+        protecting: None,
+        by_value: std::iter::once(flow.main).collect(),
+        pure: HashSet::default(),
+    };
+    emit.find_pure();
+    for (f, info) in flow.infos.iter().enumerate() {
+        if info.callers.iter().any(|caller| !caller.direct) {
+            emit.by_value.insert(f);
+        }
+    }
+    emit.by_value
+        .extend(flow.modules.values().filter(|_| flow.by_value));
+    let mut texts: HashMap<(FuncId, bool), Text> = HashMap::default();
+    let reached: Vec<FuncId> = (0..flow.hir.funcs.len())
+        .filter(|f| flow.infos[*f].reached)
+        .collect();
+    for &f in &reached {
+        texts.insert((f, false), emit.function(f, false));
+        if plan.funcs[f].twin {
+            texts.insert((f, true), emit.function(f, true));
+        }
+    }
+    emit.finish(&reached, texts)
+}
+
+impl Emit<'_, '_> {
+    // --- functions ------------------------------------------------------------------------------------------
+
+    fn function(&mut self, f: FuncId, twin: bool) -> Text {
+        let (flow, plan) = (self.flow, self.plan);
+        let func = &flow.hir.funcs[f];
+        (self.cur, self.twin, self.temps) = (f, twin, 0);
+        self.slots = plan.funcs[f].root_of.len();
+        (self.peak, self.most_slots) = (self.slots, self.slots);
+        self.text = Text {
+            is_async: twin,
+            ..Text::default()
+        };
+        self.scope.clear();
+        self.hidden.clear();
+        self.early.clear();
+        self.hoisted.clear();
+        self.jumps.clear();
+        let recursive = plan.funcs[f].recursive;
+        // Parameters arrive typed; captured and changed ones move to their cells.
+        let mut params = String::new();
+        if self.needs_self(f) {
+            params.push_str("me: Value, ");
+        }
+        for &param in &func.params {
+            let repr = plan.vars[param].repr;
+            write!(params, "mut p{param}: {}, ", rust(repr)).ok();
+        }
+        if func.vararg {
+            params.push_str("va: Args, ");
+        }
+        if flow.infos[f].asks_caller {
+            self.text.vm = true;
+            self.line("let caller: Value = vm.x.caller;");
+        }
+        for (i, &up) in plan.funcs[f].ups.iter().enumerate() {
+            let var = &plan.vars[up];
+            let raw = match i {
+                0..3 => format!("vm.funcs[me.at()].up[{i}]"),
+                _ => format!("vm.funcs[me.at()].more[{}]", i - 3),
+            };
+            self.text.vm = true;
+            let repr = if var.store == Store::Cell {
+                Repr::Value
+            } else {
+                var.repr
+            };
+            let code = self.decode(&raw, repr);
+            self.line(&format!("let x{up}: {} = {code};", rust(repr)));
+        }
+        let holds = |var: &&VarId| plan.vars[**var].repr == Repr::Value;
+        if recursive && plan.funcs[f].allocates {
+            let mut live: Vec<String> = func
+                .params
+                .iter()
+                .filter(holds)
+                .map(|p| format!("p{p}"))
+                .collect();
+            live.extend(
+                plan.funcs[f]
+                    .ups
+                    .iter()
+                    .filter(|up| self.is_object(**up))
+                    .map(|p| format!("x{p}")),
+            );
+            live.extend(self.needs_self(f).then(|| "me".to_owned()));
+            self.poll(live);
+        }
+        if plan.funcs[f].collects && self.needs_self(f) {
+            // Whoever called it may hold it no longer.
+            self.protect(&Val {
+                code: "me".to_owned(),
+                repr: Repr::Value,
+                ty: Ty::BOTTOM,
+            });
+        }
+        for &up in &plan.funcs[f].ups {
+            self.scope.push(up);
+            self.keep(up);
+        }
+        for &param in &func.params {
+            self.enter_param(param);
+        }
+        self.burn(fuel::block(&func.body));
+        self.text.body.push(CUT);
+        self.outermost = true;
+        // Rust wants a value at the end even where control cannot get.
+        self.block(&func.body);
+        self.give(Values::List(Vec::new()));
+        if self.text.repeats {
+            self.text.body.insert_str(0, "'tail: loop {\n");
+            self.line("}");
+        }
+        let mut text = std::mem::take(&mut self.text);
+        let mut head = String::new();
+        if recursive {
+            text.depth = true;
+            text.throws = true;
+            head.push_str("if d > CALL_DEPTH { return Err(Thrown); }\n");
+        }
+        let framed = self.most_slots > 0;
+        if framed || plan.funcs[f].ret == Some(Ret::Stack) {
+            text.vm = true;
+            match framed {
+                true => writeln!(head, "let fp = vm.enter({});", self.most_slots).ok(),
+                false => writeln!(head, "let fp = vm.top;").ok(),
+            };
+        }
+        text.framed = framed;
+        text.body.insert_str(0, &head);
+        text.head = params;
+        text
+    }
+
+    /// Whether a function takes its own object: for what it captured, its environment, or its name.
+    fn needs_self(&self, f: FuncId) -> bool {
+        let func = &self.flow.hir.funcs[f];
+        let by_name = func.own_name.is_some_and(|own| {
+            self.plan.names_itself(self.flow, f, own)
+                && self.plan.constant(&self.plan.vars[own].ty).is_none()
+        });
+        !self.plan.funcs[f].ups.is_empty()
+            || by_name
+            || self.has_own_globals(f)
+            || self.flow.infos[f].names_itself
+    }
+
+    /// Whether a function's globals may be another table than the program's.
+    fn has_own_globals(&self, f: FuncId) -> bool {
+        let env = &self.flow.locs[self.flow.infos[f].env].ty;
+        self.plan.constant(env).is_none()
+    }
+
+    fn enter_param(&mut self, param: VarId) {
+        let plan = &self.plan.vars[param];
+        self.declare(
+            param,
+            Val {
+                code: format!("p{param}"),
+                repr: plan.repr,
+                ty: plan.ty.clone(),
+            },
+        );
+    }
+
+    // --- text -----------------------------------------------------------------------------------------------
+
+    fn line(&mut self, code: &str) {
+        self.text.body.push_str(code);
+        self.text.body.push('\n');
+    }
+
+    fn temp(&mut self) -> String {
+        self.temps += 1;
+        format!("t{}", self.temps)
+    }
+
+    /// Binds code to a new name.
+    fn bind(&mut self, code: &str, repr: Repr, ty: Ty) -> Val {
+        let name = self.temp();
+        self.line(&format!("let {name}: {} = {code};", rust(repr)));
+        Val {
+            code: name,
+            repr,
+            ty,
+        }
+    }
+
+    /// Binds a [`Value`] and takes the form its type allows. An integer is only made one where it is used as such.
+    fn bind_value(&mut self, code: &str, ty: Ty) -> Val {
+        let repr = match Repr::of(&ty) {
+            Repr::Int => Repr::Value,
+            repr => repr,
+        };
+        let code = self.decode(code, repr);
+        self.bind(&code, repr, ty)
+    }
+
+    /// Prints into a side buffer; what was printed is returned.
+    fn aside<T>(&mut self, print: impl FnOnce(&mut Self) -> T) -> (T, String) {
+        let before = std::mem::take(&mut self.text.body);
+        let result = print(self);
+        (result, std::mem::replace(&mut self.text.body, before))
+    }
+
+    /// The place of an operation that can fail, and its operands' names.
+    fn site(&mut self, line: u32, names: &[Vec<u8>]) -> String {
+        let chunk = Name::from(
+            self.flow.hir.chunks[self.flow.hir.funcs[self.cur].chunk]
+                .shown
+                .as_bytes(),
+        );
+        let last = names
+            .iter()
+            .rposition(|n| !n.is_empty())
+            .map_or(0, |i| i + 1);
+        let names: Vec<Name> = names[..last].iter().map(|n| Name::from(&n[..])).collect();
+        let count = names.len();
+        let site = (self.texts(vec![chunk]), line, self.texts(names), count);
+        let index = *self.site_of.entry(site).or_insert_with(|| {
+            self.sites.push(site);
+            self.sites.len() - 1
+        });
+        format!("&S[{index}]")
+    }
+
+    /// The number of the first of some texts that follow each other.
+    fn texts(&mut self, texts: Vec<Name>) -> usize {
+        *self.text_of.entry(texts).or_insert_with_key(|texts| {
+            self.texts.extend(texts.iter().cloned());
+            self.texts.len() - texts.len()
+        })
+    }
+
+    /// A constant string's value.
+    fn key(&mut self, s: &[u8]) -> String {
+        if s.len() <= SHORT_MAX {
+            return format!("Value({:#x})", Value::short(s).0);
+        }
+        if let Some(i) = crate::rt::NAMES.iter().position(|n| *n == s) {
+            return format!("Value({:#x})", Value::heap_str(i as u32, false).0);
+        }
+        let name: Name = s.into();
+        let index = *self.keys.entry(name.clone()).or_insert_with(|| {
+            self.strings.push(name);
+            self.strings.len() - 1
+        });
+        let index = (crate::rt::NAMES.len() + index) as u32;
+        format!(
+            "Value({:#x})",
+            Value::heap_str(index, s.len() > crate::rt::INTERNED).0
+        )
+    }
+
+    /// `?` for a runtime operation that places its own errors.
+    fn fails(&mut self) -> &'static str {
+        self.text.throws = true;
+        "?"
+    }
+
+    /// `?` for a library function's result: its errors are placed here, or by the caller of a tail call.
+    fn fails_at(&mut self, site: &str) -> String {
+        self.text.throws = true;
+        self.text.vm = true;
+        if self.in_tail {
+            self.text.pending = true;
+            return format!(".map_err(|e| vm.in_tail(e, {site}))?");
+        }
+        format!(".map_err(|e| vm.at(e, {site}))?")
+    }
+
+    // --- forms of values ------------------------------------------------------------------------------------
+
+    fn decode(&self, code: &str, repr: Repr) -> String {
+        match repr {
+            Repr::Int => format!("{code}.i()"),
+            Repr::Float => format!("{code}.f()"),
+            Repr::Bool => format!("({code} == TRUE)"),
+            Repr::Value => code.to_owned(),
+        }
+    }
+
+    fn encode(&self, code: &str, repr: Repr) -> String {
+        match repr {
+            Repr::Int => format!("Value::int({code})"),
+            Repr::Float => format!("Value::num({code})"),
+            Repr::Bool => format!("Value::bool({code})"),
+            Repr::Value => code.to_owned(),
+        }
+    }
+
+    /// A value in another form. A number that is a constant is written as one.
+    fn to(&self, val: &Val, repr: Repr) -> String {
+        if let (Some(value), true) = (
+            self.plan.constant(&val.ty),
+            repr != Repr::Value || val.repr != Repr::Value,
+        ) {
+            return literal(value, repr);
+        }
+        match (val.repr, repr) {
+            (a, b) if a == b => val.code.clone(),
+            (Repr::Int, Repr::Float) => format!("({} as f64)", val.code),
+            (Repr::Float, Repr::Int) => format!("num::int({})", val.code),
+            (Repr::Value, _) => self.decode(&val.code, repr),
+            (_, Repr::Value) => self.encode(&val.code, val.repr),
+            // Code no execution reaches.
+            (_, Repr::Bool) => "false".to_owned(),
+            (_, Repr::Int) => "0".to_owned(),
+            (_, Repr::Float) => "0.0".to_owned(),
+        }
+    }
+
+    fn value(&self, val: &Val) -> String {
+        self.to(val, Repr::Value)
+    }
+
+    fn constant(&self, value: Value, ty: &Ty) -> Val {
+        let repr = Repr::of(ty);
+        Val {
+            code: literal(value, repr),
+            repr,
+            ty: ty.clone(),
+        }
+    }
+
+    fn nil(&self) -> Val {
+        self.constant(crate::rt::NIL, &Ty::NIL)
+    }
+
+    /// Whether a value is something the collector must be told of. Objects the code names are never collected.
+    fn holds_object(&self, val: &Val) -> bool {
+        val.repr == Repr::Value
+            && (val.ty.has(HEAP) || val.ty.is_bottom())
+            && !self.plan.is_pinned(&val.ty)
+            && !is_constant(&val.code)
+    }
+
+    fn is_object(&self, var: VarId) -> bool {
+        let plan = &self.plan.vars[var];
+        plan.store == Store::Cell
+            || (plan.store == Store::Local
+                && plan.repr == Repr::Value
+                && plan.ty.has(HEAP)
+                && !self.plan.is_pinned(&plan.ty))
+    }
+
+    // --- collection -----------------------------------------------------------------------------------------
+
+    /// Copies a variable that must outlive a collection to its shadow stack slot.
+    fn keep(&mut self, var: VarId) {
+        if let Some(slot) = self.plan.funcs[self.cur].root_of.get(&var) {
+            self.text.vm = true;
+            self.line(&format!("vm.stack[fp + {slot}] = x{var};"));
+        }
+    }
+
+    /// Keeps a value no variable holds while the code after it runs; the slots are free again after the statement.
+    fn protect(&mut self, val: &Val) {
+        if self.holds_object(val) {
+            let slot = self.slots;
+            self.slots += 1;
+            self.peak = self.peak.max(self.slots);
+            self.most_slots = self.most_slots.max(self.slots);
+            self.text.vm = true;
+            self.line(&format!("vm.stack[fp + {slot}] = {};", val.code));
+        }
+    }
+
+    fn poll(&mut self, live: Vec<String>) {
+        self.text.vm = true;
+        // Finalizers may fail; without any, collecting cannot.
+        let (ignored, fails) = if self.plan.lexical {
+            ("", self.fails())
+        } else {
+            ("_ = ", "")
+        };
+        self.line(&format!("{ignored}vm.poll(&[{}]){fails};", live.join(", ")));
+    }
+
+    /// Whether evaluating an expression can collect.
+    fn collects(&self, e: &Expr) -> bool {
+        let mut found = self.plan.polls.contains(&e.id)
+            && self.plan.funcs[self.cur].collects
+            && self.is_collecting(e.id);
+        e.children(&mut |child| found |= self.collects(child));
+        found
+    }
+
+    fn is_collecting(&self, site: usize) -> bool {
+        self.plan.polls.contains(&site)
+    }
+
+    /// Pays for code, if the program counts fuel.
+    fn burn(&mut self, work: u32) {
+        if self.options.fuel {
+            self.text.vm = true;
+            let fails = self.fails();
+            self.line(&format!("vm.burn({work}){fails};"));
+        }
+    }
+
+    /// The end of a loop's round: fuel for what it did, and a collection if enough was allocated.
+    fn round(&mut self, id: usize, work: u32) {
+        self.burn(work);
+        if self.plan.polls.contains(&id) {
+            let mut live: Vec<String> = self.hidden.clone();
+            for &var in &self.scope {
+                let plan = &self.plan.funcs[self.cur];
+                let needed = plan.last.get(&var).is_some_and(|last| *last >= id);
+                if needed
+                    && self.is_object(var)
+                    && !self.is_placeless(var)
+                    && !plan.root_of.contains_key(&var)
+                {
+                    live.push(format!("x{var}"));
+                }
+            }
+            self.poll(live);
+        }
+    }
+
+    // --- statements -----------------------------------------------------------------------------------------
+
+    /// Prints a block; false when control never leaves its end.
+    fn block(&mut self, block: &Block) -> bool {
+        let depth = self.scope.len();
+        let falls = self.statements(&block.statements);
+        self.scope.truncate(depth);
+        falls
+    }
+
+    /// A statement list. One label is a labelled block that jumps forward leave, or a labelled loop that jumps back
+    /// repeat; among several, a counter says which part comes next.
+    fn statements(&mut self, statements: &[Stat]) -> bool {
+        let outermost = std::mem::take(&mut self.outermost);
+        let labels: Vec<(usize, usize)> = statements
+            .iter()
+            .filter_map(|s| {
+                if let Stat::Label { label, id } = s {
+                    Some((*label, *id))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let [(label, id)] = labels[..] else {
+            return match labels.is_empty() {
+                true => statements.iter().all(|statement| {
+                    let falls = self.statement(statement);
+                    self.text.body.extend(outermost.then_some(CUT));
+                    falls
+                }),
+                false => self.segments(statements, &labels),
+            };
+        };
+        let at = statements
+            .iter()
+            .position(|s| matches!(s, Stat::Label { .. }))
+            .unwrap_or(0);
+        let (before, after) = (&statements[..at], &statements[at + 1..]);
+        let mut falls = true;
+        if before.iter().any(|s| s.jumps_to(label)) {
+            // A variable the rest can see is declared outside of the block that sets it.
+            self.hoist_all(before);
+            self.jumps
+                .insert(label, (format!("break 'g{label};"), None));
+            self.line(&format!("'g{label}: {{"));
+            self.statements(before);
+            self.line("}");
+        } else {
+            falls = self.statements(before);
+        }
+        if after.iter().any(|s| s.jumps_to(label)) {
+            self.jumps
+                .insert(label, (format!("continue 'g{label};"), Some(id)));
+            self.line(&format!("'g{label}: loop {{"));
+            falls = self.statements(after);
+            if falls {
+                self.line(&format!("break 'g{label};"));
+            }
+            self.line("}");
+            return falls;
+        }
+        falls && self.statements(after)
+    }
+
+    fn segments(&mut self, statements: &[Stat], labels: &[(usize, usize)]) -> bool {
+        let first = labels[0].0;
+        self.hoist_all(statements);
+        self.line(&format!("let mut at{first} = 0;\n'g{first}: loop {{"));
+        let mut falls = true;
+        for (i, part) in statements
+            .split(|s| matches!(s, Stat::Label { .. }))
+            .enumerate()
+        {
+            self.line(&format!("if at{first} == {i} {{"));
+            for (j, &(label, id)) in labels.iter().enumerate() {
+                let jump = format!("{{ at{first} = {}; continue 'g{first}; }}", j + 1);
+                self.jumps.insert(label, (jump, (j < i).then_some(id)));
+            }
+            falls = self.statements(part);
+            if falls {
+                self.line(&format!("at{first} = {};", i + 1));
+            }
+            self.line("}");
+        }
+        self.line("break;\n}");
+        falls
+    }
+
+    fn hoist_all(&mut self, statements: &[Stat]) {
+        for statement in statements {
+            if let Stat::Local { vars, .. } = statement {
+                vars.iter().for_each(|var| self.hoist(*var));
+            }
+        }
+    }
+
+    fn hoist(&mut self, var: VarId) {
+        let plan = &self.plan.vars[var];
+        if self.hoisted.insert(var) && !matches!(plan.store, Store::Static(_)) {
+            let repr = if plan.store == Store::Cell {
+                Repr::Value
+            } else {
+                plan.repr
+            };
+            self.line(&format!("let mut x{var}: {} = {};", rust(repr), zero(repr)));
+        }
+    }
+
+    fn statement(&mut self, statement: &Stat) -> bool {
+        let slots = self.slots;
+        let outer = std::mem::replace(&mut self.peak, slots);
+        let falls = self.print(statement);
+        if falls && self.plan.lexical {
+            self.forget(statement, slots..self.peak);
+        }
+        self.peak = self.peak.max(outer);
+        self.slots = slots;
+        falls
+    }
+
+    /// Clears the slots of a statement's values and of the variables in its blocks: a program that can tell what is
+    /// collected must not find that they are still there.
+    fn forget(&mut self, statement: &Stat, values: Range<usize>) {
+        let mut vars = Vec::new();
+        statement.declared(&mut vars);
+        let roots = &self.plan.funcs[self.cur].root_of;
+        let slots: Vec<usize> = vars
+            .iter()
+            .filter_map(|var| roots.get(var).copied())
+            .chain(values)
+            .collect();
+        for slot in slots {
+            self.text.vm = true;
+            self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
+        }
+    }
+
+    fn print(&mut self, statement: &Stat) -> bool {
+        match statement {
+            Stat::Call(call) if self.is_pure(call) => {}
+            Stat::Call(call) => {
+                self.call_for_effect(call);
+                return !self
+                    .flow
+                    .many
+                    .get(&call.id)
+                    .is_some_and(super::flow::Many::diverges);
+            }
+            Stat::Local { vars, values }
+                if vars.iter().all(|v| self.plan.is_unread(self.flow, *v))
+                    && values.iter().all(|v| self.is_pure(v)) =>
+            {
+                if values.iter().all(|value| matches!(value.kind, Kind::Nil)) {
+                    vars.iter().for_each(|var| self.let_go(*var));
+                }
+                self.scope.extend(vars);
+            }
+            Stat::Local { vars, values } => {
+                let values = self.take(values, vars.len());
+                for (&var, val) in vars.iter().zip(values) {
+                    self.declare(var, val);
+                }
+            }
+            Stat::Assign {
+                targets,
+                values,
+                line,
+            } => self.assign(targets, values, *line),
+            Stat::Do(body) => {
+                self.line("{");
+                let falls = self.block(body);
+                self.line("}");
+                return falls;
+            }
+            Stat::While {
+                condition,
+                body,
+                id,
+            } => return self.while_loop(condition, body, *id),
+            Stat::Repeat {
+                body,
+                condition,
+                id,
+            } => return self.repeat_loop(body, condition, *id),
+            Stat::If { arms, otherwise } => return self.conditional(arms, otherwise.as_ref()),
+            Stat::NumericFor {
+                var,
+                range,
+                body,
+                line,
+                id,
+            } => self.numeric_for(*var, range, body, *line, *id),
+            Stat::GenericFor {
+                vars,
+                values,
+                body,
+                line,
+                step,
+                id,
+            } => {
+                self.generic_for(vars, values, body, *line, (*step, *id));
+            }
+            Stat::Return(values, _) => {
+                self.return_values(values);
+                return false;
+            }
+            Stat::Break => {
+                let current = self.loops.last().copied().unwrap_or(0);
+                self.line(&format!("break 'l{current};"));
+                return false;
+            }
+            Stat::Goto(label) => {
+                let (jump, back) = self.jumps[label].clone();
+                if let Some(id) = back {
+                    self.round(id, 1);
+                }
+                self.line(&jump);
+                return false;
+            }
+            Stat::Label { .. } => unreachable!("labels split their block"),
+        }
+        true
+    }
+
+    /// Whether a variable needs no place: all know what it holds, or nobody asks.
+    fn is_placeless(&self, var: VarId) -> bool {
+        self.plan.is_pinned(&self.plan.vars[var].ty) || self.plan.is_unread(self.flow, var)
+    }
+
+    /// Clears the slot of the variable another stands for from here on.
+    fn let_go(&mut self, var: VarId) {
+        let old = self.flow.hir.vars[var].replaces;
+        if let Some(slot) = old.and_then(|old| self.plan.funcs[self.cur].root_of.get(&old)) {
+            self.text.vm = true;
+            self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
+        }
+    }
+
+    /// Declares a variable with its first value.
+    fn declare(&mut self, var: VarId, val: Val) {
+        let plan = &self.plan.vars[var];
+        self.scope.push(var);
+        if self.plan.lexical || val.ty.only(NIL) {
+            self.let_go(var);
+        }
+        if self.is_placeless(var) {
+            return;
+        }
+        match plan.store {
+            Store::Static(_) => self.store(var, val),
+            Store::Local => {
+                let code = self.fit(&val, plan.repr);
+                match self.hoisted.contains(&var) {
+                    true => self.line(&format!("x{var} = {code};")),
+                    false => self.line(&format!("let mut x{var}: {} = {code};", rust(plan.repr))),
+                }
+                self.keep(var);
+            }
+            Store::Cell => {
+                let code = self.value(&val);
+                self.text.vm = true;
+                let (set, ty) = if self.hoisted.contains(&var) {
+                    ("", "")
+                } else {
+                    ("let mut ", ": Value")
+                };
+                self.line(&format!("{set}x{var}{ty} = vm.new_cell({code});"));
+                self.keep(var);
+            }
+        }
+    }
+
+    /// A value in the form its variable has; a nil no code reads becomes any value of that form.
+    fn fit(&self, val: &Val, repr: Repr) -> String {
+        if repr != Repr::Value && val.ty.only(NIL) {
+            zero(repr).to_owned()
+        } else {
+            self.to(val, repr)
+        }
+    }
+
+    /// Assigns a variable already declared.
+    fn store(&mut self, var: VarId, val: Val) {
+        let plan = &self.plan.vars[var];
+        if self.is_placeless(var) {
+            return;
+        }
+        let code = self.fit(&val, plan.repr);
+        match plan.store {
+            Store::Local => {
+                self.line(&format!("x{var} = {code};"));
+                self.keep(var);
+            }
+            Store::Static(k) => {
+                self.text.vm = true;
+                let int = plan.repr == Repr::Int;
+                let (bank, code) = if int {
+                    ("n", code)
+                } else {
+                    ("s", self.encode(&code, plan.repr))
+                };
+                self.line(&format!("vm.{bank}[{k}] = {code};"));
+            }
+            Store::Cell => {
+                self.text.vm = true;
+                let code = self.encode(&code, plan.repr);
+                self.line(&format!("vm.cells[x{var}.at()] = {code};"));
+            }
+        }
+    }
+
+    /// Keeps a value from what the rest of its statement changes.
+    fn hold(&mut self, val: &mut Val) {
+        if self.plan.constant(&val.ty).is_none() && !val.code.starts_with('t') {
+            *val = self.bind(&val.code.clone(), val.repr, val.ty.clone());
+        }
+    }
+
+    /// Has the read of `t[k]` in `t[k] = (t[k] or 0) + 1` keep its place for the write, if it looks among hash entries.
+    fn expect_again(&mut self, target: &Expr, value: &Expr) {
+        self.again = None;
+        let Kind::Index(_, key) = &target.kind else {
+            return;
+        };
+        let ty = self.ty(key);
+        let is_name = ty.only(STR | NIL) && ty.strings().is_some();
+        if ty.has(NUM) || is_name {
+            return;
+        }
+        if let Some(read) = self.reread(target, value) {
+            let place = self.temp();
+            self.line(&format!("let mut {place}: usize = usize::MAX;"));
+            self.again = Some(Again {
+                read,
+                write: value.id,
+                place,
+            });
+        }
+    }
+
+    fn assign(&mut self, targets: &[Expr], values: &[Expr], line: u32) {
+        let sets = |var| {
+            let mut targets = targets.iter();
+            targets.any(|target| matches!(target.kind, Kind::Var(set) if set == var))
+        };
+        let mut places = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let place = match &target.kind {
+                Kind::Index(o, k) => {
+                    let (mut object, mut key) = (self.expr(o), self.expr(k));
+                    for (e, val) in [(o, &mut object), (k, &mut key)] {
+                        // It is what it is now, whatever is stored before.
+                        let steady = matches!(e.kind, Kind::Var(var) if !sets(var));
+                        if targets.len() > 1 && !steady {
+                            self.hold(val);
+                        }
+                    }
+                    let rest: Vec<&Expr> = targets[i + 1..].iter().chain(values).collect();
+                    if rest.iter().any(|e| self.collects(e)) {
+                        self.protect(&object);
+                        self.protect(&key);
+                    }
+                    Some((object, key))
+                }
+                _ => None,
+            };
+            places.push(place);
+        }
+        if let ([target], [value]) = (targets, values) {
+            self.expect_again(target, value);
+        }
+        let mut vals = self.take(values, targets.len());
+        if targets.len() > 1 {
+            // Every value is read before the first is stored.
+            vals.iter_mut().for_each(|val| self.hold(val));
+        }
+        // Metamethods the stores call are known by the last value's number.
+        let id = values.last().map_or(usize::MAX, |v| v.id);
+        for ((target, place), val) in targets.iter().zip(places).zip(vals).rev() {
+            match (&target.kind, place) {
+                (Kind::Var(var), _) => self.store(*var, val),
+                (Kind::Global(name), _) => self.set_global(name, val, (line, id)),
+                (Kind::Index(o, k), Some((object, key))) => {
+                    // The interpreter names a table by its variable where `__newindex` leads to nothing that can be
+                    // indexed, too, but not when it stores what it computed under a constant name.
+                    let literal = |e: &Expr| {
+                        matches!(
+                            e.kind,
+                            Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_)
+                        )
+                    };
+                    let computed = targets.len() > 1 || !values.first().is_some_and(literal);
+                    let names = match matches!(k.kind, Kind::Str(_)) && computed {
+                        true => vec![&**o],
+                        false => vec![&**o, &**o],
+                    };
+                    self.set_field(&object, &key, &val, (line, id), &names)
+                }
+                _ => unreachable!("the parser accepts no other target"),
+            }
+        }
+    }
+
+    // --- control --------------------------------------------------------------------------------------------
+
+    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> bool {
+        let Some(((condition, body), rest)) = arms.split_first() else {
+            return otherwise.is_none_or(|body| self.block(body));
+        };
+        let tested = self.flow.types[condition.id].clone();
+        let falsy = NIL | FALSE;
+        if !tested.is_bottom() && tested.only(falsy) {
+            self.effect(condition);
+            return self.conditional(rest, otherwise);
+        }
+        let test = self.condition(condition);
+        if !tested.is_bottom() && !tested.has(falsy) {
+            self.line("{");
+            let falls = self.block(body);
+            self.line("}");
+            return falls;
+        }
+        self.line(&format!("if {test} {{"));
+        let mut falls = self.block(body);
+        let (rest_falls, printed) = self.aside(|p| p.conditional(rest, otherwise));
+        falls |= rest_falls;
+        if printed.is_empty() {
+            self.line("}");
+        } else {
+            self.line("} else {");
+            self.text.body.push_str(&printed);
+            self.line("}");
+        }
+        falls
+    }
+
+    /// Prints `body` as a loop that `break` leaves.
+    fn looped(&mut self, head: &str, body: impl FnOnce(&mut Self)) {
+        self.temps += 1;
+        let number = self.temps;
+        self.line(&format!("'l{number}: {head} {{"));
+        self.loops.push(number);
+        body(self);
+        self.loops.pop();
+        self.line("}");
+    }
+
+    fn while_loop(&mut self, condition: &Expr, body: &Block, id: usize) -> bool {
+        let tested = self.flow.types[condition.id].clone();
+        if !tested.is_bottom() && tested.only(NIL | FALSE) {
+            self.effect(condition);
+            return true;
+        }
+        let early = self.read_early(&[], Some(condition), body);
+        let (test, before) = self.aside(|p| p.condition(condition));
+        let endless = !tested.is_bottom() && !tested.has(NIL | FALSE);
+        let head = if before.is_empty() && !endless {
+            format!("while {test}")
+        } else {
+            "loop".to_owned()
+        };
+        self.looped(&head, |p| {
+            p.text.body.push_str(&before);
+            if !before.is_empty() && !endless {
+                p.line(&format!("if !{test} {{ break; }}"));
+            }
+            if p.block(body) {
+                p.round(id, 1 + fuel::expression(condition) + fuel::block(body));
+            }
+        });
+        self.early.truncate(early);
+        !endless || super::flow::leaves(body)
+    }
+
+    fn repeat_loop(&mut self, body: &Block, condition: &Expr, id: usize) -> bool {
+        let mut ends = true;
+        let early = self.read_early(&[], Some(condition), body);
+        self.looped("loop", |p| {
+            let depth = p.scope.len();
+            if p.statements(&body.statements) {
+                let tested = p.flow.types[condition.id].clone();
+                let test = p.condition(condition);
+                ends = tested.is_bottom() || tested.has(!(NIL | FALSE));
+                p.line(&format!("if {test} {{ break; }}"));
+                p.round(id, 1 + fuel::expression(condition) + fuel::block(body));
+            } else {
+                ends = false;
+            }
+            p.scope.truncate(depth);
+        });
+        self.early.truncate(early);
+        ends || super::flow::leaves(body)
+    }
+
+    fn numeric_for(&mut self, var: VarId, range: &[Expr], body: &Block, line: u32, id: usize) {
+        let mut bounds = Vec::new();
+        for (e, what) in range.iter().zip(["initial value", "limit", "step"]) {
+            let val = self.expr(e);
+            bounds.push(match val.ty.only(NUM) {
+                true => val,
+                false => {
+                    let site = self.site(line, &[]);
+                    let code = self.value(&val);
+                    self.text.vm = true;
+                    let fails = self.fails();
+                    self.bind(
+                        &format!("vm.for_number({code}, {what:?}, {site}){fails}"),
+                        Repr::Float,
+                        Ty::num(Num::ANY),
+                    )
+                }
+            });
+        }
+        let one = self.constant(Value::int(1), &Ty::int(1.0, 1.0));
+        let step = bounds.get(2).cloned().unwrap_or(one);
+        let (start, limit) = (&bounds[0], &bounds[1]);
+        // Counted as doubles where one may pass the integers they are exact for.
+        let counted = Num::counted(start.ty.num, limit.ty.num, step.ty.num);
+        let int = start.is_int() && step.is_int() && counted.is_int();
+        let repr = if int { Repr::Int } else { Repr::Float };
+        let ty = step.ty.clone();
+        let (from, by) = (self.to(start, repr), self.to(&step, repr));
+        let counter = self.temp();
+        self.line(&format!("let mut {counter}: {} = {from};", rust(repr)));
+        let by = match self.plan.constant(&ty) {
+            Some(_) => by,
+            None => self.bind(&by, repr, ty.clone()).code,
+        };
+        // A step of zero counts up, one of negative zero or NaN down.
+        let (up, down) = (ty.num.counts_up(), ty.num.hi < 0.0);
+        let to = match int && !limit.is_int() {
+            true => {
+                let up = match up || down {
+                    true => up.to_string(),
+                    false => format!("{by} >= 0"),
+                };
+                format!("num::bound({}, {up})", self.to(limit, Repr::Float))
+            }
+            false => self.to(limit, repr),
+        };
+        let to = self.bind(&to, repr, Ty::num(Num::ANY)).code;
+        let head = if up {
+            format!("while {counter} <= {to}")
+        } else if down {
+            format!("while {counter} >= {to}")
+        } else if int {
+            format!("while if {by} >= 0 {{ {counter} <= {to} }} else {{ {counter} >= {to} }}")
+        } else {
+            format!("while num::for_in_range({counter}, {to}, {by})")
+        };
+        let ty = self.flow.locs[self.flow.vars[var]].ty.clone();
+        let early = self.read_early(&[var], None, body);
+        self.looped(&head, |p| {
+            let depth = p.scope.len();
+            p.declare(
+                var,
+                Val {
+                    code: counter.clone(),
+                    repr,
+                    ty,
+                },
+            );
+            if p.statements(&body.statements) {
+                p.round(id, 1 + fuel::block(body));
+                p.line(&format!("{counter} += {by};"));
+            }
+            p.scope.truncate(depth);
+        });
+        self.early.truncate(early);
+    }
+
+    /// Whether any call inside a loop can collect: what the loop holds needs the shadow stack.
+    fn body_collects(&self, body: &Block) -> bool {
+        body.statements.iter().any(|statement| {
+            let mut found = false;
+            statement.parts(&mut |part| {
+                found |= match part {
+                    Part::Expr(e) => self.collects(e),
+                    Part::Block(b) => self.body_collects(b),
+                }
+            });
+            found || matches!(statement, Stat::GenericFor { step, .. } if self.is_collecting(*step))
+        })
+    }
+
+    fn generic_for(
+        &mut self,
+        vars: &[VarId],
+        values: &[Expr],
+        body: &Block,
+        line: u32,
+        (step, id): (usize, usize),
+    ) {
+        if let Some((s, head, vals)) = self.gmatch_loop(values, vars.len()) {
+            let kept = self.hidden.len();
+            match self.body_collects(body) {
+                true => self.protect(&s),
+                false => self.hidden.push(s.code),
+            }
+            self.loop_with(&head, vars, |_| vals, body, id);
+            // The end of the fuel may have ended the last search.
+            self.burn(0);
+            self.hidden.truncate(kept);
+            return;
+        }
+        let held = self.take(values, 3);
+        let f = &held[0];
+        let builtin =
+            f.ty.single()
+                .and_then(|f| f.checked_sub(ty::BUILTIN))
+                .and_then(|f| lib::describe(Value::func(f)));
+        let table = held[1].ty.only(ty::TABLE) && !held[1].ty.is_bottom();
+        let collects = self.body_collects(body) || self.is_collecting(step);
+        let kept = self.hidden.len();
+        for val in &held {
+            if self.holds_object(val) {
+                if collects {
+                    self.protect(val);
+                } else {
+                    self.hidden.push(val.code.clone());
+                }
+            }
+        }
+        match builtin {
+            Some(("_G", "next")) if table && held[2].ty.only(NIL) => {
+                let early = self.read_early(vars, None, body);
+                self.pairs_loop(vars, &held[1], body, id);
+                self.early.truncate(early);
+            }
+            Some(("", "ipairs_aux")) if table && held[2].ty.num.constant() == Some(0.0) => {
+                let early = self.read_early(vars, None, body);
+                self.ipairs_loop(vars, &held[1], body, line, id);
+                self.early.truncate(early);
+            }
+            _ => {
+                let named: Vec<&Expr> = values.first().into_iter().collect();
+                let site = self.site_of(line, &named);
+                self.iterator_loop(vars, &held, body, &site, (step, id));
+            }
+        }
+        self.hidden.truncate(kept);
+    }
+
+    fn pairs_loop(&mut self, vars: &[VarId], t: &Val, body: &Block, id: usize) {
+        self.text.vm = true;
+        let at = self.temp();
+        self.line(&format!("let mut {at} = Cursor::default();"));
+        let (k, v) = (self.temp(), self.temp());
+        let head = format!(
+            "while let Some(({k}, {v})) = vm.advance({}, &mut {at})",
+            t.code
+        );
+        self.loop_over(&head, vars, &[k, v], body, id);
+    }
+
+    /// A loop whose head binds [`Value`]s its variables start from.
+    fn loop_over(&mut self, head: &str, vars: &[VarId], given: &[String], body: &Block, id: usize) {
+        let vals = |p: &Self| {
+            let val = |(i, var): (usize, &VarId)| match given.get(i) {
+                Some(code) => Val {
+                    code: code.clone(),
+                    repr: Repr::Value,
+                    ty: p.flow.locs[p.flow.vars[*var]].ty.clone(),
+                },
+                None => p.nil(),
+            };
+            vars.iter().enumerate().map(val).collect()
+        };
+        self.loop_with(head, vars, vals, body, id);
+    }
+
+    /// A loop whose head gives its variables their values.
+    fn loop_with(
+        &mut self,
+        head: &str,
+        vars: &[VarId],
+        vals: impl FnOnce(&Self) -> Vec<Val>,
+        body: &Block,
+        id: usize,
+    ) {
+        self.looped(head, |p| {
+            let depth = p.scope.len();
+            for (&var, val) in vars.iter().zip(vals(p)) {
+                p.declare(var, val);
+            }
+            if p.statements(&body.statements) {
+                p.round(id, 1 + fuel::block(body));
+            }
+            p.scope.truncate(depth);
+        });
+    }
+
+    fn ipairs_loop(&mut self, vars: &[VarId], t: &Val, body: &Block, line: u32, id: usize) {
+        let (i, v) = (self.temp(), self.temp());
+        self.line(&format!("let mut {i}: i64 = 0;"));
+        self.looped("loop", |p| {
+            let depth = p.scope.len();
+            p.line(&format!("{i} += 1;"));
+            let index = Val {
+                code: i.clone(),
+                repr: Repr::Int,
+                ty: Ty::int(1.0, 4_294_967_295.0),
+            };
+            let site = p.site(line, &[]);
+            let elem = p.get_int(t, &index, &site);
+            p.line(&format!("let {v} = {elem};"));
+            p.line(&format!("if {v} == NIL {{ break; }}"));
+            for (n, &var) in vars.iter().enumerate() {
+                let val = match n {
+                    0 => index.clone(),
+                    1 => Val {
+                        code: v.clone(),
+                        repr: Repr::Value,
+                        ty: p.flow.locs[p.flow.vars[var]].ty.clone(),
+                    },
+                    _ => p.nil(),
+                };
+                p.declare(var, val);
+            }
+            if p.statements(&body.statements) {
+                p.round(id, 1 + fuel::block(body));
+            }
+            p.scope.truncate(depth);
+        });
+    }
+
+    fn iterator_loop(
+        &mut self,
+        vars: &[VarId],
+        held: &[Val],
+        body: &Block,
+        site: &str,
+        (step, id): (usize, usize),
+    ) {
+        let control = self.temp();
+        let first = self.value(&held[2]);
+        self.line(&format!("let mut {control}: Value = {first};"));
+        self.looped("loop", |p| {
+            let depth = p.scope.len();
+            let slots = p.slots;
+            let arg = Val {
+                code: control.clone(),
+                repr: Repr::Value,
+                ty: p.flow.locs[p.flow.vars[vars[0]]].ty.clone().or(&held[2].ty),
+            };
+            let given = p.call_value(&held[0], &[held[1].clone(), arg], step, site);
+            let vals = p.first_of(given, vars.len());
+            let first = p.value(&vals[0]);
+            p.line(&format!("{control} = {first};"));
+            p.line(&format!("if {control} == NIL {{ break; }}"));
+            p.slots = slots;
+            for (n, &var) in vars.iter().enumerate() {
+                let mut val = vals[n].clone();
+                if n == 0 {
+                    val = Val {
+                        code: control.clone(),
+                        repr: Repr::Value,
+                        ty: val.ty.without(NIL),
+                    };
+                }
+                p.declare(var, val);
+            }
+            if p.statements(&body.statements) {
+                p.round(id, 1 + fuel::block(body));
+            }
+            p.scope.truncate(depth);
+        });
+    }
+
+    // --- the module -----------------------------------------------------------------------------------------
+
+    fn finish(mut self, reached: &[FuncId], mut texts: HashMap<(FuncId, bool), Text>) -> String {
+        // An effect of a function is one of its callers'.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let keys: Vec<(FuncId, bool)> = texts.keys().copied().collect();
+            for key in keys {
+                let text = &texts[&key];
+                let (mut vm, mut depth, mut throws, mut pending) =
+                    (text.vm, text.depth, text.throws, text.pending);
+                for callee in &text.calls {
+                    let callee = &texts[&(*callee, false)];
+                    vm |= callee.vm;
+                    depth |= callee.depth;
+                    throws |= callee.throws;
+                    pending |= callee.pending;
+                }
+                let text = texts.get_mut(&key).expect("a key of the map");
+                if (vm, depth, throws, pending) != (text.vm, text.depth, text.throws, text.pending)
+                {
+                    (text.vm, text.depth, text.throws, text.pending) = (vm, depth, throws, pending);
+                    changed = true;
+                }
+            }
+        }
+        let mut out = String::new();
+        for &f in reached {
+            for twin in [false, true] {
+                if let Some(text) = texts.get(&(f, twin)) {
+                    self.print_function(&mut out, f, text, &texts);
+                }
+            }
+        }
+        self.print_program(&out)
+    }
+
+    fn print_function(
+        &self,
+        out: &mut String,
+        f: FuncId,
+        text: &Text,
+        texts: &HashMap<(FuncId, bool), Text>,
+    ) {
+        let func = &self.flow.hir.funcs[f];
+        let ret = match &self.plan.funcs[f].ret {
+            Some(Ret::Fixed(reprs)) => tuple(reprs.iter().map(|r| rust(*r))),
+            _ => "usize".to_owned(),
+        };
+        let ret = if text.throws {
+            format!("R<{ret}>")
+        } else {
+            ret
+        };
+        let (keyword, name) = if text.is_async {
+            ("async fn", "a")
+        } else {
+            ("fn", "f")
+        };
+        writeln!(
+            out,
+            "/// {}:{}",
+            self.flow.hir.chunks[func.chunk].shown.escape_debug(),
+            func.line
+        )
+        .ok();
+        // A small function that calls itself contains a copy of itself: half of its calls are none.
+        let unrolls = !text.is_async && text.calls.contains(&f) && text.body.len() < UNROLLED;
+        for copy in 0..=usize::from(unrolls) {
+            let (attribute, name) = if copy == 1 {
+                ("#[inline(always)]\n", "g")
+            } else {
+                ("", name)
+            };
+            let name = format!("{name}{f}");
+            write!(out, "{attribute}{keyword} {name}(").ok();
+            if text.is_async {
+                out.push_str("cx: &Cx, ");
+            } else if text.vm {
+                out.push_str("vm: &mut Vm, ");
+            }
+            if text.depth {
+                out.push_str("d: u32, ");
+            }
+            writeln!(out, "{}) -> {ret} {{", text.head).ok();
+            if text.is_async {
+                out.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
+            }
+            let mut body = text.body.clone();
+            // A frame too large for the stack a call is given counts as several.
+            let extra =
+                (body.matches("let ").count() as u32 / FRAME).saturating_sub(crate::rt::CALL);
+            if text.depth && extra > 0 {
+                writeln!(out, "let d = d + {extra};").ok();
+            }
+            if unrolls && copy == 0 {
+                for kind in ["c", "t"] {
+                    body = body.replace(
+                        &format!("{MARK}{kind}{f}{END}"),
+                        &format!("{MARK}{kind}{f},g{END}"),
+                    );
+                }
+            }
+            let statements: Vec<String> = body
+                .split(CUT)
+                .map(|part| {
+                    let mut filled = String::new();
+                    self.fill(&mut filled, part, text, texts);
+                    filled
+                })
+                .collect();
+            let mut loops = loops::Loops::new(&name, &text.head, &statements, text.throws);
+            let statements: Vec<String> = statements
+                .iter()
+                .map(|statement| loops.rewrite(statement))
+                .collect();
+            let mut parts = loops.functions;
+            if text.is_async || text.repeats || body.len() < self.longest() {
+                statements
+                    .iter()
+                    .for_each(|statement| out.push_str(statement));
+            } else {
+                parts.push_str(&self.in_parts(out, &name, text, &statements));
+            }
+            out.push_str("}\n");
+            out.push_str(&parts);
+        }
+        if self.by_value.contains(&f) {
+            self.print_entry(out, f, text, texts);
+            if !text.is_async && !func.vararg {
+                self.print_quick(out, f, text, texts);
+            }
+        }
+    }
+
+    /// The names of a function's entries: on the stack, and in registers.
+    fn entries(&self, f: FuncId) -> String {
+        if !self.by_value.contains(&f) || !self.flow.infos[f].reached {
+            return "uncalled, spill".to_owned();
+        }
+        match self.flow.hir.funcs[f].vararg {
+            true => format!("e{f}, spill"),
+            false => format!("e{f}, q{f}"),
+        }
+    }
+
+    /// Calls the function with parameters `p0`, `p1`, ...: the result is `r`.
+    fn call_typed(&self, body: &mut String, f: FuncId, text: &Text) {
+        let func = &self.flow.hir.funcs[f];
+        let mut args = String::new();
+        if self.needs_self(f) {
+            args.push_str("me, ");
+        }
+        (0..func.params.len()).for_each(|i| _ = write!(args, "p{i}, "));
+        if func.vararg {
+            args.push_str("va, ");
+        }
+        body.push_str("let d = vm.depth;\n");
+        if text.is_async {
+            body.push_str("drop(vm);\n");
+        }
+        let kind = if text.is_async { 'a' } else { 'c' };
+        write!(
+            body,
+            "let r = {MARK}{kind}{f}{END}{args}){}",
+            if text.is_async { ".await" } else { "" }
+        )
+        .ok();
+        body.push_str(if text.throws { "?;\n" } else { ";\n" });
+        if text.is_async {
+            body.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
+        }
+    }
+
+    /// The function as a value is called with few arguments, for its first result.
+    fn print_quick(
+        &self,
+        out: &mut String,
+        f: FuncId,
+        text: &Text,
+        texts: &HashMap<(FuncId, bool), Text>,
+    ) {
+        let mut body = String::new();
+        for (i, &param) in self.flow.hir.funcs[f].params.iter().enumerate() {
+            let raw = ["x", "y", "z"].get(i).copied().unwrap_or("NIL");
+            writeln!(
+                body,
+                "let p{i} = {};",
+                self.decode(raw, self.plan.vars[param].repr)
+            )
+            .ok();
+        }
+        self.call_typed(&mut body, f, text);
+        let first = match &self.plan.funcs[f].ret {
+            Some(Ret::Fixed(reprs)) => match &reprs[..] {
+                [] => "NIL".to_owned(),
+                [one] => self.encode("r", *one),
+                [first, ..] => self.encode("r.0", *first),
+            },
+            _ => "vm.result(Args { base: vm.top, n: r }, r)".to_owned(),
+        };
+        writeln!(
+            out,
+            "fn q{f}(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, _: u32) -> R<Value> {{"
+        )
+        .ok();
+        self.fill(out, &body, text, texts);
+        writeln!(out, "Ok({first})\n}}").ok();
+    }
+
+    /// The function as a value is called: arguments from the stack, results in their place.
+    fn print_entry(
+        &self,
+        out: &mut String,
+        f: FuncId,
+        text: &Text,
+        texts: &HashMap<(FuncId, bool), Text>,
+    ) {
+        let func = &self.flow.hir.funcs[f];
+        let mut body = String::new();
+        for (i, &param) in func.params.iter().enumerate() {
+            let code = self.decode(&format!("vm.arg(a, {i})"), self.plan.vars[param].repr);
+            writeln!(body, "let p{i} = {code};").ok();
+        }
+        let n = func.params.len();
+        if func.vararg {
+            writeln!(
+                body,
+                "let k = a.n.min({n});\nlet va = Args {{ base: a.base + k, n: a.n - k }};"
+            )
+            .ok();
+        } else {
+            body.push_str("vm.top = a.base;\n");
+        }
+        self.call_typed(&mut body, f, text);
+        match &self.plan.funcs[f].ret {
+            Some(Ret::Fixed(reprs)) => {
+                let one = reprs.len() == 1;
+                let values: Vec<String> = reprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, repr)| {
+                        self.encode(
+                            &if one {
+                                "r".to_owned()
+                            } else {
+                                format!("r.{i}")
+                            },
+                            *repr,
+                        )
+                    })
+                    .collect();
+                writeln!(body, "vm.ret(a, &[{}])", values.join(", ")).ok();
+            }
+            _ if func.vararg => body.push_str(
+                "let from = vm.top;\nvm.stack.copy_within(from..from + r, a.base);\nOk(r)\n",
+            ),
+            _ => body.push_str("Ok(r)\n"),
+        }
+        if text.is_async {
+            writeln!(out, "fn b{f}(cx: Cx, me: Value, a: Args) -> Body {{\nBox::pin(async move {{\nlet mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();").ok();
+            self.fill(out, &body, text, texts);
+            out.push_str("})\n}\n");
+        } else {
+            writeln!(
+                out,
+                "fn e{f}(vm: &mut Vm, me: Value, a: Args) -> R<usize> {{"
+            )
+            .ok();
+            self.fill(out, &body, text, texts);
+            out.push_str("}\n");
+        }
+    }
+
+    fn print_program(&mut self, functions: &str) -> String {
+        let (flow, plan) = (self.flow, self.plan);
+        let mut out = String::from(
+            "// Generated by luagee-aot. Do not edit.\n#![forbid(unsafe_code)]\n#![allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]\nuse luagee_aot::rt::*;\nuse luagee_aot::rt::async_rt::{self, Body, Cx};\nuse luagee_aot::rt::pattern::{Bytes, POSITION, Pattern, Trial, balance, find_byte};\n\n",
+        );
+        if self.options.fuel {
+            out.push_str("const _: () = assert!(FUEL, \"a program that counts fuel needs the feature `fuel` of luagee_aot\");\n\n");
+        }
+        // Run-once functions exist from the start; only library globals the program changes need their first value.
+        let (mut start, mut once) = (String::new(), String::new());
+        for (f, func) in plan.funcs.iter().enumerate() {
+            if let Some(index) = func.index {
+                writeln!(once, "({index}, {}, {f}),", self.entries(f)).ok();
+            }
+        }
+        let mut globals: Vec<_> = plan.globals.iter().collect();
+        globals.sort_unstable();
+        for (name, slot) in globals {
+            if let Some(value) = seeded(name) {
+                writeln!(start, "vm.s[{slot}] = Value({:#x});", value.0).ok();
+            }
+        }
+        let mut chunks = String::new();
+        for f in flow.loadable() {
+            let chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
+            let (entries, text) = (self.entries(f), chunk.fingerprint);
+            writeln!(
+                chunks,
+                "Chunk {{ name: {:?}, text: {text:#x}, entry: {}, proto: {f} }},",
+                chunk.shown,
+                entries.replacen(", ", ", quick: ", 1)
+            )
+            .ok();
+        }
+        // Its keys are the last constant strings: numbers of other texts come after them.
+        let mut layouts = String::new();
+        for layout in &plan.layouts {
+            let keys: Vec<String> = layout
+                .iter()
+                .map(|k| k.as_ref().map_or("NIL".to_owned(), |k| self.key(k)))
+                .collect();
+            write!(layouts, "&[{}], ", keys.join(", ")).ok();
+        }
+        let exported = flow.exported();
+        let mut protos = String::new();
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            let twin = if plan.funcs[f].twin && self.by_value.contains(&f) {
+                format!("Some(b{f})")
+            } else {
+                "None".to_owned()
+            };
+            let source = self.texts(vec![Name::from(&flow.hir.chunks[func.chunk].source[..])]);
+            let globals = match flow.has_own_globals(f) {
+                true => "Own",
+                false if self.has_own_globals(f) => "Environment",
+                false => "Program",
+            };
+            writeln!(
+                protos,
+                "Proto {{ source: {}, line: {}, end_line: {}, resumable: {twin}, exported: {}, globals: Globals::{globals} }},",
+                1 + self.strings.len() + source,
+                func.line,
+                func.end_line,
+                exported[f]
+            )
+            .ok();
+        }
+        let mut modules: Vec<String> = Vec::new();
+        if flow.by_value {
+            let indexed = flow
+                .modules
+                .iter()
+                .filter_map(|(name, f)| Some((name, plan.funcs[*f].index?)));
+            modules.extend(indexed.map(|(name, index)| format!("({}, {index})", bytes(name))));
+            modules.sort_unstable();
+        }
+        let texts: Vec<Name> = self.strings.iter().chain(&self.texts).cloned().collect();
+        let mut end = 0;
+        let ends: Vec<String> = texts
+            .iter()
+            .map(|text| (end += text.len(), end.to_string()).1)
+            .collect();
+        writeln!(
+            out,
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\n}};\n",
+            flow.main,
+            plan.funcs[flow.main].index.unwrap_or(0),
+            self.traced(),
+            self.options.fuel,
+            bytes(&texts.concat()),
+            ends.join(", "),
+            self.strings.len(),
+            plan.classes[super::flow::GLOBALS].layout,
+            plan.globals.values().min().unwrap_or(&0),
+            flow.gives_globals(),
+            modules.join(", "),
+            plan.statics,
+            plan.ints,
+            plan.tables.count,
+            plan.tables.pinned,
+            plan.objects.count,
+            plan.objects.pinned
+        )
+        .ok();
+        writeln!(out, "static S: [Site; {}] = [", self.sites.len()).ok();
+        let after = 1 + self.strings.len();
+        for (chunk, line, names, count) in &self.sites {
+            writeln!(
+                out,
+                "Site {{ chunk: {}, line: {line}, names: ({}, {count}) }},",
+                after + chunk,
+                after + names
+            )
+            .ok();
+        }
+        out.push_str("];\n\n");
+        for (i, data) in self.datas.iter().enumerate() {
+            writeln!(
+                out,
+                "static D{i}: [Value; {}] = [{}];",
+                data.len(),
+                data.join(", ")
+            )
+            .ok();
+        }
+        self.patterns
+            .iter()
+            .for_each(|(_, code)| out.push_str(code));
+        writeln!(out, "fn open(vm: &mut Vm) {{\n{start}}}\n").ok();
+        out.push_str(functions);
+        out
+    }
+
+    /// Replaces the marks of a body, now that every function's needs are known.
+    fn fill(
+        &self,
+        out: &mut String,
+        body: &str,
+        own: &Text,
+        texts: &HashMap<(FuncId, bool), Text>,
+    ) {
+        // A call in tail position leaves this function's native frame where it is: the larger, the fewer.
+        let price = (1 + body.matches("let ").count() as u32 / FRAME).min(crate::rt::CALL);
+        let mut rest = body;
+        while let Some(at) = rest.find(MARK) {
+            out.push_str(&rest[..at]);
+            let end = at + rest[at..].find(END).expect("a mark is closed");
+            let mark = &rest[at + 1..end];
+            rest = &rest[end + 1..];
+            let (kind, what) = mark.split_at(1);
+            let (f, site) = what.split_once(',').unwrap_or((what, ""));
+            let callee = |twin| texts.get(&(f.parse().unwrap_or(0), twin));
+            match (kind, callee(matches!(kind, "a" | "w" | "R" | "E"))) {
+                // A call: name, state, depth. `t` is in tail position.
+                ("c" | "t" | "a", Some(callee)) => {
+                    write!(
+                        out,
+                        "{}{f}(",
+                        if kind == "a" {
+                            "a"
+                        } else if site == "g" {
+                            "g"
+                        } else {
+                            "f"
+                        }
+                    )
+                    .ok();
+                    if kind == "a" {
+                        out.push_str("&cx, ");
+                    } else if callee.vm {
+                        out.push_str("&mut *vm, ");
+                    }
+                    if callee.depth {
+                        if kind == "t" {
+                            write!(out, "d + {price}, ").ok()
+                        } else {
+                            write!(out, "d + CALL, ").ok()
+                        };
+                    }
+                }
+                // How its result is taken.
+                ("q" | "w", Some(callee)) if callee.throws => {
+                    let deep = self.plan.funcs[f.parse().unwrap_or(0)].recursive && own.vm;
+                    let site = if callee.vm {
+                        site
+                    } else {
+                        callee.recursion.as_deref().unwrap_or(site)
+                    };
+                    match (callee.pending || deep) && !site.is_empty() {
+                        true => _ = write!(out, ".map_err(|e| vm.at(e, {site}))?"),
+                        false => out.push('?'),
+                    }
+                }
+                // Its error, if that is one it could not say the place of.
+                (
+                    "z",
+                    Some(Text {
+                        recursion: Some(site),
+                        vm: false,
+                        ..
+                    }),
+                ) => _ = writeln!(out, "let e = vm.at(e, {site});"),
+                // or as a `Result`, whatever it is.
+                ("r" | "R", Some(callee)) if !callee.throws => out.push_str("Ok::<_, Thrown>("),
+                ("e" | "E", Some(callee)) if !callee.throws => out.push(')'),
+                ("f", _) => out.push_str(&self.entries(f.parse().unwrap_or(0))),
+                ("d", _) => _ = write!(out, "{price}"),
+                ("o", _) if own.throws => out.push_str("Ok("),
+                ("k", _) if own.throws => out.push(')'),
+                ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
+                _ => {}
+            }
+        }
+        out.push_str(rest);
+    }
+}
+
+fn rust(repr: Repr) -> &'static str {
+    match repr {
+        Repr::Int => "i64",
+        Repr::Float => "f64",
+        Repr::Bool => "bool",
+        Repr::Value => "Value",
+    }
+}
+
+fn zero(repr: Repr) -> &'static str {
+    match repr {
+        Repr::Int => "0",
+        Repr::Float => "0.0",
+        Repr::Bool => "false",
+        Repr::Value => "NIL",
+    }
+}
+
+fn tuple<'a>(items: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let one = items.len() == 1;
+    let items: Vec<&str> = items.collect();
+    if one {
+        items[0].to_owned()
+    } else {
+        format!("({})", items.join(", "))
+    }
+}
+
+fn literal(value: Value, repr: Repr) -> String {
+    match repr {
+        Repr::Int if value.is_num() => negative(format!("{}_i64", value.f() as i64)),
+        Repr::Float if value.is_num() => {
+            let n = value.f();
+            if n.is_nan() {
+                "f64::NAN".to_owned()
+            } else if n.is_infinite() {
+                if n > 0.0 {
+                    "f64::INFINITY".to_owned()
+                } else {
+                    "f64::NEG_INFINITY".to_owned()
+                }
+            } else {
+                negative(format!("{n:?}_f64"))
+            }
+        }
+        Repr::Bool => (value == crate::rt::TRUE).to_string(),
+        Repr::Int | Repr::Float => zero(repr).to_owned(),
+        Repr::Value => match value {
+            crate::rt::NIL => "NIL".to_owned(),
+            crate::rt::TRUE => "TRUE".to_owned(),
+            crate::rt::FALSE => "FALSE".to_owned(),
+            _ => format!("Value({:#x})", value.0),
+        },
+    }
+}
+
+/// Negative literals are written in parentheses: `-1.abs()` is not `(-1).abs()`.
+fn negative(literal: String) -> String {
+    if literal.starts_with('-') {
+        format!("({literal})")
+    } else {
+        literal
+    }
+}
+
+fn bytes(s: &[u8]) -> String {
+    format!("b\"{}\"", s.escape_ascii())
+}
+
+/// The value a library global has before the program runs.
+fn seeded(name: &[u8]) -> Option<Value> {
+    let name = std::str::from_utf8(name).ok()?;
+    match name {
+        "_G" => Some(crate::rt::GLOBALS),
+        _ => lib::function("_G", name).or_else(|| lib::library(name)),
+    }
+}

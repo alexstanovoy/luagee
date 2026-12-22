@@ -1,0 +1,109 @@
+# `luagee_aot`
+
+An ahead-of-time compiler from Lua 5.1 / LuaJIT-dialect source to safe Rust. It reads a program and every module the program can load, and writes one Rust module that does the same. There is no interpreter behind the result: what it cannot compile, it refuses, naming the file, the line and the expression.
+
+- **Safe**: the compiler, the runtime and every line of generated code are under `#![forbid(unsafe_code)]`.
+- **Deterministic**: a compiled program prints what [`luagee`](../luagee) prints, whatever the hash seed, the moment of a collection or the processor.
+- **Fuel, if asked for**: `--fuel` makes a program count what it does and stop at a limit. Without it neither the generated code nor the runtime has a single instruction for that.
+- **Not a sandbox**: compiled programs have no memory limit. Run hostile Lua on the interpreter.
+
+## Use
+
+From the command line:
+
+```sh
+cargo run --release -p luagee_aot -- -o hello hello.lua   # an executable
+cargo run --release -p luagee_aot -- --emit hello.lua     # the Rust module itself
+```
+
+`--path DIR` adds a folder to look for modules in, `--fuel` counts fuel, `-O LEVEL`, `--cpu` and `--target` are rustc's; `--help` lists the rest. The tool replaces no file but an executable, and writes a project only into a folder of its own. An executable built with `--fuel` stops with `out of fuel` after `LUAGEE_AOT_FUEL` units.
+
+In a Rust host, [`compile::compile_hosted`](src/compile/mod.rs) makes a module of the chunks the host loads, and [`host`](src/host.rs) runs it. Its types and methods have the names and the meaning of the interpreter's, so a host changes what it imports:
+
+```rust,ignore
+use luagee_aot::host::{Keys, Limits, Lua}; // was: use luagee::{Keys, Limits, Lua};
+
+mod scripts; // generated
+
+let mut lua = Lua::open(&scripts::PROGRAM, Limits::DEFAULT, keys);
+let chunk = lua.load("bot.lua", BOT_SOURCE)?; // finds what was compiled from this name and text
+lua.call(chunk, &[])?;
+```
+
+The compiler is told what the host gives (`Host::gives`: functions and values, by name) and what it takes by name (`Host::takes`). The host can call the functions it was handed or takes, and no others: their code relies on what their other callers pass. Lua's calls are native calls here, so a host runs programs on a thread with `host::stack_size(&limits)` bytes of stack.
+
+| Feature | Default | |
+|---|---|---|
+| `compiler` | yes | The compiler and `luagee-aot`. A crate around generated code needs the runtime alone: `default-features = false`. |
+| `fuel` | no | Programs compiled with `--fuel` can count. Without it they do not build. |
+| `send` | no | Interpreters may move between threads; a coroutine's resume then costs several times more. |
+
+Requires Rust 1.88.
+
+## What it refuses
+
+A program is closed when it is compiled. `require`, `dofile`, `loadfile`, `loadstring` and `load` are resolved then: constants, expressions the compiler can evaluate, names built from known parts (a `require` whose beginning is known brings every module that begins so), and files relative to whatever a host's function always returns. Everything else is an error, never a stub:
+
+```text
+error: main.lua:2: source text that is not a constant: `"return " .. n`
+error: eval:3: source text that is not a constant: `"return \" .. text`
+error: main.lua:1: require of a module whose name is not a constant: `tostring(math.random(3))`
+error: main.lua:1: dofile of a file that is not there: config.lua: `dofile("config.lua")`
+```
+
+Refused as well: loaders called by other functions that do not show what they load (`pcall(loadstring, text)`; `pcall(require, "name")` is fine), `load` with a function that reads the source, `getfenv` and `setfenv` of a level that is not known to be 0, 1 or 2, and searchers added to `package.loaders`. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
+
+A module `require` does not find is an error of the run, as programs test for modules with `pcall`.
+
+## How it works
+
+| Step | Source | |
+|---|---|---|
+| Parse | `luagee` | The interpreter's own parser. |
+| Resolve | [`hir.rs`](src/compile/hir.rs) | Names become variables, chunks are linked. |
+| Analyse | [`flow/`](src/compile/flow) | A fixpoint over the whole program: what each variable, parameter, result, field and element can hold, with ranges for numbers and the exact tables, functions and strings where they are few. |
+| Plan | [`plan.rs`](src/compile/plan.rs) | Integers, doubles or tagged values for each place; slots for fields; which calls can collect, fail or yield. |
+| Print | [`emit/`](src/compile/emit) | Rust, one function for each of Lua's. |
+| Run | [`rt/`](src/rt) | Tagged 8-byte values, objects in arenas, a mark-and-sweep collector, the library. |
+
+rustc and LLVM do everything else; there is no code generator, no register allocator and no intermediate language of our own. Types come from the analysis alone, never from a profile or from annotations. Where a type is not known the code checks it and goes on with a general operation; nothing is ever undone.
+
+What makes the difference in speed:
+
+- **Calls are direct.** A call goes to a Rust function whose parameters are `i64`, `f64` or `bool` where that is what they always are, and rustc inlines it.
+- **Integers are integers.** A number whose range is known to stay within 2^51 is an `i64`; loops over them vectorise.
+- **Fields are slots.** Tables that can meet in one place share a layout: a field is at one offset, and reading it takes no lookup.
+- **Loops hold what they use.** A read that no round of a loop can change is made once, before it, and a loop that works on arrays holds them in local variables, so rustc sees that they do not overlap.
+- **Tables are stored as their use allows.** The interpreter's order of keys and its `#t` decide how arrays and maps grow, but a table that is never listed or measured may start its array at any small index and keep short gaps in it. In `t[k] = (t[k] or 0) + 1` the write goes to where the read found the key.
+- **Constant patterns are code.** `string.find`, `match`, `gmatch` and `gsub` with a constant pattern become a matching function.
+- **Coroutines are `async` functions.** Rust makes the state machine; a resume is a call.
+- **The collector only looks where code asks.** It is polled at the ends of loops and at the start of recursive functions, so everything between keeps its objects in registers.
+
+## Fuel
+
+A program compiled with `--fuel` pays about one unit for each operation the interpreter runs an instruction for: a function for its body when it is entered, a loop for its body at the end of each round. The runtime charges for what it does in one go (searches, copies, sorting, allocation) at about the interpreter's prices, and before the work if that has no other bound. No `pcall` catches the end of the fuel, and nothing the host can see happens after it. The amount is the same on every run, but it is not the interpreter's: on the benchmark programs it is between 0.4 and 2.6 times that, and work that is left out costs nothing.
+
+## Where it differs from the interpreter
+
+Besides what it refuses:
+
+- **Work without an effect is left out**: a pure call whose result nobody uses is not made.
+- **Calls in tail position take native stack.** A function that calls itself so is a loop, however often; others nest about 640,000 deep, or as deep as a host's `Limits` say, then raise `stack overflow`. A call that was compiled away takes no part in that.
+- **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block.
+- **The callbacks of `table.sort` and `string.gsub` cannot yield.**
+- **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`.
+- **There is no limit on memory or on the complexity of patterns**, and `package.loaders` is empty.
+- **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
+- **Fuel** has other prices.
+- **A host** calls what the program handed over or what it takes by name, and nothing else. It cannot give a program the table of its globals, where the compiler left only some of them. While one of its functions runs, nothing is collected, and what it does outside a call costs no fuel.
+
+## Tests
+
+`cargo test -p luagee_aot --profile test-release` compiles programs and runs them: without and with fuel, under other hash seeds, and with a collection at every chance. What they print is compared with what is recorded, or with the interpreter's output for the same text.
+
+- **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Lines that are refused are listed in [`tests/skips.txt`](tests/skips.txt), and must still be refused.
+- **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
+- **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
+- **A Rust host's tests**, the same for a compiled program and for the interpreter; and the tool's own, for what it says and writes.
+
+`tools/wasm.sh aot` runs the programs on 32-bit WebAssembly.

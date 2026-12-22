@@ -1,0 +1,536 @@
+//! The table library, with LuaJIT's 5.1 extras and its extension modules.
+
+use std::cmp::Ordering;
+
+use super::super::call::{Args, Entry};
+use super::super::error::{R, Site, Thrown};
+use super::super::fuel::VALUES;
+use super::super::num;
+use super::super::table::LOOSE;
+use super::super::value::{NIL, Value};
+use super::super::{CALL, CALL_DEPTH, UNSET, Vm};
+
+pub const FUNCTIONS: &[(&str, Entry)] = &[
+    ("concat", concat),
+    ("getn", getn),
+    ("insert", insert),
+    ("maxn", maxn),
+    ("remove", remove),
+    ("foreach", foreach),
+    ("foreachi", foreachi),
+    ("move", move_),
+    ("sort", sort),
+];
+
+/// What `require "table.new"` and its kin return, and add to `table`.
+pub const EXTENSIONS: &[(&str, Entry)] = &[
+    ("new", new),
+    ("clear", clear),
+    ("nkeys", nkeys),
+    ("isempty", isempty),
+    ("isarray", isarray),
+    ("clone", clone),
+];
+
+fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let array = vm.check_int(a, 0)?.clamp(0, 1 << 12) as usize;
+    let keys = vm.check_int(a, 1)?.clamp(0, 1 << 12) as usize;
+    let t = vm.table_with(array, keys);
+    vm.ret(a, &[t])
+}
+
+fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    vm.spend(vm.t(t).slots() / VALUES);
+    vm.tm(t).clear();
+    Ok(0)
+}
+
+fn nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let live = vm.t(t).arr.iter().filter(|v| **v != NIL).count() + vm.shape(t).1;
+    vm.ret(a, &[Value::int(live as i64)])
+}
+
+fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let first = vm.t(t).at(0).map(|(_, _, after)| after);
+    vm.spend(first.unwrap_or(vm.t(t).slots()) / VALUES);
+    vm.ret(a, &[Value::bool(first.is_none())])
+}
+
+fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let (end, keys) = vm.shape(t);
+    let array = keys == 0 && !vm.t(t).arr[..end].contains(&NIL);
+    vm.ret(a, &[Value::bool(array)])
+}
+
+fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let (end, keys) = vm.shape(t);
+    let copy = vm.table_with(end, keys);
+    let items = vm.t(t).arr[..end].to_vec();
+    vm.tm(copy).arr.extend_from_slice(&items);
+    let entries: Vec<_> = vm
+        .t(t)
+        .entries()
+        .iter()
+        .filter(|e| e.value != NIL)
+        .copied()
+        .collect();
+    for entry in entries {
+        vm.put_hashed(copy, entry.key, entry.value);
+    }
+    vm.ret(a, &[copy])
+}
+
+/// LuaJIT's fast path sees a missing first argument as nil.
+fn check_table_nil(vm: &mut Vm, a: Args) -> R<Value> {
+    if a.n == 0 {
+        return Err(vm.arg_error(0, "table expected, got nil"));
+    }
+    vm.check_table(a, 0)
+}
+
+fn getn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = check_table_nil(vm, a)?;
+    let n = vm.t(t).border();
+    vm.ret(a, &[Value::int(n)])
+}
+
+fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let (end, _) = vm.shape(t);
+    let keys = vm.t(t).entries().iter();
+    let most = keys
+        .filter(|e| e.value != NIL && e.key.is_num())
+        .fold(end as f64, |most, e| num::max(most, e.key.f()));
+    vm.ret(a, &[Value::num(most)])
+}
+
+impl Vm {
+    /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
+    pub(super) fn shape(&self, t: Value) -> (usize, usize) {
+        self.spend(self.t(t).slots() / VALUES);
+        self.t(t).shape()
+    }
+
+    #[inline(always)]
+    fn at_int(&self, t: Value, i: i64) -> Value {
+        self.t(t).get_int(i, self.seed)
+    }
+
+    #[inline(always)]
+    pub fn put_int(&mut self, t: Value, i: i64, value: Value) {
+        if !self.tables[t.at()].set_item(i, value) {
+            self.put_int_far(t, i, value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_int_far(&mut self, t: Value, i: i64, value: Value) {
+        let table = &mut self.tables[t.at()];
+        let (at, len) = (num::place(i), table.arr.len());
+        if at != len && !table.spans(at, len) {
+            self.put_hashed(t, Value::int(i), value);
+        } else if value != NIL {
+            let before = table.storage();
+            table.bridge(at, &mut self.x.spare);
+            table.append(value, self.seed, &mut self.x.spare);
+            let grown = table.storage() - before;
+            self.grown(grown);
+        }
+    }
+
+    /// Notes that neither the length of a table nor the order of its keys shows.
+    #[inline(always)]
+    pub fn loosen(&mut self, t: Value) {
+        self.tables[t.at()].flags |= LOOSE;
+    }
+
+    /// `t[n] = value` for a number that is not NaN.
+    #[inline(always)]
+    pub fn put_num(&mut self, t: Value, n: f64, value: Value) {
+        let i = num::int(n);
+        if i as f64 == n {
+            return self.put_int(t, i, value);
+        }
+        self.put_hashed(t, Value::num(n), value);
+    }
+
+    /// `t[#t + 1] = value`.
+    #[inline(always)]
+    pub fn append_to(&mut self, t: Value, value: Value) {
+        let table = &mut self.tables[t.at()];
+        let len = table.arr.len();
+        let full = len > 0 && table.arr[len - 1] != NIL || len == 0;
+        if full && len < table.arr.capacity() && !table.is_numbered() && value != NIL {
+            table.arr.push(value);
+            return;
+        }
+        let n = table.border();
+        self.put_int(t, n + 1, value);
+    }
+
+    /// `table.insert(t, position, value)`.
+    pub fn insert_at(&mut self, t: Value, position: i64, value: Value) {
+        let n = self.t(t).border();
+        // From far below the first item there may be more to move than there is time for.
+        self.spend(usize::try_from(n.saturating_sub(position)).unwrap_or(0));
+        if self.is_dry() {
+            return;
+        }
+        if position < 1 || position > n {
+            for i in (position..=n).rev() {
+                let moved = self.at_int(t, i);
+                self.put_int(t, i + 1, moved);
+            }
+            self.put_int(t, position, value);
+            return;
+        }
+        let last = self.t(t).arr[n as usize - 1];
+        self.put_int(t, n + 1, last);
+        let (from, to) = (position as usize - 1, n as usize);
+        match self.tm(t).arr.get_mut(from..to) {
+            Some(shifted) => {
+                shifted.copy_within(..to - from - 1, 1);
+                shifted[0] = value;
+            }
+            // The array part was a sparse one, moved to the hash part just now.
+            None => {
+                for i in (position..n).rev() {
+                    let moved = self.at_int(t, i);
+                    self.put_int(t, i + 1, moved);
+                }
+                self.put_int(t, position, value);
+            }
+        }
+    }
+
+    /// `table.remove(t, position)`, of the last item when it is [`UNSET`]: None when nothing is there to remove.
+    #[inline]
+    pub fn remove_at(&mut self, t: Value, position: i64) -> Option<Value> {
+        let table = &mut self.tables[t.at()];
+        let n = table.border();
+        let position = if position == UNSET { n } else { position };
+        if position < 1 || position > n {
+            return None;
+        }
+        let items = &mut table.arr[position as usize - 1..n as usize];
+        let removed = items[0];
+        items.copy_within(1.., 0);
+        let moved = items.len() - 1;
+        items[moved] = NIL;
+        self.spend(moved);
+        Some(removed)
+    }
+
+    /// `table.concat`.
+    pub fn table_concat(
+        &mut self,
+        t: Value,
+        separator: &[u8],
+        first: i64,
+        last: Option<i64>,
+    ) -> R<Value> {
+        self.built(|vm, out| {
+            let last = last.unwrap_or_else(|| vm.t(t).border());
+            let mut i = first;
+            while i <= last {
+                vm.spend(1);
+                let value = vm.t(t).get_int(i, vm.seed);
+                if !vm.append(out, value) {
+                    let kind = value.type_name();
+                    let message =
+                        format!("invalid value ({kind}) at index {i} in table for 'concat'");
+                    return Err(vm.error(message));
+                }
+                if i < last {
+                    out.extend_from_slice(separator);
+                }
+                i += 1;
+            }
+            Ok(())
+        })
+    }
+
+    /// `table.sort` by `less`, whose code is `quick`.
+    #[inline]
+    pub fn sort_by(
+        &mut self,
+        t: Value,
+        less: Value,
+        quick: impl Fn(&mut Vm, Value, Value, Value, Value, u32) -> R<Value>,
+    ) -> R<()> {
+        let depth = self.depth;
+        if depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
+        let sorted = self.sort_with(t, |vm, x, y| {
+            vm.depth = depth + CALL;
+            // The compared values may leave the table while the function runs.
+            let base = vm.top;
+            vm.top += 2;
+            (vm.stack[base], vm.stack[base + 1]) = (x, y);
+            let result = quick(vm, less, x, y, NIL, 2);
+            vm.top = base;
+            result.map(Value::truthy).map_err(|e| vm.nowhere(e))
+        });
+        self.depth = depth;
+        sorted
+    }
+
+    /// Lua 5.1's quicksort, step for step: the order of equal elements is part of its result.
+    #[inline(never)]
+    pub fn sort_with(
+        &mut self,
+        t: Value,
+        mut less: impl FnMut(&mut Vm, Value, Value) -> R<bool>,
+    ) -> R<()> {
+        let mut ranges = Vec::new();
+        let (mut low, mut high) = (1, self.t(t).border());
+        loop {
+            while low >= high {
+                let Some(range) = ranges.pop() else {
+                    return Ok(());
+                };
+                (low, high) = range;
+            }
+            let (a, b) = (self.at_int(t, low), self.at_int(t, high));
+            if less(self, b, a)? {
+                self.put_int(t, low, b);
+                self.put_int(t, high, a);
+            }
+            if high - low == 1 {
+                low = high;
+                continue;
+            }
+            let middle = i64::midpoint(low, high);
+            let (m, l) = (self.at_int(t, middle), self.at_int(t, low));
+            if less(self, m, l)? {
+                self.put_int(t, middle, l);
+                self.put_int(t, low, m);
+            } else {
+                let h = self.at_int(t, high);
+                if less(self, h, m)? {
+                    self.put_int(t, middle, h);
+                    self.put_int(t, high, m);
+                }
+            }
+            if high - low == 2 {
+                low = high;
+                continue;
+            }
+            let pivot = self.at_int(t, middle);
+            let other = self.at_int(t, high - 1);
+            self.put_int(t, middle, other);
+            self.put_int(t, high - 1, pivot);
+            let i = self.partition(t, low, high, pivot, &mut less)?;
+            if i - low < high - i {
+                ranges.push((i + 1, high));
+                high = i - 1;
+            } else {
+                ranges.push((low, i - 1));
+                low = i + 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn partition(
+        &mut self,
+        t: Value,
+        low: i64,
+        high: i64,
+        pivot: Value,
+        less: &mut impl FnMut(&mut Vm, Value, Value) -> R<bool>,
+    ) -> R<i64> {
+        let (mut i, mut j) = (low, high - 1);
+        loop {
+            i += 1;
+            let mut left = self.at_int(t, i);
+            while less(self, left, pivot)? {
+                if i >= high {
+                    return Err(self.error("invalid order function for sorting"));
+                }
+                i += 1;
+                left = self.at_int(t, i);
+            }
+            j -= 1;
+            let mut right = self.at_int(t, j);
+            while less(self, pivot, right)? {
+                if j <= low {
+                    return Err(self.error("invalid order function for sorting"));
+                }
+                j -= 1;
+                right = self.at_int(t, j);
+            }
+            if j < i {
+                let (last, middle) = (self.at_int(t, high - 1), self.at_int(t, i));
+                self.put_int(t, high - 1, middle);
+                self.put_int(t, i, last);
+                return Ok(i);
+            }
+            self.put_int(t, i, right);
+            self.put_int(t, j, left);
+        }
+    }
+
+    /// `table.sort(t)` by `<`.
+    pub fn sort_default(&mut self, t: Value) -> R<()> {
+        self.sort_with(t, |vm, a, b| {
+            vm.pay(1)?;
+            if a.is_num() && b.is_num() {
+                return Ok(a.f() < b.f());
+            }
+            if a.is_str() && b.is_str() {
+                return Ok(vm.str_cmp(a, b) == Ordering::Less);
+            }
+            vm.lt(a, b, Site::NONE)
+        })
+    }
+}
+
+fn insert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    match a.n {
+        2 => vm.append_to(t, vm.arg(a, 1)),
+        3 => {
+            let position = vm.check_int(a, 1)?;
+            vm.insert_at(t, position, vm.arg(a, 2));
+        }
+        _ => return Err(vm.error("wrong number of arguments to 'insert'")),
+    }
+    Ok(0)
+}
+
+fn remove(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = check_table_nil(vm, a)?;
+    let position = match vm.arg(a, 1) {
+        NIL => UNSET,
+        _ => vm.check_int(a, 1)?,
+    };
+    match vm.remove_at(t, position) {
+        Some(removed) => vm.ret(a, &[removed]),
+        None => Ok(0),
+    }
+}
+
+fn concat(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let separator = vm.opt_text(a, 1)?;
+    let first = vm.opt_int(a, 2, 1)?;
+    let last = match vm.arg(a, 3) {
+        NIL => None,
+        _ => Some(vm.check_int(a, 3)?),
+    };
+    let joined = vm.table_concat(t, &separator, first, last)?;
+    vm.ret(a, &[joined])
+}
+
+fn sort(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    match vm.arg(a, 1) {
+        NIL => vm.sort_default(t)?,
+        less if less.is_func() => vm.sort_with(t, |vm, x, y| {
+            // The compared values may leave the table while the function runs.
+            let base = vm.top;
+            vm.top += 1;
+            vm.stack[base] = y;
+            let result = vm.invoke(less, &[x, y]);
+            vm.top = base;
+            Ok(result?.truthy())
+        })?,
+        _ => return Err(vm.type_error(a, 1, "function")),
+    }
+    Ok(0)
+}
+
+fn foreach(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let f = check_function(vm, a)?;
+    let mut key = NIL;
+    while let Some((k, v)) = vm.next(t, key)? {
+        key = k;
+        vm.stack[a.base + 1] = k;
+        let result = vm.invoke(f, &[k, v])?;
+        if result != NIL {
+            return vm.ret(a, &[result]);
+        }
+    }
+    Ok(0)
+}
+
+fn foreachi(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let t = vm.check_table(a, 0)?;
+    let f = check_function(vm, a)?;
+    for i in 1..=vm.t(t).border() {
+        let value = vm.at_int(t, i);
+        let result = vm.invoke(f, &[Value::int(i), value])?;
+        if result != NIL {
+            return vm.ret(a, &[result]);
+        }
+    }
+    Ok(0)
+}
+
+pub fn check_function(vm: &mut Vm, a: Args) -> R<Value> {
+    let f = vm.arg(a, 1);
+    if f.is_func() {
+        Ok(f)
+    } else {
+        Err(vm.type_error(a, 1, "function"))
+    }
+}
+
+fn move_(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    move_with(vm, a, None)
+}
+
+/// `table.move(a1, f, e, t [, a2])`, without metamethods but for `a1 == a2`, whose answer may be known.
+pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
+    let source = check_table_nil(vm, a)?;
+    let mut control = |i: usize| match i < a.n {
+        true => vm.check_num(a, i),
+        false => Err(vm.arg_error(i, "number expected, got nil")),
+    };
+    let (first, last, to) = (control(1)?, control(2)?, control(3)?);
+    let target = match vm.arg(a, 4) {
+        NIL => source,
+        _ => vm.check_table(a, 4)?,
+    };
+    if last >= first {
+        let shift = num::sub(to, first);
+        // Overlapping ranges of one table are copied from the end; the tables are compared as Lua's `==` does.
+        let backward = to > first
+            && to <= last
+            && same.map_or_else(|| vm.eq(target, source, Site::NONE), Ok)?;
+        let (start, end, step) = if backward {
+            (last, first, -1.0)
+        } else {
+            (first, last, 1.0)
+        };
+        let stays = |i: f64| num::add(i, step) == i;
+        vm.pay(match stays(first) || stays(last) {
+            true => usize::MAX,
+            false => num::sub(last, first) as usize,
+        })?;
+        // Positions may have fractions: they are counted from where the copy starts.
+        let mut i = start;
+        while if backward { i >= end } else { i <= end } {
+            let value = vm.get(source, key_of(i));
+            vm.put(target, key_of(num::add(i, shift)), value);
+            if stays(i) {
+                vm.pay(usize::MAX)?;
+            }
+            i = num::add(i, step);
+        }
+    }
+    vm.ret(a, &[target])
+}
+
+fn key_of(i: f64) -> Value {
+    Value::int(i64::from(num::to_int32_indefinite(i)))
+}

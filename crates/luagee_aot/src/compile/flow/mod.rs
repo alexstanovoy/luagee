@@ -1,0 +1,2599 @@
+//! Whole-program types: every function is walked until no place in the program holds a new kind of value.
+//!
+//! A *place* is a variable, a field of a class of tables, a parameter or a result; its type is the union of everything
+//! ever stored there. A *class* is the tables one constructor makes. The program is closed, so the union is exact
+//! enough to call functions directly and to keep numbers unboxed, and no guess is ever checked at run time only to be
+//! thrown away: where a type is a union, the code for each part is there.
+//!
+//! The ascending pass widens growing ranges to reach a fixpoint; descending passes then recompute every place from the
+//! types found, with what the first pass learned about the order in which run-once code executes.
+
+mod builtins;
+pub use builtins::source_texts;
+pub mod host;
+mod order;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::{Add, Div, Mul, Sub};
+
+use super::Resolver;
+use super::hir::{BinOp, Block, Expr, Field, FuncId, Hir, Kind, Name, Stat, VarId};
+use super::map::{HashMap, HashSet};
+use super::set::Set;
+use super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
+use crate::rt::lib;
+
+pub type LocId = usize;
+pub type ClassId = usize;
+
+/// The class of the globals' table: classes of the runtime's own tables have those tables' indexes.
+pub const GLOBALS: ClassId = 1;
+/// A place with more classes than this has those of plain data united, once all is known of them; with more than
+/// `CROWD`, at once.
+const CLASSES: usize = 24;
+const CROWD: usize = 256;
+/// A place with more classes left than this has them all united.
+const OBJECTS: usize = 32;
+/// The most kinds of records kept apart in such a place.
+const SHAPES: usize = 8;
+/// What can be indexed, and what can be called: anything else is an error.
+const INDEXED: u16 = TABLE | STR | ty::USER;
+const CALLED: u16 = INDEXED | FUNC;
+/// Results followed one by one.
+pub const RESULTS: usize = 12;
+/// The most descending passes: each lets what the last one learned reach one step further.
+const PASSES: usize = 8;
+/// Growth steps of a range before it is widened.
+const GROWTHS: u8 = 6;
+/// Walks for each function, on average, that are more than any program takes: ten are many.
+const WALKS: usize = 1000;
+/// Library functions one call can reach that are followed one by one, and how deep they may call one another.
+const FOLLOWED: usize = 8;
+const FEW: usize = 4;
+const NESTED: u32 = 8;
+
+/// A place values are stored.
+#[derive(Default)]
+pub struct Loc {
+    pub ty: Ty,
+    readers: Vec<FuncId>,
+    /// The walk that read it last: its function is among the readers.
+    read_in: usize,
+    growths: u8,
+    /// Where it is written, by expression number; `writes` counts the different places, up to 2.
+    pub writes: u8,
+    pub write: usize,
+}
+
+/// What can have a metatable: tables of a class, strings, userdata.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owner {
+    Class(ClassId),
+    String,
+    User,
+}
+
+impl Owner {
+    fn ty(self) -> Ty {
+        match self {
+            Owner::Class(c) => Ty::obj(c as Obj),
+            Owner::String => Ty::STR,
+            Owner::User => Ty::tags(ty::USER),
+        }
+    }
+}
+
+/// The tables one constructor (or library call) makes.
+#[derive(Default)]
+pub struct Class {
+    pub fields: Vec<(Name, LocId)>,
+    index: HashMap<Name, LocId>,
+    /// Values under numeric keys, under names that are not known, under objects and booleans, and under every key
+    /// but numbers.
+    pub elem: LocId,
+    pub named: LocId,
+    pub other: LocId,
+    pub all: LocId,
+    /// The keys that are neither numbers nor constant strings.
+    pub keys: LocId,
+    /// Its metatables.
+    pub meta: LocId,
+    /// Some code sees such a table before its metatable is set.
+    pub bare: bool,
+    /// The same as the walk of everything before this one found it, which this one goes by.
+    was_bare: bool,
+    /// Its keys are listed (`pairs`, `next`, a library function).
+    pub listed: bool,
+    /// Its length is taken, or a library function that may look at it takes the table.
+    pub measured: bool,
+    /// Its fields are written under names that are not known.
+    pub dynamic: bool,
+    /// Its fields are read or written under computed names, known or not.
+    pub computed: bool,
+    /// Fields its constructor sets.
+    pub born: HashSet<Name>,
+    /// The library's own fields.
+    given: HashMap<Name, Given>,
+    /// At most one such table exists.
+    pub once: bool,
+    /// The table's fixed index at run time, for the library's.
+    pub fixed: bool,
+    /// The runtime makes its tables, not a constructor.
+    pub foreign: bool,
+    /// It stands for the classes of several constructors.
+    shared: bool,
+    pub ctor: Option<usize>,
+    merged: Option<ClassId>,
+}
+
+/// A field a table has before the program runs.
+struct Given {
+    first: Ty,
+    /// The place of what the program itself stores there.
+    stored: LocId,
+}
+
+/// What a function returns and who calls it.
+#[derive(Default)]
+pub struct Info {
+    pub reached: bool,
+    pub results: Vec<LocId>,
+    /// Results after the first [`RESULTS`].
+    pub rest: LocId,
+    /// How many values its returns give: at least, at most.
+    pub min: usize,
+    pub max: usize,
+    returns: bool,
+    /// The type of the arguments beyond its parameters, and how many there are: at least, at most.
+    pub extra: LocId,
+    pub extra_min: usize,
+    pub extra_max: usize,
+    pub env: LocId,
+    /// `setfenv(1, ...)` in it gives the function itself.
+    pub names_itself: bool,
+    /// It asks for the globals of the function that calls it, or sets them; and which those are.
+    pub asks_caller: bool,
+    pub asked: Vec<FuncId>,
+    /// Runs at most once.
+    pub once: bool,
+    /// A chunk that is run by more than one `require`.
+    repeats: bool,
+    /// Called through its value by the runtime or by code that does not know it alone.
+    pub escapes: bool,
+    pub callers: Vec<Caller>,
+    ret_readers: Vec<FuncId>,
+    ret_read_in: usize,
+}
+
+/// A call that reaches a function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Caller {
+    pub func: FuncId,
+    /// The expression's number.
+    pub site: usize,
+    pub in_loop: bool,
+    /// The code itself calls it, not a library function that may catch its errors.
+    pub direct: bool,
+}
+
+/// The values of an expression list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Many {
+    pub vals: Vec<Ty>,
+    /// This many are always there.
+    pub min: usize,
+    /// Any number of more values.
+    pub rest: Option<Ty>,
+}
+
+impl Many {
+    pub fn one(ty: Ty) -> Many {
+        Many {
+            vals: vec![ty],
+            min: 1,
+            rest: None,
+        }
+    }
+
+    pub fn none() -> Many {
+        Many::default()
+    }
+
+    pub fn list(vals: Vec<Ty>) -> Many {
+        Many {
+            min: vals.len(),
+            vals,
+            rest: None,
+        }
+    }
+
+    /// What a call gives of which none has returned yet.
+    fn unreached() -> Many {
+        Many::one(Ty::BOTTOM)
+    }
+
+    pub fn any(ty: Ty) -> Many {
+        Many {
+            vals: Vec::new(),
+            min: 0,
+            rest: Some(ty),
+        }
+    }
+
+    /// The type of value `i` where nil stands for a missing one.
+    pub fn get(&self, i: usize) -> Ty {
+        let ty = match (self.vals.get(i), &self.rest) {
+            (Some(ty), _) => ty.clone(),
+            (None, Some(rest)) => rest.clone(),
+            (None, None) => return Ty::NIL,
+        };
+        if i < self.min { ty } else { ty.or(&Ty::NIL) }
+    }
+
+    /// The values from `i` on.
+    pub fn skip(&self, i: usize) -> Many {
+        Many {
+            vals: self.vals.get(i..).unwrap_or_default().to_vec(),
+            min: self.min.saturating_sub(i),
+            rest: self.rest.clone(),
+        }
+    }
+
+    pub fn join(&mut self, o: &Many) {
+        let min = self.min.min(o.min);
+        for i in 0..self.vals.len().max(o.vals.len()) {
+            let theirs = o.vals.get(i).or(o.rest.as_ref());
+            match (self.vals.get_mut(i), theirs) {
+                (Some(ty), Some(theirs)) => _ = ty.join(theirs),
+                (None, Some(theirs)) => {
+                    let ty = self.rest.clone().unwrap_or_default().or(theirs);
+                    self.vals.push(ty);
+                }
+                _ => {}
+            }
+        }
+        self.min = min;
+        if let Some(rest) = &o.rest {
+            self.rest = Some(self.rest.take().unwrap_or_default().or(rest));
+        }
+    }
+
+    /// What any of several lists gives.
+    fn either(lists: impl IntoIterator<Item = Many>) -> Many {
+        let joined = lists.into_iter().reduce(|mut all, one| {
+            all.join(&one);
+            all
+        });
+        joined.unwrap_or_default()
+    }
+
+    /// Whether getting them never ends: some value that must be there has no type.
+    pub fn diverges(&self) -> bool {
+        self.vals.iter().take(self.min).any(Ty::is_bottom)
+    }
+
+    /// The exact number of values, when it is one number.
+    pub fn exact(&self) -> Option<usize> {
+        (self.min == self.vals.len() && self.rest.is_none()).then_some(self.min)
+    }
+}
+
+/// What is known of the variables at a point of a function, beyond their places' types.
+type Facts = Vec<(VarId, Ty)>;
+
+/// The variables of `local ok, value = pcall(...)`: what each later one is when the first is true, and when it is not.
+struct Outcome {
+    ok: VarId,
+    others: Vec<(VarId, [Ty; 2])>,
+}
+
+/// A loop over the pairs of some tables.
+struct Listing {
+    key: VarId,
+    value: VarId,
+    tables: Ty,
+}
+
+/// What cannot be compiled ahead of time.
+#[derive(Clone, PartialEq)]
+pub struct Failure {
+    /// In which function, and which expression of it.
+    pub f: FuncId,
+    pub site: usize,
+    pub what: String,
+    /// Not only because too little is known of some value.
+    pub certain: bool,
+}
+
+pub struct Flow<'a> {
+    pub hir: Hir,
+    pub resolver: &'a mut dyn Resolver,
+    pub locs: Vec<Loc>,
+    pub vars: Vec<LocId>,
+    pub classes: Vec<Class>,
+    pub infos: Vec<Info>,
+    /// The type of every expression, as last walked; a method call's callee is under the call's own number.
+    pub types: Vec<Ty>,
+    pub callees: HashMap<usize, Ty>,
+    pub many: HashMap<usize, Many>,
+    /// The join of what reads of each variable can see.
+    pub seen: Vec<Ty>,
+    class_of: HashMap<usize, ClassId>,
+    /// The chunk each constant source or module path stands for.
+    pub modules: HashMap<Name, FuncId>,
+    pub sources: HashMap<(Name, Name), Result<FuncId, String>>,
+    /// The files a `dofile` or `loadfile` may name, by the call.
+    pub files: HashMap<usize, Vec<(Name, FuncId)>>,
+    /// Setting a metatable here is part of making the table.
+    births: HashSet<usize>,
+    /// The constructor that is a call's first argument.
+    first_args: HashMap<usize, usize>,
+    /// What each `gmatch` finds: how many captures, and whether some are positions; None when not known.
+    matches: HashMap<usize, Option<(usize, bool)>>,
+    /// Functions coroutines start with.
+    pub bodies: HashSet<FuncId>,
+    /// The tables `module("a.b")` makes on the way to its own.
+    packages: HashMap<(ClassId, Name), ClassId>,
+    /// `require` is called through a value or a protected call.
+    pub by_value: bool,
+    /// The program asks for the calls it is in: for a traceback, or by level.
+    pub traced: bool,
+    /// Where the library itself may suspend a coroutine; and where it may collect, or run code that no call leads to.
+    pub yields: HashSet<usize>,
+    pub collects: HashSet<usize>,
+    pub failures: Vec<Failure>,
+    /// The calls its author says a program never gets to, and the numbers of those that were found.
+    pub vouched: Vec<(String, u32)>,
+    pub unreached: HashSet<usize>,
+    pub outside: Option<host::Outside>,
+    /// The types places had when this pass began: what a descending pass reads.
+    old: Vec<Ty>,
+    descending: bool,
+    pub order: order::Order,
+    queue: VecDeque<FuncId>,
+    /// Places with too many classes.
+    crowded: BTreeSet<LocId>,
+    /// What sets of objects are now that some classes were united.
+    renamed: HashMap<u32, Option<Set>>,
+    united: bool,
+    queued: Vec<bool>,
+    pub main: FuncId,
+    /// The callers each function is known to have.
+    calls: HashSet<(FuncId, Caller)>,
+    /// Where a function of the host may be called, by itself or as a metamethod.
+    pub host_calls: HashSet<usize>,
+    // The walk's own state.
+    walks: usize,
+    /// How often a place's type grew.
+    grown: usize,
+    cur: FuncId,
+    facts: Facts,
+    /// Loops around, labels included; the numbers of those that are loops by themselves.
+    loops: u32,
+    inside: Vec<usize>,
+    /// What each loop's body makes of each variable from outside.
+    carried: HashMap<(usize, VarId), LocId>,
+    /// The protected calls whose outcomes are in variables that keep them.
+    outcomes: Vec<Outcome>,
+    /// What the last protected call gives when nothing fails, and the error when something does.
+    pub(super) outcome: Option<(Many, Ty)>,
+    /// The loops over pairs around, and variables that are only other names of others.
+    listings: Vec<Listing>,
+    aliases: HashMap<VarId, VarId>,
+    /// Variables that hold `type(x)`, by the `x` it was asked of.
+    kinds: HashMap<VarId, VarId>,
+    /// Inside library functions that call back.
+    within: u32,
+    /// The function that calls its first argument with the others, for all calls that are not followed one by one.
+    anyone: FuncId,
+    /// Where it does.
+    anything: usize,
+    /// Raised values, and what coroutines pass in and out.
+    thrown: LocId,
+    into: LocId,
+    out: LocId,
+    /// Every function that may be running, once some code asks for them.
+    running: LocId,
+}
+
+impl<'a> Flow<'a> {
+    pub fn new(hir: Hir, main: FuncId, resolver: &'a mut dyn Resolver) -> Flow<'a> {
+        Set::forget();
+        let mut flow = Flow {
+            hir,
+            resolver,
+            locs: Vec::new(),
+            vars: Vec::new(),
+            classes: Vec::new(),
+            infos: Vec::new(),
+            types: Vec::new(),
+            callees: HashMap::default(),
+            many: HashMap::default(),
+            seen: Vec::new(),
+            class_of: HashMap::default(),
+            modules: HashMap::default(),
+            sources: HashMap::default(),
+            files: HashMap::default(),
+            births: HashSet::default(),
+            first_args: HashMap::default(),
+            matches: HashMap::default(),
+            bodies: HashSet::default(),
+            packages: HashMap::default(),
+            by_value: false,
+            traced: false,
+            yields: HashSet::default(),
+            collects: HashSet::default(),
+            failures: Vec::new(),
+            vouched: Vec::new(),
+            unreached: HashSet::default(),
+            outside: None,
+            old: Vec::new(),
+            descending: false,
+            order: order::Order::default(),
+            queue: VecDeque::new(),
+            crowded: BTreeSet::new(),
+            renamed: HashMap::default(),
+            united: false,
+            queued: Vec::new(),
+            main,
+            calls: HashSet::default(),
+            host_calls: HashSet::default(),
+            walks: 0,
+            grown: 0,
+            cur: main,
+            facts: Vec::new(),
+            loops: 0,
+            inside: Vec::new(),
+            carried: HashMap::default(),
+            outcomes: Vec::new(),
+            outcome: None,
+            listings: Vec::new(),
+            aliases: HashMap::default(),
+            kinds: HashMap::default(),
+            within: 0,
+            anyone: 0,
+            anything: 0,
+            thrown: 0,
+            into: 0,
+            out: 0,
+            running: 0,
+        };
+        for place in [0, 1, 2, 3] {
+            let loc = flow.new_loc();
+            debug_assert_eq!(loc, place);
+        }
+        (flow.into, flow.out, flow.running) = (1, 2, 3);
+        flow.join(flow.thrown, &Ty::STR);
+        flow.open_library();
+        (flow.anyone, flow.anything) = flow.hir.add_caller();
+        flow.adopt();
+        flow
+    }
+
+    /// Walks the program until nothing changes, then a few times more to take back what widening gave away.
+    pub fn run(&mut self) {
+        self.reach(self.main);
+        self.infos[self.main].once = true;
+        self.pass_extra(self.main, &Many::any(Ty::STR));
+        self.drain();
+        // Not all that a walk looks at is a place, which would call it back: another walk of everything must find nothing.
+        let mut before = 0;
+        while before != self.size() {
+            before = self.size();
+            (0..self.infos.len())
+                .filter(|f| self.infos[*f].reached)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .for_each(|f| self.enqueue(f));
+            self.drain();
+        }
+        self.name_callers();
+        // What is refused gives nothing, so the code after it seems not to run, which may be what makes the next pass
+        // refuse nothing. Such a program is only taken in a state that another pass leaves as it is.
+        let mut refused = std::mem::take(&mut self.failures);
+        let (mut passes, mut settled) = (0, false);
+        while !settled
+            && passes
+                < if refused.is_empty() {
+                    PASSES
+                } else {
+                    2 * PASSES
+                }
+        {
+            passes += 1;
+            self.find_once();
+            self.order = order::Order::find(self);
+            self.descend();
+            self.name_callers();
+            let mut places = self.locs.iter().zip(&self.old);
+            settled =
+                self.old.len() == self.locs.len() && places.all(|(place, old)| place.ty == *old);
+            if !self.failures.is_empty() {
+                refused.clone_from(&self.failures);
+            }
+        }
+        if !settled && self.failures.is_empty() {
+            self.failures = refused;
+        }
+        self.order = order::Order::find(self);
+        self.infos[self.anyone].reached = false;
+    }
+
+    /// How much is known by now: it only grows.
+    fn size(&self) -> usize {
+        let flags = self.classes.iter().map(|c| {
+            usize::from(c.bare)
+                + usize::from(c.listed)
+                + usize::from(c.dynamic)
+                + usize::from(c.computed)
+        });
+        self.grown + self.classes.len() + flags.sum::<usize>()
+    }
+
+    /// What `anyone` calls is called by its callers, any number of times.
+    fn name_callers(&mut self) {
+        let callers = std::mem::take(&mut self.infos[self.anyone].callers);
+        let callers = callers
+            .into_iter()
+            .filter(|caller| caller.func != self.anyone);
+        let callers: Vec<Caller> = callers
+            .map(|caller| Caller {
+                in_loop: true,
+                ..caller
+            })
+            .collect();
+        for effect in [&mut self.yields, &mut self.collects] {
+            if effect.contains(&self.anything) {
+                effect.extend(callers.iter().map(|caller| caller.site));
+            }
+        }
+        for info in &mut self.infos {
+            let before = info.callers.len();
+            info.callers.retain(|caller| caller.func != self.anyone);
+            if info.callers.len() < before {
+                info.callers.extend(&callers);
+            }
+        }
+    }
+
+    /// A function with one call, in code that runs once and outside its loops, runs once itself.
+    fn find_once(&mut self) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for f in 0..self.infos.len() {
+                let info = &self.infos[f];
+                if let ([caller], false, false) = (&info.callers[..], info.once, info.escapes)
+                    && !caller.in_loop
+                    && self.infos[caller.func].once
+                {
+                    self.infos[f].once = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        loop {
+            while let Some(f) = self.queue.pop_front() {
+                self.queued[f] = false;
+                self.walk(f);
+                assert!(
+                    self.walks < WALKS * (WALKS + self.infos.len()),
+                    "types settle"
+                );
+            }
+            let crowded = std::mem::take(&mut self.crowded);
+            if crowded.is_empty() {
+                break;
+            }
+            crowded.into_iter().for_each(|loc| self.thin(loc));
+            for loc in 0..self.locs.len() {
+                self.locs[loc].ty = self.current(&self.locs[loc].ty.clone());
+            }
+        }
+    }
+
+    /// Recomputes every place from the types found so far.
+    fn descend(&mut self) {
+        self.old = self.locs.iter().map(|loc| loc.ty.clone()).collect();
+        self.descending = true;
+        for loc in &mut self.locs {
+            (loc.ty, loc.writes) = (Ty::BOTTOM, 0);
+        }
+        // What was done to a class may have come from types wider than they are now. The host does anything to its own.
+        let hosts = self.outside.as_ref().map(|outside| outside.class);
+        for (_, class) in self
+            .classes
+            .iter_mut()
+            .enumerate()
+            .filter(|(c, _)| Some(*c) != hosts)
+        {
+            class.was_bare = std::mem::take(&mut class.bare);
+            (class.listed, class.measured) = (false, false);
+            (class.dynamic, class.computed) = (false, false);
+        }
+        self.join(self.thrown, &Ty::STR);
+        self.seed_library();
+        self.pass_extra(self.main, &Many::any(Ty::STR));
+        self.failures.clear();
+        self.seen.fill(Ty::BOTTOM);
+        self.calls.clear();
+        self.host_calls.clear();
+        for info in &mut self.infos {
+            info.callers.clear();
+            info.escapes = false;
+        }
+        let mut walked = vec![false; self.hir.funcs.len()];
+        while let Some(first) = (0..walked.len()).find(|f| self.infos[*f].reached && !walked[*f]) {
+            for f in first..walked.len() {
+                if self.infos[f].reached && !std::mem::replace(&mut walked[f], true) {
+                    let env = self.old[self.infos[f].env].clone();
+                    self.join(self.infos[f].env, &env);
+                    self.walk(f);
+                }
+            }
+        }
+        self.descending = false;
+        self.find_reached();
+    }
+
+    /// Leaves out the functions that nobody calls after all.
+    fn find_reached(&mut self) {
+        let mut callees: Vec<Vec<FuncId>> = vec![Vec::new(); self.infos.len()];
+        for (f, info) in self.infos.iter().enumerate() {
+            info.callers
+                .iter()
+                .for_each(|caller| callees[caller.func].push(f));
+        }
+        let mut reached = vec![false; self.infos.len()];
+        let mut next = vec![self.main];
+        while let Some(f) = next.pop() {
+            if !std::mem::replace(&mut reached[f], true) {
+                next.append(&mut callees[f]);
+            }
+        }
+        for (info, reached) in self.infos.iter_mut().zip(reached) {
+            info.reached &= reached;
+        }
+        self.failures
+            .retain(|failure| self.infos[failure.f].reached);
+    }
+
+    /// Gives the program's new functions, variables and expressions their places.
+    fn adopt(&mut self) {
+        for _ in self.vars.len()..self.hir.vars.len() {
+            let loc = self.new_loc();
+            self.vars.push(loc);
+            self.seen.push(Ty::BOTTOM);
+        }
+        for _ in self.infos.len()..self.hir.funcs.len() {
+            let results = (0..RESULTS).map(|_| self.new_loc()).collect();
+            let (rest, extra, env) = (self.new_loc(), self.new_loc(), self.new_loc());
+            self.infos.push(Info {
+                results,
+                rest,
+                extra,
+                env,
+                min: usize::MAX,
+                extra_min: usize::MAX,
+                ..Info::default()
+            });
+            self.queued.push(false);
+        }
+        self.types.resize(self.hir.exprs, Ty::BOTTOM);
+    }
+
+    // --- places ---------------------------------------------------------------------------------------------
+
+    fn new_loc(&mut self) -> LocId {
+        self.locs.push(Loc::default());
+        if self.descending {
+            self.old.push(Ty::BOTTOM);
+        }
+        self.locs.len() - 1
+    }
+
+    fn enqueue(&mut self, f: FuncId) {
+        if !self.descending && !std::mem::replace(&mut self.queued[f], true) {
+            self.queue.push_back(f);
+        }
+    }
+
+    /// A place's type, for the function being walked: it is walked again when the type grows.
+    pub fn read(&mut self, loc: LocId) -> Ty {
+        if self.descending {
+            return self.old[loc].clone();
+        }
+        let cur = self.cur;
+        let place = &mut self.locs[loc];
+        if place.read_in != self.walks {
+            place.read_in = self.walks;
+            if !place.readers.contains(&cur) {
+                place.readers.push(cur);
+            }
+        }
+        place.ty.clone()
+    }
+
+    fn join(&mut self, loc: LocId, ty: &Ty) {
+        let ty = &self.current(ty);
+        let place = &mut self.locs[loc];
+        let old = place.ty.num;
+        let had = place.ty.has(NUM);
+        if !place.ty.join(ty) {
+            return;
+        }
+        self.grown += 1;
+        if had && place.ty.num != old && !self.descending {
+            place.growths += 1;
+            if place.growths > GROWTHS {
+                place.ty.widen(old);
+            }
+        }
+        let count = place.ty.classes().len();
+        if count > CLASSES && !self.descending {
+            self.crowded.insert(loc);
+            if count > CROWD {
+                self.thin(loc);
+            }
+        }
+        for reader in self.locs[loc].readers.clone() {
+            self.enqueue(reader);
+        }
+    }
+
+    /// Stores into a place from the expression numbered `site`.
+    fn write(&mut self, loc: LocId, ty: &Ty, site: usize) {
+        if ty.is_bottom() {
+            return;
+        }
+        let place = &mut self.locs[loc];
+        if place.writes == 0 || place.write != site {
+            place.writes = (place.writes + 1).min(2);
+            place.write = site;
+        }
+        self.join(loc, ty);
+    }
+
+    /// A variable's type where `site` reads it: with the nil it starts from, unless its one write came first.
+    fn read_variable(&mut self, var: VarId, site: usize) -> Ty {
+        let loc = self.vars[var];
+        let ty = self.read(loc);
+        let unset = self.hir.vars[var].starts_nil && !self.order.is_set(self.cur, site, loc);
+        if unset { ty.or(&Ty::NIL) } else { ty }
+    }
+
+    // --- classes --------------------------------------------------------------------------------------------
+
+    pub fn class(&self, mut c: ClassId) -> ClassId {
+        while let Some(into) = self.classes[c].merged {
+            c = into;
+        }
+        c
+    }
+
+    /// The classes a value can be of.
+    pub fn classes_of(&self, ty: &Ty) -> Vec<ClassId> {
+        let mut classes: Vec<ClassId> = ty.classes().map(|c| self.class(c)).collect();
+        if self.united {
+            classes.sort_unstable();
+            classes.dedup();
+        }
+        classes
+    }
+
+    fn new_class(&mut self, ctor: Option<usize>) -> ClassId {
+        let [elem, named, other, all, keys, meta] = [(); 6].map(|()| self.new_loc());
+        self.classes.push(Class {
+            elem,
+            named,
+            other,
+            all,
+            keys,
+            meta,
+            ctor,
+            foreign: ctor.is_none(),
+            ..Class::default()
+        });
+        self.classes.len() - 1
+    }
+
+    /// The class of the tables made at an expression.
+    fn class_at(&mut self, site: usize) -> ClassId {
+        let once = self.infos[self.cur].once && self.loops == 0;
+        let c = match self.class_of.get(&site) {
+            Some(&c) => c,
+            None => {
+                let c = self.new_class(Some(site));
+                self.class_of.insert(site, c);
+                c
+            }
+        };
+        self.classes[c].once = once && self.classes[c].merged.is_none() && !self.classes[c].shared;
+        c
+    }
+
+    /// A type with the classes that are left.
+    fn current(&mut self, ty: &Ty) -> Ty {
+        let mut ty = ty.clone();
+        if let (Some(set), true) = (&ty.objs, self.united) {
+            ty.objs = match self.renamed.get(&set.id()) {
+                Some(known) => known.clone(),
+                None => {
+                    let left = |o: &Obj| {
+                        if *o < FUNCTION {
+                            self.class(*o as ClassId) as Obj
+                        } else {
+                            *o
+                        }
+                    };
+                    let renamed = Set::of(set.items().iter().map(left).collect());
+                    self.renamed.insert(set.id(), renamed.clone());
+                    renamed
+                }
+            };
+        }
+        ty
+    }
+
+    /// Unites classes of a place that has too many: tables of plain data by the names of their fields, those with the
+    /// same metatable, and only then those that hold functions.
+    fn thin(&mut self, loc: LocId) {
+        let ty = self.current(&self.locs[loc].ty.clone());
+        let classes: Vec<ClassId> = self
+            .classes_of(&ty)
+            .into_iter()
+            .filter(|c| !self.classes[*c].fixed && !self.is_outside(*c))
+            .collect();
+        self.locs[loc].ty = ty;
+        if classes.len() <= CLASSES {
+            return;
+        }
+        let (plain, objects): (Vec<_>, Vec<_>) =
+            classes.into_iter().partition(|c| self.is_plain(*c));
+        let (instances, data): (Vec<_>, Vec<_>) = plain
+            .into_iter()
+            .partition(|c| self.locs[self.classes[*c].meta].ty.has(TABLE));
+        let mut shapes: BTreeMap<Vec<&Name>, Vec<ClassId>> = BTreeMap::new();
+        for &c in &data {
+            let fields = self.classes[c]
+                .fields
+                .iter()
+                .filter(|(_, loc)| !self.locs[*loc].ty.is_bottom());
+            let mut names: Vec<&Name> = fields.map(|(name, _)| name).collect();
+            names.sort_unstable();
+            shapes.entry(names).or_default().push(c);
+        }
+        let mut groups: Vec<Vec<ClassId>> = if shapes.len() <= SHAPES {
+            shapes.into_values().collect()
+        } else {
+            vec![data]
+        };
+        let mut kinds: BTreeMap<Vec<ClassId>, Vec<ClassId>> = BTreeMap::new();
+        for &c in &instances {
+            kinds
+                .entry(self.classes_of(&self.locs[self.classes[c].meta].ty))
+                .or_default()
+                .push(c);
+        }
+        groups.extend(if kinds.len() <= SHAPES {
+            kinds.into_values().collect()
+        } else {
+            vec![instances]
+        });
+        groups.extend((objects.len() > OBJECTS).then_some(objects));
+        groups.iter().for_each(|group| self.unite(group));
+        self.locs[loc].ty = self.current(&self.locs[loc].ty.clone());
+    }
+
+    /// Whether tables of a class hold no functions and are no metatables.
+    fn is_plain(&self, c: ClassId) -> bool {
+        let class = &self.classes[c];
+        let event = |(name, loc): &(Name, LocId)| {
+            name.starts_with(b"__") && !self.locs[*loc].ty.is_bottom()
+        };
+        ![class.elem, class.all]
+            .iter()
+            .any(|loc| self.locs[*loc].ty.has(FUNC))
+            && !class.fields.iter().any(event)
+    }
+
+    fn unite(&mut self, classes: &[ClassId]) {
+        let Some((&into, others)) = classes.split_first() else {
+            return;
+        };
+        self.united |= !others.is_empty();
+        // All are one before any place is moved: what a set of classes becomes is remembered.
+        let mut united = Vec::new();
+        for &c in others {
+            united.push(std::mem::take(&mut self.classes[c]));
+            self.classes[c].merged = Some(into);
+        }
+        self.renamed.clear();
+        for class in united {
+            let kept = &self.classes[into];
+            let pairs = [
+                (class.elem, kept.elem),
+                (class.named, kept.named),
+                (class.other, kept.other),
+                (class.all, kept.all),
+                (class.keys, kept.keys),
+                (class.meta, kept.meta),
+            ];
+            let mut born = std::mem::take(&mut self.classes[into].born);
+            born.retain(|name| class.born.contains(name));
+            let kept = &mut self.classes[into];
+            kept.born = born;
+            (kept.once, kept.shared) = (false, true);
+            kept.listed |= class.listed;
+            kept.measured |= class.measured;
+            kept.dynamic |= class.dynamic;
+            kept.computed |= class.computed;
+            kept.bare |= class.bare;
+            kept.was_bare |= class.was_bare;
+            kept.foreign |= class.foreign;
+            for (from, to) in pairs {
+                self.move_loc(from, to);
+            }
+            for (name, from) in class.fields {
+                let to = self.field(into, &name);
+                self.move_loc(from, to);
+            }
+        }
+    }
+
+    fn move_loc(&mut self, from: LocId, to: LocId) {
+        let old = std::mem::take(&mut self.locs[from]);
+        self.locs[to].writes = 2;
+        self.join(to, &old.ty);
+        for reader in old.readers {
+            if !self.locs[to].readers.contains(&reader) {
+                self.locs[to].readers.push(reader);
+            }
+            self.enqueue(reader);
+        }
+    }
+
+    /// The place of a constant field of a class; asking for one makes it.
+    pub fn field(&mut self, c: ClassId, name: &Name) -> LocId {
+        if let Some(loc) = self.classes[c].index.get(name) {
+            return *loc;
+        }
+        let loc = self.new_loc();
+        self.classes[c].fields.push((name.clone(), loc));
+        self.classes[c].index.insert(name.clone(), loc);
+        loc
+    }
+
+    pub fn find_field(&self, c: ClassId, name: &[u8]) -> Option<LocId> {
+        self.classes[c].index.get(name).copied()
+    }
+
+    /// What a class's own field can hold at `site`; nil stands for its absence.
+    fn own_field(&mut self, c: ClassId, name: &Name, site: usize) -> Ty {
+        let loc = self.field(c, name);
+        let class = &self.classes[c];
+        let set = class.once && self.order.is_set(self.cur, site, loc);
+        let mut ty = match class.given.get(name) {
+            Some(given) if set => self.read(given.stored),
+            Some(given) if self.order.is_untouched(self.cur, site, loc) => given.first.clone(),
+            _ => self.read(loc),
+        };
+        ty.join(&self.read(self.classes[c].named));
+        let there = set || self.classes[c].born.contains(name);
+        if there && !self.may_forget(c) {
+            return ty;
+        }
+        ty.or(&Ty::NIL)
+    }
+
+    /// Notes that the length of some tables shows.
+    fn measure(&mut self, tables: &Ty) {
+        for c in self.classes_of(tables) {
+            self.classes[c].measured = true;
+        }
+    }
+
+    /// Whether neither the length of a class's tables shows nor the order of their keys.
+    pub fn is_loose(&self, c: ClassId) -> bool {
+        let class = &self.classes[c];
+        !class.listed && !class.measured && !class.foreign
+    }
+
+    /// Whether the collector may take values out of a class's tables, as far as is known now.
+    fn may_forget(&mut self, c: ClassId) -> bool {
+        let metas = self.read(self.classes[c].meta);
+        self.classes_of(&metas).into_iter().any(|m| {
+            let mode = self.find_field(m, b"__mode");
+            let mode = mode.unwrap_or_else(|| self.field(m, &b"__mode"[..].into()));
+            takes_values(&self.read(mode).or(&self.read(self.classes[m].named)))
+        })
+    }
+
+    /// The same, once all is known.
+    pub fn forgets(&self, c: ClassId) -> bool {
+        let metas = self.classes_of(&self.locs[self.classes[c].meta].ty);
+        metas.into_iter().any(|m| {
+            let mode = self.find_field(m, b"__mode");
+            let modes = [mode, Some(self.classes[m].named)];
+            let mut modes = modes.into_iter().flatten();
+            modes.any(|mode| takes_values(&self.locs[mode].ty))
+        })
+    }
+
+    /// What has a metatable among some values: each class of tables, strings, userdata.
+    fn owners(&self, ty: &Ty) -> Vec<Owner> {
+        let mut owners: Vec<Owner> = self.classes_of(ty).into_iter().map(Owner::Class).collect();
+        owners.extend(ty.has(STR).then_some(Owner::String));
+        owners.extend(ty.has(ty::USER).then_some(Owner::User));
+        owners
+    }
+
+    /// The metatables of an owner. A userdata's are the string buffers' and those of proxies.
+    fn metas_of(&mut self, owner: Owner) -> Ty {
+        match owner {
+            Owner::Class(c) => self.read(self.classes[c].meta),
+            Owner::String => Ty::obj(lib::STRING_META.at() as Obj),
+            Owner::User => {
+                Ty::obj(lib::BUFFER_META.at() as Obj).or(&self.read(self.classes[0].meta))
+            }
+        }
+    }
+
+    /// `o.name`.
+    pub fn get_field(&mut self, o: &Ty, name: &Name, site: usize) -> Ty {
+        self.get_key(o, &Ty::string(name), site)
+    }
+
+    /// `o[key]`, through `__index`: each owner that leads to is met once.
+    pub fn get_key(&mut self, o: &Ty, key: &Ty, site: usize) -> Ty {
+        let (mut result, mut owners, mut at) = (Ty::BOTTOM, self.owners(o), 0);
+        while at < owners.len() {
+            // Those that lack the key, by their metatables: many owners have the same.
+            let mut lacking: Vec<(Ty, Ty)> = Vec::new();
+            for owner in owners[at..].iter().copied() {
+                at += 1;
+                if let Some(metas) = self.look_in(owner, key, site, &mut result) {
+                    match lacking.iter_mut().find(|(known, _)| *known == metas) {
+                        Some((_, these)) => _ = these.join(&owner.ty()),
+                        None => lacking.push((metas, owner.ty())),
+                    }
+                }
+            }
+            for (metas, these) in lacking {
+                let handler = self.handlers(&metas, "__index", site);
+                if handler.has(NIL) {
+                    result.join(&Ty::NIL);
+                }
+                if handler.has(FUNC) {
+                    let given = self.call_handler(
+                        &handler.keep(FUNC),
+                        &Many::list(vec![these, key.clone()]),
+                        site,
+                    );
+                    result.join(&given.get(0));
+                }
+                self.lead_to(&handler, &mut owners);
+            }
+        }
+        result
+    }
+
+    /// What a owner itself has under a key; its metatables, when it may lack it.
+    fn look_in(&mut self, owner: Owner, key: &Ty, site: usize, result: &mut Ty) -> Option<Ty> {
+        let Owner::Class(c) = owner else {
+            return Some(self.metas_of(owner));
+        };
+        let own = match key.one_string() {
+            Some(name) => self.own_field(c, &name.clone(), site),
+            None => self.own_key(c, key),
+        };
+        result.join(&own.without(NIL));
+        if !own.has(NIL) {
+            return None;
+        }
+        let metas = self.metas_of(owner);
+        let class = &self.classes[c];
+        let bare = match self.descending {
+            true => class.was_bare,
+            false => class.bare,
+        } && !(class.once && self.order.is_set(self.cur, site, class.meta));
+        if metas.has(NIL) || metas.is_bottom() || bare {
+            result.join(&Ty::NIL);
+        }
+        Some(metas)
+    }
+
+    /// The owners a metamethod that is no function leads to.
+    fn lead_to(&self, handler: &Ty, owners: &mut Vec<Owner>) {
+        for next in self.owners(handler) {
+            if !owners.contains(&next) {
+                owners.push(next);
+            }
+        }
+    }
+
+    /// What a class's own computed key can hold.
+    fn own_key(&mut self, c: ClassId, key: &Ty) -> Ty {
+        let mut ty = Ty::NIL;
+        if key.has(NUM) {
+            ty.join(&self.read(self.classes[c].elem));
+        }
+        if key.has(STR) {
+            self.classes[c].computed = true;
+            match key.strings().map(<[Name]>::to_vec) {
+                Some(names) if names.len() <= 8 => {
+                    for name in names {
+                        let loc = self.field(c, &name);
+                        ty.join(&self.read(loc));
+                    }
+                    ty.join(&self.read(self.classes[c].named));
+                }
+                _ => _ = ty.join(&self.read(self.classes[c].all)),
+            }
+        }
+        if key.has(!(NUM | STR | NIL)) {
+            ty.join(&self.read(self.classes[c].other));
+        }
+        ty
+    }
+
+    /// Stores into a class without metamethods.
+    pub fn set_own(&mut self, c: ClassId, key: &Ty, value: &Ty, site: usize) {
+        if c == lib::LOADERS.at() {
+            // Nobody would ask it.
+            self.doubt(site, "a searcher added to package.loaders, though modules are found when the program is compiled");
+        }
+        if key.has(NUM) {
+            self.write(self.classes[c].elem, value, site);
+            if !key.num.is_int() {
+                self.join(self.classes[c].keys, &Ty::num(key.num));
+            }
+        }
+        if key.has(STR) {
+            match key.strings().map(<[Name]>::to_vec) {
+                Some(names) if names.len() <= 8 => {
+                    // Only one of several is.
+                    let sure = names.len() == 1;
+                    self.classes[c].computed |= !sure;
+                    for name in names {
+                        let loc = self.field(c, &name);
+                        self.write(loc, value, site);
+                        if !sure {
+                            self.locs[loc].writes = 2;
+                        }
+                        if let Some(stored) =
+                            self.classes[c].given.get(&name).map(|given| given.stored)
+                        {
+                            self.join(stored, value);
+                        }
+                    }
+                }
+                _ => {
+                    (self.classes[c].dynamic, self.classes[c].computed) = (true, true);
+                    self.write(self.classes[c].named, value, site);
+                    self.write(self.classes[c].keys, &key.keep(STR), site);
+                }
+            }
+            self.join(self.classes[c].all, value);
+        }
+        let objects = key.without(NUM | STR | NIL);
+        if !objects.is_bottom() {
+            self.write(self.classes[c].other, value, site);
+            self.write(self.classes[c].keys, &objects, site);
+            self.join(self.classes[c].all, value);
+        }
+    }
+
+    /// `o[key] = value`, through `__newindex`.
+    fn set_key(&mut self, o: &Ty, key: &Ty, value: &Ty, site: usize) {
+        let mut owners = self.owners(o);
+        // One of several tables, or nothing at all when a metamethod takes the value: no field is sure to be set.
+        let sure = match owners[..] {
+            [owner] => {
+                let metas = self.metas_of(owner);
+                self.handlers(&metas, "__newindex", site)
+                    .without(NIL)
+                    .is_bottom()
+            }
+            _ => false,
+        };
+        let mut at = 0;
+        while at < owners.len() {
+            let mut handled: Vec<(Ty, Ty)> = Vec::new();
+            for owner in owners[at..].iter().copied() {
+                at += 1;
+                let metas = self.metas_of(owner);
+                if let Owner::Class(c) = owner {
+                    self.set_own(c, key, value, site);
+                    if let (Some(name), false) = (key.one_string(), sure) {
+                        let loc = self.field(c, &name.clone());
+                        self.locs[loc].writes = 2;
+                    }
+                }
+                match handled.iter_mut().find(|(known, _)| *known == metas) {
+                    Some((_, these)) => _ = these.join(&owner.ty()),
+                    None => handled.push((metas, owner.ty())),
+                }
+            }
+            for (metas, these) in handled {
+                let handler = self.handlers(&metas, "__newindex", site);
+                if handler.has(FUNC) {
+                    let args = vec![these, key.clone(), value.clone()];
+                    self.call_handler(&handler.keep(FUNC), &Many::list(args), site);
+                }
+                self.lead_to(&handler, &mut owners);
+            }
+        }
+    }
+
+    /// The keys and values `pairs` shows.
+    pub fn list(&mut self, t: &Ty) -> (Ty, Ty) {
+        let (mut keys, mut values) = (Ty::BOTTOM, Ty::BOTTOM);
+        for c in self.classes_of(t) {
+            self.classes[c].listed = true;
+            let elem = self.read(self.classes[c].elem);
+            if !elem.without(NIL).is_bottom() {
+                keys.join(&Ty::within(ty::EXACT));
+            }
+            values.join(&elem);
+            values.join(&self.read(self.classes[c].all));
+            keys.join(&self.read(self.classes[c].keys));
+            // A field made later must bring this function back: reading `all` does.
+            for (name, loc) in self.classes[c].fields.clone() {
+                if !self.locs[loc].ty.is_bottom() || (self.descending && !self.old[loc].is_bottom())
+                {
+                    keys.join(&Ty::string(&name));
+                }
+            }
+        }
+        (keys.without(NIL), values.without(NIL))
+    }
+
+    // --- metamethods ----------------------------------------------------------------------------------------
+
+    /// What some metatables hold for an event.
+    fn handlers(&mut self, metas: &Ty, event: &str, site: usize) -> Ty {
+        let (event, mut all) = (Name::from(event.as_bytes()), Ty::BOTTOM);
+        for m in self.classes_of(metas) {
+            all.join(&self.own_field(m, &event, site));
+        }
+        all
+    }
+
+    fn call_handler(&mut self, handler: &Ty, args: &Many, site: usize) -> Many {
+        self.within += 1;
+        let given = self.call(handler, args, site, true);
+        self.within -= 1;
+        given
+    }
+
+    /// What a metamethod gives when some operand has it.
+    fn meta_call(&mut self, on: &[&Ty], event: &str, args: &[&Ty], site: usize) -> Ty {
+        self.meta_calls(on, event, args, site)
+            .map_or(Ty::BOTTOM, |given| given.get(0))
+    }
+
+    /// Calls the metamethods the operands may have.
+    fn meta_calls(&mut self, on: &[&Ty], event: &str, args: &[&Ty], site: usize) -> Option<Many> {
+        let mut metas = Ty::BOTTOM;
+        for kind in on.iter().flat_map(|ty| self.owners(ty)).collect::<Vec<_>>() {
+            metas.join(&self.metas_of(kind));
+        }
+        let handler = self.handlers(&metas, event, site).without(NIL);
+        let args = || Many::list(args.iter().map(|ty| (*ty).clone()).collect());
+        (!handler.is_bottom()).then(|| self.call_handler(&handler, &args(), site))
+    }
+
+    /// Compares two values: a metamethod is called only when both, of one kind, have it.
+    pub(super) fn compared(&mut self, x: &Ty, y: &Ty, event: &str, site: usize) {
+        let (x, y) = (self.having(x, event, site), self.having(y, event, site));
+        for kind in [TABLE, ty::USER] {
+            let (x, y) = (x.keep(kind), y.keep(kind));
+            if !x.is_bottom() && !y.is_bottom() {
+                self.meta_call(&[&x], event, &[&x, &y], site);
+            }
+        }
+    }
+
+    /// Those of some values that may have a metamethod.
+    fn having(&mut self, ty: &Ty, event: &str, site: usize) -> Ty {
+        let (mut all, mut known): (Ty, Vec<(Ty, bool)>) = (Ty::BOTTOM, Vec::new());
+        for owner in self.owners(&ty.keep(TABLE | ty::USER)) {
+            let metas = self.metas_of(owner);
+            let has = known
+                .iter()
+                .find(|(those, _)| *those == metas)
+                .map(|(_, has)| *has);
+            let has = has.unwrap_or_else(|| {
+                let has = !self.handlers(&metas, event, site).without(NIL).is_bottom();
+                known.push((metas, has));
+                has
+            });
+            if has {
+                all.join(&owner.ty());
+            }
+        }
+        all
+    }
+
+    // --- calls ----------------------------------------------------------------------------------------------
+
+    pub fn reach(&mut self, f: FuncId) {
+        if !self.infos[f].reached {
+            self.infos[f].reached = true;
+            let globals = Ty::obj(GLOBALS as Obj);
+            if self.locs[self.infos[f].env].ty.is_bottom() {
+                self.join(self.infos[f].env, &globals);
+            }
+            if !self.locs[self.running].readers.is_empty() {
+                self.join(self.running, &Ty::obj(FUNCTION + f as Obj));
+            }
+            self.enqueue(f);
+        }
+    }
+
+    /// The functions `debug.getinfo` may find running.
+    pub(super) fn running(&mut self) -> Ty {
+        for f in 0..self.infos.len() {
+            if self.infos[f].reached {
+                self.join(self.running, &Ty::obj(FUNCTION + f as Obj));
+            }
+        }
+        self.read(self.running)
+    }
+
+    /// Calls every function a value can be. `escapes`: the call goes through the function's value.
+    pub fn call(&mut self, callee: &Ty, args: &Many, site: usize, escapes: bool) -> Many {
+        if callee.functions().iter().any(|f| *f >= HOST) {
+            self.host_calls.insert(site);
+        }
+        // `pcall` of anything calls `pcall` of anything: such calls are all the same one, made by a function of its own.
+        let library = callee.functions().iter().filter(|f| **f >= BUILTIN).count();
+        let own = library == 0 && !callee.has(INDEXED);
+        let kinds = callee.objects().len()
+            + usize::from(callee.has(STR))
+            + usize::from(callee.has(ty::USER));
+        let followed = match self.within {
+            0 => library <= FOLLOWED || self.cur == self.anyone,
+            1 | 2 => own || kinds <= FEW,
+            3..NESTED => own || kinds == 1,
+            _ => own,
+        };
+        if followed {
+            return self.call_each(callee, args, site, escapes);
+        }
+        let mut given = args.clone();
+        given.vals.insert(0, callee.clone());
+        given.min += 1;
+        if callee.functions().iter().any(|f| builtins::is_loader(*f)) {
+            self.doubt(
+                site,
+                "a loader among the functions another function may call",
+            );
+        }
+        self.call_function(self.anyone, &given, site, true)
+            .unwrap_or_else(Many::unreached)
+    }
+
+    fn call_each(&mut self, callee: &Ty, args: &Many, site: usize, escapes: bool) -> Many {
+        let mut results: Vec<Many> = Vec::new();
+        let functions = callee.functions().to_vec();
+        for &function in &functions {
+            results.extend(if function >= HOST {
+                Some(self.call_host(function, args, site))
+            } else if function >= BUILTIN {
+                self.within += 1;
+                let given = self.builtin(function - BUILTIN, args, site);
+                self.within -= 1;
+                given
+            } else {
+                self.call_function(
+                    (function - FUNCTION) as FuncId,
+                    args,
+                    site,
+                    escapes || functions.len() > 1,
+                )
+            });
+        }
+        for kind in self.owners(callee) {
+            let metas = self.metas_of(kind);
+            let mut with_self = args.clone();
+            with_self.vals.insert(0, kind.ty());
+            with_self.min += 1;
+            let handler = self.handlers(&metas, "__call", site).keep(CALLED);
+            if !handler.is_bottom() {
+                results.push(self.call_handler(&handler, &with_self, site));
+            }
+        }
+        // Nothing returned yet: the code after the call is not reached yet either.
+        let mut results = results.into_iter();
+        let first = results.next().unwrap_or_else(Many::unreached);
+        results.fold(first, |mut all, given| {
+            all.join(&given);
+            all
+        })
+    }
+
+    pub fn call_function(
+        &mut self,
+        f: FuncId,
+        args: &Many,
+        site: usize,
+        escapes: bool,
+    ) -> Option<Many> {
+        self.reach(f);
+        let caller = Caller {
+            func: self.cur,
+            site,
+            in_loop: self.loops > 0,
+            direct: !escapes && self.within == 0,
+        };
+        self.infos[f].escapes |= escapes;
+        if self.calls.insert((f, caller)) {
+            self.infos[f].callers.push(caller);
+        }
+        if self.infos[f].asks_caller && !self.infos[f].asked.contains(&self.cur) {
+            self.infos[f].asked.push(self.cur);
+            self.enqueue(f);
+        }
+        let params = self.hir.funcs[f].params.clone();
+        for (i, param) in params.iter().enumerate() {
+            let ty = args.get(i);
+            self.write(self.vars[*param], &ty, usize::MAX);
+        }
+        if self.hir.funcs[f].vararg {
+            self.pass_extra(f, &args.skip(params.len()));
+        }
+        self.results(f)
+    }
+
+    fn pass_extra(&mut self, f: FuncId, extra: &Many) {
+        let loc = self.infos[f].extra;
+        for ty in extra.vals.iter().chain(&extra.rest) {
+            self.join(loc, ty);
+        }
+        let info = &mut self.infos[f];
+        let before = (info.extra_min, info.extra_max);
+        info.extra_min = info.extra_min.min(extra.min);
+        info.extra_max = info.extra_max.max(if extra.rest.is_some() {
+            usize::MAX
+        } else {
+            extra.vals.len()
+        });
+        if before != (info.extra_min, info.extra_max) {
+            self.enqueue(f);
+        }
+    }
+
+    /// What a function gives its callers, once it returned at all.
+    pub fn results(&mut self, f: FuncId) -> Option<Many> {
+        let cur = self.cur;
+        let info = &mut self.infos[f];
+        if info.ret_read_in != self.walks {
+            info.ret_read_in = self.walks;
+            if !info.ret_readers.contains(&cur) {
+                info.ret_readers.push(cur);
+            }
+        }
+        if !info.returns {
+            return None;
+        }
+        let (min, max) = (info.min, info.max);
+        let (locs, rest) = (info.results.clone(), info.rest);
+        let vals = locs[..max.min(RESULTS)]
+            .iter()
+            .map(|loc| self.read(*loc))
+            .collect();
+        Some(Many {
+            vals,
+            min: min.min(RESULTS),
+            rest: (max > RESULTS).then(|| self.read(rest)),
+        })
+    }
+
+    fn returned(&mut self, values: &Many, site: usize) {
+        let cur = self.cur;
+        for (i, ty) in values.vals.iter().enumerate() {
+            let loc = self.infos[cur]
+                .results
+                .get(i)
+                .copied()
+                .unwrap_or(self.infos[cur].rest);
+            self.write(loc, ty, site);
+        }
+        if let Some(rest) = &values.rest {
+            for i in values.vals.len()..RESULTS {
+                self.write(self.infos[cur].results[i], rest, site);
+            }
+            self.write(self.infos[cur].rest, rest, site);
+        }
+        let max = if values.rest.is_some() {
+            usize::MAX
+        } else {
+            values.vals.len()
+        };
+        let info = &mut self.infos[cur];
+        let before = (info.min, info.max, info.returns);
+        info.min = info.min.min(values.min);
+        info.max = info.max.max(max);
+        info.returns = true;
+        if before != (info.min, info.max, true) {
+            for reader in info.ret_readers.clone() {
+                self.enqueue(reader);
+            }
+        }
+    }
+
+    // --- statements -----------------------------------------------------------------------------------------
+
+    fn walk(&mut self, f: FuncId) {
+        self.walks += 1;
+        self.cur = f;
+        self.facts.clear();
+        self.outcomes.clear();
+        self.loops = 0;
+        self.inside.clear();
+        let body = self.hir.funcs[f].body.clone();
+        for param in self.hir.funcs[f].params.clone() {
+            let ty = self.read(self.vars[param]);
+            self.learn(param, ty);
+        }
+        if self.block(&body) {
+            self.returned(&Many::none(), usize::MAX);
+        }
+        if f == self.main {
+            self.walk_host();
+        }
+    }
+
+    /// Whether only this function's visible assignments change a variable.
+    fn is_tracked(&self, var: VarId) -> bool {
+        let v = &self.hir.vars[var];
+        v.func == self.cur && !(v.captured && v.writes > 0)
+    }
+
+    fn learn(&mut self, var: VarId, ty: Ty) {
+        if !self.is_tracked(var) {
+            return;
+        }
+        match self.facts.iter_mut().find(|(v, _)| *v == var) {
+            Some((_, known)) => *known = ty,
+            None => self.facts.push((var, ty)),
+        }
+    }
+
+    /// Notes what an operation that did not fail says of a variable: it was of one of these kinds.
+    fn prove(&mut self, e: &Expr, tags: u16) {
+        if let Kind::Var(var) = e.kind {
+            let ty = self.variable(var);
+            let kept = ty.keep(tags);
+            if kept.tags != ty.tags && !kept.is_bottom() {
+                self.learn(var, kept);
+            }
+        }
+    }
+
+    /// Keeps what holds on both ways to a point.
+    fn meet(&mut self, other: Facts) {
+        let mut met = Facts::new();
+        for (var, mut ty) in std::mem::take(&mut self.facts) {
+            if let Some((_, theirs)) = other.iter().find(|(v, _)| *v == var) {
+                ty.join(theirs);
+                met.push((var, ty));
+            }
+        }
+        self.facts = met;
+    }
+
+    /// Starts a loop: at its head, a variable is what it was before or what the body last made it.
+    fn enter_loop(&mut self, id: usize, body: &Block) {
+        let mut assigned = HashSet::default();
+        assigned_in(body, &mut assigned);
+        for (var, mut ty) in std::mem::take(&mut self.facts) {
+            if assigned.contains(&var) {
+                let loc = match self.carried.get(&(id, var)) {
+                    Some(loc) => *loc,
+                    None => {
+                        let loc = self.new_loc();
+                        self.carried.insert((id, var), loc);
+                        loc
+                    }
+                };
+                ty.join(&self.read(loc));
+            }
+            self.facts.push((var, ty));
+        }
+        self.inside.push(id);
+        self.loops += 1;
+    }
+
+    fn leave_loop(&mut self) {
+        self.inside.pop();
+        self.loops -= 1;
+    }
+
+    /// Stores into a variable: from here on it is known, and so it is where the loops around go back.
+    fn set_variable(&mut self, var: VarId, ty: Ty, site: usize) {
+        self.write(self.vars[var], &ty, site);
+        for i in 0..self.inside.len() {
+            if let Some(&loc) = self.carried.get(&(self.inside[i], var)) {
+                self.join(loc, &ty);
+            }
+        }
+        self.learn(var, ty);
+    }
+
+    /// Walks a block; false when control never leaves its end.
+    fn block(&mut self, block: &Block) -> bool {
+        self.find_births(block);
+        let loops = self.loops;
+        let mut falls = true;
+        for (i, statement) in block.statements.iter().enumerate() {
+            if let Stat::Label { .. } = statement {
+                self.loops += 1;
+            }
+            falls = self.statement(statement);
+            if !falls {
+                // Labels further on may still be jumped to.
+                let rest = &block.statements[i + 1..];
+                if !rest.iter().any(|s| matches!(s, Stat::Label { .. })) {
+                    break;
+                }
+                self.facts.clear();
+            }
+        }
+        self.loops = loops;
+        falls
+    }
+
+    /// Finds `local o = {...}` whose metatable is set before anything else sees `o`.
+    fn find_births(&mut self, block: &Block) {
+        for (i, statement) in block.statements.iter().enumerate() {
+            let Stat::Local { vars, values } = statement else {
+                continue;
+            };
+            let (
+                [var],
+                [
+                    Expr {
+                        kind: Kind::Table(_),
+                        ..
+                    },
+                ],
+            ) = (&vars[..], &values[..])
+            else {
+                continue;
+            };
+            for next in &block.statements[i + 1..] {
+                let call = match next {
+                    Stat::Call(call) => call,
+                    Stat::Return(values, _) if values.len() == 1 => &values[0],
+                    Stat::Assign {
+                        targets, values, ..
+                    } => {
+                        let plain = targets.iter().all(|t| {
+                            matches!(&t.kind, Kind::Index(o, k) if matches!(o.kind, Kind::Var(v) if v == *var)
+                                && matches!(k.kind, Kind::Str(_)))
+                        });
+                        if plain && !values.iter().any(|v| mentions(v, *var)) {
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => break,
+                };
+                if let Kind::Call(_, args) = &call.kind
+                    && matches!(args.first(), Some(Expr { kind: Kind::Var(v), .. }) if v == var)
+                {
+                    self.births.insert(call.id);
+                }
+                break;
+            }
+        }
+    }
+
+    fn branch(&mut self, facts: &Facts, body: impl FnOnce(&mut Self) -> bool) -> Option<Facts> {
+        self.facts = facts.clone();
+        let falls = body(self);
+        falls.then(|| std::mem::take(&mut self.facts))
+    }
+
+    fn statement(&mut self, statement: &Stat) -> bool {
+        match statement {
+            Stat::Call(call) => {
+                let given = self.multi(call);
+                // `error(...)`: nothing follows.
+                return !given.diverges();
+            }
+            Stat::Local { vars, values } => {
+                self.outcome = None;
+                let given = self.list_of(values);
+                let site = values.last().map_or(usize::MAX, |v| v.id);
+                for (i, var) in vars.iter().enumerate() {
+                    if self.hir.vars[*var].starts_nil {
+                        continue;
+                    }
+                    self.set_variable(*var, given.get(i), site);
+                    let Some(value) = values.get(i).filter(|_| self.is_fixed(*var)) else {
+                        continue;
+                    };
+                    if let Kind::Var(other) = value.kind
+                        && self.is_fixed(other)
+                    {
+                        self.aliases.insert(*var, other);
+                    }
+                    match self.typed_variable(value).filter(|of| self.is_fixed(*of)) {
+                        Some(of) => _ = self.kinds.insert(*var, of),
+                        None => _ = self.kinds.remove(var),
+                    }
+                }
+                if let (
+                    [
+                        Expr {
+                            kind: Kind::Call(callee, _),
+                            ..
+                        },
+                    ],
+                    Some(outcome),
+                ) = (&values[..], self.outcome.take())
+                    && self.types[callee.id]
+                        .single()
+                        .is_some_and(builtins::is_protected)
+                {
+                    self.keep_outcome(vars, &outcome);
+                }
+            }
+            Stat::Assign {
+                targets, values, ..
+            } => self.assign(targets, values),
+            Stat::Do(body) => return self.block(body),
+            Stat::While {
+                condition,
+                body,
+                id,
+            } => {
+                self.enter_loop(*id, body);
+                let before = self.facts.clone();
+                let tested = self.expr(condition);
+                if tested.has(!(NIL | ty::FALSE)) {
+                    self.assume(condition, true);
+                    let entered = self.facts.clone();
+                    self.branch(&entered, |f| f.block(body));
+                }
+                self.leave_loop();
+                self.facts = before;
+                self.assume(condition, false);
+                // Without a `break` a loop on a true condition never ends.
+                return tested.has(NIL | ty::FALSE) || tested.is_bottom() || leaves(body);
+            }
+            Stat::Repeat {
+                body,
+                condition,
+                id,
+            } => {
+                self.enter_loop(*id, body);
+                let before = self.facts.clone();
+                if self.block(body) {
+                    self.expr(condition);
+                }
+                self.leave_loop();
+                self.facts = before;
+            }
+            Stat::If { arms, otherwise } => return self.conditional(arms, otherwise.as_ref()),
+            Stat::NumericFor {
+                var,
+                range,
+                body,
+                id,
+                ..
+            } => {
+                let bounds: Vec<Num> = range.iter().map(|e| self.number_of(e)).collect();
+                let step = bounds.get(2).copied().unwrap_or(Num::of(1.0));
+                let ty = Ty::num(Num::counted(bounds[0], bounds[1], step));
+                self.loop_body(&[*var], &[ty], range[0].id, body, *id);
+            }
+            Stat::GenericFor {
+                vars,
+                values,
+                body,
+                step,
+                id,
+                ..
+            } => self.generic_for(vars, values, body, (*step, *id)),
+            Stat::Return(values, _) => {
+                let given = self.list_of(values);
+                let site = values.last().map_or(usize::MAX, |v| v.id);
+                if !given.diverges() {
+                    self.returned(&given, site);
+                }
+                return false;
+            }
+            Stat::Break | Stat::Goto(_) => return false,
+            Stat::Label { .. } => self.facts.clear(),
+        }
+        true
+    }
+
+    fn loop_body(&mut self, vars: &[VarId], types: &[Ty], site: usize, body: &Block, id: usize) {
+        self.enter_loop(id, body);
+        let before = self.facts.clone();
+        for (var, ty) in vars.iter().zip(types) {
+            self.set_variable(*var, ty.clone(), site);
+        }
+        if types.first().is_none_or(|ty| !ty.is_bottom()) {
+            self.block(body);
+        }
+        self.leave_loop();
+        self.facts = before;
+    }
+
+    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> bool {
+        let mut ends: Vec<Facts> = Vec::new();
+        let mut open = true;
+        for (condition, body) in arms {
+            let tested = self.expr(condition);
+            let before = self.facts.clone();
+            if tested.has(!(NIL | ty::FALSE)) {
+                self.assume(condition, true);
+                let entered = std::mem::take(&mut self.facts);
+                ends.extend(self.branch(&entered, |f| f.block(body)));
+            }
+            self.facts = before;
+            if !tested.has(NIL | ty::FALSE) {
+                open = false;
+                break;
+            }
+            self.assume(condition, false);
+        }
+        if open {
+            let entered = std::mem::take(&mut self.facts);
+            match otherwise {
+                Some(body) => ends.extend(self.branch(&entered, |f| f.block(body))),
+                None => ends.push(entered),
+            }
+        }
+        let Some(first) = ends.pop() else {
+            return false;
+        };
+        self.facts = first;
+        for end in ends {
+            self.meet(end);
+        }
+        true
+    }
+
+    fn assign(&mut self, targets: &[Expr], values: &[Expr]) {
+        let mut places = Vec::new();
+        for target in targets {
+            if let Kind::Index(o, k) = &target.kind {
+                let place = (self.expr(o), self.expr(k));
+                places.push(Some(place));
+            } else {
+                places.push(None);
+            }
+        }
+        let given = self.list_of(values);
+        // Only the store shows that a target can be indexed.
+        for target in targets {
+            if let Kind::Index(o, _) = &target.kind {
+                self.prove(o, INDEXED);
+            }
+        }
+        let site = values.last().map_or(usize::MAX, |v| v.id);
+        // The last is stored first: of a variable that is there twice, the first value stays.
+        for (i, (target, place)) in targets.iter().zip(places).enumerate().rev() {
+            let ty = given.get(i);
+            // Different targets of one statement are different writes.
+            match (&target.kind, place) {
+                (Kind::Var(var), _) => self.set_variable(*var, ty, site),
+                (Kind::Global(name), _) => {
+                    let env = self.environment();
+                    self.set_key(&env, &Ty::string(name), &ty, site);
+                }
+                (Kind::Index(_, key), Some((o, k))) => {
+                    match values.get(i).and_then(|value| self.listed_by(key, value)) {
+                        Some(from) if !k.is_bottom() => self.copy_fields(&o, &from, &k, &ty, site),
+                        _ => self.set_key(&o, &k, &ty, site),
+                    }
+                }
+                _ => unreachable!("the parser accepts no other target"),
+            }
+        }
+    }
+
+    /// Whether a variable always holds what it was declared with.
+    fn is_fixed(&self, var: VarId) -> bool {
+        self.hir.vars[var].writes == 0 && !self.hir.vars[var].starts_nil
+    }
+
+    /// The variable another is only a name of, or itself.
+    fn origin(&self, e: &Expr) -> Option<VarId> {
+        let Kind::Var(mut var) = e.kind else {
+            return None;
+        };
+        while let Some(other) = self.aliases.get(&var) {
+            var = *other;
+        }
+        Some(var)
+    }
+
+    /// The tables whose pairs a loop around lists, when a key and a value are those of its round.
+    fn listed_by(&self, key: &Expr, value: &Expr) -> Option<Ty> {
+        let (key, value) = (self.origin(key)?, self.origin(value)?);
+        let listing = self
+            .listings
+            .iter()
+            .find(|listing| listing.key == key && listing.value == value)?;
+        Some(listing.tables.clone())
+    }
+
+    /// `to[key] = value` for the pairs of some tables: each of their fields becomes that field, of what was not ruled out
+    /// for the value.
+    fn copy_fields(&mut self, to: &Ty, from: &Ty, key: &Ty, value: &Ty, site: usize) {
+        let owners = self.owners(to);
+        for owner in &owners {
+            let metas = self.metas_of(*owner);
+            if !self
+                .handlers(&metas, "__newindex", site)
+                .without(NIL)
+                .is_bottom()
+            {
+                return self.set_key(to, key, value, site);
+            }
+        }
+        let kept = |ty: &Ty| ty.keep(value.tags).without(NIL);
+        let [mut elem, mut named, mut other, mut keys] = [const { Ty::BOTTOM }; 4];
+        let mut fields: BTreeMap<Name, Ty> = BTreeMap::new();
+        for f in self.classes_of(from) {
+            // A field made later brings this function back.
+            self.read(self.classes[f].all);
+            let class = &self.classes[f];
+            for (all, loc) in [
+                (&mut elem, class.elem),
+                (&mut named, class.named),
+                (&mut other, class.other),
+                (&mut keys, class.keys),
+            ] {
+                all.join(&self.read(loc));
+            }
+            for (name, loc) in self.classes[f].fields.clone() {
+                let ty = kept(&self.read(loc));
+                if !ty.is_bottom() {
+                    fields.entry(name).or_default().join(&ty);
+                }
+            }
+        }
+        let [elem, named, other] = [elem, named, other].map(|ty| kept(&ty));
+        let mut all = other.clone().or(&named);
+        fields.values().for_each(|ty| _ = all.join(ty));
+        for c in self.classes_of(to) {
+            self.classes[c].computed = true;
+            self.classes[c].dynamic |= !named.is_bottom();
+            for (place, ty) in [
+                (self.classes[c].elem, &elem),
+                (self.classes[c].named, &named),
+                (self.classes[c].other, &other),
+            ] {
+                self.write(place, ty, site);
+            }
+            self.join(self.classes[c].keys, &keys);
+            self.join(self.classes[c].all, &all);
+            for (name, ty) in &fields {
+                let field = self.field(c, name);
+                self.locs[field].writes = 2;
+                self.join(field, ty);
+            }
+        }
+    }
+
+    fn keep_outcome(&mut self, vars: &[VarId], (given, error): &(Many, Ty)) {
+        let [ok, others @ ..] = vars else {
+            return;
+        };
+        if self.is_fixed(*ok) {
+            let failed = |i: usize| if i == 0 { error.clone() } else { Ty::NIL };
+            let others = others
+                .iter()
+                .enumerate()
+                .filter(|(_, var)| self.is_fixed(**var));
+            let others = others
+                .map(|(i, var)| (*var, [given.get(i), failed(i)]))
+                .collect();
+            self.outcomes.push(Outcome { ok: *ok, others });
+        }
+    }
+
+    /// The tables the running function's globals are in.
+    pub fn environment(&mut self) -> Ty {
+        self.read(self.infos[self.cur].env)
+    }
+
+    fn generic_for(
+        &mut self,
+        vars: &[VarId],
+        values: &[Expr],
+        body: &Block,
+        (site, id): (usize, usize),
+    ) {
+        let given = self.list_of(values);
+        let (step, state, first) = (given.get(0), given.get(1), given.get(2));
+        self.types[site] = step.clone();
+        let control = self.read(self.vars[vars[0]]).or(&first);
+        let mut results = self.call(&step, &Many::list(vec![state, control]), site, false);
+        if let Some(first) = results.vals.first_mut() {
+            *first = first.without(NIL);
+        }
+        let mut types: Vec<Ty> = (0..vars.len()).map(|i| results.get(i)).collect();
+        types[0] = types[0].without(NIL);
+        self.many.insert(site, results);
+        let around = self.listings.len();
+        let pairs = step.single() == Some(builtins::builtin("_G", "next"));
+        let items = step.single() == Some(builtins::builtin("", "ipairs_aux"));
+        if let (true, Some(value)) = (pairs || items, types.get_mut(1)) {
+            // Only the end gives a nil value, with a nil key.
+            *value = value.without(NIL);
+        }
+        if let ([key, value, ..], true) = (vars, pairs && self.is_fixed(vars[0])) {
+            self.listings.push(Listing {
+                key: *key,
+                value: *value,
+                tables: given.get(1).keep(TABLE),
+            });
+        }
+        self.loop_body(vars, &types, site, body, id);
+        self.listings.truncate(around);
+    }
+
+    // --- conditions -----------------------------------------------------------------------------------------
+
+    /// What a condition having held (or not) says of the variables in it.
+    fn assume(&mut self, condition: &Expr, truthy: bool) {
+        match &condition.kind {
+            Kind::Var(var) => {
+                let ty = self.variable(*var).when(truthy);
+                self.learn(*var, ty);
+                let of = self.outcomes.iter().find(|outcome| outcome.ok == *var);
+                for (other, types) in of.map(|outcome| outcome.others.clone()).unwrap_or_default() {
+                    let [ok, failed] = types;
+                    self.learn(other, if truthy { ok } else { failed });
+                }
+            }
+            Kind::Not(inner) => self.assume(inner, !truthy),
+            Kind::And(a, b) if truthy => {
+                self.assume(a, true);
+                self.assume(b, true);
+            }
+            Kind::Or(a, b) if !truthy => {
+                self.assume(a, false);
+                self.assume(b, false);
+            }
+            Kind::Binary(op, a, b) => self.assume_comparison(*op, a, b, truthy),
+            _ => {}
+        }
+    }
+
+    fn assume_comparison(&mut self, op: BinOp, a: &Expr, b: &Expr, truthy: bool) {
+        let equal = matches!((op, truthy), (BinOp::Eq, true) | (BinOp::Ne, false));
+        if equal || matches!(op, BinOp::Eq | BinOp::Ne) {
+            for (this, other) in [(a, b), (b, a)] {
+                self.assume_equal(this, other, equal);
+            }
+            return;
+        }
+        // `a < b`, `a <= b` as such; the others by turning them around.
+        let (low, high, strict) = match (op, truthy) {
+            (BinOp::Lt, true) => (a, b, true),
+            (BinOp::Le, true) => (a, b, false),
+            (BinOp::Gt, true) => (b, a, true),
+            (BinOp::Ge, true) => (b, a, false),
+            (BinOp::Lt, false) => (b, a, false),
+            (BinOp::Le, false) => (b, a, true),
+            (BinOp::Gt, false) => (a, b, false),
+            (BinOp::Ge, false) => (a, b, true),
+            _ => return,
+        };
+        let (l, h) = (self.types[low.id].clone(), self.types[high.id].clone());
+        if !l.only(NUM) || !h.only(NUM) || (!truthy && (l.num.nan || h.num.nan)) {
+            return;
+        }
+        let gap = if strict && !l.num.frac && !h.num.frac {
+            1.0
+        } else {
+            0.0
+        };
+        if let Kind::Var(var) = low.kind {
+            let mut ty = l.clone();
+            ty.num.hi = ty.num.hi.min(ty::below(h.num.hi, gap));
+            ty.num.nan = false;
+            self.narrow(var, ty);
+        }
+        if let Kind::Var(var) = high.kind {
+            let mut ty = h;
+            ty.num.lo = ty.num.lo.max(ty::above(l.num.lo, gap));
+            ty.num.nan = false;
+            self.narrow(var, ty);
+        }
+    }
+
+    fn narrow(&mut self, var: VarId, ty: Ty) {
+        if ty.num.lo <= ty.num.hi {
+            self.learn(var, ty);
+        }
+    }
+
+    fn assume_equal(&mut self, this: &Expr, other: &Expr, equal: bool) {
+        if let Kind::Var(var) = this.kind {
+            let (mine, theirs) = (self.variable(var), self.types[other.id].clone());
+            if equal {
+                let mut ty = mine.keep(theirs.tags);
+                if theirs.only(NUM) && theirs.num.constant().is_some() {
+                    ty.num = theirs.num;
+                }
+                self.learn(var, ty);
+            } else if theirs.only(NIL) {
+                self.learn(var, mine.without(NIL));
+            }
+        }
+        // `type(x) == "..."`, or `kind == "..."` after `local kind = type(x)`.
+        let of = if let Kind::Var(var) = this.kind {
+            self.kinds.get(&var).copied()
+        } else {
+            self.typed_variable(this)
+        };
+        if let (Some(var), Kind::Str(name)) = (of, &other.kind) {
+            let tags = tag_of(name);
+            let ty = self.variable(var);
+            self.learn(
+                var,
+                if equal {
+                    ty.keep(tags)
+                } else {
+                    ty.without(tags)
+                },
+            );
+        }
+    }
+
+    /// The variable `type(x)` asks about.
+    fn typed_variable(&self, e: &Expr) -> Option<VarId> {
+        let Kind::Call(callee, args) = &e.kind else {
+            return None;
+        };
+        let [
+            Expr {
+                kind: Kind::Var(var),
+                ..
+            },
+        ] = args[..]
+        else {
+            return None;
+        };
+        (self.types[callee.id].single() == Some(builtins::builtin("_G", "type"))).then_some(var)
+    }
+
+    // --- expressions ----------------------------------------------------------------------------------------
+
+    fn list_of(&mut self, values: &[Expr]) -> Many {
+        let Some((last, first)) = values.split_last() else {
+            return Many::none();
+        };
+        let mut vals: Vec<Ty> = first.iter().map(|e| self.expr(e)).collect();
+        let tail = self.multi(last);
+        let min = vals.len() + tail.min;
+        vals.extend(tail.vals);
+        Many {
+            vals,
+            min,
+            rest: tail.rest,
+        }
+    }
+
+    /// Every value of an expression.
+    fn multi(&mut self, e: &Expr) -> Many {
+        let given = match &e.kind {
+            Kind::Dots => {
+                let extra = self.read(self.infos[self.cur].extra);
+                let info = &self.infos[self.cur];
+                let (min, max) = (info.extra_min.min(RESULTS), info.extra_max);
+                Many {
+                    vals: vec![extra.clone(); if max <= RESULTS { max } else { min }],
+                    min,
+                    rest: (max > RESULTS).then_some(extra),
+                }
+            }
+            Kind::Call(callee, args) => {
+                let f = self.expr(callee);
+                let given = self.list_of(args);
+                self.prove(callee, CALLED);
+                if let Some(Expr {
+                    kind: Kind::Table(_),
+                    id,
+                    ..
+                }) = args.first()
+                {
+                    self.first_args.insert(e.id, *id);
+                }
+                self.special_call(e, &f, args, given)
+            }
+            Kind::Method(object, name, args) => {
+                let o = self.expr(object);
+                self.prove(object, INDEXED);
+                let f = self.get_field(&o, name, e.id);
+                let mut given = self.list_of(args);
+                self.callees.insert(e.id, f.clone());
+                given.vals.insert(0, o.without(NIL));
+                given.min += 1;
+                self.call(&f, &given, e.id, false)
+            }
+            _ => return Many::one(self.expr(e)),
+        };
+        self.types[e.id] = given.get(0);
+        self.many.insert(e.id, given.clone());
+        given
+    }
+
+    /// The type a variable has here.
+    fn variable(&mut self, var: VarId) -> Ty {
+        match self.facts.iter().find(|(v, _)| *v == var) {
+            Some((_, ty)) => ty.clone(),
+            None => self.read_variable(var, usize::MAX),
+        }
+    }
+
+    pub fn number_of(&mut self, e: &Expr) -> Num {
+        let ty = self.expr(e);
+        if ty.has(STR) { Num::ANY } else { ty.num }
+    }
+
+    pub fn expr(&mut self, e: &Expr) -> Ty {
+        let ty = self.type_of(e);
+        self.types[e.id] = ty.clone();
+        ty
+    }
+
+    fn type_of(&mut self, e: &Expr) -> Ty {
+        match &e.kind {
+            Kind::Nil => Ty::NIL,
+            Kind::Bool(b) => Ty::bool(*b),
+            Kind::Num(n) => Ty::num(Num::of(*n)),
+            Kind::Str(s) => Ty::string(s),
+            Kind::Dots | Kind::Call(..) | Kind::Method(..) => self.multi(e).get(0),
+            Kind::One(inner) => self.multi(inner).get(0),
+            Kind::Func(f) => {
+                let env = self.environment();
+                self.join(self.infos[*f].env, &env);
+                Ty::obj(FUNCTION + *f as Obj)
+            }
+            Kind::Table(fields) => self.table(e.id, fields),
+            Kind::Var(var) => {
+                let known = self.facts.iter().any(|(v, _)| v == var);
+                let ty = match known {
+                    true => self.variable(*var),
+                    false => self.read_variable(*var, e.id),
+                };
+                self.seen[*var].join(&ty);
+                ty
+            }
+            Kind::Global(name) => {
+                let env = self.environment();
+                self.get_field(&env, name, e.id)
+            }
+            Kind::Index(o, k) => {
+                let (object, key) = (self.expr(o), self.expr(k));
+                self.prove(o, INDEXED);
+                self.get_key(&object, &key, e.id)
+            }
+            Kind::Binary(op, a, b) => self.binary(*op, a, b, e.id),
+            Kind::And(a, b) | Kind::Or(a, b) => {
+                let and = matches!(e.kind, Kind::And(..));
+                let left = self.expr(a);
+                let kept = left.when(!and);
+                if left.when(and).is_bottom() && !left.is_bottom() {
+                    return kept;
+                }
+                let before = self.facts.clone();
+                self.assume(a, and);
+                let right = self.expr(b);
+                self.facts = before;
+                kept.or(&right)
+            }
+            Kind::Concat(parts) => {
+                let types: Vec<Ty> = parts.iter().map(|part| self.expr(part)).collect();
+                parts
+                    .iter()
+                    .for_each(|part| self.prove(part, NUM | STR | TABLE | ty::USER));
+                self.concat(&types, e.id)
+            }
+            Kind::Not(a) => {
+                let a = self.expr(a);
+                let falsy = NIL | ty::FALSE;
+                Ty::tags(
+                    if a.has(falsy) { ty::TRUE } else { 0 }
+                        | if a.has(!falsy) { ty::FALSE } else { 0 },
+                )
+            }
+            Kind::Neg(a) => {
+                let a = self.expr(a);
+                let mut ty = self.meta_call(&[&a], "__unm", &[&a, &a], e.id);
+                if a.has(NUM) {
+                    ty.join(&Ty::num(-a.num));
+                }
+                if a.has(STR) {
+                    ty.join(&Ty::num(Num::ANY));
+                }
+                ty
+            }
+            Kind::Len(a) => {
+                let a = self.expr(a);
+                self.measure(&a);
+                let mut ty = Ty::BOTTOM;
+                if a.has(STR | TABLE) {
+                    ty.join(&Ty::int(0.0, 4_294_967_295.0));
+                }
+                if a.has(ty::USER) {
+                    ty.join(&self.meta_call(&[&a.keep(ty::USER)], "__len", &[&a, &Ty::NIL], e.id));
+                }
+                ty
+            }
+        }
+    }
+
+    fn concat(&mut self, parts: &[Ty], site: usize) -> Ty {
+        if let Some(text) = joined(parts) {
+            return Ty::string(&text.into());
+        }
+        // Anything else is an error, or has a metamethod.
+        if !parts.iter().any(|part| part.has(TABLE | ty::USER)) {
+            let fails = parts.iter().any(|part| !part.has(STR | NUM));
+            return if fails { Ty::BOTTOM } else { beginning(parts) };
+        }
+        let mut result = Ty::STR;
+        let mut right = parts[parts.len() - 1].clone();
+        for left in parts[..parts.len() - 1].iter().rev() {
+            let tables = left.has(TABLE | ty::USER) || right.has(TABLE | ty::USER);
+            if tables {
+                let given = self.meta_call(&[left, &right], "__concat", &[left, &right], site);
+                right = given.or(&Ty::STR);
+            } else {
+                right = Ty::STR;
+            }
+            result.join(&right);
+        }
+        right
+    }
+
+    fn table(&mut self, site: usize, fields: &[Field]) -> Ty {
+        let c = self.class_at(site);
+        let mut born = HashSet::default();
+        for (i, field) in fields.iter().enumerate() {
+            match field {
+                Field::Item(value) if i + 1 == fields.len() && value.is_multi() => {
+                    let given = self.multi(value);
+                    let c = self.class(c);
+                    let elem = self.classes[c].elem;
+                    for ty in given.vals.iter().chain(&given.rest) {
+                        self.write(elem, ty, value.id);
+                    }
+                }
+                Field::Item(value) => {
+                    let ty = self.expr(value);
+                    let c = self.class(c);
+                    self.write(self.classes[c].elem, &ty, value.id);
+                }
+                Field::Keyed(key, value) => {
+                    let (k, v) = (self.expr(key), self.expr(value));
+                    if let (Some(name), false) = (k.one_string(), v.has(NIL)) {
+                        born.insert(name.clone());
+                    }
+                    let c = self.class(c);
+                    self.set_own(c, &k, &v, value.id);
+                }
+            }
+        }
+        let c = self.class(c);
+        match self.classes[c].shared {
+            // Only what every constructor sets.
+            true => self.classes[c].born.retain(|name| born.contains(name)),
+            false => self.classes[c].born = born,
+        }
+        Ty::obj(c as Obj)
+    }
+
+    fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, site: usize) -> Ty {
+        let (x, y) = (self.expr(a), self.expr(b));
+        if x.is_bottom() || y.is_bottom() {
+            return Ty::BOTTOM;
+        }
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            [a, b]
+                .into_iter()
+                .for_each(|e| self.prove(e, NUM | STR | TABLE | ty::USER));
+        }
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                self.compared(&x, &y, "__eq", site);
+                return equality(&x, &y, op == BinOp::Eq);
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                for (l, r) in [(&x, &y), (&y, &x)] {
+                    self.compared(l, r, "__lt", site);
+                    self.compared(l, r, "__le", site);
+                }
+                return order(op, &x, &y);
+            }
+            _ => {}
+        }
+        let (event, apply): (_, fn(Num, Num) -> Num) = match op {
+            BinOp::Add => ("__add", Num::add),
+            BinOp::Sub => ("__sub", Num::sub),
+            BinOp::Mul => ("__mul", Num::mul),
+            BinOp::Div => ("__div", Num::div),
+            BinOp::Mod => ("__mod", Num::modulo),
+            _ => ("__pow", Num::pow),
+        };
+        let mut ty = self.meta_call(&[&x, &y], event, &[&x, &y], site);
+        if x.has(NUM | STR) && y.has(NUM | STR) {
+            let number = |ty: &Ty| if ty.has(STR) { Num::ANY } else { ty.num };
+            // `x * x` is no product of different signs.
+            let same = matches!((&a.kind, &b.kind), (Kind::Var(v), Kind::Var(w)) if v == w)
+                && op == BinOp::Mul;
+            let n = match same {
+                true => number(&x).pow(Num::of(2.0)),
+                false => apply(number(&x), number(&y)),
+            };
+            ty.join(&Ty::num(n));
+        }
+        ty
+    }
+}
+
+/// Whether a table whose metatable has such a `__mode` lets go of its values.
+fn takes_values(mode: &Ty) -> bool {
+    let all = mode.strings();
+    mode.has(STR) && all.is_none_or(|all| all.iter().any(|mode| mode.contains(&b'v')))
+}
+
+/// `==` or `~=` of types that can or cannot be equal.
+fn equality(x: &Ty, y: &Ty, eq: bool) -> Ty {
+    let shared = x.tags & y.tags;
+    let (mut may, mut must) = (shared != 0, false);
+    if shared == NUM && (x.num.hi < y.num.lo || y.num.hi < x.num.lo) {
+        may = false;
+    }
+    if shared == STR
+        && let (Some(a), Some(b)) = (x.strings(), y.strings())
+    {
+        may = a.iter().any(|s| b.contains(s));
+        must = a.len() == 1 && a == b && x.only(STR) && y.only(STR);
+    }
+    must |= x.only(NIL) && y.only(NIL);
+    match (may, must) {
+        (false, _) => Ty::bool(!eq),
+        (_, true) => Ty::bool(eq),
+        _ => Ty::BOOL,
+    }
+}
+
+/// `<`, `<=`, `>` or `>=` of types whose order may be known.
+fn order(op: BinOp, x: &Ty, y: &Ty) -> Ty {
+    let (x, y) = if matches!(op, BinOp::Gt | BinOp::Ge) {
+        (y, x)
+    } else {
+        (x, y)
+    };
+    let strict = matches!(op, BinOp::Lt | BinOp::Gt);
+    if let (Some(a), Some(b)) = (x.one_string(), y.one_string()) {
+        return Ty::bool(if strict { a < b } else { a <= b });
+    }
+    if x.only(NUM) && y.only(NUM) && !x.num.nan && !y.num.nan {
+        let (a, b) = (x.num, y.num);
+        if a.hi < b.lo || (!strict && a.hi <= b.lo) {
+            return Ty::bool(true);
+        }
+        if a.lo > b.hi || (strict && a.lo >= b.hi) {
+            return Ty::bool(false);
+        }
+    }
+    Ty::BOOL
+}
+
+/// The constant string a concatenation always gives.
+fn joined(parts: &[Ty]) -> Option<Vec<u8>> {
+    let mut text = Vec::new();
+    for part in parts {
+        match part.one_string() {
+            Some(s) => text.extend_from_slice(s),
+            None if part.only(NUM) => {
+                text.extend_from_slice(luagee::number::format(part.num.constant()?).as_bytes());
+            }
+            None => return None,
+        }
+    }
+    (text.len() <= 1 << 12).then_some(text)
+}
+
+/// The strings a concatenation of several parts gives, by what they begin with.
+fn beginning(parts: &[Ty]) -> Ty {
+    let constant = parts
+        .iter()
+        .take_while(|part| part.one_string().is_some())
+        .count();
+    match joined(&parts[..constant]) {
+        Some(stem) if constant > 0 => Ty::starting_with(stem.into()),
+        _ => Ty {
+            strs: None,
+            stems: parts[0].stems().map(Into::into),
+            ..Ty::STR
+        },
+    }
+}
+
+/// The kinds `type` names so.
+fn tag_of(name: &[u8]) -> u16 {
+    match name {
+        b"nil" => NIL,
+        b"boolean" => ty::BOOL,
+        b"number" => NUM,
+        b"string" => STR,
+        b"table" => TABLE,
+        b"function" => FUNC,
+        b"userdata" => ty::USER,
+        b"thread" => ty::THREAD,
+        _ => 0,
+    }
+}
+
+fn mentions(e: &Expr, var: VarId) -> bool {
+    let mut found = matches!(e.kind, Kind::Var(v) if v == var) || matches!(e.kind, Kind::Func(_));
+    e.children(&mut |child| found |= mentions(child, var));
+    found
+}
+
+/// The variables a block assigns.
+pub fn assigned_in(block: &Block, out: &mut HashSet<VarId>) {
+    for statement in &block.statements {
+        if let Stat::Assign { targets, .. } = statement {
+            out.extend(targets.iter().filter_map(|t| match t.kind {
+                Kind::Var(var) => Some(var),
+                _ => None,
+            }));
+        }
+        statement.blocks(&mut |inner| assigned_in(inner, out));
+    }
+}
+
+/// Whether a block has a `break` of the loop it is the body of, or a jump that may leave it.
+pub fn leaves(block: &Block) -> bool {
+    block.statements.iter().any(|statement| match statement {
+        Stat::Break | Stat::Goto(_) => true,
+        Stat::While { body, .. }
+        | Stat::Repeat { body, .. }
+        | Stat::NumericFor { body, .. }
+        | Stat::GenericFor { body, .. } => jumps(body),
+        _ => {
+            let mut found = false;
+            statement.blocks(&mut |inner| found |= leaves(inner));
+            found
+        }
+    })
+}
+
+fn jumps(block: &Block) -> bool {
+    block.statements.iter().any(|statement| {
+        let mut found = matches!(statement, Stat::Goto(_));
+        statement.blocks(&mut |inner| found |= jumps(inner));
+        found
+    })
+}
+
+/// Whether a block can return from its function, or jump past what follows it.
+pub fn returns(block: &Block) -> bool {
+    block.statements.iter().any(|statement| {
+        let mut found = matches!(statement, Stat::Return(..) | Stat::Goto(_));
+        statement.blocks(&mut |inner| found |= returns(inner));
+        found
+    })
+}

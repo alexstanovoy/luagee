@@ -1,0 +1,221 @@
+//! `luagee-aot`: compiles a Lua program ahead of time.
+#![forbid(unsafe_code)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use luagee_aot::compile::{
+    Folders, Given, Host, Source, compile, compile_hosted, emit::Options, project::Build,
+};
+
+const USAGE: &str = "\
+usage: luagee-aot [options] FILE.lua...
+
+  -o PATH        write the executable to PATH (default: the file's name without its extension)
+  --emit         print the generated Rust instead of building it
+  --path DIR     look for modules in DIR too, after the file's own folder (repeatable)
+  --project DIR  keep the generated Cargo project in DIR, and build one executable for every FILE
+  --fuel         count fuel at every call and loop round
+  --unreached FILE:LINE
+                 the program never gets to this call: what it would load need not be known, and to get there is an error
+                 (repeatable)
+  --trace        keep the calls under way, for the traceback of errors a Rust host sees
+  --give NAMES   globals the Rust host sets before the program runs, between commas (with --emit)
+  --take NAMES   globals the host reads, and functions it calls
+  -O LEVEL       optimisation level, 0 to 3 (default 3)
+  --cpu NAME     the processor to compile for, as rustc names it (default native: this machine's)
+  --target NAME  the system to compile for, as rustc names it (default: this one)
+";
+
+/// The errors printed of one program: one value that can be anything makes many.
+const SHOWN: usize = 20;
+
+struct Args {
+    files: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    emit: bool,
+    paths: Vec<PathBuf>,
+    project: Option<PathBuf>,
+    options: Options,
+    host: Option<Host>,
+    level: u8,
+    processor: String,
+    system: Option<String>,
+}
+
+fn parse() -> Option<Args> {
+    let mut args = Args {
+        files: Vec::new(),
+        output: None,
+        emit: false,
+        paths: Vec::new(),
+        project: None,
+        options: Options::default(),
+        host: None,
+        level: 3,
+        processor: "native".to_owned(),
+        system: None,
+    };
+    let mut given = std::env::args_os().skip(1);
+    while let Some(arg) = given.next() {
+        match arg.to_str() {
+            Some("-o") => args.output = Some(given.next()?.into()),
+            Some("--emit") => args.emit = true,
+            Some("--path") => args.paths.push(given.next()?.into()),
+            Some("--project") => args.project = Some(given.next()?.into()),
+            Some("--fuel") => args.options.fuel = true,
+            Some("--trace") => args.options.trace = true,
+            Some("--unreached") => {
+                let place = given.next()?.into_string().ok()?;
+                let (file, line) = place.rsplit_once(':')?;
+                args.options
+                    .unreached
+                    .push((file.to_owned(), line.parse().ok()?));
+            }
+            Some("--give") => {
+                let names = given.next()?.into_string().ok()?;
+                let gives = names
+                    .split(',')
+                    .map(|name| (name.to_owned(), Given::Anything));
+                args.host.get_or_insert_default().gives.extend(gives);
+            }
+            Some("--take") => {
+                let names = given.next()?.into_string().ok()?;
+                args.host
+                    .get_or_insert_default()
+                    .takes
+                    .extend(names.split(',').map(str::to_owned));
+            }
+            Some("-O") => {
+                args.level = given
+                    .next()?
+                    .to_str()?
+                    .parse()
+                    .ok()
+                    .filter(|level| *level <= 3)?
+            }
+            Some("--cpu") => args.processor = given.next()?.into_string().ok()?,
+            Some("--target") => args.system = Some(given.next()?.into_string().ok()?),
+            Some(option) if option.starts_with('-') => return None,
+            _ => args.files.push(arg.into()),
+        }
+    }
+    (!args.files.is_empty()).then_some(args)
+}
+
+fn main() -> ExitCode {
+    if std::env::args_os().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(args) = parse() else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether an executable may take a file's place: there is no such file, it is empty, or an executable itself.
+fn may_be_replaced(file: &Path) -> bool {
+    // ELF, Windows, WebAssembly and macOS.
+    let known: [&[u8]; 4] = [b"\x7fELF", b"MZ", b"\0asm", b"\xcf\xfa\xed\xfe"];
+    let mut start = Vec::new();
+    match File::open(file) {
+        Ok(file) => {
+            file.take(4).read_to_end(&mut start).is_ok()
+                && (start.is_empty() || known.iter().any(|known| start.starts_with(known)))
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let prints = args.emit || args.host.is_some();
+    let output = args.output.clone();
+    let output = output.unwrap_or_else(|| args.files[0].with_extension(""));
+    if !prints && !may_be_replaced(&output) {
+        return Err(format!(
+            "{} is there already, and is no executable: name another file with -o",
+            output.display()
+        ));
+    }
+    let mut programs = Vec::new();
+    let mut failures = Vec::new();
+    for file in &args.files {
+        match translate(file, args) {
+            Ok(text) => programs.push((file.to_string_lossy().into_owned(), text)),
+            Err(message) => failures.push(message),
+        }
+    }
+    if !failures.is_empty() && (args.project.is_none() || programs.is_empty()) {
+        return Err(failures.join("\n"));
+    }
+    failures.iter().for_each(|message| eprintln!("{message}"));
+    if prints {
+        let mut out = std::io::stdout().lock();
+        let printed = programs
+            .iter()
+            .try_for_each(|(_, text)| out.write_all(text.as_bytes()));
+        return printed.map_err(|e| format!("cannot print the program: {e}"));
+    }
+    let folder = args
+        .project
+        .clone()
+        .unwrap_or_else(|| output.with_extension("aot"));
+    let build = Build {
+        target: folder.join("target"),
+        folder,
+        level: args.level,
+        whole: args.project.is_none(),
+        processor: args.processor.clone(),
+        system: args.system.clone(),
+        fuel: args.options.fuel,
+    };
+    build
+        .write(&programs)
+        .map_err(|e| format!("cannot write the project: {e}"))?;
+    let built = build
+        .run()
+        .map_err(|e| format!("the generated program does not build: {e}"))?;
+    std::fs::copy(&built, &output)
+        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    Ok(())
+}
+
+fn translate(file: &Path, args: &Args) -> Result<String, String> {
+    let text = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let main = Source {
+        name: format!("@{name}").into_bytes(),
+        text,
+    };
+    let own = file.parent().unwrap_or(Path::new("")).to_owned();
+    let mut folders = Folders(
+        std::iter::once(own)
+            .chain(args.paths.iter().cloned())
+            .collect(),
+    );
+    let compiled = match &args.host {
+        Some(host) => compile_hosted(host, Some(&main), &[], &mut folders, &args.options),
+        None => compile(&main, &mut folders, &args.options),
+    };
+    compiled.map_err(|errors| {
+        let mut lines: Vec<String> = errors
+            .iter()
+            .take(SHOWN)
+            .map(|e| format!("error: {e}"))
+            .collect();
+        if errors.len() > SHOWN {
+            lines.push(format!("and {} more like these", errors.len() - SHOWN));
+        }
+        lines.join("\n")
+    })
+}

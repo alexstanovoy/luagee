@@ -1,0 +1,325 @@
+//! The standard library, as the interpreter has it: the same functions, results and messages.
+//!
+//! Every function has the shape of [`Entry`]. The hot ones also exist as typed functions of the [`Vm`], which the
+//! compiler calls directly when it knows the function and its arguments.
+
+pub mod base;
+pub mod buffer;
+pub mod coroutine;
+pub mod debug;
+pub mod math;
+pub mod string;
+pub mod table;
+pub mod utf8;
+
+use super::call::{Args, Entry};
+use super::error::R;
+use super::num;
+use super::value::{NIL, Value};
+use super::{Func, GLOBALS, NATIVE, Tm, Vm};
+
+/// A library: its global name and functions. Functions have fixed indexes, in this order from 1, and the tables of
+/// the libraries follow the globals' table.
+pub type Library = (&'static str, &'static [(&'static str, Entry)]);
+
+pub const LIBRARIES: &[Library] = &[
+    ("_G", base::FUNCTIONS),
+    ("string", string::FUNCTIONS),
+    ("table", table::FUNCTIONS),
+    ("math", math::FUNCTIONS),
+    ("bit", math::BIT),
+    ("coroutine", coroutine::FUNCTIONS),
+    ("debug", debug::FUNCTIONS),
+    ("utf8", utf8::FUNCTIONS),
+    ("package", base::PACKAGE),
+    // Not libraries of their own: what `require` finds, and functions only values reach.
+    ("string.buffer", buffer::FUNCTIONS),
+    ("table.*", table::EXTENSIONS),
+    ("", base::HIDDEN),
+];
+
+/// The libraries that are global tables.
+pub const GLOBAL_LIBRARIES: usize = 9;
+
+pub const FUNCTIONS: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < LIBRARIES.len() {
+        n += LIBRARIES[i].1.len();
+        i += 1;
+    }
+    n
+};
+
+/// Tables with fixed indexes: none, the globals, the libraries', `package.loaded`, `preload` and `loaders`, the string
+/// metatable, the buffer module and its metatable.
+pub const TABLES: usize = 1 + GLOBAL_LIBRARIES + 6;
+pub const LOADED: Value = Value::table(GLOBAL_LIBRARIES as u32 + 1);
+pub const PRELOAD: Value = Value::table(GLOBAL_LIBRARIES as u32 + 2);
+pub const LOADERS: Value = Value::table(GLOBAL_LIBRARIES as u32 + 3);
+pub const STRING_META: Value = Value::table(GLOBAL_LIBRARIES as u32 + 4);
+/// The empty string.
+pub const EMPTY: Value = Value::short(b"");
+pub const BUFFER: Value = Value::table(GLOBAL_LIBRARIES as u32 + 5);
+pub const BUFFER_META: Value = Value::table(GLOBAL_LIBRARIES as u32 + 6);
+
+/// The function value of a library function.
+pub fn function(library: &str, name: &str) -> Option<Value> {
+    let mut index = 1;
+    for (l, functions) in LIBRARIES {
+        if *l == library {
+            let at = functions.iter().position(|(n, _)| *n == name)?;
+            return Some(Value::func(index + at as u32));
+        }
+        index += functions.len() as u32;
+    }
+    None
+}
+
+/// The code of the library function with a fixed index.
+pub const fn entry(index: usize) -> Entry {
+    let (mut at, mut i) = (index - 1, 0);
+    while at >= LIBRARIES[i].1.len() {
+        at -= LIBRARIES[i].1.len();
+        i += 1;
+    }
+    LIBRARIES[i].1[at].1
+}
+
+/// The table value of a global library.
+pub fn library(name: &str) -> Option<Value> {
+    let i = LIBRARIES[..GLOBAL_LIBRARIES]
+        .iter()
+        .position(|(l, _)| *l == name)?;
+    Some(Value::table(i as u32 + 1))
+}
+
+/// Whether `require` has a module of its own by this name.
+pub fn is_module(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let extension = name
+        .strip_prefix("table.")
+        .is_some_and(|name| function("table.*", name).is_some());
+    library(name).is_some() || name == "string.buffer" || extension
+}
+
+/// The library and name of a library function.
+pub fn describe(function: Value) -> Option<(&'static str, &'static str)> {
+    let mut at = function.at().checked_sub(1)?;
+    for (library, functions) in LIBRARIES {
+        match functions.get(at) {
+            Some((name, _)) => return Some((library, name)),
+            None => at -= functions.len(),
+        }
+    }
+    None
+}
+
+/// Fills the reserved functions and tables of the library.
+pub(super) fn open(vm: &mut Vm) {
+    let mut index = 1;
+    for (i, (library, functions)) in LIBRARIES.iter().enumerate() {
+        let global = i < GLOBAL_LIBRARIES;
+        let table = Value::table(i as u32 + 1);
+        for (name, entry) in *functions {
+            let f = Value::func(index);
+            vm.funcs[f.at()] = Func::new(*entry, super::spill, NATIVE | index);
+            if global {
+                vm.set_field(table, name, f);
+            }
+            index += 1;
+        }
+        if i > 0 && global {
+            vm.set_field(GLOBALS, library, table);
+        }
+        if global {
+            vm.set_field(LOADED, library, table);
+        }
+    }
+    vm.set_field(GLOBALS, "_G", GLOBALS);
+    let version = vm.str(b"Lua 5.1");
+    vm.set_field(GLOBALS, "_VERSION", version);
+    let (math, utf8, package) = (library("math"), library("utf8"), library("package"));
+    let (math, utf8, package) = (
+        math.unwrap_or(NIL),
+        utf8.unwrap_or(NIL),
+        package.unwrap_or(NIL),
+    );
+    vm.set_field(math, "pi", Value::num(std::f64::consts::PI));
+    vm.set_field(math, "huge", Value::num(f64::INFINITY));
+    let pattern = vm.str(luagee::aot::CHAR_PATTERN);
+    vm.set_field(utf8, "charpattern", pattern);
+    vm.set_field(package, "loaded", LOADED);
+    vm.set_field(package, "preload", PRELOAD);
+    vm.set_field(package, "loaders", LOADERS);
+    vm.put(
+        STRING_META,
+        Tm::Index.name(),
+        library("string").unwrap_or(NIL),
+    );
+    vm.x.string_meta = STRING_META;
+    buffer::open(vm);
+}
+
+impl Vm {
+    pub fn set_field(&mut self, table: Value, name: &str, value: Value) {
+        let key = self.str(name.as_bytes());
+        self.put(table, key, value);
+    }
+
+    pub fn get_field(&mut self, table: Value, name: &str) -> Value {
+        let key = self.str(name.as_bytes());
+        self.get(table, key)
+    }
+
+    /// A new library function with upvalues.
+    pub(super) fn native(&mut self, library: &str, name: &str, up: [Value; 3]) -> Value {
+        let model = function(library, name).unwrap_or(NIL);
+        let mut f = self.funcs[model.at()].clone();
+        f.up = up;
+        self.new_func(f)
+    }
+
+    // --- arguments ------------------------------------------------------------------------------------------
+
+    /// Argument `i` of a typed call, where a table is due.
+    #[inline(always)]
+    pub fn table_arg(&mut self, v: Value, i: usize) -> R<Value> {
+        if v.is_table() {
+            Ok(v)
+        } else {
+            Err(self.wrong_arg(v, i, "table"))
+        }
+    }
+
+    /// A string is due: a number's text stands for it.
+    #[inline(always)]
+    pub fn str_arg(&mut self, v: Value, i: usize) -> R<Value> {
+        match v {
+            _ if v.is_str() => Ok(v),
+            _ if v.is_num() => Ok(self.num_str(v.f())),
+            _ => Err(self.wrong_arg(v, i, "string")),
+        }
+    }
+
+    /// A number is due: a string that reads as one stands for it.
+    #[inline(always)]
+    pub fn num_arg(&mut self, v: Value, i: usize) -> R<f64> {
+        if v.is_num() {
+            Ok(v.f())
+        } else {
+            self.num_from(v, i)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn num_from(&mut self, v: Value, i: usize) -> R<f64> {
+        self.coerce(v).ok_or_else(|| self.wrong_arg(v, i, "number"))
+    }
+
+    #[inline(always)]
+    pub fn int_arg(&mut self, v: Value, i: usize) -> R<i64> {
+        Ok(num::truncate(self.num_arg(v, i)?))
+    }
+
+    #[inline(always)]
+    pub fn word_arg(&mut self, v: Value, i: usize) -> R<i64> {
+        Ok(i64::from(num::to_int32_indefinite(self.num_arg(v, i)?)))
+    }
+
+    #[cold]
+    fn wrong_arg(&mut self, v: Value, i: usize, expected: &str) -> super::Thrown {
+        self.arg_error(i, format!("{expected} expected, got {}", v.type_name()))
+    }
+
+    fn type_error(&mut self, a: Args, i: usize, expected: &str) -> super::Thrown {
+        let got = if i < a.n {
+            self.arg(a, i).type_name()
+        } else {
+            "no value"
+        };
+        self.arg_error(i, format!("{expected} expected, got {got}"))
+    }
+
+    pub fn check_any(&mut self, a: Args, i: usize) -> R<Value> {
+        if i >= a.n {
+            return Err(self.arg_error(i, "value expected"));
+        }
+        Ok(self.arg(a, i))
+    }
+
+    /// A number, or a string that reads as one.
+    #[inline]
+    pub fn check_num(&mut self, a: Args, i: usize) -> R<f64> {
+        let v = self.arg(a, i);
+        if v.is_num() {
+            return Ok(v.f());
+        }
+        self.coerce(v)
+            .ok_or_else(|| self.type_error(a, i, "number"))
+    }
+
+    /// An integer, truncated toward zero.
+    pub fn check_int(&mut self, a: Args, i: usize) -> R<i64> {
+        Ok(num::truncate(self.check_num(a, i)?))
+    }
+
+    pub fn opt_int(&mut self, a: Args, i: usize, default: i64) -> R<i64> {
+        match self.arg(a, i) {
+            NIL => Ok(default),
+            _ => self.check_int(a, i),
+        }
+    }
+
+    /// A 32-bit integer argument, as LuaJIT's string functions take their positions.
+    pub fn opt_int32(&mut self, a: Args, i: usize, default: i64) -> R<i64> {
+        match self.arg(a, i) {
+            NIL => Ok(default),
+            _ => self.check_int32(a, i),
+        }
+    }
+
+    pub fn check_int32(&mut self, a: Args, i: usize) -> R<i64> {
+        Ok(i64::from(num::to_int32_indefinite(self.check_num(a, i)?)))
+    }
+
+    /// A string; a number becomes its text, in its place on the stack.
+    #[inline]
+    pub fn check_str(&mut self, a: Args, i: usize) -> R<Value> {
+        let v = self.arg(a, i);
+        if v.is_str() {
+            return Ok(v);
+        }
+        if v.is_num() {
+            let s = self.num_str(v.f());
+            self.stack[a.base + i] = s;
+            return Ok(s);
+        }
+        Err(self.type_error(a, i, "string"))
+    }
+
+    /// The bytes of an optional string argument.
+    pub fn opt_text(&mut self, a: Args, i: usize) -> R<Vec<u8>> {
+        match self.arg(a, i) {
+            NIL => Ok(Vec::new()),
+            _ => self.check_str(a, i).map(|s| self.text(s)),
+        }
+    }
+
+    #[inline]
+    pub fn check_table(&mut self, a: Args, i: usize) -> R<Value> {
+        let v = self.arg(a, i);
+        if v.is_table() {
+            return Ok(v);
+        }
+        Err(self.type_error(a, i, "table"))
+    }
+
+    /// Returns a string from an [`Entry`].
+    pub fn ret_str(&mut self, a: Args, bytes: &[u8]) -> R<usize> {
+        let s = self.str(bytes);
+        self.ret(a, &[s])
+    }
+}

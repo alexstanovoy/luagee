@@ -1,0 +1,718 @@
+//! The runtime a transpiled program links: values, tables, strings, the collector, calls, errors and the library.
+//!
+//! Generated code holds the one `&mut Vm` and names objects by index, so nothing here needs `unsafe`. A call either
+//! goes straight to a Rust function with typed parameters, or through [`Entry`] with its arguments on [`Vm::stack`].
+
+pub mod async_rt;
+pub mod build;
+mod call;
+mod error;
+mod fuel;
+mod gc;
+mod r#gen;
+mod held;
+pub mod lib;
+pub mod num;
+mod ops;
+pub mod pattern;
+mod share;
+mod string;
+mod table;
+mod trace;
+mod value;
+
+pub use call::{Args, Entry, Quick, spill};
+pub use error::{R, Site, Texts, Thrown};
+pub(crate) use fuel::ENDLESS;
+pub use fuel::FUEL;
+pub use r#gen::{Cursor, UNSET, run, uncalled};
+pub use lib::EMPTY;
+pub use ops::{Op, Step};
+pub use string::{INTERNED, append_number};
+pub use table::{Entry as TableEntry, SLOTS, Seed, Table};
+pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
+
+/// What a call adds to the depth. One in tail position adds less, not nothing: it takes native stack too.
+pub const CALL: u32 = 64;
+
+/// The deepest nesting of calls, as the interpreter's default limit.
+pub const CALL_DEPTH: u32 = 10_000 * CALL;
+
+/// The stack room above `top` every callee may use without asking.
+pub const MARGIN: usize = 64;
+
+/// The globals' table.
+pub const GLOBALS: Value = Value::table(1);
+
+/// Metamethods. A table remembers which of the first sixteen it lacks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Tm {
+    Index,
+    NewIndex,
+    Call,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Unm,
+    Concat,
+    Len,
+    Eq,
+    Lt,
+    Le,
+    Mode,
+    ToString,
+    Metatable,
+    Gc,
+}
+
+/// The strings the runtime itself looks up, at the start of every program's constants.
+pub const NAMES: [&[u8]; 13] = [
+    b"__index",
+    b"__newindex",
+    b"__call",
+    b"__concat",
+    b"__mode",
+    b"__tostring",
+    b"__metatable",
+    b"string",
+    b"function",
+    b"number",
+    b"boolean",
+    b"userdata",
+    b"thread",
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < NAMES.len() {
+        assert!(NAMES[i].len() > value::SHORT_MAX);
+        assert!(NAMES[i].len() <= INTERNED);
+        i += 1;
+    }
+};
+
+impl Tm {
+    pub const fn name(self) -> Value {
+        match self {
+            Tm::Index => Value::heap_str(0, false),
+            Tm::NewIndex => Value::heap_str(1, false),
+            Tm::Call => Value::heap_str(2, false),
+            Tm::Concat => Value::heap_str(3, false),
+            Tm::Mode => Value::heap_str(4, false),
+            Tm::ToString => Value::heap_str(5, false),
+            Tm::Metatable => Value::heap_str(6, false),
+            Tm::Add => Value::short(b"__add"),
+            Tm::Sub => Value::short(b"__sub"),
+            Tm::Mul => Value::short(b"__mul"),
+            Tm::Div => Value::short(b"__div"),
+            Tm::Mod => Value::short(b"__mod"),
+            Tm::Pow => Value::short(b"__pow"),
+            Tm::Unm => Value::short(b"__unm"),
+            Tm::Len => Value::short(b"__len"),
+            Tm::Eq => Value::short(b"__eq"),
+            Tm::Lt => Value::short(b"__lt"),
+            Tm::Le => Value::short(b"__le"),
+            Tm::Gc => Value::short(b"__gc"),
+        }
+    }
+}
+
+/// A Lua function: compiled code or a library function, and what it captured.
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub entry: Entry,
+    pub quick: Quick,
+    pub up: [Value; 3],
+    pub more: Box<[Value]>,
+    /// Its [`Proto`], or `NATIVE` and more for a library function.
+    pub proto: u32,
+    /// Its environment's table.
+    pub env: u32,
+    mark: u8,
+}
+
+/// The first `proto` of library functions.
+pub const NATIVE: u32 = 1 << 31;
+
+/// What the runtime knows of a compiled function.
+#[derive(Debug)]
+pub struct Proto {
+    /// The chunk's name as given (`@file`), as `debug.getinfo` reports it: a number among the [`Texts`].
+    pub source: u32,
+    pub line: u32,
+    pub end_line: u32,
+    /// The function for coroutine bodies, when it may yield.
+    pub resumable: Option<async_rt::Entry>,
+    /// A host may call it: its parameters take any values.
+    pub exported: bool,
+    pub globals: Globals,
+}
+
+/// Where a function's code looks for its globals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Globals {
+    /// At fixed places: they are always the program's.
+    Program,
+    /// In its environment, whatever that is.
+    Environment,
+    /// In its environment, which must be another than the program's.
+    Own,
+}
+
+/// A chunk a host loads by its name and text.
+#[derive(Debug)]
+pub struct Chunk {
+    pub name: &'static str,
+    /// The [`fingerprint`] of its text.
+    pub text: u64,
+    pub entry: Entry,
+    pub quick: Quick,
+    pub proto: u32,
+}
+
+/// Tells the texts of a host's chunks apart (FNV-1a).
+pub fn fingerprint(text: &[u8]) -> u64 {
+    text.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// A compiled program, as its generated crate describes it.
+#[derive(Debug)]
+pub struct Program {
+    /// Puts what exists from the start in its place.
+    pub open: fn(&mut Vm),
+    /// The code and the function object of the main chunk.
+    pub main: Entry,
+    pub main_index: u32,
+    pub chunks: &'static [Chunk],
+    /// Its calls are kept, for tracebacks.
+    pub traced: bool,
+    /// It counts fuel.
+    pub counts: bool,
+    pub texts: Texts,
+    /// The first texts after the empty one are the constant strings longer than [`SHORT_MAX`], in the order of their
+    /// indexes after [`NAMES`]: this many.
+    pub strings: u32,
+    pub protos: &'static [Proto],
+    /// The keys of each layout's slots; layout 0 is empty.
+    pub layouts: &'static [&'static [Value]],
+    /// The layout of the globals' table, whose slots are static values, and the first of those.
+    pub global_layout: u32,
+    pub first_global: usize,
+    /// Whether the code expects that a host gives it that table.
+    pub gives_globals: bool,
+    /// The modules `require` finds, for the calls of it the compiler could not replace: their functions' indexes.
+    pub modules: &'static [(&'static [u8], u32)],
+    /// How many static values and integers the program uses.
+    pub statics: usize,
+    pub ints: usize,
+    /// Tables and functions made once, at fixed indexes; the first ones are never freed.
+    pub tables: usize,
+    pub pinned_tables: usize,
+    pub funcs: usize,
+    pub pinned_funcs: usize,
+    /// What those functions are: their indexes, code and prototypes.
+    pub once: &'static [(u32, Entry, Quick, u32)],
+}
+
+/// A userdata: a proxy, a string buffer, or a host's value.
+#[derive(Default)]
+pub struct User {
+    pub meta: u32,
+    pub data: UserData,
+    /// Creation order: finalizers run newest first.
+    serial: u64,
+    finalize: bool,
+    mark: u8,
+}
+
+#[derive(Default)]
+pub enum UserData {
+    #[default]
+    None,
+    Buffer(Box<lib::buffer::Buffer>),
+    Host(Box<dyn std::any::Any + Send>),
+}
+
+impl UserData {
+    fn children(&self, gray: &mut Vec<Value>) {
+        if let UserData::Buffer(buffer) = self {
+            gray.extend(buffer.children());
+        }
+    }
+}
+
+/// What objects count for in bytes, without what they hold elsewhere: their sizes where pointers have 64 bits, and the
+/// same everywhere, because fuel and the moments of collections follow from them. A userdata's has a small value of a
+/// host in it.
+pub(crate) const TABLE_SIZE: isize = 128;
+const FUNC_SIZE: isize = 72;
+const STR_SIZE: isize = 56;
+const USER_SIZE: isize = 64;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Table>() as isize == TABLE_SIZE);
+    assert!(size_of::<Func>() as isize == FUNC_SIZE);
+    assert!(size_of::<string::Str>() as isize == STR_SIZE);
+    assert!(size_of::<Vm>() == 192, "a switch moves whole cache lines");
+};
+
+/// The free places of the arenas; the links are in the dead objects.
+#[derive(Default)]
+struct Free {
+    tables: gc::Places,
+    funcs: gc::Places,
+    cells: gc::Places,
+    strs: gc::Places,
+    users: gc::Places,
+    threads: gc::Places,
+}
+
+/// The state of a program. What generated code touches all the time is here, the rest in [`Cold`].
+///
+/// A coroutine's code finds the state in a cell, so every switch swaps it. Two cache lines are left alone for long
+/// and move whole; what a switch has just written is in the third, and moves by itself: read back at once as part of
+/// something wider, it would have to reach the cache first.
+#[repr(C, align(64))]
+pub struct Vm {
+    pub tables: Vec<Table>,
+    pub funcs: Vec<Func>,
+    /// Captured variables that change after their capture.
+    pub cells: Vec<Value>,
+    pub strs: Vec<string::Str>,
+    /// Static values: module-level variables, and globals no program looks up by name.
+    pub s: Box<[Value]>,
+    pub n: Box<[i64]>,
+    pub seed: Seed,
+    pub x: Box<Cold>,
+    /// Arguments and results of dynamic calls, and the live objects of the active functions (up to `top`).
+    pub stack: Box<[Value]>,
+    /// Bytes allocated since the last collection, less the threshold of the next: positive asks for one.
+    pub debt: isize,
+    pub top: usize,
+    /// The depth of the function making a dynamic call.
+    pub depth: u32,
+    /// Last: it takes no room in a runtime that does not count.
+    pub(crate) fuel: fuel::Tank,
+}
+
+/// What a host does with the program's output.
+pub type PrintSink = Box<dyn FnMut(&[u8]) + Send>;
+
+pub struct Cold {
+    pub program: &'static Program,
+    free: Free,
+    interner: string::Interner,
+    /// The raised value while an error propagates.
+    pub err: Value,
+    pending: error::Pending,
+    thrown: error::Kind,
+    /// It was calls nested too deep: there is no room to call a message handler either.
+    deep: bool,
+    pub string_meta: Value,
+    /// The function that calls one which asks for its caller.
+    pub caller: Value,
+    /// Values the library keeps.
+    pub roots: Vec<Value>,
+    pub users: Vec<User>,
+    serial: u64,
+    pub threads: Vec<async_rt::Thread>,
+    pub spare: table::Spare,
+    /// The running coroutine; 0 is the main program.
+    pub current: u32,
+    /// How many coroutines are resuming one another.
+    nesting: u32,
+    /// The values a yield or a resume passes, on the coroutine's stack.
+    transfer: Args,
+    /// Where coroutines find the state, the cell it names while no coroutine runs, and others.
+    place: Option<async_rt::Cx>,
+    home: Option<share::Shared<share::Lent<Vm>>>,
+    cells: Vec<share::Shared<share::Lent<Vm>>>,
+    /// Stacks of coroutines that ended, for the next ones.
+    stacks: Vec<Box<[Value]>>,
+    pub random: luagee::aot::Random,
+    /// The program is a process of its own: what it prints goes to the standard output, from here.
+    is_process: bool,
+    pub out: Vec<u8>,
+    /// Who gets the output, if a host asked for it.
+    pub(crate) sink: Option<PrintSink>,
+    /// Room for a string being built.
+    scratch: Vec<u8>,
+    pub args: Vec<Vec<u8>>,
+    /// Constants and reserved objects: never freed.
+    constants: usize,
+    tables: usize,
+    funcs: usize,
+    cell_marks: Vec<u8>,
+    epoch: u8,
+    /// What `debt` is counted from: together they are the bytes in use.
+    base: isize,
+    /// Dead userdata whose finalizers are still to run.
+    condemned: std::collections::VecDeque<Value>,
+    /// The host's functions, and what it keeps alive.
+    pub(crate) hosted: Vec<crate::host::HostFunction>,
+    pub(crate) pins: Vec<Value>,
+    /// How many of the host's functions are running: nothing they hold may be collected.
+    pub(crate) hosting: u32,
+    trace: trace::Trace,
+    /// By coroutine: the calls of each; while one is active, those of the one that resumed it.
+    traces: Vec<trace::Trace>,
+    /// Collects at every chance.
+    pub(crate) stress: bool,
+}
+
+/// What the cell of a coroutine that is not running holds.
+static HOLLOW: Program = Program {
+    open: |_| (),
+    main: call::unset,
+    main_index: 0,
+    chunks: &[],
+    traced: false,
+    counts: false,
+    texts: Texts {
+        bytes: b"",
+        ends: &[0],
+    },
+    strings: 0,
+    protos: &[],
+    layouts: &[],
+    global_layout: 0,
+    first_global: 0,
+    gives_globals: false,
+    modules: &[],
+    statics: 0,
+    ints: 0,
+    tables: 0,
+    pinned_tables: 0,
+    funcs: 0,
+    pinned_funcs: 0,
+    once: &[],
+};
+
+impl Vm {
+    /// A program's state before its first instruction, with the library open.
+    pub fn new(program: &'static Program, seed: u64) -> Vm {
+        let mut vm = Vm::hollow();
+        vm.seed = Seed(seed);
+        vm.x.program = program;
+        vm.x.users.push(User::default());
+        vm.x.threads.push(async_rt::Thread::main());
+        vm.strs.reserve(program.strings as usize + 512);
+        for text in NAMES
+            .into_iter()
+            .chain((1..=program.strings).map(|i| program.texts.get(i)))
+        {
+            let value = vm.constant(text);
+            debug_assert_eq!(value.at() + 1, vm.strs.len(), "a constant is listed once");
+        }
+        vm.x.constants = vm.strs.len();
+        vm.x.tables = lib::TABLES + program.tables;
+        vm.x.funcs = 1 + lib::FUNCTIONS + program.funcs;
+        vm.tables.reserve(vm.x.tables + 64);
+        vm.tables.resize_with(vm.x.tables, || Table::new(0));
+        // Table 0 stands for a table that is not there: whatever slot is read, it is nil.
+        let slots = program
+            .layouts
+            .iter()
+            .map(|layout| layout.len())
+            .max()
+            .unwrap_or(0);
+        vm.tables[0].more = vec![NIL; slots.saturating_sub(SLOTS)].into();
+        vm.funcs.reserve(vm.x.funcs + 64);
+        vm.funcs
+            .resize_with(vm.x.funcs, || Func::new(call::unset, spill, 0));
+        for &(index, entry, quick, proto) in program.once {
+            vm.funcs[index as usize] = Func::new(entry, quick, proto);
+        }
+        vm.cells.push(NIL);
+        vm.stack = vec![NIL; 1024].into();
+        vm.s = vec![NIL; program.statics].into();
+        vm.n = vec![0; program.ints].into();
+        lib::open(&mut vm);
+        (program.open)(&mut vm);
+        vm.tables[GLOBALS.at()].layout = program.global_layout;
+        vm
+    }
+
+    /// A state with nothing in it, to stand where the real one was taken from.
+    fn hollow() -> Vm {
+        let cold = Cold {
+            program: &HOLLOW,
+            free: Free::default(),
+            interner: string::Interner::default(),
+            err: NIL,
+            pending: error::Pending::None,
+            thrown: error::Kind::Overflow,
+            deep: false,
+            string_meta: NIL,
+            caller: NIL,
+            roots: Vec::new(),
+            users: Vec::new(),
+            serial: 0,
+            threads: Vec::new(),
+            spare: table::Spare::default(),
+            current: 0,
+            nesting: 0,
+            transfer: Args { base: 0, n: 0 },
+            place: None,
+            home: None,
+            cells: Vec::new(),
+            stacks: Vec::new(),
+            random: luagee::aot::Random::new(0),
+            is_process: false,
+            out: Vec::new(),
+            sink: None,
+            scratch: Vec::new(),
+            args: Vec::new(),
+            constants: 0,
+            tables: 0,
+            funcs: 0,
+            cell_marks: Vec::new(),
+            epoch: 1,
+            base: gc::FLOOR,
+            condemned: std::collections::VecDeque::new(),
+            hosted: Vec::new(),
+            pins: Vec::new(),
+            hosting: 0,
+            trace: trace::Trace::default(),
+            traces: Vec::new(),
+            stress: false,
+        };
+        Vm {
+            tables: Vec::new(),
+            funcs: Vec::new(),
+            cells: Vec::new(),
+            strs: Vec::new(),
+            stack: Box::default(),
+            top: 0,
+            debt: -gc::FLOOR,
+            fuel: fuel::Tank::new(),
+            s: Box::default(),
+            n: Box::default(),
+            seed: Seed(0),
+            depth: 0,
+            x: Box::new(cold),
+        }
+    }
+
+    #[inline(always)]
+    pub fn t(&self, t: Value) -> &Table {
+        &self.tables[t.at()]
+    }
+
+    #[inline(always)]
+    pub fn tm(&mut self, t: Value) -> &mut Table {
+        &mut self.tables[t.at()]
+    }
+
+    /// An empty table.
+    #[inline(always)]
+    pub fn new_table(&mut self, layout: u32) -> Value {
+        self.allocated(TABLE_SIZE);
+        let index = self.x.free.tables.next;
+        let Some(t) = self.tables.get_mut(index as usize).filter(|_| index != 0) else {
+            self.tables.push(Table::new(layout));
+            return Value::table(self.tables.len() as u32 - 1);
+        };
+        self.x.free.tables.next = std::mem::take(&mut t.meta);
+        t.mark = 0;
+        t.layout = layout;
+        t.slots = [NIL; SLOTS];
+        Value::table(index)
+    }
+
+    /// An empty table with room for `array` items and `keys` other keys.
+    pub fn table_with(&mut self, array: usize, keys: usize) -> Value {
+        let t = self.new_table(0);
+        let table = &mut self.tables[t.at()];
+        if table.arr.capacity() < array {
+            table.arr = Vec::with_capacity(array);
+        }
+        table.hash = self.x.spare.hash(keys);
+        let storage = table.storage();
+        self.allocated(storage);
+        t
+    }
+
+    /// A table holding `items` at 1..n.
+    #[inline]
+    pub fn table_of(&mut self, items: &[Value]) -> Value {
+        let t = self.new_table(0);
+        self.allocated(size_of_val(items) as isize);
+        let arr = &mut self.tm(t).arr;
+        if arr.capacity() < items.len() {
+            *arr = Vec::with_capacity(items.len());
+        }
+        arr.extend_from_slice(items);
+        t
+    }
+
+    #[inline]
+    pub fn new_func(&mut self, f: Func) -> Value {
+        self.allocated(FUNC_SIZE);
+        let index = self.x.free.funcs.next;
+        if index == 0 {
+            self.funcs.push(f);
+            return Value::func(self.funcs.len() as u32 - 1);
+        }
+        self.x.free.funcs.next = self.funcs[index as usize].proto;
+        self.funcs[index as usize] = f;
+        Value::func(index)
+    }
+
+    #[inline]
+    pub fn new_cell(&mut self, value: Value) -> Value {
+        self.allocated(8);
+        let index = self.x.free.cells.next;
+        if index == 0 {
+            self.cells.push(value);
+            return Value::cell(self.cells.len() as u32 - 1);
+        }
+        self.x.free.cells.next = self.cells[index as usize].0 as u32;
+        self.x.cell_marks[index as usize] = 0;
+        self.cells[index as usize] = value;
+        Value::cell(index)
+    }
+
+    pub fn new_user(&mut self, meta: u32, data: UserData) -> Value {
+        self.allocated(USER_SIZE);
+        self.x.serial += 1;
+        let user = User {
+            meta,
+            data,
+            serial: self.x.serial,
+            finalize: true,
+            mark: 0,
+        };
+        let index = self.x.free.users.next;
+        if index == 0 {
+            self.x.users.push(user);
+            return Value::user(self.x.users.len() as u32 - 1);
+        }
+        self.x.free.users.next = self.x.users[index as usize].meta;
+        self.x.users[index as usize] = user;
+        Value::user(index)
+    }
+
+    /// Opens `n` slots of the shadow stack for the objects a function holds across calls that may collect.
+    #[inline(always)]
+    pub fn enter(&mut self, n: usize) -> usize {
+        let base = self.top;
+        self.top = base + n;
+        if self.top + MARGIN > self.stack.len() {
+            self.grow_stack(0);
+        }
+        self.stack[base..base + n].fill(NIL);
+        base
+    }
+
+    /// Makes room for `n` values above `top`.
+    #[inline(always)]
+    pub fn reserve(&mut self, n: usize) {
+        if self.top + n + MARGIN > self.stack.len() {
+            self.grow_stack(n);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_stack(&mut self, n: usize) {
+        self.stretch(self.top + n);
+    }
+
+    /// Makes the stack reach over `end`.
+    #[cold]
+    #[inline(never)]
+    pub fn stretch(&mut self, end: usize) {
+        stretch(&mut self.stack, end);
+    }
+
+    /// The metatable of a value; 0 is none.
+    #[inline]
+    pub fn meta(&self, v: Value) -> u32 {
+        if v.is_table() {
+            self.tables[v.at()].meta
+        } else if v.is_user() {
+            self.x.users[v.at()].meta
+        } else if v.is_str() && self.x.string_meta != NIL {
+            self.x.string_meta.at() as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn metamethod_of(&self, meta: u32, tm: Tm) -> Value {
+        let t = &self.tables[meta as usize];
+        let bit = 1u16.checked_shl(tm as u32).unwrap_or(0);
+        if t.absent.get() & bit != 0 {
+            return NIL;
+        }
+        let found = self.get_entry(Value::table(meta), tm.name()).0;
+        if found == NIL {
+            t.absent.set(t.absent.get() | bit);
+        }
+        found
+    }
+
+    #[inline]
+    pub fn metamethod(&self, v: Value, tm: Tm) -> Value {
+        match self.meta(v) {
+            0 => NIL,
+            meta => self.metamethod_of(meta, tm),
+        }
+    }
+
+    pub fn set_meta(&mut self, t: Value, meta: Value) {
+        self.tm(t).meta = if meta == NIL { 0 } else { meta.at() as u32 };
+    }
+}
+
+/// Gives a stack room up to an end, and a margin above it.
+pub(crate) fn stretch(stack: &mut Box<[Value]>, end: usize) {
+    let len = (end + MARGIN).next_power_of_two().max(stack.len() * 2);
+    let mut longer = std::mem::take(stack).into_vec();
+    longer.resize(len, NIL);
+    *stack = longer.into();
+}
+
+impl Func {
+    pub fn new(entry: Entry, quick: Quick, proto: u32) -> Func {
+        Func {
+            entry,
+            quick,
+            up: [NIL; 3],
+            more: Box::default(),
+            proto,
+            env: GLOBALS.at() as u32,
+            mark: 0,
+        }
+    }
+
+    /// A closure over captured values.
+    #[inline(always)]
+    pub fn closure(
+        entry: Entry,
+        quick: Quick,
+        proto: u32,
+        up: [Value; 3],
+        more: Box<[Value]>,
+    ) -> Func {
+        Func {
+            up,
+            more,
+            ..Func::new(entry, quick, proto)
+        }
+    }
+
+    #[inline(always)]
+    pub fn upvalue(&self, i: usize) -> Value {
+        if i < 3 { self.up[i] } else { self.more[i - 3] }
+    }
+}

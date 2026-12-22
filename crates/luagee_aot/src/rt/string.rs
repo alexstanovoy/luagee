@@ -1,0 +1,406 @@
+//! Strings: up to five bytes inside the value, up to [`INTERNED`] interned, so equal ones have equal values, and
+//! longer ones by themselves, compared by their bytes.
+
+use super::Vm;
+use super::error::R;
+use super::fuel::BYTES;
+use super::value::{SHORT_MAX, Value};
+
+/// The longest interned string; it is also what a [`Str`] keeps without a second allocation.
+pub const INTERNED: usize = 38;
+
+/// Joined values that take at most so much are put together without storage of their own, if some are numbers: how long
+/// those get is not known before.
+const GUESSED: usize = 96;
+
+/// The most storage the buffer strings are put together in keeps.
+const KEPT: usize = 1 << 20;
+
+#[derive(Debug)]
+enum Data {
+    Inline(u8, [u8; INTERNED]),
+    Heap(Box<[u8]>),
+}
+
+#[derive(Debug)]
+pub struct Str {
+    data: Data,
+    hash: u32,
+    /// The next string of the bucket, plus one; in a free place, the next one.
+    next: u32,
+    pub(super) mark: u8,
+}
+
+impl Data {
+    /// A short string: both its halves are copied whole, whatever they have in common, which takes no call.
+    #[inline]
+    fn inline(bytes: &[u8]) -> Data {
+        fn ends<const N: usize>(to: &mut [u8; INTERNED], bytes: &[u8]) -> bool {
+            let (Some(first), Some(last)) = (bytes.first_chunk::<N>(), bytes.last_chunk::<N>())
+            else {
+                return false;
+            };
+            to[..N].copy_from_slice(first);
+            to[bytes.len() - N..bytes.len()].copy_from_slice(last);
+            true
+        }
+        const { assert!(INTERNED <= 64, "two halves of 32 bytes cover a string") };
+        let mut to = [0; INTERNED];
+        if !(ends::<32>(&mut to, bytes)
+            || ends::<16>(&mut to, bytes)
+            || ends::<8>(&mut to, bytes)
+            || ends::<4>(&mut to, bytes))
+        {
+            to.iter_mut().zip(bytes).for_each(|(to, byte)| *to = *byte);
+        }
+        Data::Inline(bytes.len() as u8, to)
+    }
+}
+
+impl Str {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        match &self.data {
+            Data::Inline(len, bytes) => &bytes[..usize::from(*len)],
+            Data::Heap(bytes) => bytes,
+        }
+    }
+
+    /// The bytes of one that needs no second allocation, with zeros behind them.
+    pub(super) fn inline_bytes(&self) -> Option<([u8; INTERNED], usize)> {
+        match &self.data {
+            Data::Inline(len, bytes) => Some((*bytes, usize::from(*len))),
+            Data::Heap(_) => None,
+        }
+    }
+
+    fn size(&self) -> isize {
+        let heap = match &self.data {
+            Data::Inline(..) => 0,
+            Data::Heap(bytes) => bytes.len(),
+        };
+        super::STR_SIZE + heap as isize
+    }
+}
+
+/// The interned strings by the hash of their bytes.
+#[derive(Debug, Default)]
+pub struct Interner {
+    buckets: Vec<u32>,
+    count: usize,
+}
+
+impl Interner {
+    fn clear(&mut self) {
+        self.buckets.fill(0);
+        self.count = 0;
+    }
+
+    /// Puts a string into its bucket, if it is an interned one.
+    fn link(&mut self, index: usize, s: &mut Str) {
+        let bucket = s.hash as usize & self.buckets.len().wrapping_sub(1);
+        if let (true, Some(first)) = (s.hash != 0, self.buckets.get_mut(bucket)) {
+            s.next = std::mem::replace(first, index as u32 + 1);
+            self.count += 1;
+        }
+    }
+}
+
+impl Vm {
+    /// The bytes of a string value; `scratch` holds those of a short one.
+    #[inline]
+    pub fn bytes<'a>(&'a self, s: Value, scratch: &'a mut [u8; 8]) -> &'a [u8] {
+        if s.is_short() {
+            let (bytes, len) = s.short_bytes();
+            *scratch = bytes;
+            return &scratch[..len];
+        }
+        self.strs[s.at()].bytes()
+    }
+
+    /// A copy of a string's bytes.
+    pub fn text(&self, s: Value) -> Vec<u8> {
+        self.spend(self.str_len(s) / BYTES);
+        self.bytes(s, &mut [0; 8]).to_vec()
+    }
+
+    #[inline]
+    pub fn str_len(&self, s: Value) -> usize {
+        if s.is_short() {
+            return s.short_bytes().1;
+        }
+        self.strs[s.at()].bytes().len()
+    }
+
+    #[inline]
+    pub fn str(&mut self, bytes: &[u8]) -> Value {
+        if bytes.len() <= SHORT_MAX {
+            Value::short(bytes)
+        } else if bytes.len() <= INTERNED {
+            self.intern(bytes, false)
+        } else {
+            self.string(bytes.into())
+        }
+    }
+
+    /// A string whose text is put together in a buffer kept for that: most are short, and need no storage of their own.
+    pub fn built(&mut self, build: impl FnOnce(&mut Vm, &mut Vec<u8>) -> R<()>) -> R<Value> {
+        let mut text = std::mem::take(&mut self.x.scratch);
+        text.clear();
+        let made = build(self, &mut text).map(|()| self.str(&text));
+        if text.capacity() <= KEPT {
+            self.x.scratch = text;
+        }
+        made
+    }
+
+    /// A string of the program's text: one that stands for its equals as a key, however long.
+    pub(super) fn constant(&mut self, text: &[u8]) -> Value {
+        if text.len() > INTERNED {
+            self.intern(text, true)
+        } else {
+            self.str(text)
+        }
+    }
+
+    /// A string from bytes already allocated.
+    pub fn string(&mut self, bytes: Box<[u8]>) -> Value {
+        if bytes.len() <= INTERNED {
+            return self.str(&bytes);
+        }
+        self.new_str(Data::Heap(bytes), 0, true)
+    }
+
+    fn new_str(&mut self, data: Data, hash: u32, long: bool) -> Value {
+        let s = Str {
+            data,
+            hash,
+            next: 0,
+            mark: 0,
+        };
+        self.allocated(s.size());
+        let index = self.x.free.strs.next;
+        if index == 0 {
+            self.strs.push(s);
+            return Value::heap_str(self.strs.len() as u32 - 1, long);
+        }
+        self.x.free.strs.next = self.strs[index as usize].next;
+        self.strs[index as usize] = s;
+        Value::heap_str(index, long)
+    }
+
+    fn hash_bytes(&self, bytes: &[u8]) -> u32 {
+        self.spend(bytes.len() / BYTES);
+        let mut hash = self.seed.0 ^ bytes.len() as u64;
+        let mut mix = |word: u64| {
+            let product =
+                u128::from(hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+            hash = (product >> 64) as u64 ^ product as u64;
+        };
+        let (words, rest) = bytes.as_chunks::<8>();
+        words.iter().for_each(|word| mix(u64::from_le_bytes(*word)));
+        // What is left over is read as part of the last eight bytes, or, in a shorter string, the first and last four.
+        if let (false, Some(last)) = (rest.is_empty(), bytes.last_chunk::<8>()) {
+            mix(u64::from_le_bytes(*last));
+        } else if let (Some(first), Some(last)) = (rest.first_chunk::<4>(), rest.last_chunk::<4>())
+        {
+            mix(u64::from(u32::from_le_bytes(*first)) << 32 | u64::from(u32::from_le_bytes(*last)));
+        } else {
+            rest.iter().for_each(|byte| mix(u64::from(*byte)));
+        }
+        // 0 marks a string outside the table.
+        ((hash ^ hash >> 32) as u32).max(1)
+    }
+
+    fn intern(&mut self, bytes: &[u8], long: bool) -> Value {
+        let hash = self.hash_bytes(bytes);
+        let interner = &mut self.x.interner;
+        if interner.count >= interner.buckets.len() {
+            interner.buckets = vec![0; (interner.buckets.len() * 2).max(256)];
+            interner.count = 0;
+            let strings = self.strs.iter_mut().enumerate();
+            strings.for_each(|(i, s)| interner.link(i, s));
+        }
+        let bucket = hash as usize & (self.x.interner.buckets.len() - 1);
+        let mut at = self.x.interner.buckets[bucket];
+        while at != 0 {
+            let s = &self.strs[at as usize - 1];
+            if s.hash == hash && s.bytes() == bytes {
+                return Value::heap_str(at - 1, long);
+            }
+            at = s.next;
+        }
+        let data = if long {
+            Data::Heap(bytes.into())
+        } else {
+            Data::inline(bytes)
+        };
+        let value = self.new_str(data, hash, long);
+        let index = value.at();
+        self.x.interner.link(index, &mut self.strs[index]);
+        value
+    }
+
+    /// The one string that stands for every equal one as a table key.
+    #[cold]
+    pub fn canonical(&mut self, s: Value) -> Value {
+        if self.strs[s.at()].hash != 0 {
+            return s;
+        }
+        let bytes = self.text(s);
+        self.intern(&bytes, true)
+    }
+
+    /// The canonical form of a long string that is already some table's key.
+    #[cold]
+    pub fn find_canonical(&self, s: Value) -> Option<Value> {
+        let text = &self.strs[s.at()];
+        if text.hash != 0 {
+            return Some(s);
+        }
+        let hash = self.hash_bytes(text.bytes());
+        let mut at = *self
+            .x
+            .interner
+            .buckets
+            .get(hash as usize & self.x.interner.buckets.len().wrapping_sub(1))?;
+        while at != 0 {
+            let found = &self.strs[at as usize - 1];
+            if found.hash == hash && found.bytes() == text.bytes() {
+                return Some(Value::heap_str(at - 1, true));
+            }
+            at = found.next;
+        }
+        None
+    }
+
+    /// Frees the strings the collector did not reach, and links the others again. The program's own constants, first
+    /// in the arena, stay.
+    pub(super) fn sweep_strings(&mut self, epoch: u8) -> isize {
+        let super::Cold {
+            free,
+            interner,
+            constants,
+            ..
+        } = &mut *self.x;
+        interner.clear();
+        for (i, s) in self.strs[..*constants].iter_mut().enumerate() {
+            interner.link(i, s);
+        }
+        let link = |s: &mut Str, next| s.next = next;
+        free.strs.sweep(&mut self.strs, *constants, link, |i, s| {
+            if s.mark == epoch {
+                interner.link(i, s);
+                return Some(s.size());
+            }
+            s.data = Data::Inline(0, [0; INTERNED]);
+            (s.hash, s.mark) = (0, super::gc::FREE);
+            None
+        })
+    }
+
+    #[inline]
+    pub fn str_eq(&self, a: Value, b: Value) -> bool {
+        a == b || (a.is_long() && b.is_long() && self.same_text(a, b))
+    }
+
+    /// Whether two long strings have the same bytes.
+    #[inline]
+    fn same_text(&self, a: Value, b: Value) -> bool {
+        let (a, b) = (self.strs[a.at()].bytes(), self.strs[b.at()].bytes());
+        if a.len() == b.len() {
+            self.spend(a.len() / BYTES);
+        }
+        a == b
+    }
+
+    /// Lua's `==` without metamethods.
+    #[inline]
+    pub fn raw_eq(&self, a: Value, b: Value) -> bool {
+        if a.is_num() && b.is_num() {
+            return a.f() == b.f();
+        }
+        self.str_eq(a, b)
+    }
+
+    pub fn str_cmp(&self, a: Value, b: Value) -> std::cmp::Ordering {
+        let (mut x, mut y) = ([0; 8], [0; 8]);
+        let (x, y) = (self.bytes(a, &mut x), self.bytes(b, &mut y));
+        self.spend(x.len().min(y.len()) / BYTES);
+        x.cmp(y)
+    }
+
+    /// The text of a number, as `tostring` gives it.
+    pub fn num_str(&mut self, n: f64) -> Value {
+        let mut buffer = [0; 24];
+        match super::num::number::format_int_bytes(n, &mut buffer) {
+            Some(text) => self.str(text),
+            None => self.str(super::num::number::format(n).as_bytes()),
+        }
+    }
+
+    /// Appends a string's bytes or a number's text; false for any other value.
+    #[inline]
+    pub fn append(&self, out: &mut Vec<u8>, value: Value) -> bool {
+        if value.is_str() {
+            self.spend(self.str_len(value) / BYTES);
+            out.extend_from_slice(self.bytes(value, &mut [0; 8]));
+        } else if value.is_num() {
+            append_number(out, value.f());
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Joins strings and numbers.
+    pub fn join(&mut self, parts: &[Value]) -> Value {
+        if let Some(short) = Value::short_join(parts) {
+            return short;
+        }
+        let (mut len, mut guessed) = (0, false);
+        for &part in parts {
+            guessed |= part.is_num();
+            len += if part.is_num() {
+                24
+            } else {
+                self.str_len(part)
+            };
+        }
+        if len <= INTERNED || guessed && len <= GUESSED {
+            let mut buffer = [0u8; GUESSED];
+            let mut at = 0;
+            for &part in parts {
+                let (mut digits, mut scratch, number);
+                let bytes = if part.is_num() {
+                    digits = [0; 24];
+                    match super::num::number::format_int_bytes(part.f(), &mut digits) {
+                        Some(text) => text,
+                        None => {
+                            number = super::num::number::format(part.f());
+                            number.as_bytes()
+                        }
+                    }
+                } else {
+                    scratch = [0; 8];
+                    self.bytes(part, &mut scratch)
+                };
+                buffer[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            }
+            return self.str(&buffer[..at]);
+        }
+        let mut out = Vec::with_capacity(len);
+        for &part in parts {
+            self.append(&mut out, part);
+        }
+        self.string(out.into_boxed_slice())
+    }
+}
+
+pub fn append_number(out: &mut Vec<u8>, n: f64) {
+    match super::num::number::format_int_bytes(n, &mut [0; 24]) {
+        Some(text) => out.extend_from_slice(text),
+        None => out.extend_from_slice(super::num::number::format(n).as_bytes()),
+    }
+}

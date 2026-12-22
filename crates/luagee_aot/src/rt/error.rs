@@ -1,0 +1,307 @@
+//! Errors: an empty [`Thrown`] travels up through `Result`, which keeps results in registers; the raised value and how
+//! far it has got wait in the [`Vm`].
+//!
+//! A library function does not know who called it, so its errors are *pending*: the call site they reach adds its
+//! position, and the name it called the function by. So does the caller an `error(message, 2)` is about.
+
+use super::value::{NIL, Value};
+use super::{Program, Tm, Vm};
+
+pub type R<T> = Result<T, Thrown>;
+
+/// A call did not return. By itself it says that calls nested too deep, which needs no [`Vm`] to say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub struct Thrown;
+
+/// What was thrown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Kind {
+    /// Nothing the [`Vm`] was told of: calls nested too deep. The message is made where it is caught or located.
+    #[default]
+    Overflow,
+    Raised,
+    /// An error still this many call sites away from the one that locates it.
+    Pending(u64),
+    /// The called value is no function; the call site may know a name for it.
+    NotCallable,
+    /// Out of fuel: no `pcall` catches it.
+    Fuel,
+}
+
+/// What the message of a pending error still lacks.
+#[derive(Debug)]
+pub(super) enum Pending {
+    None,
+    Argument(usize, String),
+}
+
+/// Where an operation that can fail is, and how its operands are written. A program has tens of thousands of these, so
+/// texts go by their numbers among the program's [`Texts`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Site {
+    /// The chunk's name as positions print it.
+    pub chunk: u32,
+    pub line: u32,
+    /// `local 'x'`, `field 'y'`, ... or nothing, for each operand; a call's is its function's. The first one's number,
+    /// and how many follow each other.
+    pub names: (u32, u32),
+}
+
+impl Site {
+    /// For runtime calls no Lua line makes.
+    pub const NONE: &'static Site = &Site {
+        chunk: 0,
+        line: 0,
+        names: (0, 0),
+    };
+
+    /// The place as it calls a metamethod: a library function there goes by the event's name.
+    pub(super) fn of_event(&self, event: Tm) -> Site {
+        Site {
+            names: (u32::MAX - event as u32, 1),
+            ..*self
+        }
+    }
+
+    pub(super) fn unnamed(&self) -> Site {
+        Site {
+            names: (0, 0),
+            ..*self
+        }
+    }
+}
+
+/// The texts of a program: constant strings, names of chunks and of operands. They lie one after the other, because
+/// the Rust compiler takes very long over tens of thousands of references.
+#[derive(Debug)]
+pub struct Texts {
+    pub bytes: &'static [u8],
+    /// Where each ends. Text 0 is empty.
+    pub ends: &'static [u32],
+}
+
+/// How a library function that is a metamethod is named in its errors, by the event. Their numbers count down from the
+/// last one.
+const EVENTS: [&[u8]; 17] = [
+    b"metamethod '__index'",
+    b"metamethod '__newindex'",
+    b"metamethod '__call'",
+    b"metamethod '__add'",
+    b"metamethod '__sub'",
+    b"metamethod '__mul'",
+    b"metamethod '__div'",
+    b"metamethod '__mod'",
+    b"metamethod '__pow'",
+    b"metamethod '__unm'",
+    b"metamethod '__concat'",
+    b"metamethod '__len'",
+    b"metamethod '__eq'",
+    b"metamethod '__lt'",
+    b"metamethod '__le'",
+    b"",
+    b"metamethod '__tostring'",
+];
+
+impl Texts {
+    #[must_use]
+    pub fn get(&self, number: u32) -> &'static [u8] {
+        let end = |i: Option<usize>| {
+            i.and_then(|i| self.ends.get(i))
+                .map_or(0, |end| *end as usize)
+        };
+        let i = number as usize;
+        self.bytes
+            .get(end(i.checked_sub(1))..end(Some(i)))
+            .unwrap_or_default()
+    }
+}
+
+impl Program {
+    /// How a site writes its operand `i`.
+    fn operand(&self, site: &Site, i: usize) -> &'static [u8] {
+        let (first, count) = site.names;
+        if i >= count as usize {
+            return b"";
+        }
+        EVENTS
+            .get((u32::MAX - first) as usize)
+            .copied()
+            .unwrap_or_else(|| self.texts.get(first + i as u32))
+    }
+
+    /// What a call site calls its function: `kind 'name'` taken apart, up to a NUL as C's strings end.
+    pub(super) fn callee(&self, site: &Site) -> (&'static [u8], &'static [u8]) {
+        let described = self.operand(site, 0);
+        let Some(space) = described.iter().position(|b| *b == b' ') else {
+            return (b"", b"?");
+        };
+        let name = &described[space + 2..described.len() - 1];
+        let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+        (&described[..space], &name[..end])
+    }
+}
+
+impl Vm {
+    /// An error of the running library function.
+    #[cold]
+    pub fn error(&mut self, message: impl AsRef<[u8]>) -> Thrown {
+        self.x.err = self.str(message.as_ref());
+        self.x.pending = Pending::None;
+        self.x.deep = false;
+        self.thrown(Kind::Pending(1))
+    }
+
+    pub(super) fn thrown(&mut self, kind: Kind) -> Thrown {
+        self.x.thrown = kind;
+        Thrown
+    }
+
+    /// Whether the error passing through is the end of the fuel.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.x.thrown == Kind::Fuel
+    }
+
+    /// `bad argument #i to 'name' (message)`, for the zero-based argument `i`.
+    #[cold]
+    pub fn arg_error(&mut self, i: usize, message: impl Into<String>) -> Thrown {
+        self.x.pending = Pending::Argument(i, message.into());
+        self.x.deep = false;
+        self.thrown(Kind::Pending(1))
+    }
+
+    /// Raises a value as it is.
+    #[cold]
+    pub fn raise(&mut self, value: Value) -> Thrown {
+        self.x.err = value;
+        self.x.deep = false;
+        self.thrown(Kind::Raised)
+    }
+
+    /// Raises a message at a site of compiled code. What a library function does by itself fails where that was called.
+    #[cold]
+    pub fn fail(&mut self, site: &Site, message: impl AsRef<[u8]>) -> Thrown {
+        let thrown = self.error(message);
+        if site.line == 0 {
+            thrown
+        } else {
+            self.at(thrown, site)
+        }
+    }
+
+    /// `verb a nil value`, naming operand `i` as the site writes it: `verb local 'x' (a nil value)`.
+    #[cold]
+    pub fn fail_on(&mut self, site: &Site, i: usize, verb: &str, value: Value) -> Thrown {
+        let mut message = format!("attempt to {verb} ").into_bytes();
+        let name = self.x.program.operand(site, i);
+        let kind = value.type_name();
+        if name.is_empty() {
+            message.extend_from_slice(format!("a {kind} value").as_bytes());
+        } else {
+            message.extend_from_slice(name);
+            message.extend_from_slice(format!(" (a {kind} value)").as_bytes());
+        }
+        self.fail(site, message)
+    }
+
+    /// Takes a failed call past its call site: a pending error one level up is located here.
+    #[cold]
+    #[inline(never)]
+    pub fn at(&mut self, thrown: Thrown, site: &Site) -> Thrown {
+        match self.x.thrown {
+            Kind::Raised | Kind::Fuel => return thrown,
+            Kind::Overflow => {
+                _ = self.error("stack overflow");
+                self.x.deep = true;
+            }
+            Kind::NotCallable => self.name_callee(site),
+            Kind::Pending(1) => self.finish_message(site),
+            Kind::Pending(level) => return self.thrown(Kind::Pending(level - 1)),
+        }
+        if self.x.program.traced && site.line != 0 {
+            self.trace_here(site);
+        }
+        if site.line != 0 && (self.x.err.is_str() || self.x.err.is_num()) {
+            let mut text = self.x.program.texts.get(site.chunk).to_vec();
+            text.extend_from_slice(format!(":{}: ", site.line).as_bytes());
+            self.append(&mut text, self.x.err);
+            self.x.err = self.str(&text);
+        }
+        self.thrown(Kind::Raised)
+    }
+
+    /// `attempt to call a nil value`, with the name the site has for the value.
+    fn name_callee(&mut self, site: &Site) {
+        let name = self.x.program.operand(site, 0);
+        if name.is_empty() || name.starts_with(b"metamethod ") {
+            return;
+        }
+        let plain = self.text(self.x.err);
+        let mut text = b"attempt to call ".to_vec();
+        text.extend_from_slice(name);
+        text.extend_from_slice(b" (");
+        text.extend_from_slice(&plain["attempt to call ".len()..]);
+        text.push(b')');
+        self.x.err = self.str(&text);
+    }
+
+    /// Words a pending argument error with the name the site calls the function by.
+    fn finish_message(&mut self, site: &Site) {
+        let Pending::Argument(i, message) = std::mem::replace(&mut self.x.pending, Pending::None)
+        else {
+            return;
+        };
+        let (kind, name) = self.x.program.callee(site);
+        let method = kind == b"method";
+        let mut text = Vec::new();
+        if method && i == 0 {
+            text.extend_from_slice(b"calling '");
+            text.extend_from_slice(name);
+            text.extend_from_slice(format!("' on bad self ({message})").as_bytes());
+        } else {
+            let argument = if method { i } else { i + 1 };
+            text.extend_from_slice(format!("bad argument #{argument} to '").as_bytes());
+            text.extend_from_slice(name);
+            text.extend_from_slice(format!("' ({message})").as_bytes());
+        }
+        self.x.err = self.str(&text);
+    }
+
+    /// Passes an error on from a call in tail position: the caller's own call is what remains of it.
+    #[cold]
+    pub fn in_tail(&mut self, thrown: Thrown, site: &Site) -> Thrown {
+        match self.x.thrown {
+            Kind::NotCallable => self.at(thrown, site),
+            _ => thrown,
+        }
+    }
+
+    /// Ends the travel of an error at a library function: no position is added.
+    pub fn nowhere(&mut self, thrown: Thrown) -> Thrown {
+        match self.x.thrown {
+            Kind::Raised | Kind::Fuel => thrown,
+            Kind::Overflow | Kind::NotCallable | Kind::Pending(1) => self.at(thrown, Site::NONE),
+            Kind::Pending(_) => self.thrown(Kind::Raised),
+        }
+    }
+
+    /// The value a protected call gives for an error, unless nothing may catch it.
+    pub fn caught(&mut self, thrown: Thrown) -> R<Value> {
+        let thrown = self.nowhere(thrown);
+        if self.is_spent() {
+            return Err(thrown);
+        }
+        // The next error may be one that says nothing.
+        self.x.thrown = Kind::Overflow;
+        Ok(std::mem::replace(&mut self.x.err, NIL))
+    }
+
+    /// What an error that ends the program says: its text, or what it is when it is none.
+    pub fn uncaught(&mut self, error: Value) -> String {
+        if error.is_str() || error.is_num() || error == NIL {
+            let text = self.tostring_raw(error);
+            return String::from_utf8_lossy(&self.text(text)).into_owned();
+        }
+        format!("(error object is a {} value)", error.type_name())
+    }
+}

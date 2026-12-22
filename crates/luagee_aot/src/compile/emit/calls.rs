@@ -1,0 +1,1189 @@
+//! Calls: straight to a function when the types name one, through its value otherwise.
+
+use super::super::flow::{Many, source_texts};
+use super::super::hir::{Expr, FuncId, Kind, Name};
+use super::super::plan::{Repr, Ret};
+use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, STR, TABLE, Ty};
+use super::{END, Emit, MARK, Val, Values, Wanted};
+use crate::rt::{Value, lib};
+
+/// The most functions a call chooses from by itself.
+const CHOICES: usize = 4;
+/// Stands for what a protected call does with an error, until that is printed.
+const PROTECTED: &str = "\u{3}";
+
+impl Emit<'_, '_> {
+    /// A call statement.
+    pub(super) fn call_for_effect(&mut self, e: &Expr) {
+        self.wanted.most = 0;
+        self.call(e);
+    }
+
+    /// Evaluates a call.
+    pub(super) fn call(&mut self, e: &Expr) -> Values {
+        let wanted = std::mem::take(&mut self.wanted);
+        if self.flow.unreached.contains(&e.id) {
+            let site = self.site(e.line, &[]);
+            let fails = self.fails_at(&site);
+            self.line(&format!("Err::<(), _>(vm.reached()){fails};"));
+            return Values::List(vec![self.nil()]);
+        }
+        match &e.kind {
+            Kind::Call(callee, args) => {
+                let f_ty = self.ty(callee).clone();
+                let only = f_ty
+                    .functions()
+                    .first()
+                    .filter(|_| f_ty.objects().len() == 1);
+                let named = only
+                    .and_then(|f| f.checked_sub(BUILTIN))
+                    .and_then(|f| lib::describe(Value::func(f)));
+                let site = self.site_of(e.line, &[callee]);
+                if let Some(done) =
+                    named.and_then(|named| self.loader(named, e, callee, args, &site, wanted))
+                {
+                    return done;
+                }
+                if named == Some(("_G", "select")) && f_ty.only(FUNC) && !wanted.tail {
+                    let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+                    if let Some(done) = self.select_call(args, wanted, &site, &results) {
+                        return done;
+                    }
+                }
+                let f = self.expr(callee);
+                if args.iter().any(|a| self.collects(a)) {
+                    self.protect(&f);
+                }
+                let given = self.arguments_of(&f.ty, args, 0);
+                self.dispatch(&f, given, e.id, &site, wanted)
+            }
+            Kind::Method(object, name, args) => {
+                let site = self.site_of(e.line, &[e]);
+                let o = self.expr(object);
+                let f = self.method(&o, name, e, object);
+                if args.iter().any(|a| self.collects(a)) {
+                    self.protect(&o);
+                    self.protect(&f);
+                }
+                let this = Val {
+                    ty: o.ty.without(NIL),
+                    ..o
+                };
+                let given = match self.arguments_of(&f.ty, args, 1) {
+                    Values::List(mut vals) => {
+                        vals.insert(0, this);
+                        Values::List(vals)
+                    }
+                    Values::Stack { base, n } | Values::Varargs { base, n } => {
+                        let this = self.value(&this);
+                        let name = self.temp();
+                        self.line(&format!("let {name} = vm.gather(&[{this}], {base}, {n});"));
+                        Values::Stack {
+                            base: format!("{name}.base"),
+                            n: format!("{name}.n"),
+                        }
+                    }
+                };
+                self.dispatch(&f, given, e.id, &site, wanted)
+            }
+            _ => unreachable!("only calls are called"),
+        }
+    }
+
+    /// The arguments of a call after the first `before`. A function in sight is given no more than it takes.
+    fn arguments_of(&mut self, f: &Ty, args: &[Expr], before: usize) -> Values {
+        let known = match f.functions() {
+            [known] if (FUNCTION..BUILTIN).contains(known) && f.only(FUNC | NIL) => {
+                Some(&self.flow.hir.funcs[(*known - FUNCTION) as usize])
+            }
+            _ => None,
+        };
+        let fixed = known.filter(|func| !func.vararg && func.params.len() >= before + args.len());
+        match (fixed, args.last()) {
+            (Some(func), Some(last)) if last.is_multi() => {
+                Values::List(self.take(args, func.params.len() - before))
+            }
+            _ => self.list(args),
+        }
+    }
+
+    /// The function `o:name` is.
+    fn method(&mut self, o: &Val, name: &Name, e: &Expr, object: &Expr) -> Val {
+        let ty = self.flow.callees.get(&e.id).cloned().unwrap_or_default();
+        let indexed = o.ty.only(TABLE | STR) && !o.ty.is_bottom();
+        // Looked for through an `__index` function, a method that is known is still asked for.
+        let direct = !ty.only(NIL) && !self.index_calls(&o.ty);
+        if let (Some(value), true) = (self.plan.constant(&ty), direct) {
+            if !indexed {
+                let site = self.site_of(e.line, &[object]);
+                let o = self.value(o);
+                self.text.vm = true;
+                self.text.throws = true;
+                self.line(&format!("if !vm.is_indexed({o}) {{ return Err(vm.fail_on({site}, 0, \"index\", {o})); }}"));
+            }
+            return self.constant(value, &ty);
+        }
+        let key = self.string(name);
+        let site = self.site_of(e.line, &[object]);
+        self.index(o, &key, &site, ty, e.id)
+    }
+
+    /// Calls a value with arguments already evaluated.
+    pub(super) fn call_value(&mut self, f: &Val, args: &[Val], id: usize, site: &str) -> Values {
+        self.dispatch(f, Values::List(args.to_vec()), id, site, Wanted::default())
+    }
+
+    fn dispatch(&mut self, f: &Val, args: Values, id: usize, site: &str, wanted: Wanted) -> Values {
+        // Nothing of this function is left when a call in tail position fails.
+        self.in_tail = wanted.tail;
+        let asks = |f: &u32| {
+            (FUNCTION..BUILTIN).contains(f) && self.flow.infos[(*f - FUNCTION) as usize].asks_caller
+        };
+        if f.ty.functions().iter().any(asks) {
+            self.text.vm = true;
+            self.line("vm.x.caller = me;");
+        }
+        let given = self.dispatch_in_place(f, args, id, site, wanted);
+        self.in_tail = false;
+        given
+    }
+
+    fn dispatch_in_place(
+        &mut self,
+        f: &Val,
+        args: Values,
+        id: usize,
+        site: &str,
+        wanted: Wanted,
+    ) -> Values {
+        let results = self.flow.many.get(&id).cloned().unwrap_or_default();
+        if let [function] = f.ty.functions() {
+            let maybe = f.ty.has(TABLE | ty::USER);
+            if *function < BUILTIN
+                && !maybe
+                && self.flow.infos[(*function - FUNCTION) as usize].reached
+            {
+                if !f.ty.only(FUNC) {
+                    self.text.vm = true;
+                    self.text.throws = true;
+                    let f = self.value(f);
+                    self.line(&format!(
+                        "if !{f}.is_func() {{ return Err(vm.not_callable({f}, {site})); }}"
+                    ));
+                }
+                let g = (*function - FUNCTION) as usize;
+                let itself = g == self.cur
+                    && !self.flow.hir.funcs[g].vararg
+                    && (!self.needs_self(g) || f.code == "me");
+                if let (true, true, Values::List(vals)) = (wanted.tail, itself, &args) {
+                    self.enter(f, site);
+                    return self.repeat(vals);
+                }
+                return self.call_function(g, f, args, site, &results);
+            }
+            let named = function
+                .checked_sub(BUILTIN)
+                .and_then(|f| lib::describe(Value::func(f)));
+            if named.is_some() && !maybe && !f.ty.only(FUNC) {
+                // It is that function, or nothing that can be called.
+                self.text.vm = true;
+                self.text.throws = true;
+                let code = self.value(f);
+                self.line(&format!(
+                    "if !{code}.is_func() {{ return Err(vm.not_callable({code}, {site})); }}"
+                ));
+                let sure = Val {
+                    ty: f.ty.keep(FUNC),
+                    ..f.clone()
+                };
+                return self.dispatch_in_place(&sure, args, id, site, wanted);
+            }
+            if named.is_some() && f.ty.only(FUNC) {
+                self.stop_at(f, site);
+                if let (Some((library, name)), Values::List(vals)) = (named, &args) {
+                    let done = match name {
+                        "pcall" | "xpcall" => {
+                            self.protected_call(name, vals, id, site, wanted, &results)
+                        }
+                        "resume" => self.resume(vals, wanted, site, &results),
+                        "sort" if !wanted.open => self.sort_call(vals, id, site),
+                        "unpack" if !wanted.open => {
+                            self.unpack_call(vals, wanted.most, site, &results)
+                        }
+                        "find" | "match" | "gsub" if library == "string" => self.string_call(
+                            name,
+                            vals,
+                            (wanted.open, wanted.most),
+                            id,
+                            site,
+                            &results,
+                        ),
+                        _ => self.library_call(library, name, vals, wanted.open, site, &results),
+                    };
+                    if let Some(done) = done {
+                        return done;
+                    }
+                }
+            }
+        }
+        if let Some(done) = self.call_one_of(f, &args, id, site, wanted, &results) {
+            return done;
+        }
+        self.call_dynamic(f, args, id, site, wanted, &results)
+    }
+
+    /// `coroutine.yield` where the function can be suspended: what the next resume brings takes the values' place.
+    fn pause(&mut self, args: Values, results: &Many) -> Values {
+        let known = if let Values::List(vals) = &args {
+            Some(vals.len().to_string())
+        } else {
+            None
+        };
+        let (base, n) = self.on_top(args);
+        let (at, count) = (self.temp(), self.temp());
+        self.line(&format!(
+            "let {at} = {base};\nvm.part({at}, {});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = vm.passed();",
+            known.unwrap_or(n)
+        ));
+        self.given(&at, &count, results)
+    }
+
+    /// `coroutine.resume` of a value that can only be a coroutine.
+    fn resume(
+        &mut self,
+        args: &[Val],
+        wanted: Wanted,
+        site: &str,
+        results: &Many,
+    ) -> Option<Values> {
+        let (co, given) = args.split_first()?;
+        let kept = wanted.most.max(1);
+        if !co.ty.only(ty::THREAD) || wanted.open || kept > 4 {
+            return None;
+        }
+        let co = self.value(co);
+        let given = Values::List(given.to_vec());
+        let (base, n) = self.on_stack(given);
+        let (a, ran) = (self.temp(), self.temp());
+        self.text.depth = true;
+        self.line(&format!(
+            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.depth = d;"
+        ));
+        let fails = self.fails_at(site);
+        let (resumed, outcome) = match self.twin {
+            // The state stays in the cell both coroutines find it in.
+            true => (
+                format!(
+                    "drop(vm);\nlet r = async_rt::resume(&cx, {co}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n"
+                ),
+                "r".to_owned(),
+            ),
+            false => (String::new(), format!("vm.resume({co}, {a})")),
+        };
+        let nils = "NIL, ".repeat(kept.saturating_sub(2));
+        self.line(&format!(
+            "{resumed}let {ran}: (bool, [Value; {}]) = match {outcome}{fails} {{\nOk(n) => (true, vm.results({a}, n)),\nErr(e) => (false, [{}]),\n}};",
+            kept.saturating_sub(1),
+            if kept > 1 { format!("e, {nils}") } else { String::new() }
+        ));
+        let mut vals = vec![Val {
+            code: format!("{ran}.0"),
+            repr: Repr::Bool,
+            ty: Ty::BOOL,
+        }];
+        for i in 1..kept {
+            vals.push(self.refine(Val {
+                code: format!("{ran}.1[{}]", i - 1),
+                repr: Repr::Value,
+                ty: results.get(i),
+            }));
+        }
+        Some(Values::List(vals))
+    }
+
+    /// `pcall` or `xpcall` of a function the types name: a call whose error stays here.
+    fn protected_call(
+        &mut self,
+        name: &str,
+        args: &[Val],
+        id: usize,
+        site: &str,
+        wanted: Wanted,
+        results: &Many,
+    ) -> Option<Values> {
+        let (f, given) = args.split_first()?;
+        let (handler, given) = if name == "xpcall" {
+            (Some(given.first()?), &given[1..])
+        } else {
+            (None, given)
+        };
+        let single =
+            f.ty.single()
+                .and_then(|f| f.checked_sub(FUNCTION))
+                .filter(|g| *g < FUNCTION);
+        let known = single
+            .map(|g| g as FuncId)
+            .filter(|g| self.flow.infos[*g].reached);
+        let handled = handler.is_none_or(|h| h.ty.only(FUNC));
+        let suspends = self.twin && self.plan.suspends(self.flow, id);
+        let count = results.exact().map_or(wanted.most, |k| k.min(wanted.most));
+        if !handled
+            || wanted.tail
+            || wanted.open
+            || count > 5
+            || f.ty.functions().iter().any(|f| *f >= BUILTIN)
+        {
+            return None;
+        }
+        self.text.vm = true;
+        self.text.depth = true;
+        self.text.throws = true;
+        let (top, failed, calls) = (self.temp(), self.temp(), self.temp());
+        self.line(&format!("let {top} = vm.top;\nlet mut {failed} = NIL;"));
+        if self.traced() {
+            self.line(&format!("let {calls} = vm.trace_depth();"));
+        }
+        let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
+        let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
+        let (vals, printed) = self.aside(|p| {
+            let args = Values::List(given.to_vec());
+            p.protecting = Some(site.to_owned());
+            let given = match known {
+                Some(g) => p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM)),
+                None => p.call_protected(f, args, suspends, count <= 2),
+            };
+            p.protecting = None;
+            p.first_of(given, count.saturating_sub(1))
+        });
+        let ok = self.constant(Value::bool(true), &Ty::bool(true));
+        let codes: Vec<String> = std::iter::once(&ok)
+            .chain(&vals)
+            .zip(&reprs)
+            .map(|(val, repr)| self.fit(val, *repr))
+            .collect();
+        // The call itself is printed as `match CALL { Ok(r) => r, Err(e) => { .. break .. } }`.
+        let made = self.temp();
+        let error = match handler {
+            Some(handler) => format!(
+                "vm.depth = d;\nlet e = vm.handled({}, e)?;",
+                self.value(handler)
+            ),
+            None => "let e = vm.caught(e)?;".to_owned(),
+        };
+        let error = known.map_or(error.clone(), |g| format!("{MARK}z{g}{END}{error}"));
+        let error = if self.traced() {
+            format!("{error} vm.trace_cut({calls});")
+        } else {
+            error
+        };
+        let mut failure = vec![self.fit(
+            &self.constant(Value::bool(false), &Ty::bool(false)),
+            reprs.first().copied().unwrap_or(Repr::Value),
+        )];
+        let raised = Val {
+            code: "e".to_owned(),
+            repr: Repr::Value,
+            ty: results.get(1),
+        };
+        failure.push(self.fit(&raised, reprs.get(1).copied().unwrap_or(Repr::Value)));
+        failure.extend(
+            reprs
+                .iter()
+                .skip(2)
+                .map(|repr| super::zero(*repr).to_owned()),
+        );
+        failure.truncate(count);
+        let list = |codes: &[String]| {
+            codes
+                .iter()
+                .map(|code| format!("{code}, "))
+                .collect::<String>()
+        };
+        let printed = printed.replace(
+            PROTECTED,
+            &format!(
+                "Err(e) => {{ vm.top = {top}; {error} break '{made} ({}); }}",
+                list(&failure)
+            ),
+        );
+        self.line(&format!(
+            "let {made} = '{made}: {{\n{printed}({})\n}};",
+            list(&codes)
+        ));
+        let vals = types
+            .into_iter()
+            .zip(reprs)
+            .enumerate()
+            .map(|(i, (ty, repr))| Val {
+                code: format!("{made}.{i}"),
+                repr,
+                ty,
+            });
+        Some(Values::List(vals.collect()))
+    }
+
+    /// The call of any value under protection; `single` when only its first result matters.
+    fn call_protected(&mut self, f: &Val, args: Values, suspends: bool, single: bool) -> Values {
+        if let (Values::List(vals), true) = (&args, single && !suspends)
+            && vals.len() <= 3
+        {
+            let codes: String = vals
+                .iter()
+                .map(|val| format!("{}, ", self.value(val)))
+                .collect();
+            let (code, result) = (self.value(f), self.temp());
+            self.stop_at_guard();
+            self.line(&format!("vm.depth = d;\nlet {result} = match vm.nested_quick({code}, &[{codes}]) {{ Ok(r) => r, {PROTECTED} }};"));
+            return Values::List(vec![Val {
+                code: result,
+                repr: Repr::Value,
+                ty: Ty::BOTTOM,
+            }]);
+        }
+        let (base, n) = self.on_top(args);
+        let (a, count) = (self.temp(), self.temp());
+        let code = self.value(f);
+        self.stop_at_guard();
+        self.line(&format!(
+            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.depth = d;"
+        ));
+        let outcome = match suspends {
+            true => {
+                self.line(&format!("drop(vm);\nlet r = async_rt::nested(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();"));
+                "r".to_owned()
+            }
+            false => format!("vm.nested({code}, {a})"),
+        };
+        self.line(&format!(
+            "let {count} = match {outcome} {{ Ok(r) => r, {PROTECTED} }};"
+        ));
+        Values::Stack {
+            base: format!("{a}.base"),
+            n: count,
+        }
+    }
+
+    /// Calls one of a few known functions: which one, their numbers tell.
+    fn call_one_of(
+        &mut self,
+        f: &Val,
+        args: &Values,
+        id: usize,
+        site: &str,
+        wanted: Wanted,
+        results: &Many,
+    ) -> Option<Values> {
+        let functions: Vec<FuncId> =
+            f.ty.functions()
+                .iter()
+                .map_while(|f| f.checked_sub(FUNCTION).filter(|f| *f < FUNCTION))
+                .map(|f| f as FuncId)
+                .collect();
+        let Values::List(vals) = args else {
+            return None;
+        };
+        let count = results
+            .exact()
+            .filter(|k| *k <= 4)
+            .map(|k| k.min(wanted.most))?;
+        let all =
+            functions.len() == f.ty.functions().len() && (2..=CHOICES).contains(&functions.len());
+        if !all || f.ty.has(TABLE | ty::USER) || (self.twin && self.plan.suspends(self.flow, id)) {
+            return None;
+        }
+        self.text.vm = true;
+        let code = self.value(f);
+        if !f.ty.only(FUNC) {
+            self.text.throws = true;
+            self.line(&format!(
+                "if !{code}.is_func() {{ return Err(vm.not_callable({code}, {site})); }}"
+            ));
+        }
+        let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
+        let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
+        let name = self.temp();
+        let slots = self.slots;
+        self.line(&format!(
+            "let {name} = match vm.funcs[{code}.at()].proto {{"
+        ));
+        for g in functions {
+            self.line(&format!("{g} => {{"));
+            let given = self.call_function(g, f, Values::List(vals.clone()), site, results);
+            let vals = self.first_of(given, count);
+            let codes: Vec<String> = vals
+                .iter()
+                .zip(&reprs)
+                .map(|(val, repr)| self.fit(val, *repr))
+                .collect();
+            self.line(&format!(
+                "({})\n}}",
+                codes
+                    .iter()
+                    .map(|code| format!("{code}, "))
+                    .collect::<String>()
+            ));
+            self.slots = slots;
+        }
+        self.line("_ => unreachable!(\"a function the types do not name\"),\n};");
+        let vals = types
+            .into_iter()
+            .zip(reprs)
+            .enumerate()
+            .map(|(i, (ty, repr))| Val {
+                code: format!("{name}.{i}"),
+                repr,
+                ty,
+            });
+        Some(Values::List(vals.collect()))
+    }
+
+    /// A function's call of itself in tail position: its body again, with other arguments.
+    fn repeat(&mut self, args: &[Val]) -> Values {
+        self.text.repeats = true;
+        let params = self.flow.hir.funcs[self.cur].params.clone();
+        let nil = self.nil();
+        let codes: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| self.fit(args.get(i).unwrap_or(&nil), self.plan.vars[*p].repr))
+            .collect();
+        let places: Vec<String> = params.iter().map(|p| format!("p{p}")).collect();
+        if !codes.is_empty() {
+            self.line(&format!(
+                "({},) = ({},);",
+                places.join(", "),
+                codes.join(", ")
+            ));
+        }
+        self.line("continue 'tail;");
+        let results = self.plan.funcs[self.cur].ret.clone();
+        match results {
+            Some(Ret::Fixed(_)) => Values::List(Vec::new()),
+            _ => Values::Stack {
+                base: "0".to_owned(),
+                n: "0".to_owned(),
+            },
+        }
+    }
+
+    /// Calls through the function's value: arguments and results on the stack.
+    fn call_dynamic(
+        &mut self,
+        f: &Val,
+        args: Values,
+        id: usize,
+        site: &str,
+        wanted: Wanted,
+        results: &Many,
+    ) -> Values {
+        self.text.vm = true;
+        self.text.depth = true;
+        let functions =
+            f.ty.functions()
+                .iter()
+                .filter_map(|f| f.checked_sub(FUNCTION).filter(|f| *f < FUNCTION));
+        self.by_value.extend(functions.map(|f| f as FuncId));
+        let suspends = self.twin && self.plan.suspends(self.flow, id);
+        if let (Values::List(vals), true) = (
+            &args,
+            wanted.most <= 1 && !suspends && f.ty.functions().iter().any(|f| *f < BUILTIN),
+        ) && vals.len() <= 3
+        {
+            let n = vals.len();
+            let mut codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
+            codes.resize(3, "NIL".to_owned());
+            let code = self.value(f);
+            self.enter(f, site);
+            self.pass_depth();
+            let fails = self.fails_at(site);
+            let ty = results.get(0);
+            let call = format!("vm.quick({code}, {}, {n}){fails}", codes.join(", "));
+            let given = self.bind_value(&call, ty);
+            self.leave();
+            return Values::List(vec![given]);
+        }
+        let library =
+            f.ty.single()
+                .and_then(|f| f.checked_sub(BUILTIN))
+                .and_then(|f| lib::describe(Value::func(f)));
+        if suspends && library == Some(("coroutine", "yield")) {
+            return self.pause(args, results);
+        }
+        let (base, n) = self.on_top(args);
+        let a = self.temp();
+        self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
+        let named = f.ty.single().filter(|f| *f >= BUILTIN);
+        if named.is_none() {
+            self.enter(f, site);
+        }
+        self.pass_depth();
+        let code = self.value(f);
+        let count = self.temp();
+        let fails = self.fails_at(site);
+        if suspends {
+            let call = match library {
+                Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
+                _ => format!("call(&cx, {code}, {a})"),
+            };
+            self.line(&format!("drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = r{fails};"));
+        } else if self.twin && library == Some(("", "wrap")) {
+            self.line(&format!("drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = r{fails};\nvm.top = {a}.base;"));
+        } else if let (Some(function), true) = (
+            f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
+            f.ty.only(FUNC),
+        ) {
+            self.line(&format!("vm.top = {a}.base + {a}.n;\nlet {count} = (const {{ lib::entry({function}) }})(&mut *vm, {code}, {a}){fails};\nvm.top = {a}.base;"));
+        } else {
+            self.line(&format!("let {count} = vm.call({code}, {a}){fails};"));
+        }
+        if named.is_none() {
+            self.leave();
+        }
+        self.given(&format!("{a}.base"), &count, results)
+    }
+
+    // --- the record of calls --------------------------------------------------------------------------------
+
+    /// Whether the program keeps the calls it is in.
+    pub(super) fn traced(&self) -> bool {
+        self.flow.traced || self.options.trace
+    }
+
+    fn enter(&mut self, f: &Val, site: &str) {
+        if !self.traced() {
+            return;
+        }
+        self.text.vm = true;
+        let f = self.value(f);
+        self.line(&match &self.protecting {
+            Some(site) => format!("vm.trace_unnamed({f}, {site});"),
+            None if self.in_tail => format!("vm.trace_tail({f});"),
+            None => format!("vm.trace_call({f}, {site});"),
+        });
+    }
+
+    fn leave(&mut self) {
+        if self.traced() && !self.in_tail {
+            self.line("vm.trace_return();");
+        }
+    }
+
+    /// Before a call of the library, which may call back or ask where it was called.
+    fn stop_at(&mut self, f: &Val, site: &str) {
+        if self.traced() && self.in_tail {
+            self.enter(f, site);
+        } else if self.traced() {
+            self.text.vm = true;
+            self.line(&format!("vm.trace_here({site});"));
+        }
+    }
+
+    /// The same for the function a protected call hands to the runtime.
+    fn stop_at_guard(&mut self) {
+        if let (true, Some(site)) = (self.traced(), self.protecting.clone()) {
+            self.line(&format!("vm.trace_here({site});"));
+        }
+    }
+
+    /// Tells a function called through its value how deep it is: its entry adds a call, too much for a tail call.
+    fn pass_depth(&mut self) {
+        self.line(&if self.in_tail {
+            format!("vm.depth = d - CALL + {MARK}d{END};")
+        } else {
+            "vm.depth = d;".to_owned()
+        });
+    }
+
+    /// Results on the stack, taken off it when their number is known and small.
+    fn given(&mut self, base: &str, n: &str, results: &Many) -> Values {
+        let Some(k) = results.exact().filter(|k| *k <= 4) else {
+            return Values::Stack {
+                base: base.to_owned(),
+                n: n.to_owned(),
+            };
+        };
+        let vals = self.first_of(
+            Values::Stack {
+                base: base.to_owned(),
+                n: n.to_owned(),
+            },
+            k,
+        );
+        let typed = vals.into_iter().enumerate().map(|(i, val)| {
+            self.refine(Val {
+                ty: results.get(i),
+                ..val
+            })
+        });
+        Values::List(typed.collect())
+    }
+
+    /// Calls a function value that is always the same compiled function.
+    pub(super) fn call_known(&mut self, f: &Val, args: Vec<Val>, site: &str) -> Values {
+        let Some(function) =
+            f.ty.functions()
+                .first()
+                .and_then(|f| f.checked_sub(FUNCTION))
+        else {
+            unreachable!("a compiled function");
+        };
+        self.call_function(
+            function as FuncId,
+            f,
+            Values::List(args),
+            site,
+            &Many::any(Ty::BOTTOM),
+        )
+    }
+
+    /// Calls a known function with typed arguments.
+    fn call_function(
+        &mut self,
+        f: FuncId,
+        callee: &Val,
+        args: Values,
+        site: &str,
+        results: &Many,
+    ) -> Values {
+        let func = &self.flow.hir.funcs[f];
+        let count = func.params.len();
+        let reprs: Vec<Repr> = func
+            .params
+            .iter()
+            .map(|p| self.plan.vars[*p].repr)
+            .collect();
+        let mut codes = Vec::new();
+        if self.needs_self(f) {
+            codes.push(self.value(callee));
+        }
+        // Arguments beyond the parameters stay on the stack, below what the function itself puts there.
+        let mut extra = None;
+        match args {
+            Values::List(vals) => {
+                for (i, repr) in reprs.iter().enumerate() {
+                    let nil = self.nil();
+                    codes.push(self.fit(vals.get(i).unwrap_or(&nil), *repr));
+                }
+                if func.vararg {
+                    let rest = vals.into_iter().skip(count).collect();
+                    let (base, n) = self.on_stack(Values::List(rest));
+                    extra = Some((base, n));
+                }
+            }
+            Values::Stack { base, n } | Values::Varargs { base, n } => {
+                self.text.vm = true;
+                let a = self.temp();
+                self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
+                for (i, repr) in reprs.iter().enumerate() {
+                    let code = self.decode(&format!("vm.arg({a}, {i})"), *repr);
+                    codes.push(self.bind(&code, *repr, Ty::BOTTOM).code);
+                }
+                if func.vararg {
+                    extra = Some((
+                        format!("{a}.base + {a}.n.min({count})"),
+                        format!("{a}.n - {a}.n.min({count})"),
+                    ));
+                }
+            }
+        }
+        let top = extra.map(|(base, n)| {
+            self.text.vm = true;
+            let (va, top) = (self.temp(), self.temp());
+            self.line(&format!("let {va} = Args {{ base: {base}, n: {n} }};\nlet {top} = vm.top;\nvm.top = {top}.max({va}.base + {va}.n);\nvm.reserve(0);"));
+            codes.push(va.clone());
+            (va, top)
+        });
+        let ret = self.plan.funcs[f].ret.clone();
+        let base = (ret == Some(Ret::Stack)).then(|| {
+            self.text.vm = true;
+            self.bind("vm.top", Repr::Value, Ty::BOTTOM).code
+        });
+        // `bind` printed the wrong type for a stack position: it is a count.
+        if let Some(base) = &base {
+            let wrong = format!("let {base}: Value = vm.top;");
+            let at = self.text.body.rfind(&wrong).expect("printed just now");
+            self.text
+                .body
+                .replace_range(at..at + wrong.len(), &format!("let {base} = vm.top;"));
+        }
+        let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
+        let name = self.temp();
+        self.enter(callee, site);
+        if self.plan.funcs[f].recursive && self.text.recursion.is_none() && !site.is_empty() {
+            self.text.recursion = Some(site.to_owned());
+        }
+        if self.twin && self.plan.funcs[f].twin {
+            self.await_function(f, &codes, site, &name);
+        } else {
+            self.text.calls.push(f);
+            let (kind, site) = if self.in_tail { ('t', "") } else { ('c', site) };
+            match self.protecting.is_some() {
+                true => self.line(&format!("let {name} = match {MARK}r{f}{END}{MARK}{kind}{f}{END}{args}){MARK}e{f}{END} {{ Ok(r) => r, {PROTECTED} }};")),
+                false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}q{f},{site}{END};")),
+            }
+        }
+        self.leave();
+        if let Some((_, top)) = top {
+            self.line(&format!("vm.top = {top};"));
+        }
+        match (ret, base) {
+            (_, Some(base)) => self.given(&base, &name, results),
+            (Some(Ret::Fixed(reprs)), _) => {
+                let one = reprs.len() == 1;
+                let vals = reprs.iter().enumerate().map(|(i, repr)| Val {
+                    code: if one {
+                        name.clone()
+                    } else {
+                        format!("{name}.{i}")
+                    },
+                    repr: *repr,
+                    ty: if i < results.vals.len() {
+                        results.get(i)
+                    } else {
+                        self.flow.locs[self.flow.infos[f].results[i]].ty.clone()
+                    },
+                });
+                Values::List(vals.collect())
+            }
+            _ => Values::List(Vec::new()),
+        }
+    }
+
+    fn await_function(&mut self, f: FuncId, codes: &[String], site: &str, name: &str) {
+        // The arguments are read before the state is given up.
+        let names: Vec<String> = codes
+            .iter()
+            .map(|code| {
+                let arg = self.temp();
+                self.line(&format!("let {arg} = {code};"));
+                format!("{arg}, ")
+            })
+            .collect();
+        self.text.depth = true;
+        self.text.throws = true;
+        let call = format!("{MARK}a{f}{END}{})", names.concat());
+        let call = if self.plan.funcs[f].recursive {
+            format!("Box::pin({call})")
+        } else {
+            call
+        };
+        let site = if self.in_tail { "" } else { site };
+        self.line(&format!(
+            "drop(vm);\nlet r = {call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();"
+        ));
+        match self.protecting.is_some() {
+            true => self.line(&format!(
+                "let {name} = match {MARK}R{f}{END}r{MARK}E{f}{END} {{ Ok(r) => r, {PROTECTED} }};"
+            )),
+            false => self.line(&format!("let {name} = r{MARK}w{f},{site}{END};")),
+        }
+    }
+
+    // --- loading --------------------------------------------------------------------------------------------
+
+    /// Calls whose work was done by the compiler.
+    fn loader(
+        &mut self,
+        (library, name): (&str, &str),
+        e: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+        site: &str,
+        wanted: Wanted,
+    ) -> Option<Values> {
+        const SPECIAL: [(&str, &str); 9] = [
+            ("_G", "require"),
+            ("_G", "load"),
+            ("_G", "loadstring"),
+            ("_G", "dofile"),
+            ("_G", "loadfile"),
+            ("_G", "module"),
+            ("_G", "setfenv"),
+            ("_G", "getfenv"),
+            ("debug", "getinfo"),
+        ];
+        if !SPECIAL.contains(&(library, name)) {
+            return None;
+        }
+        if !self.ty(callee).only(FUNC) {
+            let called = self.expr(callee);
+            let called = self.value(&called);
+            (self.text.vm, self.text.throws) = (true, true);
+            self.line(&format!(
+                "if !{called}.is_func() {{ return Err(vm.not_callable({called}, {site})); }}"
+            ));
+        }
+        let first = args.first().map(|a| self.ty(a).clone()).unwrap_or(Ty::NIL);
+        match name {
+            "require" => self.require(e, &first),
+            "load" | "loadstring" if first.has(STR | NUM) => {
+                Some(self.load(e, args, &first, site, wanted))
+            }
+            "dofile" | "loadfile" => {
+                let files = self.flow.files.get(&e.id)?.clone();
+                let &[(_, f)] = &files[..] else {
+                    let ids: Vec<_> = files
+                        .iter()
+                        .map(|(name, f)| (name.clone(), Some(Ok(*f))))
+                        .collect();
+                    let choice = self.one_of(&ids, args, site, wanted, Some(name == "loadfile"));
+                    if name == "loadfile" {
+                        return Some(self.function_or_message(choice, wanted));
+                    }
+                    let [f, message] = choice;
+                    self.text.throws = true;
+                    self.line(&format!("if {} == NIL {{\nlet message = vm.text({});\nreturn Err(vm.fail({site}, message));\n}}", f.code, message.code));
+                    let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+                    return Some(self.call_dynamic(
+                        &f,
+                        Values::List(Vec::new()),
+                        e.id,
+                        site,
+                        Wanted::default(),
+                        &results,
+                    ));
+                };
+                let ty = Ty::obj(FUNCTION + f as u32);
+                let function = match self.plan.constant(&ty) {
+                    Some(value) => self.constant(value, &ty),
+                    None => self.closure_of(f),
+                };
+                if name == "loadfile" {
+                    return Some(Values::List(vec![function]));
+                }
+                let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+                Some(self.call_function(f, &function, Values::List(Vec::new()), site, &results))
+            }
+            // The calling function itself, which no record of calls is needed for.
+            "getinfo" if !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0) => {
+                args.iter().for_each(|a| self.effect(a));
+                self.text.vm = true;
+                let ty = self.ty(e).clone();
+                Some(Values::List(vec![self.bind(
+                    &format!("vm.function_info(me, {})", e.line),
+                    Repr::Value,
+                    ty,
+                )]))
+            }
+            "module" => {
+                let vals = self.exprs(args);
+                self.text.vm = true;
+                let (made, fails) = (self.temp(), self.fails_at(site));
+                let name = vals
+                    .first()
+                    .map_or("NIL".to_owned(), |name| self.value(name));
+                self.line(&format!("let {made} = vm.module({name}, {site}){fails};\nvm.funcs[me.at()].env = {made}.at() as u32;"));
+                for option in vals.iter().skip(1) {
+                    let site = self.site(e.line, &[]);
+                    let table = Val {
+                        code: made.clone(),
+                        repr: Repr::Value,
+                        ty: Ty::BOTTOM,
+                    };
+                    self.call_dynamic(
+                        option,
+                        Values::List(vec![table]),
+                        e.id,
+                        &site,
+                        Wanted::default(),
+                        &Many::none(),
+                    );
+                }
+                Some(Values::List(Vec::new()))
+            }
+            "setfenv" if !first.has(FUNC) => {
+                let vals = self.exprs(args);
+                self.text.vm = true;
+                let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
+                let fails = self.fails_at(site);
+                let whose = whose(&first);
+                self.line(&format!("vm.set_globals({whose}, {env}){fails};"));
+                Some(Values::List(vec![Val {
+                    code: whose.to_owned(),
+                    repr: Repr::Value,
+                    ty: self.ty(e).clone(),
+                }]))
+            }
+            "getfenv" if !first.has(FUNC) => {
+                let ty = self.ty(e).clone();
+                let val = match self.plan.constant(&ty) {
+                    Some(value) => self.constant(value, &ty),
+                    None => {
+                        self.text.vm = true;
+                        self.bind(
+                            &format!("Value::table(vm.funcs[{}.at()].env)", whose(&first)),
+                            Repr::Value,
+                            ty,
+                        )
+                    }
+                };
+                Some(Values::List(vec![val]))
+            }
+            _ => None,
+        }
+    }
+
+    /// A module's own code runs where it is first required.
+    fn require(&mut self, e: &Expr, names: &Ty) -> Option<Values> {
+        let name = names.one_string()?.clone();
+        let f = *self.flow.modules.get(&name)?;
+        let key = self.key(&name);
+        let ty = self.ty(e).clone();
+        self.text.vm = true;
+        let site = self.site_of(e.line, &[]);
+        let loaded = self
+            .bind(
+                &format!("vm.get(lib::LOADED, {key})"),
+                Repr::Value,
+                Ty::BOTTOM,
+            )
+            .code;
+        let callee = self.constant(
+            Value::func(self.plan.funcs[f].index? as u32),
+            &Ty::obj(FUNCTION + f as u32),
+        );
+        let (given, printed) = self.aside(|p| {
+            let arg = p.string(&name);
+            let given = p.call_function(f, &callee, Values::List(vec![arg]), &site, &Many::none());
+            let first = p.first_of(given, 1).swap_remove(0);
+            p.value(&first)
+        });
+        let fails = self.fails();
+        let code = format!(
+            "if {loaded}.truthy() {{ {loaded} }} else {{\n{printed}vm.loaded({key}, {given}){fails}\n}}"
+        );
+        // The value itself is often known: a table the module made once.
+        let val = self.bind(&code, Repr::Value, ty.clone());
+        Some(Values::List(vec![match self.plan.constant(&ty) {
+            Some(value) => self.constant(value, &ty),
+            None => val,
+        }]))
+    }
+
+    /// `load` of constant text: the function it is, or nil and the message.
+    fn load(&mut self, e: &Expr, args: &[Expr], source: &Ty, site: &str, wanted: Wanted) -> Values {
+        let texts = source_texts(source).unwrap_or_default();
+        let name = args.get(1).and_then(|a| self.ty(a).one_string().cloned());
+        let known = |text: &Name| {
+            let chunk = name.clone().unwrap_or_else(|| text.clone());
+            self.flow.sources.get(&(chunk, text.clone())).cloned()
+        };
+        let known: Vec<_> = texts.iter().map(known).collect();
+        if let ([Some(known)], true) = (&known[..], source.only(STR) || source.only(NUM)) {
+            args.iter().for_each(|a| self.effect(a));
+            return Values::List(match known {
+                Ok(f) => vec![self.closure_of(*f)],
+                Err(message) => vec![self.nil(), self.string(message.as_bytes())],
+            });
+        }
+        let known: Vec<_> = texts.into_iter().zip(known).collect();
+        let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+        let [f, message] = self.one_of(&known, args, site, wanted, None);
+        self.function_or_message(
+            [
+                Val {
+                    ty: results.get(0),
+                    ..f
+                },
+                Val {
+                    ty: results.get(1),
+                    ..message
+                },
+            ],
+            wanted,
+        )
+    }
+
+    /// A function alone, or nil and what is wrong: as many values as that is, where their number shows.
+    fn function_or_message(&mut self, [f, message]: [Val; 2], wanted: Wanted) -> Values {
+        if !wanted.open && !wanted.tail {
+            return Values::List(vec![f, message]);
+        }
+        let a = self.temp();
+        self.line(&format!(
+            "let {a} = vm.args(&[{}, {}]);",
+            f.code, message.code
+        ));
+        Values::Stack {
+            base: format!("{a}.base"),
+            n: format!("(1 + usize::from({} == NIL))", f.code),
+        }
+    }
+
+    /// One of several sources or files: the first argument picks its function, or nil and what is wrong with it.
+    /// `files`: the text is the name of a file, which may be none of these, and whether it is only opened.
+    fn one_of(
+        &mut self,
+        known: &[(Name, Option<Result<FuncId, String>>)],
+        args: &[Expr],
+        site: &str,
+        wanted: Wanted,
+        files: Option<bool>,
+    ) -> [Val; 2] {
+        let vals = self.exprs(args);
+        let given = self.value(&vals[0]);
+        let given = self.bind(&given, Repr::Value, vals[0].ty.clone()).code;
+        self.text.vm = true;
+        if !vals[0].ty.only(STR) {
+            self.in_tail = wanted.tail;
+            let fails = self.fails_at(site);
+            self.in_tail = false;
+            self.line(&format!(
+                "if !{given}.is_str() {{ Err::<(), _>(vm.not_source({given})){fails}; }}"
+            ));
+        }
+        let choice = self.temp();
+        self.line(&format!("let mut {choice} = [NIL; 2];"));
+        for (text, known) in known {
+            let key = self.key(text);
+            let same = match text.len() > crate::rt::INTERNED {
+                true => format!("vm.str_eq({given}, {key})"),
+                false => format!("{given} == {key}"),
+            };
+            self.line(&format!("if {same} {{"));
+            let made = match known {
+                Some(Ok(f)) => format!("[{}, NIL]", self.closure_of(*f).code),
+                Some(Err(message)) => format!("[NIL, {}]", self.key(message.as_bytes())),
+                None => "[NIL; 2]".to_owned(),
+            };
+            self.line(&format!("{choice} = {made};\n}}"));
+        }
+        if let Some(opening) = files {
+            self.line(&format!(
+                "if {choice} == [NIL; 2] {{ {choice}[1] = vm.no_file({given}, {opening}); }}"
+            ));
+        }
+        let functions = known
+            .iter()
+            .filter_map(|(_, known)| known.as_ref()?.as_ref().ok());
+        let function = functions.fold(Ty::NIL, |ty, f| ty.or(&Ty::obj(FUNCTION + *f as u32)));
+        [(0, function), (1, Ty::STR.or(&Ty::NIL))].map(|(i, ty)| Val {
+            code: format!("{choice}[{i}]"),
+            repr: Repr::Value,
+            ty,
+        })
+    }
+
+    /// The function object of a chunk.
+    fn closure_of(&mut self, f: FuncId) -> Val {
+        let ty = Ty::obj(FUNCTION + f as u32);
+        if let Some(value) = self.plan.constant(&ty) {
+            return self.constant(value, &ty);
+        }
+        self.text.vm = true;
+        self.bind(
+            &format!("vm.new_func(Func::new({MARK}f{f}{END}, {f}))"),
+            Repr::Value,
+            ty,
+        )
+    }
+}
+
+/// The variable of the function a level of `getfenv` and `setfenv` names.
+fn whose(level: &Ty) -> &'static str {
+    if level.num.constant() == Some(2.0) && !level.has(NIL) {
+        "caller"
+    } else {
+        "me"
+    }
+}

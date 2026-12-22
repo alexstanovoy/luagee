@@ -1,0 +1,57 @@
+# What the ahead-of-time compiler refuses in the interpreter's conformance corpus (`crates/luagee/tests/conformance`)
+# and in the borrowed suites (`crates/luagee/tests/suites`), besides what that folder's own `skips.txt` lists:
+# `skip TARGET -- CLASS: why`, in that file's grammar. The rest of each file runs without these lines, and the compiler
+# must still refuse each target: one that starts to compile fails the tests. `omit` lines are not refused themselves, but
+# need what a refused line would have made.
+#
+# `text` is source text a run computes; `level` an environment named by the level of a call that is not known; `module`
+# a module made through a protected call; `environment` one whose fields are whatever a function finds.
+
+skip conformance/base_library.lua:41-53 -- text: load with functions that read the source
+skip conformance/base_load_reader.lua -- text: load with functions that read the source
+skip conformance/compiler_edge_cases.lua:34-47 -- text: functions of 200 parameters and more
+skip conformance/compiler_edge_cases.lua:56-114 -- text: long lists of names and values
+skip conformance/env_setfenv.lua:53-54 -- level: setfenv and getfenv of a level, called by pcall
+skip conformance/debug_getinfo_source.lua:7-7 -- text: load with a function that reads the source
+skip conformance/debug_getinfo_source.lua:12-14 -- text: load with a function that reads the source
+skip conformance/error_variable_names_preserve_bytes_before_nul.lua -- text: a chunk for every byte a name can hold
+skip conformance/errors_chunk_names.lua -- text: chunks with names a function is given
+skip conformance/errors_function_limits.lua -- text: functions with as many variables as are allowed, and one more
+skip conformance/errors_wording.lua:96-96 -- level: getfenv("x")
+skip conformance/lexer_unicode_scalar_escapes.lua -- text: a chunk for each code point
+skip conformance/number_exponent_bounds.lua -- text: a chunk for each numeral
+skip conformance/prog_serializer.lua:37-39 -- text: a table written out as source
+omit conformance/prog_serializer.lua:47-47 -- text: compares what was read back
+skip conformance/scope_visibility.lua:38-49 -- text: functions of many variables
+skip conformance/scope_visibility.lua:51-52 -- text: nested parentheses
+
+skip lua-5.1-tests/attrib.lua:172-173 -- module: module called by pcall
+skip lua-5.1-tests/calls.lua:67-77 -- text: a factorial that compiles each of its steps
+skip lua-5.1-tests/calls.lua:226-267 -- text: load with functions that read the source
+skip lua-5.1-tests/closure.lua:164-177 -- level: setfenv(0), the environment of a coroutine and of the chunks it loads
+skip lua-5.1-tests/constructs.lua:146-176 -- text: a chunk whose line ends string.gsub makes
+skip lua-5.1-tests/constructs.lua:234-235 -- text: every combination of the logical operators
+skip lua-5.1-tests/errors.lua -- text: the file runs the programs it is made of through loadstring(s)
+skip lua-5.1-tests/events.lua:299-299 -- environment: a function that finds every global
+skip lua-5.1-tests/gc.lua:36-44 -- text: functions made to be collected
+skip lua-5.1-tests/gc.lua:61-69 -- text: every part of a program
+skip lua-5.1-tests/literals.lua:26-29 -- text: a name of 15000 letters
+skip lua-5.1-tests/literals.lua:115-119 -- text: a chunk with each kind of line end
+skip lua-5.1-tests/literals.lua:143-157 -- text: every string of four brackets and line ends
+skip lua-5.1-tests/locals.lua:55-70 -- level: getfenv(x) of any level
+skip lua-5.1-tests/locals.lua:81-83 -- level: setfenv(0), the environment of chunks loaded later
+skip lua-5.1-tests/locals.lua:88-104 -- text: sums of constants of every size
+skip lua-5.1-tests/pm.lua:152-158 -- text: chunks string.gsub finds
+skip lua-5.1-tests/sort.lua:60-64 -- text: assignments made while sorting
+skip luau-conformance/calls.luau:71-80 -- text: a factorial that compiles each of its steps
+skip luau-conformance/closure.luau:169-182 -- level: setfenv(0), the environment of a coroutine and of the chunks it loads
+skip luau-conformance/constructs.luau:148-178 -- text: a chunk whose line ends string.gsub makes
+skip luau-conformance/constructs.luau:234-235 -- text: every combination of the logical operators
+skip luau-conformance/gc.luau:38-46 -- text: functions made to be collected
+skip luau-conformance/literals.luau:29-32 -- text: a name of 15000 letters
+skip luau-conformance/literals.luau:146-160 -- text: every string of four brackets and line ends
+skip luau-conformance/locals.luau:57-72 -- level: getfenv(x) of any level
+skip luau-conformance/locals.luau:83-85 -- level: setfenv(0), the environment of chunks loaded later
+skip luau-conformance/locals.luau:90-106 -- text: sums of constants of every size
+skip luau-conformance/pm.luau:156-162 -- text: chunks string.gsub finds
+skip luajit-test-cleanup/lang/andor.lua:41-47 -- text: every combination of the logical operators

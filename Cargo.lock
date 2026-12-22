@@ -7,6 +7,13 @@ name = "luagee"
 version = "1.0.1"
 
 [[package]]
+name = "luagee_aot"
+version = "1.0.1"
+dependencies = [
+ "luagee",
+]
+
+[[package]]
 name = "luagee_capi"
 version = "1.0.1"
 dependencies = [

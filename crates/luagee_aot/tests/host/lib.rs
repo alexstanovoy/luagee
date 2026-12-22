@@ -1,0 +1,870 @@
+//! A host's tests, in a project that `tests/host.rs` makes around them: they drive the program compiled from
+//! `scripts/`, and with the feature `interpreter` the same scripts on the interpreter. Only the import tells which.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+#[cfg(feature = "interpreter")]
+use luagee as engine;
+#[cfg(not(feature = "interpreter"))]
+use luagee_aot::host as engine;
+#[cfg(not(feature = "interpreter"))]
+mod objects;
+#[cfg(not(feature = "interpreter"))]
+mod program;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use engine::{Args, Error, GcStress, HostFunction, Keys, Limit, Limits, Lua, LuaError, TableId, Value, Vm};
+
+/// The name and the text of a script.
+type Script = (&'static str, &'static str);
+
+macro_rules! scripts {
+    ($($constant:ident $name:literal),*) => {
+        $(const $constant: Script = ($name, include_str!(concat!("scripts/", $name, ".lua")));)*
+    };
+}
+
+scripts!(
+    ALONE "alone",
+    ARGUMENTS "arguments",
+    CALLBACKS "callbacks",
+    DEEP "deep",
+    GREETING "greeting",
+    HOOKS "hooks",
+    LISTED "listed",
+    LOADS "loads",
+    MIRROR "mirror",
+    MODULES "modules",
+    OBJECTS "objects",
+    OUTPUT "output",
+    RANDOM "random",
+    SETTINGS "settings",
+    TABLES "tables",
+    USERDATA "userdata",
+    WORK "work"
+);
+#[cfg(feature = "counts")]
+scripts!(ENDLESS "endless");
+
+const HASHES: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
+
+/// What the host keeps of a program: the functions it was given, by name.
+type Subscribed = Arc<Mutex<HashMap<String, Value>>>;
+
+struct World {
+    lua: Lua,
+    subscribed: Subscribed,
+}
+
+#[cfg(feature = "interpreter")]
+fn interpreter(limits: Limits, keys: Keys, _: &str) -> Lua {
+    let mut lua = Lua::new(limits, keys).expect("an interpreter");
+    let modules = concat!(env!("CARGO_MANIFEST_DIR"), "/src/scripts");
+    lua.set_loader(engine::FolderLoader::new(modules.as_ref(), 1 << 20).expect("the modules"));
+    lua
+}
+
+#[cfg(not(feature = "interpreter"))]
+fn interpreter(limits: Limits, keys: Keys, program: &str) -> Lua {
+    let program = match program {
+        "objects" => &objects::PROGRAM,
+        _ => &program::PROGRAM,
+    };
+    Lua::open(program, limits, keys)
+}
+
+impl World {
+    fn open(limits: Limits, hash: [u64; 2]) -> World {
+        World::over("program", limits, hash)
+    }
+
+    fn over(program: &str, limits: Limits, hash: [u64; 2]) -> World {
+        let mut lua = interpreter(limits, Keys { hash, random: 7 }, program);
+        let subscribed = Subscribed::default();
+        for (name, function) in functions(&subscribed) {
+            let function = lua.function(name, function).expect("a function");
+            lua.set_global(name, function).expect("a global");
+        }
+        open_points(&mut lua).expect("the points");
+        open_mirror(&mut lua, &subscribed).expect("the mirror");
+        World { lua, subscribed }
+    }
+
+    fn exec(&mut self, (name, text): Script, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let chunk = self.lua.load(name, text.as_bytes())?;
+        self.lua.call(chunk, args)
+    }
+
+    /// Runs a new instance of a script, with globals of its own: those it does not set are the program's.
+    fn instance(&mut self, (name, text): Script) -> TableId {
+        let chunk = self.lua.load(name, text.as_bytes()).expect("the chunk");
+        let own = own_globals(&mut self.lua.vm()).expect("globals");
+        self.lua.set_env(chunk, own).expect("set");
+        self.lua.call(chunk, &[]).expect("the chunk runs");
+        own
+    }
+
+    /// Calls a function of an instance.
+    fn hook(&mut self, own: TableId, name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let function = self.lua.vm().raw_get_field(own, name.as_bytes()).expect("a hook");
+        self.lua.call(function, args)
+    }
+
+    fn text(&self, value: Value) -> String {
+        String::from_utf8_lossy(self.lua.bytes(value).expect("a string")).into_owned()
+    }
+
+    fn subscribed(&self, name: &str) -> Value {
+        self.subscribed.lock().expect("the functions")[name]
+    }
+}
+
+/// Runs a test on a thread with the stack its limits ask for.
+fn on_its_stack(limits: Limits, test: impl FnOnce() + Send) {
+    #[cfg(feature = "interpreter")]
+    let stack = { let _ = limits; 8 << 20 };
+    #[cfg(not(feature = "interpreter"))]
+    let stack = engine::stack_size(&limits);
+    std::thread::scope(|scope| {
+        let ended = std::thread::Builder::new().stack_size(stack).spawn_scoped(scope, test).expect("a thread").join();
+        if let Err(panic) = ended {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+fn limits() -> Limits {
+    Limits::DEFAULT.with_call_depth(200)
+}
+
+fn with(test: impl FnOnce(&mut World) + Send) {
+    on_its_stack(limits(), || test(&mut World::open(limits(), HASHES[0])));
+}
+
+fn message(result: Result<Vec<Value>, Error>) -> String {
+    match result {
+        Err(Error::Runtime { message, .. }) => message,
+        other => panic!("a runtime error was expected, not {other:?}"),
+    }
+}
+
+fn functions(subscribed: &Subscribed) -> [(&'static str, HostFunction); 7] {
+    let (kept, called) = (subscribed.clone(), subscribed.clone());
+    [
+        ("Double", Arc::new(|vm, args| {
+            let n = vm.check_number(args, 0)?;
+            vm.results(&[Value::Number(n * 2.0)])
+        })),
+        ("Shout", Arc::new(|vm, args| {
+            let text = vm.check_string(args, 0)?;
+            let times = vm.opt_integer(args, 1, 1)?;
+            let loud = vm.bytes(Value::String(text)).unwrap_or_default().to_ascii_uppercase();
+            let loud = vm.new_string(&loud.repeat(usize::try_from(times).unwrap_or(0)))?;
+            vm.results(&[loud])
+        })),
+        ("List", Arc::new(|vm, args| {
+            let table = vm.check_table(args, 0)?;
+            let text = listed(vm, table)?;
+            let text = vm.new_string(text.as_bytes())?;
+            vm.results(&[text])
+        })),
+        ("Refuse", Arc::new(|vm, args| {
+            let text = vm.opt_string(args, 0)?.map(Value::String);
+            let what = text.and_then(|text| vm.bytes(text)).unwrap_or_default();
+            let refused = [b"refused: ", what].concat();
+            Err(vm.error(refused))
+        })),
+        ("Charge", Arc::new(|vm, args| {
+            let fuel = vm.check_integer(args, 0)?;
+            vm.charge_fuel(fuel.unsigned_abs())?;
+            Ok(0)
+        })),
+        ("Subscribe", Arc::new(move |vm, args| {
+            let name = vm.check_string(args, 0)?;
+            let name = String::from_utf8_lossy(vm.bytes(Value::String(name)).unwrap_or_default()).into_owned();
+            let function = vm.arg(args, 1);
+            vm.pin(function)?;
+            kept.lock().expect("the functions").insert(name, function);
+            Ok(0)
+        })),
+        ("Call", Arc::new(move |vm, args| {
+            let name = vm.check_string(args, 0)?;
+            let name = String::from_utf8_lossy(vm.bytes(Value::String(name)).unwrap_or_default()).into_owned();
+            let function = called.lock().expect("the functions")[&name];
+            let given = vm.arg(args, 1);
+            let results = vm.call(function, &[given])?;
+            vm.results(&results)
+        })),
+    ]
+}
+
+/// A value of the host behind the program's objects.
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+/// The keys and values of a table in the order the host sees them; `...` stands for another table.
+fn listed(vm: &mut Vm, table: TableId) -> Result<String, LuaError> {
+    let (mut entries, mut key) = (Vec::new(), Value::Nil);
+    while let Some((next, value)) = vm.raw_next(table, key)? {
+        let [key_text, value_text] = [next, value].map(|value| match value {
+            Value::Number(n) => n.to_string(),
+            Value::Boolean(b) => b.to_string(),
+            Value::String(_) => String::from_utf8_lossy(vm.bytes(value).unwrap_or_default()).into_owned(),
+            _ => "...".to_owned(),
+        });
+        entries.push(format!("{key_text}={value_text}"));
+        key = next;
+    }
+    Ok(entries.join(" "))
+}
+
+fn point(vm: &mut Vm, args: Args, i: usize) -> Result<Point, LuaError> {
+    let value = vm.arg(args, i);
+    let found = vm.userdata_ref::<Point>(value).copied();
+    found.ok_or_else(|| vm.arg_error(args, i, "Point expected"))
+}
+
+fn open_points(lua: &mut Lua) -> Result<(), LuaError> {
+    let vm = &mut lua.vm();
+    let (methods, meta) = (vm.new_table()?, vm.new_table()?);
+    vm.pin(Value::Table(meta))?;
+    let length: HostFunction = Arc::new(|vm, args| {
+        let Point { x, y } = point(vm, args, 0)?;
+        vm.results(&[Value::Number(x.hypot(y))])
+    });
+    let moves: HostFunction = Arc::new(|vm, args| {
+        let (x, y) = (vm.check_number(args, 1)?, vm.check_number(args, 2)?);
+        let object = vm.arg(args, 0);
+        let Some(moved) = vm.userdata_mut::<Point>(object) else {
+            return Err(vm.arg_error(args, 0, "Point expected"));
+        };
+        (moved.x, moved.y) = (moved.x + x, moved.y + y);
+        Ok(0)
+    });
+    for (name, function) in [("Length", length), ("Move", moves)] {
+        let function = vm.new_function(name, function)?;
+        vm.raw_set_field(methods, name.as_bytes(), function)?;
+    }
+    let make = move |vm: &mut Vm, point: Point| {
+        let object = vm.userdata(point, Some(meta), 16)?;
+        vm.results(&[object])
+    };
+    let index: HostFunction = Arc::new(move |vm, args| {
+        let Point { x, y } = point(vm, args, 0)?;
+        let key = vm.arg(args, 1);
+        let found = match vm.bytes(key) {
+            Some(b"x") => Value::Number(x),
+            Some(b"y") => Value::Number(y),
+            _ => vm.raw_get(methods, key)?,
+        };
+        vm.results(&[found])
+    });
+    let add: HostFunction = Arc::new(move |vm, args| {
+        let (a, b) = (point(vm, args, 0)?, point(vm, args, 1)?);
+        make(vm, Point { x: a.x + b.x, y: a.y + b.y })
+    });
+    let equal: HostFunction = Arc::new(|vm, args| {
+        let (a, b) = (point(vm, args, 0)?, point(vm, args, 1)?);
+        vm.results(&[Value::Boolean(a.x == b.x && a.y == b.y)])
+    });
+    let shown: HostFunction = Arc::new(|vm, args| {
+        let Point { x, y } = point(vm, args, 0)?;
+        let text = vm.new_string(format!("({x}, {y})").as_bytes())?;
+        vm.results(&[text])
+    });
+    let set: HostFunction = Arc::new(|vm, args| {
+        let (object, key, value) = (vm.arg(args, 0), vm.arg(args, 1), vm.check_number(args, 2)?);
+        let across = vm.bytes(key) == Some(b"x");
+        let Some(point) = vm.userdata_mut::<Point>(object) else {
+            return Err(vm.arg_error(args, 0, "Point expected"));
+        };
+        *(if across { &mut point.x } else { &mut point.y }) = value;
+        Ok(0)
+    });
+    let less: HostFunction = Arc::new(|vm, args| {
+        let (a, b) = (point(vm, args, 0)?, point(vm, args, 1)?);
+        vm.results(&[Value::Boolean(a.x.hypot(a.y) < b.x.hypot(b.y))])
+    });
+    let at_most: HostFunction = Arc::new(|vm, args| {
+        let (a, b) = (point(vm, args, 0)?, point(vm, args, 1)?);
+        vm.results(&[Value::Boolean(a.x.hypot(a.y) <= b.x.hypot(b.y))])
+    });
+    let minus: HostFunction = Arc::new(move |vm, args| {
+        let Point { x, y } = point(vm, args, 0)?;
+        make(vm, Point { x: -x, y: -y })
+    });
+    let scaled: HostFunction = Arc::new(move |vm, args| {
+        let (Point { x, y }, by) = (point(vm, args, 0)?, vm.check_number(args, 1)?);
+        make(vm, Point { x: x * by, y: y * by })
+    });
+    let size: HostFunction = Arc::new(|vm, _| vm.results(&[Value::Number(2.0)]));
+    let joined: HostFunction = Arc::new(|vm, args| {
+        let mut text = Vec::new();
+        for i in 0..2 {
+            let value = vm.arg(args, i);
+            match vm.userdata_ref::<Point>(value).copied() {
+                Some(Point { x, y }) => text.extend(format!("({x}, {y})").bytes()),
+                None => text.extend(vm.bytes(value).unwrap_or_default()),
+            }
+        }
+        let text = vm.new_string(&text)?;
+        vm.results(&[text])
+    });
+    let events = [
+        ("__index", index),
+        ("__newindex", set),
+        ("__add", add),
+        ("__unm", minus),
+        ("__eq", equal),
+        ("__lt", less),
+        ("__le", at_most),
+        ("__concat", joined),
+        ("__len", size),
+        ("__call", scaled),
+        ("__tostring", shown),
+    ];
+    for (event, function) in events {
+        let function = vm.new_function(event, function)?;
+        vm.raw_set_field(meta, event.as_bytes(), function)?;
+    }
+    // The methods are held by nothing the collector sees.
+    vm.pin(Value::Table(methods))?;
+    let new: HostFunction = Arc::new(move |vm, args| {
+        let (x, y) = (vm.check_number(args, 0)?, vm.check_number(args, 1)?);
+        make(vm, Point { x, y })
+    });
+    let new = vm.new_function("Point", new)?;
+    let globals = vm.globals();
+    vm.raw_set_field(globals, b"Point", new)
+}
+
+/// An object whose every field is what the program's function `mirror` makes of its name.
+fn open_mirror(lua: &mut Lua, subscribed: &Subscribed) -> Result<(), LuaError> {
+    let vm = &mut lua.vm();
+    let subscribed = subscribed.clone();
+    let index: HostFunction = Arc::new(move |vm, args| {
+        let mirror = subscribed.lock().expect("the functions")["mirror"];
+        let key = vm.arg(args, 1);
+        let given = vm.call(mirror, &[key])?;
+        vm.results(&given)
+    });
+    let (meta, index) = (vm.new_table()?, vm.new_function("__index", index)?);
+    vm.raw_set_field(meta, b"__index", index)?;
+    let object = vm.userdata((), Some(meta), 16)?;
+    let globals = vm.globals();
+    vm.raw_set_field(globals, b"Mirror", object)
+}
+
+/// Globals of its own for an instance of a chunk: what is not among them is looked for in the program's.
+fn own_globals(vm: &mut Vm) -> Result<TableId, LuaError> {
+    let (own, meta) = (vm.new_table()?, vm.new_table()?);
+    let globals = Value::Table(vm.globals());
+    vm.raw_set_field(meta, b"__index", globals)?;
+    vm.set_metatable(own, Some(meta))?;
+    vm.pin(Value::Table(own))?;
+    Ok(own)
+}
+
+#[test]
+fn a_chunk_takes_values_and_gives_values() {
+    with(|world| {
+        let who = world.lua.string(b"world").expect("a string");
+        let given = world.exec(GREETING, &[who, Value::Number(2.0)]).expect("a greeting");
+        assert_eq!(given.len(), 2);
+        assert_eq!(world.text(given[0]), "hello world! hello world! ");
+        assert_eq!(given[1], Value::Number(2.0));
+    });
+}
+
+#[test]
+fn an_error_says_where_it_was_raised() {
+    with(|world| {
+        let given = world.exec(GREETING, &[]);
+        assert_eq!(message(given), "greeting:3: attempt to concatenate local 'who' (a nil value)");
+    });
+}
+
+#[test]
+fn instances_of_a_chunk_have_globals_of_their_own() {
+    with(|world| {
+        let bots = [world.instance(HOOKS), world.instance(HOOKS)];
+        world.lua.collect().expect("collected");
+        for now in 1..=3 {
+            let given = world.hook(bots[0], "OnTick", &[Value::Number(f64::from(now))]).expect("a tick");
+            assert_eq!(given, [Value::Nil, Value::Number(0.0), Value::Number(f64::from(now))]);
+        }
+        let first = world.hook(bots[1], "OnTick", &[Value::Number(9.0)]).expect("a tick");
+        assert_eq!(first[2], Value::Number(1.0));
+        let told = bots.map(|bot| world.hook(bot, "History", &[]).expect("told")[0]);
+        assert_eq!(told.map(|told| world.text(told)), ["1,2,3", "9"]);
+        assert_eq!(world.lua.global("ticks").expect("a global"), Value::Nil);
+    });
+}
+
+#[test]
+fn a_chunk_goes_on_with_the_globals_it_had() {
+    with(|world| {
+        let own = world.instance(ALONE);
+        let chunk = world.lua.load(ALONE.0, ALONE.1.as_bytes()).expect("the chunk");
+        world.lua.set_env(chunk, own).expect("set");
+        assert_eq!(world.lua.call(chunk, &[]).expect("a count"), [Value::Number(2.0)]);
+        assert_eq!(world.lua.global("state"), Ok(Value::Nil));
+    });
+}
+
+#[test]
+fn an_instance_is_made_again_from_a_chunk_already_loaded() {
+    with(|world| {
+        let chunk = world.lua.load(HOOKS.0, HOOKS.1.as_bytes()).expect("the chunk");
+        world.lua.pin(chunk).expect("pinned");
+        world.lua.collect().expect("collected");
+        for _ in 0..2 {
+            let vm = &mut world.lua.vm();
+            let (instance, own) = (vm.instantiate_chunk(chunk).expect("an instance"), own_globals(vm).expect("globals"));
+            world.lua.set_env(instance, own).expect("set");
+            assert_eq!(world.lua.env(instance), Some(own));
+            world.lua.call(instance, &[]).expect("the chunk runs");
+            let given = world.hook(own, "OnTick", &[Value::Number(1.0)]).expect("a tick");
+            assert_eq!(given[2], Value::Number(1.0));
+        }
+    });
+}
+
+#[test]
+fn a_hook_reads_objects_the_host_made_of_tables() {
+    with(|world| {
+        let own = world.instance(HOOKS);
+        let unit = {
+            let vm = &mut world.lua.vm();
+            let unit = vm.new_table().expect("a table");
+            let name: HostFunction = Arc::new(|vm, _| {
+                let name = vm.new_string(b"axe")?;
+                vm.results(&[name])
+            });
+            let health: HostFunction = Arc::new(|vm, _| vm.results(&[Value::Number(310.0)]));
+            for (method, function) in [("GetName", name), ("GetHealth", health)] {
+                let function = vm.new_function(method, function).expect("a function");
+                vm.raw_set_field(unit, method.as_bytes(), function).expect("a field");
+            }
+            unit
+        };
+        let given = world.hook(own, "OnTick", &[Value::Number(1.0), Value::Table(unit)]).expect("a tick");
+        assert_eq!(world.text(given[0]), "axe");
+        assert_eq!(given[1..], [Value::Number(620.0), Value::Number(1.0)]);
+    });
+}
+
+#[test]
+fn a_hooks_error_has_its_own_place_and_names_what_was_missing() {
+    with(|world| {
+        let own = world.instance(HOOKS);
+        let fly = world.lua.string(b"fly").expect("a string");
+        assert_eq!(message(world.hook(own, "OnFail", &[fly])), "hooks:13: cannot fly");
+        let options = world.lua.vm().new_table().expect("a table");
+        let given = world.hook(own, "OnMissing", &[Value::Table(options)]);
+        assert_eq!(message(given), "hooks:17: attempt to index field 'window' (a nil value)");
+        let given = world.hook(own, "OnMissing", &[]);
+        assert_eq!(message(given), "hooks:17: attempt to index local 'options' (a nil value)");
+    });
+}
+
+#[test]
+fn a_chunk_with_the_programs_globals_shares_them_with_the_host() {
+    with(|world| {
+        let mode = world.lua.string(b"fast").expect("a string");
+        world.lua.set_global("Mode", mode).expect("a global");
+        world.exec(SETTINGS, &[]).expect("the chunk runs");
+        let reload = world.lua.global("Reload").expect("a function");
+        assert_eq!(world.lua.call(reload, &[Value::Number(3.0)]).expect("a version"), [Value::Number(4.0)]);
+        assert_eq!(world.lua.global("Version"), Ok(Value::Number(4.0)));
+        let shown = world.lua.global("Shown").expect("a string");
+        assert_eq!(world.text(shown), "fast 4");
+    });
+}
+
+fn callbacks_work(world: &mut World) {
+    let count = world.exec(CALLBACKS, &[]).expect("the chunk runs")[0];
+    world.lua.pin(count).expect("pinned");
+    world.lua.collect().expect("collected");
+    let (add, fail, double, again) = (world.subscribed("add"), world.subscribed("fail"), world.subscribed("double"), world.subscribed("again"));
+    for (n, sum) in [(5.0, 5.0), (6.5, 11.5)] {
+        assert_eq!(world.lua.call(add, &[Value::Number(n)]).expect("a sum"), [Value::Number(sum)]);
+    }
+    assert_eq!(world.lua.call(count, &[]).expect("the count"), [Value::Number(11.5)]);
+    assert_eq!(world.lua.call(double, &[Value::Number(4.0)]).expect("a number")[0], Value::Number(8.0));
+    assert_eq!(world.lua.call(double, &[Value::Number(5.0)]).expect("a number")[0], Value::Number(10.0));
+    let error = message(world.lua.call(fail, &[Value::Number(7.0)]));
+    assert!(error.starts_with("table: ") || error.contains("table"), "{error}");
+    let bottom = world.lua.call(again, &[Value::Number(20.0)]).expect("a result")[0];
+    assert_eq!(world.text(bottom), "bottom");
+    assert_eq!(world.lua.unpin(count), Ok(true));
+    assert_eq!(world.lua.unpin(count), Ok(false));
+}
+
+#[test]
+fn functions_handed_over_are_called_back_for_as_long_as_they_are_pinned() {
+    with(callbacks_work);
+}
+
+#[test]
+fn a_bad_argument_is_named_as_the_library_names_its_own() {
+    with(|world| {
+        let given = world.exec(ARGUMENTS, &[]).expect("the chunk runs");
+        let expected = [
+            "42",
+            "bad argument #1 to 'Double' (number expected, got no value)",
+            "bad argument #1 to 'Double' (number expected, got table)",
+            "HEY",
+            "HEYHEY",
+            "bad argument #1 to 'Shout' (string expected, got function)",
+            "bad argument #2 to 'Shout' (number expected, got string)",
+            "refused: this",
+            "attempt to call field 'Double' (a nil value)",
+            // A call in tail position leaves nobody who knows the name.
+            "bad argument #1 to '?' (number expected, got no value)",
+        ];
+        let said = world.text(given[0]);
+        // Before each message is where the function was called.
+        let said: Vec<&str> = said.lines().map(|line| line.split_once(": ").filter(|(place, _)| place.starts_with("arguments:")).map_or(line, |(_, rest)| rest)).collect();
+        assert_eq!(said, expected);
+    });
+}
+
+fn points_work(world: &mut World) {
+    let given = world.exec(USERDATA, &[]).expect("the chunk runs");
+    assert_eq!(given[..3], [Value::Number(10.0), Value::Number(6.0), Value::Number(13.0)]);
+    assert_eq!([world.text(given[3]), world.text(given[4])], ["userdata", "(6, 13)"]);
+    assert_eq!(given[5..], [Value::Boolean(true), Value::Boolean(true)]);
+}
+
+#[test]
+fn objects_of_the_host_have_its_methods_and_operators() {
+    with(points_work);
+}
+
+#[test]
+fn a_program_given_nothing_but_the_hosts_own_uses_every_operator_of_its_objects() {
+    on_its_stack(limits(), || {
+        let given = World::over("objects", limits(), HASHES[0]).exec(OBJECTS, &[]).expect("the chunk runs");
+        let failed: Vec<usize> = (0..given.len()).filter(|i| given[*i] != Value::Boolean(true)).map(|i| i + 1).collect();
+        assert_eq!((given.len(), failed), (25, Vec::new()));
+    });
+}
+
+#[test]
+fn a_metamethod_of_the_host_that_calls_the_program_without_end_overflows_the_stack() {
+    with(|world| {
+        let given = world.exec(MIRROR, &[]).expect("the chunk runs");
+        assert_eq!(given[..2], [Value::Number(1.0), Value::Boolean(false)]);
+        assert!(world.text(given[2]).ends_with("stack overflow"), "{}", world.text(given[2]));
+        assert!(matches!(given[3], Value::Number(n) if (20.0..=200.0).contains(&n)), "{:?}", given[3]);
+    });
+}
+
+#[test]
+fn the_host_lists_every_key_of_the_programs_tables() {
+    with(|world| {
+        let given = world.exec(LISTED, &[]).expect("the chunk runs");
+        let given: Vec<String> = given.into_iter().map(|value| world.text(value)).collect();
+        let lists = ["1=3 2=4 kind=pairs last=2", "1=6 inner=...", "", "name=late 2=4 3=9 4=16 5=25"];
+        assert_eq!(given[..4], lists);
+        assert_eq!(given[4..], ["pairs", "pairs"]);
+        let shape = world.subscribed("shape");
+        let Value::Table(shape) = world.lua.call(shape, &[Value::Number(3.0)]).expect("a table")[0] else {
+            panic!("no table");
+        };
+        assert_eq!(listed(&mut world.lua.vm(), shape).expect("its entries"), "1=3 2=1.5 extra=true");
+    });
+}
+
+fn tables_work(world: &mut World) {
+    let function = world.exec(TABLES, &[]).expect("the chunk runs")[0];
+    world.lua.pin(function).expect("pinned");
+    let list = {
+        let vm = &mut world.lua.vm();
+        let list = vm.new_table().expect("a table");
+        for i in 1..=4 {
+            vm.raw_set_i(list, i, Value::Number(i as f64 * 1.5)).expect("an item");
+        }
+        vm.raw_set_field(list, b"count", Value::Number(4.0)).expect("a field");
+        let last = vm.new_string(b"a string too long to lie in its value").expect("a string");
+        vm.raw_set_field(list, b"last", last).expect("a field");
+        list
+    };
+    let given = world.lua.call(function, &[Value::Table(list)]).expect("a table");
+    let [Value::Table(made)] = given[..] else {
+        panic!("a table was expected, not {given:?}");
+    };
+    let vm = &mut world.lua.vm();
+    assert_eq!(vm.raw_get_field(made, b"list").expect("a field"), Value::Table(list));
+    assert_eq!(vm.raw_get_field(made, b"mean").expect("a field"), Value::Number(3.75));
+    assert_eq!((vm.table_len(made), vm.table_len(list)), (Some(1), Some(5)));
+    assert_eq!(vm.raw_get_field(list, b"sum").expect("a field"), Value::Number(15.0));
+    let fifth = vm.raw_get_i(list, 5).expect("an item");
+    assert_eq!(vm.bytes(fifth), Some(&b"a string too long to lie in its value"[..]));
+    let mut keys = Vec::new();
+    let mut key = Value::Nil;
+    while let Some((next, _)) = vm.raw_next(list, key).expect("a key of the table") {
+        keys.push(vm.bytes(next).map_or_else(|| format!("{next:?}"), |text| String::from_utf8_lossy(text).into_owned()));
+        key = next;
+    }
+    assert_eq!(keys, ["Number(1.0)", "Number(2.0)", "Number(3.0)", "Number(4.0)", "Number(5.0)", "count", "last", "sum"]);
+}
+
+#[test]
+fn tables_go_both_ways_and_keep_their_order() {
+    with(tables_work);
+}
+
+#[test]
+fn everything_works_while_the_collector_runs_at_every_chance() {
+    for stress in [GcStress::Incremental, GcStress::Full] {
+        with(move |world| {
+            world.lua.set_gc_stress(stress);
+            callbacks_work(world);
+            points_work(world);
+            tables_work(world);
+        });
+    }
+}
+
+#[test]
+fn modules_run_once_for_each_interpreter() {
+    with(|world| {
+        for _ in 0..2 {
+            let given = world.exec(MODULES, &[]).expect("the chunk runs");
+            assert_eq!(given, [Value::Number(12.0), Value::Boolean(true), Value::Boolean(true)]);
+        }
+    });
+}
+
+#[test]
+fn a_file_the_program_runs_itself_shares_the_programs_globals() {
+    with(|world| {
+        let own = world.instance(HOOKS);
+        let given = world.exec(LOADS, &[]).expect("the chunk runs");
+        assert_eq!([given[0], given[2]], [Value::Number(1.0), Value::Number(1.0)]);
+        assert_eq!(world.text(given[1]), "5");
+        let given = world.hook(own, "OnTick", &[Value::Number(6.0)]).expect("a tick");
+        assert_eq!(given[2], Value::Number(1.0));
+    });
+}
+
+#[test]
+fn print_goes_to_the_hosts_sink() {
+    with(|world| {
+        let printed = Arc::new(Mutex::new(Vec::new()));
+        let sink = printed.clone();
+        world.lua.set_print(Box::new(move |text| sink.lock().expect("the sink").extend_from_slice(text)));
+        world.exec(OUTPUT, &[]).expect("the chunk runs");
+        assert_eq!(String::from_utf8_lossy(&printed.lock().expect("the sink")), "a\t1\tnil\ttrue\n\nxxx\n");
+    });
+}
+
+#[test]
+fn random_numbers_follow_from_the_hosts_key_alone() {
+    let drawn: Vec<String> = HASHES
+        .iter()
+        .map(|hash| {
+            let mut drawn = String::new();
+            on_its_stack(limits(), || {
+                let mut world = World::open(limits(), *hash);
+                let given = world.exec(RANDOM, &[]).expect("numbers");
+                drawn = world.text(given[0]);
+            });
+            drawn
+        })
+        .collect();
+    assert_eq!(drawn, [DRAWN; 2]);
+}
+
+/// The first numbers of key 7, on every machine and either engine.
+const DRAWN: &str = "701 279 840 982 991 873";
+
+#[test]
+fn calls_nest_as_deep_as_the_limits_let_them() {
+    with(|world| {
+        let given = world.exec(DEEP, &[Value::Number(150.0)]).expect("a depth");
+        assert_eq!(given, [Value::Boolean(true), Value::Number(150.0)]);
+        let given = world.exec(DEEP, &[Value::Number(250.0)]).expect("an error it caught");
+        assert_eq!(given[0], Value::Boolean(false));
+        assert_eq!(world.text(given[1]), "stack overflow");
+    });
+}
+
+#[test]
+fn new_limits_hold_from_the_next_call() {
+    with(|world| {
+        world.lua.set_limits(limits().with_call_depth(100)).expect("limits");
+        assert_eq!(world.lua.limits().call_depth, 100);
+        let given = world.exec(DEEP, &[Value::Number(150.0)]).expect("an error it caught");
+        assert_eq!(given[0], Value::Boolean(false));
+        world.lua.set_limits(limits()).expect("limits");
+        let given = world.exec(DEEP, &[Value::Number(150.0)]).expect("a depth");
+        assert_eq!(given, [Value::Boolean(true), Value::Number(150.0)]);
+        let refused = world.lua.set_limits(limits().with_memory(1)).expect_err("no memory");
+        assert!(matches!(refused, Error::InvalidLimits(_)), "{refused:?}");
+    });
+}
+
+#[cfg(feature = "send")]
+#[test]
+fn an_interpreter_moves_to_another_thread_with_its_coroutines() {
+    with(|world| {
+        world.exec(CALLBACKS, &[]).expect("the chunk runs");
+        let double = world.subscribed("double");
+        world.lua.call(double, &[Value::Number(1.0)]).expect("a number");
+        on_its_stack(limits(), || {
+            let given = world.lua.call(double, &[Value::Number(21.0)]).expect("a number");
+            assert_eq!(given[0], Value::Number(42.0));
+        });
+    });
+}
+
+#[test]
+fn interpreters_share_nothing() {
+    with(|world| {
+        let mut other = World::open(limits(), HASHES[1]);
+        for (world, first) in [(&mut *world, 5.0), (&mut other, 8.0)] {
+            world.exec(SETTINGS, &[]).expect("the chunk runs");
+            let reload = world.lua.global("Reload").expect("a function");
+            world.lua.call(reload, &[Value::Number(first)]).expect("a version");
+        }
+        assert_eq!(world.lua.global("Version"), Ok(Value::Number(6.0)));
+        assert_eq!(other.lua.global("Version"), Ok(Value::Number(9.0)));
+    });
+}
+
+#[test]
+fn source_that_does_not_parse_is_told_as_the_interpreter_tells_it() {
+    with(|world| {
+        let error = world.lua.load("new", b"local x = = 1").expect_err("no Lua");
+        assert!(error.to_string().ends_with("new:1: unexpected symbol near '='"), "{error}");
+    });
+}
+
+#[cfg(not(feature = "interpreter"))]
+mod compiled {
+    use super::*;
+
+    #[test]
+    fn only_source_that_was_compiled_can_be_loaded() {
+        with(|world| {
+            let other = GREETING.1.replace("hello", "goodbye");
+            for (name, text) in [("greeting", other.as_str()), ("other", GREETING.1)] {
+                let error = world.lua.load(name, text.as_bytes()).expect_err("another chunk");
+                assert_eq!(error.to_string(), format!("chunk {name:?} was not compiled ahead of time"));
+            }
+        });
+    }
+
+    #[test]
+    fn a_chunk_has_the_globals_it_was_compiled_for() {
+        with(|world| {
+            let error = message(world.exec(ALONE, &[]));
+            assert_eq!(error, "the function at alone:0 was compiled to have globals of its own");
+            let chunk = world.lua.load(SETTINGS.0, SETTINGS.1.as_bytes()).expect("the chunk");
+            let own = own_globals(&mut world.lua.vm()).expect("globals");
+            let error = world.lua.set_env(chunk, own).expect_err("the program's globals");
+            assert_eq!(error.to_string(), "the function at settings:0 was compiled to have the program's globals");
+        });
+    }
+
+    #[test]
+    fn the_table_of_globals_is_not_handed_over() {
+        with(|world| {
+            let globals = Value::Table(world.lua.globals());
+            let error = message(world.exec(GREETING, &[globals]));
+            assert_eq!(error, "a compiled program cannot be given the table of its globals");
+        });
+    }
+
+    #[test]
+    fn a_function_nobody_handed_over_is_refused() {
+        with(|world| {
+            let own = world.instance(HOOKS);
+            let error = message(world.hook(own, "Unannounced", &[Value::Number(1.0)]));
+            assert_eq!(error, "the function at hooks:25 was not compiled for the host to call");
+        });
+    }
+}
+
+#[cfg(feature = "counts")]
+mod with_fuel {
+    use super::*;
+
+    #[test]
+    fn a_call_ends_with_its_fuel_and_nothing_catches_that() {
+        on_its_stack(limits(), || {
+            let mut world = World::open(limits().with_fuel_per_call(100_000).with_fuel_per_tick(150_000), HASHES[0]);
+            let printed = Arc::new(Mutex::new(Vec::new()));
+            let sink = printed.clone();
+            world.lua.set_print(Box::new(move |text| sink.lock().expect("the sink").extend_from_slice(text)));
+            assert_eq!(world.exec(ENDLESS, &[]), Err(Error::Limit(Limit::FuelPerCall)));
+            assert_eq!(world.lua.tick_fuel_left(), 50_000);
+            assert_eq!(world.exec(ENDLESS, &[]), Err(Error::Limit(Limit::FuelPerTick)));
+            assert_eq!(world.lua.tick_fuel_left(), 0);
+            world.lua.begin_tick();
+            assert_eq!(world.exec(MODULES, &[]).expect("the chunk runs")[0], Value::Number(12.0));
+            assert_eq!(*printed.lock().expect("the sink"), b"");
+        });
+    }
+
+    #[test]
+    fn new_limits_give_the_tick_its_fuel() {
+        with(|world| {
+            world.lua.set_limits(limits().with_fuel_per_call(0)).expect("limits");
+            assert_eq!(world.exec(MODULES, &[]), Err(Error::Limit(Limit::FuelPerCall)));
+            world.lua.set_limits(limits().with_fuel_per_tick(70_000)).expect("limits");
+            assert_eq!(world.lua.tick_fuel_left(), 70_000);
+            assert_eq!(world.exec(ENDLESS, &[]), Err(Error::Limit(Limit::FuelPerTick)));
+            world.lua.set_limits(limits()).expect("limits");
+            assert_eq!(world.exec(MODULES, &[]).expect("the chunk runs")[0], Value::Number(12.0));
+        });
+    }
+
+    #[test]
+    fn what_a_call_spends_depends_on_no_key() {
+        let spent = HASHES.map(|hash| {
+            let mut spent = 0;
+            on_its_stack(limits(), || {
+                let mut world = World::open(limits(), hash);
+                let chunk = world.lua.load(WORK.0, WORK.1.as_bytes()).expect("the chunk");
+                let (given, fuel) = world.lua.call_with_budget(chunk, &[Value::Number(500.0)], 1 << 30, Limit::FuelPerCall, false);
+                assert_eq!(given.expect("the counts"), [13.0, 3114.0, 500.0].map(Value::Number));
+                spent = fuel;
+            });
+            spent
+        });
+        assert_eq!(spent[0], spent[1]);
+        assert!((5_000..100_000).contains(&spent[0]), "{spent:?}");
+    }
+
+    #[test]
+    fn the_host_charges_for_its_own_work() {
+        with(|world| {
+            let charge = world.lua.global("Charge").expect("a function");
+            let (given, spent) = world.lua.call_with_budget(charge, &[Value::Number(5_000.0)], 10_000, Limit::FuelPerCall, false);
+            assert_eq!(given, Ok(Vec::new()));
+            assert!((5_000..5_100).contains(&spent), "{spent}");
+            let (given, spent) = world.lua.call_with_budget(charge, &[Value::Number(50_000.0)], 10_000, Limit::FuelPerCall, false);
+            assert_eq!((given, spent), (Err(Error::Limit(Limit::FuelPerCall)), 10_000));
+        });
+    }
+}
+
+#[cfg(not(feature = "counts"))]
+#[test]
+fn a_program_that_does_not_count_fuel_spends_none_and_never_runs_out() {
+    with(|world| {
+        let chunk = world.lua.load(WORK.0, WORK.1.as_bytes()).expect("the chunk");
+        let (given, spent) = world.lua.call_with_budget(chunk, &[Value::Number(500.0)], 10, Limit::FuelPerCall, true);
+        assert_eq!((given.expect("the counts")[0], spent), (Value::Number(13.0), 0));
+        assert_eq!(world.lua.tick_fuel_left(), limits().fuel_per_tick);
+    });
+}

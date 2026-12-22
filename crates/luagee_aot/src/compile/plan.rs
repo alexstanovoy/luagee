@@ -1,0 +1,960 @@
+//! How the program is laid out: where each variable lives and as what, which fields are slots, what each function may
+//! do. Everything here follows from the types; nothing is a guess.
+
+use super::flow::{Class, ClassId, Flow, GLOBALS, RESULTS};
+use super::hir::{Block, Expr, Func, FuncId, Kind, Name, Part, Stat, Var, VarId};
+use super::map::{HashMap, HashSet};
+use super::ty::{self, BUILTIN, FUNCTION, HEAP, NIL, NUM, Obj, Ty};
+use crate::rt::{Value, lib};
+
+/// How a value is held.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repr {
+    Int,
+    Float,
+    Bool,
+    Value,
+}
+
+impl Repr {
+    pub fn of(ty: &Ty) -> Repr {
+        if ty.only(NUM) {
+            if ty.num.is_int() {
+                Repr::Int
+            } else {
+                Repr::Float
+            }
+        } else if ty.only(ty::BOOL) {
+            Repr::Bool
+        } else {
+            Repr::Value
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Store {
+    /// A Rust variable of its function; closures copy its value.
+    Local,
+    /// One per program: a static value, or integer.
+    Static(usize),
+    /// Captured and changed: in a cell closures share.
+    Cell,
+}
+
+#[derive(Debug)]
+pub struct VarPlan {
+    pub store: Store,
+    pub repr: Repr,
+    /// What it can hold where it is read.
+    pub ty: Ty,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Ret {
+    /// Always this many values.
+    Fixed(Vec<Repr>),
+    /// A count; the values are on the stack.
+    Stack,
+}
+
+#[derive(Debug, Default)]
+pub struct FuncPlan {
+    /// The one function object it ever is.
+    pub index: Option<usize>,
+    /// The captured variables its objects hold.
+    pub ups: Vec<VarId>,
+    pub ret: Option<Ret>,
+    pub recursive: bool,
+    /// May allocate; may reach a collection.
+    pub allocates: bool,
+    pub collects: bool,
+    pub yields: bool,
+    /// Runs in coroutines and may yield there: it also has a form that can be suspended.
+    pub twin: bool,
+    /// The variables that must outlive a collection, and their shadow stack slots.
+    pub root_of: HashMap<VarId, usize>,
+    /// The last expression that needs each variable.
+    pub last: HashMap<VarId, usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct ClassPlan {
+    /// The one table it ever is.
+    pub index: Option<usize>,
+    /// Its fields' slots; None: they are hash entries.
+    pub slots: Option<HashMap<Name, usize>>,
+    pub layout: usize,
+}
+
+/// Objects with fixed indexes.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Fixed {
+    pub count: usize,
+    pub pinned: usize,
+}
+
+pub struct Plan {
+    pub vars: Vec<VarPlan>,
+    pub funcs: Vec<FuncPlan>,
+    pub classes: Vec<ClassPlan>,
+    /// The slots' names of each layout.
+    pub layouts: Vec<Vec<Option<Name>>>,
+    /// Globals no code looks up by a computed name, as static values.
+    pub globals: HashMap<Name, usize>,
+    pub statics: usize,
+    pub ints: usize,
+    /// Tables and functions made once, by fixed index; the first ones live as long as the program, because some
+    /// variable that only ever holds one of them is not kept anywhere.
+    pub tables: Fixed,
+    pub objects: Fixed,
+    /// The functions each expression may call, directly or through the library and metamethods; none of them where it can
+    /// only be the host's.
+    pub calls: HashMap<usize, Vec<FuncId>>,
+    /// Loops and calls where a collection may happen.
+    pub polls: HashSet<usize>,
+    /// The program can see what the collector took (weak tables, finalizers): a variable holds its value until its
+    /// block ends, read again or not.
+    pub lexical: bool,
+}
+
+impl Plan {
+    pub fn new(flow: &Flow<'_>) -> Plan {
+        let mut calls: HashMap<usize, Vec<FuncId>> = HashMap::default();
+        for (f, info) in flow.infos.iter().enumerate() {
+            for caller in &info.callers {
+                calls.entry(caller.site).or_default().push(f);
+            }
+        }
+        for site in &flow.host_calls {
+            calls.entry(*site).or_default();
+        }
+        let mut plan = Plan {
+            vars: Vec::new(),
+            funcs: Vec::new(),
+            classes: flow.classes.iter().map(|_| ClassPlan::default()).collect(),
+            layouts: vec![Vec::new()],
+            globals: HashMap::default(),
+            statics: 0,
+            ints: 0,
+            tables: Fixed::default(),
+            objects: Fixed::default(),
+            calls,
+            polls: HashSet::default(),
+            lexical: watches_collection(flow),
+        };
+        plan.place_objects(flow);
+        plan.place_fields(flow);
+        plan.place_vars(flow);
+        plan.find_effects(flow);
+        plan.find_roots(flow);
+        plan
+    }
+
+    // --- objects --------------------------------------------------------------------------------------------
+
+    fn place_objects(&mut self, flow: &Flow<'_>) {
+        // What a captured variable always holds is a constant, and closures do not keep it: it lives forever.
+        let single = |v: usize| {
+            let ty = &flow.locs[flow.vars[v]].ty;
+            if flow.seen[v].has(NIL) {
+                ty.single()
+            } else {
+                ty.without(NIL).single()
+            }
+        };
+        let captured = (0..flow.vars.len()).filter(|v| flow.hir.vars[*v].captured);
+        let held: HashSet<Obj> = captured.filter_map(single).collect();
+        let functions = flow.hir.funcs.iter().enumerate();
+        // What is not a static is a closure's own.
+        let lexical = self.lexical;
+        let once = functions.filter(|(f, func)| {
+            flow.infos[*f].reached
+                && func.captures.iter().all(|v| is_static(flow, *v, lexical))
+                && match func.parent {
+                    Some(parent) => !func.in_loop && flow.infos[parent].once,
+                    None => flow.infos[*f].once,
+                }
+        });
+        let (pinned, others): (Vec<_>, Vec<_>) = once
+            .map(|(f, _)| f)
+            .partition(|f| *f == flow.main || held.contains(&(FUNCTION + *f as Obj)));
+        self.objects = Fixed {
+            count: pinned.len() + others.len(),
+            pinned: pinned.len(),
+        };
+        let index: HashMap<FuncId, usize> = pinned
+            .into_iter()
+            .chain(others)
+            .enumerate()
+            .map(|(i, f)| (f, 1 + lib::FUNCTIONS + i))
+            .collect();
+        for f in 0..flow.hir.funcs.len() {
+            let info = &flow.infos[f];
+            let mut plan = FuncPlan {
+                index: index.get(&f).copied(),
+                ..FuncPlan::default()
+            };
+            let mut reprs = Vec::new();
+            if info.min == info.max && info.max <= RESULTS {
+                reprs.extend(
+                    info.results[..info.max]
+                        .iter()
+                        .map(|loc| Repr::of(&flow.locs[*loc].ty)),
+                );
+                plan.ret = Some(Ret::Fixed(reprs));
+            } else {
+                // One that never returns gives nothing.
+                let never = info.max == 0 && info.min == usize::MAX;
+                plan.ret = Some(if never {
+                    Ret::Fixed(Vec::new())
+                } else {
+                    Ret::Stack
+                });
+            }
+            self.funcs.push(plan);
+        }
+        let classes = flow.classes.iter().enumerate();
+        // The library's own functions put theirs where there is room.
+        let made_here = |class: &Class| class.once && !class.fixed && !class.foreign;
+        let once = classes.filter(|(c, class)| made_here(class) && flow.class(*c) == *c);
+        let (pinned, others): (Vec<_>, Vec<_>) = once
+            .map(|(c, _)| c)
+            .partition(|c| held.contains(&(*c as Obj)));
+        self.tables = Fixed {
+            count: pinned.len() + others.len(),
+            pinned: pinned.len(),
+        };
+        for (i, c) in pinned.into_iter().chain(others).enumerate() {
+            self.classes[c].index = Some(lib::TABLES + i);
+        }
+        for (c, class) in flow
+            .classes
+            .iter()
+            .enumerate()
+            .filter(|(_, class)| class.fixed)
+        {
+            debug_assert!(class.once);
+            self.classes[c].index = Some(c);
+        }
+    }
+
+    /// Whether a value is one the collector never frees, or none of its business.
+    pub fn is_pinned(&self, ty: &Ty) -> bool {
+        self.constant(ty).is_some_and(|value| match value {
+            _ if value.is_table() => value.at() < lib::TABLES + self.tables.pinned,
+            _ if value.is_func() => value.at() < 1 + lib::FUNCTIONS + self.objects.pinned,
+            _ => true,
+        })
+    }
+
+    /// The value of a type that has just one.
+    pub fn constant(&self, ty: &Ty) -> Option<Value> {
+        if ty.only(NIL) {
+            return Some(crate::rt::NIL);
+        }
+        if ty.only(ty::TRUE) || ty.only(ty::FALSE) {
+            return Some(Value::bool(ty.has(ty::TRUE)));
+        }
+        if ty.only(NUM) {
+            return ty.num.constant().map(Value::num);
+        }
+        let obj = ty.single()?;
+        if obj >= BUILTIN {
+            // `wrap` and `gmatch` make a new function each time.
+            let shared = lib::describe(Value::func(obj - BUILTIN))?;
+            return (!matches!(shared, ("", "wrap" | "gmatch_aux")))
+                .then(|| Value::func(obj - BUILTIN));
+        }
+        if obj >= FUNCTION {
+            return self.funcs[(obj - FUNCTION) as usize]
+                .index
+                .map(|i| Value::func(i as u32));
+        }
+        self.classes[obj as usize]
+            .index
+            .map(|i| Value::table(i as u32))
+    }
+
+    // --- fields ---------------------------------------------------------------------------------------------
+
+    /// Classes some expression can meet together share the slots of their fields, or are all without slots.
+    fn place_fields(&mut self, flow: &Flow<'_>) {
+        for family in families(flow) {
+            if family.iter().all(|c| self.can_have_slots(flow, *c)) {
+                self.color(flow, &family);
+            }
+        }
+        if !flow.classes[GLOBALS].listed && !flow.classes[GLOBALS].dynamic {
+            let written = flow.classes[GLOBALS]
+                .fields
+                .iter()
+                .filter(|(name, loc)| flow.locs[*loc].writes > 0 || flow.is_given(name));
+            let names: Vec<Name> = written.map(|(name, _)| name.clone()).collect();
+            for name in &names {
+                self.globals.insert(name.clone(), self.statics);
+                self.statics += 1;
+            }
+            self.classes[GLOBALS].layout = self.layouts.len();
+            self.layouts.push(names.into_iter().map(Some).collect());
+        }
+    }
+
+    fn can_have_slots(&self, flow: &Flow<'_>, c: ClassId) -> bool {
+        let class = &flow.classes[c];
+        let live = class
+            .fields
+            .iter()
+            .filter(|(_, loc)| !flow.locs[*loc].ty.is_bottom())
+            .count();
+        let weak = flow.classes_of(&flow.locs[class.meta].ty).iter().any(|m| {
+            let mode = flow.find_field(*m, b"__mode");
+            flow.classes[*m].dynamic || mode.is_some_and(|loc| !flow.locs[loc].ty.is_bottom())
+        });
+        // A computed name is looked for among the slots' one by one.
+        let few = live <= if class.computed { 10 } else { 32 };
+        !class.listed && !class.foreign && !weak && (few || class.once && !class.computed)
+    }
+
+    fn color(&mut self, flow: &Flow<'_>, family: &[ClassId]) {
+        // The classes of each name, in the order the program first uses them. A class that is only asked for a name
+        // keeps its slot free as well: what is read there is nil.
+        let mut names: Vec<(Name, Vec<ClassId>, usize)> = Vec::new();
+        let mut at: HashMap<Name, usize> = HashMap::default();
+        for &c in family {
+            for (name, loc) in &flow.classes[c].fields {
+                let i = *at.entry(name.clone()).or_insert_with(|| {
+                    names.push((name.clone(), Vec::new(), 0));
+                    names.len() - 1
+                });
+                names[i].1.push(c);
+                names[i].2 += usize::from(!flow.locs[*loc].ty.is_bottom());
+            }
+        }
+        names.retain(|(_, _, holders)| *holders > 0);
+        names.sort_by_key(|(_, _, holders)| std::cmp::Reverse(*holders));
+        let mut taken: HashMap<ClassId, Vec<Option<Name>>> =
+            family.iter().map(|c| (*c, Vec::new())).collect();
+        for (name, classes, _) in names {
+            let free = |slot: &usize| {
+                classes
+                    .iter()
+                    .all(|c| taken[c].get(*slot).is_none_or(Option::is_none))
+            };
+            let slot = (0..).find(free).expect("some slot is free");
+            for c in classes {
+                let slots = taken.get_mut(&c).expect("a class of the family");
+                if slots.len() <= slot {
+                    slots.resize(slot + 1, None);
+                }
+                slots[slot] = Some(name.clone());
+                self.classes[c]
+                    .slots
+                    .get_or_insert_default()
+                    .insert(name.clone(), slot);
+            }
+        }
+        for &c in family {
+            let mut slots = taken.remove(&c).unwrap_or_default();
+            // Behind the last field it can have, a table has no room for those it is only asked for.
+            let held = |name: &Name| {
+                let loc = flow.find_field(c, name);
+                flow.classes[c].dynamic || loc.is_some_and(|loc| !flow.locs[loc].ty.is_bottom())
+            };
+            let last = slots
+                .iter()
+                .rposition(|name| name.as_ref().is_some_and(held));
+            slots.truncate(last.map_or(0, |last| last + 1));
+            self.classes[c].slots.get_or_insert_default();
+            if !slots.is_empty() {
+                self.classes[c].layout = self.layouts.len();
+                self.layouts.push(slots);
+            }
+        }
+    }
+
+    // --- variables ------------------------------------------------------------------------------------------
+
+    fn place_vars(&mut self, flow: &Flow<'_>) {
+        for (v, var) in flow.hir.vars.iter().enumerate() {
+            let mut ty = flow.locs[flow.vars[v]].ty.clone();
+            // A nil no read can see needs no room.
+            if var.starts_nil && flow.seen[v].has(NIL) {
+                ty.join(&Ty::NIL);
+            } else if !flow.seen[v].has(NIL) && !ty.only(NIL) {
+                ty = ty.without(NIL);
+            }
+            let repr = Repr::of(&ty);
+            let store = if !var.captured || self.is_pinned(&ty) {
+                Store::Local
+            } else if is_static(flow, v, self.lexical) {
+                let count = if repr == Repr::Int {
+                    &mut self.ints
+                } else {
+                    &mut self.statics
+                };
+                *count += 1;
+                Store::Static(*count - 1)
+            } else if var.writes > 0 {
+                Store::Cell
+            } else {
+                Store::Local
+            };
+            self.vars.push(VarPlan { store, repr, ty });
+        }
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            let held = |v: &VarId| {
+                let plan = &self.vars[*v];
+                let placed = !matches!(plan.store, Store::Static(_))
+                    && !self.is_pinned(&plan.ty)
+                    && !self.is_unread(flow, *v);
+                Some(*v) != func.own_name && placed
+            };
+            // A function inside this one that needs a variable gets it from here.
+            self.funcs[f].ups = func.captures.iter().filter(|v| held(v)).copied().collect();
+        }
+        for f in (0..flow.hir.funcs.len()).rev() {
+            // An inner function's own name, used deeper inside, is that function's object.
+            let func = &flow.hir.funcs[f];
+            if let Some(own) = func.own_name.filter(|own| flow.hir.vars[*own].writes > 0)
+                && func.captures.contains(&own)
+                && !matches!(self.vars[own].store, Store::Static(_))
+            {
+                self.funcs[f].ups.push(own);
+            }
+        }
+    }
+
+    /// Whether no code that runs reads a variable, so that it needs no place.
+    pub fn is_unread(&self, flow: &Flow<'_>, var: VarId) -> bool {
+        flow.seen[var].is_bottom() && self.vars[var].store == Store::Local && !self.lexical
+    }
+
+    /// Whether a function reaches its own object through its name.
+    pub fn names_itself(&self, flow: &Flow<'_>, f: FuncId, v: VarId) -> bool {
+        flow.hir.funcs[f].own_name == Some(v) && flow.hir.vars[v].writes == 0
+    }
+
+    // --- effects --------------------------------------------------------------------------------------------
+
+    fn find_effects(&mut self, flow: &Flow<'_>) {
+        let count = flow.hir.funcs.len();
+        let mut edges: Vec<Vec<FuncId>> = vec![Vec::new(); count];
+        let mut looped: Vec<Vec<(usize, Vec<usize>)>> = Vec::new();
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            let mut sites = Vec::new();
+            let mut loops = Vec::new();
+            if flow.infos[f].reached {
+                sites_of(&func.body, &mut sites, &mut loops);
+            }
+            for e in &sites {
+                edges[f].extend(self.calls.get(&e.site).into_iter().flatten());
+                self.funcs[f].allocates |= self.allocates_at(flow, e);
+                self.funcs[f].collects |= collects_at(flow, e);
+                self.funcs[f].yields |= flow.yields.contains(&e.site);
+            }
+            looped.push(loops);
+        }
+        self.find_recursion(&edges);
+        self.spread(&edges, |f| &mut f.allocates);
+        self.spread(&edges, |f| &mut f.yields);
+        // A loop that may allocate collects where it goes back, a recursive function where it starts.
+        for (f, loops) in looped.iter().enumerate() {
+            for (id, inside) in loops {
+                let allocates = inside.iter().any(|site| {
+                    self.polls.contains(site)
+                        || self
+                            .calls
+                            .get(site)
+                            .is_some_and(|fs| fs.iter().any(|g| self.funcs[*g].allocates))
+                });
+                if allocates {
+                    self.polls.insert(*id);
+                    self.funcs[f].collects = true;
+                }
+            }
+            if self.funcs[f].recursive && self.funcs[f].allocates {
+                self.funcs[f].collects = true;
+            }
+        }
+        self.spread(&edges, |f| &mut f.collects);
+        let sites: Vec<usize> = self.calls.keys().copied().collect();
+        for site in sites {
+            if self.calls[&site].iter().any(|f| self.funcs[*f].collects) {
+                self.polls.insert(site);
+            } else {
+                self.polls.remove(&site);
+            }
+        }
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            let mut sites = Vec::new();
+            if flow.infos[f].reached {
+                sites_of(&func.body, &mut sites, &mut Vec::new());
+            }
+            for e in &sites {
+                if collects_at(flow, e) {
+                    self.polls.insert(e.site);
+                } else if !self.calls.contains_key(&e.site) && !e.is_loop {
+                    self.polls.remove(&e.site);
+                }
+            }
+        }
+        let mut next: Vec<FuncId> = flow
+            .bodies
+            .iter()
+            .copied()
+            .filter(|f| self.funcs[*f].yields)
+            .collect();
+        while let Some(f) = next.pop() {
+            if !std::mem::replace(&mut self.funcs[f].twin, true) {
+                next.extend(edges[f].iter().filter(|g| self.funcs[**g].yields));
+            }
+        }
+    }
+
+    /// Passes an effect of functions on to their callers.
+    fn spread(&mut self, edges: &[Vec<FuncId>], effect: impl Fn(&mut FuncPlan) -> &mut bool) {
+        let mut callers: Vec<Vec<FuncId>> = vec![Vec::new(); edges.len()];
+        for (f, callees) in edges.iter().enumerate() {
+            for callee in callees {
+                callers[*callee].push(f);
+            }
+        }
+        let mut next: Vec<FuncId> = (0..edges.len())
+            .filter(|f| *effect(&mut self.funcs[*f]))
+            .collect();
+        while let Some(f) = next.pop() {
+            for caller in &callers[f] {
+                if !std::mem::replace(effect(&mut self.funcs[*caller]), true) {
+                    next.push(*caller);
+                }
+            }
+        }
+    }
+
+    /// Marks the functions on a cycle of calls (Tarjan's algorithm, without recursion).
+    fn find_recursion(&mut self, edges: &[Vec<FuncId>]) {
+        let count = edges.len();
+        let (mut index, mut low, mut on_stack) =
+            (vec![0; count], vec![0; count], vec![false; count]);
+        let (mut counter, mut stack) = (0, Vec::new());
+        for start in 0..count {
+            if index[start] != 0 {
+                continue;
+            }
+            let mut work = vec![(start, 0)];
+            while let Some((f, edge)) = work.pop() {
+                if edge == 0 {
+                    counter += 1;
+                    (index[f], low[f], on_stack[f]) = (counter, counter, true);
+                    stack.push(f);
+                } else {
+                    let child = edges[f][edge - 1];
+                    if on_stack[child] {
+                        low[f] = low[f].min(low[child]);
+                    }
+                }
+                if let Some(&next) = edges[f].get(edge) {
+                    work.push((f, edge + 1));
+                    if index[next] == 0 {
+                        work.push((next, 0));
+                    }
+                    continue;
+                }
+                if low[f] == index[f] {
+                    let at = stack
+                        .iter()
+                        .rposition(|g| *g == f)
+                        .expect("pushed when met");
+                    let cycle = stack.split_off(at);
+                    for g in &cycle {
+                        on_stack[*g] = false;
+                        self.funcs[*g].recursive = cycle.len() > 1 || edges[f].contains(&f);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether an expression itself makes something the collector owns.
+    fn allocates_at(&mut self, flow: &Flow<'_>, e: &Site<'_>) -> bool {
+        let Some(e) = e.expr else {
+            return false;
+        };
+        let allocates = match &e.kind {
+            Kind::Table(_) | Kind::Concat(_) => true,
+            Kind::Func(f) => self.funcs[*f].index.is_none(),
+            Kind::Call(callee, _) => calls_builtin(&flow.types[callee.id]),
+            Kind::Method(..) => flow.callees.get(&e.id).is_some_and(calls_builtin),
+            _ => false,
+        };
+        if allocates {
+            self.polls.insert(e.id);
+        }
+        allocates
+    }
+
+    /// Whether an expression may suspend the coroutine it runs in.
+    pub fn suspends(&self, flow: &Flow<'_>, site: usize) -> bool {
+        flow.yields.contains(&site)
+            || self
+                .calls
+                .get(&site)
+                .is_some_and(|fs| fs.iter().any(|f| self.funcs[*f].yields))
+    }
+
+    // --- shadow stack ---------------------------------------------------------------------------------------
+
+    /// Gives a slot to every variable whose object must survive a collection between a store and a later read.
+    fn find_roots(&mut self, flow: &Flow<'_>) {
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            if !self.funcs[f].collects || !flow.infos[f].reached {
+                continue;
+            }
+            let mut lives = Lives {
+                funcs: &flow.hir.funcs,
+                lexical: self.lexical.then_some(&flow.hir.vars[..]),
+                vars: HashMap::default(),
+                now: 0,
+            };
+            for var in func.params.iter().chain(&self.funcs[f].ups) {
+                lives.vars.insert(*var, (0, 0));
+            }
+            lives.block(&func.body);
+            let mut events = Vec::new();
+            let mut sites = Vec::new();
+            sites_of(&func.body, &mut sites, &mut Vec::new());
+            // A loop's own poll is told what is live; only calls need the shadow stack.
+            events.extend(
+                sites
+                    .iter()
+                    .filter(|s| !s.is_loop && self.polls.contains(&s.site))
+                    .map(|s| s.site),
+            );
+            events.sort_unstable();
+            let mut vars: Vec<_> = lives.vars.into_iter().collect();
+            vars.sort_unstable();
+            let mut roots = HashMap::default();
+            for &(v, (start, end)) in &vars {
+                let plan = &self.vars[v];
+                let holds =
+                    plan.ty.has(HEAP) && plan.repr == Repr::Value && !self.is_pinned(&plan.ty);
+                if !holds && plan.store != Store::Cell || matches!(plan.store, Store::Static(_)) {
+                    continue;
+                }
+                // A parameter is there before the first expression, whatever that is numbered.
+                let next = events.partition_point(|e| *e <= start && start > 0);
+                if events.get(next).is_some_and(|e| *e < end) {
+                    roots.insert(v, roots.len());
+                }
+            }
+            self.funcs[f].root_of = roots;
+            self.funcs[f].last = vars.into_iter().map(|(v, (_, end))| (v, end)).collect();
+        }
+    }
+}
+
+/// The classes in sets: those one expression can meet are in one set, and so are the metatables of a set's tables, and
+/// what the `__index` of a set's tables name.
+fn families(flow: &Flow<'_>) -> Vec<Vec<ClassId>> {
+    fn root(family: &mut [ClassId], mut c: ClassId) -> ClassId {
+        while family[c] != c {
+            family[c] = family[family[c]];
+            c = family[c];
+        }
+        c
+    }
+    let mut family: Vec<ClassId> = (0..flow.classes.len()).collect();
+    let unite = |family: &mut [ClassId], classes: &[ClassId]| {
+        let mut changed = false;
+        for pair in classes.windows(2) {
+            let (a, b) = (root(family, pair[0]), root(family, pair[1]));
+            family[a] = b;
+            changed |= a != b;
+        }
+        changed
+    };
+    // What a field or an element holds meets nobody before some expression reads it.
+    let passed = flow.infos.iter().flat_map(|info| {
+        info.results
+            .iter()
+            .chain([&info.rest, &info.extra, &info.env])
+    });
+    let places = flow
+        .vars
+        .iter()
+        .chain(passed)
+        .map(|loc| &flow.locs[*loc].ty);
+    let lists = flow
+        .many
+        .values()
+        .flat_map(|many| many.vals.iter().chain(&many.rest));
+    for ty in flow
+        .types
+        .iter()
+        .chain(&flow.seen)
+        .chain(flow.callees.values())
+        .chain(places)
+        .chain(lists)
+    {
+        unite(&mut family, &flow.classes_of(ty));
+    }
+    let live: Vec<ClassId> = (0..flow.classes.len())
+        .filter(|c| flow.class(*c) == *c)
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        // One class each family's metatables, and their `__index` tables, belong to.
+        let (mut metas, mut targets) = (HashMap::default(), HashMap::default());
+        for &c in &live {
+            let index = flow.find_field(c, b"__index");
+            for (met, loc) in [
+                (&mut metas, Some(flow.classes[c].meta)),
+                (&mut targets, index),
+            ] {
+                let mut classes = loc
+                    .map(|loc| flow.classes_of(&flow.locs[loc].ty))
+                    .unwrap_or_default();
+                if let Some(&first) = classes.first() {
+                    classes.push(*met.entry(root(&mut family, c)).or_insert(first));
+                    changed |= unite(&mut family, &classes);
+                }
+            }
+        }
+    }
+    let mut members: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+    for c in live {
+        members.entry(root(&mut family, c)).or_default().push(c);
+    }
+    let mut families: Vec<_> = members.into_values().collect();
+    families.sort_unstable();
+    families
+}
+
+/// Whether there is only ever one of a captured variable. One the program can see collected is its closures' instead,
+/// unless it is a chunk's.
+fn is_static(flow: &Flow<'_>, v: VarId, lexical: bool) -> bool {
+    let var = &flow.hir.vars[v];
+    flow.infos[var.func].once
+        && !var.in_loop
+        && (!lexical || flow.hir.funcs[var.func].parent.is_none())
+}
+
+fn watches_collection(flow: &Flow<'_>) -> bool {
+    let named = |class: &super::flow::Class| {
+        let mut fields = class
+            .fields
+            .iter()
+            .filter(|(_, loc)| !flow.locs[*loc].ty.is_bottom());
+        fields.any(|(name, _)| matches!(&name[..], b"__gc" | b"__mode"))
+    };
+    flow.classes.iter().any(named)
+}
+
+/// An expression, a loop's end, or a `for`'s iterator: a place where something may happen.
+pub struct Site<'a> {
+    pub site: usize,
+    pub expr: Option<&'a Expr>,
+    pub is_loop: bool,
+}
+
+/// Lists the sites of a block in order, and those inside each loop.
+fn sites_of<'a>(block: &'a Block, out: &mut Vec<Site<'a>>, loops: &mut Vec<(usize, Vec<usize>)>) {
+    fn expr<'a>(e: &'a Expr, out: &mut Vec<Site<'a>>) {
+        e.children(&mut |child| expr(child, out));
+        out.push(Site {
+            site: e.id,
+            expr: Some(e),
+            is_loop: false,
+        });
+    }
+    let mut ends = Vec::new();
+    for (i, statement) in block.statements.iter().enumerate() {
+        let from = out.len();
+        ends.extend(block.loop_at(i).map(|id| (id, from)));
+        statement.parts(&mut |part| match part {
+            Part::Expr(e) => expr(e, out),
+            Part::Block(b) => {
+                // The iterator is called before each round of the body.
+                if let Stat::GenericFor { step, .. } = statement {
+                    out.push(Site {
+                        site: *step,
+                        expr: None,
+                        is_loop: false,
+                    });
+                }
+                sites_of(b, out, loops);
+            }
+        });
+        if let Stat::While { id, .. }
+        | Stat::Repeat { id, .. }
+        | Stat::NumericFor { id, .. }
+        | Stat::GenericFor { id, .. } = statement
+        {
+            end_loop((*id, from), out, loops);
+        }
+    }
+    ends.into_iter().for_each(|end| end_loop(end, out, loops));
+}
+
+fn end_loop(
+    (id, from): (usize, usize),
+    out: &mut Vec<Site<'_>>,
+    loops: &mut Vec<(usize, Vec<usize>)>,
+) {
+    loops.push((id, out[from..].iter().map(|s| s.site).collect()));
+    out.push(Site {
+        site: id,
+        expr: None,
+        is_loop: true,
+    });
+}
+
+fn calls_builtin(callee: &Ty) -> bool {
+    // Numbers in, numbers out.
+    callee
+        .functions()
+        .iter()
+        .filter(|f| **f >= BUILTIN)
+        .any(|f| {
+            let named = lib::describe(Value::func(f - BUILTIN));
+            !matches!(named, Some(("math" | "bit", _)))
+                && !matches!(
+                    named,
+                    Some((
+                        _,
+                        "type"
+                            | "rawequal"
+                            | "rawget"
+                            | "ipairs"
+                            | "pairs"
+                            | "next"
+                            | "select"
+                            | "byte"
+                            | "len"
+                    ))
+                )
+        })
+}
+
+/// Whether an expression itself runs the collector, or code the analysis does not follow call by call.
+fn collects_at(flow: &Flow<'_>, e: &Site<'_>) -> bool {
+    flow.yields.contains(&e.site) || flow.collects.contains(&e.site)
+}
+
+/// From where to where each variable of a function is needed, in expression numbers.
+struct Lives<'a> {
+    funcs: &'a [Func],
+    vars: HashMap<VarId, (usize, usize)>,
+    /// The last expression passed.
+    now: usize,
+    /// The program's variables, when each is needed until its block ends or an assignment replaces it.
+    lexical: Option<&'a [Var]>,
+}
+
+impl Lives<'_> {
+    fn declare(&mut self, var: VarId) {
+        self.vars.insert(var, (self.now, self.now));
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        let used = match &e.kind {
+            Kind::Var(var) => std::slice::from_ref(var),
+            // A closure takes what it captures when it is made.
+            Kind::Func(f) => &self.funcs[*f].captures,
+            _ => &[],
+        };
+        for var in used {
+            if let Some((_, end)) = self.vars.get_mut(var) {
+                *end = (*end).max(e.id);
+            }
+        }
+        e.children(&mut |child| self.expr(child));
+        self.now = self.now.max(e.id);
+    }
+
+    fn block(&mut self, block: &Block) {
+        let mut loops = Vec::new();
+        for (i, statement) in block.statements.iter().enumerate() {
+            loops.extend(block.loop_at(i).map(|id| (id, self.now)));
+            self.statement(statement);
+        }
+        for (id, before) in loops {
+            self.end_loop(id, before);
+        }
+        let Some(all) = self.lexical else {
+            return;
+        };
+        for statement in &block.statements {
+            if let Stat::Local { vars, .. } = statement {
+                for var in vars {
+                    let replaced = all[*var].replaces;
+                    let start = self.vars[var].0;
+                    self.vars
+                        .entry(*var)
+                        .and_modify(|(_, end)| *end = self.now + 1);
+                    // The value it had before went with the assignment.
+                    if let Some((_, end)) = replaced.and_then(|old| self.vars.get_mut(&old)) {
+                        *end = start;
+                    }
+                }
+            }
+        }
+    }
+
+    fn statement(&mut self, statement: &Stat) {
+        let before = self.now;
+        match statement {
+            Stat::Local { vars, values } => {
+                values.iter().for_each(|e| self.expr(e));
+                vars.iter().for_each(|v| self.declare(*v));
+            }
+            Stat::NumericFor {
+                var,
+                range,
+                body,
+                id,
+                ..
+            } => {
+                range.iter().for_each(|e| self.expr(e));
+                self.declare(*var);
+                self.block(body);
+                self.end_loop(*id, before);
+            }
+            Stat::GenericFor {
+                vars,
+                values,
+                body,
+                step,
+                id,
+                ..
+            } => {
+                values.iter().for_each(|e| self.expr(e));
+                self.now = *step;
+                vars.iter().for_each(|v| self.declare(*v));
+                self.block(body);
+                self.end_loop(*id, before);
+            }
+            _ => {
+                statement.parts(&mut |part| match part {
+                    Part::Block(b) => self.block(b),
+                    Part::Expr(e) => self.expr(e),
+                });
+                if let Stat::While { id, .. } | Stat::Repeat { id, .. } = statement {
+                    self.end_loop(*id, before);
+                }
+            }
+        }
+    }
+
+    /// What a loop reads of the variables around it, it reads again after it goes back.
+    fn end_loop(&mut self, id: usize, before: usize) {
+        self.now = id;
+        for (start, end) in self.vars.values_mut() {
+            if *start <= before && *end > before {
+                *end = self.now;
+            }
+        }
+    }
+}

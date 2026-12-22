@@ -27,7 +27,9 @@ cap_lints = true
 # leaving a ~13 s baseline). Using `--lib --tests` avoids crate-specific `--test <name>` flags that
 # fail on `luagee_capi` and automatically picks up newly added integration test suites.
 # Pass `--no-config` (or `--config` without these skips) when full multi-pass corpus verification is needed.
+# The ahead-of-time compiler is left out, and so are its tests: each compiles hundreds of programs with rustc.
 additional_cargo_test_args = [
+    "--exclude", "luagee_aot",
     "--lib",
     "--tests",
     "--",
@@ -51,6 +53,7 @@ exclude_globs = [
     "**/benches/**",
     "fuzz/**",
     "tools/**",
+    "crates/luagee_aot/**",
     # Test-only work-accounting instrumentation (compiles to a no-op outside #[cfg(test)]).
     "crates/luagee/src/work.rs",
 ]

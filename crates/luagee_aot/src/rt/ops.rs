@@ -1,0 +1,574 @@
+//! Lua's operations on values of any type, with their metamethods: what generated code falls back to.
+
+use super::error::{R, Site, Thrown};
+use super::fuel::BYTES;
+use super::num;
+use super::table::Entry;
+use super::value::{FALSE, NIL, TRUE, Value};
+use super::{GLOBALS, Tm, Vm};
+use std::cmp::Ordering;
+
+/// Arithmetic on two operands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+}
+
+impl Op {
+    #[inline(always)]
+    pub fn apply(self, a: f64, b: f64) -> f64 {
+        match self {
+            Op::Add => num::add(a, b),
+            Op::Sub => num::sub(a, b),
+            Op::Mul => num::mul(a, b),
+            Op::Div => num::div(a, b),
+            Op::Mod => num::modulo(a, b),
+            Op::Pow => num::power(a, b),
+        }
+    }
+
+    fn event(self) -> Tm {
+        match self {
+            Op::Add => Tm::Add,
+            Op::Sub => Tm::Sub,
+            Op::Mul => Tm::Mul,
+            Op::Div => Tm::Div,
+            Op::Mod => Tm::Mod,
+            Op::Pow => Tm::Pow,
+        }
+    }
+}
+
+/// What an operation comes to: a value, or a metamethod still to be called with its first arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Value(Value),
+    Call(Value, [Value; 3], usize, Tm),
+}
+
+/// How deep a chain of `__index` or `__newindex` tables may go.
+const CHAIN: usize = 100;
+
+impl Vm {
+    // --- tables ---------------------------------------------------------------------------------------------
+
+    /// The slot a layout gives a key.
+    #[inline]
+    fn slot_of(&self, layout: u32, key: Value) -> Option<usize> {
+        self.x.program.layouts[layout as usize]
+            .iter()
+            .position(|k| *k == key)
+    }
+
+    /// `rawget`.
+    #[inline]
+    pub fn get(&self, t: Value, key: Value) -> Value {
+        if key.is_num() {
+            return self.tables[t.at()].get_num(key.f(), self.seed);
+        }
+        self.get_entry(t, key).0
+    }
+
+    /// `rawget` with a key that is no number: the value, and its place among the hash entries if it is there.
+    #[inline]
+    pub fn get_entry(&self, t: Value, mut key: Value) -> (Value, usize) {
+        if key.is_long() {
+            let Some(known) = self.find_canonical(key) else {
+                return (NIL, usize::MAX);
+            };
+            key = known;
+        }
+        let table = &self.tables[t.at()];
+        if table.layout != 0
+            && let Some(slot) = self.slot_of(table.layout, key)
+        {
+            let value = match t {
+                GLOBALS => self.s[self.x.program.first_global + slot],
+                _ => table.slot(slot),
+            };
+            return (value, usize::MAX);
+        }
+        table.entry_of(key, self.seed)
+    }
+
+    /// `t[key] = value`, if the key is still at a place [`Vm::get_entry`] found it at.
+    #[inline(always)]
+    pub fn put_at(&mut self, t: Value, key: Value, place: usize, value: Value) -> bool {
+        let table = &mut self.tables[t.at()];
+        let there = |entry: &&mut Entry| entry.key == key && key != NIL;
+        let entry = table.hash.get_mut(place).filter(there);
+        let found = entry.is_some();
+        if let Some(entry) = entry {
+            entry.value = value;
+            table.absent.set(0);
+        }
+        found
+    }
+
+    /// Writes a field of a key that is neither nil nor NaN, without metamethods.
+    #[inline]
+    pub fn put(&mut self, t: Value, key: Value, value: Value) {
+        if key.is_num() {
+            return self.put_num(t, key.f(), value);
+        }
+        self.put_far(t, key, value);
+    }
+
+    /// Writes a hash entry for a canonical key that is neither nil nor NaN.
+    #[inline(always)]
+    pub(super) fn put_hashed(&mut self, t: Value, key: Value, value: Value) {
+        let hash = self.seed.hash(key);
+        if !self.tables[t.at()].insert(key, value, hash) {
+            self.put_in_new_room(t, key, value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_in_new_room(&mut self, t: Value, key: Value, value: Value) {
+        let table = &mut self.tables[t.at()];
+        let before = table.storage();
+        table.rehash(0, self.seed, &mut self.x.spare);
+        table.push_entry(key, value, self.seed.hash(key));
+        let grown = table.storage() - before;
+        self.grown(grown);
+    }
+
+    #[inline(never)]
+    fn put_far(&mut self, t: Value, mut key: Value, value: Value) {
+        if key.is_long() {
+            key = self.canonical(key);
+        }
+        let layout = self.t(t).layout;
+        if layout != 0
+            && let Some(slot) = self.slot_of(layout, key)
+        {
+            if t == GLOBALS {
+                self.s[self.x.program.first_global + slot] = value;
+            } else {
+                self.tm(t).absent.set(0);
+                *self.tm(t).slot_mut(slot) = value;
+            }
+            return;
+        }
+        self.put_hashed(t, key, value);
+    }
+
+    /// A nil or NaN key is an error of the running operation.
+    #[inline]
+    pub fn check_key(&mut self, key: Value) -> R<()> {
+        if key == NIL {
+            return Err(self.error("table index is nil"));
+        }
+        if key.is_num() && key.f().is_nan() {
+            return Err(self.error("table index is NaN"));
+        }
+        Ok(())
+    }
+
+    /// `rawset`.
+    #[inline]
+    pub fn set(&mut self, t: Value, key: Value, value: Value) -> R<()> {
+        self.check_key(key)?;
+        self.put(t, key, value);
+        Ok(())
+    }
+
+    /// `o[key]`.
+    #[inline]
+    pub fn index(&mut self, o: Value, key: Value, site: &Site) -> R<Value> {
+        if o.is_table() {
+            let value = self.get(o, key);
+            if value != NIL || self.t(o).meta == 0 {
+                return Ok(value);
+            }
+        }
+        self.index_slow(o, key, site)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn index_slow(&mut self, o: Value, key: Value, site: &Site) -> R<Value> {
+        let step = self.index_step(o, key, site)?;
+        self.finish(step, site)
+    }
+
+    pub fn index_step(&mut self, object: Value, key: Value, site: &Site) -> R<Step> {
+        let mut o = object;
+        for step in 0..CHAIN {
+            if o.is_table() {
+                let value = self.get(o, key);
+                if value != NIL {
+                    return Ok(Step::Value(value));
+                }
+            }
+            let handler = self.metamethod(o, Tm::Index);
+            if handler.is_func() {
+                return Ok(Step::Call(handler, [o, key, NIL], 2, Tm::Index));
+            }
+            if handler == NIL {
+                if o.is_table() {
+                    return Ok(Step::Value(NIL));
+                }
+                // The interpreter does not name a table that led here.
+                let name = if step == 0 || !object.is_table() {
+                    0
+                } else {
+                    usize::MAX
+                };
+                return Err(self.fail_on(site, name, "index", o));
+            }
+            o = handler;
+        }
+        Err(self.fail(site, "loop in gettable"))
+    }
+
+    /// A field a table lacks, looked for along `__index` where every table on the way keeps `__index` in one slot and
+    /// the field in another.
+    #[inline(always)]
+    pub fn inherited(
+        &mut self,
+        o: Value,
+        key: Value,
+        index: usize,
+        slot: usize,
+        site: &Site,
+    ) -> R<Value> {
+        let mut t = o.at();
+        for _ in 0..CHAIN {
+            let next = self.tables[self.tables[t].meta as usize].slot(index);
+            if next == NIL {
+                return Ok(NIL);
+            }
+            t = next.at();
+            let found = self.tables[t].slot(slot);
+            if found != NIL {
+                return Ok(found);
+            }
+        }
+        self.index_slow(o, key, site)
+    }
+
+    /// `o[key] = value`.
+    #[inline]
+    pub fn set_index(&mut self, o: Value, key: Value, value: Value, site: &Site) -> R<()> {
+        if o.is_table() && self.t(o).meta == 0 {
+            return self.set(o, key, value).map_err(|e| self.at(e, site));
+        }
+        self.set_index_slow(o, key, value, site)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn set_index_slow(&mut self, o: Value, key: Value, value: Value, site: &Site) -> R<()> {
+        let step = self.set_index_step(o, key, value, site)?;
+        self.finish(step, site).map(|_| ())
+    }
+
+    pub fn set_index_step(
+        &mut self,
+        object: Value,
+        key: Value,
+        value: Value,
+        site: &Site,
+    ) -> R<Step> {
+        let mut o = object;
+        for step in 0..CHAIN {
+            let present = o.is_table() && self.get(o, key) != NIL;
+            let handler = match present {
+                true => NIL,
+                false => self.metamethod(o, Tm::NewIndex),
+            };
+            if handler.is_func() {
+                return Ok(Step::Call(handler, [o, key, value], 3, Tm::NewIndex));
+            }
+            if handler == NIL {
+                if o.is_table() {
+                    self.set(o, key, value).map_err(|e| self.at(e, site))?;
+                    return Ok(Step::Value(NIL));
+                }
+                // The site's second name is for what a table's `__newindex` led to.
+                let name = if object.is_table() { step.min(1) } else { 0 };
+                return Err(self.fail_on(site, name, "index", o));
+            }
+            o = handler;
+        }
+        Err(self.fail(site, "loop in settable"))
+    }
+
+    // --- arithmetic -----------------------------------------------------------------------------------------
+
+    /// A number, or a string that reads as one.
+    pub fn coerce(&self, v: Value) -> Option<f64> {
+        if v.is_num() {
+            return Some(v.f());
+        }
+        if !v.is_str() {
+            return None;
+        }
+        self.spend(self.str_len(v) / BYTES);
+        num::parse(self.bytes(v, &mut [0; 8]))
+    }
+
+    #[inline(always)]
+    pub fn arith(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Value> {
+        if a.is_num() && b.is_num() {
+            return Ok(Value::num(op.apply(a.f(), b.f())));
+        }
+        self.arith_slow(op, a, b, site)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn arith_slow(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Value> {
+        let step = self.arith_step(op, a, b, site)?;
+        self.finish(step, site)
+    }
+
+    pub fn arith_step(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Step> {
+        let (x, y) = (self.coerce(a), self.coerce(b));
+        if let (Some(x), Some(y)) = (x, y) {
+            return Ok(Step::Value(Value::num(op.apply(x, y))));
+        }
+        match self.either(a, b, op.event()) {
+            NIL => {
+                let (i, culprit) = if x.is_some() { (1, b) } else { (0, a) };
+                Err(self.fail_on(site, i, "perform arithmetic on", culprit))
+            }
+            handler => Ok(Step::Call(handler, [a, b, NIL], 2, op.event())),
+        }
+    }
+
+    /// The first operand's metamethod, or the second's.
+    fn either(&self, a: Value, b: Value, event: Tm) -> Value {
+        match self.metamethod(a, event) {
+            NIL => self.metamethod(b, event),
+            handler => handler,
+        }
+    }
+
+    /// Arithmetic whose operands can only be numbers or an error (nil, booleans, functions).
+    #[cold]
+    #[inline(never)]
+    pub fn not_number(&mut self, a: Value, b: Value, site: &Site) -> Thrown {
+        let (i, culprit) = if a.is_num() { (1, b) } else { (0, a) };
+        self.fail_on(site, i, "perform arithmetic on", culprit)
+    }
+
+    pub fn unm(&mut self, a: Value, site: &Site) -> R<Value> {
+        let step = self.unm_step(a, site)?;
+        self.finish(step, site)
+    }
+
+    pub fn unm_step(&mut self, a: Value, site: &Site) -> R<Step> {
+        if let Some(x) = self.coerce(a) {
+            return Ok(Step::Value(Value::num(num::neg(x))));
+        }
+        match self.metamethod(a, Tm::Unm) {
+            NIL => Err(self.fail_on(site, 0, "perform arithmetic on", a)),
+            handler => Ok(Step::Call(handler, [a, a, NIL], 2, Tm::Unm)),
+        }
+    }
+
+    pub fn len(&mut self, a: Value, site: &Site) -> R<Value> {
+        if a.is_table() {
+            return Ok(Value::int(self.t(a).border()));
+        }
+        let step = self.len_step(a, site)?;
+        self.finish(step, site)
+    }
+
+    pub fn len_step(&mut self, a: Value, site: &Site) -> R<Step> {
+        if a.is_table() {
+            return Ok(Step::Value(Value::int(self.t(a).border())));
+        }
+        if a.is_str() {
+            return Ok(Step::Value(Value::int(self.str_len(a) as i64)));
+        }
+        match self.metamethod(a, Tm::Len) {
+            NIL => Err(self.fail_on(site, 0, "get length of", a)),
+            handler => Ok(Step::Call(handler, [a, NIL, NIL], 2, Tm::Len)),
+        }
+    }
+
+    /// Calls the metamethod an operation came to, if any.
+    #[inline]
+    pub fn finish(&mut self, step: Step, site: &Site) -> R<Value> {
+        match step {
+            Step::Value(value) => Ok(value),
+            Step::Call(handler, args, n, event) => {
+                self.handles(event, site);
+                let result = self.nested_quick(handler, &args[..n]);
+                result.map_err(|e| self.at(e, &site.of_event(event)))
+            }
+        }
+    }
+
+    // --- comparison -----------------------------------------------------------------------------------------
+
+    #[inline]
+    pub fn eq(&mut self, a: Value, b: Value, site: &Site) -> R<bool> {
+        let step = self.eq_step(a, b);
+        Ok(self.finish(step, site)?.truthy())
+    }
+
+    pub fn eq_step(&mut self, a: Value, b: Value) -> Step {
+        if self.raw_eq(a, b) {
+            return Step::Value(TRUE);
+        }
+        let comparable = (a.is_table() && b.is_table()) || (a.is_user() && b.is_user());
+        if !comparable || self.meta(a) == 0 || self.meta(b) == 0 {
+            return Step::Value(FALSE);
+        }
+        let handler = self.metamethod(a, Tm::Eq);
+        if handler == NIL || handler != self.metamethod(b, Tm::Eq) {
+            return Step::Value(FALSE);
+        }
+        Step::Call(handler, [a, b, NIL], 2, Tm::Eq)
+    }
+
+    fn order_handler(&self, a: Value, b: Value, event: Tm) -> Value {
+        let handler = self.metamethod(a, event);
+        let same = handler == self.metamethod(b, event) && a.type_name() == b.type_name();
+        if same { handler } else { NIL }
+    }
+
+    #[inline]
+    pub fn lt(&mut self, a: Value, b: Value, site: &Site) -> R<bool> {
+        let step = self.lt_step(a, b, site)?;
+        Ok(self.finish(step, site)?.truthy())
+    }
+
+    #[inline]
+    pub fn lt_step(&mut self, a: Value, b: Value, site: &Site) -> R<Step> {
+        if a.is_num() && b.is_num() {
+            return Ok(Step::Value(Value::bool(a.f() < b.f())));
+        }
+        if a.is_str() && b.is_str() {
+            return Ok(Step::Value(Value::bool(
+                self.str_cmp(a, b) == Ordering::Less,
+            )));
+        }
+        match self.order_handler(a, b, Tm::Lt) {
+            NIL => Err(self.not_ordered(a, b, site)),
+            handler => Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Lt)),
+        }
+    }
+
+    #[inline]
+    pub fn le(&mut self, a: Value, b: Value, site: &Site) -> R<bool> {
+        let (step, inverted) = self.le_step(a, b, site)?;
+        Ok(self.finish(step, site)?.truthy() != inverted)
+    }
+
+    /// `a <= b`; without `__le` it is `not (b < a)`, which the second value says.
+    #[inline]
+    pub fn le_step(&mut self, a: Value, b: Value, site: &Site) -> R<(Step, bool)> {
+        if a.is_num() && b.is_num() {
+            return Ok((Step::Value(Value::bool(a.f() <= b.f())), false));
+        }
+        if a.is_str() && b.is_str() {
+            return Ok((
+                Step::Value(Value::bool(self.str_cmp(a, b) != Ordering::Greater)),
+                false,
+            ));
+        }
+        let handler = self.order_handler(a, b, Tm::Le);
+        if handler != NIL {
+            return Ok((Step::Call(handler, [a, b, NIL], 2, Tm::Le), false));
+        }
+        match self.order_handler(b, a, Tm::Lt) {
+            NIL => Err(self.not_ordered(a, b, site)),
+            handler => Ok((Step::Call(handler, [b, a, NIL], 2, Tm::Lt), true)),
+        }
+    }
+
+    #[cold]
+    pub fn not_ordered(&mut self, a: Value, b: Value, site: &Site) -> Thrown {
+        let (x, y) = (a.type_name(), b.type_name());
+        let message = if x == y {
+            format!("attempt to compare two {x} values")
+        } else {
+            format!("attempt to compare {x} with {y}")
+        };
+        self.fail(site, message)
+    }
+
+    // --- strings --------------------------------------------------------------------------------------------
+
+    /// `a .. b .. c`, from the right as Lua does; a run of strings and numbers is joined at once.
+    #[inline]
+    pub fn concat(&mut self, parts: &[Value], site: &Site) -> R<Value> {
+        if parts.iter().all(|v| v.is_str() || v.is_num()) {
+            return Ok(self.join(parts));
+        }
+        self.concat_slow(parts, site)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn concat_slow(&mut self, parts: &[Value], site: &Site) -> R<Value> {
+        // The operands still to come must outlive a collection in a metamethod.
+        let a = self.args(parts);
+        self.top = a.base + a.n;
+        let mut n = a.n;
+        let joined = loop {
+            match self.concat_step(a.base, &mut n, site) {
+                Ok(Step::Value(joined)) => break Ok(joined),
+                Ok(step) => match self.finish(step, site) {
+                    Ok(value) => self.stack[a.base + n - 1] = value,
+                    Err(thrown) => break Err(thrown),
+                },
+                Err(thrown) => break Err(thrown),
+            }
+        };
+        self.top = a.base;
+        joined
+    }
+
+    /// Joins the last of the `n` operands at `stack[base..]` as far as strings go; what a metamethod then gives takes
+    /// the place of the last one left.
+    pub fn concat_step(&mut self, base: usize, n: &mut usize, site: &Site) -> R<Step> {
+        let joins = |v: Value| v.is_str() || v.is_num();
+        while *n > 1 {
+            let parts = &self.stack[base..base + *n];
+            let (left, right) = (parts[*n - 2], parts[*n - 1]);
+            if joins(left) && joins(right) {
+                let start = parts
+                    .iter()
+                    .rposition(|v| !joins(*v))
+                    .map_or(0, |at| at + 1);
+                let run = parts[start..].to_vec();
+                *n = start + 1;
+                self.stack[base + start] = self.join(&run);
+                continue;
+            }
+            let handler = self.either(left, right, Tm::Concat);
+            if handler == NIL {
+                let (operand, culprit) = if joins(left) {
+                    (*n - 1, right)
+                } else {
+                    (*n - 2, left)
+                };
+                return Err(self.fail_on(site, operand, "concatenate", culprit));
+            }
+            *n -= 1;
+            return Ok(Step::Call(handler, [left, right, NIL], 2, Tm::Concat));
+        }
+        Ok(Step::Value(self.stack[base]))
+    }
+
+    /// The start, limit or step of a numeric `for`.
+    #[inline]
+    pub fn for_number(&mut self, v: Value, what: &str, site: &Site) -> R<f64> {
+        match self.coerce(v) {
+            Some(n) => Ok(n),
+            None => Err(self.fail(site, format!("'for' {what} must be a number"))),
+        }
+    }
+}
