@@ -1,7 +1,7 @@
 //! The standard library, bounded: every function that loops, copies or allocates in proportion to its input
 //! spends fuel for it, and none reaches outside the interpreter.
 
-mod base;
+pub(crate) mod base;
 mod bit;
 pub(crate) mod buffer;
 mod coroutine;
@@ -10,7 +10,7 @@ mod math;
 pub(crate) mod pattern;
 pub(crate) mod string;
 pub(crate) mod table;
-mod utf8;
+pub(crate) mod utf8;
 
 use std::sync::Arc;
 
@@ -61,18 +61,18 @@ pub(crate) type Native = fn(&mut Vm, Args) -> Result<usize, LuaError>;
 
 /// The stream `math.random` draws from: xoshiro256** seeded by SplitMix64 from the host's seed.
 #[derive(Clone, Debug)]
-pub(crate) struct Random {
+pub struct Random {
     state: [u64; 4],
 }
 
 impl Random {
-    pub(crate) fn new(seed: u64) -> Random {
+    pub fn new(seed: u64) -> Random {
         let mut random = Random { state: [0; 4] };
         random.seed(seed);
         random
     }
 
-    pub(crate) fn seed(&mut self, seed: u64) {
+    pub fn seed(&mut self, seed: u64) {
         let mut x = seed;
         for slot in &mut self.state {
             x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -83,7 +83,7 @@ impl Random {
         }
     }
 
-    pub(crate) fn next(&mut self) -> u64 {
+    pub fn draw(&mut self) -> u64 {
         let s = &mut self.state;
         let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
         let t = s[1] << 17;

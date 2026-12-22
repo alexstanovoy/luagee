@@ -1,16 +1,16 @@
 //! The syntax tree the parser builds and the compiler reads.
 
-pub(crate) type Name = Box<[u8]>;
+pub type Name = Box<[u8]>;
 
 #[derive(Debug, Default)]
-pub(crate) struct Block {
-    pub(crate) statements: Vec<Statement>,
+pub struct Block {
+    pub statements: Vec<Statement>,
     /// The final `return`, with its line.
-    pub(crate) ret: Option<(Vec<Expr>, u32)>,
+    pub ret: Option<(Vec<Expr>, u32)>,
 }
 
 #[derive(Debug)]
-pub(crate) enum Statement {
+pub enum Statement {
     /// A function call used as a statement.
     Call(Expr),
     Local {
@@ -70,22 +70,22 @@ pub(crate) enum Statement {
 }
 
 #[derive(Debug)]
-pub(crate) struct FunctionBody {
-    pub(crate) params: Vec<Name>,
-    pub(crate) vararg: bool,
-    pub(crate) body: Block,
-    pub(crate) line: u32,
-    pub(crate) end_line: u32,
+pub struct FunctionBody {
+    pub params: Vec<Name>,
+    pub vararg: bool,
+    pub body: Block,
+    pub line: u32,
+    pub end_line: u32,
 }
 
 #[derive(Debug)]
-pub(crate) struct Expr {
-    pub(crate) kind: ExprKind,
-    pub(crate) line: u32,
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BinOp {
+pub enum BinOp {
     Add,
     Sub,
     Mul,
@@ -104,14 +104,14 @@ pub(crate) enum BinOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnOp {
+pub enum UnOp {
     Neg,
     Not,
     Len,
 }
 
 #[derive(Debug)]
-pub(crate) enum ExprKind {
+pub enum ExprKind {
     Nil,
     True,
     False,
@@ -130,13 +130,13 @@ pub(crate) enum ExprKind {
 }
 
 #[derive(Debug)]
-pub(crate) enum Field {
+pub enum Field {
     Positional(Expr),
     Keyed(Expr, Expr),
 }
 
 impl Expr {
-    pub(crate) fn suffix_receiver(&self) -> Option<&Expr> {
+    pub fn suffix_receiver(&self) -> Option<&Expr> {
         match &self.kind {
             ExprKind::Index(receiver, _)
             | ExprKind::Call(receiver, _)
@@ -146,7 +146,7 @@ impl Expr {
     }
 
     /// Whether the expression can give several values (a call or `...` not in parentheses).
-    pub(crate) fn is_multi(&self) -> bool {
+    pub fn is_multi(&self) -> bool {
         matches!(
             self.kind,
             ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Dots

@@ -147,8 +147,9 @@ pub(crate) fn fmod_fuel(a: f64, b: f64) -> u64 {
 }
 
 /// Formats integers in `(-1e14, 1e14)` (excluding `-0.0`) into a stack buffer with no heap allocation.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn format_int_bytes(number: f64, buf: &mut [u8; 24]) -> Option<&[u8]> {
+pub fn format_int_bytes(number: f64, buf: &mut [u8; 24]) -> Option<&[u8]> {
     if number.abs() < 1e14 && !(number == 0.0 && number.is_sign_negative()) {
         let integer = number as i64;
         if (integer as f64) == number {
@@ -250,9 +251,10 @@ pub fn pow_with(mode: crate::MathMode, a: f64, b: f64) -> f64 {
 
 /// LuaJIT's 32-bit signed integer conversion: out-of-range and non-finite values become `i32::MIN`
 /// (x86-64's "integer indefinite").
+#[doc(hidden)]
 #[must_use]
 #[inline]
-pub(crate) fn to_int32_indefinite(n: f64) -> i32 {
+pub fn to_int32_indefinite(n: f64) -> i32 {
     if (-2_147_483_648.0..2_147_483_648.0).contains(&n) {
         n as i32
     } else {
@@ -274,9 +276,10 @@ pub fn to_integer(number: f64) -> Option<i64> {
 }
 
 /// Fast zero-based array index when `number` is an exact positive integer fitting in `1..=u32::MAX`.
+#[doc(hidden)]
 #[must_use]
 #[inline(always)]
-pub(crate) fn to_array_index(number: f64) -> Option<usize> {
+pub fn to_array_index(number: f64) -> Option<usize> {
     let index = number as u32;
     if index >= 1 && f64::from(index) == number {
         Some(index as usize - 1)

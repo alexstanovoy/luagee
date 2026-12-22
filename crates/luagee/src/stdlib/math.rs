@@ -147,7 +147,7 @@ fn extremum(vm: &mut Vm, args: Args, better: fn(f64, f64) -> bool) -> Result<usi
 }
 
 fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let unit = math::unit(vm.random.next());
+    let unit = math::unit(vm.random.draw());
     let value = match args.count {
         0 => unit,
         1 | 2 => {

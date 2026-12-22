@@ -94,6 +94,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[doc(hidden)]
+pub mod aot;
+#[doc(hidden)]
 mod ast;
 mod compiler;
 mod error;
@@ -109,6 +112,7 @@ pub mod number;
 mod parser;
 mod proto;
 mod root;
+#[doc(hidden)]
 mod stdlib;
 mod table;
 mod table_reads;

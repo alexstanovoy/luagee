@@ -438,7 +438,7 @@ fn tonumber(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 /// `tonumber(s, base)`: an optional sign and `0x` (base 16), digits in the base, surrounding whitespace.
-fn parse_in_base(text: &[u8], base: u32) -> Option<f64> {
+pub fn parse_in_base(text: &[u8], base: u32) -> Option<f64> {
     let text = std::str::from_utf8(text)
         .ok()?
         .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
@@ -539,7 +539,7 @@ pub(crate) fn compile(
 
 /// Lua's chunk names as LuaJIT shortens them (`lj_debug_shortname`, with LuaJIT's LUA_IDSIZE of 60): `=name` as is,
 /// `@file` as the file (its last part when long), anything else as `[string "first line..."]`.
-pub(crate) fn chunk_id(name: &[u8]) -> String {
+pub fn chunk_id(name: &[u8]) -> String {
     const ID_SIZE: usize = 60;
     // C's strings end at the first NUL.
     fn c_string(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

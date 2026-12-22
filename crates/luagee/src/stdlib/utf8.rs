@@ -16,7 +16,7 @@ use crate::work;
 const MAX_UNICODE: u32 = 0x10_FFFF;
 
 /// Exact Lua pattern matching a single UTF-8 byte sequence (`UTF8PATT`).
-const CHAR_PATTERN: &[u8] = b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*";
+pub const CHAR_PATTERN: &[u8] = b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*";
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let library = vm.library(
@@ -37,12 +37,12 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
 }
 
 #[inline]
-fn is_cont(byte: u8) -> bool {
+pub fn is_cont(byte: u8) -> bool {
     (byte & 0xC0) == 0x80
 }
 
 /// Lua 5.3 `u_posrelat`: converts relative (negative) 1-based byte positions to 1-based positions (or `0` before start).
-fn posrelat(pos: i64, len: usize) -> i64 {
+pub fn posrelat(pos: i64, len: usize) -> i64 {
     if pos >= 0 {
         pos
     } else if pos.unsigned_abs() > len as u64 {
@@ -55,7 +55,7 @@ fn posrelat(pos: i64, len: usize) -> i64 {
 /// Decodes one UTF-8 sequence starting at `bytes[0]`, returning `(codepoint, byte_width)`.
 /// Matches PUC-Rio Lua 5.3 `utf8_decode`: rejects overlong sequences, truncated/invalid continuations,
 /// stray continuation bytes, 5/6-byte sequences, and codepoints `> 0x10FFFF`.
-fn utf8_decode(bytes: &[u8]) -> Option<(u32, usize)> {
+pub fn utf8_decode(bytes: &[u8]) -> Option<(u32, usize)> {
     const LIMITS: [u32; 4] = [0xFF, 0x7F, 0x7FF, 0xFFFF];
     let b0 = *bytes.first()?;
     if b0 < 0x80 {

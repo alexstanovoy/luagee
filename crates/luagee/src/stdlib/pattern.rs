@@ -7,7 +7,7 @@ use crate::vm::LuaError;
 pub(crate) const MAX_CAPTURES: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Capture {
+pub enum Capture {
     /// A substring: start and length.
     Span(usize, usize),
     /// `()`: a position.
@@ -16,7 +16,7 @@ pub(crate) enum Capture {
 }
 
 /// A pattern error: a message for the caller to raise, or a limit.
-pub(crate) enum PatternError {
+pub enum PatternError {
     Message(&'static str),
     Limit(Limit),
 }
@@ -31,14 +31,20 @@ impl PatternError {
 }
 
 /// Fixed storage for Lua's bounded number of captures.
-pub(crate) struct CaptureBuf {
+pub struct CaptureBuf {
     captures: [Capture; MAX_CAPTURES],
     len: usize,
 }
 
+impl Default for CaptureBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CaptureBuf {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             captures: [Capture::Position(0); MAX_CAPTURES],
             len: 0,
@@ -46,12 +52,12 @@ impl CaptureBuf {
     }
 
     #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -61,7 +67,7 @@ impl CaptureBuf {
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, index: usize) -> Option<Capture> {
+    pub fn get(&self, index: usize) -> Option<Capture> {
         self.captures[..self.len].get(index).copied()
     }
 
@@ -82,13 +88,13 @@ impl CaptureBuf {
     }
 }
 
-pub(crate) struct Matcher<'a> {
+pub struct Matcher<'a> {
     pub(crate) source: &'a [u8],
     pattern: &'a [u8],
     captures: CaptureBuf,
     depth: u32,
     max_depth: u32,
-    pub(crate) fuel: u64,
+    pub fuel: u64,
     fuel_limit: Limit,
 }
 
@@ -161,7 +167,7 @@ const CLASS_SET: [[u64; 4]; 11] = {
 
 /// Compiled 256-bit character set for `[...]` items.
 #[derive(Clone, Copy)]
-pub(crate) struct CharSet([u64; 4]);
+pub struct CharSet([u64; 4]);
 
 impl CharSet {
     #[inline(always)]
@@ -233,7 +239,7 @@ impl CharSet {
 
 /// Precompiled single-byte matcher for repeated items (`*`, `+`, `-`) and unanchored prefiltering.
 #[derive(Clone, Copy)]
-pub(crate) enum ItemPred {
+pub enum ItemPred {
     Any,
     Byte(u8),
     Class(u16),
@@ -257,7 +263,7 @@ impl ItemPred {
 
 /// Fast prefilter derived from the leading mandatory item of an unanchored pattern.
 #[derive(Clone, Copy)]
-pub(crate) enum FirstItem {
+pub enum FirstItem {
     None,
     Prefix(ItemPred),
     ExactSingle(ItemPred),
@@ -351,7 +357,7 @@ fn single_match(c: Option<u8>, pattern: &[u8], p: usize, end: usize) -> bool {
 }
 
 impl<'a> Matcher<'a> {
-    pub(crate) fn new(
+    pub fn new(
         source: &'a [u8],
         pattern: &'a [u8],
         max_depth: u32,
@@ -370,17 +376,17 @@ impl<'a> Matcher<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn captures(&self) -> &CaptureBuf {
+    pub fn captures(&self) -> &CaptureBuf {
         &self.captures
     }
 
     #[inline(always)]
-    pub(crate) fn take_captures(&mut self) -> CaptureBuf {
-        std::mem::replace(&mut self.captures, CaptureBuf::new())
+    pub fn take_captures(&mut self) -> CaptureBuf {
+        std::mem::take(&mut self.captures)
     }
 
     #[inline(always)]
-    pub(crate) fn clear_captures(&mut self) {
+    pub fn clear_captures(&mut self) {
         self.captures.clear();
     }
 
@@ -463,7 +469,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// Precompiles the leading mandatory item of an unanchored pattern so search loops can skip non-matching bytes.
-    pub(crate) fn prepare_unanchored(&mut self) -> Result<FirstItem, PatternError> {
+    pub fn prepare_unanchored(&mut self) -> Result<FirstItem, PatternError> {
         if self.pattern.is_empty() || self.max_depth == 0 {
             return Ok(FirstItem::None);
         }
@@ -505,11 +511,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// Advances from `s` to the first source byte matching `pred`, paying 1 fuel per skipped byte.
-    pub(crate) fn skip_to(
-        &mut self,
-        s: usize,
-        pred: ItemPred,
-    ) -> Result<Option<usize>, PatternError> {
+    pub fn skip_to(&mut self, s: usize, pred: ItemPred) -> Result<Option<usize>, PatternError> {
         if s >= self.source.len() {
             return Ok(None);
         }
@@ -557,7 +559,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// Tries to match the pattern from `p` against the source from `s`; the end of the match, if any.
-    pub(crate) fn run(&mut self, s: usize, p: usize) -> Step {
+    pub fn run(&mut self, s: usize, p: usize) -> Step {
         self.captures.clear();
         self.do_match(s, p)
     }
@@ -805,7 +807,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// Checks no capture is left open after a match.
-    pub(crate) fn check_captures(&self) -> Result<(), PatternError> {
+    pub fn check_captures(&self) -> Result<(), PatternError> {
         for i in 0..self.captures.len() {
             if matches!(self.captures.get(i), Some(Capture::Unfinished(_))) {
                 return Err(PatternError::Message("unfinished capture"));
@@ -816,7 +818,7 @@ impl<'a> Matcher<'a> {
 }
 
 /// Whether a pattern has no special characters (then `find` searches plainly).
-pub(crate) fn is_plain(pattern: &[u8]) -> bool {
+pub fn is_plain(pattern: &[u8]) -> bool {
     !pattern.iter().any(|c| {
         crate::work::visit(crate::work::Work::Bytes, 1);
         b"^$*+?.([%-".contains(c)

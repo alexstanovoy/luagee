@@ -271,6 +271,11 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
         heap_failure = vec![0usize; needle.len()];
         &mut heap_failure
     };
+    Ok(knuth_morris_pratt(haystack, needle, failure))
+}
+
+/// [`search`]'s scan: `failure` has the needle's length and starts zeroed.
+pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize]) -> Option<usize> {
     let mut k = 0;
     for i in 1..needle.len() {
         while k > 0 && needle[i] != needle[k] {
@@ -289,11 +294,11 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
         if c == needle[matched] {
             matched += 1;
             if matched == needle.len() {
-                return Ok(Some(i + 1 - needle.len()));
+                return Some(i + 1 - needle.len());
             }
         }
     }
-    Ok(None)
+    None
 }
 
 // --- patterns ------------------------------------------------------------------------------------------------
@@ -371,7 +376,8 @@ pub(crate) fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Match
     )
 }
 
-fn run_find(
+/// Where a pattern first matches from `init`: its start and end.
+pub fn run_find(
     m: &mut Matcher<'_>,
     init: usize,
     anchored: bool,
@@ -762,15 +768,42 @@ fn add_value_sync(
 
 // --- format --------------------------------------------------------------------------------------------------
 
+/// One `%` item's flags, width and precision.
 #[derive(Default)]
-struct Spec {
-    left: bool,
+pub struct Spec {
+    pub left: bool,
     plus: bool,
     space: bool,
     alternate: bool,
-    zero: bool,
-    width: usize,
-    precision: Option<usize>,
+    pub zero: bool,
+    pub width: usize,
+    pub precision: Option<usize>,
+}
+
+/// A number's text before padding: a sign or radix prefix (zeros go after it) and the digits.
+pub struct Rendered {
+    prefix: [u8; 3],
+    prefix_len: usize,
+    pub body: String,
+    /// Whether the `0` flag pads with zeros.
+    pub numeric: bool,
+}
+
+impl Rendered {
+    fn new(prefix: &[u8], body: String, numeric: bool) -> Self {
+        let mut stored = [0u8; 3];
+        stored[..prefix.len()].copy_from_slice(prefix);
+        Self {
+            prefix: stored,
+            prefix_len: prefix.len(),
+            body,
+            numeric,
+        }
+    }
+
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix[..self.prefix_len]
+    }
 }
 
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -821,7 +854,7 @@ fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {
     vm.error(format!("invalid option '{shown}' to 'format'"))
 }
 
-fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
+pub fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
     let mut spec = Spec::default();
     while let Some((&flag, tail)) = text.split_first() {
         match flag {
@@ -889,21 +922,28 @@ fn format_item(
         crate::work::Work::Steps,
         (conversion_fuel + rendering) as usize,
     );
+    if conversion == b'c' {
+        let byte = [number::to_int32_indefinite(n) as u8];
+        return write_padded(vm, out, spec, b"", &byte, false);
+    }
+    let text = render_number(n, conversion, spec);
+    write_padded(
+        vm,
+        out,
+        spec,
+        text.prefix(),
+        text.body.as_bytes(),
+        text.numeric,
+    )
+}
+
+/// The text of a number under one of the conversions `diuoxXaAeEfFgG`.
+pub fn render_number(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     match conversion {
-        b'd' | b'i' => format_integer(vm, out, number::to_int64(n), spec),
-        b'u' | b'o' | b'x' | b'X' => {
-            format_unsigned(vm, out, number::to_uint64(n), conversion, spec)
-        }
-        b'c' => write_padded(
-            vm,
-            out,
-            spec,
-            b"",
-            &[number::to_int32_indefinite(n) as u8],
-            false,
-        ),
-        b'a' | b'A' => format_hex_float(vm, out, n, conversion == b'A', spec),
-        _ => format_float(vm, out, n, conversion, spec),
+        b'd' | b'i' => format_integer(number::to_int64(n), spec),
+        b'u' | b'o' | b'x' | b'X' => format_unsigned(number::to_uint64(n), conversion, spec),
+        b'a' | b'A' => format_hex_float(n, conversion == b'A', spec),
+        _ => format_float(n, conversion, spec),
     }
 }
 
@@ -974,26 +1014,14 @@ fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
     }
 }
 
-fn format_integer(vm: &mut Vm, out: &mut VmBuf, n: i64, spec: &Spec) -> Result<(), LuaError> {
+fn format_integer(n: i64, spec: &Spec) -> Rendered {
     let mut digits = n.unsigned_abs().to_string();
     apply_int_precision(&mut digits, n == 0, spec);
-    write_padded(
-        vm,
-        out,
-        spec,
-        sign_of(n < 0, spec).as_bytes(),
-        digits.as_bytes(),
-        spec.precision.is_none(),
-    )
+    let sign = sign_of(n < 0, spec).as_bytes();
+    Rendered::new(sign, digits, spec.precision.is_none())
 }
 
-fn format_unsigned(
-    vm: &mut Vm,
-    out: &mut VmBuf,
-    n: u64,
-    conversion: u8,
-    spec: &Spec,
-) -> Result<(), LuaError> {
+fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> Rendered {
     let mut digits = match conversion {
         b'u' => n.to_string(),
         b'o' => format!("{n:o}"),
@@ -1007,24 +1035,11 @@ fn format_unsigned(
         b'X' if spec.alternate && n != 0 => b"0X",
         _ => b"",
     };
-    write_padded(
-        vm,
-        out,
-        spec,
-        prefix,
-        digits.as_bytes(),
-        spec.precision.is_none(),
-    )
+    Rendered::new(prefix, digits, spec.precision.is_none())
 }
 
 /// C's `%e`, `%f` and `%g` on a double: Rust's correctly rounded digits, laid out as C does.
-fn format_float(
-    vm: &mut Vm,
-    out: &mut VmBuf,
-    n: f64,
-    conversion: u8,
-    spec: &Spec,
-) -> Result<(), LuaError> {
+fn format_float(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     let upper = conversion.is_ascii_uppercase();
     let sign = if n.is_nan() {
         if spec.space { " " } else { "" }
@@ -1038,7 +1053,7 @@ fn format_float(
             (false, true) => "INF",
             (false, false) => "inf",
         };
-        return write_padded(vm, out, spec, sign.as_bytes(), text.as_bytes(), false);
+        return Rendered::new(sign.as_bytes(), text.to_owned(), false);
     }
     let precision = spec.precision.unwrap_or(6);
     let mut body = number::format_float_body(
@@ -1050,22 +1065,16 @@ fn format_float(
     if upper {
         body.make_ascii_uppercase();
     }
-    write_padded(vm, out, spec, sign.as_bytes(), body.as_bytes(), true)
+    Rendered::new(sign.as_bytes(), body, true)
 }
 
 /// `%a`, as LuaJIT writes it, from the bits alone: a subnormal normalized to a leading 1, the 13 hex digits of the
 /// mantissa without trailing zeros (or rounded half up to the precision, a carry making the leading digit 2), and the
 /// binary exponent in decimal.
-fn format_hex_float(
-    vm: &mut Vm,
-    out: &mut VmBuf,
-    n: f64,
-    upper: bool,
-    spec: &Spec,
-) -> Result<(), LuaError> {
+fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> Rendered {
     const FRACTION: u64 = (1 << 52) - 1;
     if !n.is_finite() {
-        return format_float(vm, out, n, if upper { b'E' } else { b'e' }, spec);
+        return format_float(n, if upper { b'E' } else { b'e' }, spec);
     }
     let bits = n.to_bits();
     let sign = sign_of(bits >> 63 == 1, spec);
@@ -1114,7 +1123,7 @@ fn format_hex_float(
     if upper {
         body.make_ascii_uppercase();
     }
-    write_padded(vm, out, spec, &prefix[..n_sign + 2], body.as_bytes(), true)
+    Rendered::new(&prefix[..n_sign + 2], body, true)
 }
 
 /// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.
@@ -1133,7 +1142,8 @@ fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     out.push(vm, b'"')
 }
 
-fn quoted_byte(byte: u8, next: Option<&u8>) -> ([u8; 4], usize) {
+/// `%q`'s escape of one byte and its length, which depends on whether a digit follows.
+pub fn quoted_byte(byte: u8, next: Option<&u8>) -> ([u8; 4], usize) {
     match byte {
         b'"' | b'\\' | b'\n' => ([b'\\', byte, 0, 0], 2),
         0 if !next.is_some_and(u8::is_ascii_digit) => ([b'\\', b'0', 0, 0], 2),
