@@ -34,6 +34,8 @@ pub(super) struct Places {
     pub next: u32,
     /// The blocks the last sweep left something in.
     held: Vec<bool>,
+    /// How long the arena was when its free places were withdrawn: up to there nothing was made since.
+    withdrawn: usize,
 }
 
 impl Places {
@@ -53,12 +55,13 @@ impl Places {
             0 => arena.len(),
             next => next as usize,
         };
+        let withdrawn = take(&mut self.withdrawn);
         let mut live = 0;
         let blocks = arena[kept..].chunks_mut(BLOCK);
         self.held.resize(blocks.len(), true);
         for (n, (block, held)) in blocks.zip(&mut self.held).enumerate().rev() {
             let start = kept + n * BLOCK;
-            if start >= untouched && !*held {
+            if (start >= untouched || start + BLOCK <= withdrawn) && !*held {
                 // Its links are there, but for the last, which leads out of it.
                 if let Some(last) = block.last_mut() {
                     link(last, replace(&mut self.next, start as u32));
@@ -76,6 +79,11 @@ impl Places {
             }
         }
         live
+    }
+
+    /// Has the next objects made at the end of an arena of some length, and leaves alone what is free in it.
+    fn withdraw(&mut self, len: usize) {
+        (self.next, self.withdrawn) = (0, len);
     }
 }
 
@@ -250,7 +258,14 @@ impl Vm {
                 m.weak.push((i, weak));
             }
             if !weak.values {
-                m.gray.extend(t.arr.iter().filter(|v| v.is_object()));
+                for item in &t.arr {
+                    // Strings lead nowhere: many are seen here, and none has to wait.
+                    if item.is_heap_str() {
+                        self.strs[item.at()].mark = m.epoch;
+                    } else if item.is_object() {
+                        m.gray.push(*item);
+                    }
+                }
             }
             for entry in t.entries() {
                 if !weak.keys && entry.key.is_object() {
@@ -482,7 +497,7 @@ impl Vm {
                 (&mut free.threads, threads.len()),
             ] {
                 if len <= UNUSED {
-                    places.next = 0;
+                    places.withdraw(len);
                 }
             }
         }
