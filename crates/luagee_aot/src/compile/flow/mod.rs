@@ -1765,7 +1765,9 @@ impl<'a> Flow<'a> {
                 }
                 self.leave_loop();
                 self.facts = before;
-                self.assume(condition, false);
+                if !leaves(body) {
+                    self.assume(condition, false);
+                }
                 // Without a `break` a loop on a true condition never ends.
                 return tested.has(NIL | ty::FALSE) || tested.is_bottom() || leaves(body);
             }
@@ -2036,10 +2038,13 @@ impl<'a> Flow<'a> {
             // Only the end gives a nil value, with a nil key.
             *value = value.without(NIL);
         }
-        if let ([key, value, ..], true) = (vars, pairs && self.is_fixed(vars[0])) {
+        if let (true, &[key, value, ..]) = (pairs, vars)
+            && self.is_fixed(key)
+            && self.is_fixed(value)
+        {
             self.listings.push(Listing {
-                key: *key,
-                value: *value,
+                key,
+                value,
                 tables: given.get(1).keep(TABLE),
             });
         }
@@ -2129,8 +2134,10 @@ impl<'a> Flow<'a> {
             let (mine, theirs) = (self.variable(var), self.types[other.id].clone());
             if equal {
                 let mut ty = mine.keep(theirs.tags);
-                if theirs.only(NUM) && theirs.num.constant().is_some() {
+                if let (true, Some(n)) = (theirs.only(NUM), theirs.num.constant()) {
                     ty.num = theirs.num;
+                    // -0 equals 0, and stays what it is.
+                    ty.num.neg_zero = n == 0.0 && mine.num.neg_zero;
                 }
                 self.learn(var, ty);
             } else if theirs.only(NIL) {

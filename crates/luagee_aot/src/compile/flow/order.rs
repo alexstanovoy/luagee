@@ -162,7 +162,7 @@ impl Clock<'_, '_> {
                 // What follows may be gone back to.
                 runs = Runs::AnyTimes;
             }
-            let mut leaves = false;
+            let mut leaves = matches!(statement, Stat::Goto(_) | Stat::Return(..) | Stat::Break);
             if let Stat::If { arms, otherwise } = statement {
                 leaves |= self.conditional(arms, otherwise.as_ref(), runs);
             } else {
