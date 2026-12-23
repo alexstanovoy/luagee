@@ -549,7 +549,10 @@ impl Emit<'_, '_> {
         if let Some(name) = key.ty.one_string().cloned() {
             match self.static_field(&o.ty, &name) {
                 Ok(Some(slot)) => return self.set_static(&name, slot, &v),
-                Err(()) => return self.line(&format!("vm.put({t}, {k}, {v});")),
+                Err(()) => {
+                    let fails = self.fails();
+                    return self.line(&format!("vm.put({t}, {k}, {v}){fails};"));
+                }
                 Ok(None) => {}
             }
             match self.slot(&o.ty, &name) {
@@ -560,7 +563,8 @@ impl Emit<'_, '_> {
                 Some(None) => {}
                 None => {
                     let hint = self.hint(&o.ty, &name);
-                    self.line(&format!("vm.put_field({t}, {k}, {hint}, {v});"));
+                    let fails = self.fails();
+                    self.line(&format!("vm.put_field({t}, {k}, {hint}, {v}){fails};"));
                 }
             }
             if name.starts_with(b"__") {
@@ -574,14 +578,14 @@ impl Emit<'_, '_> {
             self.line(&format!("if !vm.put_at({t}, {k}, {place}, {v}) {{"));
         }
         match key.ty.only(NUM) {
-            true if key.is_int() => self.line(&format!(
-                "vm.put_int({t}, {}, {v});",
-                self.to(key, Repr::Int)
-            )),
-            true if !key.ty.num.nan => self.line(&format!(
-                "vm.put_num({t}, {}, {v});",
-                self.to(key, Repr::Float)
-            )),
+            true if key.is_int() => {
+                let (i, fails) = (self.to(key, Repr::Int), self.fails());
+                self.line(&format!("vm.put_int({t}, {i}, {v}){fails};"));
+            }
+            true if !key.ty.num.nan => {
+                let (n, fails) = (self.to(key, Repr::Float), self.fails());
+                self.line(&format!("vm.put_num({t}, {n}, {v}){fails};"));
+            }
             _ if key.ty.has(NUM) || key.ty.is_bottom() => {
                 let fails = self.fails_at(&site);
                 self.line(&format!("vm.set({t}, {k}, {v}){fails};"));
@@ -591,7 +595,8 @@ impl Emit<'_, '_> {
                     let fails = self.fails_at(&site);
                     self.line(&format!("vm.check_key({k}){fails};"));
                 }
-                self.line(&format!("vm.put({t}, {k}, {v});"));
+                let fails = self.fails();
+                self.line(&format!("vm.put({t}, {k}, {v}){fails};"));
             }
         }
         if again.is_some() {
@@ -673,9 +678,9 @@ impl Emit<'_, '_> {
             self.line(&format!("vm.loosen({});", made.code));
         }
         for (i, item) in rest.iter().enumerate() {
-            let v = self.value(item);
+            let (v, fails) = (self.value(item), self.fails());
             self.line(&format!(
-                "vm.put_int({}, {}, {v});",
+                "vm.put_int({}, {}, {v}){fails};",
                 made.code,
                 whole + i + 1
             ));
@@ -697,14 +702,19 @@ impl Emit<'_, '_> {
             if numbered {
                 let end = keyed.get(i + 1).map_or(items.len(), |(.., before)| *before);
                 for (i, item) in items.iter().enumerate().take(end).skip(*before) {
-                    let v = self.value(item);
-                    self.line(&format!("vm.put_int({}, {}, {v});", made.code, i + 1));
+                    let (v, fails) = (self.value(item), self.fails());
+                    self.line(&format!(
+                        "vm.put_int({}, {}, {v}){fails};",
+                        made.code,
+                        i + 1
+                    ));
                 }
             }
         }
         if let Some(Values::Stack { base, n } | Values::Varargs { base, n }) = tail {
+            let fails = self.fails();
             self.line(&format!(
-                "vm.extend({}, {}, {base}, {n});",
+                "vm.extend({}, {}, {base}, {n}){fails};",
                 made.code,
                 items.len()
             ));
@@ -720,9 +730,10 @@ impl Emit<'_, '_> {
         self.datas.push(data);
         let ty = self.ty(e).clone();
         let code = format!(
-            "vm.build(&D{}, &[{}])",
+            "vm.build(&D{}, &[{}]){}",
             self.datas.len() - 1,
-            holes.join(", ")
+            holes.join(", "),
+            self.fails()
         );
         let class = self.flow.classes_of(&ty).first().copied().unwrap_or(0);
         match self.plan.classes[class].index {

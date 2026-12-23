@@ -194,13 +194,14 @@ fn first_difference(printed: &[u8], expected: &[u8]) -> usize {
     line + 1
 }
 
-enum Expectation {
+/// How a hostile script must end.
+pub enum Expectation {
     Limit(Limit),
     Error(String),
     Ok(String),
 }
 
-fn expectation(script: &Path, source: &[u8]) -> Result<Expectation, String> {
+pub fn expectation(script: &Path, source: &[u8]) -> Result<Expectation, String> {
     let first = source.split(|&c| c == b'\n').next().unwrap_or_default();
     let first = String::from_utf8_lossy(first);
     let unknown = |what: &str| Err(format!("{}: {what}", script.display()));

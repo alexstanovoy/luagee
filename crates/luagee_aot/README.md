@@ -5,7 +5,7 @@ An ahead-of-time compiler from Lua 5.1 / LuaJIT-dialect source to safe Rust. It 
 - **Safe**: the compiler, the runtime and every line of generated code are under `#![forbid(unsafe_code)]`.
 - **Deterministic**: a compiled program prints what [`luagee`](../luagee) prints, whatever the hash seed, the moment of a collection or the processor.
 - **Fuel, if asked for**: `--fuel` makes a program count what it does and stop at a limit. Without it neither the generated code nor the runtime has a single instruction for that.
-- **Not a sandbox**: compiled programs have no memory limit. Run hostile Lua on the interpreter.
+- **Bounded memory**: what a program holds is counted, and a program that would hold more than its limit ends before it does. With fuel, no program can take more of a machine than it was given. The compiler itself has no limits: compile the source of strangers where that does no harm.
 
 ## Use
 
@@ -17,6 +17,8 @@ cargo run --release -p luagee_aot -- --emit hello.lua     # the Rust module itse
 ```
 
 `--path DIR` adds a folder to look for modules in, `--fuel` counts fuel, `-O LEVEL`, `--cpu` and `--target` are rustc's; `--help` lists the rest. The tool replaces no file but an executable, and writes a project only into a folder of its own. An executable built with `--fuel` stops with `out of fuel` after `LUAGEE_AOT_FUEL` units.
+
+A program may hold 256 MiB, as on the interpreter. `--memory BYTES` builds one that may hold another amount, `LUAGEE_AOT_MEMORY` chooses for one run, and a host's `Limits::memory` for its interpreter. What needs more stops with `out of memory`.
 
 `^`, `math.sin`, `math.log` and their kin give the same bits everywhere, as the interpreter's do. `--math-mode native` builds a program that takes them from the system instead, `LUAGEE_AOT_MATH=native` or `deterministic` chooses for one run, and a host's `Limits::math_mode` for its interpreter.
 
@@ -79,11 +81,17 @@ What makes the difference in speed:
 - **Tables are stored as their use allows.** The interpreter's order of keys and its `#t` decide how arrays and maps grow, but a table that is never listed or measured may start its array at any small index and keep short gaps in it. In `t[k] = (t[k] or 0) + 1` the write goes to where the read found the key.
 - **Constant patterns are code.** `string.find`, `match`, `gmatch` and `gsub` with a constant pattern become a matching function.
 - **Coroutines are `async` functions.** Rust makes the state machine; a resume is a call.
-- **The collector only looks where code asks.** It is polled at the ends of loops and at the start of recursive functions, so everything between keeps its objects in registers.
+- **The collector only looks where code asks.** It is polled at the ends of loops, at the start of recursive functions and where one that makes text returns, so everything between keeps its objects in registers.
 
 ## Fuel
 
 A program compiled with `--fuel` pays about one unit for each operation the interpreter runs an instruction for: a function for its body when it is entered, a loop for its body at the end of each round. The runtime charges for what it does in one go (searches, copies, sorting, allocation) at about the interpreter's prices, and before the work if that has no other bound. No `pcall` catches the end of the fuel, and nothing the host can see happens after it. The amount is the same on every run, but it is not the interpreter's: on the benchmark programs it is between 0.4 and 2.6 times that, and work that is left out costs nothing. No loop is left out.
+
+## Memory
+
+The limit is the interpreter's `Limits::memory`, with its meaning: a collection that finds more alive ends the program, and between collections it may hold a quarter more. Tables, strings, closures, captured variables, coroutines with their code and stacks, buffers and what a host's objects say they retain all count, as does the room the runtime keeps for later. Whatever can be large is checked before it is allocated, so a program ends by its own limit and not by the system's. No `pcall` catches that; a host gets `Error::Limit(Limit::Memory)` and can go on with the interpreter, whose next call collects what the last one left.
+
+Making an object costs nothing more for all that: the collector counted bytes before there was a limit. What grows seldom (arenas, tables, stacks) looks at the limit when it grows, and text only from 64 KiB on. Programs need about as much memory as on the interpreter, and most need less.
 
 ## Where it differs from the interpreter
 
@@ -94,7 +102,7 @@ Besides what it refuses:
 - **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block.
 - **The callbacks of `table.sort` and `string.gsub` cannot yield.**
 - **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`.
-- **There is no limit on memory or on the complexity of patterns**, and `package.loaders` is empty.
+- **A pattern that is a constant** may be as complex as it likes: the interpreter's limit holds for those a run computes. `package.loaders` is empty.
 - **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
 - **A `for` loop whose limit may be any number** counts at least 2^48 rounds, which takes days, and then ends with an error.
 - **While a module loads**, `package.loaded` has nothing under its name. A module that requires itself, by way of others or not, gets the interpreter's error.
@@ -108,6 +116,7 @@ Besides what it refuses:
 - **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Lines that are refused are listed in [`tests/skips.txt`](tests/skips.txt), and must still be refused.
 - **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
 - **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
+- **Programs that want all the memory there is**: the interpreter's hostile corpus, and a program for each way to ask for more, under a limit of the system's own (`ulimit -v`) a little above theirs; and programs that make garbage in every place there is, in 2 MiB.
 - **A Rust host's tests**, the same for a compiled program and for the interpreter; and the tool's own, for what it says and writes.
 
 `tools/wasm.sh aot` runs the programs on 32-bit WebAssembly.

@@ -11,7 +11,7 @@
 //!
 //! [pins]: Vm::pin
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use luagee::{
@@ -173,11 +173,8 @@ impl Vm<'_> {
     #[inline]
     fn spent<T>(&self, result: R<T>) -> Result<T, LuaError> {
         result.map_err(|_| {
-            if self.vm.is_spent() {
-                LuaError::Limit(Limit::FuelPerCall)
-            } else {
-                LuaError::Runtime
-            }
+            let limit = self.vm.ended();
+            limit.map_or(LuaError::Runtime, LuaError::Limit)
         })
     }
 
@@ -212,7 +209,8 @@ impl Vm<'_> {
             n: values.len(),
         };
         if a.base + a.n + rt::MARGIN > self.vm.stack.len() {
-            self.vm.stretch(a.base + a.n);
+            let stretched = self.vm.stretch(a.base + a.n);
+            self.spent(stretched)?;
         }
         for (place, value) in self.vm.stack[a.base..].iter_mut().zip(values) {
             *place = (*value).into();
@@ -314,18 +312,29 @@ impl Vm<'_> {
         })
     }
 
+    /// Makes sure that the limit on memory has room for so many bytes more.
+    #[inline]
+    fn admit(&mut self, bytes: usize) -> Result<(), LuaError> {
+        let admitted = self.vm.admit(bytes);
+        self.spent(admitted)
+    }
+
     /// # Errors
     ///
-    /// None: the type is the interpreter's.
+    /// A string that is too long, or for which there is no memory.
     pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+        self.admit(rt::OBJECT)?;
+        let fits = self.vm.check_length(bytes.len());
+        self.spent(fits)?;
         Ok(self.vm.str(bytes).into())
     }
 
     /// # Errors
     ///
-    /// None: the type is the interpreter's.
+    /// The end of the memory.
     #[inline]
     pub fn new_table(&mut self) -> Result<TableId, LuaError> {
+        self.admit(rt::OBJECT)?;
         Ok(TableId(self.vm.new_table(0)))
     }
 
@@ -343,7 +352,7 @@ impl Vm<'_> {
     ///
     /// # Errors
     ///
-    /// A key that is nil or NaN.
+    /// A key that is nil or NaN, or the end of the memory.
     #[inline]
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
         let set = self.vm.set(table.0, key.into(), value.into());
@@ -355,7 +364,7 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn raw_get_field(&mut self, table: TableId, name: &[u8]) -> Result<Value, LuaError> {
-        let name = self.vm.str(name).into();
+        let name = self.new_string(name)?;
         self.raw_get(table, name)
     }
 
@@ -368,7 +377,7 @@ impl Vm<'_> {
         name: &[u8],
         value: Value,
     ) -> Result<(), LuaError> {
-        let name = self.vm.str(name).into();
+        let name = self.new_string(name)?;
         self.raw_set(table, name, value)
     }
 
@@ -433,22 +442,22 @@ impl Vm<'_> {
         Ok(())
     }
 
-    /// A value of the host as an opaque object. The bytes it holds besides are not counted.
+    /// A value of the host as an opaque object that holds `retained` bytes besides.
     ///
     /// # Errors
     ///
-    /// None: the type is the interpreter's.
+    /// The end of the memory.
     pub fn userdata<T: Send + 'static>(
         &mut self,
         data: T,
         metatable: Option<TableId>,
-        _: usize,
+        retained: usize,
     ) -> Result<Value, LuaError> {
         let meta = metatable.map_or(0, |meta| meta.0.at() as u32);
-        Ok(self
-            .vm
-            .new_user(meta, UserData::Host(Box::new(data)))
-            .into())
+        let held = retained.saturating_add(size_of::<T>());
+        self.admit(held.saturating_add(rt::OBJECT))?;
+        let user = self.vm.new_user(meta, UserData::Host(Box::new(data)), held);
+        self.spent(user).map(Value::from)
     }
 
     #[must_use]
@@ -507,6 +516,7 @@ impl Vm<'_> {
         let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
         let top = self.vm.top;
         let a = self.vm.args(&given);
+        let a = self.spent(a)?;
         let called = self.vm.nested(f, a);
         self.vm.top = top;
         let called = called.map_err(|e| self.vm.nowhere(e));
@@ -565,6 +575,7 @@ impl Vm<'_> {
             return Err(self.error("Lua function expected"));
         }
         let copy = Func::new(model.entry, model.quick, model.proto);
+        self.admit(rt::OBJECT)?;
         Ok(self.vm.new_func(copy).into())
     }
 
@@ -587,6 +598,7 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn new_function(&mut self, _: &'static str, f: HostFunction) -> Result<Value, LuaError> {
+        self.admit(rt::OBJECT)?;
         let mut func = Func::new(enter, rt::spill, HOSTED);
         func.up[0] = rt::Value::int(self.vm.x.hosted.add(f) as i64);
         Ok(self.vm.new_func(func).into())
@@ -610,6 +622,12 @@ impl Hosted {
         at
     }
 
+    /// The bytes of the list; what a function holds only the host knows.
+    pub(crate) fn size(&self) -> usize {
+        self.functions.capacity() * size_of::<Option<HostFunction>>()
+            + self.free.capacity() * size_of::<usize>()
+    }
+
     fn get(&self, at: usize) -> HostFunction {
         let function = self.functions[at].as_ref();
         Arc::clone(function.expect("it stays for as long as its value"))
@@ -624,24 +642,36 @@ impl Hosted {
 /// The bytes of strings that lie in their values, for a host that borrows them: each is kept from when it is first asked
 /// for until the next collection. Asking only borrows the state, so this is a tree whose places are filled once.
 #[derive(Default)]
-pub(crate) struct Texts(OnceCell<Box<Text>>);
+pub(crate) struct Texts {
+    first: Place,
+    held: Cell<usize>,
+}
+
+#[derive(Default)]
+struct Place(OnceCell<Box<Text>>);
 
 struct Text {
     value: rt::Value,
     bytes: [u8; 8],
     len: usize,
-    below: [Texts; 4],
+    below: [Place; 4],
 }
 
 impl Texts {
+    /// The bytes it takes.
+    pub(crate) fn size(&self) -> usize {
+        self.held.get()
+    }
+
     fn get(&self, s: rt::Value) -> &[u8] {
-        let mut place = self;
+        let mut place = &self.first;
         // Which way to go at every step: two bits each, spread over all values.
         let mut way = s.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         loop {
             let text = place.0.get_or_init(|| {
                 let (bytes, len) = s.short_bytes();
                 let below = Default::default();
+                self.held.set(self.held.get() + size_of::<Text>());
                 Box::new(Text {
                     value: s,
                     bytes,
@@ -732,12 +762,19 @@ impl Lua {
         Ok(())
     }
 
-    /// The chunk that was compiled from this name and text.
+    /// The chunk that was compiled from this name and text. As with the interpreter, what the host holds without a pin
+    /// may be collected: here that happens after a call that ran out of memory.
     ///
     /// # Errors
     ///
-    /// A text that does not parse, or that was not compiled ahead of time.
+    /// A text that does not parse, or that was not compiled ahead of time; more than the limit on memory that is alive.
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
+        if self.vm.is_over() {
+            self.gives(|vm| {
+                let tidied = vm.vm.tidy_between_calls(&[]);
+                vm.spent(tidied)
+            })?;
+        }
         let text = rt::fingerprint(source);
         let program = self.vm.x.program;
         if let Some(found) = program
@@ -828,7 +865,12 @@ impl Lua {
     ) -> (Result<Vec<Value>, Error>, u64) {
         let (result, spent) = self.with_budget(budget, limit, |vm| {
             let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
+            let kept: Vec<rt::Value> = given.iter().copied().chain([f]).collect();
+            let tidied = vm.vm.tidy_between_calls(&kept);
+            let tidied = tidied.map_err(|e| vm.vm.nowhere(e));
+            vm.spent(tidied)?;
             let a = vm.vm.args(&given);
+            let a = vm.spent(a)?;
             let called = vm.vm.nested(f, a).and_then(|n| vm.vm.burn(0).map(|()| n));
             let called = called.map_err(|e| vm.vm.nowhere(e));
             let n = vm.spent(called)?;
@@ -872,8 +914,11 @@ impl Lua {
 
     /// The error as the host gets it.
     fn taken(&mut self, error: LuaError, limit: Limit) -> Error {
-        if let LuaError::Limit(_) = error {
-            return Error::Limit(limit);
+        if let LuaError::Limit(end) = error {
+            return Error::Limit(match end {
+                Limit::FuelPerCall | Limit::FuelPerTick => limit,
+                _ => end,
+            });
         }
         self.vm.fuel.fill(rt::ENDLESS);
         let error = self.vm.caught(rt::Thrown).unwrap_or(rt::NIL);
@@ -896,9 +941,9 @@ impl Lua {
 
     /// # Errors
     ///
-    /// None: the type is the interpreter's.
+    /// A string that is too long, or for which there is no memory.
     pub fn string(&mut self, bytes: &[u8]) -> Result<Value, Error> {
-        Ok(self.vm.str(bytes).into())
+        self.gives(|vm| vm.new_string(bytes))
     }
 
     /// The bytes of a string.
@@ -994,24 +1039,27 @@ impl Lua {
         self.gives(|vm| vm.unpin(value))
     }
 
-    /// Collects what nobody can reach.
+    /// Collects what nobody can reach, and gives its memory back.
     ///
     /// # Errors
     ///
-    /// What a finalizer raised.
+    /// What a finalizer raised, or more than the limit on memory that is alive.
     pub fn collect(&mut self) -> Result<(), Error> {
-        let collected = self.vm.collect(&[]);
-        collected.map_err(|_| self.taken(LuaError::Runtime, Limit::FuelPerCall))
+        self.gives(|vm| {
+            let collected = vm.vm.collect(&[]);
+            vm.vm.give_back();
+            vm.spent(collected)
+        })
     }
 
     pub fn set_gc_stress(&mut self, stress: GcStress) {
         self.vm.set_stress(stress != GcStress::Off);
     }
 
-    /// The bytes in use, as the runtime counts them.
+    /// The bytes the program holds, which `Limits::memory` bounds.
     #[must_use]
     pub fn memory(&self) -> usize {
-        usize::try_from(self.vm.memory()).unwrap_or(0)
+        usize::try_from(self.vm.held()).unwrap_or(0)
     }
 
     /// Where `print` writes, a line at a time; without one it writes nothing.

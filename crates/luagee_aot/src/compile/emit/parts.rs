@@ -236,7 +236,7 @@ fn with_data(text: &str) -> String {
                 .iter()
                 .map(|(_, store)| format!("{store}, "))
                 .collect();
-            writeln!(kept, "vm.put_all(&[{data}]);").ok();
+            writeln!(kept, "vm.put_all(&[{data}])?;").ok();
         }
         stores.clear();
         kept.push_str(line);
@@ -246,7 +246,7 @@ fn with_data(text: &str) -> String {
 
 /// The table, key and value of a line that stores a constant.
 fn constant_store(line: &str) -> Option<String> {
-    let inner = line.strip_suffix(");\n")?;
+    let inner = line.strip_suffix(")?;\n")?;
     let (key, rest) = match inner.strip_prefix("vm.put_field(") {
         Some(rest) => (None, rest),
         None => {

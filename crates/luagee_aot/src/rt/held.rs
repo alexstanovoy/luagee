@@ -3,6 +3,7 @@
 //! While it does, the tables themselves have none. Two of its tables may be the same one: then the first holds the
 //! items and the other nothing, so whatever a variable lacks is looked for here, among everything the loop holds.
 
+use super::error::R;
 use super::value::{NIL, Value};
 use super::{Vm, num};
 
@@ -70,31 +71,30 @@ impl Vm {
         adds
     }
 
-    /// `t[i] = value` for a key that is not next after the items of its table: a hash entry.
-    #[inline(never)]
-    pub fn put_far_int(&mut self, t: Value, i: i64, value: Value, items: usize) -> bool {
-        let at = num::place(i);
-        if at == items || self.t(t).spans(at, items) {
-            return false;
-        }
-        self.put_hashed(t, Value::int(i), value);
-        true
-    }
-
-    /// `t[i] = value`, when that is no matter of the items at hand.
+    /// `t[i] = value`, when that is no matter of the items at hand. `own` says which of them are the table's, if that is
+    /// sure. They are at hand again after that, also if it failed.
     #[cold]
     #[inline(never)]
     pub fn put_missed<const N: usize>(
         &mut self,
         held: [(Value, Vec<Value>); N],
+        own: usize,
         t: Value,
         i: i64,
         value: Value,
-    ) -> [Vec<Value>; N] {
+    ) -> ([Vec<Value>; N], R<()>) {
+        if let Some((_, items)) = held.get(own) {
+            let (at, len) = (num::place(i), items.len());
+            if at != len && !self.t(t).spans(at, len) {
+                // A hash entry: the items stay where they are.
+                let done = self.put_hashed(t, Value::int(i), value);
+                return (held.map(|(_, items)| items), done);
+            }
+        }
         let tables = std::array::from_fn(|n| held[n].0);
         self.give(held);
-        self.put_int(t, i, value);
-        self.take(tables)
+        let done = self.put_int(t, i, value);
+        (self.take(tables), done)
     }
 
     /// Whether [`Vm::poll`] would collect.

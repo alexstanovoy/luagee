@@ -23,7 +23,7 @@ pub type Quick = fn(&mut Vm, Value, Value, Value, Value, u32) -> R<Value>;
 pub fn spill(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, n: u32) -> R<Value> {
     let a = Args {
         n: n as usize,
-        ..vm.args(&[x, y, z])
+        ..vm.args(&[x, y, z])?
     };
     let n = vm.call(me, a)?;
     Ok(vm.result(a, n))
@@ -37,14 +37,14 @@ pub(super) fn unset(_: &mut Vm, _: Value, _: Args) -> R<usize> {
 impl Vm {
     /// Puts values on the stack for a call.
     #[inline(always)]
-    pub fn args(&mut self, values: &[Value]) -> Args {
-        self.reserve(values.len());
+    pub fn args(&mut self, values: &[Value]) -> R<Args> {
+        self.reserve(values.len())?;
         let base = self.top;
         self.stack[base..base + values.len()].copy_from_slice(values);
-        Args {
+        Ok(Args {
             base,
             n: values.len(),
-        }
+        })
     }
 
     /// Calls a value with arguments at the top of the stack.
@@ -87,7 +87,7 @@ impl Vm {
                 _ = self.error(format!("attempt to call a {} value", f.type_name()));
                 return Err(self.thrown(Kind::NotCallable));
             }
-            self.reserve(a.base + a.n + 1 - self.top.min(a.base));
+            self.reserve(a.base + a.n + 1 - self.top.min(a.base))?;
             self.stack.copy_within(a.base..a.base + a.n, a.base + 1);
             self.stack[a.base] = f;
             a.n += 1;
@@ -168,7 +168,7 @@ impl Vm {
     pub fn ret_many(&mut self, a: Args, values: &[Value]) -> R<usize> {
         let end = a.base + values.len();
         if end + super::MARGIN > self.stack.len() {
-            self.stretch(end);
+            self.stretch(end)?;
         }
         self.ret(a, values)
     }

@@ -3,8 +3,9 @@
 
 use std::mem::{replace, take};
 
-use super::async_rt::{Status, Thread};
+use super::async_rt::{self, Status, Thread};
 use super::error::R;
+use super::memory::{bytes_of, vacant};
 use super::table::{Spare, Table};
 use super::value::{NIL, Value};
 use super::{Cold, Func, Tm, User, Vm};
@@ -27,20 +28,42 @@ const BLOCK: usize = 256;
 /// collector was not told of finds its place empty, not another object that happens to do as well.
 const UNUSED: usize = 2048;
 
+/// What a sweep left in an arena: how many objects, and their bytes, and those the free places keep for the next ones.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lives {
+    pub objects: usize,
+    pub bytes: isize,
+    pub kept: isize,
+}
+
+/// What a sweep finds in a place.
+pub(super) enum Found {
+    /// A living object of this size.
+    Alive(isize),
+    /// Nothing any more; so many bytes stay for the next object there.
+    Dead(isize),
+}
+
+/// What the last sweep left in a block.
+#[derive(Clone, Copy)]
+struct Block {
+    holds: bool,
+    kept: u32,
+}
+
 /// The free places of an arena, each linked to the next one up.
 #[derive(Default)]
 pub(super) struct Places {
     /// The lowest, which the next object takes. 0 is none: the first place of an arena is never free.
     pub next: u32,
-    /// The blocks the last sweep left something in.
-    held: Vec<bool>,
+    blocks: Vec<Block>,
     /// How long the arena was when its free places were withdrawn: up to there nothing was made since.
     withdrawn: usize,
 }
 
 impl Places {
-    /// Frees what is dead behind the first `kept` places of an arena, and gives the bytes of what lives. `look` clears
-    /// a dead object, or tells the size of a living one.
+    /// Frees what is dead behind the first `kept` places of an arena, and tells what lives. `look` clears a dead object,
+    /// or tells the size of a living one.
     ///
     /// Where no object went since the last sweep, all is as that one left it, and a block it emptied is passed over:
     /// a program that needed a large arena once does not pay for it at every collection.
@@ -49,36 +72,75 @@ impl Places {
         arena: &mut [T],
         kept: usize,
         link: impl Fn(&mut T, u32),
-        mut look: impl FnMut(usize, &mut T) -> Option<isize>,
-    ) -> isize {
+        mut look: impl FnMut(usize, &mut T) -> Found,
+    ) -> Lives {
         let untouched = match take(&mut self.next) {
             0 => arena.len(),
             next => next as usize,
         };
         let withdrawn = take(&mut self.withdrawn);
-        let mut live = 0;
+        let mut lives = Lives::default();
         let blocks = arena[kept..].chunks_mut(BLOCK);
-        self.held.resize(blocks.len(), true);
-        for (n, (block, held)) in blocks.zip(&mut self.held).enumerate().rev() {
+        let unknown = Block {
+            holds: true,
+            kept: 0,
+        };
+        self.blocks.resize(blocks.len(), unknown);
+        for (n, (block, left)) in blocks.zip(&mut self.blocks).enumerate().rev() {
             let start = kept + n * BLOCK;
-            if (start >= untouched || start + BLOCK <= withdrawn) && !*held {
+            if (start >= untouched || start + BLOCK <= withdrawn) && !left.holds {
+                lives.kept += left.kept as isize;
                 // Its links are there, but for the last, which leads out of it.
                 if let Some(last) = block.last_mut() {
                     link(last, replace(&mut self.next, start as u32));
                 }
                 continue;
             }
-            *held = false;
+            let (before, mut stays) = (lives.objects, 0);
             for (i, place) in block.iter_mut().enumerate().rev() {
-                if let Some(size) = look(start + i, place) {
-                    live += size;
-                    *held = true;
-                } else {
-                    link(place, replace(&mut self.next, (start + i) as u32));
+                match look(start + i, place) {
+                    Found::Alive(size) => {
+                        lives.bytes += size;
+                        lives.objects += 1;
+                    }
+                    Found::Dead(kept) => {
+                        stays += kept;
+                        link(place, replace(&mut self.next, (start + i) as u32));
+                    }
                 }
             }
+            lives.kept += stays;
+            *left = Block {
+                holds: lives.objects > before,
+                kept: stays as u32,
+            };
         }
-        live
+        lives
+    }
+
+    /// Gives back the end of an arena, behind the last object, and links the free places before it again.
+    pub fn trim<T>(
+        &mut self,
+        arena: &mut Vec<T>,
+        kept: usize,
+        is_free: impl Fn(usize, &T) -> bool,
+        link: impl Fn(&mut T, u32),
+    ) {
+        while arena.len() > kept && is_free(arena.len() - 1, &arena[arena.len() - 1]) {
+            arena.pop();
+        }
+        arena.shrink_to_fit();
+        self.blocks = Vec::new();
+        if self.withdrawn > 0 {
+            self.withdrawn = arena.len();
+            return;
+        }
+        self.next = 0;
+        for (i, place) in arena.iter_mut().enumerate().skip(kept).rev() {
+            if is_free(i, place) {
+                link(place, replace(&mut self.next, i as u32));
+            }
+        }
     }
 
     /// Has the next objects made at the end of an arena of some length, and leaves alone what is free in it.
@@ -103,8 +165,8 @@ struct Marker {
 }
 
 impl Vm {
-    /// Collects once enough was allocated since the last time. `live` is what the polling code still needs. Only a
-    /// finalizer can fail.
+    /// Collects once enough was allocated since the last time. `live` is what the polling code still needs. A finalizer
+    /// can fail, and more can be alive than the limit on memory allows.
     #[inline(always)]
     pub fn poll(&mut self, live: &[Value]) -> R<()> {
         if self.debt > 0 {
@@ -114,12 +176,18 @@ impl Vm {
         }
     }
 
+    /// [`Vm::poll`] in a program without finalizers and weak tables: nothing it can see happens.
+    #[inline(always)]
+    pub fn tidy(&mut self, live: &[Value]) -> R<()> {
+        self.poll(live)
+    }
+
     /// What a host's function holds nobody told the collector: it waits until that function is over.
     #[inline(never)]
     #[cold]
     fn collect_unless_hosting(&mut self, live: &[Value]) -> R<()> {
         if self.x.hosting > 0 {
-            Ok(())
+            self.check_ceiling()
         } else {
             self.collect(live)
         }
@@ -141,12 +209,13 @@ impl Vm {
         self.trace(&mut m);
         self.clear_weak(&m, false);
         let live_bytes = self.sweep(m.epoch);
-        self.debt = if self.x.stress {
-            1
-        } else {
-            -live_bytes.max(FLOOR)
-        };
-        self.x.base = live_bytes - self.debt;
+        (self.debt, self.x.base) = (0, live_bytes);
+        debug_assert_eq!(self.held(), self.measure(), "what is held was counted");
+        self.collect_after(live_bytes.max(FLOOR));
+        if self.x.stress {
+            self.fall_due();
+        }
+        self.check_live()?;
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
@@ -173,9 +242,7 @@ impl Vm {
     pub fn set_stress(&mut self, stress: bool) {
         self.x.stress = stress;
         if stress {
-            let used = self.memory();
-            self.debt = self.debt.max(1);
-            self.x.base = used - self.debt;
+            self.fall_due();
         }
     }
 
@@ -383,7 +450,7 @@ impl Vm {
     #[cold]
     fn run_finalizers(&mut self, live: &[Value]) -> R<()> {
         let base = self.top;
-        self.reserve(live.len());
+        self.reserve(live.len())?;
         self.stack[base..base + live.len()].copy_from_slice(live);
         self.top += live.len();
         let mut outcome = Ok(());
@@ -401,8 +468,9 @@ impl Vm {
         outcome
     }
 
+    /// Frees what is dead. The bytes of the objects that live are returned; what else is held is counted aside.
     fn sweep(&mut self, epoch: u8) -> isize {
-        let strings = self.sweep_strings(epoch);
+        let (strings, lasting) = self.sweep_strings(epoch);
         let Cold {
             free,
             spare,
@@ -418,17 +486,21 @@ impl Vm {
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
         // A table made once keeps its index; what it held is gone with it.
-        for t in self.tables[..*tables]
-            .iter_mut()
-            .filter(|t| t.mark != epoch)
-        {
-            *t = Table::new(0);
+        let mut lasting = lasting;
+        for t in &mut self.tables[..*tables] {
+            if t.mark != epoch {
+                *t = Table::new(0);
+            }
+            lasting += t.storage();
         }
+        lasting += (self.funcs[..*funcs].iter())
+            .map(|f| bytes_of(&f.more))
+            .sum::<isize>();
         *spare = Spare::default();
         let link = |t: &mut Table, next| t.meta = next;
         let tables = free.tables.sweep(&mut self.tables, *tables, link, |_, t| {
             if t.mark == epoch {
-                return Some(super::TABLE_SIZE + t.storage());
+                return Found::Alive(super::TABLE_SIZE + t.storage());
             }
             // A small array's storage serves the next table made here.
             if t.arr.capacity() > 8 {
@@ -446,7 +518,7 @@ impl Vm {
             if *stress {
                 t.slots.fill(NIL);
             }
-            None
+            Found::Dead(t.storage())
         });
         let link = |f: &mut Func, next| f.proto = next;
         let funcs = free.funcs.sweep(&mut self.funcs, *funcs, link, |_, f| {
@@ -457,35 +529,47 @@ impl Vm {
             if *stress && !lives {
                 *f = Func::new(super::call::unset, super::call::spill, 0);
             }
-            f.mark = if lives { epoch } else { FREE };
-            lives.then_some(super::FUNC_SIZE)
+            if lives {
+                f.mark = epoch;
+                return Found::Alive(super::FUNC_SIZE + bytes_of(&f.more));
+            }
+            (f.mark, f.more) = (FREE, Box::default());
+            Found::Dead(0)
         });
         cell_marks.resize(self.cells.len(), 0);
         let link = |cell: &mut Value, next| *cell = Value(u64::from(next));
         let cells = free.cells.sweep(&mut self.cells, 1, link, |i, _| {
             let lives = cell_marks[i] == epoch;
             cell_marks[i] = if lives { epoch } else { FREE };
-            lives.then_some(8)
+            if lives {
+                Found::Alive(super::CELL_SIZE)
+            } else {
+                Found::Dead(0)
+            }
         });
         let users_len = users.len();
         let link = |user: &mut User, next| user.meta = next;
         let users = free.users.sweep(users, 1, link, |_, user| {
             if user.mark == epoch {
-                return Some(super::USER_SIZE);
+                return Found::Alive(user.size());
             }
             *user = User {
                 mark: FREE,
                 ..User::default()
             };
-            None
+            Found::Dead(0)
         });
+        // What a coroutine holds is no part of what the pace of collections follows from: its code's size is not the same
+        // everywhere.
+        let mut suspended = threads[0].size();
         free.threads.sweep(threads, 1, Thread::link, |_, thread| {
             if thread.mark == epoch {
-                return Some(0);
+                suspended += thread.size();
+                return Found::Alive(0);
             }
             thread.release();
             thread.mark = FREE;
-            None
+            Found::Dead(0)
         });
         if *stress {
             for (places, len) in [
@@ -501,6 +585,66 @@ impl Vm {
                 }
             }
         }
-        strings + tables + funcs + cells + users
+        self.x.account.aside = lasting
+            + suspended
+            + tables.kept
+            + self.measure_rest()
+            + vacant(&self.tables, tables.objects, super::TABLE_SIZE)
+            + vacant(&self.funcs, funcs.objects, super::FUNC_SIZE)
+            + vacant(&self.strs, strings.objects, super::STR_SIZE)
+            + vacant(&self.cells, cells.objects, super::CELL_SIZE)
+            + vacant(&self.x.users, users.objects, super::USER_SIZE)
+            + vacant(&self.x.threads, 0, async_rt::PLACE_SIZE);
+        [strings, tables, funcs, cells, users]
+            .iter()
+            .map(|lives| lives.bytes)
+            .sum()
+    }
+
+    /// Gives back all that is only there to be used again: the ends of the arenas, stacks, storage of tables.
+    #[cold]
+    pub(crate) fn give_back(&mut self) {
+        let Cold {
+            free,
+            spare,
+            tables,
+            funcs,
+            constants,
+            cell_marks,
+            users,
+            threads,
+            stacks,
+            scratch,
+            ..
+        } = &mut *self.x;
+        (*spare, *stacks, *scratch) = (Spare::default(), Vec::new(), Vec::new());
+        let link = |t: &mut Table, next| t.meta = next;
+        free.tables
+            .trim(&mut self.tables, *tables, |_, t| t.mark == FREE, link);
+        let link = |f: &mut Func, next| f.proto = next;
+        free.funcs
+            .trim(&mut self.funcs, *funcs, |_, f| f.mark == FREE, link);
+        free.strs.trim(
+            &mut self.strs,
+            *constants,
+            |_, s| s.mark == FREE,
+            super::string::Str::link,
+        );
+        let link = |cell: &mut Value, next| *cell = Value(u64::from(next));
+        free.cells
+            .trim(&mut self.cells, 1, |i, _| cell_marks[i] == FREE, link);
+        cell_marks.truncate(self.cells.len());
+        cell_marks.shrink_to_fit();
+        let link = |user: &mut User, next| user.meta = next;
+        free.users.trim(users, 1, |_, user| user.mark == FREE, link);
+        free.threads
+            .trim(threads, 1, |_, thread| thread.mark == FREE, Thread::link);
+        let needed = (self.top + super::MARGIN).next_power_of_two().max(1024);
+        if self.stack.len() > needed {
+            let mut stack = take(&mut self.stack).into_vec();
+            stack.truncate(needed);
+            self.stack = stack.into();
+        }
+        self.x.account.aside += self.measure() - self.held();
     }
 }

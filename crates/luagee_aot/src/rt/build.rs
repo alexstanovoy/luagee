@@ -4,6 +4,7 @@
 //! form, or a hole for one the code computed before.
 
 use super::Vm;
+use super::error::R;
 use super::table::SLOTS;
 use super::value::{NIL, Value};
 
@@ -66,20 +67,20 @@ const fn kind(part: Value) -> (u64, u64) {
 
 impl Vm {
     /// The table some data describes, and those in it; `holes` are the values that are no constants.
-    pub fn build(&mut self, data: &'static [Value], holes: &[Value]) -> Value {
+    pub fn build(&mut self, data: &'static [Value], holes: &[Value]) -> R<Value> {
         self.read_part(&mut data.iter().copied(), holes)
     }
 
-    fn read_part<I: Iterator<Item = Value>>(&mut self, data: &mut I, holes: &[Value]) -> Value {
+    fn read_part<I: Iterator<Item = Value>>(&mut self, data: &mut I, holes: &[Value]) -> R<Value> {
         let first = data.next().unwrap_or(NIL);
         let (reserved, start) = match kind(first) {
-            (HOLE, k) => return holes[k as usize],
+            (HOLE, k) => return Ok(holes[k as usize]),
             (AT, index) => (
                 Some(index as u32),
                 data.next().map_or(0, |start| kind(start).1),
             ),
             (TABLE, start) => (None, start),
-            _ => return first,
+            _ => return Ok(first),
         };
         let count = |shift: u32| (start >> shift) as usize & ((1 << COUNT) - 1);
         let (layout, items, keys) = ((start >> (2 * COUNT)) as u32, count(COUNT), count(0));
@@ -98,16 +99,16 @@ impl Vm {
             self.tables[t.at()].arr = Vec::with_capacity(items);
         }
         for i in 1..=items {
-            let value = self.read_part(data, holes);
-            self.put_int(t, i as i64, value);
+            let value = self.read_part(data, holes)?;
+            self.put_int(t, i as i64, value)?;
         }
         while let Some(key) = data.next().filter(|key| kind(*key).0 != END) {
-            let value = self.read_part(data, holes);
+            let value = self.read_part(data, holes)?;
             match kind(key) {
                 (SLOT, k) => *self.tables[t.at()].slot_mut(k as usize) = value,
-                _ => self.put(t, key, value),
+                _ => self.put(t, key, value)?,
             }
         }
-        t
+        Ok(t)
     }
 }

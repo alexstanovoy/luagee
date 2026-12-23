@@ -92,9 +92,9 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         loader = own.map_or(NIL, |(_, f)| Value::func(*f));
     }
     if loader == NIL {
-        let module = vm.library_module(name);
+        let module = vm.library_module(name)?;
         if module != NIL {
-            vm.put(LOADED, name, module);
+            vm.put(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
         let mut text = b"module '".to_vec();
@@ -115,10 +115,10 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 impl Vm {
     /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
-    fn library_module(&mut self, name: Value) -> Value {
+    fn library_module(&mut self, name: Value) -> R<Value> {
         let text = self.text(name);
         if text == b"string.buffer" {
-            return super::BUFFER;
+            return Ok(super::BUFFER);
         }
         let extension = std::str::from_utf8(&text)
             .ok()
@@ -126,11 +126,11 @@ impl Vm {
         let Some((extension, f)) =
             extension.and_then(|e| Some((e, super::function("table.*", e)?)))
         else {
-            return NIL;
+            return Ok(NIL);
         };
         let table = super::library("table").unwrap_or(NIL);
-        self.set_field(table, extension, f);
-        f
+        self.set_field(table, extension, f)?;
+        Ok(f)
     }
 
     /// Runs the code of a module that is not loaded, for `require`: what that gave or left in `package.loaded`, or
@@ -152,12 +152,12 @@ impl Vm {
         self.x.loading = loading;
         let result = result?;
         if result != NIL {
-            self.put(LOADED, name, result);
+            self.put(LOADED, name, result)?;
         }
         let mut value = self.get(LOADED, name);
         if value == NIL {
             value = TRUE;
-            self.put(LOADED, name, value);
+            self.put(LOADED, name, value)?;
         }
         Ok(value)
     }
@@ -188,7 +188,7 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let meta = match model {
         NIL | FALSE => 0,
         TRUE => {
-            let meta = vm.table_with(0, 0);
+            let meta = vm.table_with(0, 0)?;
             vm.tm(meta).flags |= PROXY;
             meta.at() as u32
         }
@@ -197,7 +197,7 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             _ => return Err(vm.arg_error(0, "boolean or proxy expected")),
         },
     };
-    let user = vm.new_user(meta, UserData::None);
+    let user = vm.new_user(meta, UserData::None, 0)?;
     vm.ret(a, &[user])
 }
 
@@ -445,10 +445,13 @@ fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             line.push(b'\t');
         }
         let shown = vm.tostring(vm.arg(a, i))?;
+        if shown.is_str() {
+            vm.burn(0)?;
+            vm.admit(line.len() + vm.str_len(shown))?;
+        }
         if !vm.append(&mut line, shown) {
             return Err(vm.error("'tostring' must return a string to 'print'"));
         }
-        vm.check_text(line.len())?;
     }
     line.push(b'\n');
     vm.write(&line);
@@ -606,7 +609,7 @@ impl Vm {
         }
         let count = count as usize;
         self.spend(count / VALUES);
-        self.reserve(count + base.saturating_sub(self.top));
+        self.reserve(count + base.saturating_sub(self.top))?;
         let table = &self.tables[t.at()];
         let from = num::place(first);
         if let Some(values) = table.arr.get(from..from.wrapping_add(count)) {
@@ -722,9 +725,9 @@ fn seeall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let module = vm.check_table(a, 0)?;
     let mut meta = Value::table(vm.t(module).meta);
     if meta.at() == 0 {
-        meta = vm.table_with(0, 1);
+        meta = vm.table_with(0, 1)?;
         vm.set_meta(module, meta);
     }
-    vm.put(meta, Tm::Index.name(), GLOBALS);
+    vm.put(meta, Tm::Index.name(), GLOBALS)?;
     Ok(0)
 }

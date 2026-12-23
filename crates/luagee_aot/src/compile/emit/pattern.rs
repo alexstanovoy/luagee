@@ -572,15 +572,16 @@ impl Emit<'_, '_> {
             ]);
         }
         if whole == 1 {
-            codes.push(format!("vm.slice({s}, f.start, f.end)"));
+            codes.push(format!("vm.slice({s}, f.start, f.end)?"));
         }
         for (k, position) in pattern.captures.iter().enumerate() {
             codes.push(match position {
                 true => format!("Value::int(f.captures[{k}].0 as i64 + 1)"),
-                false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)"),
+                false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)?"),
             });
         }
         codes.truncate(kept);
+        self.text.throws |= codes.iter().any(|code| code.ends_with('?'));
         let given = self.temp();
         let list = |codes: &[String]| {
             codes
@@ -745,7 +746,7 @@ impl Emit<'_, '_> {
         for i in 0..count {
             let (code, ty) = match pattern.captures.get(i) {
                 None if i == 0 && pattern.captures.is_empty() => {
-                    (format!("vm.slice({code}, f.start, f.end)"), Ty::STR)
+                    (format!("vm.slice({code}, f.start, f.end)?"), Ty::STR)
                 }
                 None => ("NIL".to_owned(), Ty::NIL),
                 Some(true) => (
@@ -753,7 +754,7 @@ impl Emit<'_, '_> {
                     Ty::int(1.0, 4_294_967_295.0),
                 ),
                 Some(false) => (
-                    format!("vm.slice({code}, f.captures[{i}].0, f.captures[{i}].1)"),
+                    format!("vm.slice({code}, f.captures[{i}].0, f.captures[{i}].1)?"),
                     Ty::STR,
                 ),
             };
@@ -763,6 +764,7 @@ impl Emit<'_, '_> {
                 ty,
             });
         }
+        self.text.throws |= vals.iter().any(|val| val.code.ends_with('?'));
         let s = Val {
             code,
             repr: Repr::Value,

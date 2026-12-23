@@ -30,9 +30,6 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("gsub", gsub),
 ];
 
-/// The longest string a program may build.
-pub(in super::super) const LONGEST: usize = 1 << 30;
-
 /// Lua 5.1's relative string positions: negative counts from the end.
 #[inline(always)]
 fn position(i: i64, length: usize) -> i64 {
@@ -43,27 +40,25 @@ fn position(i: i64, length: usize) -> i64 {
     }
 }
 
-fn too_long(vm: &mut Vm) -> Thrown {
-    vm.error("string length overflow")
-}
-
 impl Vm {
     /// Text of some length may grow further. What repeats a string there is, as often as it is told, asks each time: the
     /// text gets far larger than all that is in memory, which nothing else would stop.
     #[inline]
     pub(in super::super) fn check_text(&mut self, length: usize) -> R<()> {
         self.burn(0)?;
-        if length > LONGEST {
-            return Err(too_long(self));
-        }
-        Ok(())
+        self.check_length(length)
     }
 
     /// The interpreter's matcher, with the fuel there is.
     fn matcher<'a>(&self, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
-        let depth = luagee::Limits::DEFAULT.pattern_depth;
         let left = u64::try_from(self.fuel.left()).unwrap_or(0);
-        Matcher::new(source, pattern, depth, left, Limit::FuelPerCall)
+        Matcher::new(
+            source,
+            pattern,
+            self.x.pattern_depth,
+            left,
+            Limit::FuelPerCall,
+        )
     }
 
     /// Takes back what a matcher left.
@@ -74,35 +69,36 @@ impl Vm {
 
     /// The bytes `start..end` of a string, as a string.
     #[inline]
-    pub fn slice(&mut self, s: Value, start: usize, end: usize) -> Value {
+    pub fn slice(&mut self, s: Value, start: usize, end: usize) -> R<Value> {
         let len = end - start;
         if s.is_short() {
-            return s.short_slice(start, end);
+            return Ok(s.short_slice(start, end));
         }
         let bytes = self.strs[s.at()].bytes();
         if len <= SHORT_MAX {
-            return Value::short(&bytes[start..end]);
+            return Ok(Value::short(&bytes[start..end]));
         }
         if len == bytes.len() {
-            return s;
+            return Ok(s);
         }
         if len <= INTERNED {
             let mut copy = [0; INTERNED];
             copy[..len].copy_from_slice(&bytes[start..end]);
-            return self.str(&copy[..len]);
+            return Ok(self.str(&copy[..len]));
         }
-        let copy = bytes[start..end].into();
-        self.string(copy)
+        self.check_length(len)?;
+        let copy = self.strs[s.at()].bytes()[start..end].into();
+        Ok(self.string(copy))
     }
 
     /// `string.sub`.
     #[inline]
-    pub fn str_sub(&mut self, s: Value, i: i64, j: i64) -> Value {
+    pub fn str_sub(&mut self, s: Value, i: i64, j: i64) -> R<Value> {
         let len = self.str_len(s);
         let start = position(i, len).max(1);
         let end = position(j, len).min(len as i64);
         if start > end {
-            return Value::short(b"");
+            return Ok(Value::short(b""));
         }
         self.slice(s, start as usize - 1, end as usize)
     }
@@ -137,7 +133,7 @@ impl Vm {
     fn pattern_error(&mut self, e: PatternError) -> Thrown {
         match e {
             PatternError::Message(message) => self.error(message),
-            PatternError::Limit(_) => self.thrown(Kind::Fuel),
+            PatternError::Limit(limit) => self.thrown(Kind::Limit(limit)),
         }
     }
 
@@ -171,9 +167,9 @@ impl Vm {
         end: usize,
     ) -> R<Value> {
         match captures.get(i) {
-            None if i == 0 => Ok(self.slice(s, start, end)),
+            None if i == 0 => self.slice(s, start, end),
             None => Err(self.error("invalid capture index")),
-            Some(Capture::Span(at, len)) => Ok(self.slice(s, at, at + len)),
+            Some(Capture::Span(at, len)) => self.slice(s, at, at + len),
             Some(Capture::Position(p)) => Ok(Value::int(p as i64 + 1)),
             Some(Capture::Unfinished(_)) => Err(self.error("unfinished capture")),
         }
@@ -277,6 +273,7 @@ impl Vm {
         if count == 0 {
             return Ok(None);
         }
+        self.check_length(out.len() + source.len() - copied)?;
         out.extend_from_slice(&source[copied..]);
         Ok(Some((out, count)))
     }
@@ -290,11 +287,12 @@ impl Vm {
         max: i64,
         mut call: impl FnMut(&mut Vm, Args) -> R<Value>,
     ) -> R<(Value, i64)> {
+        self.check_length(self.str_len(s))?;
         let (source, pattern) = (self.text(s), self.text(p));
         let changed =
             self.substitute((&source, &pattern), max, |vm, out, captures, start, end| {
                 let base = vm.top;
-                vm.reserve(captures.len());
+                vm.reserve(captures.len())?;
                 let n = vm.put_captures(s, captures, (start, end), true, base)?;
                 let value = call(vm, Args { base, n })?;
                 vm.replaced(out, value, &source[start..end])
@@ -318,6 +316,7 @@ impl Vm {
 
     /// `string.gsub` with a replacement string.
     pub fn gsub_str(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
+        self.check_length(self.str_len(s))?;
         let (source, pattern, by) = (self.text(s), self.text(p), self.text(by));
         let plain = !by.contains(&b'%');
         let changed =
@@ -373,10 +372,8 @@ impl Vm {
             return Ok(Value::short(b""));
         }
         let total = round as u128 * count as u128 - self.str_len(separator) as u128;
-        if total > LONGEST as u128 {
-            return Err(too_long(self));
-        }
-        let total = total as usize;
+        let total = usize::try_from(total).unwrap_or(usize::MAX);
+        self.check_length(total)?;
         self.afford(total / BYTES)?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
@@ -403,17 +400,18 @@ impl Vm {
 
     /// A string with each byte mapped to another.
     #[inline]
-    pub fn str_map(&mut self, s: Value, map: impl Fn(&u8) -> u8) -> Value {
+    pub fn str_map(&mut self, s: Value, map: impl Fn(&u8) -> u8) -> R<Value> {
         if s.is_short() {
-            return s.short_map(map);
+            return Ok(s.short_map(map));
         }
         let text = &self.strs[s.at()];
         if let Some((mut bytes, len)) = text.inline_bytes() {
             bytes.iter_mut().for_each(|byte| *byte = map(byte));
-            return self.str(&bytes[..len]);
+            return Ok(self.str(&bytes[..len]));
         }
-        let mapped = text.bytes().iter().map(map).collect();
-        self.string(mapped)
+        self.check_length(self.str_len(s))?;
+        let mapped = self.strs[s.at()].bytes().iter().map(map).collect();
+        Ok(self.string(mapped))
     }
 
     /// `string.char` of one byte.
@@ -425,7 +423,7 @@ impl Vm {
         }
     }
 
-    pub fn str_reverse(&mut self, s: Value) -> Value {
+    pub fn str_reverse(&mut self, s: Value) -> R<Value> {
         if s.len_at_most_inline() {
             let mut copy = [0; INTERNED];
             let mut scratch = [0; 8];
@@ -434,10 +432,11 @@ impl Vm {
                 .zip(bytes.iter().rev())
                 .for_each(|(to, from)| *to = *from);
             let len = bytes.len();
-            return self.str(&copy[..len]);
+            return Ok(self.str(&copy[..len]));
         }
+        self.check_length(self.str_len(s))?;
         let reversed = self.bytes(s, &mut [0; 8]).iter().rev().copied().collect();
-        self.string(reversed)
+        Ok(self.string(reversed))
     }
 
     /// Where a plain string first occurs, from a byte offset.
@@ -470,19 +469,19 @@ fn len(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn sub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
     let (i, j) = (vm.check_int32(a, 1)?, vm.opt_int32(a, 2, -1)?);
-    let part = vm.str_sub(s, i, j);
+    let part = vm.str_sub(s, i, j)?;
     vm.ret(a, &[part])
 }
 
 fn map_case(vm: &mut Vm, a: Args, map: fn(&u8) -> u8) -> R<usize> {
     let s = vm.check_str(a, 0)?;
-    let mapped = vm.str_map(s, map);
+    let mapped = vm.str_map(s, map)?;
     vm.ret(a, &[mapped])
 }
 
 fn reverse(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
-    let reversed = vm.str_reverse(s);
+    let reversed = vm.str_reverse(s)?;
     vm.ret(a, &[reversed])
 }
 
@@ -513,7 +512,7 @@ fn byte(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if count >= MAX_RESULTS {
         return Err(vm.error("string slice too long"));
     }
-    vm.reserve(count);
+    vm.reserve(count)?;
     vm.spend(count / VALUES);
     for i in 0..count {
         vm.stack[a.base + i] = vm.str_byte(s, start + i as i64);

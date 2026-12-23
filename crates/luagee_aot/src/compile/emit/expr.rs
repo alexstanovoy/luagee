@@ -6,7 +6,6 @@ use super::super::plan::{Repr, Ret, Store};
 use super::super::ty::{self, FALSE, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use super::{END, Emit, MARK, Val, Values, Wanted, zero};
 use crate::rt::{Value, lib};
-use std::fmt::Write;
 
 impl Emit<'_, '_> {
     pub(super) fn ty(&self, e: &Expr) -> &Ty {
@@ -842,7 +841,7 @@ impl Emit<'_, '_> {
             return self.refined(result, ty);
         }
         let code = if vals.iter().all(|v| v.ty.only(STR | NUM)) {
-            format!("vm.join(&[{}])", codes.join(", "))
+            format!("vm.join(&[{}]){}", codes.join(", "), self.fails())
         } else {
             let operands: Vec<&Expr> = parts.iter().collect();
             let site = self.site_of(e.line, &operands);
@@ -983,9 +982,9 @@ impl Emit<'_, '_> {
             Values::Stack { base, n } | Values::Varargs { base, n } => {
                 let codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
                 self.text.vm = true;
-                let name = self.temp();
+                let (name, fails) = (self.temp(), self.fails());
                 self.line(&format!(
-                    "let {name} = vm.gather(&[{}], {base}, {n});",
+                    "let {name} = vm.gather(&[{}], {base}, {n}){fails};",
                     codes.join(", ")
                 ));
                 Values::Stack {
@@ -1000,8 +999,8 @@ impl Emit<'_, '_> {
     pub(super) fn on_top(&mut self, values: Values) -> (String, String) {
         if let Values::Varargs { base, n } = values {
             self.text.vm = true;
-            let name = self.temp();
-            self.line(&format!("let {name} = vm.gather(&[], {base}, {n});"));
+            let (name, fails) = (self.temp(), self.fails());
+            self.line(&format!("let {name} = vm.gather(&[], {base}, {n}){fails};"));
             return (format!("{name}.base"), format!("{name}.n"));
         }
         self.on_stack(values)
@@ -1014,8 +1013,11 @@ impl Emit<'_, '_> {
             Values::List(vals) => {
                 let codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
                 self.text.vm = true;
-                let name = self.temp();
-                self.line(&format!("let {name} = vm.args(&[{}]);", codes.join(", ")));
+                let (name, fails) = (self.temp(), self.fails());
+                self.line(&format!(
+                    "let {name} = vm.args(&[{}]){fails};",
+                    codes.join(", ")
+                ));
                 (format!("{name}.base"), format!("{name}.n"))
             }
         }
@@ -1068,14 +1070,42 @@ impl Emit<'_, '_> {
                 format!("vm.place(fp, {base}, {n})")
             }
         };
+        self.line(&format!("let r = {result};"));
+        self.poll_at_end();
         // Whether there is a frame to leave is known only at the end: `l` marks where.
-        let mut line = String::new();
-        write!(
-            line,
-            "let r = {result};\n{MARK}l{END}return {MARK}o{END}r{MARK}k{END};"
-        )
-        .ok();
-        self.line(&line);
+        self.line(&format!("{MARK}l{END}return {MARK}o{END}r{MARK}k{END};"));
+    }
+
+    /// What each level of a recursion makes after the levels below are done is garbage that no level collects as it
+    /// begins. Where that is text, it can be much.
+    fn poll_at_end(&mut self) {
+        let plan = &self.plan.funcs[self.cur];
+        if !plan.recursive || !plan.writes {
+            return;
+        }
+        match &plan.ret {
+            Some(Ret::Fixed(reprs)) => {
+                let single = reprs.len() == 1;
+                let values = reprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, repr)| **repr == Repr::Value);
+                let live = values.map(|(i, _)| {
+                    if single {
+                        "r".to_owned()
+                    } else {
+                        format!("r.{i}")
+                    }
+                });
+                let live = live.collect();
+                self.poll(live);
+            }
+            _ => {
+                self.line("vm.top = fp + r;");
+                self.poll(Vec::new());
+                self.line("vm.top = fp;");
+            }
+        }
     }
 }
 

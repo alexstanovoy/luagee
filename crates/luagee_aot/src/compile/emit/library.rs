@@ -47,7 +47,8 @@ enum Gives {
 use Arg::{Any, AnyOr, Int, IntOr, Num, Str, StrOr, Table, Word, WordOr};
 use Gives::{Bool, Float, Maybe, Nothing, Pair};
 
-/// Functions by library and name: their arguments, and the code of the call. One that can fail ends in `!`.
+/// Functions by library and name: their arguments, and the code of the call. One that can fail ends in `!`, or in `?` if
+/// only for want of memory, which has no place in the program.
 const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
     (
         "string",
@@ -68,7 +69,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "string",
         "sub",
         &[Str, Word, WordOr("-1")],
-        "vm.str_sub({0}, {1}, {2})",
+        "vm.str_sub({0}, {1}, {2})?",
         Gives::Value,
     ),
     (
@@ -82,21 +83,21 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "string",
         "upper",
         &[Str],
-        "vm.str_map({0}, u8::to_ascii_uppercase)",
+        "vm.str_map({0}, u8::to_ascii_uppercase)?",
         Gives::Value,
     ),
     (
         "string",
         "lower",
         &[Str],
-        "vm.str_map({0}, u8::to_ascii_lowercase)",
+        "vm.str_map({0}, u8::to_ascii_lowercase)?",
         Gives::Value,
     ),
     (
         "string",
         "reverse",
         &[Str],
-        "vm.str_reverse({0})",
+        "vm.str_reverse({0})?",
         Gives::Value,
     ),
     (
@@ -110,14 +111,14 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "table",
         "insert",
         &[Table, Any],
-        "vm.append_to({0}, {1})",
+        "vm.append_to({0}, {1})?",
         Nothing,
     ),
     (
         "table",
         "insert",
         &[Table, Int, Any],
-        "vm.insert_at({0}, {1}, {2})",
+        "vm.insert_at({0}, {1}, {2})?",
         Nothing,
     ),
     (
@@ -237,7 +238,7 @@ impl Emit<'_, '_> {
             "math" => self.math_call(name, args, results),
             "bit" => self.bit_call(name, args, site),
             "_G" => self.base_call(name, args, site, results),
-            "string" if name == "format" => self.format_call(args, results),
+            "string" if name == "format" => self.format_call(args, site, results),
             "string" if name == "sub" => self.char_call(args, open, site, results),
             "table" if name == "concat" && args.len() > 4 => return None,
             _ => None,
@@ -276,6 +277,7 @@ impl Emit<'_, '_> {
             return None;
         }
         self.text.vm |= code.contains("vm");
+        self.text.throws |= code.ends_with('?');
         let mut code = code.to_owned();
         for (i, arg) in arity.iter().enumerate() {
             let passed = self.argument(*arg, args.get(i), i, site);
@@ -427,7 +429,7 @@ impl Emit<'_, '_> {
     }
 
     /// `string.format` with a constant template that only asks for strings and integers as they are: a concatenation.
-    fn format_call(&mut self, args: &[Val], results: &Many) -> Option<Values> {
+    fn format_call(&mut self, args: &[Val], site: &str, results: &Many) -> Option<Values> {
         let template = args.first()?.ty.one_string()?.clone();
         let (mut parts, mut given) = (Vec::new(), args[1..].iter());
         let mut rest = &template[..];
@@ -450,7 +452,7 @@ impl Emit<'_, '_> {
         }
         parts.extend((!rest.is_empty() || parts.is_empty()).then(|| self.key(rest)));
         self.text.vm = true;
-        let code = format!("vm.join(&[{}])", parts.join(", "));
+        let code = format!("vm.compose(&[{}]){}", parts.join(", "), self.fails_at(site));
         Some(Values::List(vec![self.bind_value(&code, results.get(0))]))
     }
 

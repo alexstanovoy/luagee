@@ -41,7 +41,7 @@ const PIVOT: usize = 2;
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let array = vm.check_int(a, 0)?.clamp(0, 1 << 12) as usize;
     let keys = vm.check_int(a, 1)?.clamp(0, 1 << 12) as usize;
-    let t = vm.table_with(array, keys);
+    let t = vm.table_with(array, keys)?;
     vm.ret(a, &[t])
 }
 
@@ -75,18 +75,15 @@ fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let (end, keys) = vm.shape(t);
-    let copy = vm.table_with(end, keys);
-    let items = vm.t(t).arr[..end].to_vec();
-    vm.tm(copy).arr.extend_from_slice(&items);
-    let entries: Vec<_> = vm
-        .t(t)
-        .entries()
-        .iter()
-        .filter(|e| e.value != NIL)
-        .copied()
-        .collect();
-    for entry in entries {
-        vm.put_hashed(copy, entry.key, entry.value);
+    let copy = vm.table_with(end, keys)?;
+    if let Ok([from, to]) = vm.tables.get_disjoint_mut([t.at(), copy.at()]) {
+        to.arr.extend_from_slice(&from.arr[..end]);
+    }
+    for i in 0..vm.t(t).entries().len() {
+        let entry = vm.t(t).entries()[i];
+        if entry.value != NIL {
+            vm.put_hashed(copy, entry.key, entry.value)?;
+        }
     }
     vm.ret(a, &[copy])
 }
@@ -128,25 +125,36 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub fn put_int(&mut self, t: Value, i: i64, value: Value) {
-        if !self.tables[t.at()].set_item(i, value) {
-            self.put_int_far(t, i, value);
+    pub fn put_int(&mut self, t: Value, i: i64, value: Value) -> R<()> {
+        if self.tables[t.at()].set_item(i, value) {
+            Ok(())
+        } else {
+            self.put_int_far(t, i, value)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn put_int_far(&mut self, t: Value, i: i64, value: Value) {
-        let table = &mut self.tables[t.at()];
+    fn put_int_far(&mut self, t: Value, i: i64, value: Value) -> R<()> {
+        let table = &self.tables[t.at()];
         let (at, len) = (num::place(i), table.arr.len());
         if at != len && !table.spans(at, len) {
-            self.put_hashed(t, Value::int(i), value);
-        } else if value != NIL {
-            let before = table.storage();
-            table.bridge(at, &mut self.x.spare);
-            table.append(value, self.seed, &mut self.x.spare);
-            let grown = table.storage() - before;
-            self.grown(grown);
+            return self.put_hashed(t, Value::int(i), value);
+        }
+        if value == NIL {
+            return Ok(());
+        }
+        self.allow_growth();
+        let table = &mut self.tables[t.at()];
+        let before = table.storage();
+        let spare = &mut self.x.spare;
+        let done = table.bridge(at, spare) && table.append(value, self.seed, spare);
+        let grown = table.storage() - before;
+        self.grown(grown);
+        if done {
+            Ok(())
+        } else {
+            Err(self.out_of_memory())
         }
     }
 
@@ -158,46 +166,42 @@ impl Vm {
 
     /// `t[n] = value` for a number that is not NaN.
     #[inline(always)]
-    pub fn put_num(&mut self, t: Value, n: f64, value: Value) {
+    pub fn put_num(&mut self, t: Value, n: f64, value: Value) -> R<()> {
         let i = num::int(n);
         if i as f64 == n {
             return self.put_int(t, i, value);
         }
-        self.put_hashed(t, Value::num(n), value);
+        self.put_hashed(t, Value::num(n), value)
     }
 
     /// `t[#t + 1] = value`.
     #[inline(always)]
-    pub fn append_to(&mut self, t: Value, value: Value) {
+    pub fn append_to(&mut self, t: Value, value: Value) -> R<()> {
         let table = &mut self.tables[t.at()];
         let len = table.arr.len();
         let full = len > 0 && table.arr[len - 1] != NIL || len == 0;
         if full && len < table.arr.capacity() && !table.is_numbered() && value != NIL {
             table.arr.push(value);
-            return;
+            return Ok(());
         }
         let n = table.border();
-        self.put_int(t, n + 1, value);
+        self.put_int(t, n + 1, value)
     }
 
     /// `table.insert(t, position, value)`.
-    pub fn insert_at(&mut self, t: Value, position: i64, value: Value) {
+    pub fn insert_at(&mut self, t: Value, position: i64, value: Value) -> R<()> {
         let n = self.t(t).border();
         // From far below the first item there may be more to move than there is time for.
-        self.spend(usize::try_from(n.saturating_sub(position)).unwrap_or(0));
-        if self.is_dry() {
-            return;
-        }
+        self.pay(usize::try_from(n.saturating_sub(position)).unwrap_or(0))?;
         if position < 1 || position > n {
             for i in (position..=n).rev() {
                 let moved = self.at_int(t, i);
-                self.put_int(t, i + 1, moved);
+                self.put_int(t, i + 1, moved)?;
             }
-            self.put_int(t, position, value);
-            return;
+            return self.put_int(t, position, value);
         }
         let last = self.t(t).arr[n as usize - 1];
-        self.put_int(t, n + 1, last);
+        self.put_int(t, n + 1, last)?;
         let (from, to) = (position as usize - 1, n as usize);
         match self.tm(t).arr.get_mut(from..to) {
             Some(shifted) => {
@@ -208,11 +212,12 @@ impl Vm {
             None => {
                 for i in (position..n).rev() {
                     let moved = self.at_int(t, i);
-                    self.put_int(t, i + 1, moved);
+                    self.put_int(t, i + 1, moved)?;
                 }
-                self.put_int(t, position, value);
+                self.put_int(t, position, value)?;
             }
         }
+        Ok(())
     }
 
     /// `table.remove(t, position)`, of the last item when it is [`UNSET`]: None when nothing is there to remove.
@@ -319,8 +324,8 @@ impl Vm {
             }
             let (a, b) = (self.at_int(t, low), self.at_int(t, high));
             if less(self, (b, RIGHT), (a, LEFT))? {
-                self.put_int(t, low, b);
-                self.put_int(t, high, a);
+                self.put_int(t, low, b)?;
+                self.put_int(t, high, a)?;
             }
             if high - low == 1 {
                 low = high;
@@ -329,13 +334,13 @@ impl Vm {
             let middle = i64::midpoint(low, high);
             let (m, l) = (self.at_int(t, middle), self.at_int(t, low));
             if less(self, (m, PIVOT), (l, LEFT))? {
-                self.put_int(t, middle, l);
-                self.put_int(t, low, m);
+                self.put_int(t, middle, l)?;
+                self.put_int(t, low, m)?;
             } else {
                 let h = self.at_int(t, high);
                 if less(self, (h, RIGHT), (m, PIVOT))? {
-                    self.put_int(t, middle, h);
-                    self.put_int(t, high, m);
+                    self.put_int(t, middle, h)?;
+                    self.put_int(t, high, m)?;
                 }
             }
             if high - low == 2 {
@@ -344,8 +349,8 @@ impl Vm {
             }
             let pivot = self.at_int(t, middle);
             let other = self.at_int(t, high - 1);
-            self.put_int(t, middle, other);
-            self.put_int(t, high - 1, pivot);
+            self.put_int(t, middle, other)?;
+            self.put_int(t, high - 1, pivot)?;
             let i = self.partition(t, low, high, pivot, &mut less)?;
             if i - low < high - i {
                 ranges.push((i + 1, high));
@@ -388,12 +393,12 @@ impl Vm {
             }
             if j < i {
                 let (last, middle) = (self.at_int(t, high - 1), self.at_int(t, i));
-                self.put_int(t, high - 1, middle);
-                self.put_int(t, i, last);
+                self.put_int(t, high - 1, middle)?;
+                self.put_int(t, i, last)?;
                 return Ok(i);
             }
-            self.put_int(t, i, right);
-            self.put_int(t, j, left);
+            self.put_int(t, i, right)?;
+            self.put_int(t, j, left)?;
         }
     }
 
@@ -415,10 +420,10 @@ impl Vm {
 fn insert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     match a.n {
-        2 => vm.append_to(t, vm.arg(a, 1)),
+        2 => vm.append_to(t, vm.arg(a, 1))?,
         3 => {
             let position = vm.check_int(a, 1)?;
-            vm.insert_at(t, position, vm.arg(a, 2));
+            vm.insert_at(t, position, vm.arg(a, 2))?;
         }
         _ => return Err(vm.error("wrong number of arguments to 'insert'")),
     }
@@ -538,7 +543,7 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
         let mut i = start;
         while if backward { i >= end } else { i <= end } {
             let value = vm.get(source, key_of(i));
-            vm.put(target, key_of(num::add(i, shift)), value);
+            vm.put(target, key_of(num::add(i, shift)), value)?;
             if stays(i) {
                 vm.pay(usize::MAX)?;
             }

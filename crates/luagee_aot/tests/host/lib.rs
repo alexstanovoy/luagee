@@ -35,6 +35,7 @@ scripts!(
     HOOKS "hooks",
     LISTED "listed",
     LOADS "loads",
+    MEMORY "memory",
     MIRROR "mirror",
     MODULES "modules",
     OBJECTS "objects",
@@ -786,6 +787,113 @@ fn the_limits_choose_the_math_mode() {
                 assert_eq!(given, expected.map(Value::Number), "{mode:?}");
             }
         }
+    });
+}
+
+/// Little memory, and more fuel than it takes to fill it.
+fn with_little_memory(test: impl FnOnce(&mut World) + Send) {
+    let limits = limits().with_memory(4 << 20).with_fuel_per_call(1 << 40).with_fuel_per_tick(1 << 40);
+    on_its_stack(limits, || test(&mut World::open(limits, HASHES[0])));
+}
+
+impl World {
+    /// A call of the script about memory.
+    fn make(&mut self, what: &str, amount: Value) -> Result<Vec<Value>, Error> {
+        // To load a chunk may collect what nobody holds.
+        let chunk = self.lua.load(MEMORY.0, MEMORY.1.as_bytes())?;
+        let what = self.lua.string(what.as_bytes())?;
+        self.lua.call(chunk, &[what, amount])
+    }
+}
+
+#[test]
+fn the_garbage_of_many_calls_is_collected_when_memory_is_short() {
+    with_little_memory(|world| {
+        for _ in 0..50 {
+            assert_eq!(world.make("churn", Value::Number(20_000.0)), Ok(vec![Value::Boolean(true)]));
+            // No loop, and no other place of its own where it could be collected.
+            assert_eq!(world.make("text", Value::Number(1e6)), Ok(vec![Value::Number(1e6)]));
+        }
+        assert!(world.lua.memory() < 5 << 20, "{}", world.lua.memory());
+    });
+}
+
+#[test]
+fn what_calls_keep_runs_into_the_limit_on_memory_and_is_there_no_more_when_it_is_let_go() {
+    with_little_memory(|world| {
+        let ended = (0..100).find_map(|_| world.make("keep", Value::Number(5000.0)).err());
+        assert_eq!(ended, Some(Error::Limit(Limit::Memory)));
+        world.lua.set_global("Kept", Value::Nil).expect("let go");
+        assert_eq!(world.make("keep", Value::Number(5000.0)), Ok(vec![Value::Boolean(true)]));
+    });
+}
+
+#[test]
+fn a_program_goes_on_after_it_ran_out_of_memory_and_a_collection_gives_that_back() {
+    with_little_memory(|world| {
+        world.make("churn", Value::Number(1.0)).expect("it runs");
+        world.lua.collect().expect("collected");
+        let before = world.lua.memory();
+        for _ in 0..3 {
+            assert_eq!(world.make("bomb", Value::Nil), Err(Error::Limit(Limit::Memory)));
+            assert_eq!(world.make("churn", Value::Number(100.0)), Ok(vec![Value::Boolean(true)]));
+        }
+        world.lua.collect().expect("collected");
+        let after = world.lua.memory();
+        assert!(after < before + (256 << 10), "{before} and {after}");
+    });
+}
+
+/// What a host makes counts as what the program makes does, and the program cannot catch that it is too much.
+#[test]
+fn a_host_that_makes_too_much_for_the_program_ends_the_call() {
+    let makers: [(&'static str, HostFunction); 4] = [
+        ("array", Arc::new(|vm: &mut Vm, _: Args| {
+            let table = vm.new_table()?;
+            for i in 1.. {
+                vm.raw_set_i(table, i, Value::Boolean(true))?;
+            }
+            Ok(0)
+        })),
+        ("fields", Arc::new(|vm: &mut Vm, _: Args| {
+            let table = vm.new_table()?;
+            for i in 0.. {
+                vm.raw_set_field(table, format!("field {i}").as_bytes(), Value::Boolean(true))?;
+            }
+            Ok(0)
+        })),
+        ("strings", Arc::new(|vm: &mut Vm, _: Args| {
+            for i in 0.. {
+                vm.new_string(&vec![b'x'; 100_000 + i])?;
+            }
+            Ok(0)
+        })),
+        ("tables", Arc::new(|vm: &mut Vm, _: Args| {
+            loop {
+                vm.new_table()?;
+            }
+        })),
+    ];
+    with_little_memory(|world| {
+        for (name, maker) in makers {
+            let maker = world.lua.function(name, maker).expect("a function");
+            world.lua.pin(maker).expect("pinned");
+            assert_eq!(world.make("call", maker), Err(Error::Limit(Limit::Memory)), "{name}");
+            assert_eq!(world.make("churn", Value::Number(100.0)), Ok(vec![Value::Boolean(true)]), "{name}");
+        }
+    });
+}
+
+#[test]
+fn the_limit_on_the_length_of_strings_holds_for_the_program_and_for_the_host() {
+    with(|world| {
+        world.lua.set_limits(limits().with_string_length(1000)).expect("limits");
+        assert_eq!(world.make("text", Value::Number(1000.0)), Ok(vec![Value::Number(1000.0)]));
+        let error = message(world.make("text", Value::Number(1001.0)));
+        assert!(error.ends_with("string length overflow"), "{error}");
+        assert!(world.lua.string(&[b'x'; 1000]).is_ok());
+        let error = message(world.lua.string(&[b'x'; 1001]).map(|text| vec![text]));
+        assert_eq!(error, "string length overflow");
     });
 }
 

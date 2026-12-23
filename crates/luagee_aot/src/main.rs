@@ -19,6 +19,7 @@ usage: luagee-aot [options] FILE.lua...
   --path DIR     look for modules in DIR too, after the file's own folder (repeatable)
   --project DIR  keep the generated Cargo project in DIR, and build one executable for every FILE
   --fuel         count fuel at every call and loop round
+  --memory BYTES the most memory the program may hold, when LUAGEE_AOT_MEMORY says nothing else (default 268435456)
   --math-mode NAME
                  how `^`, sines, logarithms and their kin are evaluated, when LUAGEE_AOT_MATH says nothing else:
                  deterministic, the same everywhere (default), or native, by the system's own functions
@@ -70,6 +71,9 @@ fn parse() -> Option<Args> {
             Some("--path") => args.paths.push(given.next()?.into()),
             Some("--project") => args.project = Some(given.next()?.into()),
             Some("--fuel") => args.options.fuel = true,
+            Some("--memory") => {
+                args.options.limits.memory = given.next()?.to_str()?.parse().ok()?;
+            }
             Some("--math-mode") => {
                 args.options.limits.math_mode = luagee_aot::rt::math_mode(given.next()?.to_str()?)?;
             }
@@ -186,6 +190,8 @@ fn put(built: &Path, output: &Path) -> std::io::Result<()> {
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    let limits = args.options.limits.validate();
+    limits.map_err(|error| error.to_string())?;
     let prints = args.emit || args.host.is_some();
     let output = args.output.clone();
     let output = output.unwrap_or_else(|| args.files[0].with_extension(""));

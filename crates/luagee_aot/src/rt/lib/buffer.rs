@@ -62,23 +62,28 @@ impl Buffer {
         [self.strings, self.metas]
     }
 
+    /// The bytes it holds besides itself.
+    pub(in super::super) fn size(&self) -> isize {
+        (size_of::<Buffer>() + self.bytes.capacity()) as isize
+    }
+
     fn unread(&self) -> &[u8] {
         &self.bytes[self.read..]
     }
 }
 
-pub(super) fn open(vm: &mut Vm) {
+pub(super) fn open(vm: &mut Vm) -> R<()> {
     for (i, (name, _)) in FUNCTIONS.iter().enumerate() {
         let table = if i < MODULE { BUFFER } else { BUFFER_META };
         let f = super::function("string.buffer", name).unwrap_or(NIL);
-        vm.set_field(table, name.trim_end(), f);
+        vm.set_field(table, name.trim_end(), f)?;
         if *name == "tostring" {
-            vm.put(BUFFER_META, Tm::ToString.name(), f);
+            vm.put(BUFFER_META, Tm::ToString.name(), f)?;
         }
     }
     let name = vm.str(b"buffer");
-    vm.put(BUFFER_META, Tm::Metatable.name(), name);
-    vm.put(BUFFER_META, Tm::Index.name(), BUFFER_META);
+    vm.put(BUFFER_META, Tm::Metatable.name(), name)?;
+    vm.put(BUFFER_META, Tm::Index.name(), BUFFER_META)
 }
 
 impl Vm {
@@ -92,10 +97,58 @@ impl Vm {
         }
     }
 
+    /// Appends what a buffer has left to read.
+    fn copy_unread(&mut self, from: Value, out: &mut Vec<u8>) {
+        if let Some(buffer) = self.buffer(from) {
+            out.extend_from_slice(buffer.unread());
+        }
+    }
+
     fn exchange_text(&mut self, user: Value, text: &mut Vec<u8>) {
         if let Some(buffer) = self.buffer(user) {
             std::mem::swap(&mut buffer.bytes, text);
         }
+    }
+
+    /// Takes a buffer's text out of its userdata, to append to it: without what was read, if that is most of it.
+    fn open_text(&mut self, user: Value) -> Vec<u8> {
+        let Some(buffer) = self.buffer(user) else {
+            return Vec::new();
+        };
+        let mut text = std::mem::take(&mut buffer.bytes);
+        if buffer.read * 2 > text.len() {
+            text.drain(..std::mem::take(&mut buffer.read));
+        }
+        text
+    }
+
+    /// Puts it back; it had room for `before` bytes.
+    fn close_text(&mut self, user: Value, text: Vec<u8>, before: usize) {
+        // Garbage may hold it: it counts for the next collection as its userdata does.
+        self.debt += text.capacity() as isize - before as isize;
+        if let Some(buffer) = self.buffer(user) {
+            buffer.bytes = text;
+        }
+    }
+
+    /// Appends to a buffer's text.
+    fn append_text(&mut self, user: Value, more: &[u8]) -> R<()> {
+        let mut text = self.open_text(user);
+        let before = text.capacity();
+        let fits = self.check_text(text.len() + more.len());
+        if fits.is_ok() {
+            text.extend_from_slice(more);
+        }
+        self.close_text(user, text, before);
+        fits
+    }
+
+    /// Appends a string's bytes or a number's text, if a text may get so long; false for any other value.
+    fn append_within(&mut self, text: &mut Vec<u8>, value: Value) -> R<bool> {
+        if value.is_str() {
+            self.check_text(text.len() + self.str_len(value))?;
+        }
+        Ok(self.append(text, value))
     }
 
     fn check_buffer(&mut self, a: Args, i: usize) -> R<(Value, &mut Buffer)> {
@@ -128,7 +181,7 @@ fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value>
     if !source.is_table() || vm.t(source).border() == 0 {
         return Ok(NIL);
     }
-    let dict = vm.table_with(0, 0);
+    let dict = vm.table_with(0, 0)?;
     for i in 1..=vm.t(source).border() {
         let value = vm.get(source, Value::int(i));
         let valid = if tables {
@@ -139,9 +192,9 @@ fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value>
         if !valid && value != FALSE {
             return Err(vm.error("bad options table"));
         }
-        vm.put(dict, Value::int(i), value);
+        vm.put(dict, Value::int(i), value)?;
         if valid && vm.get(dict, value) == NIL {
-            vm.put(dict, value, Value::int(i - 1));
+            vm.put(dict, value, Value::int(i - 1))?;
         }
     }
     Ok(dict)
@@ -159,7 +212,12 @@ fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         buffer.strings = dictionary(vm, options, "dict", false)?;
         buffer.metas = dictionary(vm, options, "metatable", true)?;
     }
-    let user = vm.new_user(BUFFER_META.at() as u32, UserData::Buffer(Box::new(buffer)));
+    let held = buffer.size().unsigned_abs();
+    let user = vm.new_user(
+        BUFFER_META.at() as u32,
+        UserData::Buffer(Box::new(buffer)),
+        held,
+    )?;
     vm.ret(a, &[user])
 }
 
@@ -190,8 +248,10 @@ fn check_strict_str(vm: &mut Vm, a: Args, i: usize) -> R<Vec<u8>> {
 fn set(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.check_buffer(a, 0)?;
     let text = check_strict_str(vm, a, 1)?;
+    vm.check_text(text.len())?;
     let (user, buffer) = vm.check_buffer(a, 0)?;
-    (buffer.bytes, buffer.read) = (text, 0);
+    (buffer.bytes, buffer.read) = (Vec::new(), 0);
+    vm.append_text(user, &text)?;
     vm.ret(a, &[user])
 }
 
@@ -199,87 +259,87 @@ impl Vm {
     /// `buffer:put(value)`.
     #[inline]
     pub fn buffer_put(&mut self, user: Value, value: Value) -> R<Value> {
-        if (value.is_str() || value.is_num())
-            && let Some(buffer) = self.buffer(user)
-        {
-            let mut out = std::mem::take(&mut buffer.bytes);
-            self.append(&mut out, value);
-            if let Some(buffer) = self.buffer(user) {
-                buffer.bytes = out;
-            }
+        if value.is_str() && self.put_string(user, value) {
             return Ok(user);
         }
         // A `__tostring` may run.
         self.holding(&[user, value], |vm, base| put(vm, NIL, Args { base, n: 2 }))?;
         Ok(user)
     }
+
+    /// Appends a string to a buffer that has room for it.
+    fn put_string(&mut self, user: Value, s: Value) -> bool {
+        let (scratch, small) = (s.short_bytes().0, self.longest_unasked());
+        let text = if s.is_short() {
+            &scratch[..s.short_bytes().1]
+        } else {
+            self.strs[s.at()].bytes()
+        };
+        let user = self.x.users.get_mut(user.at()).filter(|_| user.is_user());
+        let Some(UserData::Buffer(buffer)) = user.map(|user| &mut user.data) else {
+            return false;
+        };
+        let (added, length) = (text.len(), buffer.bytes.len() + text.len());
+        let fits = length <= buffer.bytes.capacity().min(small);
+        if fits {
+            buffer.bytes.extend_from_slice(text);
+            self.spend(added / BYTES);
+        }
+        fits
+    }
 }
 
 fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let (user, buffer) = vm.check_buffer(a, 0)?;
+    let (user, _) = vm.check_buffer(a, 0)?;
     // The buffer leaves its userdata while text is appended from the string arena.
-    let mut out = std::mem::take(&mut buffer.bytes);
-    let mut failure = None;
-    for i in 1..a.n {
-        if let Err(thrown) = vm.check_text(out.len()) {
-            failure = Some(thrown);
-            break;
-        }
-        let mut value = vm.arg(a, i);
-        if value == user {
-            failure = Some(vm.arg_error(i, "cannot put buffer into itself"));
-            break;
-        }
-        if let Some(other) = vm.buffer(value) {
-            out.extend_from_slice(other.unread());
-            let copied = other.unread().len();
-            vm.spend(copied / BYTES);
-            continue;
-        }
-        if !vm.append(&mut out, value) {
-            let handler = vm.metamethod(value, Tm::ToString);
-            if handler == NIL {
-                failure = Some(vm.type_error(a, i, "string/number/__tostring"));
-                break;
-            }
-            // The function may look at the buffer: its text is back there while it runs.
-            vm.exchange_text(user, &mut out);
-            let given = vm.invoke(handler, &[value]);
-            vm.exchange_text(user, &mut out);
-            match given {
-                Ok(text) => value = text,
-                Err(thrown) => {
-                    failure = Some(thrown);
-                    break;
-                }
-            }
-            if !vm.append(&mut out, value) {
-                let got = value.type_name();
-                let message = format!("string/number/__tostring expected, got {got}");
-                failure = Some(vm.arg_error(i, message));
-                break;
-            }
-        }
+    let mut out = vm.open_text(user);
+    let before = out.capacity();
+    let done = (1..a.n).try_for_each(|i| put_one(vm, a, i, user, &mut out));
+    vm.close_text(user, out, before);
+    done?;
+    vm.ret(a, &[user])
+}
+
+/// Appends argument `i` of `put` to the text of a buffer.
+fn put_one(vm: &mut Vm, a: Args, i: usize, user: Value, out: &mut Vec<u8>) -> R<()> {
+    let value = vm.arg(a, i);
+    if value == user {
+        return Err(vm.arg_error(i, "cannot put buffer into itself"));
     }
-    if let Some(buffer) = vm.buffer(user) {
-        buffer.bytes = out;
+    if let Some(length) = vm.buffer(value).map(|other| other.unread().len()) {
+        vm.check_text(out.len() + length)?;
+        vm.spend(length / BYTES);
+        vm.copy_unread(value, out);
+        return Ok(());
     }
-    match failure {
-        Some(thrown) => Err(thrown),
-        None => vm.ret(a, &[user]),
+    if vm.append_within(out, value)? {
+        return Ok(());
     }
+    let handler = vm.metamethod(value, Tm::ToString);
+    if handler == NIL {
+        return Err(vm.type_error(a, i, "string/number/__tostring"));
+    }
+    // The function may look at the buffer: its text is back there while it runs.
+    vm.exchange_text(user, out);
+    let given = vm.invoke(handler, &[value]);
+    vm.exchange_text(user, out);
+    let given = given?;
+    if !vm.append_within(out, given)? {
+        let got = given.type_name();
+        let message = format!("string/number/__tostring expected, got {got}");
+        return Err(vm.arg_error(i, message));
+    }
+    Ok(())
 }
 
 fn putf(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.check_buffer(a, 0)?;
     let mut text = std::mem::take(&mut vm.x.scratch);
     text.clear();
-    let done = super::string::format_into(vm, a, 1, &mut text);
-    let (user, buffer) = vm.check_buffer(a, 0)?;
-    if done.is_ok() {
-        buffer.bytes.extend_from_slice(&text);
-    }
-    vm.x.scratch = text;
+    let user = vm.arg(a, 0);
+    let done =
+        super::string::format_into(vm, a, 1, &mut text).and_then(|()| vm.append_text(user, &text));
+    vm.keep_scratch(text);
     done?;
     vm.ret(a, &[user])
 }
@@ -296,8 +356,9 @@ fn get(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             _ => vm.check_size(a, i + 1)?,
         };
         // The buffer itself is argument 0, which the first result replaces: it is taken from there last.
+        let taken = wanted.min(vm.check_buffer(a, 0)?.1.unread().len());
+        vm.check_text(taken)?;
         let (_, buffer) = vm.check_buffer(a, 0)?;
-        let taken = wanted.min(buffer.unread().len());
         let text = buffer.unread()[..taken].to_vec();
         buffer.read += taken;
         if buffer.read == buffer.bytes.len() {
@@ -313,11 +374,7 @@ fn get(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (user, _) = vm.check_buffer(a, 0)?;
     let text = vm.built(|vm, out| {
-        out.extend(
-            vm.buffer(user)
-                .into_iter()
-                .flat_map(|buffer| buffer.unread()),
-        );
+        vm.copy_unread(user, out);
         Ok(())
     })?;
     vm.ret(a, &[text])
@@ -332,10 +389,11 @@ fn concat(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let operands = [vm.arg(a, 0), vm.arg(a, 1)];
     let mut out = Vec::new();
     for operand in operands {
-        if let Some(buffer) = vm.buffer(operand) {
-            out.extend_from_slice(buffer.unread());
-            vm.spend(out.len() / BYTES);
-        } else if !vm.append(&mut out, operand) {
+        if let Some(length) = vm.buffer(operand).map(|buffer| buffer.unread().len()) {
+            vm.check_text(out.len() + length)?;
+            vm.spend(length / BYTES);
+            vm.copy_unread(operand, &mut out);
+        } else if !vm.append_within(&mut out, operand)? {
             let handler = vm.metamethod(operand, Tm::Concat);
             if handler == NIL {
                 let kind = operand.type_name();
@@ -374,8 +432,8 @@ fn encode_into(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let value = vm.check_any(a, 1)?;
     let mut out = Vec::new();
     codec.write(vm, &mut out, value, DEPTH)?;
-    let (user, buffer) = vm.check_buffer(a, 0)?;
-    buffer.bytes.extend_from_slice(&out);
+    let user = vm.arg(a, 0);
+    vm.append_text(user, &out)?;
     vm.ret(a, &[user])
 }
 
@@ -399,8 +457,10 @@ fn decode_from(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         strings: buffer.strings,
         metas: buffer.metas,
     };
-    let text = buffer.unread().to_vec();
-    vm.spend(text.len() / BYTES);
+    let length = buffer.unread().len();
+    vm.check_text(length)?;
+    vm.spend(length / BYTES);
+    let text = vm.check_buffer(a, 0)?.1.unread().to_vec();
     let mut input = &text[..];
     let value = codec.read(vm, &mut input, DEPTH)?;
     let taken = text.len() - input.len();
@@ -461,8 +521,7 @@ impl Codec {
             }
             _ if value.is_str() => {
                 write_size(out, TAG_STR + vm.str_len(value) as u32);
-                vm.append(out, value);
-                vm.check_text(out.len())?;
+                vm.append_within(out, value)?;
             }
             _ if value.is_table() => return self.write_table(vm, out, value, depth),
             _ => {
@@ -536,6 +595,7 @@ impl Codec {
         let tag = read_size(vm, input)?;
         if tag >= TAG_STR {
             let text = take(vm, input, (tag - TAG_STR) as usize)?;
+            vm.check_text(text.len())?;
             return Ok(vm.str(text));
         }
         match tag as u8 {
@@ -598,13 +658,13 @@ impl Codec {
         let t = vm.table_with(
             items.saturating_sub(1),
             keys + usize::from(items > 0 && first == 0),
-        );
+        )?;
         if meta.is_table() {
             vm.set_meta(t, meta);
         }
         for i in first..items {
             let value = self.read(vm, input, depth - 1)?;
-            vm.put(t, Value::int(i as i64), value);
+            vm.put(t, Value::int(i as i64), value)?;
         }
         for _ in 0..keys {
             let key = self.read(vm, input, depth - 1)?;

@@ -44,6 +44,12 @@ const NESTING: u32 = 200;
 /// What a coroutine costs in bytes, about: its state and the start of its stack.
 const THREAD_SIZE: isize = 512;
 
+/// The bytes of its place alone.
+pub(super) const PLACE_SIZE: isize = 64;
+
+/// What the code of a library function takes that may be suspended, about.
+const LIBRARY: u32 = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Suspended,
@@ -56,6 +62,8 @@ pub enum Status {
 pub struct Thread {
     pub status: Status,
     pub(super) mark: u8,
+    /// The bytes its code takes.
+    code: u32,
     /// What to call, until the first resume.
     function: Value,
     /// Its code, when it was resumed and did not end.
@@ -69,7 +77,7 @@ pub struct Thread {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
-    size_of::<Thread>() == 64,
+    size_of::<Thread>() as isize == PLACE_SIZE,
     "a resume touches one cache line of threads"
 );
 
@@ -87,12 +95,18 @@ impl Thread {
             top: BOTTOM,
             at: BOTTOM,
             mark: 0,
+            code: 0,
         }
     }
 
     pub(super) fn children(&self, gray: &mut Vec<Value>) {
         gray.push(self.function);
         gray.extend_from_slice(&self.stack[..self.top.min(self.stack.len())]);
+    }
+
+    /// The bytes it holds elsewhere.
+    pub(super) fn size(&self) -> isize {
+        super::memory::bytes_of(&self.stack) + self.code as isize
     }
 
     /// Drops what a dead coroutine holds.
@@ -104,6 +118,16 @@ impl Thread {
     pub(super) fn link(&mut self, next: u32) {
         self.at = next as usize;
     }
+}
+
+/// Code of a coroutine that has a place of its own: the bytes it takes, and those it was taken to need.
+#[derive(Clone, Copy, Debug)]
+#[must_use]
+pub struct Code {
+    bytes: u32,
+    guessed: u32,
+    /// The state of the collector then.
+    epoch: u8,
 }
 
 /// Suspends the running coroutine until the next resume.
@@ -138,7 +162,7 @@ pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
 pub fn resume(cx: &Cx, co: Value, a: Args) -> R<Result<usize, Value>> {
     let cell = cx.cell();
     let mut vm = cell.borrow_mut();
-    let mut run = match vm.begin(co, a) {
+    let mut run = match vm.begin(co, a)? {
         Ok(run) => run,
         Err(refused) => return Ok(Err(refused)),
     };
@@ -171,7 +195,7 @@ pub async fn nested(cx: &Cx, f: Value, a: Args) -> R<usize> {
 async fn enter(cx: &Cx, f: Value, a: Args, deeper: u32) -> R<usize> {
     enum Entered {
         Done(usize),
-        Running(Body, Args, u32),
+        Running(Body, Code, Args, u32),
     }
     let entered = cx.with(|vm| {
         let depth = vm.depth;
@@ -179,20 +203,25 @@ async fn enter(cx: &Cx, f: Value, a: Args, deeper: u32) -> R<usize> {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
-        vm.depth = depth + deeper;
         let Some(entry) = vm.resumable(f) else {
+            vm.depth = depth + deeper;
             let n = vm.call(f, a);
             vm.depth = depth;
             return n.map(Entered::Done);
         };
-        vm.top = a.base + a.n;
-        Ok(Entered::Running(entry(cx.clone(), f, a), a, depth))
+        let body = entry(cx.clone(), f, a);
+        let code = vm.count_code(vm.funcs[f.at()].proto, size_of_val(&*body))?;
+        (vm.top, vm.depth) = (a.base + a.n, depth + deeper);
+        Ok(Entered::Running(body, code, a, depth))
     })?;
     match entered {
         Entered::Done(n) => Ok(n),
-        Entered::Running(body, a, depth) => {
+        Entered::Running(body, code, a, depth) => {
             let n = body.await;
-            cx.with(|vm| (vm.top, vm.depth) = (a.base, depth));
+            cx.with(|vm| {
+                vm.drop_code(code);
+                (vm.top, vm.depth) = (a.base, depth);
+            });
             n
         }
     }
@@ -217,7 +246,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
 
 /// The first result of a nested call that may yield.
 pub async fn invoke(cx: &Cx, f: Value, values: &[Value]) -> R<Value> {
-    let a = cx.with(|vm| vm.args(values));
+    let a = cx.with(|vm| vm.args(values))?;
     let n = nested(cx, f, a).await?;
     Ok(cx.with(|vm| vm.result(a, n)))
 }
@@ -228,7 +257,7 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
         Step::Value(value) => Ok(value),
         Step::Call(handler, args, n, event) => {
             cx.with(|vm| vm.handles(event, site));
-            let a = cx.with(|vm| vm.args(&args[..n]));
+            let a = cx.with(|vm| vm.args(&args[..n]))?;
             let n = nested(cx, handler, a).await;
             let n = n.map_err(|e| cx.with(|vm| vm.at(e, &site.of_event(event))))?;
             Ok(cx.with(|vm| vm.result(a, n)))
@@ -238,7 +267,7 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
 
 /// [`Vm::concat`] whose metamethods may yield.
 pub async fn concat(cx: &Cx, parts: &[Value], site: &Site) -> R<Value> {
-    let a = cx.with(|vm| vm.args(parts));
+    let a = cx.with(|vm| vm.args(parts))?;
     cx.with(|vm| vm.top = a.base + a.n);
     let mut n = a.n;
     loop {
@@ -278,7 +307,15 @@ impl Vm {
         let thread = Thread::new(function, Status::Suspended);
         let index = self.x.free.threads.next;
         if index == 0 {
-            self.x.threads.push(thread);
+            let mut threads = std::mem::take(&mut self.x.threads);
+            super::memory::push(
+                &mut threads,
+                thread,
+                PLACE_SIZE,
+                &mut self.x,
+                &mut self.debt,
+            );
+            self.x.threads = threads;
             return Value::thread(self.x.threads.len() as u32 - 1);
         }
         self.x.free.threads.next = self.x.threads[index as usize].at as u32;
@@ -307,7 +344,7 @@ impl Vm {
     /// Runs a coroutine until it yields or ends. The values at `a` go in, those it gives take their place; an error
     /// it ends with is the inner `Err`.
     pub fn resume(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
-        let mut run = match self.begin(co, a) {
+        let mut run = match self.begin(co, a)? {
             Ok(run) => run,
             Err(refused) => return Ok(Err(refused)),
         };
@@ -370,11 +407,11 @@ impl Vm {
 
     /// Makes a coroutine the running one: its stack is the current one, with the values at `a` where it expects them.
     #[inline(always)]
-    fn begin(&mut self, co: Value, a: Args) -> Result<Run, Value> {
+    fn begin(&mut self, co: Value, a: Args) -> R<Result<Run, Value>> {
         let nested = self.x.nesting >= NESTING;
-        let thread = &mut self.x.threads[co.at()];
+        let mut thread = &mut self.x.threads[co.at()];
         if thread.status != Status::Suspended || nested {
-            return Err(self.cannot_resume(co));
+            return Ok(Err(self.cannot_resume(co)));
         }
         let given = Args {
             base: thread.at,
@@ -384,7 +421,8 @@ impl Vm {
             thread.stack = self.x.stacks.pop().unwrap_or_default();
         }
         if given.base + given.n + MARGIN > thread.stack.len() {
-            super::stretch(&mut thread.stack, given.base + given.n);
+            self.stretch_thread(co, given.base + given.n)?;
+            thread = &mut self.x.threads[co.at()];
         }
         copy(
             &mut thread.stack,
@@ -395,7 +433,7 @@ impl Vm {
         std::mem::swap(&mut body, &mut thread.body);
         let starts = body.is_none();
         if starts {
-            body = Some(self.start(co, given));
+            body = Some(self.start(co, given)?);
         }
         let x = &mut *self.x;
         (x.nesting, x.transfer) = (x.nesting + 1, given);
@@ -409,18 +447,62 @@ impl Vm {
             self.trace_cut(0);
             self.entered(self.stack[0]);
         }
-        Ok(Run {
+        Ok(Ok(Run {
             co,
             body,
             from,
             depth,
             at: a,
-        })
+        }))
+    }
+
+    /// Gives a coroutine's stack room up to an end.
+    #[cold]
+    #[inline(never)]
+    fn stretch_thread(&mut self, co: Value, end: usize) -> R<()> {
+        let stack = &self.x.threads[co.at()].stack;
+        let len = super::longer(stack, end);
+        let more = (len - stack.len()) * size_of::<Value>();
+        self.admit(more)?;
+        super::stretch(&mut self.x.threads[co.at()].stack, len);
+        self.debt += more as isize;
+        Ok(())
+    }
+
+    /// Counts the code of function `f` in a coroutine that has a place of its own: so many bytes. Collections are the same
+    /// everywhere, so what brings the next one nearer is what the compiler takes the function to need.
+    pub fn count_code(&mut self, f: u32, bytes: usize) -> R<Code> {
+        self.admit(bytes)?;
+        let guessed = self.x.program.protos.get(f as usize);
+        let code = Code {
+            bytes: bytes as u32,
+            guessed: guessed.map_or(LIBRARY, |proto| proto.frame),
+            epoch: self.x.epoch,
+        };
+        self.debt += code.guessed as isize;
+        self.count_aside(code.bytes as isize - code.guessed as isize);
+        let thread = self.x.current as usize;
+        self.x.threads[thread].code += code.bytes;
+        Ok(code)
+    }
+
+    /// That code ended.
+    pub fn drop_code(&mut self, code: Code) {
+        // A collection since then counted what there was, and nothing guessed.
+        let guessed = if code.epoch == self.x.epoch {
+            code.guessed as isize
+        } else {
+            0
+        };
+        self.debt -= guessed;
+        self.count_aside(guessed - code.bytes as isize);
+        let thread = self.x.current as usize;
+        self.x.threads[thread].code -= code.bytes;
     }
 
     /// The first resume: the function's value stays at the bottom of the stack, which keeps it alive.
     #[inline(never)]
-    fn start(&mut self, co: Value, given: Args) -> Body {
+    fn start(&mut self, co: Value, given: Args) -> R<Body> {
         self.depth += CALL;
         let place = self.shared_place();
         let thread = &mut self.x.threads[co.at()];
@@ -430,7 +512,14 @@ impl Vm {
         let entry = self
             .resumable(f)
             .unwrap_or(|cx, f, given| Box::pin(async move { cx.with(|vm| vm.call(f, given)) }));
-        entry(place, f, given)
+        let body = entry(place, f, given);
+        let bytes = size_of_val(&*body);
+        self.admit(bytes)?;
+        self.x.threads[co.at()].code = bytes as u32;
+        let guessed = self.guessed_code(co);
+        self.debt += guessed;
+        self.count_aside(bytes as isize - guessed);
+        Ok(body)
     }
 
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
@@ -442,9 +531,10 @@ impl Vm {
             Poll::Ready(Ok(n)) => Args { base: BOTTOM, n },
             Poll::Ready(Err(thrown)) => return self.broken(&run, thrown),
         };
-        let thread = leave(&mut self.x, &mut self.stack, &mut self.top, &run);
+        let mut thread = leave(&mut self.x, &mut self.stack, &mut self.top, &run);
         if run.at.base + out.n + MARGIN > self.stack.len() {
-            super::stretch(&mut self.stack, run.at.base + out.n);
+            self.stretch(run.at.base + out.n)?;
+            thread = &mut self.x.threads[run.co.at()];
         }
         copy(
             &mut self.stack,
@@ -456,25 +546,48 @@ impl Vm {
             std::mem::swap(&mut thread.body, &mut run.body);
         } else {
             thread.status = Status::Dead;
-            let stack = std::mem::take(&mut thread.stack);
-            self.keep_stack(stack);
-            self.forget_trace(run.co);
+            self.empty_thread(run.co);
         }
         Ok(Ok(out.n))
     }
 
-    /// Keeps a stack nobody needs for the next coroutine: a few of them, of the size most have.
-    fn keep_stack(&mut self, stack: Box<[Value]>) {
+    /// What the compiler takes a coroutine's code to need.
+    fn guessed_code(&self, co: Value) -> isize {
+        let f = self.x.threads[co.at()].function;
+        let proto = self.funcs[f.at()].proto as usize;
+        self.x
+            .program
+            .protos
+            .get(proto)
+            .map_or(LIBRARY, |p| p.frame) as isize
+    }
+
+    /// Takes from a coroutine that ended what it held. Its stack is kept for the next one, if it is of the size most
+    /// have.
+    fn empty_thread(&mut self, co: Value) {
+        // One that saw a collection was counted there, as it was.
+        let guessed = match self.x.threads[co.at()].mark {
+            0 => self.guessed_code(co),
+            _ => 0,
+        };
+        let thread = &mut self.x.threads[co.at()];
+        let stack = std::mem::take(&mut thread.stack);
+        let bytes = std::mem::take(&mut thread.code) as isize;
+        self.debt -= guessed;
+        self.count_aside(guessed - bytes);
         if self.x.stacks.len() < 64 && stack.len() <= 1024 {
             self.x.stacks.push(stack);
+        } else {
+            self.count_aside(-super::memory::bytes_of(&stack));
         }
+        self.forget_trace(co);
     }
 
     #[cold]
     fn broken(&mut self, run: &Run, thrown: Thrown) -> R<Result<usize, Value>> {
         let error = self.caught(thrown);
-        leave(&mut self.x, &mut self.stack, &mut self.top, run).release();
-        self.forget_trace(run.co);
+        leave(&mut self.x, &mut self.stack, &mut self.top, run).status = Status::Dead;
+        self.empty_thread(run.co);
         Ok(Err(error?))
     }
 

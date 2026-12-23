@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 
+use super::memory::bytes_of;
 use super::num;
 use super::value::{NIL, Value};
 
@@ -46,6 +47,10 @@ const EMPTY: Entry = Entry {
 pub struct Spare {
     /// The entries moved since the last look, for the fuel they cost.
     moved: usize,
+    /// How many bytes more a table that grows may take.
+    pub(super) room: isize,
+    /// The bytes of all that is here.
+    bytes: isize,
     arrays: [Vec<Vec<Value>>; CLASSES],
     hashes: [Vec<Box<[Entry]>>; CLASSES],
     /// By their number.
@@ -60,19 +65,33 @@ impl Spare {
         std::mem::take(&mut self.moved)
     }
 
-    /// Gives an array room for `capacity` values.
-    fn grow(&mut self, arr: &mut Vec<Value>, capacity: usize) {
+    pub(super) fn bytes(&self) -> isize {
+        self.bytes
+    }
+
+    /// Whether a table may take so many places more of a size.
+    fn allows<T>(&self, places: usize) -> bool {
+        isize::try_from(places * size_of::<T>()).is_ok_and(|bytes| bytes <= self.room)
+    }
+
+    /// Gives an array room for `capacity` values; false when that is more than there may be.
+    fn grow(&mut self, arr: &mut Vec<Value>, capacity: usize) -> bool {
+        if !self.allows::<Value>(capacity - arr.capacity()) {
+            return false;
+        }
         match self
             .arrays
             .get_mut(capacity.ilog2() as usize)
             .and_then(Vec::pop)
         {
             Some(mut longer) => {
+                self.bytes -= bytes_of_array(&longer);
                 longer.extend_from_slice(arr);
                 self.keep_array(std::mem::replace(arr, longer));
             }
             None => arr.reserve_exact(capacity - arr.len()),
         }
+        true
     }
 
     /// A hash part with room for so many keys.
@@ -87,6 +106,7 @@ impl Spare {
             .and_then(Vec::pop)
         {
             Some(mut hash) => {
+                self.bytes -= bytes_of(&hash);
                 hash.fill(EMPTY);
                 hash
             }
@@ -98,6 +118,7 @@ impl Spare {
     pub fn fields(&mut self, count: usize) -> Box<[Value]> {
         match self.fields.get_mut(count).and_then(Vec::pop) {
             Some(mut fields) => {
+                self.bytes -= bytes_of(&fields);
                 fields.fill(NIL);
                 fields
             }
@@ -110,6 +131,7 @@ impl Spare {
         if self.fields.len() <= count {
             self.fields.resize_with(count + 1, Vec::new);
         }
+        self.bytes += bytes_of(&fields);
         self.fields[count].push(fields);
     }
 
@@ -117,15 +139,21 @@ impl Spare {
         let capacity = arr.capacity();
         if capacity.is_power_of_two() && (capacity.ilog2() as usize) < CLASSES {
             arr.clear();
+            self.bytes += bytes_of_array(&arr);
             self.arrays[capacity.ilog2() as usize].push(arr);
         }
     }
 
     pub fn keep_hash(&mut self, hash: Box<[Entry]>) {
         if !hash.is_empty() && (hash.len().ilog2() as usize) < CLASSES {
+            self.bytes += bytes_of(&hash);
             self.hashes[hash.len().ilog2() as usize].push(hash);
         }
     }
+}
+
+fn bytes_of_array(arr: &Vec<Value>) -> isize {
+    (arr.capacity() * size_of::<Value>()) as isize
 }
 
 /// The key of the table hash. No result depends on it: it only decides which entries share a chain.
@@ -180,7 +208,7 @@ impl Table {
     /// The bytes of what it holds outside itself.
     #[inline(always)]
     pub fn storage(&self) -> isize {
-        ((self.arr.capacity() + self.more.len()) * 8 + size_of_val(&*self.hash)) as isize
+        bytes_of_array(&self.arr) + bytes_of(&self.more) + bytes_of(&self.hash)
     }
 
     /// How many places iteration goes through.
@@ -324,15 +352,20 @@ impl Table {
         self.hash_len += 1;
     }
 
-    /// Drops the entries set to nil and makes room for one more key after `front` new ones placed before the rest.
+    /// Drops the entries set to nil and makes room for one more key after `front` new ones placed before the rest. False
+    /// when that takes more than there may be: nothing is changed.
     #[inline(never)]
-    pub(super) fn rehash(&mut self, front: usize, seed: Seed, spare: &mut Spare) {
-        self.flags &= !NUMBERED;
+    #[must_use]
+    pub(super) fn rehash(&mut self, front: usize, seed: Seed, spare: &mut Spare) -> bool {
         let live = self.entries().iter().filter(|e| e.value != NIL).count();
         let capacity = (live + front + 1)
             .next_power_of_two()
             .max(4)
             .max(self.hash.len());
+        if !spare.allows::<Entry>(capacity - self.hash.len()) {
+            return false;
+        }
+        self.flags &= !NUMBERED;
         let old = std::mem::replace(&mut self.hash, spare.hash(capacity));
         let old_len = std::mem::take(&mut self.hash_len) as usize;
         spare.moved += old_len + front;
@@ -348,30 +381,37 @@ impl Table {
             self.push_entry(entry.key, entry.value, seed.hash(entry.key));
         }
         spare.keep_hash(old);
+        true
     }
 
-    /// Makes a place the next one of the array part, with nils before it.
-    pub(super) fn bridge(&mut self, at: usize, spare: &mut Spare) {
-        if at > self.arr.capacity() {
-            spare.grow(&mut self.arr, at.next_power_of_two().max(4));
+    /// Makes a place the next one of the array part, with nils before it. False when there may be no room for them.
+    #[must_use]
+    pub(super) fn bridge(&mut self, at: usize, spare: &mut Spare) -> bool {
+        if at > self.arr.capacity() && !spare.grow(&mut self.arr, at.next_power_of_two().max(4)) {
+            return false;
         }
         self.arr.resize(at, NIL);
+        true
     }
 
-    /// Adds the value of the key after the array part, and moves the keys that then follow it out of the hash part.
+    /// Adds the value of the key after the array part, and moves the keys that then follow it out of the hash part. False
+    /// when that takes more than there may be: nothing is changed.
     #[cold]
-    pub(super) fn append(&mut self, value: Value, seed: Seed, spare: &mut Spare) {
+    #[must_use]
+    pub(super) fn append(&mut self, value: Value, seed: Seed, spare: &mut Spare) -> bool {
         let len = self.arr.len();
         // A window sliding up (a queue) leaves nils in front: its live values move to the hash part.
         if len == self.arr.capacity() && len >= 16 && self.arr[0] == NIL {
             let live = self.arr.iter().filter(|v| **v != NIL).count();
             if live * 2 <= len {
+                if !self.rehash(live, seed, spare) {
+                    return false;
+                }
                 self.absent.set(0);
-                self.rehash(live, seed, spare);
                 self.arr.clear();
                 let key = Value::int(len as i64 + 1);
                 self.push_entry(key, value, seed.hash(key));
-                return;
+                return true;
             }
         }
         let mut following = 0;
@@ -385,7 +425,9 @@ impl Table {
             let capacity = (self.arr.capacity() * 2)
                 .max(required.next_power_of_two())
                 .max(4);
-            spare.grow(&mut self.arr, capacity);
+            if !spare.grow(&mut self.arr, capacity) {
+                return false;
+            }
         }
         self.arr.push(value);
         for _ in 0..following {
@@ -394,6 +436,7 @@ impl Table {
             self.arr
                 .push(std::mem::replace(&mut self.hash[at].value, NIL));
         }
+        true
     }
 
     /// The length operator: a border, found the same way every time.

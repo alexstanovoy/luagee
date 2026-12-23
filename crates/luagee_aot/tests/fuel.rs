@@ -205,15 +205,20 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
     }
     };
     let programs: Vec<Program> = HUGE.iter().map(program).collect();
+    // Nothing but the fuel is short.
+    let limits = luagee::Limits::DEFAULT
+        .with_string_length(1 << 30)
+        .with_memory(4 << 30);
     let options = Options {
         fuel: true,
+        limits,
         ..Options::default()
     };
     let batch = Batch::build("text", &programs, &options);
-    // The stack its thread reserves, and a small part of the text above.
-    let mapped = luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + (256 << 20);
+    // A small part of the text above.
+    let room = 256 << 20;
     let wrong = support::each(&programs, |program| {
-        let ended = batch.run_within(mapped >> 10, program, &[MODEST]);
+        let ended = batch.run_within(room, program, &[MODEST]);
         let stopped = ended.printed == b"start\n" && ended.error.as_deref() == Some("out of fuel");
         (!stopped).then(|| {
             let printed = String::from_utf8_lossy(&ended.printed).into_owned();

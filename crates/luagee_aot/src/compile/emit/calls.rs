@@ -79,8 +79,10 @@ impl Emit<'_, '_> {
                     }
                     Values::Stack { base, n } | Values::Varargs { base, n } => {
                         let this = self.value(&this);
-                        let name = self.temp();
-                        self.line(&format!("let {name} = vm.gather(&[{this}], {base}, {n});"));
+                        let (name, fails) = (self.temp(), self.fails());
+                        self.line(&format!(
+                            "let {name} = vm.gather(&[{this}], {base}, {n}){fails};"
+                        ));
                         Values::Stack {
                             base: format!("{name}.base"),
                             n: format!("{name}.n"),
@@ -376,6 +378,11 @@ impl Emit<'_, '_> {
             ),
             None => "let e = vm.caught(e)?;".to_owned(),
         };
+        // An error that goes up from one protected call to the next may be longer text each time.
+        let error = match self.is_collecting(id) {
+            true => format!("{error} {}", self.polling("e")),
+            false => error,
+        };
         let error = known.map_or(error.clone(), |g| format!("{MARK}z{g}{END}{error}"));
         let error = if self.traced() {
             format!("{error} vm.trace_cut({calls});")
@@ -645,6 +652,13 @@ impl Emit<'_, '_> {
         if named.is_none() {
             self.leave();
         }
+        if catches(&f.ty) && self.is_collecting(id) {
+            // As after a protected call in sight.
+            let poll = self.polling("");
+            self.line(&format!(
+                "vm.top = {a}.base + {count};\n{poll}\nvm.top = {a}.base;"
+            ));
+        }
         self.given(&format!("{a}.base"), &count, results)
     }
 
@@ -796,7 +810,8 @@ impl Emit<'_, '_> {
         let top = extra.map(|(base, n)| {
             self.text.vm = true;
             let (va, top) = (self.temp(), self.temp());
-            self.line(&format!("let {va} = Args {{ base: {base}, n: {n} }};\nlet {top} = vm.top;\nvm.top = {top}.max({va}.base + {va}.n);\nvm.reserve(0);"));
+            let fails = self.fails();
+            self.line(&format!("let {va} = Args {{ base: {base}, n: {n} }};\nlet {top} = vm.top;\nvm.top = {top}.max({va}.base + {va}.n);\nvm.reserve(0){fails};"));
             codes.push(va.clone());
             (va, top)
         });
@@ -869,15 +884,17 @@ impl Emit<'_, '_> {
         self.text.depth = true;
         self.text.throws = true;
         let call = format!("{MARK}a{f}{END}{})", names.concat());
-        let call = if self.plan.funcs[f].recursive {
-            format!("Box::pin({call})")
-        } else {
-            call
-        };
         let site = if self.in_tail { "" } else { site };
-        self.line(&format!(
-            "drop(vm);\nlet r = {call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();"
-        ));
+        let given_back = "cell = cx.cell();\nvm = cell.borrow_mut();";
+        if self.plan.funcs[f].recursive {
+            // On a cycle of calls no code can be a part of its caller's.
+            let (boxed, code) = (self.temp(), self.temp());
+            self.line(&format!(
+                "let {boxed} = Box::pin({call});\nlet {code} = vm.count_code({f}, size_of_val(&*{boxed}))?;\ndrop(vm);\nlet r = {boxed}.await;\n{given_back}\nvm.drop_code({code});"
+            ));
+        } else {
+            self.line(&format!("drop(vm);\nlet r = {call}.await;\n{given_back}"));
+        }
         match self.protecting.is_some() {
             true => self.line(&format!(
                 "let {name} = match {MARK}R{f}{END}r{MARK}E{f}{END} {{ Ok(r) => r, {PROTECTED} }};"
@@ -978,9 +995,9 @@ impl Emit<'_, '_> {
             "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
                 self.text.vm = true;
-                let ty = self.ty(e).clone();
+                let (ty, fails) = (self.ty(e).clone(), self.fails());
                 Some(Values::List(vec![self.bind(
-                    &format!("vm.function_info(me, {})", e.line),
+                    &format!("vm.function_info(me, {}){fails}", e.line),
                     Repr::Value,
                     ty,
                 )]))
@@ -1118,9 +1135,9 @@ impl Emit<'_, '_> {
         if !wanted.open && !wanted.tail {
             return Values::List(vec![f, message]);
         }
-        let a = self.temp();
+        let (a, fails) = (self.temp(), self.fails());
         self.line(&format!(
-            "let {a} = vm.args(&[{}, {}]);",
+            "let {a} = vm.args(&[{}, {}]){fails};",
             f.code, message.code
         ));
         Values::Stack {
@@ -1205,4 +1222,11 @@ fn whose(level: &Ty) -> &'static str {
     } else {
         "me"
     }
+}
+
+/// Whether a function may be one that gives errors as values.
+fn catches(f: &Ty) -> bool {
+    let named = |f: &u32| lib::describe(Value::func(f.checked_sub(BUILTIN)?));
+    let mut names = f.functions().iter().filter_map(named);
+    names.any(|(_, name)| matches!(name, "pcall" | "xpcall"))
 }

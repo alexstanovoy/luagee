@@ -110,37 +110,44 @@ impl Vm {
         found
     }
 
-    /// Writes a field of a key that is neither nil nor NaN, without metamethods.
+    /// Writes a field of a key that is neither nil nor NaN, without metamethods. Only a table that needs more memory than
+    /// there may be refuses it.
     #[inline]
-    pub fn put(&mut self, t: Value, key: Value, value: Value) {
+    pub fn put(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         if key.is_num() {
             return self.put_num(t, key.f(), value);
         }
-        self.put_far(t, key, value);
+        self.put_far(t, key, value)
     }
 
     /// Writes a hash entry for a canonical key that is neither nil nor NaN.
     #[inline(always)]
-    pub(super) fn put_hashed(&mut self, t: Value, key: Value, value: Value) {
+    pub(super) fn put_hashed(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         let hash = self.seed.hash(key);
-        if !self.tables[t.at()].insert(key, value, hash) {
-            self.put_in_new_room(t, key, value);
+        if self.tables[t.at()].insert(key, value, hash) {
+            Ok(())
+        } else {
+            self.put_in_new_room(t, key, value)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn put_in_new_room(&mut self, t: Value, key: Value, value: Value) {
+    fn put_in_new_room(&mut self, t: Value, key: Value, value: Value) -> R<()> {
+        self.allow_growth();
         let table = &mut self.tables[t.at()];
         let before = table.storage();
-        table.rehash(0, self.seed, &mut self.x.spare);
+        if !table.rehash(0, self.seed, &mut self.x.spare) {
+            return Err(self.out_of_memory());
+        }
         table.push_entry(key, value, self.seed.hash(key));
         let grown = table.storage() - before;
         self.grown(grown);
+        Ok(())
     }
 
     #[inline(never)]
-    fn put_far(&mut self, t: Value, mut key: Value, value: Value) {
+    fn put_far(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
         if key.is_long() {
             key = self.canonical(key);
         }
@@ -155,9 +162,9 @@ impl Vm {
             } else {
                 *self.tm(t).slot_mut(slot) = value;
             }
-            return;
+            return Ok(());
         }
-        self.put_hashed(t, key, value);
+        self.put_hashed(t, key, value)
     }
 
     /// A nil or NaN key is an error of the running operation.
@@ -176,8 +183,7 @@ impl Vm {
     #[inline]
     pub fn set(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         self.check_key(key)?;
-        self.put(t, key, value);
-        Ok(())
+        self.put(t, key, value)
     }
 
     /// `o[key]`.
@@ -506,7 +512,7 @@ impl Vm {
     #[inline]
     pub fn concat(&mut self, parts: &[Value], site: &Site) -> R<Value> {
         if parts.iter().all(|v| v.is_str() || v.is_num()) {
-            return Ok(self.join(parts));
+            return self.join(parts);
         }
         self.concat_slow(parts, site)
     }
@@ -515,7 +521,7 @@ impl Vm {
     #[inline(never)]
     fn concat_slow(&mut self, parts: &[Value], site: &Site) -> R<Value> {
         // The operands still to come must outlive a collection in a metamethod.
-        let a = self.args(parts);
+        let a = self.args(parts)?;
         self.top = a.base + a.n;
         let mut n = a.n;
         let joined = loop {
@@ -546,7 +552,7 @@ impl Vm {
                     .map_or(0, |at| at + 1);
                 let run = parts[start..].to_vec();
                 *n = start + 1;
-                self.stack[base + start] = self.join(&run);
+                self.stack[base + start] = self.join(&run)?;
                 continue;
             }
             let handler = self.either(left, right, Tm::Concat);

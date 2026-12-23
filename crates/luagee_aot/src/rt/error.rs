@@ -4,6 +4,8 @@
 //! A library function does not know who called it, so its errors are *pending*: the call site they reach adds its
 //! position, and the name it called the function by. So does the caller an `error(message, 2)` is about.
 
+use luagee::Limit;
+
 use super::value::{NIL, Value};
 use super::{Program, Tm, Vm};
 
@@ -25,8 +27,8 @@ pub(super) enum Kind {
     Pending(u64),
     /// The called value leads to no function; the call site may know a name for it.
     NotCallable,
-    /// Out of fuel: no `pcall` catches it.
-    Fuel,
+    /// Out of fuel or memory: no `pcall` catches it.
+    Limit(Limit),
 }
 
 /// What the message of a pending error still lacks.
@@ -146,7 +148,11 @@ impl Vm {
     /// An error of the running library function.
     #[cold]
     pub fn error(&mut self, message: impl AsRef<[u8]>) -> Thrown {
-        self.x.err = self.str(message.as_ref());
+        let message = message.as_ref();
+        if let Err(thrown) = self.admit(message.len()) {
+            return thrown;
+        }
+        self.x.err = self.str(message);
         self.x.pending = Pending::None;
         self.x.deep = false;
         self.thrown(Kind::Pending(1))
@@ -157,9 +163,16 @@ impl Vm {
         Thrown
     }
 
-    /// Whether the error passing through is the end of the fuel.
+    /// The limit the error passing through is the end of, if it is one: of the fuel, or of the memory.
+    pub(crate) fn ended(&self) -> Option<Limit> {
+        match self.x.thrown {
+            Kind::Limit(limit) => Some(limit),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_spent(&self) -> bool {
-        self.x.thrown == Kind::Fuel
+        self.ended().is_some()
     }
 
     /// `bad argument #i to 'name' (message)`, for the zero-based argument `i`.
@@ -209,7 +222,7 @@ impl Vm {
     #[inline(never)]
     pub fn at(&mut self, thrown: Thrown, site: &Site) -> Thrown {
         match self.x.thrown {
-            Kind::Raised | Kind::Fuel => return thrown,
+            Kind::Raised | Kind::Limit(_) => return thrown,
             Kind::Overflow => {
                 _ = self.error("stack overflow");
                 self.x.deep = true;
@@ -224,6 +237,14 @@ impl Vm {
         if site.line != 0 && (self.x.err.is_str() || self.x.err.is_num()) {
             let mut text = self.x.program.texts.get(site.chunk).to_vec();
             text.extend_from_slice(format!(":{}: ", site.line).as_bytes());
+            let length = if self.x.err.is_str() {
+                self.str_len(self.x.err)
+            } else {
+                0
+            };
+            if let Err(thrown) = self.admit(2 * length) {
+                return thrown;
+            }
             self.append(&mut text, self.x.err);
             self.x.err = self.str(&text);
         }
@@ -282,7 +303,7 @@ impl Vm {
     /// Ends the travel of an error at a library function: no position is added.
     pub fn nowhere(&mut self, thrown: Thrown) -> Thrown {
         match self.x.thrown {
-            Kind::Raised | Kind::Fuel => thrown,
+            Kind::Raised | Kind::Limit(_) => thrown,
             Kind::Overflow | Kind::NotCallable | Kind::Pending(1) => self.at(thrown, Site::NONE),
             Kind::Pending(_) => self.thrown(Kind::Raised),
         }

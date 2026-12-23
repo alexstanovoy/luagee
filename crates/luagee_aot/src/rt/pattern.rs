@@ -4,7 +4,6 @@
 use super::call::Args;
 use super::error::R;
 use super::fuel::BYTES;
-use super::lib::string::LONGEST;
 use super::string::append_number;
 use super::value::Value;
 use super::{Site, Vm};
@@ -186,9 +185,9 @@ impl Vm {
 
     /// A capture as a value.
     #[inline]
-    pub fn captured(&mut self, s: Value, (start, end): Span) -> Value {
+    pub fn captured(&mut self, s: Value, (start, end): Span) -> R<Value> {
         if end == POSITION {
-            Value::int(start as i64 + 1)
+            Ok(Value::int(start as i64 + 1))
         } else {
             self.slice(s, start, end)
         }
@@ -233,13 +232,14 @@ impl Vm {
                 break;
             }
         }
-        let result = if count == 0 {
-            s
-        } else {
-            self.copy_text(&mut out, s, copied, len);
-            self.str(&out)
-        };
-        self.x.scratch = out;
+        if count == 0 {
+            self.keep_scratch(out);
+            return Ok((s, 0));
+        }
+        self.check_length(out.len() + len - copied)?;
+        self.copy_text(&mut out, s, copied, len);
+        let result = self.str(&out);
+        self.keep_scratch(out);
         Ok((result, count))
     }
 
@@ -252,6 +252,7 @@ impl Vm {
         found: &Found<N>,
     ) -> R<()> {
         let mut scratch = [0; 8];
+        let most = self.longest_text();
         self.spend(self.str_len(by) / BYTES);
         let mut rest = self.bytes(by, &mut scratch).iter();
         while let Some(&byte) = rest.next() {
@@ -276,7 +277,7 @@ impl Vm {
                 Some((start, end)) => self.copy_text(out, s, start, end),
             }
             // Only an error is worth giving up the text the captures are put into.
-            if self.is_dry() || out.len() > LONGEST {
+            if self.is_dry() || out.len() > most {
                 return self.check_text(out.len());
             }
         }
@@ -316,15 +317,15 @@ impl Vm {
         found: &Found<N>,
     ) -> R<()> {
         let whole = (found.start, found.end);
-        let first = self.captured(s, found.captures.first().copied().unwrap_or(whole));
+        let first = self.captured(s, found.captures.first().copied().unwrap_or(whole))?;
         let value = if by.is_table() {
             self.index(by, first, Site::NONE)?
         } else {
             let base = self.top;
-            self.reserve(N.max(1));
+            self.reserve(N.max(1))?;
             self.stack[base] = first;
             for (i, span) in found.captures.iter().enumerate().skip(1) {
-                self.stack[base + i] = self.captured(s, *span);
+                self.stack[base + i] = self.captured(s, *span)?;
             }
             let given = Args { base, n: N.max(1) };
             let n = self.nested(by, given).map_err(|e| self.nowhere(e))?;

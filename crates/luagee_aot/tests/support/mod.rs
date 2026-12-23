@@ -226,16 +226,17 @@ impl Batch {
         )
     }
 
-    /// Runs a program on this system that may map so many KiB of memory.
-    pub fn run_within(
-        &self,
-        mapped: usize,
-        program: &Program,
-        variables: &[(&str, &str)],
-    ) -> Ended {
+    /// Runs a program that may map so many bytes of memory besides its stack, where the system can hold it to that.
+    pub fn run_within(&self, room: usize, program: &Program, variables: &[(&str, &str)]) -> Ended {
+        if cfg!(not(target_os = "linux")) || std::env::var_os("LUAGEE_AOT_RUNNER").is_some() {
+            return self.run(program, variables);
+        }
+        let mapped = (luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + room) >> 10;
         let mut command = Command::new("sh");
         let limited = format!("ulimit -v {mapped} && exec \"$0\" \"$@\"");
         command.args(["-c", &limited]).arg(&self.0);
+        // Else glibc reserves 128 MiB for each thread, of which hardly anything is used.
+        command.env("MALLOC_ARENA_MAX", "1");
         self.finish(command, program, variables).0
     }
 

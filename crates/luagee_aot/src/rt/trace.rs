@@ -5,8 +5,8 @@
 
 use std::mem::swap;
 
-use super::error::Site;
-use super::value::Value;
+use super::error::{R, Site};
+use super::value::{NIL, Value};
 use super::{NATIVE, Tm, Vm};
 
 /// The calls a traceback shows at its start and its end when there are more than both.
@@ -28,6 +28,10 @@ pub struct Trace {
 }
 
 impl Trace {
+    pub(super) fn size(&self) -> isize {
+        (self.calls.capacity() * size_of::<Call>()) as isize
+    }
+
     /// What the collector finds here: a function may be under way that nothing else holds any more.
     pub(super) fn children(&self, gray: &mut Vec<Value>) {
         gray.extend(self.calls.iter().map(|call| call.function));
@@ -49,10 +53,13 @@ impl Vm {
         } else {
             self.metamethod(called, Tm::Call)
         };
+        let before = self.x.trace.calls.capacity();
         self.x.trace.calls.push(Call {
             function,
             site: *site,
         });
+        let grown = self.x.trace.calls.capacity() - before;
+        self.stack_grew((grown * size_of::<Call>()) as isize);
     }
 
     /// The same for a call that names nothing: a protected one.
@@ -159,10 +166,13 @@ impl Vm {
             })
     }
 
-    /// `debug.getinfo` of a level: 1 is the innermost Lua function.
-    pub(super) fn info_at(&mut self, level: usize) -> Option<Value> {
-        let active = self.active(&self.x.trace).nth(level.checked_sub(1)?)?;
-        Some(self.function_info(active.function, i64::from(active.line)))
+    /// `debug.getinfo` of a level: 1 is the innermost Lua function. Nil when there is none.
+    pub(super) fn info_at(&mut self, level: usize) -> R<Value> {
+        let active = self.active(&self.x.trace).nth(level.wrapping_sub(1));
+        match active {
+            Some(active) => self.function_info(active.function, i64::from(active.line)),
+            None => Ok(NIL),
+        }
     }
 
     /// The lines of a traceback, of another coroutine or the running one.

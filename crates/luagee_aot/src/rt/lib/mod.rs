@@ -117,7 +117,7 @@ pub fn describe(function: Value) -> Option<(&'static str, &'static str)> {
 }
 
 /// Fills the reserved functions and tables of the library.
-pub(super) fn open(vm: &mut Vm) {
+pub(super) fn open(vm: &mut Vm) -> R<()> {
     let mut index = 1;
     for (i, (library, functions)) in LIBRARIES.iter().enumerate() {
         let global = i < GLOBAL_LIBRARIES;
@@ -126,46 +126,46 @@ pub(super) fn open(vm: &mut Vm) {
             let f = Value::func(index);
             vm.funcs[f.at()] = Func::new(*entry, super::spill, NATIVE | index);
             if global {
-                vm.set_field(table, name, f);
+                vm.set_field(table, name, f)?;
             }
             index += 1;
         }
         if i > 0 && global {
-            vm.set_field(GLOBALS, library, table);
+            vm.set_field(GLOBALS, library, table)?;
         }
         if global {
-            vm.set_field(LOADED, library, table);
+            vm.set_field(LOADED, library, table)?;
         }
     }
-    vm.set_field(GLOBALS, "_G", GLOBALS);
+    vm.set_field(GLOBALS, "_G", GLOBALS)?;
     let version = vm.str(b"Lua 5.1");
-    vm.set_field(GLOBALS, "_VERSION", version);
+    vm.set_field(GLOBALS, "_VERSION", version)?;
     let (math, utf8, package) = (library("math"), library("utf8"), library("package"));
     let (math, utf8, package) = (
         math.unwrap_or(NIL),
         utf8.unwrap_or(NIL),
         package.unwrap_or(NIL),
     );
-    vm.set_field(math, "pi", Value::num(std::f64::consts::PI));
-    vm.set_field(math, "huge", Value::num(f64::INFINITY));
+    vm.set_field(math, "pi", Value::num(std::f64::consts::PI))?;
+    vm.set_field(math, "huge", Value::num(f64::INFINITY))?;
     let pattern = vm.str(luagee::aot::CHAR_PATTERN);
-    vm.set_field(utf8, "charpattern", pattern);
-    vm.set_field(package, "loaded", LOADED);
-    vm.set_field(package, "preload", PRELOAD);
-    vm.set_field(package, "loaders", LOADERS);
+    vm.set_field(utf8, "charpattern", pattern)?;
+    vm.set_field(package, "loaded", LOADED)?;
+    vm.set_field(package, "preload", PRELOAD)?;
+    vm.set_field(package, "loaders", LOADERS)?;
     vm.put(
         STRING_META,
         Tm::Index.name(),
         library("string").unwrap_or(NIL),
-    );
+    )?;
     vm.x.string_meta = STRING_META;
-    buffer::open(vm);
+    buffer::open(vm)
 }
 
 impl Vm {
-    pub fn set_field(&mut self, table: Value, name: &str, value: Value) {
+    pub fn set_field(&mut self, table: Value, name: &str, value: Value) -> R<()> {
         let key = self.str(name.as_bytes());
-        self.put(table, key, value);
+        self.put(table, key, value)
     }
 
     pub fn get_field(&mut self, table: Value, name: &str) -> Value {

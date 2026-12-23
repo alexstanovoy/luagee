@@ -32,11 +32,11 @@ fn traceback(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
     let f = vm.arg(a, 0);
     let info = if f.is_func() {
-        vm.function_info(f, -1)
+        vm.function_info(f, -1)?
     } else {
         match usize::try_from(vm.check_int(a, 0)?) {
-            Ok(0) => vm.function_info(this, -1),
-            Ok(level) => vm.info_at(level).unwrap_or(NIL),
+            Ok(0) => vm.function_info(this, -1)?,
+            Ok(level) => vm.info_at(level)?,
             Err(_) => NIL,
         }
     };
@@ -44,9 +44,9 @@ fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
 }
 
 impl Vm {
-    pub fn function_info(&mut self, f: Value, line: i64) -> Value {
+    pub fn function_info(&mut self, f: Value, line: i64) -> R<Value> {
         let proto = self.funcs[f.at()].proto;
-        let info = self.table_with(0, 7);
+        let info = self.table_with(0, 7)?;
         let (source, what, defined, end): (&[u8], _, _, _) = if proto >= NATIVE {
             (b"=[C]", "C", -1, -1)
         } else {
@@ -66,12 +66,12 @@ impl Vm {
             ("what", what.as_bytes()),
         ] {
             let text = self.str(text);
-            self.set_field(info, name, text);
+            self.set_field(info, name, text)?;
         }
-        self.set_field(info, "linedefined", Value::int(defined));
-        self.set_field(info, "lastlinedefined", Value::int(end));
-        self.set_field(info, "currentline", Value::int(line));
-        self.set_field(info, "func", f);
-        info
+        self.set_field(info, "linedefined", Value::int(defined))?;
+        self.set_field(info, "lastlinedefined", Value::int(end))?;
+        self.set_field(info, "currentline", Value::int(line))?;
+        self.set_field(info, "func", f)?;
+        Ok(info)
     }
 }

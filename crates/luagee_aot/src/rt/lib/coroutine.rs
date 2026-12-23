@@ -82,7 +82,7 @@ async fn foreach(cx: Cx, a: Args, numbered: bool) -> R<usize> {
     let key = a.base + a.n;
     let (t, f, border) = cx.with(|vm| {
         let t = vm.check_table(a, 0)?;
-        vm.reserve(1);
+        vm.reserve(1)?;
         vm.stack[key] = NIL;
         vm.top = key + 1;
         Ok((t, super::table::check_function(vm, a)?, vm.t(t).border()))

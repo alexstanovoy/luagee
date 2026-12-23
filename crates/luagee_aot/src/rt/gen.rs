@@ -2,6 +2,7 @@
 
 use super::call::Args;
 use super::error::{R, Site, Thrown};
+use super::memory::bytes_of;
 use super::value::{NIL, Value};
 use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
 
@@ -51,15 +52,15 @@ impl Vm {
 
     /// Sets a constant field kept as a hash entry.
     #[inline(always)]
-    pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) {
+    pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) -> R<()> {
         let table = &mut self.tables[t.at()];
         if let Some(entry) = table.hash.get_mut(hint)
             && entry.key == key
         {
             entry.value = value;
-            return;
+            return Ok(());
         }
-        self.put(t, key, value);
+        self.put(t, key, value)
     }
 
     /// A table with room for `keys` hash entries, holding `items` at 1..n.
@@ -69,8 +70,8 @@ impl Vm {
         table.layout = layout;
         table.more = self.x.spare.fields(more);
         table.hash = self.x.spare.hash(keys);
-        let storage = more * 8 + size_of_val(&*table.hash);
-        self.allocated(storage as isize);
+        let storage = bytes_of(&table.more) + bytes_of(&table.hash);
+        self.allocated(storage);
         t
     }
 
@@ -88,10 +89,14 @@ impl Vm {
         table.more = vec![NIL; more].into();
         table.hash = self.x.spare.hash(keys);
         table.arr = items.to_vec();
+        // A collection does not count it among what lives: it is there for good.
+        let storage = table.storage();
+        self.count_aside(storage);
     }
 
     /// Stores values on the stack in a new table after its first `count` items.
-    pub fn extend(&mut self, t: Value, count: usize, base: usize, n: usize) {
+    pub fn extend(&mut self, t: Value, count: usize, base: usize, n: usize) -> R<()> {
+        self.admit(n * size_of::<Value>())?;
         self.allocated((n * 8) as isize);
         let table = &mut self.tables[t.at()];
         let values = &self.stack[base..base + n];
@@ -103,21 +108,22 @@ impl Vm {
         };
         table.arr.extend_from_slice(&values[..whole]);
         for i in whole..n {
-            self.put_int(t, (count + i + 1) as i64, self.stack[base + i]);
+            self.put_int(t, (count + i + 1) as i64, self.stack[base + i])?;
         }
+        Ok(())
     }
 
     /// Puts values in front of `n` others already on the stack.
-    pub fn gather(&mut self, first: &[Value], base: usize, n: usize) -> Args {
+    pub fn gather(&mut self, first: &[Value], base: usize, n: usize) -> R<Args> {
         let to = self.top;
         let count = first.len() + n;
         let end = to.max(base) + count;
         if end + MARGIN > self.stack.len() {
-            self.stretch(end);
+            self.stretch(end)?;
         }
         self.stack.copy_within(base..base + n, to + first.len());
         self.stack[to..to + first.len()].copy_from_slice(first);
-        Args { base: to, n: count }
+        Ok(Args { base: to, n: count })
     }
 
     /// Moves a function's results to where its caller looks for them.
@@ -146,11 +152,11 @@ impl Vm {
     }
 
     /// Stores constants: a table, a key and a value at a time.
-    pub fn put_all(&mut self, stores: &[Value]) {
+    pub fn put_all(&mut self, stores: &[Value]) -> R<()> {
         let (stores, _) = stores.as_chunks();
-        for &[t, key, value] in stores {
-            self.put(t, key, value);
-        }
+        stores
+            .iter()
+            .try_for_each(|&[t, key, value]| self.put(t, key, value))
     }
 
     #[cold]
@@ -197,8 +203,8 @@ impl Vm {
                 let key = self.str(part);
                 let mut next = self.get(t, key);
                 if next == NIL {
-                    next = self.table_with(0, 1);
-                    self.put(t, key, next);
+                    next = self.table_with(0, 1)?;
+                    self.put(t, key, next)?;
                 }
                 if !next.is_table() {
                     let shown = String::from_utf8_lossy(&self.text(name)).into_owned();
@@ -206,16 +212,16 @@ impl Vm {
                 }
                 t = next;
             }
-            self.put(lib::LOADED, name, t);
+            self.put(lib::LOADED, name, t)?;
         }
         let key = self.str(b"_NAME");
         if self.index(t, key, site)? == NIL {
             let text = self.text(name);
             let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
             let package = self.str(&text[..package]);
-            self.set_field(t, "_M", t);
-            self.set_field(t, "_NAME", name);
-            self.set_field(t, "_PACKAGE", package);
+            self.set_field(t, "_M", t)?;
+            self.set_field(t, "_NAME", name)?;
+            self.set_field(t, "_PACKAGE", package)?;
         }
         Ok(t)
     }
@@ -293,6 +299,9 @@ impl Settings {
     fn from_environment(program: &super::Program) -> Settings {
         let number = |name| std::env::var(name).ok();
         let mut limits = program.limits;
+        limits.memory = number("LUAGEE_AOT_MEMORY")
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or(limits.memory);
         limits.math_mode = number("LUAGEE_AOT_MATH")
             .and_then(|name| math_mode(&name))
             .unwrap_or(limits.math_mode);
@@ -342,17 +351,20 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     vm.set_stress(settings.stress);
     vm.fuel.fill(settings.fuel);
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
-    let a = vm.args(&values);
-    vm.top = a.base + a.n;
     let main = Value::func(program.main_index);
-    vm.entered(main);
-    let outcome = (program.main)(&mut vm, main, a).and_then(|_| vm.burn(0));
+    let outcome = vm.args(&values).and_then(|a| {
+        vm.top = a.base + a.n;
+        vm.entered(main);
+        (program.main)(&mut vm, main, a)
+    });
+    let outcome = outcome.and_then(|_| vm.burn(0));
     let spent = settings.fuel - vm.fuel.left().max(0);
     let failed = outcome.is_err();
     if let Err(thrown) = outcome {
-        let message = match vm.caught(thrown) {
-            Ok(error) => vm.uncaught(error),
-            Err(_) => "out of fuel".to_owned(),
+        let message = match (vm.caught(thrown), vm.ended()) {
+            (Ok(error), _) => vm.uncaught(error),
+            (Err(_), Some(luagee::Limit::Memory)) => "out of memory".to_owned(),
+            (Err(_), _) => "out of fuel".to_owned(),
         };
         vm.flush();
         eprintln!("{message}");

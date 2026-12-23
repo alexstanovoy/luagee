@@ -4,6 +4,7 @@
 use super::Vm;
 use super::error::R;
 use super::fuel::BYTES;
+use super::gc::{Found, Lives};
 use super::value::{SHORT_MAX, Value};
 
 /// The longest interned string; it is also what a [`Str`] keeps without a second allocation.
@@ -74,7 +75,12 @@ impl Str {
         }
     }
 
-    fn size(&self) -> isize {
+    /// Makes a free place lead to the next one.
+    pub(super) fn link(&mut self, next: u32) {
+        self.next = next;
+    }
+
+    pub(super) fn size(&self) -> isize {
         let heap = match &self.data {
             Data::Inline(..) => 0,
             Data::Heap(bytes) => bytes.len(),
@@ -91,6 +97,10 @@ pub struct Interner {
 }
 
 impl Interner {
+    pub(super) fn size(&self) -> isize {
+        super::memory::bytes_of(&self.buckets)
+    }
+
     fn clear(&mut self) {
         self.buckets.fill(0);
         self.count = 0;
@@ -152,11 +162,19 @@ impl Vm {
     pub fn built(&mut self, build: impl FnOnce(&mut Vm, &mut Vec<u8>) -> R<()>) -> R<Value> {
         let mut text = std::mem::take(&mut self.x.scratch);
         text.clear();
-        let made = build(self, &mut text).map(|()| self.str(&text));
+        let made = build(self, &mut text).and_then(|()| {
+            self.check_length(text.len())?;
+            Ok(self.str(&text))
+        });
+        self.keep_scratch(text);
+        made
+    }
+
+    /// Keeps the buffer strings are put together in for the next one, if it did not get too large for that.
+    pub(super) fn keep_scratch(&mut self, text: Vec<u8>) {
         if text.capacity() <= KEPT {
             self.x.scratch = text;
         }
-        made
     }
 
     /// A string of the program's text: one that stands for its equals as a key, however long.
@@ -186,7 +204,13 @@ impl Vm {
         self.allocated(s.size());
         let index = self.x.free.strs.next;
         if index == 0 {
-            self.strs.push(s);
+            super::memory::push(
+                &mut self.strs,
+                s,
+                super::STR_SIZE,
+                &mut self.x,
+                &mut self.debt,
+            );
             return Value::heap_str(self.strs.len() as u32 - 1, long);
         }
         self.x.free.strs.next = self.strs[index as usize].next;
@@ -221,10 +245,13 @@ impl Vm {
         let hash = self.hash_bytes(bytes);
         let interner = &mut self.x.interner;
         if interner.count >= interner.buckets.len() {
+            let before = interner.size();
             interner.buckets = vec![0; (interner.buckets.len() * 2).max(256)];
             interner.count = 0;
             let strings = self.strs.iter_mut().enumerate();
             strings.for_each(|(i, s)| interner.link(i, s));
+            let grown = interner.size() - before;
+            self.count_aside(grown);
         }
         let bucket = hash as usize & (self.x.interner.buckets.len() - 1);
         let mut at = self.x.interner.buckets[bucket];
@@ -280,8 +307,8 @@ impl Vm {
     }
 
     /// Frees the strings the collector did not reach, and links the others again. The program's own constants, first
-    /// in the arena, stay.
-    pub(super) fn sweep_strings(&mut self, epoch: u8) -> isize {
+    /// in the arena, stay: the bytes they have elsewhere are given besides.
+    pub(super) fn sweep_strings(&mut self, epoch: u8) -> (Lives, isize) {
         let super::Cold {
             free,
             interner,
@@ -289,19 +316,23 @@ impl Vm {
             ..
         } = &mut *self.x;
         interner.clear();
+        let mut lasting = 0;
         for (i, s) in self.strs[..*constants].iter_mut().enumerate() {
             interner.link(i, s);
+            lasting += s.size() - super::STR_SIZE;
         }
-        let link = |s: &mut Str, next| s.next = next;
-        free.strs.sweep(&mut self.strs, *constants, link, |i, s| {
-            if s.mark == epoch {
-                interner.link(i, s);
-                return Some(s.size());
-            }
-            s.data = Data::Inline(0, [0; INTERNED]);
-            (s.hash, s.mark) = (0, super::gc::FREE);
-            None
-        })
+        let lives = free
+            .strs
+            .sweep(&mut self.strs, *constants, Str::link, |i, s| {
+                if s.mark == epoch {
+                    interner.link(i, s);
+                    return Found::Alive(s.size());
+                }
+                s.data = Data::Inline(0, [0; INTERNED]);
+                (s.hash, s.mark) = (0, super::gc::FREE);
+                Found::Dead(0)
+            });
+        (lives, lasting)
     }
 
     #[inline]
@@ -358,10 +389,20 @@ impl Vm {
         true
     }
 
-    /// Joins strings and numbers.
-    pub fn join(&mut self, parts: &[Value]) -> Value {
+    /// `..` of strings and numbers. The error of an operator does not say where it was.
+    pub fn join(&mut self, parts: &[Value]) -> R<Value> {
+        self.joined(parts).map_err(|thrown| self.nowhere(thrown))
+    }
+
+    /// `string.format` of parts that are formatted.
+    pub fn compose(&mut self, parts: &[Value]) -> R<Value> {
+        self.joined(parts)
+    }
+
+    #[inline(always)]
+    fn joined(&mut self, parts: &[Value]) -> R<Value> {
         if let Some(short) = Value::short_join(parts) {
-            return short;
+            return Ok(short);
         }
         let (mut len, mut guessed) = (0, false);
         for &part in parts {
@@ -393,13 +434,19 @@ impl Vm {
                 buffer[at..at + bytes.len()].copy_from_slice(bytes);
                 at += bytes.len();
             }
-            return self.str(&buffer[..at]);
+            self.check_length(at)?;
+            return Ok(self.str(&buffer[..at]));
+        }
+        if self.is_long(len) {
+            let numbers = parts.iter().filter(|part| part.is_num());
+            let guessed = numbers.map(|part| 24 - super::num::number::format(part.f()).len());
+            self.check_length(len - guessed.sum::<usize>())?;
         }
         let mut out = Vec::with_capacity(len);
         for &part in parts {
             self.append(&mut out, part);
         }
-        self.string(out.into_boxed_slice())
+        Ok(self.string(out.into_boxed_slice()))
     }
 }
 

@@ -7,6 +7,8 @@
 #[cfg(feature = "fuel")]
 use std::cell::Cell;
 
+use luagee::Limit;
+
 use super::Vm;
 use super::error::{Kind, R};
 
@@ -55,7 +57,7 @@ impl Vm {
         if FUEL {
             self.fuel.fill(self.fuel.left() - cost);
             if self.fuel.left() < 0 {
-                return Err(self.thrown(Kind::Fuel));
+                return Err(self.thrown(Kind::Limit(Limit::FuelPerCall)));
             }
         }
         Ok(())
@@ -97,6 +99,7 @@ impl Vm {
     #[inline(always)]
     pub(super) fn grown(&mut self, bytes: isize) {
         self.allocated(bytes);
+        self.part_with_spare();
         if FUEL {
             let moved = self.x.spare.take_moved();
             self.spend(moved);

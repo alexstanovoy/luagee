@@ -66,8 +66,9 @@ pub struct FuncPlan {
     pub ups: Vec<VarId>,
     pub ret: Option<Ret>,
     pub recursive: bool,
-    /// May allocate; may reach a collection.
+    /// May allocate; may make text, which can be of any length; may reach a collection.
     pub allocates: bool,
+    pub writes: bool,
     pub collects: bool,
     pub yields: bool,
     /// Runs in coroutines and may yield there: it also has a form that can be suspended.
@@ -450,6 +451,7 @@ impl Plan {
             for e in &sites {
                 edges[f].extend(self.calls.get(&e.site).into_iter().flatten());
                 self.funcs[f].allocates |= self.allocates_at(flow, e);
+                self.funcs[f].writes |= e.expr.is_some_and(|e| writes_at(flow, e));
                 self.funcs[f].collects |= collects_at(flow, e);
                 self.funcs[f].yields |= flow.yields.contains(&e.site);
             }
@@ -457,6 +459,7 @@ impl Plan {
         }
         self.find_recursion(&edges);
         self.spread(&edges, |f| &mut f.allocates);
+        self.spread(&edges, |f| &mut f.writes);
         self.spread(&edges, |f| &mut f.yields);
         // A loop that may allocate collects where it goes back, a recursive function where it starts.
         for (f, loops) in looped.iter().enumerate() {
@@ -582,11 +585,9 @@ impl Plan {
             return false;
         };
         let allocates = match &e.kind {
-            Kind::Table(_) | Kind::Concat(_) => true,
+            Kind::Table(_) => true,
             Kind::Func(f) => self.funcs[*f].index.is_none(),
-            Kind::Call(callee, _) => calls_builtin(&flow.types[callee.id]),
-            Kind::Method(..) => flow.callees.get(&e.id).is_some_and(calls_builtin),
-            _ => false,
+            _ => writes_at(flow, e),
         };
         if allocates {
             self.polls.insert(e.id);
@@ -819,6 +820,16 @@ fn end_loop(
         expr: None,
         is_loop: true,
     });
+}
+
+/// Whether an expression by itself may make text.
+fn writes_at(flow: &Flow<'_>, e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Concat(_) => true,
+        Kind::Call(callee, _) => calls_builtin(&flow.types[callee.id]),
+        Kind::Method(..) => flow.callees.get(&e.id).is_some_and(calls_builtin),
+        _ => false,
+    }
 }
 
 fn calls_builtin(callee: &Ty) -> bool {

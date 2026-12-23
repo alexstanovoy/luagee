@@ -80,7 +80,7 @@ const BY_NAME: [&str; 5] = ["get", "get_entry", "put", "put_field", "set"];
 const WRITING: [&str; 3] = ["vm.put(", "vm.put_field(", "vm.set("];
 
 /// Operations that may run any code: the items are back in their tables while they do.
-const OPEN: [&str; 7] = [
+const OPEN: [&str; 8] = [
     "arith_slow",
     "eq",
     "index_slow",
@@ -88,6 +88,7 @@ const OPEN: [&str; 7] = [
     "lt",
     "poll",
     "set_index_slow",
+    "tidy",
 ];
 
 /// Stand for what is known once the whole loop is rewritten: giving the items back, taking them again, and the lists of
@@ -442,19 +443,21 @@ impl<'a> Loop<'a> {
         (is_name && !self.sets.contains_key(code)).then(|| code.to_owned())
     }
 
+    /// Which of the tables it holds items of a table is.
+    fn held(&mut self, t: &str) -> Option<usize> {
+        let t = self.unchanged(t)?;
+        let known = self.tables.iter().position(|known| *known == t);
+        known.or_else(|| {
+            (self.tables.len() < MOST).then(|| {
+                self.tables.push(t);
+                self.tables.len() - 1
+            })
+        })
+    }
+
     /// The variable that holds a table's items.
     fn items(&mut self, t: &str) -> Option<String> {
-        let t = self.unchanged(t)?;
-        let at = self
-            .tables
-            .iter()
-            .position(|known| *known == t)
-            .or_else(|| {
-                (self.tables.len() < MOST).then(|| {
-                    self.tables.push(t);
-                    self.tables.len() - 1
-                })
-            })?;
+        let at = self.held(t)?;
         Some(format!("h{}_{at}", self.number))
     }
 
@@ -642,19 +645,22 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// `t[i] = value` for an integer `i`.
+    /// `t[i] = value` for an integer `i`. There may be no memory for it.
     fn put(&mut self, t: &str, i: &str, value: &str) -> String {
-        let done = match self.items(t) {
-            Some(items) => {
-                let far = format!(
-                    "(h{}_differ && vm.put_far_int({t}, {i}, {value}, {items}.len()))",
-                    self.number
-                );
-                format!("(vm.hold(&mut {items}, {t}, {i}, {value}) || {far})")
-            }
-            None => format!("vm.tables[{t}.at()].set_item({i}, {value})"),
+        let number = self.number;
+        let (done, own) = match self.held(t) {
+            Some(own) => (
+                format!("vm.hold(&mut h{number}_{own}, {t}, {i}, {value})"),
+                format!("if h{number}_differ {{ {own} }} else {{ usize::MAX }}"),
+            ),
+            None => (
+                format!("vm.tables[{t}.at()].set_item({i}, {value})"),
+                "usize::MAX".to_owned(),
+            ),
         };
-        format!("if !{done} {{ [{NAMES}] = vm.put_missed([{MOVED}], {t}, {i}, {value}); }}")
+        format!(
+            "if !{done} {{ let done; ([{NAMES}], done) = vm.put_missed([{MOVED}], {own}, {t}, {i}, {value}); if done.is_err() {{ return Err(Thrown); }} }}"
+        )
     }
 
     /// Another field or operation of the state.
@@ -688,7 +694,7 @@ impl<'a> Loop<'a> {
         let fails = text[end..].starts_with('?');
         end += usize::from(fails);
         let taken = |code: &str| match fails {
-            true => format!("match {code} {{ Ok(v) => v, Err(e) => return Err(e) }}"),
+            true => taken(code),
             false => code.to_owned(),
         };
         let list = arguments(args);
@@ -700,9 +706,8 @@ impl<'a> Loop<'a> {
             ("put_int", [t, i, value]) => self.put(t, i, value),
             ("put_num", [t, n, value]) => {
                 let put = self.put(t, "i", value);
-                format!(
-                    "match num::exact({n}) {{ Some(i) => {put}, None => vm.put({t}, Value::num({n}), {value}) }}"
-                )
+                let other = taken(&format!("vm.put({t}, Value::num({n}), {value})"));
+                format!("match num::exact({n}) {{ Some(i) => {put}, None => {other} }}")
             }
             ("get", [t, key]) => {
                 let place = format!("vm.tables[{t}.at()]");
@@ -728,7 +733,9 @@ impl<'a> Loop<'a> {
                     self.scan(args)?
                 );
                 match name {
-                    "poll" => taken(&format!("(if vm.is_due() {{ {call} }} else {{ Ok(()) }})")),
+                    "poll" | "tidy" => {
+                        taken(&format!("(if vm.is_due() {{ {call} }} else {{ Ok(()) }})"))
+                    }
                     _ => taken(&format!("{{ {call} }}")),
                 }
             }
@@ -738,13 +745,18 @@ impl<'a> Loop<'a> {
     }
 }
 
+/// The value of something that may fail, or the way out with its error.
+fn taken(code: &str) -> String {
+    format!("match {code} {{ Ok(v) => v, Err(e) => return Err(e) }}")
+}
+
 /// Whether no code of the program's runs in between: what may run is a collection without finalizers.
 fn only_polls(text: &str) -> bool {
     let calls = OPEN
         .iter()
         .map(|op| text.matches(&format!("vm.{op}(")).count())
         .sum::<usize>();
-    calls == text.matches("_ = vm.poll(").count()
+    calls == text.matches("vm.tidy(").count()
 }
 
 /// Whether a loop jumps to a label outside it.

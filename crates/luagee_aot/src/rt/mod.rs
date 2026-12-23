@@ -12,6 +12,7 @@ mod gc;
 mod r#gen;
 mod held;
 pub mod lib;
+mod memory;
 pub mod num;
 mod ops;
 pub mod pattern;
@@ -32,6 +33,9 @@ pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
 pub use table::{Entry as TableEntry, SLOTS, Seed, Table};
 pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
+
+use memory::CELL_SIZE;
+pub(crate) use memory::OBJECT;
 
 /// What a call adds to the depth. One in tail position adds less, not nothing: it takes native stack too.
 pub const CALL: u32 = 64;
@@ -148,8 +152,9 @@ pub struct Proto {
     pub source: u32,
     pub line: u32,
     pub end_line: u32,
-    /// The function for coroutine bodies, when it may yield.
+    /// The function for coroutine bodies, when it may yield, and how many bytes one is taken to need.
     pub resumable: Option<async_rt::Entry>,
+    pub frame: u32,
     /// A host may call it: its parameters take any values.
     pub exported: bool,
     pub globals: Globals,
@@ -230,6 +235,8 @@ pub struct Program {
 pub struct User {
     pub meta: u32,
     pub data: UserData,
+    /// The bytes a host's value holds.
+    held: isize,
     /// Creation order: finalizers run newest first.
     serial: u64,
     finalize: bool,
@@ -242,6 +249,17 @@ pub enum UserData {
     None,
     Buffer(Box<lib::buffer::Buffer>),
     Host(Box<dyn std::any::Any + Send>),
+}
+
+impl User {
+    /// Its bytes, with those it holds elsewhere.
+    fn size(&self) -> isize {
+        let held = match &self.data {
+            UserData::Buffer(buffer) => buffer.size(),
+            _ => self.held,
+        };
+        USER_SIZE + held
+    }
 }
 
 impl UserData {
@@ -344,6 +362,8 @@ pub struct Cold {
     pub random: luagee::aot::Random,
     /// How `^`, `math.sin` and their kin are evaluated.
     pub math: MathMode,
+    /// How deep the matcher of patterns only known at run time may call itself.
+    pattern_depth: u32,
     /// The program is a process of its own: what it prints goes to the standard output, from here.
     is_process: bool,
     pub out: Vec<u8>,
@@ -375,6 +395,7 @@ pub struct Cold {
     traces: Vec<trace::Trace>,
     /// Collects at every chance.
     pub(crate) stress: bool,
+    account: memory::Account,
 }
 
 /// What the cell of a coroutine that is not running holds.
@@ -414,7 +435,8 @@ impl Vm {
         vm.x.program = program;
         vm.x.users.push(User::default());
         vm.x.threads.push(async_rt::Thread::main());
-        vm.strs.reserve(program.strings as usize + 512);
+        vm.strs
+            .reserve_exact(NAMES.len() + program.strings as usize + 64);
         for text in NAMES
             .into_iter()
             .chain((1..=program.strings).map(|i| program.texts.get(i)))
@@ -425,7 +447,7 @@ impl Vm {
         vm.x.constants = vm.strs.len();
         vm.x.tables = lib::TABLES + program.tables;
         vm.x.funcs = 1 + lib::FUNCTIONS + program.funcs;
-        vm.tables.reserve(vm.x.tables + 64);
+        vm.tables.reserve_exact(vm.x.tables + 16);
         vm.tables.resize_with(vm.x.tables, || Table::new(0));
         // Table 0 stands for a table that is not there: whatever slot is read, it is nil.
         let slots = program
@@ -435,7 +457,7 @@ impl Vm {
             .max()
             .unwrap_or(0);
         vm.tables[0].more = vec![NIL; slots.saturating_sub(SLOTS)].into();
-        vm.funcs.reserve(vm.x.funcs + 64);
+        vm.funcs.reserve_exact(vm.x.funcs + 16);
         vm.funcs
             .resize_with(vm.x.funcs, || Func::new(call::unset, spill, 0));
         for &(index, entry, quick, proto) in program.once {
@@ -445,15 +467,19 @@ impl Vm {
         vm.stack = vec![NIL; 1024].into();
         vm.s = vec![NIL; program.statics].into();
         vm.n = vec![0; program.ints].into();
-        lib::open(&mut vm);
+        let opened = lib::open(&mut vm);
+        assert!(opened.is_ok(), "nothing limits a new state");
         (program.open)(&mut vm);
         vm.tables[GLOBALS.at()].layout = program.global_layout;
+        vm.x.account.aside = vm.measure() - vm.held();
         vm
     }
 
     /// What the program may take from here on, and how it computes.
     pub fn set_limits(&mut self, limits: &Limits) {
         self.x.math = limits.math_mode;
+        self.x.pattern_depth = limits.pattern_depth;
+        self.limit_memory(limits);
     }
 
     /// A state with nothing in it, to stand where the real one was taken from.
@@ -482,6 +508,7 @@ impl Vm {
             stacks: Vec::new(),
             random: luagee::aot::Random::new(0),
             math: MathMode::Deterministic,
+            pattern_depth: Limits::DEFAULT.pattern_depth,
             is_process: false,
             out: Vec::new(),
             sink: None,
@@ -502,6 +529,7 @@ impl Vm {
             trace: trace::Trace::default(),
             traces: Vec::new(),
             stress: false,
+            account: memory::Account::default(),
         };
         Vm {
             tables: Vec::new(),
@@ -546,7 +574,14 @@ impl Vm {
         self.allocated(TABLE_SIZE);
         let index = self.x.free.tables.next;
         let Some(t) = self.tables.get_mut(index as usize).filter(|_| index != 0) else {
-            self.tables.push(Table::new(layout));
+            let table = Table::new(layout);
+            memory::push(
+                &mut self.tables,
+                table,
+                TABLE_SIZE,
+                &mut self.x,
+                &mut self.debt,
+            );
             return Value::table(self.tables.len() as u32 - 1);
         };
         self.x.free.tables.next = std::mem::take(&mut t.meta);
@@ -557,7 +592,8 @@ impl Vm {
     }
 
     /// An empty table with room for `array` items and `keys` other keys.
-    pub fn table_with(&mut self, array: usize, keys: usize) -> Value {
+    pub fn table_with(&mut self, array: usize, keys: usize) -> R<Value> {
+        self.admit(array * size_of::<Value>() + 2 * keys * size_of::<table::Entry>())?;
         let t = self.new_table(0);
         let table = &mut self.tables[t.at()];
         if table.arr.capacity() < array {
@@ -566,7 +602,7 @@ impl Vm {
         table.hash = self.x.spare.hash(keys);
         let storage = table.storage();
         self.allocated(storage);
-        t
+        Ok(t)
     }
 
     /// A table holding `items` at 1..n.
@@ -584,10 +620,10 @@ impl Vm {
 
     #[inline]
     pub fn new_func(&mut self, f: Func) -> Value {
-        self.allocated(FUNC_SIZE);
+        self.allocated(FUNC_SIZE + memory::bytes_of(&f.more));
         let index = self.x.free.funcs.next;
         if index == 0 {
-            self.funcs.push(f);
+            memory::push(&mut self.funcs, f, FUNC_SIZE, &mut self.x, &mut self.debt);
             return Value::func(self.funcs.len() as u32 - 1);
         }
         self.x.free.funcs.next = self.funcs[index as usize].proto;
@@ -597,10 +633,16 @@ impl Vm {
 
     #[inline]
     pub fn new_cell(&mut self, value: Value) -> Value {
-        self.allocated(8);
+        self.allocated(CELL_SIZE);
         let index = self.x.free.cells.next;
         if index == 0 {
-            self.cells.push(value);
+            memory::push(
+                &mut self.cells,
+                value,
+                CELL_SIZE,
+                &mut self.x,
+                &mut self.debt,
+            );
             return Value::cell(self.cells.len() as u32 - 1);
         }
         self.x.free.cells.next = self.cells[index as usize].0 as u32;
@@ -609,36 +651,42 @@ impl Vm {
         Value::cell(index)
     }
 
-    pub fn new_user(&mut self, meta: u32, data: UserData) -> Value {
-        self.allocated(USER_SIZE);
+    /// A userdata that holds so many bytes besides.
+    pub fn new_user(&mut self, meta: u32, data: UserData, held: usize) -> R<Value> {
+        self.admit(held)?;
+        let held = held as isize;
+        self.allocated(USER_SIZE + held);
         self.x.serial += 1;
         let user = User {
             meta,
             data,
+            held,
             serial: self.x.serial,
             finalize: true,
             mark: 0,
         };
         let index = self.x.free.users.next;
         if index == 0 {
-            self.x.users.push(user);
-            return Value::user(self.x.users.len() as u32 - 1);
+            let mut users = std::mem::take(&mut self.x.users);
+            memory::push(&mut users, user, USER_SIZE, &mut self.x, &mut self.debt);
+            self.x.users = users;
+            return Ok(Value::user(self.x.users.len() as u32 - 1));
         }
         self.x.free.users.next = self.x.users[index as usize].meta;
         self.x.users[index as usize] = user;
-        Value::user(index)
+        Ok(Value::user(index))
     }
 
     /// Opens `n` slots of the shadow stack for the objects a function holds across calls that may collect.
     #[inline(always)]
-    pub fn enter(&mut self, n: usize) -> usize {
+    pub fn enter(&mut self, n: usize) -> R<usize> {
         let base = self.top;
         self.top = base + n;
         if self.top + MARGIN > self.stack.len() {
-            self.grow_stack(0);
+            self.grow_stack(0)?;
         }
         self.stack[base..base + n].fill(NIL);
-        base
+        Ok(base)
     }
 
     /// Runs code of the runtime that calls back, with what only that code holds on the stack: from the place it is
@@ -649,7 +697,7 @@ impl Vm {
         values: &[Value],
         work: impl FnOnce(&mut Vm, usize) -> R<T>,
     ) -> R<T> {
-        self.reserve(values.len());
+        self.reserve(values.len())?;
         let base = self.top;
         self.top = base + values.len();
         self.stack[base..self.top].copy_from_slice(values);
@@ -660,23 +708,38 @@ impl Vm {
 
     /// Makes room for `n` values above `top`.
     #[inline(always)]
-    pub fn reserve(&mut self, n: usize) {
+    pub fn reserve(&mut self, n: usize) -> R<()> {
         if self.top + n + MARGIN > self.stack.len() {
-            self.grow_stack(n);
+            return self.grow_stack(n);
         }
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn grow_stack(&mut self, n: usize) {
-        self.stretch(self.top + n);
+    fn grow_stack(&mut self, n: usize) -> R<()> {
+        self.stretch(self.top + n)
     }
 
     /// Makes the stack reach over `end`.
     #[cold]
     #[inline(never)]
-    pub fn stretch(&mut self, end: usize) {
-        stretch(&mut self.stack, end);
+    pub fn stretch(&mut self, end: usize) -> R<()> {
+        let len = longer(&self.stack, end);
+        let more = (len - self.stack.len()) * size_of::<Value>();
+        self.admit(more)?;
+        stretch(&mut self.stack, len);
+        self.stack_grew(more as isize);
+        Ok(())
+    }
+
+    /// A coroutine may be garbage, and its stack with it; the program's own never is.
+    fn stack_grew(&mut self, bytes: isize) {
+        if self.x.current == 0 {
+            self.count_aside(bytes);
+        } else {
+            self.debt += bytes;
+        }
     }
 
     /// The metatable of a value; 0 is none.
@@ -720,9 +783,12 @@ impl Vm {
     }
 }
 
-/// Gives a stack room up to an end, and a margin above it.
-pub(crate) fn stretch(stack: &mut Box<[Value]>, end: usize) {
-    let len = (end + MARGIN).next_power_of_two().max(stack.len() * 2);
+/// How long a stack becomes that is to have room up to an end, and a margin above it.
+fn longer(stack: &[Value], end: usize) -> usize {
+    (end + MARGIN).next_power_of_two().max(stack.len() * 2)
+}
+
+fn stretch(stack: &mut Box<[Value]>, len: usize) {
     let mut longer = std::mem::take(stack).into_vec();
     longer.resize(len, NIL);
     *stack = longer.into();
