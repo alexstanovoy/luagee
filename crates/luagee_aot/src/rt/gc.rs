@@ -182,20 +182,33 @@ impl Vm {
         self.poll(live)
     }
 
-    /// What a host's function holds nobody told the collector: it waits until that function is over.
+    /// What a host's function holds nobody told the collector: it waits until that function is over. Nor does a finalizer
+    /// make way for others, unless it asks for a collection itself.
     #[inline(never)]
     #[cold]
     fn collect_unless_hosting(&mut self, live: &[Value]) -> R<()> {
         if self.x.hosting > 0 {
             self.check_ceiling()
+        } else if self.x.finalizing > 0 {
+            self.free_dead(live)
         } else {
             self.collect(live)
         }
     }
 
+    /// Frees what is dead, and runs the finalizers.
     #[inline(never)]
     #[cold]
     pub fn collect(&mut self, live: &[Value]) -> R<()> {
+        self.free_dead(live)?;
+        if self.x.condemned.is_empty() {
+            Ok(())
+        } else {
+            self.run_finalizers(live)
+        }
+    }
+
+    fn free_dead(&mut self, live: &[Value]) -> R<()> {
         self.x.epoch ^= FREE;
         let mut m = Marker {
             epoch: self.x.epoch,
@@ -215,12 +228,7 @@ impl Vm {
         if self.x.stress {
             self.fall_due();
         }
-        self.check_live()?;
-        if self.x.condemned.is_empty() {
-            Ok(())
-        } else {
-            self.run_finalizers(live)
-        }
+        self.check_live()
     }
 
     /// What a collection costs in fuel: it looks at the values in use, and at every object, dead ones too.
@@ -453,6 +461,7 @@ impl Vm {
         self.reserve(live.len())?;
         self.stack[base..base + live.len()].copy_from_slice(live);
         self.top += live.len();
+        self.x.finalizing += 1;
         let mut outcome = Ok(());
         while outcome.is_ok() {
             let Some(user) = self.x.condemned.pop_front() else {
@@ -464,6 +473,7 @@ impl Vm {
                 outcome = self.invoke(finalizer, &[user]).map(|_| ());
             }
         }
+        self.x.finalizing -= 1;
         self.top = base;
         outcome
     }

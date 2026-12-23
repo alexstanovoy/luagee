@@ -390,6 +390,8 @@ pub struct Cold {
     pub(crate) pins: Vec<Value>,
     /// How many of the host's functions are running: nothing they hold may be collected.
     pub(crate) hosting: u32,
+    /// How many finalizers are under way, one inside the other.
+    finalizing: u32,
     trace: trace::Trace,
     /// By coroutine: the calls of each; while one is active, those of the one that resumed it.
     traces: Vec<trace::Trace>,
@@ -526,6 +528,7 @@ impl Vm {
             texts: crate::host::Texts::default(),
             pins: Vec::new(),
             hosting: 0,
+            finalizing: 0,
             trace: trace::Trace::default(),
             traces: Vec::new(),
             stress: false,
