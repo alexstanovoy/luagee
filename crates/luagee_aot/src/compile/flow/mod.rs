@@ -1617,7 +1617,9 @@ impl<'a> Flow<'a> {
                     }
                 };
                 let before = ty.num;
-                let counted = ty.has(NUM);
+                // Only of a number is the sum one that far away: a string may be any number, and `__add` may give one. And
+                // nobody else may set the variable meanwhile.
+                let counted = ty.only(NUM) && !self.hir.vars[var].captured;
                 ty.join(&self.read(loc));
                 if let (true, Some(rounds)) = (counted, rounds)
                     && let Some(all) = self.counted_to(var, before, rounds, body)
