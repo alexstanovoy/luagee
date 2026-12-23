@@ -11,15 +11,15 @@
 //!
 //! [pins]: Vm::pin
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::cell::OnceCell;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub use luagee::{
     Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError, number,
 };
 
 use crate::rt::{
-    self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, NATIVE, Program, Proto, R, UserData,
+    self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, HOSTED, NATIVE, Program, Proto, R, UserData,
 };
 
 pub use crate::rt::{Args, PrintSink};
@@ -148,7 +148,7 @@ pub struct Vm<'a> {
 /// The code of every host function: which one it is, its first captured value says.
 fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let at = vm.funcs[me.at()].up[0].f() as usize;
-    let function = vm.x.hosted[at].clone();
+    let function = vm.x.hosted.get(at);
     let depth = vm.depth;
     if depth >= CALL_DEPTH {
         return Err(rt::Thrown);
@@ -308,7 +308,7 @@ impl Vm<'_> {
             return None;
         };
         Some(if s.is_short() {
-            short_text(s)
+            self.vm.x.texts.get(s)
         } else {
             self.vm.strs[s.at()].bytes()
         })
@@ -587,25 +587,75 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn new_function(&mut self, _: &'static str, f: HostFunction) -> Result<Value, LuaError> {
-        self.vm.x.hosted.push(f);
-        let mut func = Func::new(enter, rt::spill, NATIVE);
-        func.up[0] = rt::Value::int(self.vm.x.hosted.len() as i64 - 1);
+        let mut func = Func::new(enter, rt::spill, HOSTED);
+        func.up[0] = rt::Value::int(self.vm.x.hosted.add(f) as i64);
         Ok(self.vm.new_func(func).into())
     }
 }
 
-/// The bytes of a string that lies in its value: kept once for all interpreters, for as long as the process lives.
-/// There are few: the names of at most five bytes that a host asks about.
-fn short_text(s: rt::Value) -> &'static [u8] {
-    static TEXTS: OnceLock<Mutex<HashMap<u64, &'static [u8]>>> = OnceLock::new();
-    let mut texts = TEXTS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    texts.entry(s.0).or_insert_with(|| {
-        let (bytes, len) = s.short_bytes();
-        Box::leak(Box::from(&bytes[..len]))
-    })
+/// The functions of a host, by the numbers their values capture. The collector removes one with its value.
+#[derive(Default)]
+pub(crate) struct Hosted {
+    functions: Vec<Option<HostFunction>>,
+    free: Vec<usize>,
+}
+
+impl Hosted {
+    fn add(&mut self, f: HostFunction) -> usize {
+        let at = self.free.pop().unwrap_or(self.functions.len());
+        if at == self.functions.len() {
+            self.functions.push(None);
+        }
+        self.functions[at] = Some(f);
+        at
+    }
+
+    fn get(&self, at: usize) -> HostFunction {
+        let function = self.functions[at].as_ref();
+        Arc::clone(function.expect("it stays for as long as its value"))
+    }
+
+    pub(crate) fn remove(&mut self, at: usize) {
+        self.functions[at] = None;
+        self.free.push(at);
+    }
+}
+
+/// The bytes of strings that lie in their values, for a host that borrows them: each is kept from when it is first asked
+/// for until the next collection. Asking only borrows the state, so this is a tree whose places are filled once.
+#[derive(Default)]
+pub(crate) struct Texts(OnceCell<Box<Text>>);
+
+struct Text {
+    value: rt::Value,
+    bytes: [u8; 8],
+    len: usize,
+    below: [Texts; 4],
+}
+
+impl Texts {
+    fn get(&self, s: rt::Value) -> &[u8] {
+        let mut place = self;
+        // Which way to go at every step: two bits each, spread over all values.
+        let mut way = s.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        loop {
+            let text = place.0.get_or_init(|| {
+                let (bytes, len) = s.short_bytes();
+                let below = Default::default();
+                Box::new(Text {
+                    value: s,
+                    bytes,
+                    len,
+                    below,
+                })
+            });
+            if text.value == s {
+                return &text.bytes[..text.len];
+            }
+            way = way.rotate_left(2);
+            place = &text.below[(way & 3) as usize];
+        }
+    }
 }
 
 static PROGRAM: Mutex<Option<&'static Program>> = Mutex::new(None);
@@ -856,7 +906,7 @@ impl Lua {
             return None;
         };
         Some(if s.is_short() {
-            short_text(s)
+            self.vm.x.texts.get(s)
         } else {
             self.vm.strs[s.at()].bytes()
         })

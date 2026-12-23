@@ -38,6 +38,7 @@ impl Set {
     /// Gives up the sets of the last program.
     pub fn forget() {
         SETS.with_borrow_mut(|sets| {
+            sets.count = 0;
             sets.known.clear();
             sets.unions.clear();
             sets.halves.clear();
@@ -121,5 +122,28 @@ impl Sets {
         };
         self.known.insert(set.items.clone(), set.clone());
         set
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_are_numbered_from_the_start_for_every_program() {
+        let numbers = || {
+            Set::forget();
+            let [a, b] = [1, 2].map(|item| Set::of(vec![item, FUNCTION + item]));
+            let (a, b) = (a.expect("a set"), b.expect("a set"));
+            let all = a.union(&b);
+            assert_eq!(all.items(), [1, 2, FUNCTION + 1, FUNCTION + 2]);
+            [
+                a.id(),
+                b.id(),
+                all.id(),
+                all.halves()[0].as_ref().expect("tables").id(),
+            ]
+        };
+        assert_eq!(numbers(), numbers());
     }
 }

@@ -512,6 +512,54 @@ fn functions_handed_over_are_called_back_for_as_long_as_they_are_pinned() {
 }
 
 #[test]
+fn a_function_of_the_host_goes_when_its_value_is_collected() {
+    with(|world| {
+        let lua = &mut world.lua;
+        let held = Arc::new(());
+        // Each gives its own number, whatever was in its place before.
+        let function = |lua: &mut Lua, number: f64| {
+            let held = held.clone();
+            let give: HostFunction = Arc::new(move |vm: &mut Vm, _: Args| {
+                let _ = &held;
+                vm.results(&[Value::Number(number)])
+            });
+            lua.function("give", give).expect("a function")
+        };
+        let pinned = function(lua, 0.0);
+        lua.pin(pinned).expect("pinned");
+        for round in 1..4 {
+            for i in 0..100 {
+                let number = f64::from(round * 100 + i);
+                let made = function(lua, number);
+                assert_eq!(lua.call(made, &[]), Ok(vec![Value::Number(number)]));
+            }
+            lua.collect().expect("collected");
+            assert_eq!(Arc::strong_count(&held), 2, "the host's own, and the pinned one's");
+            assert_eq!(lua.call(pinned, &[]), Ok(vec![Value::Number(0.0)]));
+        }
+        assert_eq!(lua.unpin(pinned), Ok(true));
+        lua.collect().expect("collected");
+        assert_eq!(Arc::strong_count(&held), 1);
+    });
+}
+
+#[test]
+fn texts_of_any_length_are_borrowed_together() {
+    with(|world| {
+        let lua = &mut world.lua;
+        for round in 0..2 {
+            let expected: Vec<String> = (0..2000).map(|i| "x".repeat(i % 3) + &(i * 7).to_string()).collect();
+            let values: Vec<Value> =
+                expected.iter().map(|text| lua.string(text.as_bytes()).expect("a string")).collect();
+            let borrowed: Vec<&[u8]> = values.iter().map(|text| lua.bytes(*text).expect("its bytes")).collect();
+            assert!(expected.iter().zip(&borrowed).all(|(text, bytes)| text.as_bytes() == *bytes), "{round}");
+            assert_eq!(lua.bytes(Value::Number(1.0)), None);
+            lua.collect().expect("collected");
+        }
+    });
+}
+
+#[test]
 fn a_bad_argument_is_named_as_the_library_names_its_own() {
     with(|world| {
         let given = world.exec(ARGUMENTS, &[]).expect("the chunk runs");

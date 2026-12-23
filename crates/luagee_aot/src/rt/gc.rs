@@ -397,8 +397,11 @@ impl Vm {
             users,
             threads,
             stress,
+            hosted,
+            texts,
             ..
         } = &mut *self.x;
+        *texts = crate::host::Texts::default();
         // A table made once keeps its index; what it held is gone with it.
         for t in self.tables[..*tables]
             .iter_mut()
@@ -433,6 +436,9 @@ impl Vm {
         let link = |f: &mut Func, next| f.proto = next;
         let funcs = free.funcs.sweep(&mut self.funcs, *funcs, link, |_, f| {
             let lives = f.mark == epoch;
+            if !lives && f.mark != FREE && f.proto == super::HOSTED {
+                hosted.remove(f.up[0].f() as usize);
+            }
             if *stress && !lives {
                 *f = Func::new(super::call::unset, super::call::spill, 0);
             }

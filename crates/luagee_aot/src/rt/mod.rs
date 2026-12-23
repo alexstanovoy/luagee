@@ -137,6 +137,8 @@ pub struct Func {
 
 /// The first `proto` of library functions.
 pub const NATIVE: u32 = 1 << 31;
+/// The number of a host's function: those of the library begin after it.
+pub(crate) const HOSTED: u32 = NATIVE;
 
 /// What the runtime knows of a compiled function.
 #[derive(Debug)]
@@ -358,7 +360,8 @@ pub struct Cold {
     /// Dead userdata whose finalizers are still to run.
     condemned: std::collections::VecDeque<Value>,
     /// The host's functions, and what it keeps alive.
-    pub(crate) hosted: Vec<crate::host::HostFunction>,
+    pub(crate) hosted: crate::host::Hosted,
+    pub(crate) texts: crate::host::Texts,
     pub(crate) pins: Vec<Value>,
     /// How many of the host's functions are running: nothing they hold may be collected.
     pub(crate) hosting: u32,
@@ -480,7 +483,8 @@ impl Vm {
             base: gc::FLOOR,
             loading: Vec::new(),
             condemned: std::collections::VecDeque::new(),
-            hosted: Vec::new(),
+            hosted: crate::host::Hosted::default(),
+            texts: crate::host::Texts::default(),
             pins: Vec::new(),
             hosting: 0,
             trace: trace::Trace::default(),
