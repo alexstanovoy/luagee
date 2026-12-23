@@ -512,6 +512,19 @@ fn functions_handed_over_are_called_back_for_as_long_as_they_are_pinned() {
 }
 
 #[test]
+fn a_level_names_no_function_when_the_host_asks_for_its_environment() {
+    with(|world| {
+        world.exec(CALLBACKS, &[]).expect("the chunk runs");
+        let environment = world.subscribed("environment");
+        let text = world.lua.string(b"2").expect("a string");
+        for level in [Value::Number(1.0), Value::Number(1.5), Value::Number(999.0), text] {
+            let error = message(world.lua.call(environment, &[level]));
+            assert!(error.contains("bad argument #1 to '?' (invalid level)"), "{level:?}: {error}");
+        }
+    });
+}
+
+#[test]
 fn a_function_of_the_host_goes_when_its_value_is_collected() {
     with(|world| {
         let lua = &mut world.lua;

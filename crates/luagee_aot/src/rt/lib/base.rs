@@ -272,13 +272,14 @@ fn getfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.ret(a, &[env])
 }
 
-/// A level instead of a function. The compiler refuses those it does not see: what gets here is no level, or 0.
+/// A level instead of a function, without its fraction. The compiler refuses programs that may ask for one from 1 on
+/// here, where nobody knows who called whom: what gets here all the same is an error.
 fn check_level(vm: &mut Vm, a: Args) -> R<()> {
     let level = vm.check_num(a, 0)?;
     if level <= -1.0 && level.is_finite() {
         return Err(vm.arg_error(0, "level must be non-negative"));
     }
-    if !level.is_finite() || level >= i64::MAX as f64 {
+    if !level.is_finite() || level >= 1.0 {
         return Err(vm.arg_error(0, "invalid level"));
     }
     Ok(())

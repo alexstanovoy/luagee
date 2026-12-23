@@ -10,6 +10,7 @@ use super::super::Source;
 use super::host;
 use super::{Class, Failure, Flow, GLOBALS, Given, Many};
 use crate::rt::{Value, lib};
+use luagee::number;
 
 /// A library function as an object of the analysis.
 pub fn builtin(library: &str, name: &str) -> Obj {
@@ -169,7 +170,7 @@ impl Flow<'_> {
                 Many::one(found)
             }
             ("_G", "getfenv") if !given.get(0).has(FUNC) => {
-                if given.get(0).num.constant() == Some(0.0) {
+                if given.get(0).only(NUM) && given.get(0).num.constant() == Some(0.0) {
                     return Many::one(Ty::obj(GLOBALS as Obj));
                 }
                 let mut env = Ty::BOTTOM;
@@ -241,11 +242,15 @@ impl Flow<'_> {
 
     /// The functions a level names: the one that asks, or those that call it.
     fn at_level(&mut self, e: &Expr, given: &Many, what: &str) -> Vec<FuncId> {
-        let level = given.get(0);
-        if level.only(NIL) || level.num.constant() == Some(1.0) {
+        let mut level = given.get(0);
+        if what == "getfenv" && level.has(NIL) {
+            level = level.without(NIL).or(&Ty::num(Num::of(1.0)));
+        }
+        let level = level.num.constant().filter(|_| level.only(NUM));
+        if level == Some(1.0) {
             return vec![self.cur];
         }
-        if level.num.constant() != Some(2.0) {
+        if level != Some(2.0) {
             self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
             return Vec::new();
         }
@@ -696,7 +701,7 @@ impl Flow<'_> {
             }
             "collectgarbage" => Many::one(Ty::num(Num::ANY).or(&Ty::BOOL)),
             "gcinfo" => Many::one(Ty::int(0.0, SIZE)),
-            "getfenv" | "setfenv" if first.has(NUM) && first.num.constant() != Some(0.0) => {
+            "getfenv" | "setfenv" if is_level_of_a_call(name, &first) => {
                 self.doubt(
                     site,
                     &format!("{name} of a level, called by another function"),
@@ -704,6 +709,14 @@ impl Flow<'_> {
                 Many::none()
             }
             "getfenv" => {
+                // Without a function it is about who calls it: that is this one, or one of the library.
+                let own = self.environment();
+                if first.has(NIL) && self.classes_of(&own).iter().any(|c| *c != GLOBALS) {
+                    self.doubt(
+                        site,
+                        "getfenv of what may be nil, where the globals may be others",
+                    );
+                }
                 let mut env = Ty::BOTTOM;
                 for f in first.functions() {
                     if *f < BUILTIN {
@@ -1475,7 +1488,7 @@ const LOADERS: [&str; 6] = [
 /// The texts `load` may be given, when all are known. A number is text too.
 pub fn source_texts(source: &Ty) -> Option<Vec<Name>> {
     match source.num.constant() {
-        Some(n) if source.only(NUM) => Some(vec![luagee::number::format(n).as_bytes().into()]),
+        Some(n) if source.only(NUM) => Some(vec![number::format(n).as_bytes().into()]),
         _ => source
             .strings()
             .filter(|_| !source.has(FUNC | NUM))
@@ -1501,6 +1514,19 @@ fn is_level(f: Obj) -> bool {
     ["getfenv", "setfenv"]
         .iter()
         .any(|name| builtin("_G", name) == f)
+}
+
+/// Whether what such a function is given may be a level only a record of all calls could tell the function of: a number
+/// or a text that is one, without its fraction. Level 0 is the globals: `getfenv` knows them, `setfenv` cannot replace
+/// them.
+fn is_level_of_a_call(name: &str, given: &Ty) -> bool {
+    let least = if name == "setfenv" { 0 } else { 1 };
+    let is_one = |n: f64| number::truncate(n) >= least;
+    let is_text_of_one =
+        |text: &Name| number::parse(text).is_some_and(|n| n.is_finite() && is_one(n));
+    let texts = given.strings();
+    (given.has(NUM) && is_one(given.num.hi))
+        || (given.has(STR) && texts.is_none_or(|texts| texts.iter().any(is_text_of_one)))
 }
 
 /// The integers `math.random(low, high)` picks from.

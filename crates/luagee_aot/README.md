@@ -51,7 +51,7 @@ error: main.lua:1: require of a module whose name is not a constant: `tostring(m
 error: main.lua:1: dofile of a file that is not there: config.lua: `dofile("config.lua")`
 ```
 
-Refused as well: loaders called by other functions that do not show what they load (`pcall(loadstring, text)`; `pcall(require, "name")` is fine), `load` with a function that reads the source, `getfenv` and `setfenv` of a level that is not known to be 0, 1 or 2, and searchers added to `package.loaders`. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
+Refused as well: loaders called by other functions that do not show what they load (`pcall(loadstring, text)`; `pcall(require, "name")` is fine), `load` with a function that reads the source, `getfenv` of a level that is not known to be 0, 1 or 2, `setfenv` of one that is not known to be 1 or 2, a level from 1 on that another function passes on (`pcall(getfenv, 2)`), and searchers added to `package.loaders`. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
 
 A module `require` does not find is an error of the run, as programs test for modules with `pcall`.
 

@@ -14,6 +14,8 @@ Subscribe("double", coroutine.wrap(function(n)
   while true do n = coroutine.yield(n * 2, { n }) end
 end))
 
+Subscribe("environment", getfenv)
+
 Subscribe("again", function(depth)
   if depth == 0 then return "bottom" end
   return Call("again", depth - 1)

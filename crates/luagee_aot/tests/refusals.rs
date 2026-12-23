@@ -218,6 +218,80 @@ fn environments_of_levels_nobody_knows_are_refused() {
     );
 }
 
+/// A number, or a text that is one: `pcall` and others that call for the program are functions with a level, too.
+#[test]
+fn levels_that_go_through_other_functions_are_refused() {
+    let programs = [
+        ("getfenv", "print(pcall(getfenv, '999'))"),
+        (
+            "getfenv",
+            "local get = getfenv; local function f() setfenv(1, {X = 1, get = get, pcall = pcall}); return pcall(get, '2') end; print(f())",
+        ),
+        ("getfenv", "print(pcall(getfenv, ' 0x1 '))"),
+        ("getfenv", "print(pcall(getfenv, '1.5'))"),
+        ("getfenv", "print(pcall(getfenv, 1.5))"),
+        (
+            "getfenv",
+            "print(pcall(getfenv, math.random() > 2 and 'bad' or '3'))",
+        ),
+        (
+            "getfenv",
+            "local level = tostring(math.random(0, 1)); print(pcall(getfenv, level))",
+        ),
+        (
+            "getfenv",
+            "for _, level in ipairs({'0', '1'}) do print(pcall(getfenv, level)) end",
+        ),
+        ("setfenv", "print(pcall(setfenv, '1', {}))"),
+        // The globals of everything cannot be replaced.
+        ("setfenv", "print(pcall(setfenv, 0, {}))"),
+        ("setfenv", "print(pcall(setfenv, '0', {}))"),
+        ("setfenv", "print(pcall(setfenv, '-0.5', {}))"),
+    ];
+    for (name, text) in programs {
+        let told = refusals(text, &[]);
+        let what = format!("main.lua:1: {name} of a level, called by another function");
+        assert!(
+            told.iter().any(|line| line.starts_with(&what)),
+            "{text}: {told:?}"
+        );
+    }
+}
+
+#[test]
+fn levels_that_may_be_something_else_are_refused() {
+    let set = "local function set(level) setfenv(level, {}) end; ";
+    let get = "local function get(level) return getfenv(level) end; ";
+    for text in [
+        format!("{get}get(2) get(nil)"),
+        format!("{get}get(0) get('1')"),
+        format!("{get}get(1) get({{}})"),
+        format!("{set}set(1) set('1')"),
+        format!("{set}set(nil)"),
+        format!("{set}set(0)"),
+    ] {
+        let told = refusals(&text, &[]);
+        assert!(
+            told.iter()
+                .any(|line| line.contains("of a level other than 0, 1 and 2")),
+            "{text}: {told:?}"
+        );
+    }
+}
+
+#[test]
+fn the_globals_of_a_function_that_may_be_nil_are_refused_where_there_are_several() {
+    let what = "main.lua:1: getfenv of what may be nil, where the globals may be others";
+    refuses(
+        "local get = getfenv; local function f(g) setfenv(1, {}); return get(g) end; f(nil) f(function() end)",
+        &format!("{what}: `get(g)`"),
+    );
+    refuses(
+        "local get = getfenv; local function f() setfenv(1, {}); for env in get do return env end end; f()",
+        what,
+    );
+}
+
 #[test]
 fn searchers_for_modules_are_refused() {
     refuses(
