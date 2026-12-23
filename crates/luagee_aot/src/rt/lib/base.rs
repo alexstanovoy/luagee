@@ -655,7 +655,8 @@ impl Vm {
     /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
     pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
         let error = self.caught(thrown)?;
-        if self.x.deep {
+        // There is no room for the handler's own call either; the library's functions need none.
+        if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
             return Ok(self.str(b"error in error handling"));
         }
         match self.nested_quick(handler, &[error]) {
@@ -706,9 +707,12 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     Ok(n + 1)
 }
 
-/// `tostring` as a function: everything `__tostring` returns.
+/// `tostring` as a function: everything `__tostring` returns, which nobody asks for a string.
 fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let value = vm.check_any(a, 0)?;
+    if value.is_str() {
+        return vm.ret(a, &[value]);
+    }
     match vm.metamethod(value, Tm::ToString) {
         NIL => {
             let text = vm.tostring_raw(value);

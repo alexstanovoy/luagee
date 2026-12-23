@@ -336,7 +336,7 @@ pub struct Cold {
     pub err: Value,
     pending: error::Pending,
     thrown: error::Kind,
-    /// It was calls nested too deep: there is no room to call a message handler either.
+    /// It was calls nested too deep: there is no room to call a message handler written in Lua either.
     deep: bool,
     pub string_meta: Value,
     /// The function that calls one which asks for its caller.
