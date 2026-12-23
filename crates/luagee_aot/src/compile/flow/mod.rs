@@ -1012,18 +1012,27 @@ impl<'a> Flow<'a> {
         self.classes_of(&metas).into_iter().any(|m| {
             let mode = self.find_field(m, b"__mode");
             let mode = mode.unwrap_or_else(|| self.field(m, &b"__mode"[..].into()));
-            takes_values(&self.read(mode).or(&self.read(self.classes[m].named)))
+            takes(&self.read(mode).or(&self.read(self.classes[m].named)), b"v")
         })
     }
 
     /// The same, once all is known.
     pub fn forgets(&self, c: ClassId) -> bool {
+        self.lets_go(c, b"v")
+    }
+
+    /// Whether such a table may let go of its keys or values.
+    pub fn is_weak(&self, c: ClassId) -> bool {
+        self.lets_go(c, b"kv")
+    }
+
+    fn lets_go(&self, c: ClassId, of: &[u8]) -> bool {
         let metas = self.classes_of(&self.locs[self.classes[c].meta].ty);
         metas.into_iter().any(|m| {
             let mode = self.find_field(m, b"__mode");
             let modes = [mode, Some(self.classes[m].named)];
             let mut modes = modes.into_iter().flatten();
-            modes.any(|mode| takes_values(&self.locs[mode].ty))
+            modes.any(|mode| takes(&self.locs[mode].ty, of))
         })
     }
 
@@ -2481,10 +2490,11 @@ impl<'a> Flow<'a> {
     }
 }
 
-/// Whether a table whose metatable has such a `__mode` lets go of its values.
-fn takes_values(mode: &Ty) -> bool {
+/// Whether a table whose metatable has such a `__mode` lets go of its keys (`k`) or values (`v`).
+fn takes(mode: &Ty, of: &[u8]) -> bool {
     let all = mode.strings();
-    mode.has(STR) && all.is_none_or(|all| all.iter().any(|mode| mode.contains(&b'v')))
+    let weak = |mode: &Name| mode.iter().any(|kind| of.contains(kind));
+    mode.has(STR) && all.is_none_or(|all| all.iter().any(weak))
 }
 
 /// `==` or `~=` of types that can or cannot be equal.

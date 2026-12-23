@@ -10,6 +10,7 @@
 //! leaves the loop as it was, and the loops inside it are tried by themselves.
 
 use std::fmt::Write;
+use std::ops::Range;
 
 use super::super::map::{HashMap, HashSet};
 use super::parts::{Part, Piece, names};
@@ -73,6 +74,11 @@ const PLAIN: [&str; 52] = [
     "word_arg",
 ];
 
+/// Operations on a field by its name, and those of them that write one. The table may be the globals', which are among the
+/// program's variables: these are where they belong while such an operation runs.
+const BY_NAME: [&str; 5] = ["get", "get_entry", "put", "put_field", "set"];
+const WRITING: [&str; 3] = ["vm.put(", "vm.put_field(", "vm.set("];
+
 /// Operations that may run any code: the items are back in their tables while they do.
 const OPEN: [&str; 7] = [
     "arith_slow",
@@ -104,12 +110,20 @@ pub(super) struct Loops<'a> {
     /// How often its code names each.
     uses: HashMap<&'a str, usize>,
     throws: bool,
+    /// Which of the program's variables are globals.
+    globals: Range<usize>,
     /// The functions made of loops.
     pub functions: String,
 }
 
 impl<'a> Loops<'a> {
-    pub fn new(name: &str, params: &'a str, statements: &'a [String], throws: bool) -> Loops<'a> {
+    pub fn new(
+        name: &str,
+        params: &'a str,
+        statements: &'a [String],
+        throws: bool,
+        globals: Range<usize>,
+    ) -> Loops<'a> {
         let mut known = HashMap::default();
         let params = params
             .split(", ")
@@ -139,6 +153,7 @@ impl<'a> Loops<'a> {
             known,
             uses,
             throws,
+            globals,
             functions: String::new(),
         }
     }
@@ -154,7 +169,7 @@ impl<'a> Loops<'a> {
                 break;
             };
             let (whole, after) = rest.split_at(end + 1);
-            let outlined = match is_better_inside(whole) {
+            let outlined = match self.is_better_inside(whole) {
                 true => None,
                 false => self.outline(whole),
             };
@@ -194,7 +209,7 @@ impl<'a> Loops<'a> {
     /// `apart` keeps the call out of the way of the code around it, which may hold numbers in registers a call would
     /// overwrite.
     fn call_loop(&mut self, text: &str, apart: bool) -> Option<String> {
-        let found = Loop::new(text)?;
+        let found = Loop::new(text, &self.globals)?;
         let number = found.number;
         // Named elsewhere than here and where it is declared.
         let is_used_later =
@@ -263,36 +278,36 @@ impl<'a> Loops<'a> {
             _ => Rounds::Counted(format!("{limit} - {counter} < {FEW} as {ty}")),
         }
     }
-}
 
-/// Whether a loop inside another indexes tables that are the same in all of its rounds, but not in the outer one's:
-/// the rows of a table of tables.
-fn is_better_inside(text: &str) -> bool {
-    let held = |text: &str| -> Vec<String> {
-        let found = Loop::new(text).and_then(|mut found| {
-            found.scan(text)?;
-            Some(found.tables)
-        });
-        // The program's variables have names of their own in every loop.
-        let place = |t: String| match t.strip_prefix('h').and_then(|t| t.split_once('_')) {
-            Some((_, place)) => place.to_owned(),
-            None => t,
+    /// Whether a loop inside another indexes tables that are the same in all of its rounds, but not in the outer one's:
+    /// the rows of a table of tables.
+    fn is_better_inside(&self, text: &str) -> bool {
+        let held = |text: &str| -> Vec<String> {
+            let found = Loop::new(text, &self.globals).and_then(|mut found| {
+                found.scan(text)?;
+                Some(found.tables)
+            });
+            // The program's variables have names of their own in every loop.
+            let place = |t: String| match t.strip_prefix('h').and_then(|t| t.split_once('_')) {
+                Some((_, place)) => place.to_owned(),
+                None => t,
+            };
+            found.into_iter().flatten().map(place).collect()
         };
-        found.into_iter().flatten().map(place).collect()
-    };
-    let outer = held(text);
-    let mut rest = &text[2..];
-    while let Some(at) = find_loop(rest) {
-        rest = &rest[at..];
-        let Some(end) = rest.find("{\n").and_then(|open| closing(rest, open)) else {
-            break;
-        };
-        if held(&rest[..=end]).iter().any(|t| !outer.contains(t)) {
-            return true;
+        let outer = held(text);
+        let mut rest = &text[2..];
+        while let Some(at) = find_loop(rest) {
+            rest = &rest[at..];
+            let Some(end) = rest.find("{\n").and_then(|open| closing(rest, open)) else {
+                break;
+            };
+            if held(&rest[..=end]).iter().any(|t| !outer.contains(t)) {
+                return true;
+            }
+            rest = &rest[2..];
         }
-        rest = &rest[2..];
+        false
     }
-    false
 }
 
 /// How often a loop goes around.
@@ -321,18 +336,23 @@ struct Loop<'a> {
     same: HashMap<&'a str, String>,
     /// The program's variables it uses, and the names it knows them by.
     statics: Vec<(&'a str, String)>,
-    /// Those that are the same in every round.
+    /// Those it writes by their own names, those that are the same in every round, and those that are globals.
+    written: Vec<&'a str>,
     constant: Vec<&'a str>,
+    globals: Vec<&'a str>,
     /// The tables it holds items of.
     tables: Vec<String>,
 }
 
 impl<'a> Loop<'a> {
     /// What must be known of a loop before it is rewritten; None when something in it rules that out.
-    fn new(text: &'a str) -> Option<Loop<'a>> {
+    fn new(text: &'a str, globals: &Range<usize>) -> Option<Loop<'a>> {
         let number = text[2..].split(':').next()?;
         let foreign = [".await", "&cx", "'tail", "drop(vm)", "&mut *vm"];
-        if foreign.iter().any(|f| text.contains(f)) || leaves_elsewhere(text) {
+        if foreign.iter().any(|f| text.contains(f))
+            || leaves_elsewhere(text)
+            || !literals(text).all(is_plain)
+        {
             return None;
         }
         let mut found = Loop {
@@ -340,19 +360,32 @@ impl<'a> Loop<'a> {
             sets: sets(text),
             same: HashMap::default(),
             statics: Vec::new(),
+            written: Vec::new(),
             constant: Vec::new(),
+            globals: Vec::new(),
             tables: Vec::new(),
         };
         found.find_statics(text);
+        let places = || found.statics.iter().map(|(place, _)| *place);
+        let is_global = |place: &&str| {
+            let slot = place
+                .strip_prefix("vm.s[")
+                .and_then(|rest| rest.strip_suffix(']'));
+            slot.and_then(|slot| slot.parse().ok())
+                .is_some_and(|slot| globals.contains(&slot))
+        };
+        let is_written = |place: &&str| text.contains(&format!("{place} = "));
+        let (written, named): (Vec<_>, Vec<_>) = (
+            places().filter(is_written).collect(),
+            places().filter(is_global).collect(),
+        );
         if only_polls(text) {
-            let written = |place: &str| text.contains(&format!("{place} = "));
-            found.constant = found
-                .statics
-                .iter()
-                .map(|(place, _)| *place)
-                .filter(|place| !written(place))
+            let by_name = WRITING.iter().any(|op| text.contains(op));
+            found.constant = places()
+                .filter(|place| !written.contains(place) && !(by_name && named.contains(place)))
                 .collect();
         }
+        (found.written, found.globals) = (written, named);
         found.find_same(text);
         Some(found)
     }
@@ -443,19 +476,8 @@ impl<'a> Loop<'a> {
                 .collect();
             pairs.join(", ")
         };
-        let changed = self
-            .statics
-            .iter()
-            .filter(|(place, _)| text.contains(&format!("{place} = ")));
-        let stored: String = changed
-            .map(|(place, name)| format!("{place} = {name}; "))
-            .collect();
-        let give = format!("{stored}vm.give([{}]);", pairs(""));
-        let reload: String = self
-            .statics
-            .iter()
-            .map(|(place, name)| format!(" {name} = {place};"))
-            .collect();
+        let give = format!("{}vm.give([{}]);", self.stored(|_| true), pairs(""));
+        let reload = self.reloaded(|_| true);
         let take = format!(
             "{reload} [{}] = vm.take([{}]);",
             names.join(", "),
@@ -491,6 +513,34 @@ impl<'a> Loop<'a> {
             false => write!(out, "{body}\n{give}").ok()?,
         }
         Some(out)
+    }
+
+    /// Code that writes back those of the program's variables that the loop changes.
+    fn stored(&self, which: impl Fn(&str) -> bool) -> String {
+        let changed = self
+            .statics
+            .iter()
+            .filter(|(place, _)| self.written.contains(place) && which(place));
+        changed
+            .map(|(place, name)| format!("{place} = {name}; "))
+            .collect()
+    }
+
+    /// Code that reads them again.
+    fn reloaded(&self, which: impl Fn(&str) -> bool) -> String {
+        let read = self.statics.iter().filter(|(place, _)| which(place));
+        read.map(|(place, name)| format!(" {name} = {place};"))
+            .collect()
+    }
+
+    /// An operation on a field by its name, which may be a global's.
+    fn by_name(&self, code: String) -> String {
+        let is_global = |place: &str| self.globals.contains(&place);
+        let (stored, reloaded) = (self.stored(is_global), self.reloaded(is_global));
+        match reloaded.is_empty() {
+            true => code,
+            false => format!("{{ {stored}let r = {code};{reloaded} r }}"),
+        }
     }
 
     /// Code for whether the tables it holds are different ones: where one of them lacks an item, it has none.
@@ -657,15 +707,20 @@ impl<'a> Loop<'a> {
             ("get", [t, key]) => {
                 let place = format!("vm.tables[{t}.at()]");
                 let get = self.get(t, "i", &place);
-                format!("match {key}.as_int() {{ Some(i) => {get}, None => vm.get({t}, {key}) }}")
+                let other = self.by_name(format!("vm.get({t}, {key})"));
+                format!("match {key}.as_int() {{ Some(i) => {get}, None => {other} }}")
             }
             ("set", [t, key, value]) => {
                 let put = self.put(t, "i", value);
-                let other = taken(&format!("vm.set({t}, {key}, {value}){placed}"));
+                let other = taken(&self.by_name(format!("vm.set({t}, {key}, {value}){placed}")));
                 format!("match {key}.as_int() {{ Some(i) => {put}, None => {other} }}")
             }
             _ if PLAIN.contains(&name) => {
-                taken(&format!("vm.{name}({}){placed}", self.scan(args)?))
+                let code = format!("vm.{name}({}){placed}", self.scan(args)?);
+                taken(&match BY_NAME.contains(&name) {
+                    true => self.by_name(code),
+                    false => code,
+                })
             }
             _ if OPEN.contains(&name) => {
                 let call = format!(
@@ -762,32 +817,79 @@ fn find_state(text: &str) -> Option<usize> {
         .find(|&at| !(at > 0 && part(bytes.get(at - 1))) && !part(bytes.get(at + 2)))
 }
 
+/// The end of the literal of a string, a character or a byte that begins at a place, if one does.
+fn literal_at(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(at)?;
+    let is_literal = match quote {
+        b'"' => true,
+        // Anything else is a label.
+        b'\'' => bytes.get(at + 1) == Some(&b'\\') || bytes.get(at + 2) == Some(&b'\''),
+        _ => false,
+    };
+    let mut end = at + 1;
+    while is_literal {
+        match bytes.get(end)? {
+            b'\\' => end += 2,
+            b if *b == quote => return Some(end),
+            _ => end += 1,
+        }
+    }
+    None
+}
+
+/// The bytes of some code that are in no literal, from a place on, and where they are.
+fn outside_literals(text: &str, from: usize) -> impl Iterator<Item = (usize, u8)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        while let Some(end) = literal_at(text, at) {
+            at = end + 1;
+        }
+        let byte = *text.as_bytes().get(at)?;
+        at += 1;
+        Some((at - 1, byte))
+    })
+}
+
+/// The literals in some code.
+fn literals(text: &str) -> impl Iterator<Item = &str> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = (from..text.len()).find(|at| literal_at(text, *at).is_some())?;
+        let end = literal_at(text, at)?;
+        from = end + 1;
+        text.get(at + 1..end)
+    })
+}
+
+/// Whether a literal is words that cannot be taken for code: what is looked for in a loop is looked for in all of it.
+fn is_plain(literal: &str) -> bool {
+    let mut words = literal.split(' ');
+    words.all(|word| {
+        word.bytes().all(|b| b.is_ascii_lowercase()) && !matches!(word, "vm" | "return" | "break")
+    })
+}
+
 /// Where the bracket that opens at a place closes.
 fn closing(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0;
-    let mut quoted = false;
-    let mut before = b' ';
-    for (at, &b) in text.as_bytes().iter().enumerate().skip(open) {
-        match b {
-            b'"' if before != b'\\' => quoted = !quoted,
-            _ if quoted => {}
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 {
-            return Some(at);
-        }
-        before = b;
-    }
-    None
+    outside_literals(text, open)
+        .find(|(_, b)| {
+            depth += match b {
+                b'(' | b'[' | b'{' => 1,
+                b')' | b']' | b'}' => -1,
+                _ => 0,
+            };
+            depth == 0
+        })
+        .map(|(at, _)| at)
 }
 
 /// The arguments of a call.
 fn arguments(text: &str) -> Vec<&str> {
     let mut args = Vec::new();
     let (mut depth, mut start) = (0, 0);
-    for (at, b) in text.bytes().enumerate() {
+    for (at, b) in outside_literals(text, 0) {
         match b {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
@@ -801,4 +903,63 @@ fn arguments(text: &str) -> Vec<&str> {
     args.push(text[start..].trim());
     args.retain(|arg| !arg.is_empty());
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brackets_in_literals_do_not_count() {
+        for code in [
+            r#"(a, "\\", b)"#,
+            r#"(a, "\"", b)"#,
+            r#"(a, "\\\"(", b)"#,
+            r#"(b"}{[", '(', b'"', b'\'', '\\')"#,
+            r"{ break 'l3 (1) }",
+        ] {
+            let text = format!("{code}) }} ]");
+            assert_eq!(closing(&text, 0), Some(code.len() - 1), "{code}");
+        }
+        assert_eq!(closing("(a, (b)", 0), None);
+    }
+
+    #[test]
+    fn commas_in_literals_and_brackets_separate_nothing() {
+        let args = r#"t1, "a, \", b", f(x, y), ',', &[1, 2], 'l3"#;
+        let expected = ["t1", r#""a, \", b""#, "f(x, y)", "','", "&[1, 2]", "'l3"];
+        assert_eq!(arguments(args), expected);
+        assert!(arguments("").is_empty());
+    }
+
+    #[test]
+    fn a_loop_with_a_literal_that_could_be_code_is_left_alone() {
+        let holds = |literal: &str| {
+            let text = format!(
+                "'l1: loop {{\nlet t1: Value = vm.tables[x1.at()].get_int(1_i64, vm.seed);\nvm.fail_on({literal});\n}}"
+            );
+            let found = Loop::new(&text, &(0..0));
+            found.and_then(|found| found.rewrite(&text)).is_some()
+        };
+        assert!(holds(r#""initial value""#));
+        for literal in [
+            r#""vm.s[0]""#,
+            r#""return ""#,
+            r#""a = b""#,
+            r#""{""#,
+            r#"b"\\""#,
+            "'?'",
+        ] {
+            assert!(!holds(literal), "{literal}");
+        }
+    }
+
+    #[test]
+    fn globals_are_in_their_places_while_a_field_is_named() {
+        let text = "'l1: while t1 <= t2 {\nvm.put(x1, x2, x3);\nvm.s[4] = x4;\nlet t3: Value = vm.s[4];\nlet t4: Value = vm.s[1];\nvm.put_int(x1, 1_i64, t4);\n}";
+        let held = Loop::new(text, &(4..9)).and_then(|found| found.rewrite(text));
+        let held = held.unwrap_or_default();
+        let named = "{ vm.s[4] = h1_s4; let r = vm.put(x1, x2, x3); h1_s4 = vm.s[4]; r }";
+        assert!(held.contains(named), "{held}");
+    }
 }

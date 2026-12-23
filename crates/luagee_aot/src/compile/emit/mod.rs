@@ -1579,7 +1579,9 @@ impl Emit<'_, '_> {
                     filled
                 })
                 .collect();
-            let mut loops = loops::Loops::new(&name, &text.head, &statements, text.throws);
+            let slots = || self.plan.globals.values().copied();
+            let globals = slots().min().unwrap_or(0)..slots().max().map_or(0, |last| last + 1);
+            let mut loops = loops::Loops::new(&name, &text.head, &statements, text.throws, globals);
             let statements: Vec<String> = statements
                 .iter()
                 .map(|statement| loops.rewrite(statement))

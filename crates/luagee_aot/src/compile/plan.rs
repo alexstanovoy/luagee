@@ -741,7 +741,9 @@ fn is_static(flow: &Flow<'_>, v: VarId, lexical: bool) -> bool {
         && (!lexical || flow.hir.funcs[var.func].parent.is_none())
 }
 
+/// Whether the program may have finalizers or weak tables: under those names, or in a metatable with computed ones.
 fn watches_collection(flow: &Flow<'_>) -> bool {
+    let ty = |loc: usize| &flow.locs[loc].ty;
     let named = |class: &super::flow::Class| {
         let mut fields = class
             .fields
@@ -749,7 +751,15 @@ fn watches_collection(flow: &Flow<'_>) -> bool {
             .filter(|(_, loc)| !flow.locs[*loc].ty.is_bottom());
         fields.any(|(name, _)| matches!(&name[..], b"__gc" | b"__mode"))
     };
+    // Only userdata have finalizers.
+    let computed = |m: ClassId| {
+        flow.classes[m].dynamic && ty(flow.classes[m].named).has(ty::FUNC | ty::TABLE | ty::USER)
+    };
+    let finalizers = flow.classes_of(ty(flow.classes[0].meta));
+    let mut live = (0..flow.classes.len()).filter(|c| flow.class(*c) == *c);
     flow.classes.iter().any(named)
+        || finalizers.into_iter().any(computed)
+        || live.any(|c| flow.is_weak(c))
 }
 
 /// An expression, a loop's end, or a `for`'s iterator: a place where something may happen.
