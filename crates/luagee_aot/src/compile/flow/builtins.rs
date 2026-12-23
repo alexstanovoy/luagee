@@ -723,23 +723,20 @@ impl Flow<'_> {
                 Many::one(first.keep(FUNC))
             }
             "getmetatable" => {
-                let mut metas = Ty::NIL;
-                for c in self.classes_of(&first) {
-                    let meta = self.read(self.classes[c].meta);
-                    metas.join(&meta);
-                    for m in self.classes_of(&meta) {
-                        let shown = self.own_field(m, &Name::from(&b"__metatable"[..]), site);
-                        metas.join(&shown);
+                let mut shown = Ty::NIL;
+                for owner in self.owners(&first) {
+                    let metas = self.metas_of(owner);
+                    shown.join(&metas);
+                    for m in self.classes_of(&metas) {
+                        let instead = self.own_field(m, &Name::from(&b"__metatable"[..]), site);
+                        shown.join(&instead);
                     }
                 }
-                if first.has(STR) {
-                    metas.join(&Ty::obj(lib::STRING_META.at() as Obj));
-                }
                 if first.has(ty::USER) {
-                    metas.join(&self.read(self.classes[0].meta));
-                    metas.join(&Ty::STR);
+                    // The string buffers' says what it is.
+                    shown.join(&Ty::STR);
                 }
-                Many::one(metas)
+                Many::one(shown)
             }
             "setmetatable" => {
                 let meta = args.get(1).keep(TABLE | NIL);
@@ -1175,13 +1172,17 @@ impl Flow<'_> {
                     elem.join(&self.read(self.classes[c].elem));
                 }
                 let less = args.get(1);
-                // Holes and a wrong order function let nil through.
-                let given = Many::list(vec![elem.clone(), elem.clone()]);
-                if less.has(FUNC) {
-                    self.call(&less.keep(FUNC), &given, site, true);
-                }
+                // `__lt` is for two values of one kind that have it: never for nil.
                 if less.has(NIL) && elem.has(TABLE | ty::USER) {
                     self.compared(&elem, &elem, "__lt", site);
+                }
+                // An order function gets nil where the table has holes, or loses items while it is sorted.
+                if !elem.is_bottom() {
+                    elem.join(&Ty::NIL);
+                }
+                if less.has(FUNC) {
+                    let given = Many::list(vec![elem.clone(), elem]);
+                    self.call(&less.keep(FUNC), &given, site, true);
                 }
                 Many::none()
             }
@@ -1206,11 +1207,11 @@ impl Flow<'_> {
                 }
             }
             "move" => {
-                let to = if args.get(4).has(TABLE) {
-                    args.get(4).keep(TABLE)
-                } else {
-                    t.clone()
-                };
+                let target = args.get(4);
+                let mut to = target.keep(TABLE);
+                if target.has(NIL) || target.is_bottom() {
+                    to.join(&t);
+                }
                 let key = Ty::within(SIZE);
                 let mut value = Ty::BOTTOM;
                 for c in &classes {
@@ -1375,9 +1376,12 @@ impl Flow<'_> {
             "new" => {
                 for ty in &args.vals {
                     let options = ty.keep(TABLE);
-                    for field in ["dict", "metatable"] {
-                        self.get_field(&options, &Name::from(field.as_bytes()), site);
-                    }
+                    let [_, metas] = ["dict", "metatable"].map(|field| {
+                        let list = self.get_field(&options, &Name::from(field.as_bytes()), site);
+                        self.get_key(&list.keep(TABLE), &Ty::int(1.0, SIZE), site)
+                    });
+                    // What any buffer decodes may have them.
+                    self.join(self.classes[0].other, &metas.keep(TABLE));
                 }
                 Many::one(Ty::tags(ty::USER))
             }
