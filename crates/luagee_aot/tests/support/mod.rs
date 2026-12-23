@@ -196,10 +196,23 @@ impl Batch {
         )
     }
 
+    /// Runs a program on this system that may map so many KiB of memory.
+    pub fn run_within(
+        &self,
+        mapped: usize,
+        program: &Program,
+        variables: &[(&str, &str)],
+    ) -> Ended {
+        let mut command = Command::new("sh");
+        let limited = format!("ulimit -v {mapped} && exec \"$0\" \"$@\"");
+        command.args(["-c", &limited]).arg(&self.0);
+        self.finish(command, program, variables).0
+    }
+
     /// Runs a program; what it wrote to its error output is returned too.
     fn run_saying(&self, program: &Program, variables: &[(&str, &str)]) -> (Ended, String) {
         // Elsewhere than on this system another program runs it, and is told the variables: `wasmtime run`.
-        let mut command = match std::env::var("LUAGEE_AOT_RUNNER") {
+        let command = match std::env::var("LUAGEE_AOT_RUNNER") {
             Err(_) => Command::new(&self.0),
             Ok(runner) => {
                 let mut words = runner.split_whitespace();
@@ -214,6 +227,16 @@ impl Batch {
                 command
             }
         };
+        self.finish(command, program, variables)
+    }
+
+    /// Runs a command that starts the executable, for one program.
+    fn finish(
+        &self,
+        mut command: Command,
+        program: &Program,
+        variables: &[(&str, &str)],
+    ) -> (Ended, String) {
         command
             .arg(&program.name)
             .envs(variables.iter().copied())

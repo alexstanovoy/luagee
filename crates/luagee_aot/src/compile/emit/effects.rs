@@ -185,22 +185,22 @@ impl Emit<'_, '_> {
                 let pure = range
                     .iter()
                     .all(|e| self.flow.types[e.id].only(NUM) && self.is_pure(e));
-                pure && self.ends(range) && self.is_pure_block(body, fresh)
+                // Its rounds cost fuel, if that is counted, whoever needs them.
+                pure && !self.options.fuel && self.ends(range) && self.is_pure_block(body, fresh)
             }
             _ => false,
         })
     }
 
-    /// Whether a numeric loop is over at some time: its limit is not infinite, and its step not zero.
+    /// Whether a numeric loop is over at some time: it counts exact integers, to one that is exact, too. Others may
+    /// stand still where a step is lost in rounding.
     fn ends(&self, range: &[Expr]) -> bool {
-        let num = |e: &Expr| &self.flow.types[e.id].num;
-        let finite = range
-            .get(1)
-            .is_some_and(|limit| num(limit).lo.is_finite() && num(limit).hi.is_finite());
-        finite
-            && range
-                .get(2)
-                .is_none_or(|step| num(step).lo > 0.0 || num(step).hi < 0.0)
+        let num = |e: &Expr| self.flow.types[e.id].num;
+        let [start, limit, rest @ ..] = range else {
+            return false;
+        };
+        let step = rest.first().map_or(Num::of(1.0), num);
+        num(limit).is_exact() && Num::rounds(num(start), num(limit), step).hi.is_finite()
     }
 
     /// Whether an expression makes a table, or sets the metatable of one just made.

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Site, Thrown};
-use super::super::fuel::VALUES;
+use super::super::fuel::{BYTES, VALUES};
 use super::super::num;
 use super::super::table::LOOSE;
 use super::super::value::{NIL, Value};
@@ -245,7 +245,7 @@ impl Vm {
             let last = last.unwrap_or_else(|| vm.t(t).border());
             let mut i = first;
             while i <= last {
-                vm.spend(1);
+                vm.spend(1 + separator.len() / BYTES);
                 let value = vm.t(t).get_int(i, vm.seed);
                 if !vm.append(out, value) {
                     let kind = value.type_name();
@@ -253,9 +253,11 @@ impl Vm {
                         format!("invalid value ({kind}) at index {i} in table for 'concat'");
                     return Err(vm.error(message));
                 }
-                if i < last {
-                    out.extend_from_slice(separator);
+                vm.check_text(out.len())?;
+                if i == last {
+                    break;
                 }
+                out.extend_from_slice(separator);
                 i += 1;
             }
             Ok(())

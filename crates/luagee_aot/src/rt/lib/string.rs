@@ -31,7 +31,7 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 ];
 
 /// The longest string a program may build.
-const LONGEST: usize = 1 << 30;
+pub(in super::super) const LONGEST: usize = 1 << 30;
 
 /// Lua 5.1's relative string positions: negative counts from the end.
 #[inline(always)]
@@ -48,6 +48,17 @@ fn too_long(vm: &mut Vm) -> Thrown {
 }
 
 impl Vm {
+    /// Text of some length may grow further. What repeats a string there is, as often as it is told, asks each time: the
+    /// text gets far larger than all that is in memory, which nothing else would stop.
+    #[inline]
+    pub(in super::super) fn check_text(&mut self, length: usize) -> R<()> {
+        self.burn(0)?;
+        if length > LONGEST {
+            return Err(too_long(self));
+        }
+        Ok(())
+    }
+
     /// The interpreter's matcher, with the fuel there is.
     fn matcher<'a>(&self, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
         let depth = luagee::Limits::DEFAULT.pattern_depth;
@@ -242,7 +253,7 @@ impl Vm {
                     count += 1;
                     self.matched(&m);
                     replace(self, &mut out, m.captures(), s, end)?;
-                    self.burn(0)?;
+                    self.check_text(out.len())?;
                     m.fuel = self.fuel.left() as u64;
                     copied = end;
                     if end > s {
@@ -311,6 +322,7 @@ impl Vm {
         let plain = !by.contains(&b'%');
         let changed =
             self.substitute((&source, &pattern), max, |vm, out, captures, start, end| {
+                vm.spend(by.len() / BYTES);
                 if plain {
                     out.extend_from_slice(&by);
                     return Ok(());
@@ -323,9 +335,13 @@ impl Vm {
                             let d = usize::from(d - b'0');
                             let capture = if d == 0 { None } else { captures.get(d - 1) };
                             match capture {
-                                None if d <= 1 => out.extend_from_slice(&source[start..end]),
+                                None if d <= 1 => {
+                                    vm.spend((end - start) / BYTES);
+                                    out.extend_from_slice(&source[start..end]);
+                                }
                                 None => return Err(vm.error("invalid capture index")),
                                 Some(Capture::Span(at, len)) => {
+                                    vm.spend(len / BYTES);
                                     out.extend_from_slice(&source[at..at + len]);
                                 }
                                 Some(Capture::Position(p)) => append_number(out, (p + 1) as f64),
@@ -333,6 +349,7 @@ impl Vm {
                                     return Err(vm.error("unfinished capture"));
                                 }
                             }
+                            vm.check_text(out.len())?;
                         }
                         (b'%', next) => {
                             out.push(next.copied().unwrap_or(0));
@@ -351,17 +368,18 @@ impl Vm {
 
     /// `string.rep`.
     pub fn str_rep(&mut self, s: Value, count: i64, separator: Value) -> R<Value> {
-        let (mut a, mut b) = ([0; 8], [0; 8]);
-        let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
-        if count <= 0 || (unit.is_empty() && separator.is_empty()) {
+        let round = self.str_len(s) + self.str_len(separator);
+        if count <= 0 || round == 0 {
             return Ok(Value::short(b""));
         }
-        let total =
-            (unit.len() + separator.len()) as u128 * count as u128 - separator.len() as u128;
+        let total = round as u128 * count as u128 - self.str_len(separator) as u128;
         if total > LONGEST as u128 {
             return Err(too_long(self));
         }
         let total = total as usize;
+        self.afford(total / BYTES)?;
+        let (mut a, mut b) = ([0; 8], [0; 8]);
+        let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
         if total <= INTERNED {
             let mut text = [0; INTERNED];
             let round = unit.iter().chain(separator).cycle();
@@ -644,6 +662,7 @@ fn format_item(
     spec: &Spec,
 ) -> R<()> {
     vm.spend(CONVERSION);
+    vm.check_text(out.len())?;
     let value = vm.arg(a, i);
     if matches!(conversion, b'q' | b's') {
         let shown = vm.tostring(value)?;

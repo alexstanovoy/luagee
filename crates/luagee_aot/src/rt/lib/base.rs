@@ -447,6 +447,7 @@ fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         if !vm.append(&mut line, shown) {
             return Err(vm.error("'tostring' must return a string to 'print'"));
         }
+        vm.check_text(line.len())?;
     }
     line.push(b'\n');
     vm.write(&line);

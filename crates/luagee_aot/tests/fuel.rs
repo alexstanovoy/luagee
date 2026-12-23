@@ -10,7 +10,7 @@ use support::{Batch, PLAIN, Program, SEEDS};
 
 /// Work with no end, or with one too far away to wait for. Each is run by a `pcall`, which must not catch the end of
 /// the fuel, and nothing may be printed after it.
-const ENDLESS: [(&str, &str); 21] = [
+const ENDLESS: [(&str, &str); 25] = [
     ("a while loop", "local n = 1; while n > 0 do end"),
     ("a repeat loop", "repeat local x = 1 until false"),
     ("a goto loop", "::top:: goto top"),
@@ -21,6 +21,22 @@ const ENDLESS: [(&str, &str); 21] = [
     (
         "a loop to infinity",
         "local function idle() for i = 1, math.huge do end end; idle()",
+    ),
+    (
+        "a loop to infinity that somebody would count",
+        "local function idle() local s = 0; for i = 1, math.huge do s = s + 1 end; return s end; idle()",
+    ),
+    (
+        "a loop where rounding loses the step",
+        "local function idle() local s = 0; for i = 2^53, 2^53 + 2 do s = s + 1 end; return s end; idle()",
+    ),
+    (
+        "a loop from infinity",
+        "local function idle() local s = 0; for i = -math.huge, 10 do s = s + 1 end; return s end; idle()",
+    ),
+    (
+        "a loop that ends, but whose sum nobody needs",
+        "local function idle() local s = 0; for i = 1, 1e9 do s = s + 1 end; return s end; idle()",
     ),
     (
         "a loop whose step is zero",
@@ -117,6 +133,92 @@ fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
             let printed = String::from_utf8_lossy(&ended.printed).into_owned();
             format!(
                 "{}: printed {printed:?}, error {:?}, spent {spent}",
+                program.name, ended.error
+            )
+        })
+    });
+    let wrong: Vec<String> = wrong.into_iter().flatten().collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Text far larger than all the program has in memory, each kind made at once. `s` is a megabyte, `t` has it 900 times.
+const HUGE: [(&str, &str); 14] = [
+    ("a string repeated", "string.rep('a', 900000000)"),
+    (
+        "a string repeated with another in between",
+        "string.rep('a', 900, s)",
+    ),
+    ("items joined", "table.concat(t)"),
+    ("items joined by a long text", "table.concat(short, s)"),
+    (
+        "matches replaced by a string",
+        "('a'):rep(900):gsub('a', s)",
+    ),
+    (
+        "matches of a pattern made at run time replaced by a string",
+        "('a'):rep(900):gsub(('a'):rep(1), s)",
+    ),
+    (
+        "a match put into a replacement often",
+        "s:gsub('.+', ('%0'):rep(900))",
+    ),
+    (
+        "a match of a pattern made at run time put into a replacement often",
+        "s:gsub(('.'):rep(1) .. '+', ('%0'):rep(900))",
+    ),
+    ("a constant replacement", "s:gsub('.+', '{CAPTURES}')"),
+    (
+        "matches replaced by a function",
+        "('a'):rep(900):gsub('a', function() return s end)",
+    ),
+    (
+        "a format of many strings",
+        "(('%s'):rep(900)):format(unpack(t))",
+    ),
+    ("a line of many strings", "print(unpack(t))"),
+    (
+        "a buffer given many strings",
+        "require('string.buffer').new():put(unpack(t))",
+    ),
+    (
+        "a table with many strings encoded",
+        "require('string.buffer').encode(t)",
+    ),
+];
+
+/// Enough for `s` and `t`, and for little of what is made of them.
+const MODEST: (&str, &str) = ("LUAGEE_AOT_FUEL", "3000000");
+
+#[test]
+#[cfg(target_os = "linux")]
+fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
+    let program = |&(name, body): &(&str, &str)| {
+        Program {
+        name: name.to_owned(),
+        folder: PathBuf::new(),
+        chunk: "huge.lua".to_owned(),
+        text: format!(
+            "local s = ('x'):rep(1e6)\nlocal t, short = {{}}, {{}}\nfor i = 1, 900 do t[i], short[i] = s, 'y' end\nprint('start')\nprint(pcall(function() return #tostring(({})) end))\nprint('after')\n",
+            body.replace("{CAPTURES}", &"%0".repeat(900))
+        )
+        .into_bytes(),
+    }
+    };
+    let programs: Vec<Program> = HUGE.iter().map(program).collect();
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("huge", &programs, &options);
+    // The stack its thread reserves, and a small part of the text above.
+    let mapped = luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + (256 << 20);
+    let wrong = support::each(&programs, |program| {
+        let ended = batch.run_within(mapped >> 10, program, &[MODEST]);
+        let stopped = ended.printed == b"start\n" && ended.error.as_deref() == Some("out of fuel");
+        (!stopped).then(|| {
+            let printed = String::from_utf8_lossy(&ended.printed).into_owned();
+            format!(
+                "{}: printed {printed:?}, error {:?}",
                 program.name, ended.error
             )
         })

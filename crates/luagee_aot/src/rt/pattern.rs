@@ -4,6 +4,7 @@
 use super::call::Args;
 use super::error::R;
 use super::fuel::BYTES;
+use super::lib::string::LONGEST;
 use super::string::append_number;
 use super::value::Value;
 use super::{Site, Vm};
@@ -212,7 +213,7 @@ impl Vm {
         let (mut at, mut copied, mut count) = (0, 0, 0);
         while count < most {
             let found = self.find_in::<P, N>(s, at);
-            self.burn(0)?;
+            self.check_text(out.len())?;
             let Some(found) = found else {
                 break;
             };
@@ -251,6 +252,7 @@ impl Vm {
         found: &Found<N>,
     ) -> R<()> {
         let mut scratch = [0; 8];
+        self.spend(self.str_len(by) / BYTES);
         let mut rest = self.bytes(by, &mut scratch).iter();
         while let Some(&byte) = rest.next() {
             if byte != b'%' {
@@ -271,9 +273,11 @@ impl Vm {
             match span {
                 None => return Err(self.error("invalid capture index")),
                 Some((start, POSITION)) => append_number(out, (start + 1) as f64),
-                Some((start, end)) => {
-                    out.extend_from_slice(&self.bytes(s, &mut [0; 8])[start..end])
-                }
+                Some((start, end)) => self.copy_text(out, s, start, end),
+            }
+            // Only an error is worth giving up the text the captures are put into.
+            if self.is_dry() || out.len() > LONGEST {
+                return self.check_text(out.len());
             }
         }
         Ok(())
@@ -281,12 +285,13 @@ impl Vm {
 
     /// Appends a capture's text.
     #[inline]
-    pub fn append_capture(&mut self, out: &mut Vec<u8>, s: Value, (start, end): Span) {
+    pub fn append_capture(&mut self, out: &mut Vec<u8>, s: Value, (start, end): Span) -> R<()> {
         if end == POSITION {
             append_number(out, (start + 1) as f64);
         } else {
             self.copy_text(out, s, start, end);
         }
+        self.check_text(out.len())
     }
 
     /// Appends a capture's text with every byte mapped to another.
@@ -298,6 +303,7 @@ impl Vm {
         (start, end): Span,
         map: fn(&u8) -> u8,
     ) {
+        self.spend((end - start) / BYTES);
         out.extend(self.bytes(s, &mut [0; 8])[start..end].iter().map(map));
     }
 

@@ -695,7 +695,7 @@ impl Emit<'_, '_> {
                 _ if k <= captures => format!("f.captures[{}]", k - 1),
                 _ => return None,
             };
-            writeln!(code, "vm.append_capture(out, {s}, {span});").ok();
+            writeln!(code, "vm.append_capture(out, {s}, {span})?;").ok();
         }
         flush(&mut code, &mut text);
         code.push_str("Ok(())\n}");

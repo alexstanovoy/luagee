@@ -221,6 +221,10 @@ fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let mut out = std::mem::take(&mut buffer.bytes);
     let mut failure = None;
     for i in 1..a.n {
+        if let Err(thrown) = vm.check_text(out.len()) {
+            failure = Some(thrown);
+            break;
+        }
         let mut value = vm.arg(a, i);
         if value == user {
             failure = Some(vm.arg_error(i, "cannot put buffer into itself"));
@@ -458,6 +462,7 @@ impl Codec {
             _ if value.is_str() => {
                 write_size(out, TAG_STR + vm.str_len(value) as u32);
                 vm.append(out, value);
+                vm.check_text(out.len())?;
             }
             _ if value.is_table() => return self.write_table(vm, out, value, depth),
             _ => {

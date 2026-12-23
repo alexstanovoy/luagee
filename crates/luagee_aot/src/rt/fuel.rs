@@ -84,6 +84,15 @@ impl Vm {
         self.burn(0)
     }
 
+    /// Makes sure that there is enough for work that counts what it costs itself, but only once it is done.
+    #[inline(always)]
+    pub(crate) fn afford(&mut self, units: usize) -> R<()> {
+        if FUEL && self.fuel.left() < i64::try_from(units).unwrap_or(ENDLESS) {
+            return self.pay(units);
+        }
+        Ok(())
+    }
+
     /// Counts what a table's storage changed by, and the entries it moved.
     #[inline(always)]
     pub(super) fn grown(&mut self, bytes: isize) {
