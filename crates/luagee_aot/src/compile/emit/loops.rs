@@ -827,15 +827,17 @@ fn literal_at(text: &str, at: usize) -> Option<usize> {
         b'\'' => bytes.get(at + 1) == Some(&b'\\') || bytes.get(at + 2) == Some(&b'\''),
         _ => false,
     };
+    if !is_literal {
+        return None;
+    }
     let mut end = at + 1;
-    while is_literal {
+    loop {
         match bytes.get(end)? {
             b'\\' => end += 2,
             b if *b == quote => return Some(end),
             _ => end += 1,
         }
     }
-    None
 }
 
 /// The bytes of some code that are in no literal, from a place on, and where they are.

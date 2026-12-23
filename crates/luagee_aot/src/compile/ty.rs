@@ -171,7 +171,7 @@ impl Num {
         }
     }
 
-    fn most(self) -> f64 {
+    pub fn most(self) -> f64 {
         self.lo.abs().max(self.hi.abs())
     }
 

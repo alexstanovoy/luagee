@@ -1087,9 +1087,7 @@ fn number(ty: Ty) -> Ty {
 
 /// Whether `a % b` of such integers is what doubles give.
 fn fits(a: &Ty, b: &Ty) -> bool {
-    [a, b]
-        .iter()
-        .all(|ty| ty.num.lo >= -ty::STILL && ty.num.hi <= ty::STILL)
+    [a, b].iter().all(|ty| ty.num.most() <= ty::STILL)
 }
 
 fn divisor_is(value: Option<Value>, n: f64) -> bool {
