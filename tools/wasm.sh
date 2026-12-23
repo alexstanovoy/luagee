@@ -114,12 +114,12 @@ corpus)
 aot)
     need_target
     runtime=$(wasmtime)
-    # A module holds a whole corpus and starts once for each program: it is compiled once.
-    printf '[cache]\ndirectory = "%s"\n' "$tools/cache" > "$tools/cache.toml"
     # Lua's calls nest on the engine's stack, thousands deep.
     ulimit -s "$(ulimit -H -s)"
+    settings="-W max-wasm-stack=1000000000"
+    # A module holds a whole corpus and starts once for each program, many at a time: it is compiled once, before.
     LUAGEE_AOT_TARGET=$target \
-        LUAGEE_AOT_RUNNER="$runtime run -C cache=y -C cache-config=$tools/cache.toml -W max-wasm-stack=1000000000" \
+        LUAGEE_AOT_COMPILER="$runtime compile $settings" LUAGEE_AOT_RUNNER="$runtime run --allow-precompiled $settings" \
         cargo test --locked --profile test-release -p luagee_aot --test programs --test patterns --test loops --test calls --test numbers \
             --test order --test branches --test objects --test states --test tables --test values --test corpora --test suites
     ;;

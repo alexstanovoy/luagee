@@ -209,7 +209,7 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
         fuel: true,
         ..Options::default()
     };
-    let batch = Batch::build("huge", &programs, &options);
+    let batch = Batch::build("text", &programs, &options);
     // The stack its thread reserves, and a small part of the text above.
     let mapped = luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + (256 << 20);
     let wrong = support::each(&programs, |program| {

@@ -142,7 +142,7 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
         ])
         .arg(folder.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(folder.join("target"))
+        .arg(folder.with_file_name("target_host"))
         .output()
         .expect("cargo");
     let (said, told) = (

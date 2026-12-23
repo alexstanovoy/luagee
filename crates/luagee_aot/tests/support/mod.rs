@@ -137,6 +137,23 @@ fn first_line(text: &str) -> String {
 /// An executable that holds several programs.
 pub struct Batch(PathBuf);
 
+/// What is run of an executable for another system: `wasmtime compile` makes of it what `wasmtime run` need not compile
+/// again for each program.
+fn prepared(built: PathBuf) -> PathBuf {
+    let Ok(compiler) = std::env::var("LUAGEE_AOT_COMPILER") else {
+        return built;
+    };
+    let made = built.with_extension("compiled");
+    let mut words = compiler.split_whitespace();
+    let compiled = Command::new(words.next().expect("a compiler"))
+        .args(words)
+        .arg("-o")
+        .args([&made, &built])
+        .status();
+    assert!(compiled.expect("the compiler").success(), "{compiler}");
+    made
+}
+
 impl Batch {
     /// Compiles programs; `name` keeps apart what tests that run side by side build.
     pub fn build(name: &str, programs: &[Program], options: &Options) -> Batch {
@@ -157,12 +174,17 @@ impl Batch {
             .into_iter()
             .filter_map(|(name, text)| Some((name, text.ok()?)))
             .collect();
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("aot")
-            .join(name);
+        // What all programs need of the runtime is the same but for the fuel, and built once for all tests.
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aot");
+        let shared = if options.fuel {
+            "target_fuel"
+        } else {
+            "target"
+        };
         let build = Build {
-            target: folder.join("target"),
-            folder,
+            name: format!("test-{name}"),
+            target: folder.join(shared),
+            folder: folder.join(name),
             level: 1,
             whole: false,
             processor: "native".to_owned(),
@@ -170,11 +192,10 @@ impl Batch {
             fuel: options.fuel,
         };
         build.write(&texts).expect("the project's files");
-        Batch(
-            build
-                .run()
-                .unwrap_or_else(|e| panic!("the generated code does not build:\n{e}")),
-        )
+        let built = build
+            .run()
+            .unwrap_or_else(|e| panic!("the generated code does not build:\n{e}"));
+        Batch(prepared(built))
     }
 
     pub fn run(&self, program: &Program, variables: &[(&str, &str)]) -> Ended {

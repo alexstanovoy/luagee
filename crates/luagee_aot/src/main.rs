@@ -218,6 +218,7 @@ fn run(args: &Args) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| output.with_extension("aot"));
     let build = Build {
+        name: "program".to_owned(),
         target: folder.join("target"),
         folder,
         level: args.level,
