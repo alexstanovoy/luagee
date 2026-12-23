@@ -3,7 +3,7 @@
 use super::super::flow::GLOBALS;
 use super::super::hir::{BinOp, Block, Expr, Field, FuncId, Kind, Stat, VarId};
 use super::super::plan::Store;
-use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, STR, TABLE, Ty};
+use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, Num, STR, TABLE, Ty};
 use super::Emit;
 use crate::rt::{Value, lib};
 
@@ -115,8 +115,12 @@ impl Emit<'_, '_> {
                 args.len() > usize::from(two) && all(NUM)
             }
             Some(("string", "len" | "lower" | "upper" | "reverse")) => first(STR | NUM),
-            Some(("string", "sub" | "byte")) => {
-                first(STR | NUM) && args.len() > 1 && args[1..].iter().all(|a| is_only(a, NUM))
+            Some(("string", name @ ("sub" | "byte"))) => {
+                let few = name == "sub" || args.get(1..).is_some_and(is_short_slice);
+                first(STR | NUM)
+                    && args.len() > 1
+                    && args[1..].iter().all(|a| is_only(a, NUM))
+                    && few
             }
             Some(("_G", "tostring")) => first(NIL | ty::BOOL | NUM | STR),
             Some(("_G", "tonumber" | "type")) => args.len() == 1,
@@ -232,6 +236,15 @@ impl Emit<'_, '_> {
             _ => false,
         }
     }
+}
+
+/// Whether `string.byte` from one position to another surely gives no more values than a call may.
+fn is_short_slice(positions: &[&Ty]) -> bool {
+    let [from, to, ..] = positions else {
+        return true;
+    };
+    let length = to.num + Num::of(1.0) + -from.num;
+    from.num.lo >= 0.0 && to.num.lo >= 0.0 && length.hi < lib::base::MAX_RESULTS as f64
 }
 
 pub(super) fn is_only(ty: &Ty, tags: u16) -> bool {

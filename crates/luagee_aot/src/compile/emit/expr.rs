@@ -577,6 +577,13 @@ impl Emit<'_, '_> {
     }
 
     /// Calls the metamethod an operator on two values surely comes to: the first operand's, or else the second's.
+    /// Whether the metatables of two values surely have the same function for a comparison, which asks for that. One
+    /// type may stand for several functions made of the same code.
+    fn is_shared(&self, event: &str, x: &Val, y: &Val, id: usize) -> bool {
+        let [x, y] = [x, y].map(|val| self.metamethod(&val.ty, event, id).map(|f| f.ty));
+        x == y && x.is_some_and(|f| self.plan.constant(&f).is_some())
+    }
+
     fn overloaded(&mut self, event: &str, x: &Val, y: &Val, e: &Expr) -> Option<Val> {
         let strings = self
             .event(
@@ -708,10 +715,7 @@ impl Emit<'_, '_> {
             ty.strings()
                 .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
         };
-        if self.plan.calls.contains_key(&e.id)
-            && self.metamethod(&x.ty, "__eq", e.id).map(|f| f.ty)
-                == self.metamethod(&y.ty, "__eq", e.id).map(|f| f.ty)
-        {
+        if self.plan.calls.contains_key(&e.id) && self.is_shared("__eq", x, y, e.id) {
             let (result, printed) = self.aside(|p| {
                 let result = p.overloaded("__eq", x, y, e)?;
                 Some(p.truth(&result))
@@ -781,9 +785,7 @@ impl Emit<'_, '_> {
             (x, y)
         };
         let event = if strict { "__lt" } else { "__le" };
-        let known = self.metamethod(&low.ty, event, e.id).map(|f| f.ty);
-        if known.is_some()
-            && known == self.metamethod(&high.ty, event, e.id).map(|f| f.ty)
+        if self.is_shared(event, low, high, e.id)
             && let Some(result) = self.overloaded(event, low, high, e)
         {
             return self.truth(&result);
