@@ -27,6 +27,13 @@ pub struct Trace {
     here: Site,
 }
 
+impl Trace {
+    /// What the collector finds here: a function may be under way that nothing else holds any more.
+    pub(super) fn children(&self, gray: &mut Vec<Value>) {
+        gray.extend(self.calls.iter().map(|call| call.function));
+    }
+}
+
 /// A Lua function under way: its prototype, the line it is at, and the name it was called by, if any.
 struct Active {
     function: Value,

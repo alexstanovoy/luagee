@@ -503,12 +503,22 @@ impl Vm {
 
     #[inline(always)]
     pub fn t(&self, t: Value) -> &Table {
-        &self.tables[t.at()]
+        let table = &self.tables[t.at()];
+        debug_assert!(
+            table.mark != gc::FREE,
+            "a table used after it was collected"
+        );
+        table
     }
 
     #[inline(always)]
     pub fn tm(&mut self, t: Value) -> &mut Table {
-        &mut self.tables[t.at()]
+        let table = &mut self.tables[t.at()];
+        debug_assert!(
+            table.mark != gc::FREE,
+            "a table used after it was collected"
+        );
+        table
     }
 
     /// An empty table.
@@ -610,6 +620,23 @@ impl Vm {
         }
         self.stack[base..base + n].fill(NIL);
         base
+    }
+
+    /// Runs code of the runtime that calls back, with what only that code holds on the stack: from the place it is
+    /// given on. A value it goes on with later belongs there before anything is called.
+    #[inline(always)]
+    pub fn holding<T>(
+        &mut self,
+        values: &[Value],
+        work: impl FnOnce(&mut Vm, usize) -> R<T>,
+    ) -> R<T> {
+        self.reserve(values.len());
+        let base = self.top;
+        self.top = base + values.len();
+        self.stack[base..self.top].copy_from_slice(values);
+        let outcome = work(self, base);
+        self.top = base;
+        outcome
     }
 
     /// Makes room for `n` values above `top`.

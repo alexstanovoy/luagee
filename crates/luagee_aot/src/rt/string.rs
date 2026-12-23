@@ -115,7 +115,12 @@ impl Vm {
             *scratch = bytes;
             return &scratch[..len];
         }
-        self.strs[s.at()].bytes()
+        let text = &self.strs[s.at()];
+        debug_assert!(
+            text.mark != super::gc::FREE,
+            "a string used after it was collected"
+        );
+        text.bytes()
     }
 
     /// A copy of a string's bytes.

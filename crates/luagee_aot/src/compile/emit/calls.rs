@@ -60,6 +60,9 @@ impl Emit<'_, '_> {
             Kind::Method(object, name, args) => {
                 let site = self.site_of(e.line, &[e]);
                 let o = self.expr(object);
+                if self.is_collecting(e.id) && self.index_calls(&o.ty) {
+                    self.protect(&o);
+                }
                 let f = self.method(&o, name, e, object);
                 if args.iter().any(|a| self.collects(a)) {
                     self.protect(&o);
@@ -206,7 +209,7 @@ impl Emit<'_, '_> {
                             self.protected_call(name, vals, id, site, wanted, &results)
                         }
                         "resume" => self.resume(vals, wanted, site, &results),
-                        "sort" if !wanted.open => self.sort_call(vals, id, site),
+                        "sort" if !wanted.open => self.sort_call(vals, site),
                         "unpack" if !wanted.open => {
                             self.unpack_call(vals, wanted.most, site, &results)
                         }
@@ -334,6 +337,9 @@ impl Emit<'_, '_> {
             || f.ty.functions().iter().any(|f| *f >= BUILTIN)
         {
             return None;
+        }
+        if let (Some(handler), true) = (handler, self.is_collecting(id)) {
+            self.protect(handler);
         }
         self.text.vm = true;
         self.text.depth = true;

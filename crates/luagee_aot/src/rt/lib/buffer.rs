@@ -209,10 +209,9 @@ impl Vm {
             }
             return Ok(user);
         }
-        let a = self.args(&[user, value]);
-        let given = put(self, NIL, a);
-        self.top = a.base;
-        given.map(|_| user)
+        // A `__tostring` may run.
+        self.holding(&[user, value], |vm, base| put(vm, NIL, Args { base, n: 2 }))?;
+        Ok(user)
     }
 }
 

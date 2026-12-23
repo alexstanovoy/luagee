@@ -29,9 +29,9 @@ pub fn spill(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, n: u32) -> R<
     Ok(vm.result(a, n))
 }
 
-/// The entry of a reserved function not made yet.
+/// The entry of a reserved function not made yet, and of one that is gone.
 pub(super) fn unset(_: &mut Vm, _: Value, _: Args) -> R<usize> {
-    unreachable!("a function called before it was made")
+    unreachable!("a function called before it was made or after it was collected")
 }
 
 impl Vm {

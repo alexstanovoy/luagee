@@ -23,6 +23,10 @@ pub(super) const FREE: u8 = 1 | 2;
 /// So many places of an arena are swept, or passed over, together.
 const BLOCK: usize = 256;
 
+/// Under stress an arena of up to so many places grows rather than use one again: whoever goes on with an object the
+/// collector was not told of finds its place empty, not another object that happens to do as well.
+const UNUSED: usize = 2048;
+
 /// The free places of an arena, each linked to the next one up.
 #[derive(Default)]
 pub(super) struct Places {
@@ -175,6 +179,7 @@ impl Vm {
         m.gray.extend_from_slice(&x.pins);
         m.gray.extend(&x.condemned);
         m.gray.extend([x.err, x.string_meta]);
+        x.trace.children(&mut m.gray);
         let active = x
             .threads
             .iter()
@@ -286,6 +291,9 @@ impl Vm {
             let thread = &mut self.x.threads[i];
             thread.mark = m.epoch;
             thread.children(&mut m.gray);
+            if let Some(trace) = self.x.traces.get(i) {
+                trace.children(&mut m.gray);
+            }
         }
     }
 
@@ -387,6 +395,7 @@ impl Vm {
             cell_marks,
             users,
             threads,
+            stress,
             ..
         } = &mut *self.x;
         // A table made once keeps its index; what it held is gone with it.
@@ -415,11 +424,17 @@ impl Vm {
             }
             (t.hash_len, t.mark, t.flags) = (0, FREE, 0);
             t.absent.set(0);
+            if *stress {
+                t.slots.fill(NIL);
+            }
             None
         });
         let link = |f: &mut Func, next| f.proto = next;
         let funcs = free.funcs.sweep(&mut self.funcs, *funcs, link, |_, f| {
             let lives = f.mark == epoch;
+            if *stress && !lives {
+                *f = Func::new(super::call::unset, super::call::spill, 0);
+            }
             f.mark = if lives { epoch } else { FREE };
             lives.then_some(super::FUNC_SIZE)
         });
@@ -430,6 +445,7 @@ impl Vm {
             cell_marks[i] = if lives { epoch } else { FREE };
             lives.then_some(8)
         });
+        let users_len = users.len();
         let link = |user: &mut User, next| user.meta = next;
         let users = free.users.sweep(users, 1, link, |_, user| {
             if user.mark == epoch {
@@ -449,6 +465,20 @@ impl Vm {
             thread.mark = FREE;
             None
         });
+        if *stress {
+            for (places, len) in [
+                (&mut free.strs, self.strs.len()),
+                (&mut free.tables, self.tables.len()),
+                (&mut free.funcs, self.funcs.len()),
+                (&mut free.cells, self.cells.len()),
+                (&mut free.users, users_len),
+                (&mut free.threads, threads.len()),
+            ] {
+                if len <= UNUSED {
+                    places.next = 0;
+                }
+            }
+        }
         strings + tables + funcs + cells + users
     }
 }

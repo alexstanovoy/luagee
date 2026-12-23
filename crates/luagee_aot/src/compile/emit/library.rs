@@ -443,7 +443,7 @@ impl Emit<'_, '_> {
     }
 
     /// `table.sort` by a function in sight: the sorting is compiled around it.
-    pub(super) fn sort_call(&mut self, args: &[Val], id: usize, site: &str) -> Option<Values> {
+    pub(super) fn sort_call(&mut self, args: &[Val], site: &str) -> Option<Values> {
         let [t, less] = args else {
             return None;
         };
@@ -456,10 +456,6 @@ impl Emit<'_, '_> {
             return None;
         }
         self.by_value.insert(f);
-        if self.is_collecting(id) {
-            self.protect(t);
-            self.protect(less);
-        }
         let (t, less) = (self.value(t), self.value(less));
         let fails = self.fails_at(site);
         self.text.depth = true;

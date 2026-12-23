@@ -279,9 +279,14 @@ impl Emit<'_, '_> {
         }
     }
 
+    /// The type of the table a function's globals are in.
+    pub(super) fn environment(&self) -> &Ty {
+        &self.flow.locs[self.flow.infos[self.cur].env].ty
+    }
+
     /// The table a function's globals are in.
     fn globals(&mut self) -> Val {
-        let ty = self.flow.locs[self.flow.infos[self.cur].env].ty.clone();
+        let ty = self.environment().clone();
         match self.plan.constant(&ty) {
             Some(value) => self.constant(value, &ty),
             None => {

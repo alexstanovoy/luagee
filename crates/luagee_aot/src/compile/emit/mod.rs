@@ -1030,6 +1030,18 @@ impl Emit<'_, '_> {
         }
         // Metamethods the stores call are known by the last value's number.
         let id = values.last().map_or(usize::MAX, |v| v.id);
+        // The last target is stored first: what the others need waits for as long as its metamethod runs.
+        let waiting = match self.is_collecting(id) {
+            true => targets.iter().rposition(|target| self.is_watched(target)),
+            false => None,
+        };
+        for (place, val) in places.iter().zip(&vals).take(waiting.unwrap_or(0)) {
+            if let Some((object, key)) = place {
+                self.protect(object);
+                self.protect(key);
+            }
+            self.protect(val);
+        }
         for ((target, place), val) in targets.iter().zip(places).zip(vals).rev() {
             match (&target.kind, place) {
                 (Kind::Var(var), _) => self.store(*var, val),
@@ -1052,6 +1064,15 @@ impl Emit<'_, '_> {
                 }
                 _ => unreachable!("the parser accepts no other target"),
             }
+        }
+    }
+
+    /// Whether a store to a target may call `__newindex`.
+    fn is_watched(&self, target: &Expr) -> bool {
+        match &target.kind {
+            Kind::Index(o, _) => self.may_handle(self.ty(o), b"__newindex"),
+            Kind::Global(_) => self.may_handle(self.environment(), b"__newindex"),
+            _ => false,
         }
     }
 
@@ -1389,6 +1410,8 @@ impl Emit<'_, '_> {
         let control = self.temp();
         let first = self.value(&held[2]);
         self.line(&format!("let mut {control}: Value = {first};"));
+        let collects = self.body_collects(body);
+        let kept = self.hidden.len();
         self.looped("loop", |p| {
             let depth = p.scope.len();
             let slots = p.slots;
@@ -1403,6 +1426,17 @@ impl Emit<'_, '_> {
             p.line(&format!("{control} = {first};"));
             p.line(&format!("if {control} == NIL {{ break; }}"));
             p.slots = slots;
+            // The next call gets it, whatever becomes of the variable.
+            let next = Val {
+                code: control.clone(),
+                repr: Repr::Value,
+                ty: vals[0].ty.clone(),
+            };
+            if collects {
+                p.protect(&next);
+            } else if p.holds_object(&next) {
+                p.hidden.push(control.clone());
+            }
             for (n, &var) in vars.iter().enumerate() {
                 let mut val = vals[n].clone();
                 if n == 0 {
@@ -1419,6 +1453,7 @@ impl Emit<'_, '_> {
             }
             p.scope.truncate(depth);
         });
+        self.hidden.truncate(kept);
     }
 
     // --- the module -----------------------------------------------------------------------------------------

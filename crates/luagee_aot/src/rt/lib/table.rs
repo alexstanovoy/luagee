@@ -32,6 +32,12 @@ pub const EXTENSIONS: &[(&str, Entry)] = &[
     ("clone", clone),
 ];
 
+/// An item a sort compares, and which of its places on the stack keeps it: it may leave the table meanwhile.
+type Item = (Value, usize);
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
+const PIVOT: usize = 2;
+
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let array = vm.check_int(a, 0)?.clamp(0, 1 << 12) as usize;
     let keys = vm.check_int(a, 1)?.clamp(0, 1 << 12) as usize;
@@ -268,26 +274,37 @@ impl Vm {
         if depth >= CALL_DEPTH {
             return Err(Thrown);
         }
-        let sorted = self.sort_with(t, |vm, x, y| {
+        let sorted = self.sort_with(t, less, |vm, x, y| {
             vm.depth = depth + CALL;
-            // The compared values may leave the table while the function runs.
-            let base = vm.top;
-            vm.top += 2;
-            (vm.stack[base], vm.stack[base + 1]) = (x, y);
             let result = quick(vm, less, x, y, NIL, 2);
-            vm.top = base;
             result.map(Value::truthy).map_err(|e| vm.nowhere(e))
         });
         self.depth = depth;
         sorted
     }
 
-    /// Lua 5.1's quicksort, step for step: the order of equal elements is part of its result.
-    #[inline(never)]
+    /// Sorts by `less`, which may call `order`: that may collect, and take the items being compared out of the table.
+    #[inline(always)]
     pub fn sort_with(
         &mut self,
         t: Value,
+        order: Value,
         mut less: impl FnMut(&mut Vm, Value, Value) -> R<bool>,
+    ) -> R<()> {
+        self.holding(&[NIL, NIL, NIL, t, order], |vm, held| {
+            vm.quicksort(t, |vm, (x, x_place), (y, y_place)| {
+                (vm.stack[held + x_place], vm.stack[held + y_place]) = (x, y);
+                less(vm, x, y)
+            })
+        })
+    }
+
+    /// Lua 5.1's quicksort, step for step: the order of equal elements is part of its result.
+    #[inline(never)]
+    fn quicksort(
+        &mut self,
+        t: Value,
+        mut less: impl FnMut(&mut Vm, Item, Item) -> R<bool>,
     ) -> R<()> {
         let mut ranges = Vec::new();
         let (mut low, mut high) = (1, self.t(t).border());
@@ -299,7 +316,7 @@ impl Vm {
                 (low, high) = range;
             }
             let (a, b) = (self.at_int(t, low), self.at_int(t, high));
-            if less(self, b, a)? {
+            if less(self, (b, RIGHT), (a, LEFT))? {
                 self.put_int(t, low, b);
                 self.put_int(t, high, a);
             }
@@ -309,12 +326,12 @@ impl Vm {
             }
             let middle = i64::midpoint(low, high);
             let (m, l) = (self.at_int(t, middle), self.at_int(t, low));
-            if less(self, m, l)? {
+            if less(self, (m, PIVOT), (l, LEFT))? {
                 self.put_int(t, middle, l);
                 self.put_int(t, low, m);
             } else {
                 let h = self.at_int(t, high);
-                if less(self, h, m)? {
+                if less(self, (h, RIGHT), (m, PIVOT))? {
                     self.put_int(t, middle, h);
                     self.put_int(t, high, m);
                 }
@@ -345,13 +362,13 @@ impl Vm {
         low: i64,
         high: i64,
         pivot: Value,
-        less: &mut impl FnMut(&mut Vm, Value, Value) -> R<bool>,
+        less: &mut impl FnMut(&mut Vm, Item, Item) -> R<bool>,
     ) -> R<i64> {
         let (mut i, mut j) = (low, high - 1);
         loop {
             i += 1;
             let mut left = self.at_int(t, i);
-            while less(self, left, pivot)? {
+            while less(self, (left, LEFT), (pivot, PIVOT))? {
                 if i >= high {
                     return Err(self.error("invalid order function for sorting"));
                 }
@@ -360,7 +377,7 @@ impl Vm {
             }
             j -= 1;
             let mut right = self.at_int(t, j);
-            while less(self, pivot, right)? {
+            while less(self, (pivot, PIVOT), (right, RIGHT))? {
                 if j <= low {
                     return Err(self.error("invalid order function for sorting"));
                 }
@@ -380,7 +397,7 @@ impl Vm {
 
     /// `table.sort(t)` by `<`.
     pub fn sort_default(&mut self, t: Value) -> R<()> {
-        self.sort_with(t, |vm, a, b| {
+        self.sort_with(t, NIL, |vm, a, b| {
             vm.pay(1)?;
             if a.is_num() && b.is_num() {
                 return Ok(a.f() < b.f());
@@ -434,15 +451,9 @@ fn sort(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     match vm.arg(a, 1) {
         NIL => vm.sort_default(t)?,
-        less if less.is_func() => vm.sort_with(t, |vm, x, y| {
-            // The compared values may leave the table while the function runs.
-            let base = vm.top;
-            vm.top += 1;
-            vm.stack[base] = y;
-            let result = vm.invoke(less, &[x, y]);
-            vm.top = base;
-            Ok(result?.truthy())
-        })?,
+        less if less.is_func() => {
+            vm.sort_with(t, less, |vm, x, y| Ok(vm.invoke(less, &[x, y])?.truthy()))?;
+        }
         _ => return Err(vm.type_error(a, 1, "function")),
     }
     Ok(0)
@@ -451,16 +462,20 @@ fn sort(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn foreach(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let f = check_function(vm, a)?;
-    let mut key = NIL;
-    while let Some((k, v)) = vm.next(t, key)? {
-        key = k;
-        vm.stack[a.base + 1] = k;
-        let result = vm.invoke(f, &[k, v])?;
-        if result != NIL {
-            return vm.ret(a, &[result]);
+    let result = vm.holding(&[NIL], |vm, key| {
+        while let Some((k, v)) = vm.next(t, vm.stack[key])? {
+            vm.stack[key] = k;
+            let result = vm.invoke(f, &[k, v])?;
+            if result != NIL {
+                return Ok(result);
+            }
         }
+        Ok(NIL)
+    })?;
+    match result {
+        NIL => Ok(0),
+        _ => vm.ret(a, &[result]),
     }
-    Ok(0)
 }
 
 fn foreachi(vm: &mut Vm, _: Value, a: Args) -> R<usize> {

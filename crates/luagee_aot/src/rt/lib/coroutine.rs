@@ -76,25 +76,29 @@ async fn tostring(cx: Cx, a: Args) -> R<usize> {
     })
 }
 
-/// `table.foreach` and `table.foreachi`: the arguments stay on the stack, so the table and function stay alive.
+/// `table.foreach` and `table.foreachi`. The arguments stay on the stack, and above them the key it goes on from: all
+/// must be there after the function was suspended.
 async fn foreach(cx: Cx, a: Args, numbered: bool) -> R<usize> {
+    let key = a.base + a.n;
     let (t, f, border) = cx.with(|vm| {
         let t = vm.check_table(a, 0)?;
+        vm.reserve(1);
+        vm.stack[key] = NIL;
+        vm.top = key + 1;
         Ok((t, super::table::check_function(vm, a)?, vm.t(t).border()))
     })?;
-    let (mut key, mut i) = (NIL, 0);
+    let mut i = 0;
     loop {
         i += 1;
         let next = cx.with(|vm| match numbered {
             true if i > border => Ok(None),
             true => Ok(Some((Value::int(i), vm.t(t).get_int(i, vm.seed)))),
-            false => vm.next(t, key),
+            false => vm.next(t, vm.stack[key]),
         })?;
         let Some((k, v)) = next else {
             return Ok(0);
         };
-        key = k;
-        cx.with(|vm| vm.top = a.base + a.n);
+        cx.with(|vm| vm.stack[key] = k);
         let given = async_rt::invoke(&cx, f, &[k, v]).await?;
         if given != NIL {
             return cx.with(|vm| vm.ret(a, &[given]));
