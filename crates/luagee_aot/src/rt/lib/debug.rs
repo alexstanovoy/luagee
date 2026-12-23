@@ -1,9 +1,9 @@
 //! `debug`, reduced to what scripts log with, as the interpreter's: a function's source and lines, and tracebacks.
 
-use super::super::Vm;
 use super::super::call::{Args, Entry};
 use super::super::error::R;
 use super::super::value::{NIL, Value};
+use super::super::{Vm, num};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[("getinfo", getinfo), ("traceback", traceback)];
 
@@ -20,11 +20,7 @@ fn traceback(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let co = Some(vm.arg(a, 0)).filter(|co| at == 1 && co.at() != vm.x.current as usize);
     let level = vm.opt_int(a, at + 1, i64::from(co.is_none()))?;
     text.extend_from_slice(b"stack traceback:");
-    vm.traceback(
-        co,
-        usize::try_from(level).unwrap_or(0).saturating_sub(1),
-        &mut text,
-    );
+    vm.traceback(co, num::amount(level).saturating_sub(1), &mut text);
     vm.ret_str(a, &text)
 }
 

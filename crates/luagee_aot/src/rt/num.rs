@@ -66,6 +66,12 @@ pub fn place(key: i64) -> usize {
     }
 }
 
+/// A number a program gives as an amount: nothing below zero, and where pointers are small the most there can be above
+/// that.
+pub fn amount(n: i64) -> usize {
+    usize::try_from(n.max(0)).unwrap_or(usize::MAX)
+}
+
 /// `a / b`. LLVM 23.1.0 to 23.1.5, which Rust 1.100 has, takes `0.0 / x` for zero where it can tell that `x` is not NaN,
 /// though it may be zero: a division by zero is kept out of its sight.
 #[inline(always)]

@@ -58,7 +58,7 @@ pub fn codes_step(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let at = vm.opt_int(a, 1, 0)?;
     let mut scratch = [0; 8];
     let s = vm.bytes(s, &mut scratch);
-    let mut i = usize::try_from(at).unwrap_or(0);
+    let mut i = num::amount(at);
     // `at` is the one-based start of the last character: skip the rest of it.
     while i > 0 && s.get(i).copied().is_some_and(is_cont) {
         i += 1;

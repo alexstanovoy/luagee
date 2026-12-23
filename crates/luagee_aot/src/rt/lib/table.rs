@@ -192,7 +192,7 @@ impl Vm {
     pub fn insert_at(&mut self, t: Value, position: i64, value: Value) -> R<()> {
         let n = self.t(t).border();
         // From far below the first item there may be more to move than there is time for.
-        self.pay(usize::try_from(n.saturating_sub(position)).unwrap_or(0))?;
+        self.pay(num::amount(n.saturating_sub(position)))?;
         if position < 1 || position > n {
             for i in (position..=n).rev() {
                 let moved = self.at_int(t, i);

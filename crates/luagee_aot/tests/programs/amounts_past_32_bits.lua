@@ -1,0 +1,10 @@
+-- Levels, positions and counts that are larger than a pointer may be.
+print(utf8.codes("ab")("ab", 2 ^ 32), utf8.codes("ab")("ab", 2 ^ 40 + 1), utf8.codes("ab")("ab", -2 ^ 40))
+print(utf8.codes("ab")("ab", 1))
+print(debug.traceback("far up", 2 ^ 32), debug.traceback("farther", 2 ^ 40 + 1))
+print((debug.traceback("below", -2 ^ 40):gsub("\n.*", "")))
+print(debug.getinfo(2 ^ 32), debug.getinfo(2 ^ 40 + 1))
+print(select("#", ("ab"):byte(2 ^ 32)), ("ab"):sub(2 ^ 32 + 1), ("ab"):sub(-2 ^ 40, 2 ^ 40), ("ab"):find("b", 2 ^ 32))
+print(pcall(select, 2 ^ 32 + 1, 1, 2))
+print(pcall(string.rep, "ab", 2 ^ 32), pcall(string.rep, "", 2 ^ 40), ("ab"):rep(-2 ^ 40) == "")
+print(table.concat({ 1, 2 }, ",", 2 ^ 32, 2 ^ 32 - 1) == "", pcall(unpack, {}, 1, 2 ^ 32))
