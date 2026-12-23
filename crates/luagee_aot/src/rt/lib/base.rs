@@ -109,8 +109,8 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         text.extend_from_slice(missing.as_bytes());
         return Err(vm.error(text));
     }
-    let result = vm.invoke(loader, &[name])?;
-    vm.loaded(name, result).and_then(|v| vm.ret(a, &[v]))
+    let module = vm.load_module(name, loader)?;
+    vm.ret(a, &[module])
 }
 
 impl Vm {
@@ -133,8 +133,24 @@ impl Vm {
         f
     }
 
-    /// Ends a `require`: what the module gave, or left in `package.loaded`, or true.
-    pub fn loaded(&mut self, name: Value, result: Value) -> R<Value> {
+    /// Runs the code of a module that is not loaded, for `require`: what that gave or left in `package.loaded`, or
+    /// true. While it runs nobody else can ask for the module.
+    #[cold]
+    #[inline(never)]
+    pub fn load_module(&mut self, name: Value, loader: Value) -> R<Value> {
+        let asked = |vm: &Vm, other: Value| vm.str_eq(name, other);
+        if self.x.loading.iter().any(|other| asked(self, *other)) {
+            let mut text = b"loop or previous error loading module '".to_vec();
+            self.append(&mut text, name);
+            text.push(b'\'');
+            return Err(self.error(text));
+        }
+        self.x.loading.push(name);
+        let result = self.invoke(loader, &[name]);
+        let mut loading = std::mem::take(&mut self.x.loading);
+        loading.retain(|other| !asked(self, *other));
+        self.x.loading = loading;
+        let result = result?;
         if result != NIL {
             self.put(LOADED, name, result);
         }
@@ -243,11 +259,29 @@ impl Vm {
 
 fn getfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.arg(a, 0);
-    let env = match f.is_func() && vm.funcs[f.at()].proto < NATIVE {
-        true => Value::table(vm.funcs[f.at()].env),
-        false => GLOBALS,
+    let env = if !f.is_func() {
+        if f != NIL {
+            check_level(vm, a)?;
+        }
+        GLOBALS
+    } else if vm.funcs[f.at()].proto < NATIVE {
+        Value::table(vm.funcs[f.at()].env)
+    } else {
+        GLOBALS
     };
     vm.ret(a, &[env])
+}
+
+/// A level instead of a function. The compiler refuses those it does not see: what gets here is no level, or 0.
+fn check_level(vm: &mut Vm, a: Args) -> R<()> {
+    let level = vm.check_num(a, 0)?;
+    if level <= -1.0 && level.is_finite() {
+        return Err(vm.arg_error(0, "level must be non-negative"));
+    }
+    if !level.is_finite() || level >= i64::MAX as f64 {
+        return Err(vm.arg_error(0, "invalid level"));
+    }
+    Ok(())
 }
 
 /// `setfenv` of a function value; levels are the compiler's.
@@ -255,7 +289,7 @@ fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let env = vm.check_table(a, 1)?;
     let f = vm.arg(a, 0);
     if !f.is_func() {
-        vm.check_num(a, 0)?;
+        check_level(vm, a)?;
         return Err(vm.arg_error(0, "invalid level"));
     }
     if vm.funcs[f.at()].proto >= NATIVE {

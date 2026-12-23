@@ -666,6 +666,7 @@ impl Emit<'_, '_> {
     /// `select(n, ...)`: a part of the function's own varargs, where they are.
     pub(super) fn select_call(
         &mut self,
+        callee: &Expr,
         args: &[Expr],
         wanted: Wanted,
         site: &str,
@@ -681,16 +682,19 @@ impl Emit<'_, '_> {
             return None;
         };
         let ty = self.ty(which).clone();
+        let counts = ty.one_string().is_some_and(|s| s.first() == Some(&b'#'));
+        if !counts && !ty.only(NUM) {
+            return None;
+        }
         self.text.vm = true;
-        if ty.one_string().is_some_and(|s| s.first() == Some(&b'#')) {
+        self.effect(callee);
+        if counts {
+            self.effect(which);
             return self.one(
                 "(va.n as i64)".to_owned(),
                 Repr::Int,
                 Ty::int(0.0, ty::LISTED),
             );
-        }
-        if !ty.only(NUM) {
-            return None;
         }
         let n = self.expr(which);
         let n = self.argument(Word, Some(&n), 0, site);

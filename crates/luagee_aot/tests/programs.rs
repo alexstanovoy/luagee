@@ -12,9 +12,11 @@ use support::{Batch, PLAIN, Program, SEEDS, STRESS};
 fn check(name: &str, options: &Options) {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
     let mut programs = Program::all(&folder);
-    let mut modules = Program::read(&folder.join("modules/main.lua"));
-    modules.name = "modules".to_owned();
-    programs.push(modules);
+    for of_several_files in ["modules", "circles"] {
+        let mut program = Program::read(&folder.join(of_several_files).join("main.lua"));
+        program.name = of_several_files.to_owned();
+        programs.push(program);
+    }
     let batch = Batch::build(name, &programs, options);
     batch.check(
         &programs,

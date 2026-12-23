@@ -46,7 +46,7 @@ impl Emit<'_, '_> {
                 }
                 if named == Some(("_G", "select")) && f_ty.only(FUNC) && !wanted.tail {
                     let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                    if let Some(done) = self.select_call(args, wanted, &site, &results) {
+                    if let Some(done) = self.select_call(callee, args, wanted, &site, &results) {
                         return done;
                     }
                 }
@@ -908,10 +908,23 @@ impl Emit<'_, '_> {
             ("_G", "getfenv"),
             ("debug", "getinfo"),
         ];
-        if !SPECIAL.contains(&(library, name)) {
+        let first = args.first().map(|a| self.ty(a).clone()).unwrap_or(Ty::NIL);
+        let known = SPECIAL.contains(&(library, name))
+            && match name {
+                "require" => self.own_module(&first).is_some(),
+                "load" | "loadstring" => first.has(STR | NUM),
+                "dofile" | "loadfile" => self.flow.files.contains_key(&e.id),
+                // The calling function itself, which no record of calls is needed for.
+                "getinfo" => !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0),
+                "module" => true,
+                _ => !first.has(FUNC),
+            };
+        if !known {
             return None;
         }
-        if !self.ty(callee).only(FUNC) {
+        if self.ty(callee).only(FUNC) {
+            self.effect(callee);
+        } else {
             let called = self.expr(callee);
             let called = self.value(&called);
             (self.text.vm, self.text.throws) = (true, true);
@@ -919,12 +932,12 @@ impl Emit<'_, '_> {
                 "if !{called}.is_func() {{ return Err(vm.not_callable({called}, {site})); }}"
             ));
         }
-        let first = args.first().map(|a| self.ty(a).clone()).unwrap_or(Ty::NIL);
         match name {
-            "require" => self.require(e, &first),
-            "load" | "loadstring" if first.has(STR | NUM) => {
-                Some(self.load(e, args, &first, site, wanted))
+            "require" => {
+                args.iter().for_each(|a| self.effect(a));
+                self.require(e, &first, wanted.tail)
             }
+            "load" | "loadstring" => Some(self.load(e, args, &first, site, wanted)),
             "dofile" | "loadfile" => {
                 let files = self.flow.files.get(&e.id)?.clone();
                 let &[(_, f)] = &files[..] else {
@@ -949,6 +962,7 @@ impl Emit<'_, '_> {
                         &results,
                     ));
                 };
+                args.iter().for_each(|a| self.effect(a));
                 let ty = Ty::obj(FUNCTION + f as u32);
                 let function = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
@@ -960,8 +974,7 @@ impl Emit<'_, '_> {
                 let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
                 Some(self.call_function(f, &function, Values::List(Vec::new()), site, &results))
             }
-            // The calling function itself, which no record of calls is needed for.
-            "getinfo" if !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0) => {
+            "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
                 self.text.vm = true;
                 let ty = self.ty(e).clone();
@@ -997,7 +1010,7 @@ impl Emit<'_, '_> {
                 }
                 Some(Values::List(Vec::new()))
             }
-            "setfenv" if !first.has(FUNC) => {
+            "setfenv" => {
                 let vals = self.exprs(args);
                 self.text.vm = true;
                 let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
@@ -1010,7 +1023,8 @@ impl Emit<'_, '_> {
                     ty: self.ty(e).clone(),
                 }]))
             }
-            "getfenv" if !first.has(FUNC) => {
+            _ => {
+                args.iter().for_each(|a| self.effect(a));
                 let ty = self.ty(e).clone();
                 let val = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
@@ -1025,14 +1039,19 @@ impl Emit<'_, '_> {
                 };
                 Some(Values::List(vec![val]))
             }
-            _ => None,
         }
     }
 
+    /// The function of the only module of the program that `require` may be asked for, and its fixed place.
+    fn own_module(&self, names: &Ty) -> Option<(FuncId, u32)> {
+        let f = *self.flow.modules.get(names.one_string()?)?;
+        Some((f, self.plan.funcs[f].index? as u32))
+    }
+
     /// A module's own code runs where it is first required.
-    fn require(&mut self, e: &Expr, names: &Ty) -> Option<Values> {
-        let name = names.one_string()?.clone();
-        let f = *self.flow.modules.get(&name)?;
+    fn require(&mut self, e: &Expr, names: &Ty, in_tail: bool) -> Option<Values> {
+        let (name, (f, index)) = (names.one_string()?.clone(), self.own_module(names)?);
+        self.by_value.insert(f);
         let key = self.key(&name);
         let ty = self.ty(e).clone();
         self.text.vm = true;
@@ -1044,19 +1063,12 @@ impl Emit<'_, '_> {
                 Ty::BOTTOM,
             )
             .code;
-        let callee = self.constant(
-            Value::func(self.plan.funcs[f].index? as u32),
-            &Ty::obj(FUNCTION + f as u32),
-        );
-        let (given, printed) = self.aside(|p| {
-            let arg = p.string(&name);
-            let given = p.call_function(f, &callee, Values::List(vec![arg]), &site, &Many::none());
-            let first = p.first_of(given, 1).swap_remove(0);
-            p.value(&first)
-        });
-        let fails = self.fails();
+        self.text.depth = true;
+        self.in_tail = in_tail;
+        let (function, fails) = (Value::func(index).0, self.fails_at(&site));
+        self.in_tail = false;
         let code = format!(
-            "if {loaded}.truthy() {{ {loaded} }} else {{\n{printed}vm.loaded({key}, {given}){fails}\n}}"
+            "if {loaded}.truthy() {{ {loaded} }} else {{\nvm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());

@@ -353,6 +353,8 @@ pub struct Cold {
     epoch: u8,
     /// What `debt` is counted from: together they are the bytes in use.
     base: isize,
+    /// The names of the modules whose code is running.
+    loading: Vec<Value>,
     /// Dead userdata whose finalizers are still to run.
     condemned: std::collections::VecDeque<Value>,
     /// The host's functions, and what it keeps alive.
@@ -476,6 +478,7 @@ impl Vm {
             cell_marks: Vec::new(),
             epoch: 1,
             base: gc::FLOOR,
+            loading: Vec::new(),
             condemned: std::collections::VecDeque::new(),
             hosted: Vec::new(),
             pins: Vec::new(),

@@ -318,15 +318,16 @@ impl Flow<'_> {
 
     /// The value of a module, whose code is found and compiled. `by_value`: `require` itself was not in sight.
     pub(super) fn required(&mut self, name: &Name, site: usize, by_value: bool) -> Ty {
-        let loaded = self.read_field(lib::LOADED.at(), name);
+        // What the program itself puts into `package.loaded` comes before all.
+        let loaded = self.own_field(lib::LOADED.at(), name, site).when(true);
         if let Some((library, _)) = lib::LIBRARIES[..lib::GLOBAL_LIBRARIES]
             .iter()
             .find(|l| l.0.as_bytes() == &name[..])
         {
-            return Ty::obj(lib::library(library).map_or(0, Value::at) as Obj);
+            return loaded.or(&Ty::obj(lib::library(library).map_or(0, Value::at) as Obj));
         }
         if &name[..] == b"string.buffer" {
-            return Ty::obj(lib::BUFFER.at() as Obj);
+            return loaded.or(&Ty::obj(lib::BUFFER.at() as Obj));
         }
         if let Some(extension) = name.strip_prefix(b"table.") {
             let extension = String::from_utf8_lossy(extension);
@@ -339,7 +340,7 @@ impl Flow<'_> {
                     &f,
                     site,
                 );
-                return f;
+                return f.or(&loaded);
             }
         }
         // A loader the program put into `package.preload` comes before any file.
@@ -351,7 +352,7 @@ impl Flow<'_> {
         }
         if preloaded.has(FUNC) {
             let given = self.call(&preloaded, &Many::one(Ty::string(name)), site, true);
-            return self.module_value(name, &loaded, &given);
+            return self.module_value(name, &given, site);
         }
         let f = match self.modules.get(name) {
             Some(f) => *f,
@@ -376,7 +377,7 @@ impl Flow<'_> {
         let hosted = self.outside.is_some();
         let own = if hosted { Ty::STR } else { Ty::string(name) };
         let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
-        self.module_value(name, &loaded, &given.unwrap_or_default())
+        self.module_value(name, &given.unwrap_or_default(), site)
     }
 
     fn read_field(&mut self, c: usize, name: &Name) -> Ty {
@@ -385,18 +386,16 @@ impl Flow<'_> {
     }
 
     /// What `require` gives: the module's value, or what it left in `package.loaded`, or true.
-    fn module_value(&mut self, name: &Name, loaded: &Ty, given: &Many) -> Ty {
+    fn module_value(&mut self, name: &Name, given: &Many, site: usize) -> Ty {
+        let loaded = self.own_field(lib::LOADED.at(), name, site);
         let own = given.get(0);
         let mut value = own.without(NIL);
-        if own.has(NIL) {
-            value.join(loaded);
-            if loaded.is_bottom() || loaded.has(NIL) {
-                value.join(&Ty::tags(TRUE));
-            }
+        if own.has(NIL) && loaded.has(NIL) {
+            value.join(&Ty::tags(TRUE));
         }
         let loc = self.field(lib::LOADED.at(), name);
         self.join(loc, &value);
-        value
+        value.or(&loaded.when(true))
     }
 
     /// Compiles a chunk into the program.

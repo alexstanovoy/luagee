@@ -731,6 +731,9 @@ impl Emit<'_, '_> {
         };
         let (s, pattern) = self.gmatch_of(call)?;
         let (form, pattern) = self.pattern(&pattern, false)?;
+        if let Kind::Call(callee, _) = &call.kind {
+            self.effect(callee);
+        }
         let site = self.site_of(call.line, &[call_target(call)]);
         let s = self.expr(s);
         let code = self.string_arg(&s, 0, &site);
@@ -775,13 +778,17 @@ impl Emit<'_, '_> {
             Kind::Call(f, args) if args.len() == 2 => {
                 (self.flow.types[f.id].clone(), &args[0], &args[1])
             }
-            Kind::Method(o, _, args) if args.len() == 1 && self.ty(o).only(STR) => {
+            Kind::Method(o, _, args)
+                if args.len() == 1 && self.ty(o).only(STR) && !self.index_calls(&Ty::STR) =>
+            {
                 (self.flow.callees.get(&call.id)?.clone(), &**o, &args[0])
             }
             _ => return None,
         };
-        let known =
-            callee.single() == Some(gmatch) && self.is_free(pattern) && self.ty(s).only(STR | NUM);
+        let known = callee.only(FUNC)
+            && callee.single() == Some(gmatch)
+            && self.is_free(pattern)
+            && self.ty(s).only(STR | NUM);
         let pattern = self.ty(pattern).one_string()?.clone();
         known.then_some((s, pattern))
     }
