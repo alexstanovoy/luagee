@@ -89,7 +89,12 @@ impl Program {
 
     /// Runs it on the interpreter; the fuel it spent is returned too.
     pub fn interpret_counting(&self) -> (Ended, u64) {
-        let limits = luagee::Limits::DEFAULT
+        self.interpret_within(luagee::Limits::DEFAULT)
+    }
+
+    /// The same under some limits, but for the fuel's.
+    pub fn interpret_within(&self, limits: luagee::Limits) -> (Ended, u64) {
+        let limits = limits
             .with_fuel_per_call(1 << 40)
             .with_fuel_per_tick(1 << 40);
         let mut lua = luagee::Lua::new(

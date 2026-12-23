@@ -1,12 +1,13 @@
 //! Number kernels, and the one runtime module where floating-point arithmetic is written. Every operation is a single
-//! IEEE-754 binary64 one, or a deterministic kernel of the interpreter's `number` module.
+//! IEEE-754 binary64 one, or a kernel of the interpreter's `number` module.
 #![allow(
     clippy::float_arithmetic,
     reason = "Lua's numbers are doubles; the runtime's arithmetic is kept here"
 )]
 
 pub use luagee::number::{
-    self, add, for_in_range, mul, neg, parse, sub, to_array_index, to_int32_indefinite, truncate,
+    self, add, by_mode, for_in_range, mul, neg, parse, square_root, sub, to_array_index,
+    to_int32_indefinite, truncate,
 };
 
 /// The one NaN whose bits a program can see (seeds and serialized numbers).
@@ -111,18 +112,6 @@ pub fn idiv(a: i64, b: i64) -> i64 {
     } else {
         q
     }
-}
-
-/// `x ^ y`, with the exponents programs write most answered without the general kernel, to the same bits.
-#[inline(always)]
-pub fn power(x: f64, y: f64) -> f64 {
-    if y == 2.0 {
-        return x * x;
-    }
-    if y == 0.5 && x > 0.0 && x < f64::INFINITY {
-        return x.sqrt();
-    }
-    number::det::pow(x, y)
 }
 
 /// The bit operations' argument: the number modulo 2^32, as `bit.tobit` rounds it.

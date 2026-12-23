@@ -48,6 +48,8 @@ pub struct Options {
     /// Calls the program never gets to, by file and line: what one would load need not be known, and to get there is an
     /// error at run time.
     pub unreached: Vec<(String, u32)>,
+    /// The limits of the program as a process, where whoever starts it does not say otherwise: the math mode.
+    pub limits: luagee::Limits,
     /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
     pub longest: Option<usize>,
 }
@@ -1829,7 +1831,7 @@ impl Emit<'_, '_> {
             .collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_math_mode(MathMode::{:?}),\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced(),
@@ -1846,7 +1848,8 @@ impl Emit<'_, '_> {
             plan.tables.count,
             plan.tables.pinned,
             plan.objects.count,
-            plan.objects.pinned
+            plan.objects.pinned,
+            self.options.limits.math_mode
         )
         .ok();
         writeln!(out, "static S: [Site; {}] = [", self.sites.len()).ok();

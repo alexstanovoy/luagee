@@ -5,6 +5,7 @@
 #[allow(dead_code, reason = "each test uses a part of it")]
 mod support;
 
+use luagee::{Limits, MathMode};
 use luagee_aot::compile::emit::Options;
 use support::{Batch, Dice, PLAIN, Program};
 
@@ -262,4 +263,72 @@ fn numbers_at_every_edge_of_their_range_end_as_on_the_interpreter() {
 #[test]
 fn numbers_of_programs_that_count_fuel_end_the_same() {
     check("numbers_fuel", true);
+}
+
+/// Every function the math mode chooses, called in each way there is: by name, as a value, with text for a number, and
+/// `^` with exponents that are known and that are not.
+const CHOSEN: &str = "
+local function show(...)
+  local shown = {}
+  for i = 1, select('#', ...) do
+    local x = select(i, ...)
+    shown[i] = x ~= x and 'nan' or string.format(DIGITS, x)
+  end
+  print(table.concat(shown, ' '))
+end
+local numbers = { 0, -0.0, 0.5, 1, -1, 1.5, 2, 3, -3, 10, 0.1, 1e-3, 123.456, -7.25, 1e10, 1e300, -1e300, 1e-300,
+  1/0, -1/0, 0/0 }
+local values = { math.sin, math.cos, math.tan, math.asin, math.acos, math.atan, math.exp, math.log, math.log10,
+  math.sinh, math.cosh, math.tanh }
+for _, x in ipairs(numbers) do
+  show(math.sin(x), math.cos(x), math.tan(x), math.asin(x), math.acos(x), math.atan(x), math.exp(x), math.log(x),
+    math.log10(x), math.sinh(x), math.cosh(x), math.tanh(x))
+  show(x ^ 2, x ^ 0.5, x ^ -1, x ^ 3, x ^ 1.7, 2 ^ x, math.pow(x, 2), math.pow(x, 0.5), math.pow(x, 1/3))
+  show(math.sin(tostring(x)), tostring(x) ^ '2', '1.25' ^ x, math.log(x, 2), math.log(x, x))
+  for _, f in ipairs(values) do show(f(x)) end
+  for _, y in ipairs(numbers) do show(x ^ y, math.pow(x, y), math.atan2(x, y), (pcall(math.pow, x, y)) and x ^ y) end
+end
+";
+
+fn chosen(digits: &str) -> Program {
+    Program {
+        name: format!("chosen {digits}"),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "chosen.lua".to_owned(),
+        text: CHOSEN
+            .replace("DIGITS", &format!("'{digits}'"))
+            .into_bytes(),
+    }
+}
+
+#[test]
+fn both_math_modes_compute_what_the_interpreter_computes_in_them() {
+    // The system's functions may be rounded otherwise where a constant argument lets the compiler choose another one.
+    let [exact, short] = ["%.17g", "%.12g"].map(chosen);
+    let native = Options {
+        limits: Limits::DEFAULT.with_math_mode(MathMode::Native),
+        ..Options::default()
+    };
+    let programs = [exact.clone(), short.clone()];
+    let by_default = Batch::build("math_deterministic", &programs, &Options::default());
+    let natively = Batch::build("math_native", &programs, &native);
+
+    let expected = exact.interpret();
+    assert_eq!(expected.error, None);
+    let deterministic = by_default.run(&exact, PLAIN);
+    assert!(deterministic == expected);
+    // The variable has the last word, whatever the program was compiled for.
+    assert!(natively.run(&exact, &[("LUAGEE_AOT_MATH", "deterministic")]) == expected);
+
+    let (expected, _) = short.interpret_within(native.limits);
+    for (batch, variables) in [
+        (&natively, PLAIN),
+        (&by_default, &[("LUAGEE_AOT_MATH", "native")]),
+    ] {
+        assert!(batch.run(&short, variables) == expected);
+        assert!(
+            batch.run(&exact, variables) != deterministic,
+            "some last digit tells the modes apart"
+        );
+    }
 }

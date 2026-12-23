@@ -56,6 +56,31 @@ fn a_program_is_built_beside_its_source_and_over_the_last_one() {
 }
 
 #[test]
+fn a_program_computes_in_the_math_mode_it_was_built_for_unless_it_is_told_another() {
+    let source = "print(string.format('%.17g', 0.5 ^ 1.5))";
+    let folder = folder("math", &[("main.lua", source)]);
+    let quiet = (Some(0), String::new(), String::new());
+    let args = ["-O", "1", "--math-mode", "native", "main.lua"];
+    assert_eq!(tool(&folder, &args), quiet);
+    let printed = |mode: &str| {
+        let output = Command::new(folder.join("main"))
+            .env("LUAGEE_AOT_MATH", mode)
+            .output()
+            .expect("the program runs");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let given = |mode| luagee::number::pow_with(mode, 0.5, 1.5);
+    assert_eq!(
+        printed("deterministic").trim_end(),
+        format!("{:.17}", given(luagee::MathMode::Deterministic))
+    );
+    assert_eq!(printed("native"), printed(""));
+    let (code, _, said) = tool(&folder, &["--math-mode", "exact", "main.lua"]);
+    assert_eq!(code, Some(2));
+    assert!(said.starts_with("usage: "), "{said}");
+}
+
+#[test]
 fn a_program_ends_when_nobody_reads_its_output_any_more() {
     let folder = folder("endless", &[("main.lua", "while true do print('y') end")]);
     let quiet = (Some(0), String::new(), String::new());

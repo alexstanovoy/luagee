@@ -5,7 +5,7 @@ use super::fuel::BYTES;
 use super::num;
 use super::table::Entry;
 use super::value::{FALSE, NIL, TRUE, Value};
-use super::{GLOBALS, Tm, Vm};
+use super::{GLOBALS, MathMode, Tm, Vm};
 use std::cmp::Ordering;
 
 /// Arithmetic on two operands.
@@ -21,14 +21,14 @@ pub enum Op {
 
 impl Op {
     #[inline(always)]
-    pub fn apply(self, a: f64, b: f64) -> f64 {
+    pub fn apply(self, mode: MathMode, a: f64, b: f64) -> f64 {
         match self {
             Op::Add => num::add(a, b),
             Op::Sub => num::sub(a, b),
             Op::Mul => num::mul(a, b),
             Op::Div => num::div(a, b),
             Op::Mod => num::modulo(a, b),
-            Op::Pow => num::power(a, b),
+            Op::Pow => num::by_mode::pow(mode, a, b),
         }
     }
 
@@ -319,7 +319,7 @@ impl Vm {
     #[inline(always)]
     pub fn arith(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Value> {
         if a.is_num() && b.is_num() {
-            return Ok(Value::num(op.apply(a.f(), b.f())));
+            return Ok(Value::num(op.apply(self.x.math, a.f(), b.f())));
         }
         self.arith_slow(op, a, b, site)
     }
@@ -334,7 +334,7 @@ impl Vm {
     pub fn arith_step(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Step> {
         let (x, y) = (self.coerce(a), self.coerce(b));
         if let (Some(x), Some(y)) = (x, y) {
-            return Ok(Step::Value(Value::num(op.apply(x, y))));
+            return Ok(Step::Value(Value::num(op.apply(self.x.math, x, y))));
         }
         match self.either(a, b, op.event()) {
             NIL => {

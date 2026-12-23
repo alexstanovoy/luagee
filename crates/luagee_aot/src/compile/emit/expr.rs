@@ -630,9 +630,14 @@ impl Emit<'_, '_> {
             }
             BinOp::Div => format!("({a} / {b})"),
             BinOp::Mod => format!("num::modulo({a}, {b})"),
-            BinOp::Pow => format!("num::power({a}, {b})"),
+            BinOp::Pow if self.is_root(y) => format!("num::square_root({a})"),
+            BinOp::Pow => format!("num::by_mode::pow(vm.x.math, {a}, {b})"),
             _ => plain(op, &a, &b),
         }
+    }
+
+    fn is_root(&self, exponent: &Val) -> bool {
+        divisor_is(self.plan.constant(&exponent.ty), 0.5)
     }
 
     /// Arithmetic on numbers: as integers when the operands and the result are.
@@ -670,6 +675,10 @@ impl Emit<'_, '_> {
             BinOp::Pow if square => {
                 let a = self.to(x, repr);
                 format!("({a} * {a})")
+            }
+            BinOp::Pow if !self.is_root(y) => {
+                self.text.vm = true;
+                return self.bind(&self.float(op, x, y), Repr::Float, ty);
             }
             BinOp::Mod if ints && repr == Repr::Int && fits(&x.ty, &y.ty) => {
                 let power = divisor.is_some_and(|n| n > 0.0 && (n as i64 & (n as i64 - 1)) == 0);

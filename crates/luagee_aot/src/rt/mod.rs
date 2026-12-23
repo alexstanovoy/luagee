@@ -25,8 +25,9 @@ pub use call::{Args, Entry, Quick, spill};
 pub use error::{R, Site, Texts, Thrown};
 pub(crate) use fuel::ENDLESS;
 pub use fuel::FUEL;
-pub use r#gen::{Cursor, UNSET, run, uncalled};
+pub use r#gen::{Cursor, UNSET, math_mode, run, uncalled};
 pub use lib::EMPTY;
+pub use luagee::{Limits, MathMode};
 pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
 pub use table::{Entry as TableEntry, SLOTS, Seed, Table};
@@ -220,6 +221,8 @@ pub struct Program {
     pub pinned_funcs: usize,
     /// What those functions are: their indexes, code and prototypes.
     pub once: &'static [(u32, Entry, Quick, u32)],
+    /// What it may take when it runs as a process, where nobody says otherwise. A host has limits of its own.
+    pub limits: Limits,
 }
 
 /// A userdata: a proxy, a string buffer, or a host's value.
@@ -339,6 +342,8 @@ pub struct Cold {
     /// Stacks of coroutines that ended, for the next ones.
     stacks: Vec<Box<[Value]>>,
     pub random: luagee::aot::Random,
+    /// How `^`, `math.sin` and their kin are evaluated.
+    pub math: MathMode,
     /// The program is a process of its own: what it prints goes to the standard output, from here.
     is_process: bool,
     pub out: Vec<u8>,
@@ -398,6 +403,7 @@ static HOLLOW: Program = Program {
     funcs: 0,
     pinned_funcs: 0,
     once: &[],
+    limits: Limits::DEFAULT,
 };
 
 impl Vm {
@@ -445,6 +451,11 @@ impl Vm {
         vm
     }
 
+    /// What the program may take from here on, and how it computes.
+    pub fn set_limits(&mut self, limits: &Limits) {
+        self.x.math = limits.math_mode;
+    }
+
     /// A state with nothing in it, to stand where the real one was taken from.
     fn hollow() -> Vm {
         let cold = Cold {
@@ -470,6 +481,7 @@ impl Vm {
             cells: Vec::new(),
             stacks: Vec::new(),
             random: luagee::aot::Random::new(0),
+            math: MathMode::Deterministic,
             is_process: false,
             out: Vec::new(),
             sink: None,

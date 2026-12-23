@@ -226,6 +226,42 @@ fn arithmetic_helpers_preserve_fractional_operands() {
     assert_eq!(super::pow_with(crate::MathMode::Native, 2.0, -3.0), 0.125);
 }
 
+/// The two exponents that are answered without the general function give what that gives, to the bit, for every kind of
+/// base; in native mode they are the same operations.
+#[test]
+fn squares_and_square_roots_are_the_powers_they_stand_for() {
+    let bases = [
+        0.0,
+        -0.0,
+        5e-324,
+        1e-310,
+        0.1,
+        0.5,
+        1.0,
+        -1.0,
+        2.0,
+        -3.0,
+        1.0 / 3.0,
+        123.456,
+        1e160,
+        -1e160,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for (base, exponent) in bases.iter().flat_map(|base| [(*base, 2.0), (*base, 0.5)]) {
+        let expected = super::det::pow(base, exponent);
+        for mode in [crate::MathMode::Deterministic, crate::MathMode::Native] {
+            let given = super::pow_with(mode, base, exponent);
+            assert!(
+                given.to_bits() == expected.to_bits() || (given.is_nan() && expected.is_nan()),
+                "{base:e} ^ {exponent} is {expected:e}, not {given:e} ({mode:?})"
+            );
+        }
+    }
+}
+
 #[test]
 fn numeric_for_bounds_include_the_limit_in_the_steps_direction() {
     for (index, limit, step, within) in [

@@ -697,6 +697,7 @@ impl Lua {
     pub fn open(program: &'static Program, limits: Limits, keys: Keys) -> Lua {
         let mut vm = rt::Vm::new(program, keys.hash[0] ^ keys.hash[1].rotate_left(32));
         vm.x.random = luagee::aot::Random::new(keys.random);
+        vm.set_limits(&limits);
         Lua {
             vm,
             limits,
@@ -726,6 +727,7 @@ impl Lua {
     pub fn set_limits(&mut self, limits: Limits) -> Result<(), Error> {
         limits.validate().map_err(Error::InvalidLimits)?;
         self.limits = limits;
+        self.vm.set_limits(&limits);
         self.tick = limits.fuel_per_tick;
         Ok(())
     }

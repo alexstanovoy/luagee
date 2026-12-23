@@ -141,15 +141,27 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "vm.concat_all({0}, {1}, {2}, {3})!",
         Gives::Value,
     ),
-    ("math", "log", &[Num], "num::number::det::ln({0})", Float),
+    (
+        "math",
+        "log",
+        &[Num],
+        "num::by_mode::ln(vm.x.math, {0})",
+        Float,
+    ),
     (
         "math",
         "atan2",
         &[Num, Num],
-        "num::number::det::atan2({0}, {1})",
+        "num::by_mode::atan2(vm.x.math, {0}, {1})",
         Float,
     ),
-    ("math", "pow", &[Num, Num], "num::power({0}, {1})", Float),
+    (
+        "math",
+        "pow",
+        &[Num, Num],
+        "num::by_mode::pow(vm.x.math, {0}, {1})",
+        Float,
+    ),
     (
         "math",
         "fmod",
@@ -205,7 +217,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
 /// `unpack` gives so many values one by one.
 const UNPACKED: usize = 16;
 
-/// The deterministic kernels by the name they share with the function.
+/// The kernels the math mode chooses, by the name they share with the function.
 const KERNELS: [&str; 11] = [
     "sin", "cos", "tan", "asin", "acos", "atan", "exp", "sinh", "cosh", "tanh", "log10",
 ];
@@ -475,14 +487,12 @@ impl Emit<'_, '_> {
                 Repr::Int,
                 ty,
             ),
-            (_, 1) if KERNELS.contains(&name) && args[0].ty.only(NUM) => self.one(
-                format!(
-                    "num::number::det::{name}({})",
-                    self.to(&args[0], Repr::Float)
-                ),
-                Repr::Float,
-                ty,
-            ),
+            (_, 1) if KERNELS.contains(&name) && args[0].ty.only(NUM) => {
+                let x = self.to(&args[0], Repr::Float);
+                self.text.vm = true;
+                let code = format!("num::by_mode::{name}(vm.x.math, {x})");
+                Some(Values::List(vec![self.bind(&code, Repr::Float, ty)]))
+            }
             ("max" | "min", 1..) if args.iter().all(|a| a.ty.only(NUM)) => {
                 let ints = args.iter().all(Val::is_int);
                 let form = if ints { Repr::Int } else { Repr::Float };

@@ -1,64 +1,43 @@
-//! The math library: every function through `number::math` (or `number::det` under [`MathMode::Deterministic`]),
-//! the numeric rule's one table; `random` from the host-seeded stream.
+//! The math library: every function through `number::math`, or `number::by_mode` where the
+//! [`MathMode`](crate::MathMode) decides; `random` from the host-seeded stream.
 
 use crate::MathMode;
 use crate::heap::FastBuiltin;
-use crate::number::{self, det, math};
+use crate::number::{self, by_mode, det, math};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
-
-macro_rules! mode_fn {
-    ($name:expr, $wrap:ident, $det:path, $native:path) => {
-        (
-            $name,
-            (|vm: &mut Vm, args: Args| {
-                if vm.limits.math_mode == MathMode::Deterministic {
-                    $wrap(vm, args, $det)
-                } else {
-                    $wrap(vm, args, $native)
-                }
-            }) as super::Native,
-        )
-    };
-    ($function:ident) => {
-        mode_fn!(
-            stringify!($function),
-            unary,
-            det::$function,
-            math::$function
-        )
-    };
-}
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let table = vm.library_with_fast(
         "math",
         &[
-            mode_fn!(acos),
-            mode_fn!(asin),
-            mode_fn!(atan),
-            mode_fn!("atan2", binary, det::atan2, math::atan2),
-            mode_fn!(cosh),
-            mode_fn!(exp),
+            ("acos", |vm, a| unary_by_mode(vm, a, by_mode::acos)),
+            ("asin", |vm, a| unary_by_mode(vm, a, by_mode::asin)),
+            ("atan", |vm, a| unary_by_mode(vm, a, by_mode::atan)),
+            ("atan2", |vm, a| binary_by_mode(vm, a, by_mode::atan2)),
+            ("cosh", |vm, a| unary_by_mode(vm, a, by_mode::cosh)),
+            ("exp", |vm, a| unary_by_mode(vm, a, by_mode::exp)),
             ("fmod", fmod),
             ("frexp", frexp),
             ("ldexp", ldexp),
-            mode_fn!("log", log_with, det::ln, math::ln),
-            mode_fn!(log10),
+            ("log", log),
+            ("log10", |vm, a| unary_by_mode(vm, a, by_mode::log10)),
             ("modf", modf),
-            mode_fn!("pow", binary, det::pow, number::pow),
+            ("pow", |vm, a| binary_by_mode(vm, a, by_mode::pow)),
             ("random", random),
             ("randomseed", randomseed),
-            mode_fn!(sinh),
-            mode_fn!(tan),
-            mode_fn!(tanh),
+            ("sinh", |vm, a| unary_by_mode(vm, a, by_mode::sinh)),
+            ("tan", |vm, a| unary_by_mode(vm, a, by_mode::tan)),
+            ("tanh", |vm, a| unary_by_mode(vm, a, by_mode::tanh)),
         ],
         &[
             ("abs", FastBuiltin::MathAbs, |vm, a| unary(vm, a, math::abs)),
             ("ceil", FastBuiltin::MathCeil, |vm, a| {
                 unary(vm, a, math::ceil)
             }),
-            ("cos", FastBuiltin::MathCos, mode_fn!(cos).1),
+            ("cos", FastBuiltin::MathCos, |vm, a| {
+                unary_by_mode(vm, a, by_mode::cos)
+            }),
             ("deg", FastBuiltin::MathDeg, |vm, a| unary(vm, a, math::deg)),
             ("floor", FastBuiltin::MathFloor, |vm, a| {
                 unary(vm, a, math::floor)
@@ -70,7 +49,9 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
                 extremum(vm, a, |x, best| x < best)
             }),
             ("rad", FastBuiltin::MathRad, |vm, a| unary(vm, a, math::rad)),
-            ("sin", FastBuiltin::MathSin, mode_fn!(sin).1),
+            ("sin", FastBuiltin::MathSin, |vm, a| {
+                unary_by_mode(vm, a, by_mode::sin)
+            }),
             ("sqrt", FastBuiltin::MathSqrt, |vm, a| {
                 unary(vm, a, math::sqrt)
             }),
@@ -87,10 +68,20 @@ fn unary(vm: &mut Vm, args: Args, f: fn(f64) -> f64) -> Result<usize, LuaError> 
     vm.results_slots(&[SlotVal::Number(f(x))])
 }
 
-fn binary(vm: &mut Vm, args: Args, f: fn(f64, f64) -> f64) -> Result<usize, LuaError> {
+#[inline(always)]
+fn unary_by_mode(vm: &mut Vm, args: Args, f: fn(MathMode, f64) -> f64) -> Result<usize, LuaError> {
+    let x = vm.check_number(args, 0)?;
+    vm.results_slots(&[SlotVal::Number(f(vm.limits.math_mode, x))])
+}
+
+fn binary_by_mode(
+    vm: &mut Vm,
+    args: Args,
+    f: fn(MathMode, f64, f64) -> f64,
+) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(f(a, b))])
+    vm.results_slots(&[SlotVal::Number(f(vm.limits.math_mode, a, b))])
 }
 
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -100,13 +91,14 @@ fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
 }
 
-fn log_with(vm: &mut Vm, args: Args, ln: fn(f64) -> f64) -> Result<usize, LuaError> {
+fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
+    let mode = vm.limits.math_mode;
     let x = vm.check_number(args, 0)?;
     let value = match vm.arg_slot(args, 1) {
-        SlotVal::Nil => ln(x),
+        SlotVal::Nil => by_mode::ln(mode, x),
         _ => {
             let base = vm.check_number(args, 1)?;
-            number::div(ln(x), ln(base))
+            number::div(by_mode::ln(mode, x), by_mode::ln(mode, base))
         }
     };
     vm.results_slots(&[SlotVal::Number(value)])

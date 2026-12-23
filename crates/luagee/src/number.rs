@@ -240,12 +240,58 @@ pub fn pow(a: f64, b: f64) -> f64 {
 }
 
 /// `a ^ b` under the chosen [`MathMode`](crate::MathMode).
+///
+/// The exponents programs write most, 2 and 0.5, are one operation each, rounded correctly in both modes.
 #[must_use]
 #[inline]
 pub fn pow_with(mode: crate::MathMode, a: f64, b: f64) -> f64 {
+    if b == 2.0 {
+        return a * a;
+    }
+    if b == 0.5 {
+        return square_root(a);
+    }
     match mode {
         crate::MathMode::Native => math::pow(a, b),
         crate::MathMode::Deterministic => det::pow(a, b),
+    }
+}
+
+/// `a ^ 0.5`. It is not `math.sqrt(a)` of negative infinity and negative zero, which `^` takes for positive ones.
+#[doc(hidden)]
+#[must_use]
+#[inline(always)]
+pub fn square_root(a: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        f64::INFINITY
+    } else {
+        (a + 0.0).sqrt()
+    }
+}
+
+/// The functions whose results depend on the [`MathMode`](crate::MathMode): `math.sin` and its kin, and `^`.
+pub mod by_mode {
+    use super::{det, math};
+    use crate::MathMode;
+
+    pub use super::pow_with as pow;
+
+    macro_rules! by_mode {
+        ($($name:ident($($argument:ident),+))*) => {$(
+            #[doc = concat!("`math.", stringify!($name), "` under a mode.")]
+            #[must_use]
+            #[inline]
+            pub fn $name(mode: MathMode, $($argument: f64),+) -> f64 {
+                match mode {
+                    MathMode::Native => math::$name($($argument),+),
+                    MathMode::Deterministic => det::$name($($argument),+),
+                }
+            }
+        )*};
+    }
+
+    by_mode! {
+        acos(x) asin(x) atan(x) atan2(y, x) cos(x) cosh(x) exp(x) ln(x) log10(x) sin(x) sinh(x) tan(x) tanh(x)
     }
 }
 

@@ -15,7 +15,7 @@ mod program;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use engine::{Args, Error, GcStress, HostFunction, Keys, Limit, Limits, Lua, LuaError, TableId, Value, Vm};
+use engine::{Args, Error, GcStress, HostFunction, Keys, Limit, Limits, Lua, LuaError, MathMode, TableId, Value, Vm};
 
 /// The name and the text of a script.
 type Script = (&'static str, &'static str);
@@ -39,6 +39,7 @@ scripts!(
     MODULES "modules",
     OBJECTS "objects",
     OUTPUT "output",
+    POWERS "powers",
     RANDOM "random",
     SETTINGS "settings",
     TABLES "tables",
@@ -770,6 +771,21 @@ fn new_limits_hold_from_the_next_call() {
         assert_eq!(given, [Value::Boolean(true), Value::Number(150.0)]);
         let refused = world.lua.set_limits(limits().with_memory(1)).expect_err("no memory");
         assert!(matches!(refused, Error::InvalidLimits(_)), "{refused:?}");
+    });
+}
+
+#[test]
+fn the_limits_choose_the_math_mode() {
+    use engine::number::by_mode;
+    with(|world| {
+        for mode in [MathMode::Native, MathMode::Deterministic] {
+            world.lua.set_limits(limits().with_math_mode(mode)).expect("limits");
+            for x in [0.5, 1.1, 7.3, 1e-9] {
+                let given = world.exec(POWERS, &[Value::Number(x)]).expect("the chunk runs");
+                let expected = [by_mode::pow(mode, x, 1.5), by_mode::exp(mode, x), by_mode::atan2(mode, x, 3.0), x * x];
+                assert_eq!(given, expected.map(Value::Number), "{mode:?}");
+            }
+        }
     });
 }
 

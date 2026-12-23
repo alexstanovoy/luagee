@@ -18,6 +18,8 @@ cargo run --release -p luagee_aot -- --emit hello.lua     # the Rust module itse
 
 `--path DIR` adds a folder to look for modules in, `--fuel` counts fuel, `-O LEVEL`, `--cpu` and `--target` are rustc's; `--help` lists the rest. The tool replaces no file but an executable, and writes a project only into a folder of its own. An executable built with `--fuel` stops with `out of fuel` after `LUAGEE_AOT_FUEL` units.
 
+`^`, `math.sin`, `math.log` and their kin give the same bits everywhere, as the interpreter's do. `--math-mode native` builds a program that takes them from the system instead, `LUAGEE_AOT_MATH=native` or `deterministic` chooses for one run, and a host's `Limits::math_mode` for its interpreter.
+
 In a Rust host, [`compile::compile_hosted`](src/compile/mod.rs) makes a module of the chunks the host loads, and [`host`](src/host.rs) runs it. Its types and methods have the names and the meaning of the interpreter's, so a host changes what it imports:
 
 ```rust,ignore

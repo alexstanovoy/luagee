@@ -1,39 +1,40 @@
-//! The `math` and `bit` libraries, over the interpreter's deterministic kernels.
+//! The `math` and `bit` libraries, over the interpreter's kernels.
 
 use super::super::call::{Args, Entry};
 use super::super::error::R;
-use super::super::num::number::{det, math};
+use super::super::num::by_mode;
+use super::super::num::number::math;
 use super::super::value::{NIL, Value};
-use super::super::{Vm, num};
+use super::super::{MathMode, Vm, num};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
-    ("acos", |vm, _, a| unary(vm, a, det::acos)),
-    ("asin", |vm, _, a| unary(vm, a, det::asin)),
-    ("atan", |vm, _, a| unary(vm, a, det::atan)),
-    ("atan2", |vm, _, a| binary(vm, a, det::atan2)),
-    ("cosh", |vm, _, a| unary(vm, a, det::cosh)),
-    ("exp", |vm, _, a| unary(vm, a, det::exp)),
+    ("acos", |vm, _, a| unary_by_mode(vm, a, by_mode::acos)),
+    ("asin", |vm, _, a| unary_by_mode(vm, a, by_mode::asin)),
+    ("atan", |vm, _, a| unary_by_mode(vm, a, by_mode::atan)),
+    ("atan2", |vm, _, a| binary_by_mode(vm, a, by_mode::atan2)),
+    ("cosh", |vm, _, a| unary_by_mode(vm, a, by_mode::cosh)),
+    ("exp", |vm, _, a| unary_by_mode(vm, a, by_mode::exp)),
     ("fmod", |vm, _, a| binary(vm, a, math::fmod)),
     ("frexp", frexp),
     ("ldexp", ldexp),
     ("log", log),
-    ("log10", |vm, _, a| unary(vm, a, det::log10)),
+    ("log10", |vm, _, a| unary_by_mode(vm, a, by_mode::log10)),
     ("modf", modf),
-    ("pow", |vm, _, a| binary(vm, a, num::power)),
+    ("pow", |vm, _, a| binary_by_mode(vm, a, by_mode::pow)),
     ("random", random),
     ("randomseed", randomseed),
-    ("sinh", |vm, _, a| unary(vm, a, det::sinh)),
-    ("tan", |vm, _, a| unary(vm, a, det::tan)),
-    ("tanh", |vm, _, a| unary(vm, a, det::tanh)),
+    ("sinh", |vm, _, a| unary_by_mode(vm, a, by_mode::sinh)),
+    ("tan", |vm, _, a| unary_by_mode(vm, a, by_mode::tan)),
+    ("tanh", |vm, _, a| unary_by_mode(vm, a, by_mode::tanh)),
     ("abs", |vm, _, a| unary(vm, a, math::abs)),
     ("ceil", |vm, _, a| unary(vm, a, math::ceil)),
-    ("cos", |vm, _, a| unary(vm, a, det::cos)),
+    ("cos", |vm, _, a| unary_by_mode(vm, a, by_mode::cos)),
     ("deg", |vm, _, a| unary(vm, a, math::deg)),
     ("floor", |vm, _, a| unary(vm, a, math::floor)),
     ("max", |vm, _, a| fold(vm, a, num::max)),
     ("min", |vm, _, a| fold(vm, a, num::min)),
     ("rad", |vm, _, a| unary(vm, a, math::rad)),
-    ("sin", |vm, _, a| unary(vm, a, det::sin)),
+    ("sin", |vm, _, a| unary_by_mode(vm, a, by_mode::sin)),
     ("sqrt", |vm, _, a| unary(vm, a, math::sqrt)),
 ];
 
@@ -66,6 +67,16 @@ fn binary(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
     vm.ret(a, &[Value::num(f(x, y))])
 }
 
+fn unary_by_mode(vm: &mut Vm, a: Args, f: fn(MathMode, f64) -> f64) -> R<usize> {
+    let x = vm.check_num(a, 0)?;
+    vm.ret(a, &[Value::num(f(vm.x.math, x))])
+}
+
+fn binary_by_mode(vm: &mut Vm, a: Args, f: fn(MathMode, f64, f64) -> f64) -> R<usize> {
+    let (x, y) = (vm.check_num(a, 0)?, vm.check_num(a, 1)?);
+    vm.ret(a, &[Value::num(f(vm.x.math, x, y))])
+}
+
 fn fold(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
     let mut best = vm.check_num(a, 0)?;
     for i in 1..a.n {
@@ -75,10 +86,10 @@ fn fold(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
 }
 
 fn log(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let x = det::ln(vm.check_num(a, 0)?);
+    let x = by_mode::ln(vm.x.math, vm.check_num(a, 0)?);
     let value = match vm.arg(a, 1) {
         NIL => x,
-        _ => num::div(x, det::ln(vm.check_num(a, 1)?)),
+        _ => num::div(x, by_mode::ln(vm.x.math, vm.check_num(a, 1)?)),
     };
     vm.ret(a, &[Value::num(value)])
 }

@@ -1,0 +1,3 @@
+-- What the math mode chooses the functions for.
+local x = ...
+return x ^ 1.5, math.exp(x), math.atan2(x, 3), x ^ 2

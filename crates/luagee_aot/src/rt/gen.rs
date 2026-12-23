@@ -3,7 +3,7 @@
 use super::call::Args;
 use super::error::{R, Site, Thrown};
 use super::value::{NIL, Value};
-use super::{MARGIN, Tm, Vm, fuel, lib};
+use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
 
 /// Where a `pairs` loop is: a position, good as long as the array part keeps its length.
 #[derive(Clone, Copy, Debug)]
@@ -267,6 +267,16 @@ pub fn uncalled(vm: &mut Vm, _: Value, _: Args) -> R<usize> {
     Err(vm.error("a call the compiler did not foresee"))
 }
 
+/// The math mode of a name, as a command line or a variable gives it.
+#[must_use]
+pub fn math_mode(name: &str) -> Option<MathMode> {
+    match name {
+        "deterministic" => Some(MathMode::Deterministic),
+        "native" => Some(MathMode::Native),
+        _ => None,
+    }
+}
+
 /// How a program runs as a process. No result depends on the seed, or on when the collector runs: tests change both to
 /// show it.
 struct Settings {
@@ -276,11 +286,16 @@ struct Settings {
     /// How much fuel there is, for a program that counts it, and whether to tell what it spent.
     fuel: i64,
     tells: bool,
+    limits: Limits,
 }
 
 impl Settings {
-    fn from_environment() -> Settings {
+    fn from_environment(program: &super::Program) -> Settings {
         let number = |name| std::env::var(name).ok();
+        let mut limits = program.limits;
+        limits.math_mode = number("LUAGEE_AOT_MATH")
+            .and_then(|name| math_mode(&name))
+            .unwrap_or(limits.math_mode);
         Settings {
             seed: number("LUAGEE_AOT_SEED")
                 .and_then(|s| s.parse().ok())
@@ -290,6 +305,7 @@ impl Settings {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(fuel::ENDLESS),
             tells: std::env::var_os("LUAGEE_BENCH_STATS").is_some(),
+            limits,
         }
     }
 }
@@ -299,7 +315,7 @@ pub fn run(
     program: &'static super::Program,
     args: impl Iterator<Item = String>,
 ) -> std::process::ExitCode {
-    let settings = Settings::from_environment();
+    let settings = Settings::from_environment(program);
     let args: Vec<Vec<u8>> = args.map(String::into_bytes).collect();
     let body = move || {
         let failed = run_main(program, &args, &settings);
@@ -322,6 +338,7 @@ pub fn run(
 fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Settings) -> bool {
     let mut vm = Vm::new(program, settings.seed);
     vm.x.is_process = true;
+    vm.set_limits(&settings.limits);
     vm.set_stress(settings.stress);
     vm.fuel.fill(settings.fuel);
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();

@@ -19,6 +19,9 @@ usage: luagee-aot [options] FILE.lua...
   --path DIR     look for modules in DIR too, after the file's own folder (repeatable)
   --project DIR  keep the generated Cargo project in DIR, and build one executable for every FILE
   --fuel         count fuel at every call and loop round
+  --math-mode NAME
+                 how `^`, sines, logarithms and their kin are evaluated, when LUAGEE_AOT_MATH says nothing else:
+                 deterministic, the same everywhere (default), or native, by the system's own functions
   --unreached FILE:LINE
                  the program never gets to this call: what it would load need not be known, and to get there is an error
                  (repeatable)
@@ -67,6 +70,9 @@ fn parse() -> Option<Args> {
             Some("--path") => args.paths.push(given.next()?.into()),
             Some("--project") => args.project = Some(given.next()?.into()),
             Some("--fuel") => args.options.fuel = true,
+            Some("--math-mode") => {
+                args.options.limits.math_mode = luagee_aot::rt::math_mode(given.next()?.to_str()?)?;
+            }
             Some("--trace") => args.options.trace = true,
             Some("--unreached") => {
                 let place = given.next()?.into_string().ok()?;
