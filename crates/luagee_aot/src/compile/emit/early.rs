@@ -103,12 +103,10 @@ impl Emit<'_, '_> {
             match statement {
                 Stat::Assign { targets, .. } => {
                     for target in targets {
+                        changes.unknown |= self.is_watched(target);
                         match &target.kind {
                             Kind::Var(var) => changes.vars.push(*var),
-                            Kind::Index(o, k) => {
-                                changes.stores.push((o, k));
-                                changes.unknown |= self.may_handle(self.ty(o), b"__newindex");
-                            }
+                            Kind::Index(o, k) => changes.stores.push((o, k)),
                             _ => changes.unknown |= self.has_own_globals(self.cur),
                         }
                     }
