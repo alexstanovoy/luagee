@@ -12,6 +12,7 @@ mod builtins;
 pub use builtins::source_texts;
 pub mod host;
 mod order;
+mod rounds;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
@@ -373,6 +374,8 @@ pub struct Flow<'a> {
     inside: Vec<usize>,
     /// What each loop's body makes of each variable from outside.
     carried: HashMap<(usize, VarId), LocId>,
+    /// Steps of counters by their expressions, and by loops how often those go around.
+    notes: HashMap<usize, LocId>,
     /// The protected calls whose outcomes are in variables that keep them.
     outcomes: Vec<Outcome>,
     /// What the last protected call gives when nothing fails, and the error when something does.
@@ -445,6 +448,7 @@ impl<'a> Flow<'a> {
             loops: 0,
             inside: Vec::new(),
             carried: HashMap::default(),
+            notes: HashMap::default(),
             outcomes: Vec::new(),
             outcome: None,
             listings: Vec::new(),
@@ -1148,7 +1152,7 @@ impl<'a> Flow<'a> {
         }
         if key.has(NUM) {
             self.write(self.classes[c].elem, value, site);
-            if !key.num.is_int() {
+            if !key.num.is_exact() {
                 self.join(self.classes[c].keys, &Ty::num(key.num));
             }
         }
@@ -1588,8 +1592,9 @@ impl<'a> Flow<'a> {
         self.facts = met;
     }
 
-    /// Starts a loop: at its head, a variable is what it was before or what the body last made it.
-    fn enter_loop(&mut self, id: usize, body: &Block) {
+    /// Starts a loop: at its head, a variable is what it was before or what the body last made it. `rounds`: how often
+    /// it goes around, if it counts them.
+    fn enter_loop(&mut self, id: usize, body: &Block, rounds: Option<Num>) {
         let mut assigned = HashSet::default();
         assigned_in(body, &mut assigned);
         for (var, mut ty) in std::mem::take(&mut self.facts) {
@@ -1602,7 +1607,14 @@ impl<'a> Flow<'a> {
                         loc
                     }
                 };
+                let before = ty.num;
+                let counted = ty.has(NUM);
                 ty.join(&self.read(loc));
+                if let (true, Some(rounds)) = (counted, rounds)
+                    && let Some(all) = self.counted_to(var, before, rounds, body)
+                {
+                    ty.num = ty.num.within(all);
+                }
             }
             self.facts.push((var, ty));
         }
@@ -1755,7 +1767,7 @@ impl<'a> Flow<'a> {
                 body,
                 id,
             } => {
-                self.enter_loop(*id, body);
+                self.enter_loop(*id, body, None);
                 let before = self.facts.clone();
                 let tested = self.expr(condition);
                 if tested.has(!(NIL | ty::FALSE)) {
@@ -1776,7 +1788,7 @@ impl<'a> Flow<'a> {
                 condition,
                 id,
             } => {
-                self.enter_loop(*id, body);
+                self.enter_loop(*id, body, None);
                 let before = self.facts.clone();
                 if self.block(body) {
                     self.expr(condition);
@@ -1795,7 +1807,9 @@ impl<'a> Flow<'a> {
                 let bounds: Vec<Num> = range.iter().map(|e| self.number_of(e)).collect();
                 let step = bounds.get(2).copied().unwrap_or(Num::of(1.0));
                 let ty = Ty::num(Num::counted(bounds[0], bounds[1], step));
-                self.loop_body(&[*var], &[ty], range[0].id, body, *id);
+                let rounds = Num::rounds(bounds[0], bounds[1], step);
+                self.note(*id, rounds);
+                self.loop_body(&[*var], &[ty], body, (range[0].id, *id), Some(rounds));
             }
             Stat::GenericFor {
                 vars,
@@ -1819,8 +1833,15 @@ impl<'a> Flow<'a> {
         true
     }
 
-    fn loop_body(&mut self, vars: &[VarId], types: &[Ty], site: usize, body: &Block, id: usize) {
-        self.enter_loop(id, body);
+    fn loop_body(
+        &mut self,
+        vars: &[VarId],
+        types: &[Ty],
+        body: &Block,
+        (site, id): (usize, usize),
+        rounds: Option<Num>,
+    ) {
+        self.enter_loop(id, body, rounds);
         let before = self.facts.clone();
         for (var, ty) in vars.iter().zip(types) {
             self.set_variable(*var, ty.clone(), site);
@@ -1878,6 +1899,9 @@ impl<'a> Flow<'a> {
             }
         }
         let given = self.list_of(values);
+        if let ([target], [value]) = (targets, values) {
+            self.note_step(target, value);
+        }
         // Only the store shows that a target can be indexed.
         for target in targets {
             if let Kind::Index(o, _) = &target.kind {
@@ -2048,7 +2072,7 @@ impl<'a> Flow<'a> {
                 tables: given.get(1).keep(TABLE),
             });
         }
-        self.loop_body(vars, &types, site, body, id);
+        self.loop_body(vars, &types, body, (site, id), None);
         self.listings.truncate(around);
     }
 

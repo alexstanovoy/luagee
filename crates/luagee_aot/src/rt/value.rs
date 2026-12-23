@@ -139,10 +139,16 @@ impl Value {
         f64::from_bits(self.0)
     }
 
-    /// The integer of a value known to hold one.
+    /// The integer of a value known to hold one of at most 2^51 in magnitude.
     #[inline(always)]
     pub fn i(self) -> i64 {
         super::num::int(self.f())
+    }
+
+    /// The integer of a value known to hold any that an `i64` can be.
+    #[inline(always)]
+    pub fn far(self) -> i64 {
+        self.f() as i64
     }
 
     /// The integer a number is.

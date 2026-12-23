@@ -297,7 +297,7 @@ impl Emit<'_, '_> {
             } else {
                 var.repr
             };
-            let code = self.decode(&raw, repr);
+            let code = self.decode(&raw, repr, &var.ty);
             self.line(&format!("let x{up}: {} = {code};", rust(repr)));
         }
         let holds = |var: &&VarId| plan.vars[**var].repr == Repr::Value;
@@ -424,7 +424,7 @@ impl Emit<'_, '_> {
             Repr::Int => Repr::Value,
             repr => repr,
         };
-        let code = self.decode(code, repr);
+        let code = self.decode(code, repr, &ty);
         self.bind(&code, repr, ty)
     }
 
@@ -503,9 +503,10 @@ impl Emit<'_, '_> {
 
     // --- forms of values ------------------------------------------------------------------------------------
 
-    fn decode(&self, code: &str, repr: Repr) -> String {
+    fn decode(&self, code: &str, repr: Repr, ty: &Ty) -> String {
         match repr {
-            Repr::Int => format!("{code}.i()"),
+            Repr::Int if ty.num.is_exact() => format!("{code}.i()"),
+            Repr::Int => format!("{code}.far()"),
             Repr::Float => format!("{code}.f()"),
             Repr::Bool => format!("({code} == TRUE)"),
             Repr::Value => code.to_owned(),
@@ -532,8 +533,9 @@ impl Emit<'_, '_> {
         match (val.repr, repr) {
             (a, b) if a == b => val.code.clone(),
             (Repr::Int, Repr::Float) => format!("({} as f64)", val.code),
-            (Repr::Float, Repr::Int) => format!("num::int({})", val.code),
-            (Repr::Value, _) => self.decode(&val.code, repr),
+            (Repr::Float, Repr::Int) if val.ty.num.is_exact() => format!("num::int({})", val.code),
+            (Repr::Float, Repr::Int) => format!("({} as i64)", val.code),
+            (Repr::Value, _) => self.decode(&val.code, repr, &val.ty),
             (_, Repr::Value) => self.encode(&val.code, val.repr),
             // Code no execution reaches.
             (_, Repr::Bool) => "false".to_owned(),
@@ -1191,7 +1193,7 @@ impl Emit<'_, '_> {
         let (start, limit) = (&bounds[0], &bounds[1]);
         // Counted as doubles where one may pass the integers they are exact for.
         let counted = Num::counted(start.ty.num, limit.ty.num, step.ty.num);
-        let int = start.is_int() && step.is_int() && counted.is_int();
+        let int = Num::counts(start.ty.num, step.ty.num) && counted.is_exact();
         let repr = if int { Repr::Int } else { Repr::Float };
         let ty = step.ty.clone();
         let (from, by) = (self.to(start, repr), self.to(&step, repr));
@@ -1203,7 +1205,8 @@ impl Emit<'_, '_> {
         };
         // A step of zero counts up, one of negative zero or NaN down.
         let (up, down) = (ty.num.counts_up(), ty.num.hi < 0.0);
-        let to = match int && !limit.is_int() {
+        let endless = int && !(limit.is_int() && limit.ty.num.is_exact());
+        let to = match endless {
             true => {
                 let up = match up || down {
                     true => up.to_string(),
@@ -1242,6 +1245,14 @@ impl Emit<'_, '_> {
             p.scope.truncate(depth);
         });
         self.early.truncate(early);
+        if endless {
+            // A limit farther away than integers are counted to was not reached.
+            let site = self.site(line, &[]);
+            (self.text.vm, self.text.throws) = (true, true);
+            self.line(&format!(
+                "if {counter}.abs() > num::COUNTED {{ return Err(vm.endless({site})); }}"
+            ));
+        }
     }
 
     /// Whether any call inside a loop can collect: what the loop holds needs the shadow stack.
@@ -1645,7 +1656,7 @@ impl Emit<'_, '_> {
             writeln!(
                 body,
                 "let p{i} = {};",
-                self.decode(raw, self.plan.vars[param].repr)
+                self.decode(raw, self.plan.vars[param].repr, &self.plan.vars[param].ty)
             )
             .ok();
         }
@@ -1678,7 +1689,8 @@ impl Emit<'_, '_> {
         let func = &self.flow.hir.funcs[f];
         let mut body = String::new();
         for (i, &param) in func.params.iter().enumerate() {
-            let code = self.decode(&format!("vm.arg(a, {i})"), self.plan.vars[param].repr);
+            let var = &self.plan.vars[param];
+            let code = self.decode(&format!("vm.arg(a, {i})"), var.repr, &var.ty);
             writeln!(body, "let p{i} = {code};").ok();
         }
         let n = func.params.len();

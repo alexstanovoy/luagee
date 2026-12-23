@@ -1295,11 +1295,8 @@ impl Flow<'_> {
             }
             "random" => match args.exact() {
                 Some(0) => Num {
-                    lo: 0.0,
-                    hi: 1.0,
                     frac: true,
-                    neg_zero: false,
-                    nan: false,
+                    ..Num::int(0.0, 1.0)
                 },
                 Some(1) => span(Num::of(1.0), a),
                 Some(2) => span(a, number(1)),
@@ -1512,9 +1509,10 @@ fn span(low: Num, high: Num) -> Num {
     Num {
         lo: low.lo,
         hi: high.hi.max(low.lo),
-        frac: low.is_int() && !high.is_int(),
+        frac: low.is_exact() && !high.is_exact(),
         neg_zero: false,
-        nan: !low.is_int() || !high.is_int(),
+        nan: !low.is_exact() || !high.is_exact(),
+        far: false,
     }
 }
 

@@ -247,6 +247,13 @@ impl Vm {
         self.str(&[&opening[..], b"module '", &name, b"' not found"].concat())
     }
 
+    /// The error of a `for` over integers that went on for days, up to the last one it counts to.
+    #[cold]
+    #[inline(never)]
+    pub fn endless(&mut self, site: &Site) -> Thrown {
+        self.fail(site, "'for' loop of too many rounds")
+    }
+
     /// The error of a call that the program was compiled without.
     #[cold]
     pub fn reached(&mut self) -> Thrown {

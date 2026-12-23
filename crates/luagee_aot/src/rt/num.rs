@@ -23,6 +23,24 @@ pub const fn int(n: f64) -> i64 {
     (n + UNITS).to_bits().wrapping_sub(UNITS.to_bits()) as i64
 }
 
+/// The sum of two integers that are doubles, as doubles give it: past 2^53 it is the closest one. Both are far from the
+/// ends of `i64`.
+#[inline(always)]
+pub fn count(a: i64, b: i64) -> i64 {
+    let sum = a.wrapping_add(b);
+    if sum.unsigned_abs() > 1 << 53 {
+        rounded(a, b)
+    } else {
+        sum
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rounded(a: i64, b: i64) -> i64 {
+    (a as f64 + b as f64) as i64
+}
+
 /// The integer a double is, if it is one of at most 2^51 in magnitude.
 #[inline(always)]
 pub fn exact(n: f64) -> Option<i64> {
@@ -118,11 +136,14 @@ pub fn bits(n: f64) -> i32 {
     }
 }
 
-/// The last integer an integer `for` can reach before a limit that is any number. It is so far from the ends of `i64`
-/// that the distance to any counter is one too.
+/// 2^49: where a `for` over integers ends whose limit is farther away. Its counter is one of the integers that
+/// [`int`] finds in doubles.
+pub const COUNTED: i64 = 1 << 49;
+
+/// The last integer an integer `for` can reach before a limit that is any number: at most [`COUNTED`].
 #[inline(always)]
 pub fn bound(limit: f64, up: bool) -> i64 {
-    const FAR: f64 = (1_i64 << 62) as f64;
+    const FAR: f64 = COUNTED as f64;
     let limit = match (limit.is_nan(), up) {
         // No round begins.
         (true, true) => -FAR,

@@ -30,13 +30,20 @@ pub const HEAP: u16 = STR | TABLE | FUNC | USER | THREAD;
 ///
 /// [`num::int`]: crate::rt::num::int
 pub const EXACT: f64 = 2_251_799_813_685_248.0;
+/// 2^53: where a double that counts by ones stands still, as it is the closest one to every sum. One that counts by at
+/// most 2^n does 2^n times as far. A counter that starts below never gets past that, and is an `i64`, too: one that
+/// [`num::count`] rounds as a double is.
+///
+/// [`num::count`]: crate::rt::num::count
+pub const STILL: f64 = 9_007_199_254_740_992.0;
+/// The steps this is done for, a power of two.
+const STEP: f64 = 16.0;
 /// More values than any list on the stack has: lists grow by recursion alone, which ends long before.
 pub const LISTED: f64 = 2_147_483_647.0;
-/// Where the range of a counter ends: no arithmetic on other integers gives this bound. A counter begins below
-/// [`START`], and a step adds at most [`STEP`]; none gets here, as that many steps last for hours.
-const COUNTED: f64 = 2_251_799_813_685_247.5;
-const START: f64 = 1_125_899_906_842_624.0;
-const STEP: f64 = 16.0;
+/// 2^49: as far as a `for` counts integers whose limit may be any number. The loop ends with an error there, after days:
+/// it starts below [`START`], and a step is at most [`STEP`]. Some arithmetic on such a counter is exact, too.
+const COUNTED: f64 = crate::rt::num::COUNTED as f64;
+const START: f64 = COUNTED / 2.0;
 /// Where a growing range rests before it is given up as unbounded: a remainder or a mask on the way back to the start
 /// often bounds it from there.
 const RESTS: [f64; 6] = [
@@ -67,6 +74,8 @@ pub struct Num {
     pub frac: bool,
     pub neg_zero: bool,
     pub nan: bool,
+    /// It was counted, so that one past [`EXACT`] is an integer all the same.
+    pub far: bool,
 }
 
 impl Num {
@@ -76,6 +85,7 @@ impl Num {
         frac: true,
         neg_zero: true,
         nan: true,
+        far: false,
     };
 
     pub const fn int(lo: f64, hi: f64) -> Num {
@@ -85,6 +95,7 @@ impl Num {
             frac: false,
             neg_zero: false,
             nan: false,
+            far: false,
         }
     }
 
@@ -98,12 +109,22 @@ impl Num {
             frac: n.trunc() != n,
             neg_zero: n == 0.0 && n.is_sign_negative(),
             nan: false,
+            far: false,
         }
     }
 
     /// Whether an `i64` holds every such number.
     pub fn is_int(self) -> bool {
-        !self.frac && !self.neg_zero && !self.nan && self.lo >= -EXACT && self.hi <= EXACT
+        self.is_within(if self.far { STILL * STEP } else { EXACT })
+    }
+
+    /// Whether every such number is an integer that is exact in all that is done with integers.
+    pub fn is_exact(self) -> bool {
+        self.is_within(EXACT)
+    }
+
+    fn is_within(self, bound: f64) -> bool {
+        !self.frac && !self.neg_zero && !self.nan && self.lo >= -bound && self.hi <= bound
     }
 
     pub fn constant(self) -> Option<f64> {
@@ -125,11 +146,12 @@ impl Num {
             frac: self.frac || o.frac,
             neg_zero: self.neg_zero || o.neg_zero,
             nan: self.nan || o.nan,
+            far: self.far || o.far,
         }
     }
 
     /// The hull of some bounds; a NaN among them is an unknown bound.
-    fn hull(bounds: [f64; 4], frac: bool) -> Num {
+    fn hull<const N: usize>(bounds: [f64; N], frac: bool) -> Num {
         let unknown = bounds.iter().any(|b| b.is_nan());
         Num {
             lo: if unknown {
@@ -145,6 +167,7 @@ impl Num {
             frac,
             neg_zero: false,
             nan: false,
+            far: false,
         }
     }
 
@@ -152,11 +175,11 @@ impl Num {
         self.lo.abs().max(self.hi.abs())
     }
 
-    /// `a % b` as Lua computes it, `a - floor(a / b) * b`: the remainder of integers, and for other numbers something
-    /// near it, by what rounding loses.
+    /// `a % b` as Lua computes it, `a - floor(a / b) * b`: the remainder of integers up to 2^53, whose quotient no
+    /// rounding takes to the next integer, and for other numbers something near it, by what rounding loses.
     pub fn modulo(self, o: Num) -> Num {
         let mut n = self.remainder(o);
-        if self.frac || o.frac || self.most() > EXACT || o.most() > EXACT {
+        if self.frac || o.frac || self.most() > STILL || o.most() > STILL {
             let least = match o.has_zero() {
                 true => 0.0,
                 false => o.lo.abs().min(o.hi.abs()),
@@ -258,6 +281,7 @@ impl Num {
             frac: true,
             neg_zero: self.neg_zero,
             nan: self.nan || self.lo < 0.0,
+            far: false,
         }
     }
 
@@ -277,20 +301,33 @@ impl Num {
         !self.nan && (self.lo > 0.0 || self.lo == 0.0 && !self.neg_zero)
     }
 
+    /// Whether a numeric `for` can count such integers exactly up to a limit that is exact. Where it starts farther away
+    /// than that, no round begins.
+    pub fn counts(start: Num, step: Num) -> bool {
+        let up = step.hi < 0.0 || start.lo >= -EXACT;
+        let down = step.counts_up() || start.hi <= EXACT;
+        start.is_int() && step.is_exact() && up && down
+    }
+
     /// The values a numeric `for` gives its variable.
     pub fn counted(start: Num, limit: Num, step: Num) -> Num {
         if start.lo > start.hi || limit.lo > limit.hi {
             // Not reached yet.
             return Num::int(f64::INFINITY, f64::NEG_INFINITY);
         }
-        let begins = start.is_int() && start.most() <= START;
-        let counts = begins && step.is_int() && step.most() <= STEP;
-        let bound = if counts { COUNTED } else { f64::INFINITY };
+        let begins = Num::counts(start, step) && start.most() <= START;
+        // Without a limit that is an exact integer, too, the loop ends itself.
+        let bound = match begins && step.most() <= STEP && !limit.is_exact() {
+            true => COUNTED,
+            false => f64::INFINITY,
+        };
         // The last one counted up to, and down to.
         let (above, below) = (limit.hi.min(bound), limit.lo.max(-bound));
         Num {
             lo: if step.counts_up() {
                 start.lo
+            } else if step.hi < 0.0 {
+                below.min(start.hi)
             } else {
                 below.min(start.lo)
             },
@@ -304,6 +341,38 @@ impl Num {
             frac: start.frac || step.frac,
             neg_zero: start.neg_zero,
             nan: false,
+            far: false,
+        }
+    }
+}
+
+impl Num {
+    /// How often a numeric `for` goes around, at most: without end where it does not count exact integers.
+    pub fn rounds(start: Num, limit: Num, step: Num) -> Num {
+        let counted = Num::counted(start, limit, step);
+        let least = if step.hi < 0.0 { -step.hi } else { step.lo };
+        let most = if counted.lo > counted.hi {
+            0.0
+        } else if Num::counts(start, step) && counted.is_exact() && least >= 1.0 {
+            ((counted.hi - counted.lo) / least).floor() + 1.0
+        } else {
+            f64::INFINITY
+        };
+        Num::int(0.0, most)
+    }
+
+    /// The sum of such integers, from none of them to as many as there are rounds.
+    pub fn up_to(self, rounds: Num) -> Num {
+        let sum = |bound: f64| if bound == 0.0 { 0.0 } else { bound * rounds.hi };
+        Num::int(sum(self.lo.min(0.0)), sum(self.hi.max(0.0)))
+    }
+
+    /// What is in both of two ranges.
+    pub fn within(self, o: Num) -> Num {
+        Num {
+            lo: self.lo.max(o.lo),
+            hi: self.hi.min(o.hi),
+            ..self
         }
     }
 }
@@ -312,22 +381,8 @@ impl Add for Num {
     type Output = Num;
 
     fn add(self, o: Num) -> Num {
-        let counts =
-            |a: f64, b: f64| !self.frac && !o.frac && a.abs() == COUNTED && b.abs() <= STEP;
-        let sticky = |a: f64, b: f64| match (counts(a, b), counts(b, a)) {
-            (true, _) => a,
-            (_, true) => b,
-            _ => a + b,
-        };
-        let mut n = Num::hull(
-            [
-                sticky(self.lo, o.lo),
-                sticky(self.hi, o.hi),
-                sticky(self.lo, o.lo),
-                sticky(self.hi, o.hi),
-            ],
-            self.frac || o.frac,
-        );
+        let mut n = Num::hull([self.lo + o.lo, self.hi + o.hi], self.frac || o.frac);
+        n.far = self.far || o.far;
         n.neg_zero = self.neg_zero && o.neg_zero;
         n.nan = self.nan
             || o.nan
@@ -682,13 +737,18 @@ impl Ty {
         }
     }
 
-    /// Widens the numbers of a place that keeps growing: a counter stays an integer, anything else rests at a few
-    /// bounds and then becomes unbounded.
+    /// Widens the numbers of a place that keeps growing: a counter goes as far as such steps lead, anything else rests at
+    /// a few bounds and then becomes unbounded.
     pub fn widen(&mut self, old: Num) {
-        let small = old.lo - self.num.lo <= STEP && self.num.hi - old.hi <= STEP;
-        let counts = small && self.num.is_int();
-        let bound = |reached: f64| match counts && reached <= START || reached == COUNTED {
-            true => COUNTED,
+        let step = (old.lo - self.num.lo).max(self.num.hi - old.hi);
+        let counts = step <= STEP && self.num.is_int();
+        self.num.far |= counts;
+        let mut still = STILL;
+        while still < STILL * step.min(STEP) {
+            still *= 2.0;
+        }
+        let bound = |reached: f64| match counts {
+            true => still,
             false => RESTS
                 .into_iter()
                 .find(|rest| *rest >= reached)
@@ -709,11 +769,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_counter_stays_an_integer_and_a_sum_of_large_terms_does_not() {
-        let mut counter = Ty::int(0.0, 5.0);
-        counter.widen(Num::int(0.0, 4.0));
-        assert_eq!(counter.num, Num::int(0.0, COUNTED));
-        assert!((counter.num + Num::of(1.0)).is_int());
+    fn a_loop_without_a_limit_counts_exact_integers_unless_it_starts_too_far_away() {
+        let rounds = Num::counted(Num::of(1.0), Num::ANY, Num::of(1.0));
+        assert_eq!(rounds, Num::int(1.0, COUNTED));
+        assert!((rounds + Num::of(1.0)).is_exact());
+        assert!(!Num::counted(Num::of(COUNTED), Num::ANY, Num::of(1.0)).is_int());
+    }
+
+    #[test]
+    fn a_counter_stays_an_integer_where_doubles_stand_still_and_a_sum_of_large_terms_does_not() {
+        for (step, still) in [(1.0, 1.0), (2.0, 2.0), (3.0, 4.0), (STEP, STEP)] {
+            let mut counter = Ty::int(0.0, 5.0 + step);
+            counter.widen(Num::int(0.0, 5.0));
+            assert_eq!((counter.num.lo, counter.num.hi), (0.0, STILL * still));
+            assert!(counter.num.is_int());
+            assert!(!counter.num.is_exact());
+            assert_eq!((counter.num + Num::of(step)).hi, counter.num.hi);
+            assert!((counter.num + Num::of(step)).is_int());
+            assert!(!(counter.num * Num::of(2.0)).is_int());
+        }
         let mut sum = Ty::int(0.0, 4e9);
         for _ in 0..RESTS.len() {
             let old = sum.num;

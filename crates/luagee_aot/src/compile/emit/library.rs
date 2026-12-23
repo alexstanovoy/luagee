@@ -529,7 +529,7 @@ impl Emit<'_, '_> {
         };
         let mut bits = Vec::new();
         for (i, arg) in args.iter().enumerate().take(used) {
-            bits.push(match arg.is_int() {
+            bits.push(match arg.is_int() && arg.ty.num.is_exact() {
                 true => format!("({} as i32)", self.to(arg, Repr::Int)),
                 false => format!("num::bits({})", self.argument(Num, Some(arg), i, site)),
             });

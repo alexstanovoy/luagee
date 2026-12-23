@@ -273,7 +273,7 @@ impl Emit<'_, '_> {
             return val;
         }
         Val {
-            code: self.decode(&val.code, repr),
+            code: self.decode(&val.code, repr, &val.ty),
             repr,
             ty: val.ty,
         }
@@ -643,10 +643,14 @@ impl Emit<'_, '_> {
         let divisor = self.plan.constant(&y.ty).filter(|_| ints).map(|n| n.f());
         let square = divisor_is(self.plan.constant(&y.ty), 2.0);
         // Integers that come from memory are doubles there: one operation on them as such is exact, and spares making
-        // them integers, and often making the result a double again.
-        let in_memory = [x, y]
-            .iter()
-            .all(|v| v.repr != Repr::Int || self.plan.constant(&v.ty).is_some());
+        // them integers, and often making the result a double again. So does a counter from there: as a double it
+        // stands still by itself.
+        let counts = !ty.num.is_exact();
+        let in_memory = [x, y].iter().all(|v| {
+            v.repr != Repr::Int
+                || self.plan.constant(&v.ty).is_some()
+                || counts && v.ty.num.is_exact()
+        });
         let code = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul if ints && repr == Repr::Int && in_memory => {
                 return Val {
@@ -654,6 +658,11 @@ impl Emit<'_, '_> {
                     repr: Repr::Float,
                     ty,
                 };
+            }
+            BinOp::Add | BinOp::Sub if ints && repr == Repr::Int && counts => {
+                let sign = if op == BinOp::Sub { "-" } else { "" };
+                let (a, b) = (self.to(x, Repr::Int), self.to(y, Repr::Int));
+                format!("num::count({a}, {sign}{b})")
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul if ints && repr == Repr::Int => {
                 plain(op, &self.to(x, Repr::Int), &self.to(y, Repr::Int))
@@ -1076,10 +1085,11 @@ fn number(ty: Ty) -> Ty {
     if ty.only(NUM) { ty } else { Ty::num(Num::ANY) }
 }
 
-/// Whether `a % b` of such integers is what doubles give: their sum must be exact.
+/// Whether `a % b` of such integers is what doubles give.
 fn fits(a: &Ty, b: &Ty) -> bool {
-    let most = |ty: &Ty| ty.num.lo.abs().max(ty.num.hi.abs()) as u64;
-    most(a) + most(b) <= ty::EXACT as u64
+    [a, b]
+        .iter()
+        .all(|ty| ty.num.lo >= -ty::STILL && ty.num.hi <= ty::STILL)
 }
 
 fn divisor_is(value: Option<Value>, n: f64) -> bool {

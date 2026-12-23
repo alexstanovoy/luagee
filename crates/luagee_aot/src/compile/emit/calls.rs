@@ -781,7 +781,8 @@ impl Emit<'_, '_> {
                 let a = self.temp();
                 self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
                 for (i, repr) in reprs.iter().enumerate() {
-                    let code = self.decode(&format!("vm.arg({a}, {i})"), *repr);
+                    let ty = &self.plan.vars[func.params[i]].ty;
+                    let code = self.decode(&format!("vm.arg({a}, {i})"), *repr, ty);
                     codes.push(self.bind(&code, *repr, Ty::BOTTOM).code);
                 }
                 if func.vararg {
