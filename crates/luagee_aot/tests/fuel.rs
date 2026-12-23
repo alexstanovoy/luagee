@@ -10,7 +10,7 @@ use support::{Batch, PLAIN, Program, SEEDS};
 
 /// Work with no end, or with one too far away to wait for. Each is run by a `pcall`, which must not catch the end of
 /// the fuel, and nothing may be printed after it.
-const ENDLESS: [(&str, &str); 25] = [
+const ENDLESS: [(&str, &str); 27] = [
     ("a while loop", "local n = 1; while n > 0 do end"),
     ("a repeat loop", "repeat local x = 1 until false"),
     ("a goto loop", "::top:: goto top"),
@@ -65,6 +65,14 @@ const ENDLESS: [(&str, &str); 25] = [
     (
         "a substitution",
         "local s = ('a'):rep(400); s = s:gsub('(.-.-.-.-.-.-)x', '%1')",
+    ),
+    (
+        "substitutions by a function nobody expects",
+        "local s, f = ('a'):rep(400), { string.gsub }; while true do pcall(f[1], s, '^(.*)(.-).-%1%1b', '') end",
+    ),
+    (
+        "patterns whose fault shows late",
+        "local s = ('a'):rep(300) .. 'b'; while true do pcall(string.gsub, s, '^(.*)(.-).-%1%1b%f', '') end",
     ),
     (
         "a substitution with a pattern made at run time",

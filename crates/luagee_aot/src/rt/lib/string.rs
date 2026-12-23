@@ -137,6 +137,12 @@ impl Vm {
         }
     }
 
+    /// What a matcher failed with: what it spent until then is spent.
+    fn failed(&mut self, m: &Matcher<'_>, e: PatternError) -> Thrown {
+        self.matched(m);
+        self.pattern_error(e)
+    }
+
     /// The first match of a pattern from a byte offset: where, and its captures.
     fn find_from(
         &mut self,
@@ -219,7 +225,10 @@ impl Vm {
         let mut m = self.matcher(source, pattern);
         let first = match anchored {
             true => FirstItem::None,
-            false => m.prepare_unanchored().map_err(|e| self.pattern_error(e))?,
+            false => {
+                let prepared = m.prepare_unanchored();
+                prepared.map_err(|e| self.failed(&m, e))?
+            }
         };
         let mut out = Vec::new();
         let (mut s, mut copied, mut count) = (0, 0, 0);
@@ -228,7 +237,8 @@ impl Vm {
                 FirstItem::None => m.run(s, usize::from(anchored)),
                 FirstItem::ExactSingle(pred) | FirstItem::Prefix(pred) => {
                     m.clear_captures();
-                    match m.skip_to(s, pred).map_err(|e| self.pattern_error(e))? {
+                    let hit = m.skip_to(s, pred);
+                    match hit.map_err(|e| self.failed(&m, e))? {
                         None => break,
                         Some(hit) => {
                             s = hit;
@@ -240,7 +250,7 @@ impl Vm {
                     }
                 }
             };
-            match end.map_err(|e| self.pattern_error(e))? {
+            match end.map_err(|e| self.failed(&m, e))? {
                 Some(end) => {
                     if out.capacity() == 0 {
                         out.reserve(source.len() + 16);
@@ -248,6 +258,7 @@ impl Vm {
                     out.extend_from_slice(&source[copied..s]);
                     count += 1;
                     self.matched(&m);
+                    self.spend(1);
                     replace(self, &mut out, m.captures(), s, end)?;
                     self.check_text(out.len())?;
                     m.fuel = self.fuel.left() as u64;
