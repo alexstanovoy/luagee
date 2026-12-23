@@ -131,6 +131,10 @@ fn recorded(folder: &Path, programs: &mut Vec<Program>) {
 fn benchmarks(name: &str, fuel: bool) -> (Vec<Program>, Batch) {
     let mut programs = Vec::new();
     recorded(&bench(), &mut programs);
+    if support::opens_all() {
+        // Half a megabyte of calls that make data: with all of them looked up, rustc takes more than 20 GB for it.
+        programs.retain(|program| !program.name.ends_with("zefbench/air"));
+    }
     assert!(
         programs.len() > 100,
         "the benchmark programs moved: only {} are left",
