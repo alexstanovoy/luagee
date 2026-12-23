@@ -820,6 +820,12 @@ impl Emit<'_, '_> {
                 }
                 self.scope.extend(vars);
             }
+            Stat::Local { vars, values } if self.is_replaced_later(vars, values) => {
+                let nil = self.nil();
+                self.declare(vars[0], nil);
+                let function = self.expr(&values[0]);
+                self.store(vars[0], function);
+            }
             Stat::Local { vars, values } => {
                 let values = self.take(values, vars.len());
                 for (&var, val) in vars.iter().zip(values) {
@@ -885,6 +891,15 @@ impl Emit<'_, '_> {
             Stat::Label { .. } => unreachable!("labels split their block"),
         }
         true
+    }
+
+    /// Whether a statement is a local function that something else may take the name of: it finds itself in the name's
+    /// cell, which must be there before the function is.
+    fn is_replaced_later(&self, vars: &[VarId], values: &[Expr]) -> bool {
+        let ([var], [value]) = (vars, values) else {
+            return false;
+        };
+        matches!(value.kind, Kind::Func(f) if self.plan.funcs[f].ups.contains(var))
     }
 
     /// Whether a variable needs no place: all know what it holds, or nobody asks.
