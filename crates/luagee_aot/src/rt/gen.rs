@@ -245,12 +245,15 @@ impl Vm {
     #[cold]
     pub fn no_file(&mut self, given: Value, opening: bool) -> Value {
         let name = self.text(given);
-        let opening = if opening {
-            [b"cannot open '", &name[..], b"': "].concat()
+        let shown = luagee::aot::shown(&name);
+        let why = luagee::aot::module_name(&name).err();
+        let why = why.unwrap_or_else(|| format!("module '{shown}' not found"));
+        let text = if opening {
+            format!("cannot open '{shown}': {why}")
         } else {
-            Vec::new()
+            why
         };
-        self.str(&[&opening[..], b"module '", &name, b"' not found"].concat())
+        self.str(text.as_bytes())
     }
 
     /// The error of a `for` over integers that went on for days, up to the last one it counts to.

@@ -1,7 +1,8 @@
 use super::{
-    BUFFER_BASE_BYTES, SERIALIZE_DEPTH, StringBuffer, buf_append_bytes, buf_mut, buf_prepare_write,
-    buf_ref, prepare_dict, serialize_get,
+    BUFFER_BASE_BYTES, StringBuffer, buf_append_bytes, buf_mut, buf_prepare_write, buf_ref,
+    prepare_dict, serialize_get,
 };
+use crate::stdlib::wire;
 use crate::table::Table;
 use crate::value::SlotVal;
 use crate::{Keys, Limit, Limits, Lua, LuaError, Value};
@@ -138,7 +139,7 @@ fn zero_based_wire_reserves_hash_storage_for_slot_zero() {
         vm.heap.fuel.left = 100;
         let mut pos = 0;
         let SlotVal::Table(table) =
-            serialize_get(vm, wire, &mut pos, None, None, SERIALIZE_DEPTH).expect("table wire")
+            serialize_get(vm, wire, &mut pos, None, None, wire::DEPTH).expect("table wire")
         else {
             panic!("expected a table");
         };
@@ -163,7 +164,7 @@ fn truncated_table_is_rejected_before_reserving_storage() {
     let vm = lua.vm();
     vm.heap.fuel.left = 100;
     let tables = vm.heap.tables.live();
-    let result = serialize_get(vm, b"\x0a\x01", &mut 0, None, None, SERIALIZE_DEPTH);
+    let result = serialize_get(vm, b"\x0a\x01", &mut 0, None, None, wire::DEPTH);
     assert!(result.is_err(), "missing slot-zero value");
     assert_eq!(vm.heap.tables.live(), tables);
 }
@@ -185,7 +186,7 @@ fn empty_wire_table_does_not_reserve_a_hash_key_root() {
         }
         vm.heap.fuel.left = 100;
         let memory = vm.heap.memory;
-        serialize_get(&mut vm, b"\x08", &mut 0, None, None, SERIALIZE_DEPTH).expect("empty table");
+        serialize_get(&mut vm, b"\x08", &mut 0, None, None, wire::DEPTH).expect("empty table");
         vm.heap.memory - memory
     };
     // The initial temporary-root capacity is four. The table fits in the fourth slot.

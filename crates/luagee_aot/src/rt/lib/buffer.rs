@@ -1,5 +1,10 @@
 //! LuaJIT's `string.buffer`: growing strings, and its binary form of Lua values.
 
+use luagee::aot::wire::{
+    self, DEPTH, TAG_DICT_META, TAG_DICT_STR, TAG_FALSE, TAG_INT, TAG_NIL, TAG_NUM, TAG_STR,
+    TAG_TABLE, TAG_TRUE,
+};
+
 use super::super::call::{Args, Entry};
 use super::super::error::R;
 use super::super::fuel::BYTES;
@@ -29,18 +34,6 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 
 /// The first functions belong to the module, the rest to buffers.
 const MODULE: usize = 3;
-const DEPTH: u32 = 100;
-const LONGEST: i32 = 0x7fff_ff00;
-
-const TAG_NIL: u8 = 0;
-const TAG_FALSE: u8 = 1;
-const TAG_TRUE: u8 = 2;
-const TAG_INT: u8 = 6;
-const TAG_NUM: u8 = 7;
-const TAG_TABLE: u8 = 8;
-const TAG_DICT_META: u8 = 14;
-const TAG_DICT_STR: u8 = 15;
-const TAG_STR: u32 = 32;
 
 #[derive(Default)]
 pub struct Buffer {
@@ -168,7 +161,7 @@ impl Vm {
             return Err(self.type_error(a, i, "number"));
         }
         let n = num::to_int32_indefinite(v.f());
-        if !(0..=LONGEST).contains(&n) {
+        if !(0..=wire::MAX_SIZE).contains(&n) {
             return Err(self.arg_error(i, "number out of range"));
         }
         Ok(n as usize)
@@ -474,16 +467,9 @@ fn decode_from(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.ret(a, &[value])
 }
 
-/// LuaJIT's variable-length integers.
 fn write_size(out: &mut Vec<u8>, n: u32) {
-    match n {
-        0..0xe0 => out.push(n as u8),
-        0xe0..0x1fe0 => out.extend([0xe0 | ((n - 0xe0) >> 8) as u8, (n - 0xe0) as u8]),
-        _ => {
-            out.push(0xff);
-            out.extend(n.to_le_bytes());
-        }
-    }
+    let (bytes, count) = wire::encode_u124(n);
+    out.extend_from_slice(&bytes[..count]);
 }
 
 fn take<'a>(vm: &mut Vm, input: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
@@ -497,26 +483,22 @@ fn take<'a>(vm: &mut Vm, input: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
 }
 
 fn read_size(vm: &mut Vm, input: &mut &[u8]) -> R<u32> {
-    let first = u32::from(take(vm, input, 1)?[0]);
-    Ok(match first {
-        0..0xe0 => first,
-        0xff => take(vm, input, 4)?
-            .iter()
-            .rev()
-            .fold(0, |n, b| n << 8 | u32::from(*b)),
-        _ => ((first & 0x1f) << 8) + u32::from(take(vm, input, 1)?[0]) + 0xe0,
-    })
+    let mut end = 0;
+    let size = wire::decode_u124(input, &mut end);
+    // Where it ends too early there is nothing after it.
+    *input = input.get(end..).unwrap_or_default();
+    size.ok_or_else(|| vm.error("unexpected end of buffer"))
 }
 
 impl Codec {
     fn write(&self, vm: &mut Vm, out: &mut Vec<u8>, value: Value, depth: u32) -> R<()> {
         match value {
-            NIL => out.push(TAG_NIL),
-            FALSE => out.push(TAG_FALSE),
-            TRUE => out.push(TAG_TRUE),
+            NIL => out.push(TAG_NIL as u8),
+            FALSE => out.push(TAG_FALSE as u8),
+            TRUE => out.push(TAG_TRUE as u8),
             _ if value.is_num() => {
                 let n = value.f();
-                out.push(TAG_NUM);
+                out.push(TAG_NUM as u8);
                 out.extend((if n.is_nan() { NAN } else { n }).to_le_bytes());
             }
             _ if value.is_str() => {
@@ -540,14 +522,14 @@ impl Codec {
         if self.metas != NIL && meta != 0 {
             let index = vm.get(self.metas, Value::table(meta));
             if index != NIL {
-                out.push(TAG_DICT_META);
+                out.push(TAG_DICT_META as u8);
                 write_size(out, index.i() as u32);
             }
         }
         // A table met again is written again: the text may be far larger than what is in memory.
         vm.pay(vm.t(t).slots())?;
         let (end, keys) = vm.shape(t);
-        out.push(TAG_TABLE + u8::from(keys > 0) + if end > 0 { 4 } else { 0 });
+        out.push(TAG_TABLE as u8 + u8::from(keys > 0) + if end > 0 { 4 } else { 0 });
         if end > 0 {
             write_size(out, end as u32 + 1);
         }
@@ -569,7 +551,7 @@ impl Codec {
             if known == NIL {
                 self.write(vm, out, entry.key, depth - 1)?;
             } else {
-                out.push(TAG_DICT_STR);
+                out.push(TAG_DICT_STR as u8);
                 write_size(out, known.i() as u32);
             }
             self.write(vm, out, entry.value, depth - 1)?;
@@ -598,7 +580,7 @@ impl Codec {
             vm.check_text(text.len())?;
             return Ok(vm.str(text));
         }
-        match tag as u8 {
+        match tag {
             TAG_NIL => Ok(NIL),
             TAG_FALSE => Ok(FALSE),
             TAG_TRUE => Ok(TRUE),
@@ -623,7 +605,7 @@ impl Codec {
         }
     }
 
-    fn read_table(&self, vm: &mut Vm, input: &mut &[u8], mut tag: u8, depth: u32) -> R<Value> {
+    fn read_table(&self, vm: &mut Vm, input: &mut &[u8], mut tag: u32, depth: u32) -> R<Value> {
         if depth == 0 {
             return Err(vm.error("too deep to serialize"));
         }
@@ -631,10 +613,10 @@ impl Codec {
         if tag == TAG_DICT_META {
             meta = self.known(vm, self.metas, input)?;
             let next = read_size(vm, input)?;
-            if !(u32::from(TAG_TABLE)..u32::from(TAG_DICT_META)).contains(&next) {
+            if !(TAG_TABLE..TAG_DICT_META).contains(&next) {
                 return Err(vm.error(format!("cannot deserialize tag 0x{next:02x}")));
             }
-            tag = next as u8;
+            tag = next;
         }
         let items = if tag >= TAG_TABLE + 2 {
             read_size(vm, input)? as usize

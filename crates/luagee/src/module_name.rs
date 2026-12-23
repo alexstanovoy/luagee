@@ -178,5 +178,14 @@ impl fmt::Display for ModuleNameError {
 
 impl std::error::Error for ModuleNameError {}
 
+/// A script's bytes as an error message shows them: at most 60 of them, so that no message copies a huge string.
+pub fn shown(bytes: &[u8]) -> String {
+    const SHOWN: usize = 60;
+    if bytes.len() <= SHOWN {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    format!("{}...", String::from_utf8_lossy(&bytes[..SHOWN]))
+}
+
 #[cfg(test)]
 mod tests;

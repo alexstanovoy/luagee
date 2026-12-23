@@ -706,31 +706,26 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     load_result
 }
 
+/// The name a script gives a file as the host's loader takes it, or what a script is told is wrong with it.
+pub fn module_name(name: &[u8]) -> Result<ModuleName, String> {
+    let refused = |why: &dyn std::fmt::Display| {
+        let shown = crate::shown(name);
+        Err(format!("bad module name '{shown}': {why}"))
+    };
+    if name.len() > ModuleName::MAX_LENGTH {
+        return refused(&crate::ModuleNameError::TooLong);
+    }
+    match std::str::from_utf8(name).map(str::parse) {
+        Ok(Ok(module)) => Ok(module),
+        Ok(Err(why)) => refused(&why),
+        Err(_) => refused(&"module name must be valid UTF-8"),
+    }
+}
+
 /// Validates `name` as a [`ModuleName`] and reads its source through the host's loader.
 /// Returns `Err(reason)` on invalid name or missing module without raising a Lua error.
 fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, String> {
-    if name.len() > ModuleName::MAX_LENGTH {
-        return Err(format!(
-            "bad module name '{}': {}",
-            crate::shown(name),
-            crate::ModuleNameError::TooLong
-        ));
-    }
-    let raw = match std::str::from_utf8(name) {
-        Ok(raw) => raw,
-        Err(_) => {
-            return Err(format!(
-                "bad module name '{}': module name must be valid UTF-8",
-                crate::shown(name)
-            ));
-        }
-    };
-    let module: ModuleName = match raw.parse() {
-        Ok(module) => module,
-        Err(e) => {
-            return Err(format!("bad module name '{}': {e}", crate::shown(name)));
-        }
-    };
+    let module = module_name(name)?;
     match vm
         .loader
         .as_mut()
@@ -794,12 +789,10 @@ fn module_argument(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     let name = vm.check_string_local(args, 0)?;
     let length = vm.heap.string(name).len();
     vm.charge_fuel(1 + length as u64 / 16)?;
-    if length > ModuleName::MAX_LENGTH {
-        let shown = crate::shown(vm.heap.string(name));
-        return Err(vm.error(format!(
-            "bad module name '{shown}': {}",
-            crate::ModuleNameError::TooLong
-        )));
+    if length > ModuleName::MAX_LENGTH
+        && let Err(message) = module_name(vm.heap.string(name))
+    {
+        return Err(vm.error(message));
     }
     Ok(name)
 }
@@ -878,13 +871,10 @@ fn loader_host(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let name = vm.check_string_local(args, 0)?;
     let name_bytes = vm.heap.string_arc(name);
     vm.charge_fuel(1 + name_bytes.len() as u64 / 16)?;
-    if name_bytes.len() > ModuleName::MAX_LENGTH {
-        let message = format!(
-            "\n\tbad module name '{}': {}",
-            crate::shown(&name_bytes),
-            crate::ModuleNameError::TooLong
-        );
-        return vm.push_string(message.as_bytes());
+    if name_bytes.len() > ModuleName::MAX_LENGTH
+        && let Err(message) = module_name(&name_bytes)
+    {
+        return vm.push_string(format!("\n\t{message}").as_bytes());
     }
     let path: Vec<u8> = name_bytes
         .iter()

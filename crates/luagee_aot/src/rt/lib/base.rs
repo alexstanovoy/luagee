@@ -1,5 +1,7 @@
 //! The base library. What loads code is the compiler's: those functions exist here only to say so.
 
+use luagee::aot::{module_name, shown};
+
 use super::super::call::{Args, Entry};
 use super::super::error::{Kind, R, Thrown};
 use super::super::fuel::{BYTES, VALUES};
@@ -97,17 +99,19 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             vm.put(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
-        let mut text = b"module '".to_vec();
-        vm.append(&mut text, name);
-        text.extend_from_slice(b"' not found:\n\tno field package.preload['");
-        vm.append(&mut text, name);
-        let path = String::from_utf8_lossy(&vm.text(name)).replace('.', "/");
-        let missing = match path.parse::<luagee::ModuleName>() {
-            Ok(_) => format!("']\n\tno module '{path}'"),
-            Err(why) => format!("']\n\tbad module name '{path}': {why}"),
+        let text = vm.text(name);
+        let too_long = text.len() > luagee::ModuleName::MAX_LENGTH;
+        let dot = if too_long { b'.' } else { b'/' };
+        let path = text.iter().map(|b| if *b == b'.' { dot } else { *b });
+        let path: Vec<u8> = path.collect();
+        let missing = match module_name(&path) {
+            Ok(_) => format!("no module '{}'", shown(&path)),
+            Err(why) => why,
         };
-        text.extend_from_slice(missing.as_bytes());
-        return Err(vm.error(text));
+        let shown = shown(&text);
+        return Err(vm.error(format!(
+            "module '{shown}' not found:\n\tno field package.preload['{shown}']\n\t{missing}"
+        )));
     }
     let module = vm.load_module(name, loader)?;
     vm.ret(a, &[module])

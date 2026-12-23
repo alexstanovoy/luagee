@@ -11,6 +11,7 @@ pub(crate) mod pattern;
 pub(crate) mod string;
 pub(crate) mod table;
 pub(crate) mod utf8;
+pub mod wire;
 
 use std::sync::Arc;
 
