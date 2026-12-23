@@ -148,10 +148,11 @@ impl Vm {
         if layout != 0
             && let Some(slot) = self.slot_of(layout, key)
         {
+            // It may be a metatable, the globals too.
+            self.tm(t).absent.set(0);
             if t == GLOBALS {
                 self.s[self.x.program.first_global + slot] = value;
             } else {
-                self.tm(t).absent.set(0);
                 *self.tm(t).slot_mut(slot) = value;
             }
             return;

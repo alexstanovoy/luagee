@@ -10,7 +10,7 @@ use super::super::plan::Repr;
 use super::super::ty::{self, FUNCTION, NIL, NUM, Obj, STR, TABLE, Ty};
 use super::effects::is_key;
 use super::{Emit, Val, Values, is_constant};
-use crate::rt::lib::BUFFER_META;
+use crate::rt::lib::{BUFFER_META, STRING_META};
 use crate::rt::{Value, build};
 
 /// Where the `__index` of some metatables leads.
@@ -251,10 +251,27 @@ impl Emit<'_, '_> {
 
     /// Whether an index of a value may do more than read: call a function, or go around in circles and fail.
     pub(super) fn index_calls(&self, o: &Ty) -> bool {
-        let calls = self.along(&self.flow.classes_of(o), |beyond| {
-            beyond.handler.has(!(TABLE | NIL))
-        });
-        calls || self.index_circles(&self.flow.classes_of(o))
+        let mut classes = self.flow.classes_of(o);
+        // Strings and userdata have nothing but what their metatables name, and fail where those name nothing.
+        let (handler, _) = self.event(&self.metas_of_others(o), b"__index", usize::MAX);
+        if handler.has(!TABLE) {
+            return true;
+        }
+        classes.extend(self.flow.classes_of(&handler));
+        let calls = self.along(&classes, |beyond| beyond.handler.has(!(TABLE | NIL)));
+        calls || self.index_circles(&classes)
+    }
+
+    /// The metatables of values of a type that are no tables: the strings', and the string buffers' and proxies'.
+    fn metas_of_others(&self, ty: &Ty) -> Ty {
+        let mut metas = Ty::BOTTOM;
+        if ty.has(STR) {
+            metas.join(&Ty::obj(STRING_META.at() as Obj));
+        }
+        if ty.has(ty::USER) {
+            metas.join(&Ty::obj(BUFFER_META.at() as Obj).or(&self.metas(0)));
+        }
+        metas
     }
 
     /// Whether `__index` may lead from table to table for ever, as far as their classes tell.
@@ -495,6 +512,15 @@ impl Emit<'_, '_> {
 
     // --- writes ---------------------------------------------------------------------------------------------
 
+    /// A global in its own place gets a value. Where the globals are a metatable, too, what is known to be missing in
+    /// it is not any more.
+    pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str) {
+        self.line(&format!("vm.s[{slot}] = {value};"));
+        if name.starts_with(b"__") {
+            self.line("vm.tables[GLOBALS.at()].absent.set(0);");
+        }
+    }
+
     /// `o[key] = val`.
     pub(super) fn set_field(
         &mut self,
@@ -522,7 +548,7 @@ impl Emit<'_, '_> {
         }
         if let Some(name) = key.ty.one_string().cloned() {
             match self.static_field(&o.ty, &name) {
-                Ok(Some(slot)) => return self.line(&format!("vm.s[{slot}] = {v};")),
+                Ok(Some(slot)) => return self.set_static(&name, slot, &v),
                 Err(()) => return self.line(&format!("vm.put({t}, {k}, {v});")),
                 Ok(None) => {}
             }
@@ -579,10 +605,7 @@ impl Emit<'_, '_> {
         for c in self.flow.classes_of(ty) {
             metas.join(&self.metas(c));
         }
-        if ty.has(ty::USER) {
-            // The string buffers' and those of proxies.
-            metas.join(&Ty::obj(BUFFER_META.at() as Obj).or(&self.metas(0)));
-        }
+        metas.join(&self.metas_of_others(ty));
         let (handler, _) = self.event(&metas, event, usize::MAX);
         !handler.without(NIL).is_bottom()
     }
