@@ -123,15 +123,8 @@ fn programs() -> Vec<Program> {
     ENDLESS.iter().map(program).collect()
 }
 
-#[test]
-fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
-    let options = Options {
-        fuel: true,
-        ..Options::default()
-    };
-    let programs = programs();
-    let batch = Batch::build("endless", &programs, &options);
-    let wrong = support::each(&programs, |program| {
+fn check_endless(programs: &[Program], batch: &Batch) {
+    let wrong = support::each(programs, |program| {
         let (ended, spent) = batch.run_counting(program, &[PLAIN, &[LIMIT]].concat());
         let again = batch.run_counting(program, &[SEEDS[1], &[LIMIT]].concat());
         let stopped = ended.printed == b"start\n"
@@ -147,6 +140,21 @@ fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
     });
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let programs = programs();
+    check_endless(&programs, &Batch::build("endless", &programs, &options));
+}
+
+#[test]
+fn the_end_of_the_fuel_ends_every_kind_of_endless_work_of_loaded_code() {
+    check_endless(&programs(), &Batch::launcher(true));
 }
 
 /// Text far larger than all the program has in memory, each kind made at once. `s` is a megabyte, `t` has it 900 times.
@@ -222,10 +230,17 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
         limits,
         ..Options::default()
     };
-    let batch = Batch::build("text", &programs, &options);
+    let batches = [
+        Batch::build("text", &programs, &options),
+        Batch::launcher_with("text_loaded", &options),
+    ];
     // A small part of the text above.
     let room = 256 << 20;
-    let wrong = support::each(&programs, |program| {
+    let runs: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| programs.iter().map(move |program| (batch, program)))
+        .collect();
+    let wrong = support::each(&runs, |(batch, program)| {
         let ended = batch.run_within(room, program, &[MODEST]);
         let stopped = ended.printed == b"start\n" && ended.error.as_deref() == Some("out of fuel");
         (!stopped).then(|| {

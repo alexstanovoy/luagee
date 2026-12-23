@@ -20,12 +20,17 @@ usage: luagee-aot [options] FILE.lua...
   --project DIR  keep the generated Cargo project in DIR, and build one executable for every FILE
   --fuel         count fuel at every call and loop round
   --memory BYTES the most memory the program may hold, when LUAGEE_AOT_MEMORY says nothing else (default 268435456)
+  --modules COUNT
+                 how many sources it may load in its whole life, if it loads code nobody knows (default 2048)
   --math-mode NAME
                  how `^`, sines, logarithms and their kin are evaluated, when LUAGEE_AOT_MATH says nothing else:
                  deterministic, the same everywhere (default), or native, by the system's own functions
+  --closed       refuse a program that loads code nobody knows before it runs, instead of having it bring what runs such
+                 code (that is told in notes)
   --unreached FILE:LINE
                  the program never gets to this call: what it would load need not be known, and to get there is an error
                  (repeatable)
+  --open         have it bring that in any case
   --trace        keep the calls under way, for the traceback of errors a Rust host sees
   --give NAMES   globals the Rust host sets before the program runs, between commas (with --emit)
   --take NAMES   globals the host reads, and functions it calls
@@ -74,10 +79,15 @@ fn parse() -> Option<Args> {
             Some("--memory") => {
                 args.options.limits.memory = given.next()?.to_str()?.parse().ok()?;
             }
+            Some("--modules") => {
+                args.options.limits.module_count = given.next()?.to_str()?.parse().ok()?;
+            }
             Some("--math-mode") => {
                 args.options.limits.math_mode = luagee_aot::rt::math_mode(given.next()?.to_str()?)?;
             }
             Some("--trace") => args.options.trace = true,
+            Some("--closed") => args.options.closed = true,
+            Some("--open") => args.options.open = true,
             Some("--unreached") => {
                 let place = given.next()?.into_string().ok()?;
                 let (file, line) = place.rsplit_once(':')?;
@@ -265,15 +275,18 @@ fn translate(file: &Path, args: &Args) -> Result<String, String> {
         Some(host) => compile_hosted(host, Some(&main), &[], &mut folders, &args.options),
         None => compile(&main, &mut folders, &args.options),
     };
-    compiled.map_err(|errors| {
-        let mut lines: Vec<String> = errors
-            .iter()
-            .take(SHOWN)
-            .map(|e| format!("error: {e}"))
-            .collect();
-        if errors.len() > SHOWN {
-            lines.push(format!("and {} more like these", errors.len() - SHOWN));
-        }
-        lines.join("\n")
-    })
+    let compiled = compiled.map_err(|errors| listed("error", &errors))?;
+    if !compiled.loads.is_empty() {
+        eprintln!("{}", listed("note", &compiled.loads));
+    }
+    Ok(compiled.text)
+}
+
+fn listed(kind: &str, all: &[luagee_aot::compile::Error]) -> String {
+    let shown = all.iter().take(SHOWN);
+    let mut lines: Vec<String> = shown.map(|e| format!("{kind}: {e}")).collect();
+    if all.len() > SHOWN {
+        lines.push(format!("and {} more like these", all.len() - SHOWN));
+    }
+    lines.join("\n")
 }

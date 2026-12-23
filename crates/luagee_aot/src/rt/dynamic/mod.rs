@@ -1,0 +1,198 @@
+//! Code that shows only when the program runs: `loadstring` of any text, and files and modules nobody knew of when it was
+//! compiled.
+//!
+//! There is one world. A function loaded at run time is a [`Func`](super::Func) like any other, over the same values,
+//! tables and strings, on the same stack, with the same collector, fuel and limits; only its code is a [`Unit`] that
+//! [`run`] goes through, and no Rust. So nothing is ever translated or copied between the two, and an object that is
+//! reachable from both is one object.
+//!
+//! The interpreter itself reads every source first, so what does not compile, is too large or is too much fails here with
+//! its words and at its limits. Then its syntax tree is made into the unit.
+//!
+//! None of this is in a program that does not need it: only [`LOADING`] leads here, which the code of a program names
+//! when the compiler found something it could not know.
+
+mod compile;
+mod load;
+mod run;
+pub(super) mod unit;
+
+use std::any::Any;
+use std::collections::BTreeMap;
+
+use super::async_rt;
+use super::call::Args;
+use super::error::R;
+use super::share::Shared;
+use super::{GLOBALS, NATIVE, UserData, Value, Vm};
+pub(super) use unit::Unit;
+
+/// The first `proto` of functions loaded at run time, and the first number of the chunks their sites name: what follows is
+/// the unit's.
+pub(super) const LOADED: u32 = 1 << 30;
+
+/// Library functions that load code, or need to know who called them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Loader {
+    Load,
+    LoadFile,
+    DoFile,
+    Require,
+    Module,
+}
+
+/// What is wrong with a source, and in which line.
+pub(crate) struct Fault {
+    pub line: u32,
+    pub message: String,
+}
+
+/// The function a source makes.
+pub(crate) type Loaded = Result<Value, Fault>;
+
+/// All there is to loading code at run time.
+#[derive(Debug)]
+pub struct Loading {
+    /// Fills `package.loaders`; a process finds its files from here on.
+    pub(super) open: fn(&mut Vm) -> R<()>,
+    /// Makes a function of a source with a name.
+    pub(crate) load: fn(&mut Vm, &[u8], &[u8]) -> R<Loaded>,
+    pub(super) call: fn(&mut Vm, Loader, Args) -> R<usize>,
+    pub(super) resumable: async_rt::Entry,
+}
+
+pub static LOADING: Loading = Loading {
+    open: load::open,
+    load: load::load,
+    call: load::call,
+    resumable: run::enter_suspendable,
+};
+
+/// What a program holds that loads code.
+#[derive(Default)]
+pub(crate) struct Loads {
+    units: Vec<Option<Shared<Unit>>>,
+    free: Vec<u32>,
+    /// The interpreter that reads the sources. Only what makes it knows its type: no other program has any of it.
+    interpreter: Option<Box<dyn Any + Send>>,
+    /// The bytes it takes.
+    interpreter_size: usize,
+    pub(crate) loader: Option<Box<dyn luagee::Loader>>,
+    /// The tables that take the place of the globals, by coroutine (0 is the main program), where `setfenv(0)` set one.
+    pub(super) environments: BTreeMap<u32, u32>,
+}
+
+impl Loads {
+    pub(super) fn size(&self) -> usize {
+        self.units.capacity() * size_of::<Option<Shared<Unit>>>()
+            + self.free.capacity() * size_of::<u32>()
+            + self.interpreter_size
+    }
+
+    /// The number the next unit gets.
+    fn next(&self) -> u32 {
+        self.free.last().copied().unwrap_or(self.units.len() as u32)
+    }
+
+    fn add(&mut self, unit: Shared<Unit>) {
+        match self.free.pop() {
+            Some(slot) => self.units[slot as usize] = Some(unit),
+            None => self.units.push(Some(unit)),
+        }
+    }
+
+    /// Forgets a unit no function is left of.
+    pub(super) fn remove(&mut self, unit: &Unit) {
+        self.units[unit.slot as usize] = None;
+        self.free.push(unit.slot);
+    }
+
+    /// A new coroutine has the environment of the one that makes it.
+    pub(super) fn inherit(&mut self, from: u32, to: u32) {
+        match self.environments.get(&from).copied() {
+            Some(table) => _ = self.environments.insert(to, table),
+            None if self.environments.is_empty() => {}
+            None => _ = self.environments.remove(&to),
+        }
+    }
+
+    /// The unit of a function's `proto`, or of a site's chunk.
+    fn unit(&self, number: u32) -> Option<&Unit> {
+        let slot = number.checked_sub(LOADED)? as usize;
+        self.units.get(slot)?.as_deref()
+    }
+
+    /// A text of the unit a site is in: the first is the chunk's name, the others say how operands are written.
+    pub(super) fn text(&self, chunk: u32, number: u32) -> &[u8] {
+        let texts = self.unit(chunk).map(|unit| &unit.texts);
+        let text = texts.and_then(|texts| texts.get(number as usize));
+        text.map_or(b"", |text| text)
+    }
+}
+
+pub(crate) fn is_loaded(proto: u32) -> bool {
+    (LOADED..NATIVE).contains(&proto)
+}
+
+/// What there is to say of a Lua function, wherever its code is from.
+pub(super) struct About<'a> {
+    /// The chunk's name as given.
+    pub source: &'a [u8],
+    pub line: u32,
+    pub end_line: u32,
+}
+
+/// The unit a function's code is in, and its number there.
+fn unit_of(vm: &Vm, f: Value) -> (Shared<Unit>, usize) {
+    let [unit, number, _] = vm.funcs[f.at()].up;
+    let UserData::Unit(unit) = &vm.x.users[unit.at()].data else {
+        unreachable!("such a function captures its unit");
+    };
+    (Shared::clone(unit), number.i() as usize)
+}
+
+impl Vm {
+    /// None for a library function.
+    pub(super) fn about(&self, f: Value) -> Option<About<'_>> {
+        match self.funcs[f.at()].proto {
+            NATIVE.. => None,
+            LOADED.. => {
+                let [unit, number, _] = self.funcs[f.at()].up;
+                let UserData::Unit(unit) = &self.x.users[unit.at()].data else {
+                    return None;
+                };
+                let function = &unit.functions[number.i() as usize];
+                Some(About {
+                    source: &unit.source,
+                    line: function.line,
+                    end_line: function.end_line,
+                })
+            }
+            proto => {
+                let proto = &self.x.program.protos[proto as usize];
+                Some(About {
+                    source: self.x.program.texts.get(proto.source),
+                    line: proto.line,
+                    end_line: proto.end_line,
+                })
+            }
+        }
+    }
+
+    /// The table new chunks have their globals in, and functions of the library: the running coroutine's.
+    pub(crate) fn environment(&self) -> Value {
+        let set = self.x.loads.environments.get(&self.x.current);
+        set.map_or(GLOBALS, |table| Value::table(*table))
+    }
+
+    pub(super) fn set_environment(&mut self, table: Value) {
+        let table = table.at() as u32;
+        self.x.loads.environments.insert(self.x.current, table);
+    }
+
+    /// Has the program load something, if it can.
+    pub(super) fn load_with(&mut self, loader: Loader, a: Args) -> Option<R<usize>> {
+        let loading = self.x.program.loading?;
+        Some((loading.call)(self, loader, a))
+    }
+}

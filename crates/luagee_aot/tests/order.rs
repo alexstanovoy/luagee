@@ -239,3 +239,9 @@ fn what_a_statement_reads_is_read_in_the_interpreters_order() {
 fn what_a_statement_reads_is_read_in_the_same_order_when_fuel_is_counted() {
     check("order_fuel", true);
 }
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}

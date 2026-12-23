@@ -6,6 +6,7 @@
 pub mod async_rt;
 pub mod build;
 mod call;
+pub mod dynamic;
 mod error;
 mod fuel;
 mod gc;
@@ -214,6 +215,10 @@ pub struct Program {
     pub first_global: usize,
     /// Whether the code expects that a host gives it that table.
     pub gives_globals: bool,
+    /// How it loads code that was not there when it was compiled; None if it never does.
+    pub loading: Option<&'static dynamic::Loading>,
+    /// The files such a program was compiled with, by the names it asks for them.
+    pub files: &'static [Chunk],
     /// The modules `require` finds, for the calls of it the compiler could not replace: their functions' indexes.
     pub modules: &'static [(&'static [u8], u32)],
     /// How many static values and integers the program uses.
@@ -248,6 +253,8 @@ pub enum UserData {
     #[default]
     None,
     Buffer(Box<lib::buffer::Buffer>),
+    /// Code that was loaded at run time.
+    Unit(share::Shared<dynamic::Unit>),
     Host(Box<dyn std::any::Any + Send>),
 }
 
@@ -264,8 +271,10 @@ impl User {
 
 impl UserData {
     fn children(&self, gray: &mut Vec<Value>) {
-        if let UserData::Buffer(buffer) = self {
-            gray.extend(buffer.children());
+        match self {
+            UserData::Buffer(buffer) => gray.extend(buffer.children()),
+            UserData::Unit(unit) => gray.extend(unit.children()),
+            UserData::None | UserData::Host(_) => {}
         }
     }
 }
@@ -362,8 +371,8 @@ pub struct Cold {
     pub random: luagee::aot::Random,
     /// How `^`, `math.sin` and their kin are evaluated.
     pub math: MathMode,
-    /// How deep the matcher of patterns only known at run time may call itself.
-    pattern_depth: u32,
+    /// What the program may take. Its patterns only known at run time go by it, and what it loads.
+    limits: Limits,
     /// The program is a process of its own: what it prints goes to the standard output, from here.
     is_process: bool,
     pub out: Vec<u8>,
@@ -392,6 +401,7 @@ pub struct Cold {
     pub(crate) hosting: u32,
     /// How many finalizers are under way, one inside the other.
     finalizing: u32,
+    pub(crate) loads: dynamic::Loads,
     trace: trace::Trace,
     /// By coroutine: the calls of each; while one is active, those of the one that resumed it.
     traces: Vec<trace::Trace>,
@@ -418,6 +428,8 @@ static HOLLOW: Program = Program {
     global_layout: 0,
     first_global: 0,
     gives_globals: false,
+    loading: None,
+    files: &[],
     modules: &[],
     statics: 0,
     ints: 0,
@@ -469,7 +481,10 @@ impl Vm {
         vm.stack = vec![NIL; 1024].into();
         vm.s = vec![NIL; program.statics].into();
         vm.n = vec![0; program.ints].into();
-        let opened = lib::open(&mut vm);
+        let opened = lib::open(&mut vm).and_then(|()| match program.loading {
+            Some(loading) => (loading.open)(&mut vm),
+            None => Ok(()),
+        });
         assert!(opened.is_ok(), "nothing limits a new state");
         (program.open)(&mut vm);
         vm.tables[GLOBALS.at()].layout = program.global_layout;
@@ -480,7 +495,7 @@ impl Vm {
     /// What the program may take from here on, and how it computes.
     pub fn set_limits(&mut self, limits: &Limits) {
         self.x.math = limits.math_mode;
-        self.x.pattern_depth = limits.pattern_depth;
+        self.x.limits = *limits;
         self.limit_memory(limits);
     }
 
@@ -510,7 +525,7 @@ impl Vm {
             stacks: Vec::new(),
             random: luagee::aot::Random::new(0),
             math: MathMode::Deterministic,
-            pattern_depth: Limits::DEFAULT.pattern_depth,
+            limits: Limits::DEFAULT,
             is_process: false,
             out: Vec::new(),
             sink: None,
@@ -529,6 +544,7 @@ impl Vm {
             pins: Vec::new(),
             hosting: 0,
             finalizing: 0,
+            loads: dynamic::Loads::default(),
             trace: trace::Trace::default(),
             traces: Vec::new(),
             stress: false,

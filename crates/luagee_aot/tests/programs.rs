@@ -9,7 +9,7 @@ use std::path::Path;
 use luagee_aot::compile::emit::Options;
 use support::{Batch, PLAIN, Program, SEEDS, STRESS};
 
-fn check(name: &str, options: &Options) {
+fn programs() -> Vec<Program> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
     let mut programs = Program::all(&folder);
     for of_several_files in ["modules", "circles"] {
@@ -17,6 +17,11 @@ fn check(name: &str, options: &Options) {
         program.name = of_several_files.to_owned();
         programs.push(program);
     }
+    programs
+}
+
+fn check(name: &str, options: &Options) {
+    let programs = programs();
     let batch = Batch::build(name, &programs, options);
     batch.check(
         &programs,
@@ -28,6 +33,33 @@ fn check(name: &str, options: &Options) {
 #[test]
 fn programs_end_as_on_the_interpreter() {
     check("programs", &Options::default());
+}
+
+/// Loaded at run time, they cannot be run with a collection at every step: they print what is collected by then, or
+/// have so many objects or steps that it would take minutes.
+const UNSTRESSED: [&str; 12] = [
+    "assigned_while_a_metamethod_collects",
+    "errors",
+    "finalizers_by_a_computed_name",
+    "finalizers_that_set_globals",
+    "userdata",
+    "weak_tables",
+    "finalizers_that_make_garbage",
+    "garbage_that_stays_garbage",
+    "loops_that_hold_items",
+    "loops_without_a_loop_statement",
+    "objects_that_come_and_go",
+    "tail_calls_and_depth",
+];
+
+/// As sources that show only when a program runs.
+#[test]
+fn programs_loaded_at_run_time_end_as_on_the_interpreter() {
+    let batch = Batch::launcher(false);
+    let mut programs = programs();
+    batch.check(&programs, Program::interpret, &[PLAIN, SEEDS[0], SEEDS[1]]);
+    programs.retain(|program| !UNSTRESSED.contains(&&*program.name));
+    batch.check(&programs, Program::interpret, &[STRESS]);
 }
 
 /// Long functions are split: here every function with more than a few statements is.

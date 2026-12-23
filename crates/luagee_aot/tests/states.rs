@@ -273,3 +273,9 @@ fn tables_that_change_are_read_as_they_are() {
 fn tables_that_change_are_read_as_they_are_when_fuel_is_counted() {
     check("states_fuel", true);
 }
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}

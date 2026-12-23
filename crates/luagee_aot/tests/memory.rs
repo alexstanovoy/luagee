@@ -51,8 +51,22 @@ fn told(program: &Program, ended: &Ended) -> String {
 
 // --- the interpreter's hostile corpus -----------------------------------------------------------------------
 
-/// Scripts that end otherwise than on the interpreter: with what, and why that is as good.
-const OTHERWISE: [(&str, &str, &str); 9] = [
+/// Scripts that end otherwise than on the interpreter once they are loaded at run time.
+const LOADED_OTHERWISE: [(&str, &str, &str); 2] = [
+    (
+        "gc_finalizer_reentrant_recursion",
+        "error stack overflow",
+        "no native call has a limit of its own",
+    ),
+    (
+        "tostring_recursion",
+        "error stack overflow",
+        "the library's functions make no calls in tail position",
+    ),
+];
+
+/// Scripts that end otherwise once they are compiled: with what, and why that is as good.
+const OTHERWISE: [(&str, &str, &str); 3] = [
     (
         "coroutine_stack_growth",
         "ok",
@@ -68,21 +82,14 @@ const OTHERWISE: [(&str, &str, &str); 9] = [
         "error stack overflow",
         "the library's functions make no calls in tail position",
     ),
-    ("require_absolute", "error not found", NAMES),
-    ("require_backslash", "error not found", NAMES),
-    ("require_dotdot", "error not found", NAMES),
-    ("require_empty", "error not found", NAMES),
-    ("require_escape", "error not found", NAMES),
-    ("require_nul", "error not found", NAMES),
 ];
-const NAMES: &str =
-    "modules are looked for when the program is compiled: another name is just none of them";
 
 fn ends_as_told(expectation: &Expectation, ended: &Ended) -> bool {
     let error = ended.error.as_deref();
     match expectation {
         Expectation::Limit(Limit::Memory) => error == Some("out of memory"),
-        Expectation::Limit(_) => error == Some("out of fuel"),
+        Expectation::Limit(Limit::FuelPerCall | Limit::FuelPerTick) => error == Some("out of fuel"),
+        Expectation::Limit(limit) => error == Some(&limit.to_string()),
         Expectation::Error(text) => error.is_some_and(|error| error.contains(text)),
         Expectation::Ok(text) => {
             let printed = String::from_utf8_lossy(&ended.printed);
@@ -91,29 +98,28 @@ fn ends_as_told(expectation: &Expectation, ended: &Ended) -> bool {
     }
 }
 
-/// The script's own expectation, unless [`OTHERWISE`] has one.
-fn expected(folder: &Path, script: &Program) -> Expectation {
-    let other = OTHERWISE.iter().find(|(name, ..)| *name == script.name);
+/// The script's own expectation, unless there is another.
+fn expected(folder: &Path, script: &Program, otherwise: &[(&str, &str, &str)]) -> Expectation {
+    let other = otherwise.iter().find(|(name, ..)| *name == script.name);
     let other = other.map(|(_, end, _)| format!("-- expect: {end}").into_bytes());
     let first = other.as_ref().unwrap_or(&script.text);
     corpus::expectation(&folder.join(&script.chunk), first).expect("an expectation")
 }
 
-#[test]
-fn hostile_scripts_end_as_on_the_interpreter() {
+/// Runs every script of the corpus under its limits.
+fn check_hostile(build: impl Fn(&[Program]) -> Batch, otherwise: &[(&str, &str, &str)]) {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../luagee/tests/hostile");
-    let mut scripts = Program::all(&folder);
-    let all = scripts.len();
-    scripts.retain(|script| script.translate(&counting_fuel()).is_ok());
-    assert_eq!(all - scripts.len(), 26, "the scripts the compiler refuses");
-    let batch = Batch::build("hostile", &scripts, &counting_fuel());
+    let scripts = Program::all(&folder);
+    let batch = build(&scripts);
     let limits = Kind::Hostile.limits();
     let memory = limits.memory.to_string();
     let wrong = support::each(&scripts, |script| {
-        let expectation = expected(&folder, script);
-        // What it takes to fill the memory is another price here, and no part of what those scripts are about.
-        let fuel = match expectation {
+        let expectation = expected(&folder, script, otherwise);
+        // What it takes to fill the memory, or the stack, is another price here, and no part of what those scripts are
+        // about.
+        let fuel = match &expectation {
             Expectation::Limit(Limit::Memory) => limits.fuel_per_call * 20,
+            Expectation::Error(text) if text == "stack overflow" => limits.fuel_per_call * 20,
             _ => limits.fuel_per_call,
         };
         let limits_given = [
@@ -125,6 +131,18 @@ fn hostile_scripts_end_as_on_the_interpreter() {
     });
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn hostile_scripts_end_as_on_the_interpreter() {
+    let build = |scripts: &[Program]| Batch::build("hostile", scripts, &counting_fuel());
+    check_hostile(build, &OTHERWISE);
+}
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn hostile_scripts_loaded_at_run_time_end_as_on_the_interpreter() {
+    check_hostile(|_| Batch::launcher(true), &LOADED_OTHERWISE);
 }
 
 // --- bombs --------------------------------------------------------------------------------------------------
@@ -291,8 +309,7 @@ const ENOUGH: (&str, &str) = ("LUAGEE_AOT_FUEL", "4000000000");
 /// Little enough to be used up in a moment.
 const LITTLE: usize = 4 << 20;
 
-#[test]
-fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
+fn bombs() -> Vec<Program> {
     let mut programs = Vec::new();
     for (what, body) in BOMBS {
         for (guard, call) in GUARDS {
@@ -301,11 +318,14 @@ fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
             programs.push(named(&format!("{what} under {guard}"), text));
         }
     }
-    let batch = Batch::build("bombs", &programs, &counting_fuel());
+    programs
+}
+
+fn check_bombs(programs: &[Program], batch: &Batch) {
     let memory = LITTLE.to_string();
     let limits = [("LUAGEE_AOT_MEMORY", &memory[..]), ENOUGH];
     let little = Limits::DEFAULT.with_memory(LITTLE);
-    let wrong = support::each(&programs, |program| {
+    let wrong = support::each(programs, |program| {
         let ended = batch.run_within(room(LITTLE), program, &limits);
         let stopped =
             ended.printed == b"start\n" && ended.error.as_deref() == Some("out of memory");
@@ -320,6 +340,18 @@ fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
     });
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
+    let programs = bombs();
+    let batch = Batch::build("bombs", &programs, &counting_fuel());
+    check_bombs(&programs, &batch);
+}
+
+#[test]
+fn whatever_loaded_code_makes_too_much_of_it_ends_before_it_has_it() {
+    check_bombs(&bombs(), &Batch::launcher(true));
 }
 
 // --- what fits ----------------------------------------------------------------------------------------------
@@ -480,15 +512,16 @@ const WASTERS: [(&str, &str); 14] = [
     ),
 ];
 
-#[test]
-fn garbage_takes_no_memory_wherever_it_is_made() {
-    let programs: Vec<Program> = WASTERS
-        .iter()
+fn wasters() -> Vec<Program> {
+    let programs = WASTERS.iter();
+    programs
         .map(|(name, body)| named(name, (*body).to_owned()))
-        .collect();
-    let batch = Batch::build("wasters", &programs, &Options::default());
+        .collect()
+}
+
+fn check_wasters(programs: &[Program], batch: &Batch) {
     batch.check(
-        &programs,
+        programs,
         |program| {
             program
                 .interpret_within(Limits::DEFAULT.with_memory(4 << 20))
@@ -499,6 +532,18 @@ fn garbage_takes_no_memory_wherever_it_is_made() {
             &[("LUAGEE_AOT_MEMORY", "2097152")],
         ],
     );
+}
+
+#[test]
+fn garbage_takes_no_memory_wherever_it_is_made() {
+    let programs = wasters();
+    let batch = Batch::build("wasters", &programs, &Options::default());
+    check_wasters(&programs, &batch);
+}
+
+#[test]
+fn garbage_of_loaded_code_takes_no_memory_wherever_it_is_made() {
+    check_wasters(&wasters(), &Batch::launcher(false));
 }
 
 /// Texts longer than a string may be, each made in another way; `s` and `t` have half of that.
@@ -534,4 +579,5 @@ fn a_text_that_is_too_long_is_an_error_in_the_interpreters_words() {
         .collect();
     let batch = Batch::build("long", &programs, &Options::default());
     batch.check(&programs, Program::interpret, &[&[]]);
+    Batch::launcher(false).check(&programs, Program::interpret, &[&[]]);
 }

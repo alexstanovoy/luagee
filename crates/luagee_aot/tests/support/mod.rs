@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use luagee_aot::compile::emit::Options;
@@ -74,12 +74,26 @@ impl Program {
 
     /// The Rust the compiler makes of it, or its errors.
     pub fn translate(&self, options: &Options) -> Result<String, String> {
+        let options = &Options {
+            open: options.open || !options.closed && opens_all(),
+            ..options.clone()
+        };
         let main = Source {
             name: format!("@{}", self.chunk).into_bytes(),
             text: self.text.clone(),
         };
         let compiled = compile(&main, &mut Folders(vec![self.folder.clone()]), options);
+        let compiled = compiled.map(|compiled| compiled.text);
         compiled.map_err(|errors| errors.iter().map(|error| format!("{error}\n")).collect())
+    }
+
+    /// Whether it loads code nobody knows before it runs. With LUAGEE_AOT_OPEN=1 all do.
+    pub fn loads_more(&self) -> bool {
+        let closed = Options {
+            closed: true,
+            ..Options::default()
+        };
+        opens_all() || self.translate(&closed).is_err()
     }
 
     /// Runs it on the interpreter.
@@ -139,8 +153,63 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }
 
-/// An executable that holds several programs.
-pub struct Batch(PathBuf);
+/// LUAGEE_AOT_OPEN=1 compiles every program as one that loads code nobody knows, unless a test says that it must not:
+/// they must do the same.
+pub fn opens_all() -> bool {
+    std::env::var_os("LUAGEE_AOT_OPEN").is_some()
+}
+
+/// Executables that hold several programs each, or one that loads each as it starts.
+pub struct Batch {
+    built: Vec<PathBuf>,
+    /// The programs of each. One that is alone needs not be named.
+    names: Vec<Vec<String>>,
+    loads: bool,
+}
+
+/// How much Rust goes into one executable when all programs may load more: rustc takes many times the memory for the
+/// forms of their functions that may be suspended.
+const OPEN_TEXT: usize = 4 << 20;
+
+/// Splits programs so that no part has much more text than that.
+fn parts(texts: Vec<(String, String)>) -> Vec<Vec<(String, String)>> {
+    let most = if opens_all() { OPEN_TEXT } else { usize::MAX };
+    let (mut parts, mut size) = (vec![Vec::new()], 0);
+    for text in texts {
+        if size > most {
+            parts.push(Vec::new());
+            size = 0;
+        }
+        size += text.1.len();
+        parts.last_mut().expect("the first is there").push(text);
+    }
+    parts
+}
+
+/// Runs the source that its arguments make up, after the chunk's name: bytes no argument may have are written in
+/// hexadecimal.
+const LAUNCHER: &str = r#"
+local pieces, i = { select(2, ...) }, 0
+local function byte(digits) return string.char(tonumber(digits, 16)) end
+local function read() i = i + 1 return pieces[i] and (pieces[i]:gsub("\1(%x%x)", byte)) end
+return assert(load(read, (...)))()
+"#;
+
+/// The arguments the launcher takes for a program.
+fn launched(program: &Program) -> Vec<String> {
+    // The longest that every system takes is some four times as long.
+    let pieces = program.text.chunks(10_000).map(|piece| {
+        let bytes = piece.iter().map(|&byte| match byte {
+            2..=0x7f => char::from(byte).to_string(),
+            _ => format!("\u{1}{byte:02x}"),
+        });
+        bytes.collect()
+    });
+    [format!("@{}", program.chunk)]
+        .into_iter()
+        .chain(pieces)
+        .collect()
+}
 
 /// What is run of an executable for another system: `wasmtime compile` makes of it what `wasmtime run` need not compile
 /// again for each program.
@@ -160,6 +229,38 @@ fn prepared(built: PathBuf) -> PathBuf {
 }
 
 impl Batch {
+    /// An executable that knows nothing of the programs it is given.
+    pub fn launcher(fuel: bool) -> Batch {
+        static BUILT: [OnceLock<Vec<PathBuf>>; 2] = [const { OnceLock::new() }; 2];
+        let built = BUILT[usize::from(fuel)].get_or_init(|| {
+            let options = Options {
+                fuel,
+                ..Options::default()
+            };
+            let name = if fuel { "launcher_fuel" } else { "launcher" };
+            Batch::launcher_with(name, &options).built
+        });
+        Batch {
+            built: built.clone(),
+            names: Vec::new(),
+            loads: true,
+        }
+    }
+
+    /// The same with other options.
+    pub fn launcher_with(name: &str, options: &Options) -> Batch {
+        let launcher = Program {
+            name: "launcher".to_owned(),
+            folder: PathBuf::new(),
+            chunk: "launcher.lua".to_owned(),
+            text: LAUNCHER.into(),
+        };
+        Batch {
+            loads: true,
+            ..Batch::build(name, &[launcher], options)
+        }
+    }
+
     /// Compiles programs; `name` keeps apart what tests that run side by side build.
     pub fn build(name: &str, programs: &[Program], options: &Options) -> Batch {
         let translated = each(programs, |program| {
@@ -190,21 +291,50 @@ impl Batch {
         } else {
             "target"
         };
-        let build = Build {
-            name: format!("test-{name}"),
-            target: folder.join(shared),
-            folder: folder.join(name),
-            level: 1,
-            whole: false,
-            processor: "native".to_owned(),
-            system: std::env::var("LUAGEE_AOT_TARGET").ok(),
-            fuel: options.fuel,
+        let parts = parts(texts);
+        let mut batch = Batch {
+            built: Vec::new(),
+            names: Vec::new(),
+            loads: false,
         };
-        build.write(&texts).expect("the project's files");
-        let built = build
-            .run()
-            .unwrap_or_else(|e| panic!("the generated code does not build:\n{e}"));
-        Batch(prepared(built))
+        for (i, texts) in parts.iter().enumerate() {
+            let name = match i {
+                0 => name.to_owned(),
+                _ => format!("{name}_{i}"),
+            };
+            let build = Build {
+                target: folder.join(shared),
+                folder: folder.join(&name),
+                name: format!("test-{name}"),
+                level: 1,
+                whole: false,
+                processor: "native".to_owned(),
+                system: std::env::var("LUAGEE_AOT_TARGET").ok(),
+                fuel: options.fuel,
+            };
+            build.write(texts).expect("the project's files");
+            let built = build
+                .run()
+                .unwrap_or_else(|e| panic!("the generated code does not build:\n{e}"));
+            batch.built.push(prepared(built));
+            let names = texts.iter().map(|(name, _)| name.clone());
+            batch.names.push(names.collect());
+        }
+        batch
+    }
+
+    /// Which executable a program is in.
+    fn part(&self, program: &Program) -> usize {
+        let part = self
+            .names
+            .iter()
+            .position(|names| names.contains(&program.name));
+        part.unwrap_or(0)
+    }
+
+    /// The executable's own bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        std::fs::read(&self.built[0]).expect("the executable")
     }
 
     pub fn run(&self, program: &Program, variables: &[(&str, &str)]) -> Ended {
@@ -226,25 +356,33 @@ impl Batch {
         )
     }
 
-    /// Runs a program that may map so many bytes of memory besides its stack, where the system can hold it to that.
+    /// Runs a program that may map so many bytes of memory besides its stack, where the system can hold it to that. Its
+    /// error is there with all its lines.
     pub fn run_within(&self, room: usize, program: &Program, variables: &[(&str, &str)]) -> Ended {
-        if cfg!(not(target_os = "linux")) || std::env::var_os("LUAGEE_AOT_RUNNER").is_some() {
-            return self.run(program, variables);
+        let elsewhere = std::env::var_os("LUAGEE_AOT_RUNNER").is_some();
+        let (ended, said) = if cfg!(not(target_os = "linux")) || elsewhere {
+            self.run_saying(program, variables)
+        } else {
+            let mapped = (luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + room) >> 10;
+            let mut command = Command::new("sh");
+            let limited = format!("ulimit -v {mapped} && exec \"$0\" \"$@\"");
+            command.args(["-c", &limited]);
+            command.arg(&self.built[self.part(program)]);
+            // Else glibc reserves 128 MiB for each thread, of which hardly anything is used.
+            command.env("MALLOC_ARENA_MAX", "1");
+            self.finish(command, program, variables)
+        };
+        Ended {
+            error: ended.error.map(|_| said.trim_end().to_owned()),
+            ..ended
         }
-        let mapped = (luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + room) >> 10;
-        let mut command = Command::new("sh");
-        let limited = format!("ulimit -v {mapped} && exec \"$0\" \"$@\"");
-        command.args(["-c", &limited]).arg(&self.0);
-        // Else glibc reserves 128 MiB for each thread, of which hardly anything is used.
-        command.env("MALLOC_ARENA_MAX", "1");
-        self.finish(command, program, variables).0
     }
 
     /// Runs a program; what it wrote to its error output is returned too.
     fn run_saying(&self, program: &Program, variables: &[(&str, &str)]) -> (Ended, String) {
         // Elsewhere than on this system another program runs it, and is told the variables: `wasmtime run`.
         let command = match std::env::var("LUAGEE_AOT_RUNNER") {
-            Err(_) => Command::new(&self.0),
+            Err(_) => Command::new(&self.built[self.part(program)]),
             Ok(runner) => {
                 let mut words = runner.split_whitespace();
                 let mut command = Command::new(words.next().expect("a runner"));
@@ -254,7 +392,11 @@ impl Batch {
                         .iter()
                         .map(|(name, value)| format!("--env={name}={value}")),
                 );
-                command.arg(&self.0);
+                if program.folder.is_dir() {
+                    command.arg(format!("--dir={}::/files", program.folder.display()));
+                    command.arg("--env=LUAGEE_AOT_PATH=/files");
+                }
+                command.arg(&self.built[self.part(program)]);
                 command
             }
         };
@@ -268,8 +410,14 @@ impl Batch {
         program: &Program,
         variables: &[(&str, &str)],
     ) -> (Ended, String) {
+        let args = match self.names.get(self.part(program)) {
+            _ if self.loads => launched(program),
+            Some(names) if names.len() > 1 => vec![program.name.clone()],
+            _ => Vec::new(),
+        };
         command
-            .arg(&program.name)
+            .args(args)
+            .env("LUAGEE_AOT_PATH", &program.folder)
             .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -316,7 +464,7 @@ impl Batch {
 
 impl Ended {
     /// Where another end first differs from this one.
-    fn difference(&self, other: &Ended) -> Option<String> {
+    pub fn difference(&self, other: &Ended) -> Option<String> {
         if self == other {
             return None;
         }

@@ -115,6 +115,62 @@ fn a_program_has_the_memory_it_was_built_for_unless_it_is_told_another_amount() 
 }
 
 #[test]
+fn a_program_that_loads_code_nobody_knows_says_why_and_is_refused_if_it_must_not() {
+    let source =
+        "print(loadstring('return ' .. select('#', ...))())\nrequire(tostring(select('#', ...)))";
+    let folder = folder("loads", &[("main.lua", source)]);
+    let reasons = [
+        "main.lua:1: source text that is not a constant: `\"return \" .. select(\"#\", ...)`",
+        "main.lua:2: require of a module whose name is not a constant: `tostring(select(\"#\", ...))`",
+    ];
+    let told = |kind: &str| reasons.map(|reason| format!("{kind}: {reason}\n")).concat();
+    let refused = (Some(1), String::new(), told("error"));
+    let args = ["-O", "1", "--closed", "main.lua"];
+    assert_eq!(tool(&folder, &args), refused);
+    assert!(!folder.join("main").exists());
+
+    let noted = (Some(0), String::new(), told("note"));
+    assert_eq!(tool(&folder, &["-O", "1", "main.lua"]), noted);
+    let (code, printed, said) = run(&folder, &folder.join("main"), &["a", "b"]);
+    assert_eq!((code, &*printed), (Some(1), "2\n"));
+    assert_eq!(
+        said,
+        "main.lua:2: module '2' not found:\n\tno field package.preload['2']\n\tno module '2'\n"
+    );
+}
+
+#[test]
+fn a_program_looks_for_files_beside_itself_unless_it_is_told_where() {
+    let source = "for i = 1, 3 do print(select(2, pcall(dofile, 'part' .. #tostring(i)))) end";
+    let folder = folder("files", &[("main.lua", source)]);
+    let args = ["-O", "1", "--modules", "2", "main.lua"];
+    assert_eq!(tool(&folder, &args).0, Some(0));
+    let given = |paths: Option<std::ffi::OsString>| {
+        let output = Command::new(folder.join("main"))
+            .env_remove("LUAGEE_AOT_PATH")
+            .envs(paths.map(|paths| ("LUAGEE_AOT_PATH", paths)))
+            // Where it is started from is no place to look.
+            .current_dir(folder.join("src"))
+            .output()
+            .expect("the program runs");
+        let text = |bytes| String::from_utf8(bytes).expect("text");
+        (text(output.stdout), text(output.stderr))
+    };
+    std::fs::write(folder.join("src/part1.lua"), "return 'in a folder'").expect("a file");
+    let missing = "module 'part1' not found\n".repeat(3);
+    assert_eq!(given(None), (missing, String::new()));
+
+    // The third is one source more than it may load.
+    let limit = "more modules were loaded than a script may load\n";
+    let twice = |text: &str| (format!("{text}\n").repeat(2), limit.to_owned());
+    std::fs::write(folder.join("part1.lua"), "return 'beside it'").expect("a file");
+    assert_eq!(given(None), twice("beside it"));
+    let paths = std::env::join_paths([folder.join("none"), folder.join("src")]);
+    let paths = paths.expect("a list of folders");
+    assert_eq!(given(Some(paths)), twice("in a folder"));
+}
+
+#[test]
 fn a_program_ends_when_nobody_reads_its_output_any_more() {
     let folder = folder("endless", &[("main.lua", "while true do print('y') end")]);
     let quiet = (Some(0), String::new(), String::new());
@@ -236,7 +292,7 @@ fn what_is_wrong_with_the_source_is_told_in_one_line() {
     );
     fails(
         &folder,
-        &["asked.lua"],
+        &["--closed", "asked.lua"],
         "error: asked.lua:2: source text that is not a constant: `...`",
     );
     fails(
@@ -343,6 +399,7 @@ fn nothing_is_built_when_one_of_several_programs_does_not_compile() {
         "new",
         "-o",
         "all",
+        "--closed",
         "good.lua",
         "bad.lua",
         "worse.lua",

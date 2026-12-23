@@ -1,6 +1,6 @@
 //! A Rust host around a compiled program. `host/lib.rs` holds its tests; here they become a project of their own and
-//! run: against the program compiled from `host/scripts/`, with and without fuel, and against the interpreter, which
-//! the same tests must find no different.
+//! run: against the program compiled from `host/scripts/`, with and without fuel, as one that may load more, and against
+//! the interpreter, which the same tests must find no different.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,18 +33,23 @@ fn scripts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/scripts")
 }
 
-/// The program for each of the project's modules: of the scripts, and of one whose host gives only what is its own.
-fn translate(fuel: bool) -> [(&'static str, String); 2] {
+/// The program for each of the project's modules: of the scripts, whose host may load more, and of one whose host gives
+/// only what is its own.
+fn translate(fuel: bool, loads_more: bool) -> [(&'static str, String); 2] {
     let objects = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/objects");
     [
-        ("program", translate_folder(&scripts(), false, fuel)),
-        ("objects", translate_folder(&objects, true, fuel)),
+        (
+            "program",
+            translate_folder(&scripts(), false, loads_more, fuel),
+        ),
+        ("objects", translate_folder(&objects, true, false, fuel)),
     ]
 }
 
-fn translate_folder(folder: &Path, gives_its_own: bool, fuel: bool) -> String {
+fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: bool) -> String {
     let host = Host {
         gives_its_own,
+        loads_more,
         gives: FUNCTIONS
             .map(|name| (name.to_owned(), Given::Function))
             .into_iter()
@@ -81,7 +86,8 @@ fn translate_folder(folder: &Path, gives_its_own: bool, fuel: bool) -> String {
         &mut Folders(vec![folder.to_owned()]),
         &options,
     );
-    compiled.unwrap_or_else(|errors| panic!("the scripts do not compile: {errors:#?}"))
+    let compiled = compiled.unwrap_or_else(|e| panic!("the scripts do not compile: {e:#?}"));
+    compiled.text
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -125,7 +131,7 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
     }
     let manifest = format!(
         "[package]\nname = \"host\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-         [features]\ninterpreter = [\"counts\", \"send\"]\nfuel = [\"counts\", \"luagee_aot/fuel\"]\nsend = [\"luagee_aot/send\"]\ncounts = []\n\n\
+         [features]\ninterpreter = [\"counts\", \"send\"]\nfuel = [\"counts\", \"luagee_aot/fuel\"]\nsend = [\"luagee_aot/send\"]\nopen = []\ncounts = []\n\n\
          [dependencies]\nluagee = {{ path = {:?} }}\nluagee_aot = {{ path = {own:?}, default-features = false }}\n\n\
          [profile.dev]\nopt-level = 1\ndebug = false\n",
         own.join("../luagee")
@@ -154,12 +160,17 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
 
 #[test]
 fn a_host_drives_a_compiled_program() {
-    run("host", "", &translate(false));
+    run("host", "", &translate(false, false));
 }
 
 #[test]
 fn a_host_drives_a_compiled_program_that_counts_fuel_and_changes_threads() {
-    run("host_fuel", "fuel,send", &translate(true));
+    run("host_fuel", "fuel,send", &translate(true, false));
+}
+
+#[test]
+fn a_host_loads_sources_nobody_compiled_into_a_compiled_program() {
+    run("host_open", "open,fuel,send", &translate(true, true));
 }
 
 #[test]

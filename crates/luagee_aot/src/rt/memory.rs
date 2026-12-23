@@ -195,6 +195,11 @@ impl Vm {
         length > self.longest_unasked()
     }
 
+    /// How many bytes more there may be, for work that has a limit of its own.
+    pub(super) fn memory_left(&self) -> usize {
+        usize::try_from(self.x.room(self.debt)).unwrap_or(0)
+    }
+
     /// The longest text there may be now: [`check_length`](Vm::check_length) fails for any longer one.
     pub(super) fn longest_text(&self) -> usize {
         let room = usize::try_from(self.x.room(self.debt)).unwrap_or(0);
@@ -261,7 +266,7 @@ impl Vm {
         let traces = x.traces.iter().chain([&x.trace]).map(trace::Trace::size);
         let buffers = x.scratch.capacity() + x.out.capacity() + x.cell_marks.capacity();
         let values = x.pins.capacity() + x.roots.capacity();
-        let hosted = x.hosted.size();
+        let hosted = x.hosted.size() + x.loads.size();
         bytes_of(&self.stack)
             + bytes_of(&self.s)
             + bytes_of(&self.n)

@@ -1,0 +1,3 @@
+local name = ...
+seen_by_a_part = (seen_by_a_part or 0) + 1
+return { name = name, known = require("known"), double = function(x) return x * 2 end }

@@ -289,3 +289,9 @@ fn loops_over_changing_tables_end_as_on_the_interpreter() {
 fn loops_that_count_fuel_end_the_same() {
     check("loops_fuel", true);
 }
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}

@@ -27,6 +27,7 @@ fn bench() -> PathBuf {
 fn counting_fuel(fuel: bool) -> Options {
     Options {
         fuel,
+        closed: true,
         ..Options::default()
     }
 }
@@ -72,6 +73,38 @@ fn conformance_scripts_that_count_fuel_print_what_is_recorded() {
     conformance("conformance_fuel", true);
 }
 
+/// With all their lines, those that load code nobody knows before they run.
+#[test]
+fn conformance_scripts_that_load_code_print_what_is_recorded() {
+    let mut programs = Program::all(&root().join("crates/luagee/tests/conformance"));
+    let wanted = support::each(&programs, Program::loads_more);
+    let mut wanted = wanted.into_iter();
+    programs.retain(|_| wanted.next() == Some(true));
+    assert!(programs.len() > 10, "only {} do", programs.len());
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("conformance_open", &programs, &options);
+    batch.check(&programs, Program::recorded, &[PLAIN, SEEDS[1], STRESS]);
+}
+
+/// All of it as sources that show only when a program runs.
+#[test]
+fn conformance_scripts_loaded_at_run_time_print_what_is_recorded() {
+    let mut programs = Program::all(&root().join("crates/luagee/tests/conformance"));
+    let batches = [false, true].map(Batch::launcher);
+    batches[0].check(&programs, Program::recorded, &[PLAIN, SEEDS[1]]);
+    batches[1].check(&programs, Program::recorded, &[SEEDS[0]]);
+    // They take so many steps that a collection at each would make most of what all the others take together.
+    let long = [
+        "error_variable_names_preserve_bytes_before_nul",
+        "func_calls",
+    ];
+    programs.retain(|program| !long.contains(&&*program.name));
+    batches[1].check(&programs, Program::recorded, &[STRESS]);
+}
+
 /// The programs below a folder of `tools/bench` that have a recorded output, by their paths from there.
 fn recorded(folder: &Path, programs: &mut Vec<Program>) {
     let outputs = Program::all(folder)
@@ -103,7 +136,11 @@ fn benchmarks(name: &str, fuel: bool) -> (Vec<Program>, Batch) {
         "the benchmark programs moved: only {} are left",
         programs.len()
     );
-    let batch = Batch::build(name, &programs, &counting_fuel(fuel));
+    let options = Options {
+        closed: !support::opens_all(),
+        ..counting_fuel(fuel)
+    };
+    let batch = Batch::build(name, &programs, &options);
     (programs, batch)
 }
 

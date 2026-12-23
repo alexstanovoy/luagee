@@ -90,6 +90,10 @@ impl Flow<'_> {
 
     /// A field a table has from the start.
     pub(super) fn seed(&mut self, c: usize, name: &str, ty: &Ty) {
+        if self.open {
+            // Whatever was there, anybody may have put something else in its place.
+            return;
+        }
         let name = Name::from(name.as_bytes());
         let loc = self.field(c, &name);
         self.join(loc, ty);
@@ -114,6 +118,10 @@ impl Flow<'_> {
 
     /// Calls whose meaning is in their place: the loaders, and what asks for the calling function.
     pub(super) fn special_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
+        if self.open {
+            self.find_known_file(e, &given);
+            return self.call(f, &given, e.id, false);
+        }
         if f.functions().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
             self.unreached.insert(e.id);
             return Many::one(Ty::BOTTOM);
@@ -192,6 +200,42 @@ impl Flow<'_> {
         }
     }
 
+    /// Compiles the file a call seems to load, in a program that finds out only as it runs: it takes what was compiled
+    /// for such a name before it looks for a source.
+    fn find_known_file(&mut self, e: &Expr, given: &Many) {
+        let Some(name) = self.spelled(e).map(<[u8]>::to_vec) else {
+            return;
+        };
+        // `pcall(require, "name")`, too.
+        let (name, path) = match (&name[..], &e.kind) {
+            (b"pcall" | b"xpcall", Kind::Call(_, args)) => match args.first().map(|a| &a.kind) {
+                Some(Kind::Global(name)) => (name.to_vec(), given.get(1)),
+                _ => return,
+            },
+            _ => (name, given.get(0)),
+        };
+        let what = match &name[..] {
+            b"require" => "require",
+            b"dofile" | b"loadfile" => "file",
+            _ => return,
+        };
+        for name in self.chunk_names(e.id, &path, what) {
+            let path = String::from_utf8_lossy(&name).into_owned();
+            let (key, source) = if what == "require" {
+                (path.replace('.', "/"), self.resolver.module(&path))
+            } else {
+                (path.clone(), self.resolver.file(&path))
+            };
+            let key = Name::from(key.as_bytes());
+            if let (Some(source), false) = (source, self.known_files.contains_key(&key))
+                && let Some(f) = self.chunk(e.id, &source)
+            {
+                self.known_files.insert(key, f);
+                self.reach(f);
+            }
+        }
+    }
+
     /// The expression numbered `site` asks for something only a run could tell.
     pub(super) fn fail(&mut self, site: usize, what: &str) {
         self.report(site, what, true);
@@ -209,8 +253,8 @@ impl Flow<'_> {
             what: what.to_owned(),
             certain,
         };
-        // What reaches `anyone` is reported where it comes from.
-        if self.cur != self.anyone && !self.failures.contains(&failure) {
+        // What reaches `anyone` is reported where it comes from. In an open world there is an answer to everything.
+        if !self.open && self.cur != self.anyone && !self.failures.contains(&failure) {
             self.failures.push(failure);
         }
     }

@@ -1,5 +1,6 @@
-//! What the compiler refuses, and how it says so: every refusal names the file, the line and the expression. Nothing here
-//! is built or run.
+//! What the compiler refuses when a program must know all its code, and how it says so: every refusal names the file,
+//! the line and the expression. For any other program the same are the reasons why it brings along what loads code at run
+//! time. Nothing here is built or run.
 
 use std::path::PathBuf;
 
@@ -53,8 +54,30 @@ fn compiled(
         name: b"@main.lua".to_vec(),
         text: text.as_bytes().to_vec(),
     };
-    let result = compile(&main, &mut Files(files), options);
-    result.map_err(|errors| errors.iter().map(ToString::to_string).collect())
+    let options = Options {
+        closed: true,
+        ..options.clone()
+    };
+    let result = compile(&main, &mut Files(files), &options).map(|compiled| compiled.text);
+    let refused: Result<String, Vec<String>> =
+        result.map_err(|errors| errors.iter().map(ToString::to_string).collect());
+    // Unless it is told not to, it compiles the program all the same, and gives the same reasons.
+    let options = Options {
+        closed: false,
+        ..options
+    };
+    if let Ok(compiled) = compile(&main, &mut Files(files), &options) {
+        let told = compiled.loads.iter().map(ToString::to_string);
+        let told: Vec<String> = told.collect();
+        assert_eq!(told, refused.clone().err().unwrap_or_default());
+        let loads = compiled.text.contains("LOADING");
+        assert_eq!(
+            loads,
+            refused.is_err(),
+            "it brings that only if it needs it"
+        );
+    }
+    refused
 }
 
 fn refusals(text: &str, files: &'static [(&'static str, &'static str)]) -> Vec<String> {

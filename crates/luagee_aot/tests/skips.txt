@@ -1,5 +1,6 @@
-# What the ahead-of-time compiler refuses in the interpreter's conformance corpus (`crates/luagee/tests/conformance`)
-# and in the borrowed suites (`crates/luagee/tests/suites`), besides what that folder's own `skips.txt` lists:
+# What the ahead-of-time compiler refuses when a program must know all its code (`--closed`), in the interpreter's
+# conformance corpus (`crates/luagee/tests/conformance`) and in the borrowed suites (`crates/luagee/tests/suites`),
+# besides what that folder's own `skips.txt` lists; other tests compile the same files with nothing left out:
 # `skip TARGET -- CLASS: why`, in that file's grammar. The rest of each file runs without these lines, and the compiler
 # must still refuse each target: one that starts to compile fails the tests. `omit` lines are not refused themselves, but
 # need what a refused line would have made.

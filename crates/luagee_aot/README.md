@@ -1,6 +1,6 @@
 # `luagee_aot`
 
-An ahead-of-time compiler from Lua 5.1 / LuaJIT-dialect source to safe Rust. It reads a program and every module the program can load, and writes one Rust module that does the same. There is no interpreter behind the result: what it cannot compile, it refuses, naming the file, the line and the expression.
+An ahead-of-time compiler from Lua 5.1 / LuaJIT-dialect source to safe Rust. It reads a program and every module the program can load, and writes one Rust module that does the same. There is no interpreter behind the result, unless the program loads code that nobody can know before it runs: then it brings along what runs that, and only that, over the same values.
 
 - **Safe**: the compiler, the runtime and every line of generated code are under `#![forbid(unsafe_code)]`.
 - **Deterministic**: a compiled program prints what [`luagee`](../luagee) prints, whatever the hash seed, the moment of a collection or the processor.
@@ -30,7 +30,7 @@ use luagee_aot::host::{Keys, Limits, Lua}; // was: use luagee::{Keys, Limits, Lu
 mod scripts; // generated
 
 let mut lua = Lua::open(&scripts::PROGRAM, Limits::DEFAULT, keys);
-let chunk = lua.load("bot.lua", BOT_SOURCE)?; // finds what was compiled from this name and text
+let chunk = lua.load("bot.lua", BOT_SOURCE)?; // what was compiled from this name and text
 lua.call(chunk, &[])?;
 ```
 
@@ -44,18 +44,22 @@ The compiler is told what the host gives (`Host::gives`: functions and values, b
 
 Requires Rust 1.88.
 
-## What it refuses
+## Code that shows only when the program runs
 
-A program is closed when it is compiled. `require`, `dofile`, `loadfile`, `loadstring` and `load` are resolved then: constants, expressions the compiler can evaluate, names built from known parts (a `require` whose beginning is known brings every module that begins so), and files relative to whatever a host's function always returns. Everything else is an error, never a stub:
+A program is compiled whole when all its code can be known: `require`, `dofile`, `loadfile`, `loadstring` and `load` of constants, of expressions the compiler can evaluate, of names built from known parts (a `require` whose beginning is known brings every module that begins so), and of files relative to whatever a host's function always returns. Most programs are of this kind, and nothing below is in them: no interpreter, no parser, no check whether something was replaced.
+
+Any other program is compiled all the same, and brings along what loads and runs the rest. The compiler says what made it do so:
 
 ```text
-error: main.lua:2: source text that is not a constant: `"return " .. n`
-error: eval:3: source text that is not a constant: `"return \" .. text`
-error: main.lua:1: require of a module whose name is not a constant: `tostring(math.random(3))`
-error: main.lua:1: dofile of a file that is not there: config.lua: `dofile("config.lua")`
+note: main.lua:2: source text that is not a constant: `"return " .. n`
+note: main.lua:7: require of a module whose name is not a constant: `tostring(math.random(3))`
 ```
 
-Refused as well: loaders called by other functions that do not show what they load (`pcall(loadstring, text)`; `pcall(require, "name")` is fine), `load` with a function that reads the source, `getfenv` of a level that is not known to be 0, 1 or 2, `setfenv` of one that is not known to be 1 or 2, a level from 1 on that another function passes on (`pcall(getfenv, 2)`), and searchers added to `package.loaders`. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
+Such a program can do whatever the interpreter can: load any text, by a function that reads it, too; look for modules whose names it computes, with searchers of its own in `package.loaders`; ask for the environment of any level, and set it. What it loads works on the same tables, functions, coroutines and globals as what was compiled, under the same limits on fuel, memory and sources, and nothing is ever copied from one to the other. Loaded code takes one to five times as long as on the interpreter: it is there to be right, not fast. Compiled code stays compiled, but takes less for granted: anyone may call its functions with anything, replace what it called a moment ago, and change every table that is within reach.
+
+`--closed` refuses these programs instead, with the same words as errors. Do that where code must not come from anywhere but the build. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
+
+A program looks for files it was not compiled with in the folders `LUAGEE_AOT_PATH` lists, or in the one its executable is in. A host gives them with `set_loader`, as on the interpreter, and its `load` takes any source if the compiler was told so (`Host::loads_more`). `--modules COUNT` raises how many sources a program may load in its life.
 
 A module `require` does not find is an error of the run, as programs test for modules with `pcall`.
 
@@ -69,6 +73,7 @@ A module `require` does not find is an error of the run, as programs test for mo
 | Plan | [`plan.rs`](src/compile/plan.rs) | Integers, doubles or tagged values for each place; slots for fields; which calls can collect, fail or yield. |
 | Print | [`emit/`](src/compile/emit) | Rust, one function for each of Lua's. |
 | Run | [`rt/`](src/rt) | Tagged 8-byte values, objects in arenas, a mark-and-sweep collector, the library. |
+| Load | [`rt/dynamic/`](src/rt/dynamic) | For programs that need it: the interpreter checks a source, its tree becomes a list of instructions, and those run on the same stack and values. |
 
 rustc and LLVM do everything else; there is no code generator, no register allocator and no intermediate language of our own. Types come from the analysis alone, never from a profile or from annotations. Where a type is not known the code checks it and goes on with a general operation; nothing is ever undone.
 
@@ -91,32 +96,35 @@ A program compiled with `--fuel` pays about one unit for each operation the inte
 
 The limit is the interpreter's `Limits::memory`, with its meaning: a collection that finds more alive ends the program, and between collections it may hold a quarter more. Tables, strings, closures, captured variables, coroutines with their code and stacks, buffers and what a host's objects say they retain all count, as does the room the runtime keeps for later. Whatever can be large is checked before it is allocated, so a program ends by its own limit and not by the system's. No `pcall` catches that; a host gets `Error::Limit(Limit::Memory)` and can go on with the interpreter, whose next call collects what the last one left.
 
+In a program that loads code, that code and what checks it count as well.
+
 Making an object costs nothing more for all that: the collector counted bytes before there was a limit. What grows seldom (arenas, tables, stacks) looks at the limit when it grows, and text only from 64 KiB on. Programs need about as much memory as on the interpreter, and most need less.
 
 ## Where it differs from the interpreter
-
-Besides what it refuses:
 
 - **Work without an effect is left out**: a pure call whose result nobody uses is not made.
 - **Calls in tail position take native stack.** A function that calls itself so is a loop, however often; others nest about 640,000 deep, or as deep as a host's `Limits` say, then raise `stack overflow`. A call that was compiled away takes no part in that.
 - **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block.
 - **The callbacks of `table.sort` and `string.gsub` cannot yield.**
 - **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`.
-- **A pattern that is a constant** may be as complex as it likes: the interpreter's limit holds for those a run computes. `package.loaders` is empty.
+- **A pattern that is a constant** may be as complex as it likes: the interpreter's limit holds for those a run computes. `package.loaders` is empty in a program that knows all its code.
 - **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
 - **A `for` loop whose limit may be any number** counts at least 2^48 rounds, which takes days, and then ends with an error.
 - **While a module loads**, `package.loaded` has nothing under its name. A module that requires itself, by way of others or not, gets the interpreter's error.
 - **Fuel** has other prices.
-- **A host** calls what the program handed over or what it takes by name, and nothing else. It cannot give a program the table of its globals, where the compiler left only some of them. While one of its functions runs, nothing is collected, and what it does outside a call costs no fuel.
+- **A host** calls what the program handed over or what it takes by name, and nothing else. It cannot give a program the table of its globals, where the compiler left only some of them. Neither holds for a program that may load more. While one of its functions runs, nothing is collected, and what it does outside a call costs no fuel.
 
 ## Tests
 
 `cargo test -p luagee_aot --profile test-release` compiles programs and runs them: without and with fuel, under other hash seeds, and with a collection at every chance. Then what was collected stays empty instead of being used again, and a program stops where it goes on with it all the same. What they print is compared with what is recorded, or with the interpreter's output for the same text.
 
-- **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Lines that are refused are listed in [`tests/skips.txt`](tests/skips.txt), and must still be refused.
+- **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Programs that must know all their code leave out the lines listed in [`tests/skips.txt`](tests/skips.txt), which must still be refused; the same files run whole where they may load code.
+- **All of those once more as code that is loaded**: one small program is given each source when it starts, and may know nothing of it. [`tests/loaded`](tests/loaded) has programs for the border between the two: values, errors, metatables, coroutines, environments and modules that go through it both ways.
 - **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
 - **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
 - **Programs that want all the memory there is**: the interpreter's hostile corpus, and a program for each way to ask for more, under a limit of the system's own (`ulimit -v`) a little above theirs; and programs that make garbage in every place there is, in 2 MiB.
 - **A Rust host's tests**, the same for a compiled program and for the interpreter; and the tool's own, for what it says and writes.
+
+`LUAGEE_AOT_OPEN=1` compiles every program of these tests as one that may load more: they must do the same, and it takes a few times as long.
 
 `tools/wasm.sh aot` runs the programs on 32-bit WebAssembly.

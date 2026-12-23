@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use super::call::Args;
+use super::dynamic::LOADED;
 use super::error::{R, Site, Thrown};
 pub use super::share::Body;
 use super::share::{Lent, Shared};
@@ -298,11 +299,18 @@ impl Vm {
     pub fn resumable(&self, f: Value) -> Option<Entry> {
         match self.funcs[f.at()].proto {
             native @ NATIVE.. => super::lib::coroutine::resumable(Value::func(native - NATIVE)),
+            LOADED.. => self.x.program.loading.map(|loading| loading.resumable),
             proto => self.x.program.protos[proto as usize].resumable,
         }
     }
 
     pub fn new_thread(&mut self, function: Value) -> Value {
+        let co = self.place_thread(function);
+        self.x.loads.inherit(self.x.current, co.at() as u32);
+        co
+    }
+
+    fn place_thread(&mut self, function: Value) -> Value {
         self.allocated(THREAD_SIZE);
         let thread = Thread::new(function, Status::Suspended);
         let index = self.x.free.threads.next;

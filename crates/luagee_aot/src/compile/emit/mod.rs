@@ -52,8 +52,12 @@ pub struct Options {
     /// error at run time.
     pub unreached: Vec<(String, u32)>,
     /// The limits of the program as a process, where whoever starts it does not say otherwise: its memory, its longest
-    /// string, and the math mode.
+    /// string, the math mode, and how much code it may load.
     pub limits: luagee::Limits,
+    /// Refuse a program that loads code nobody knows when it is compiled, rather than have it bring what runs that.
+    pub closed: bool,
+    /// Compile a program as one of those though it is none: it does the same, more slowly.
+    pub open: bool,
     /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
     pub longest: Option<usize>,
 }
@@ -243,6 +247,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
     }
     emit.by_value
         .extend(flow.modules.values().filter(|_| flow.by_value));
+    emit.by_value.extend(flow.known_files.values());
     let mut texts: HashMap<(FuncId, bool), Text> = HashMap::default();
     let reached: Vec<FuncId> = (0..flow.hir.funcs.len())
         .filter(|f| flow.infos[*f].reached)
@@ -1824,18 +1829,34 @@ impl Emit<'_, '_> {
                 writeln!(start, "vm.s[{slot}] = Value({:#x});", value.0).ok();
             }
         }
-        let mut chunks = String::new();
-        for f in flow.loadable() {
-            let chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
-            let (entries, text) = (self.entries(f), chunk.fingerprint);
-            writeln!(
-                chunks,
-                "Chunk {{ name: {:?}, text: {text:#x}, entry: {}, proto: {f} }},",
-                chunk.shown,
-                entries.replacen(", ", ", quick: ", 1)
-            )
-            .ok();
-        }
+        let chunk = |f: FuncId, name: &str| {
+            let text = flow.hir.chunks[flow.hir.funcs[f].chunk].fingerprint;
+            let entries = self.entries(f).replacen(", ", ", quick: ", 1);
+            format!("Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f} }},\n")
+        };
+        let shown = |f: FuncId| &flow.hir.chunks[flow.hir.funcs[f].chunk].shown;
+        let chunks: String = flow
+            .loadable()
+            .into_iter()
+            .map(|f| chunk(f, shown(f)))
+            .collect();
+        let files = flow.known_files.iter();
+        let files: String = files
+            .map(|(name, f)| chunk(*f, &String::from_utf8_lossy(name)))
+            .collect();
+        let loading = if flow.open {
+            "Some(&dynamic::LOADING)"
+        } else {
+            "None"
+        };
+        let limits = &self.options.limits;
+        let loads = match flow.open {
+            true => format!(
+                ".with_module_size({}).with_scripts_size({}).with_module_count({})",
+                limits.module_size, limits.scripts_size, limits.module_count
+            ),
+            false => String::new(),
+        };
         // Its keys are the last constant strings: numbers of other texts come after them.
         let mut layouts = String::new();
         for layout in &plan.layouts {
@@ -1887,7 +1908,7 @@ impl Emit<'_, '_> {
             .collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}),\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced(),
@@ -1905,9 +1926,9 @@ impl Emit<'_, '_> {
             plan.tables.pinned,
             plan.objects.count,
             plan.objects.pinned,
-            self.options.limits.memory,
-            self.options.limits.string_length,
-            self.options.limits.math_mode
+            limits.memory,
+            limits.string_length,
+            limits.math_mode
         )
         .ok();
         writeln!(out, "static S: [Site; {}] = [", self.sites.len()).ok();

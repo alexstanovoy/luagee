@@ -198,8 +198,16 @@ pub struct Entry {
     pub own_globals: bool,
 }
 
-/// Compiles chunks for a host to load and call: the result is the source of a Rust module, whose `PROGRAM` it opens.
-/// A `main` chunk, if there is one, is what the host runs first, and once.
+/// A program in Rust.
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    /// The source of a module, whose `PROGRAM` the runtime starts or a host opens.
+    pub text: String,
+    /// Why the program loads code only a run can tell, if it does: it brings along what runs that.
+    pub loads: Vec<Error>,
+}
+
+/// Compiles chunks for a host to load and call. A `main` chunk, if there is one, is what the host runs first, and once.
 ///
 /// # Errors
 ///
@@ -210,52 +218,90 @@ pub fn compile_hosted(
     entries: &[Entry],
     resolver: &mut dyn Resolver,
     options: &emit::Options,
-) -> Result<String, Vec<Error>> {
-    let mut hir = Hir {
-        limits: host.limits,
-        ..Hir::default()
-    };
+) -> Result<Compiled, Vec<Error>> {
     let nothing = Source {
         name: b"=host".to_vec(),
         text: Vec::new(),
     };
-    let mut errors = Vec::new();
-    let mut add = |source: &Source| match hir.add_chunk(&source.text, &source.name) {
-        Ok(f) => Some(f),
-        Err(message) => {
-            errors.push(Error::unparsed(source, &message));
-            None
-        }
-    };
-    let first = add(main.unwrap_or(&nothing));
-    let chunks: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| Some((add(&entry.source)?, &entry.source, entry.own_globals)))
+    let sources: Vec<&Source> = [main.unwrap_or(&nothing)]
+        .into_iter()
+        .chain(entries.iter().map(|entry| &entry.source))
         .collect();
-    let Some(first) = first.filter(|_| errors.is_empty()) else {
-        return Err(errors);
-    };
-    let mut flow = flow::Flow::new(hir, first, resolver);
-    flow.open_host(host, &chunks);
-    finish(flow, options)
+    either_way(options, host.loads_more, resolver, |resolver, open| {
+        let (hir, functions) = read(&sources, host.limits)?;
+        let mut flow = flow::Flow::new(hir, functions[0], resolver);
+        let chunks = entries.iter().zip(&functions[1..]);
+        let chunks: Vec<_> = chunks
+            .map(|(entry, f)| (*f, &entry.source, entry.own_globals))
+            .collect();
+        flow.open_host(host, &chunks);
+        if open {
+            flow.open_world();
+        }
+        finish(flow, options)
+    })
 }
 
-/// Compiles a program: its main chunk, and every chunk that can load. The result is the source of a Rust module whose
-/// `PROGRAM` the runtime starts.
+/// Compiles a program: its main chunk, and every chunk that can load.
+///
+/// What it loads that nobody can know yet is left to the run, unless the options say that it must not be; then it is an
+/// error, as is source that does not compile.
 ///
 /// # Errors
 ///
-/// Everything in the program that only a run could tell, and source that does not compile.
+/// Those.
 pub fn compile(
     main: &Source,
     resolver: &mut dyn Resolver,
     options: &emit::Options,
-) -> Result<String, Vec<Error>> {
-    let mut hir = Hir::default();
-    let f = hir
-        .add_chunk(&main.text, &main.name)
-        .map_err(|message| vec![Error::unparsed(main, &message)])?;
-    finish(flow::Flow::new(hir, f, resolver), options)
+) -> Result<Compiled, Vec<Error>> {
+    either_way(options, false, resolver, |resolver, open| {
+        let (hir, functions) = read(&[main], luagee::Limits::default())?;
+        let mut flow = flow::Flow::new(hir, functions[0], resolver);
+        if open {
+            flow.open_world();
+        }
+        finish(flow, options)
+    })
+}
+/// Reads the sources a program begins with: the function of each.
+fn read(sources: &[&Source], limits: luagee::Limits) -> Result<(Hir, Vec<FuncId>), Vec<Error>> {
+    let mut hir = Hir {
+        limits,
+        ..Hir::default()
+    };
+    let (mut functions, mut errors) = (Vec::new(), Vec::new());
+    for source in sources {
+        match hir.add_chunk(&source.text, &source.name) {
+            Ok(f) => functions.push(f),
+            Err(message) => errors.push(Error::unparsed(source, &message)),
+        }
+    }
+    if errors.is_empty() {
+        Ok((hir, functions))
+    } else {
+        Err(errors)
+    }
+}
+
+/// Compiles a program that knows all its code as such, and any other as one in an open world. That is only tried once
+/// the first is refused: a program that does not need it has nothing of it.
+fn either_way(
+    options: &emit::Options,
+    open: bool,
+    resolver: &mut dyn Resolver,
+    attempt: impl Fn(&mut dyn Resolver, bool) -> Result<String, Vec<Error>>,
+) -> Result<Compiled, Vec<Error>> {
+    let mut loads = Vec::new();
+    if !open && !options.open {
+        match attempt(resolver, false) {
+            Ok(text) => return Ok(Compiled { text, loads }),
+            Err(refused) if options.closed => return Err(refused),
+            Err(refused) => loads = refused,
+        }
+    }
+    let text = attempt(resolver, true)?;
+    Ok(Compiled { text, loads })
 }
 
 fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<String, Vec<Error>> {

@@ -4,6 +4,11 @@
 //! One place stands for all it holds, and one class for all tables of its own, whose fields are one place too. What it
 //! takes from the program by name (its hooks, its chunks) is given to it from the start; everything else a function or a
 //! table must be handed over for.
+//!
+//! A program that loads code nobody knows yet is in a world of the same kind, but an open one: such code has the
+//! globals, the library and through `debug.getinfo` every function, and may do with all of that what any code may. So
+//! what gets there is no longer told apart: each table that does joins the one class, and each function is one that
+//! anybody calls with anything, in any environment. What never gets there is known as well as in any other program.
 
 use super::super::Source;
 use super::super::hir::{FuncId, Name};
@@ -44,6 +49,8 @@ pub struct Host {
     /// Its functions give, and it calls the program's with, nothing but values of its own: never a table or a function
     /// that the program handed over. The more is known of what such a value is.
     pub gives_its_own: bool,
+    /// It loads chunks at run time that the compiler was not told of.
+    pub loads_more: bool,
     /// How large its sources may be, and how many variables their functions may capture.
     pub limits: luagee::Limits,
 }
@@ -103,6 +110,52 @@ impl Flow<'_> {
         self.seed_host();
     }
 
+    /// From here on code that nobody knows may do anything with what it can reach.
+    pub fn open_world(&mut self) {
+        if self.outside.is_none() {
+            self.open_host(&Host::default(), &[]);
+        }
+        let Some(outside) = &mut self.outside else {
+            unreachable!("made just now");
+        };
+        outside.given = outside.held;
+        let (class, held) = (outside.class, outside.held);
+        (self.open, self.traced) = (true, true);
+        (self.thrown, self.into, self.out) = (held, held, held);
+        let library: Vec<ClassId> = (1..lib::TABLES).collect();
+        self.unite(&[&[class], &library[..]].concat());
+        self.seed_host();
+    }
+
+    /// What a value becomes once it is among what the outside holds: any of its tables, any function.
+    pub(super) fn let_out(&mut self, ty: &Ty) -> Ty {
+        let Some(class) = self.outside.as_ref().map(|outside| outside.class) else {
+            return ty.clone();
+        };
+        let mut classes = self.classes_of(ty);
+        classes.retain(|c| *c != class);
+        if !classes.is_empty() {
+            classes.insert(0, class);
+            self.unite(&classes);
+        }
+        for f in ty.functions().iter().filter(|f| **f < BUILTIN) {
+            self.reach((f - FUNCTION) as FuncId);
+        }
+        let mut out = ty.without(TABLE | FUNC);
+        for (tag, stands) in [(TABLE, class as Obj), (FUNC, HOST)] {
+            if ty.has(tag) {
+                out.join(&Ty::obj(stands));
+            }
+        }
+        out
+    }
+
+    /// Whether a place is the one for all the outside holds.
+    pub(super) fn is_held(&self, loc: LocId) -> bool {
+        let held = self.outside.as_ref().map(|outside| outside.held);
+        self.open && held == Some(loc)
+    }
+
     /// Whether a class stands for the host's tables.
     pub fn is_outside(&self, c: ClassId) -> bool {
         self.outside
@@ -147,7 +200,7 @@ impl Flow<'_> {
 
     /// The functions a host may call: those it holds, and the chunks it loads.
     pub fn exported(&self) -> Vec<bool> {
-        let mut exported = vec![false; self.hir.funcs.len()];
+        let mut exported = vec![self.open; self.hir.funcs.len()];
         if let Some(outside) = &self.outside {
             let held = &self.locs[outside.held].ty;
             held.functions()
@@ -176,7 +229,8 @@ impl Flow<'_> {
             return;
         };
         let tables = Ty::obj(outside.class as Obj);
-        let any = Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER)
+        let threads = if self.open { ty::THREAD } else { 0 };
+        let any = Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER | threads)
             .or(&tables)
             .or(&Ty::obj(HOST));
         for place in [outside.held, outside.given, self.classes[outside.class].all] {
@@ -188,6 +242,11 @@ impl Flow<'_> {
             &tables.clone().or(&Ty::NIL),
         );
         self.join(self.classes[0].meta, &tables);
+        if self.open {
+            // It may have changed whatever was there.
+            self.outside = Some(outside);
+            return;
+        }
         for (_, globals) in &outside.chunks {
             if let Some(globals) = globals {
                 self.join(
@@ -230,7 +289,7 @@ impl Flow<'_> {
     }
 
     pub(super) fn call_host(&mut self, function: Obj, args: &Many, site: usize) -> Many {
-        match self.host_function(function) {
+        match self.host_function(function).filter(|_| !self.open) {
             Some(Given::Text(text)) => return Many::one(Ty::string(text)),
             Some(Given::Require) => {
                 let mut result = Ty::BOTTOM;
@@ -252,6 +311,10 @@ impl Flow<'_> {
         for ty in args.vals.iter().chain(&args.rest) {
             self.join(held, ty);
         }
+        if self.open {
+            self.yields.insert(site);
+            self.collects.insert(site);
+        }
         Many::any(self.read(given))
     }
 
@@ -259,7 +322,7 @@ impl Flow<'_> {
     pub fn gives_globals(&self) -> bool {
         self.outside.as_ref().is_some_and(|outside| {
             let given = &self.locs[outside.given].ty;
-            self.classes_of(given).contains(&GLOBALS)
+            self.open || self.classes_of(given).contains(&GLOBALS)
         })
     }
 
@@ -271,6 +334,30 @@ impl Flow<'_> {
         let (held, given, class) = (outside.held, outside.given, outside.class);
         let (chunks, takes) = (outside.chunks.clone(), outside.host.takes.clone());
         self.loops += 1;
+        if self.open {
+            // Every function there is, whoever made it; a coroutine may begin with it, too.
+            let given = Many::any(self.read(given));
+            for f in 0..self.infos.len() {
+                if self.infos[f].reached && f != self.anyone {
+                    self.bodies.insert(f);
+                    let results = self.call_function(f, &given, usize::MAX, true);
+                    let results = results.unwrap_or_default();
+                    for ty in results.vals.iter().chain(&results.rest) {
+                        self.join(held, ty);
+                    }
+                }
+            }
+            for f in chunks
+                .iter()
+                .map(|(f, _)| *f)
+                .filter(|f| !self.infos[*f].reached)
+                .collect::<Vec<_>>()
+            {
+                self.reach(f);
+            }
+            self.loops -= 1;
+            return;
+        }
         for (f, globals) in &chunks {
             let globals = globals.unwrap_or(GLOBALS);
             self.join(self.infos[*f].env, &Ty::obj(globals as Obj));

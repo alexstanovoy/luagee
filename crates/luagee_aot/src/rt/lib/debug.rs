@@ -1,9 +1,9 @@
 //! `debug`, reduced to what scripts log with, as the interpreter's: a function's source and lines, and tracebacks.
 
+use super::super::Vm;
 use super::super::call::{Args, Entry};
 use super::super::error::R;
 use super::super::value::{NIL, Value};
-use super::super::{NATIVE, Vm};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[("getinfo", getinfo), ("traceback", traceback)];
 
@@ -45,23 +45,19 @@ fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
 
 impl Vm {
     pub fn function_info(&mut self, f: Value, line: i64) -> R<Value> {
-        let proto = self.funcs[f.at()].proto;
         let info = self.table_with(0, 7)?;
-        let (source, what, defined, end): (&[u8], _, _, _) = if proto >= NATIVE {
-            (b"=[C]", "C", -1, -1)
-        } else {
-            let p = &self.x.program.protos[proto as usize];
-            let what = if p.line == 0 { "main" } else { "Lua" };
-            (
-                self.x.program.texts.get(p.source),
-                what,
-                i64::from(p.line),
-                i64::from(p.end_line),
-            )
+        let (source, what, defined, end) = match self.about(f) {
+            None => (b"=[C]".to_vec(), "C", -1, -1),
+            Some(about) => (
+                about.source.to_vec(),
+                if about.line == 0 { "main" } else { "Lua" },
+                i64::from(about.line),
+                i64::from(about.end_line),
+            ),
         };
-        let short = luagee::aot::chunk_id(source);
+        let short = luagee::aot::chunk_id(&source);
         for (name, text) in [
-            ("source", source),
+            ("source", &source[..]),
             ("short_src", short.as_bytes()),
             ("what", what.as_bytes()),
         ] {

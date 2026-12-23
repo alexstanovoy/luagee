@@ -6,8 +6,9 @@
 
 use luagee::Limit;
 
+use super::dynamic::is_loaded;
 use super::value::{NIL, Value};
-use super::{Program, Tm, Vm};
+use super::{Tm, Vm};
 
 pub type R<T> = Result<T, Thrown>;
 
@@ -119,21 +120,38 @@ impl Texts {
     }
 }
 
-impl Program {
+impl Vm {
+    /// A text of the program, or of what it loaded, by the chunk a site is in.
+    fn site_text(&self, site: &Site, number: u32) -> &[u8] {
+        if is_loaded(site.chunk) {
+            self.x.loads.text(site.chunk, number)
+        } else {
+            self.x.program.texts.get(number)
+        }
+    }
+
+    /// `chunk:line: `, as it goes in front of an error's message.
+    pub(super) fn position(&self, site: &Site) -> Vec<u8> {
+        let number = if is_loaded(site.chunk) { 0 } else { site.chunk };
+        let mut text = self.site_text(site, number).to_vec();
+        text.extend_from_slice(format!(":{}: ", site.line).as_bytes());
+        text
+    }
+
     /// How a site writes its operand `i`.
-    fn operand(&self, site: &Site, i: usize) -> &'static [u8] {
+    fn operand(&self, site: &Site, i: usize) -> &[u8] {
         let (first, count) = site.names;
         if i >= count as usize {
             return b"";
         }
-        EVENTS
-            .get((u32::MAX - first) as usize)
-            .copied()
-            .unwrap_or_else(|| self.texts.get(first + i as u32))
+        match EVENTS.get((u32::MAX - first) as usize) {
+            Some(event) => event,
+            None => self.site_text(site, first + i as u32),
+        }
     }
 
     /// What a call site calls its function: `kind 'name'` taken apart, up to a NUL as C's strings end.
-    pub(super) fn callee(&self, site: &Site) -> (&'static [u8], &'static [u8]) {
+    pub(super) fn callee(&self, site: &Site) -> (&[u8], &[u8]) {
         let described = self.operand(site, 0);
         let Some(space) = described.iter().position(|b| *b == b' ') else {
             return (b"", b"?");
@@ -206,7 +224,7 @@ impl Vm {
     #[cold]
     pub fn fail_on(&mut self, site: &Site, i: usize, verb: &str, value: Value) -> Thrown {
         let mut message = format!("attempt to {verb} ").into_bytes();
-        let name = self.x.program.operand(site, i);
+        let name = self.operand(site, i);
         let kind = value.type_name();
         if name.is_empty() {
             message.extend_from_slice(format!("a {kind} value").as_bytes());
@@ -235,8 +253,7 @@ impl Vm {
             self.trace_here(site);
         }
         if site.line != 0 && (self.x.err.is_str() || self.x.err.is_num()) {
-            let mut text = self.x.program.texts.get(site.chunk).to_vec();
-            text.extend_from_slice(format!(":{}: ", site.line).as_bytes());
+            let mut text = self.position(site);
             let length = if self.x.err.is_str() {
                 self.str_len(self.x.err)
             } else {
@@ -253,7 +270,7 @@ impl Vm {
 
     /// `attempt to call a nil value`, with the name the site has for the value.
     fn name_callee(&mut self, site: &Site) {
-        let name = self.x.program.operand(site, 0);
+        let name = self.operand(site, 0).to_vec();
         if name.is_empty() || name.starts_with(b"metamethod ") {
             return;
         }
@@ -262,7 +279,7 @@ impl Vm {
             return;
         };
         let mut text = b"attempt to call ".to_vec();
-        text.extend_from_slice(name);
+        text.extend_from_slice(&name);
         text.extend_from_slice(b" (");
         text.extend_from_slice(value);
         text.push(b')');
@@ -275,7 +292,7 @@ impl Vm {
         else {
             return;
         };
-        let (kind, name) = self.x.program.callee(site);
+        let (kind, name) = self.callee(site);
         let method = kind == b"method";
         let mut text = Vec::new();
         if method && i == 0 {

@@ -39,7 +39,7 @@ These features are absent from `luagee` today (either outside the Lua 5.1 + LuaJ
 
 These are explicit architectural non-goals that conflict with `luagee`'s safety, auditability, determinism, or containment guarantees:
 
-- **Code generation at run time (a JIT)**: `luagee` stays a pure bytecode interpreter so execution remains `#![forbid(unsafe_code)]`, auditable, deterministic, and portable to `wasm32-unknown-unknown`. Programs known when a host is built can be compiled ahead of time to safe Rust by a separate crate, [`luagee_aot`](../crates/luagee_aot/README.md), which keeps the limits on fuel and memory.
+- **Code generation at run time (a JIT)**: `luagee` stays a pure bytecode interpreter so execution remains `#![forbid(unsafe_code)]`, auditable, deterministic, and portable to `wasm32-unknown-unknown`. Programs can be compiled ahead of time to safe Rust by a separate crate, [`luagee_aot`](../crates/luagee_aot/README.md), which keeps the limits on fuel and memory; what they load while they run is interpreted.
 - **`unsafe` code or external runtime dependencies in core `luagee`**: `crates/luagee` keeps `#![forbid(unsafe_code)]` and zero runtime crates permanently (`unsafe` FFI stays strictly isolated inside `luagee_capi`).
 - **Ambient OS authority (`io`, `os`, `ffi`)**: no filesystem, clock, environment, process, network, or FFI access will be added to the core interpreter. Hosts that need capability-scoped functionality expose explicit, fuel-charged Rust or C callbacks.
 - **Precompiled bytecode loading and `string.dump`**: `load` and `loadstring` compile Lua source text only; binary bytecode chunks and `string.dump` are permanently refused to keep the bytecode verifier surface closed.

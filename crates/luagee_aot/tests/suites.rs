@@ -1,8 +1,9 @@
 //! Other implementations' test suites (the interpreter's own copies, see `crates/luagee/tests/suites.rs`), compiled:
 //! every file, and every case of LuaJIT's files, is a program of its own that ends as it does on the interpreter.
 //!
-//! Left out are what the interpreter's `skips.txt` lists and what the compiler refuses (`tests/skips.txt` here), which it
-//! must still refuse.
+//! Left out is what the interpreter's `skips.txt` lists. Programs that must know all their code are also without what the
+//! compiler then refuses (`tests/skips.txt` here), which it must still refuse; the same files run whole where they may
+//! load code.
 
 #[allow(dead_code, reason = "the interpreter's own tests use the rest")]
 #[path = "../../luagee/tests/support/suites.rs"]
@@ -23,12 +24,17 @@ const PUC: &str = "lua-5.1-tests";
 const LUAU: &str = "luau-conformance";
 const LUAJIT: &str = "luajit-test-cleanup";
 
-/// The two lists of one suite: what the interpreter leaves out, and what the compiler refuses.
-struct Lists([Skips; 2]);
+/// What is left out of one suite: what the interpreter leaves out, and what the compiler refuses.
+struct Lists(Vec<Skips>);
 
 impl Lists {
     fn of(suite: &str) -> Lists {
-        Lists([Skips::of(suite), Skips::read(&own_list(), suite)])
+        Lists(vec![Skips::of(suite), Skips::read(&own_list(), suite)])
+    }
+
+    /// For programs that may load code nobody knows.
+    fn of_open(suite: &str) -> Lists {
+        Lists(vec![Skips::of(suite)])
     }
 
     fn has(&self, file: &str, part: &Part) -> bool {
@@ -104,8 +110,7 @@ fn files(suite: &str, extension: &str) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn whole_files(suite: &str, extension: &str) -> Vec<Program> {
-    let lists = Lists::of(suite);
+fn whole_files(suite: &str, extension: &str, lists: &Lists) -> Vec<Program> {
     let files = files(suite, extension)
         .into_iter()
         .filter(|(file, _)| !lists.has(file, &Part::File));
@@ -185,17 +190,23 @@ fn luajit_cases(folder: &str, lists: &Lists, programs: &mut Vec<Program>) {
     }
 }
 
-fn check(name: &str, fuel: bool) {
-    let mut programs = whole_files(PUC, ".lua");
-    programs.extend(whole_files(LUAU, ".luau"));
-    luajit_cases("", &Lists::of(LUAJIT), &mut programs);
+fn all_of(lists: impl Fn(&str) -> Lists) -> Vec<Program> {
+    let mut programs = whole_files(PUC, ".lua", &lists(PUC));
+    programs.extend(whole_files(LUAU, ".luau", &lists(LUAU)));
+    luajit_cases("", &lists(LUAJIT), &mut programs);
     assert!(
         programs.len() > 400,
         "the suites lost programs: only {} are left",
         programs.len()
     );
+    programs
+}
+
+fn check(name: &str, fuel: bool) {
+    let programs = all_of(Lists::of);
     let options = Options {
         fuel,
+        closed: true,
         ..Options::default()
     };
     Batch::build(name, &programs, &options).check(
@@ -215,6 +226,41 @@ fn the_suites_that_count_fuel_end_as_on_the_interpreter() {
     check("suites_fuel", true);
 }
 
+/// With all their lines, those that load code nobody knows before they run. Luau's are descendants of the same files of
+/// PUC Lua and load the same: they run when all programs do.
+#[test]
+fn whole_files_that_load_code_end_as_on_the_interpreter() {
+    let mut programs = all_of(Lists::of_open);
+    if !support::opens_all() {
+        programs.retain(|program| !program.chunk.ends_with(".luau"));
+    }
+    let mut wanted = each(&programs, Program::loads_more).into_iter();
+    programs.retain(|_| wanted.next() == Some(true));
+    assert!(programs.len() > 10, "only {} do", programs.len());
+    // As the interpreter's own tests run them.
+    let limits = luagee::Limits::DEFAULT.with_module_count(1 << 16);
+    let options = Options {
+        limits,
+        ..Options::default()
+    };
+    let batch = Batch::build("suites_open", &programs, &options);
+    let expected = |program: &Program| program.interpret_within(limits).0;
+    batch.check(&programs, expected, &[PLAIN]);
+}
+
+/// Every file and case as a source that shows only when a program runs.
+#[test]
+fn the_suites_loaded_at_run_time_end_as_on_the_interpreter() {
+    let limits = luagee::Limits::DEFAULT.with_module_count(1 << 16);
+    let options = Options {
+        limits,
+        ..Options::default()
+    };
+    let expected = |program: &Program| program.interpret_within(limits).0;
+    let batch = Batch::launcher_with("suites_loaded", &options);
+    batch.check(&all_of(Lists::of_open), expected, &[PLAIN, SEEDS[1]]);
+}
+
 /// The collector misses nothing the programs still use, as far as they do not count what it leaves or take too long.
 #[test]
 fn the_luajit_cases_end_the_same_when_everything_dead_is_collected_at_every_chance() {
@@ -227,7 +273,8 @@ fn the_luajit_cases_end_the_same_when_everything_dead_is_collected_at_every_chan
     );
 }
 
-/// Each listed range, put back alone, makes the compiler refuse the file: without it the other tests compile it.
+/// Each listed range, put back alone, makes the compiler refuse a file that must know all its code: without it the other
+/// tests compile it so.
 #[test]
 fn what_is_listed_as_refused_is_refused() {
     let conformance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../luagee/tests/conformance");
@@ -261,7 +308,11 @@ fn what_is_listed_as_refused_is_refused() {
                     text,
                 },
             };
-            let compiles = program.translate(&Options::default()).is_ok();
+            let closed = Options {
+                closed: true,
+                ..Options::default()
+            };
+            let compiles = program.translate(&closed).is_ok();
             compiles.then(|| format!("skips.txt:{}: {} compiles now", entry.line, entry.file))
         }));
     }

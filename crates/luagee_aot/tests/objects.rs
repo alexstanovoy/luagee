@@ -464,3 +464,9 @@ fn objects_stay_what_they_are_while_others_come_and_go() {
 fn objects_stay_what_they_are_when_fuel_is_counted() {
     check("objects_fuel", true);
 }
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}

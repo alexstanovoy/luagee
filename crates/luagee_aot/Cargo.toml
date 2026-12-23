@@ -20,7 +20,7 @@ fuel = []
 send = []
 
 [dependencies]
-luagee = { path = "../luagee", version = "1.0.1", default-features = false }
+luagee = { path = "../luagee", version = "1.0.1", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 luagee = { path = "../luagee", default-features = false, features = ["fs"] }
@@ -51,7 +51,15 @@ name = "host"
 required-features = ["compiler"]
 
 [[test]]
+name = "loaded"
+required-features = ["compiler"]
+
+[[test]]
 name = "loops"
+required-features = ["compiler"]
+
+[[test]]
+name = "memory"
 required-features = ["compiler"]
 
 [[test]]

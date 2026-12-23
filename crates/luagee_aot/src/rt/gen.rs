@@ -5,6 +5,7 @@ use super::error::{R, Site, Thrown};
 use super::memory::bytes_of;
 use super::value::{NIL, Value};
 use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
+use luagee::Limit;
 
 /// Where a `pairs` loop is: a position, good as long as the array part keeps its length.
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +199,7 @@ impl Vm {
         let mut t = self.get(lib::LOADED, name);
         if !t.is_table() {
             // `a.b.c` is a field of a field of a global; tables on the way are made.
-            t = super::GLOBALS;
+            t = self.environment();
             for part in self.text(name).split(|b| *b == b'.') {
                 let key = self.str(part);
                 let mut next = self.get(t, key);
@@ -366,8 +367,11 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     if let Err(thrown) = outcome {
         let message = match (vm.caught(thrown), vm.ended()) {
             (Ok(error), _) => vm.uncaught(error),
-            (Err(_), Some(luagee::Limit::Memory)) => "out of memory".to_owned(),
-            (Err(_), _) => "out of fuel".to_owned(),
+            (Err(_), Some(Limit::Memory)) => "out of memory".to_owned(),
+            (Err(_), None | Some(Limit::FuelPerCall | Limit::FuelPerTick)) => {
+                "out of fuel".to_owned()
+            }
+            (Err(_), Some(limit)) => limit.to_string(),
         };
         vm.flush();
         eprintln!("{message}");

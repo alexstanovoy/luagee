@@ -1,13 +1,15 @@
-//! The base library. What loads code is the compiler's: those functions exist here only to say so.
+//! The base library. What loads code is the compiler's, or is with [`dynamic`](super::super::dynamic) where that does
+//! not know the code.
 
 use luagee::aot::{module_name, shown};
 
 use super::super::call::{Args, Entry};
+use super::super::dynamic::Loader;
 use super::super::error::{Kind, R, Thrown};
 use super::super::fuel::{BYTES, VALUES};
 use super::super::table::PROXY;
 use super::super::value::{FALSE, NIL, TRUE, Value};
-use super::super::{GLOBALS, NATIVE, Tm, UserData, Vm, num};
+use super::super::{NATIVE, Tm, UserData, Vm, num};
 use super::LOADED;
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
@@ -16,13 +18,13 @@ pub const MAX_RESULTS: usize = 8000;
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("assert", assert),
     ("collectgarbage", collectgarbage),
-    ("dofile", dynamic),
+    ("dofile", dofile),
     ("error", error),
     ("gcinfo", gcinfo),
     ("getfenv", getfenv),
     ("getmetatable", getmetatable),
     ("load", load),
-    ("loadfile", dynamic),
+    ("loadfile", loadfile),
     ("loadstring", load),
     ("newproxy", newproxy),
     ("print", print),
@@ -41,7 +43,7 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("next", next),
     ("pairs", pairs),
     ("ipairs", ipairs),
-    ("module", dynamic),
+    ("module", module),
     ("require", require),
 ];
 
@@ -54,26 +56,52 @@ pub const HIDDEN: &[(&str, Entry)] = &[
     ("wrap", super::coroutine::wrap_step),
 ];
 
-/// `load` of anything but text or a function; the compiler turns the others into calls, or refuses them.
-fn load(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
+/// `load`: a program that knows all its code only gets here with what is neither text nor a function, as the compiler
+/// turns the others into calls.
+fn load(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let source = vm.arg(a, 0);
-    if source.is_str() || source.is_func() {
-        dynamic(vm, this, a)
+    if let Some(loaded) = vm.load_with(Loader::Load, a) {
+        loaded
+    } else if source.is_str() || source.is_func() {
+        Err(unknown(vm, a))
     } else {
         Err(vm.type_error(a, 0, "function"))
     }
 }
 
-/// As above, for what takes a name.
-fn dynamic(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    if !vm.arg(a, 0).is_func() {
-        vm.check_str(a, 0)?;
-    }
-    Err(vm.error("source text is compiled ahead of time: this call cannot load any"))
+/// The same for what takes a name.
+fn dofile(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let loaded = vm.load_with(Loader::DoFile, a);
+    loaded.unwrap_or_else(|| Err(unknown(vm, a)))
 }
 
-/// `require` of a module already loaded or preloaded; the compiler turns every other one into a call.
+fn loadfile(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let loaded = vm.load_with(Loader::LoadFile, a);
+    loaded.unwrap_or_else(|| Err(unknown(vm, a)))
+}
+
+fn module(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let loaded = vm.load_with(Loader::Module, a);
+    loaded.unwrap_or_else(|| Err(unknown(vm, a)))
+}
+
+/// The error of a call that would load what the compiler does not know of.
+#[cold]
+fn unknown(vm: &mut Vm, a: Args) -> Thrown {
+    if !vm.arg(a, 0).is_func()
+        && let Err(thrown) = vm.check_str(a, 0)
+    {
+        return thrown;
+    }
+    vm.error("source text is compiled ahead of time: this call cannot load any")
+}
+
+/// `require`: a program that knows all its code only gets here with a module already loaded or preloaded, or one of
+/// several.
 fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    if let Some(loaded) = vm.load_with(Loader::Require, a) {
+        return loaded;
+    }
     let name = vm.check_str(a, 0)?;
     let loaded = vm.get(LOADED, name);
     if loaded.truthy() {
@@ -119,7 +147,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 impl Vm {
     /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
-    fn library_module(&mut self, name: Value) -> R<Value> {
+    pub(in super::super) fn library_module(&mut self, name: Value) -> R<Value> {
         let text = self.text(name);
         if text == b"string.buffer" {
             return Ok(super::BUFFER);
@@ -262,40 +290,58 @@ impl Vm {
 }
 
 fn getfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let f = vm.arg(a, 0);
-    let env = if !f.is_func() {
-        if f != NIL {
-            check_level(vm, a)?;
-        }
-        GLOBALS
-    } else if vm.funcs[f.at()].proto < NATIVE {
-        Value::table(vm.funcs[f.at()].env)
-    } else {
-        GLOBALS
+    let env = match vm.arg(a, 0) {
+        // Without a record of the calls the compiler knows that the globals are all there is.
+        NIL if vm.x.program.loading.is_none() => None,
+        NIL => function_at(vm, 1)?,
+        f if f.is_func() => Some(f),
+        _ => at_level(vm, a)?,
+    };
+    let env = match env {
+        Some(f) if vm.funcs[f.at()].proto < NATIVE => Value::table(vm.funcs[f.at()].env),
+        _ => vm.environment(),
     };
     vm.ret(a, &[env])
 }
 
-/// A level instead of a function, without its fraction. The compiler refuses programs that may ask for one from 1 on
-/// here, where nobody knows who called whom: what gets here all the same is an error.
-fn check_level(vm: &mut Vm, a: Args) -> R<()> {
+/// The function a level names, without its fraction; None for 0, which is the coroutine itself. The compiler refuses
+/// programs that may ask for one from 1 on where nobody records who called whom: what gets here all the same is an
+/// error.
+fn at_level(vm: &mut Vm, a: Args) -> R<Option<Value>> {
     let level = vm.check_num(a, 0)?;
     if level <= -1.0 && level.is_finite() {
         return Err(vm.arg_error(0, "level must be non-negative"));
     }
-    if !level.is_finite() || level >= 1.0 {
+    if !level.is_finite() || level >= i64::MAX as f64 {
         return Err(vm.arg_error(0, "invalid level"));
     }
-    Ok(())
+    match level as usize {
+        0 => Ok(None),
+        level => function_at(vm, level),
+    }
 }
 
-/// `setfenv` of a function value; levels are the compiler's.
+fn function_at(vm: &mut Vm, level: usize) -> R<Option<Value>> {
+    let known = vm.x.program.loading.is_some();
+    match vm.caller(level).filter(|_| known) {
+        None => Err(vm.arg_error(0, "invalid level")),
+        found => Ok(found),
+    }
+}
+
+/// `setfenv` of a function value; levels are the compiler's, but in a program that loads code.
 fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let env = vm.check_table(a, 1)?;
-    let f = vm.arg(a, 0);
+    let mut f = vm.arg(a, 0);
     if !f.is_func() {
-        check_level(vm, a)?;
-        return Err(vm.arg_error(0, "invalid level"));
+        f = match at_level(vm, a)? {
+            Some(f) => f,
+            None if vm.x.program.loading.is_some() => {
+                vm.set_environment(env);
+                return Ok(0);
+            }
+            None => return Err(vm.arg_error(0, "invalid level")),
+        };
     }
     if vm.funcs[f.at()].proto >= NATIVE {
         return Err(vm.error("'setfenv' cannot change environment of given object"));
@@ -651,14 +697,25 @@ impl Vm {
             }
             Err(thrown) => {
                 let error = self.caught(thrown)?;
+                self.clear_away(error)?;
                 self.ret(a, &[FALSE, error])
             }
+        }
+    }
+
+    /// An error that goes from one protected call to the next leaves garbage at each. In a program whose code is all
+    /// known, its compiler says where that is collected.
+    fn clear_away(&mut self, error: Value) -> R<()> {
+        match self.x.program.loading {
+            Some(_) => self.poll(&[error]),
+            None => Ok(()),
         }
     }
 
     /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
     pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
         let error = self.caught(thrown)?;
+        self.clear_away(error)?;
         // There is no room for the handler's own call either; the library's functions need none.
         if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
             return Ok(self.str(b"error in error handling"));
@@ -736,6 +793,7 @@ fn seeall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         meta = vm.table_with(0, 1)?;
         vm.set_meta(module, meta);
     }
-    vm.put(meta, Tm::Index.name(), GLOBALS)?;
+    let globals = vm.environment();
+    vm.put(meta, Tm::Index.name(), globals)?;
     Ok(0)
 }

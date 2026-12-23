@@ -1,0 +1,866 @@
+//! From the interpreter's syntax tree to a [`Unit`]. The interpreter has accepted the source before: what it refuses
+//! never gets here.
+
+use std::collections::HashMap;
+
+use luagee::aot::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement, UnOp};
+
+use super::super::{NIL, Op as Arithmetic, Site, Value, Vm};
+use super::LOADED;
+use super::unit::{Capture, Function, Op, Place, Target, Unit, Want};
+
+/// Items of a constructor are stored so many at a time, as the interpreter does.
+const ITEMS: u32 = 50;
+
+/// A block under way: its variables, and its labels.
+#[derive(Default)]
+struct Scope {
+    names: Vec<(Box<[u8]>, Place)>,
+    labels: Vec<Label>,
+}
+
+struct Label {
+    name: Box<[u8]>,
+    /// Where it is, once that is known, and how much lies on the stack there.
+    at: Option<(Target, Place)>,
+    /// The jumps to it: a [`Op::Cut`] and a [`Op::Jump`] each.
+    jumps: Vec<usize>,
+}
+
+/// A loop under way: how much lay on the stack before it, and the jumps out of it.
+struct Loop {
+    height: Place,
+    leaves: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Under {
+    function: Function,
+    scopes: Vec<Scope>,
+    loops: Vec<Loop>,
+    captured: Vec<Box<[u8]>>,
+    /// How much lies on the stack.
+    height: Place,
+}
+
+pub(super) struct Compiler<'a> {
+    vm: &'a mut Vm,
+    slot: u32,
+    texts: Vec<Box<[u8]>>,
+    text_numbers: HashMap<Box<[u8]>, u32>,
+    constants: Vec<Value>,
+    constant_numbers: HashMap<Box<[u8]>, u32>,
+    functions: Vec<Function>,
+    under: Vec<Under>,
+}
+
+/// Compiles a chunk.
+pub(super) fn compile(
+    vm: &mut Vm,
+    slot: u32,
+    source: &[u8],
+    shown: String,
+    (block, end_line): (&Block, u32),
+) -> Unit {
+    let mut compiler = Compiler {
+        vm,
+        slot,
+        texts: vec![shown.into_bytes().into()],
+        text_numbers: HashMap::new(),
+        constants: Vec::new(),
+        constant_numbers: HashMap::new(),
+        functions: Vec::new(),
+        under: Vec::new(),
+    };
+    compiler.function(&[], true, block, (0, end_line));
+    Unit {
+        slot,
+        source: source.into(),
+        texts: compiler.texts,
+        constants: compiler.constants,
+        functions: compiler.functions,
+    }
+}
+
+impl Compiler<'_> {
+    // --- instructions ---------------------------------------------------------------------------------------
+
+    fn f(&mut self) -> &mut Under {
+        self.under.last_mut().expect("a function is under way")
+    }
+
+    fn height(&mut self) -> Place {
+        self.f().height
+    }
+
+    /// Adds an instruction that leaves so many values more, or fewer.
+    fn emit(&mut self, op: Op, line: u32, grows: i32) -> usize {
+        self.emit_named(op, line, grows, &[])
+    }
+
+    fn emit_named(&mut self, op: Op, line: u32, grows: i32, operands: &[&Expr]) -> usize {
+        let names: Vec<Vec<u8>> = operands.iter().map(|e| self.describe(e)).collect();
+        self.emit_at(op, line, grows, &names)
+    }
+
+    fn emit_at(&mut self, op: Op, line: u32, grows: i32, names: &[Vec<u8>]) -> usize {
+        let names = if names.iter().all(Vec::is_empty) {
+            (0, 0)
+        } else {
+            (self.names(names), names.len() as u32)
+        };
+        let site = Site {
+            chunk: LOADED | self.slot,
+            line,
+            names,
+        };
+        let f = self.f();
+        f.height = f.height.checked_add_signed(grows).expect("operands");
+        f.function.ops.push(op);
+        f.function.sites.push(site);
+        f.function.ops.len() - 1
+    }
+
+    fn here(&mut self) -> Target {
+        self.f().function.ops.len() as Target
+    }
+
+    /// Leads a jump here.
+    fn land(&mut self, jump: usize) {
+        let here = self.here();
+        self.lead(jump, here);
+    }
+
+    fn lead(&mut self, jump: usize, to: Target) {
+        match &mut self.f().function.ops[jump] {
+            Op::Jump(target)
+            | Op::Unless(target)
+            | Op::Decide(_, target)
+            | Op::Count(_, target)
+            | Op::Leave(_, target) => *target = to,
+            op => unreachable!("{op:?} is no jump"),
+        }
+    }
+
+    /// The number of the first of some texts, which follow each other.
+    fn names(&mut self, names: &[Vec<u8>]) -> u32 {
+        let key = names.join(&0).into_boxed_slice();
+        if let Some(known) = self.text_numbers.get(&key) {
+            return *known;
+        }
+        let first = self.texts.len() as u32;
+        self.texts.extend(names.iter().map(|name| name[..].into()));
+        self.text_numbers.insert(key, first);
+        first
+    }
+
+    /// How an error message names an operand.
+    fn describe(&mut self, e: &Expr) -> Vec<u8> {
+        let mut e = e;
+        let (kind, name): (&str, &[u8]) = loop {
+            break match &e.kind {
+                ExprKind::Binary(BinOp::And | BinOp::Or, _, b) => {
+                    e = b;
+                    continue;
+                }
+                ExprKind::Paren(inner) if !inner.is_multi() => {
+                    e = inner;
+                    continue;
+                }
+                ExprKind::Name(name) => match self.find(name) {
+                    Some(Capture::Local(_)) => ("local", name),
+                    Some(Capture::Captured(_)) => ("upvalue", name),
+                    None => ("global", name),
+                },
+                ExprKind::Method(_, name, _) => ("method", name),
+                ExprKind::Index(_, key) => match &key.kind {
+                    ExprKind::String(name) => ("field", name),
+                    _ => return Vec::new(),
+                },
+                _ => return Vec::new(),
+            };
+        };
+        // C's strings end at the first NUL.
+        let name = name.split(|b| *b == 0).next().unwrap_or_default();
+        [kind.as_bytes(), b" '", name, b"'"].concat()
+    }
+
+    /// The number of a constant string.
+    fn text(&mut self, text: &[u8]) -> u32 {
+        if let Some(known) = self.constant_numbers.get(text) {
+            return *known;
+        }
+        let value = self.vm.str(text);
+        self.constants.push(value);
+        let number = self.constants.len() as u32 - 1;
+        self.constant_numbers.insert(text.into(), number);
+        number
+    }
+
+    // --- names ----------------------------------------------------------------------------------------------
+
+    /// Where the function under way finds a variable; what it does not have yet it captures.
+    fn find(&mut self, name: &[u8]) -> Option<Capture> {
+        self.find_from(self.under.len() - 1, name)
+    }
+
+    fn find_from(&mut self, level: usize, name: &[u8]) -> Option<Capture> {
+        // From the innermost function that has it, each one further in captures it.
+        let has = |under: &Under| {
+            let mut names = under.scopes.iter().rev().flat_map(|s| s.names.iter().rev());
+            let place = names.find(|(known, _)| **known == *name);
+            place.map(|(_, place)| Capture::Local(*place)).or_else(|| {
+                let known = under.captured.iter().position(|known| **known == *name)?;
+                Some(Capture::Captured(known as u32))
+            })
+        };
+        let (owner, mut found) = (0..=level)
+            .rev()
+            .find_map(|i| Some((i, has(&self.under[i])?)))?;
+        for under in &mut self.under[owner + 1..=level] {
+            under.captured.push(name.into());
+            under.function.captures.push(found);
+            found = Capture::Captured(under.captured.len() as u32 - 1);
+        }
+        Some(found)
+    }
+
+    /// Makes a variable of what lies at a place.
+    fn declare(&mut self, name: &[u8], place: Place) {
+        let scope = self.f().scopes.last_mut().expect("a block is open");
+        scope.names.push((name.into(), place));
+    }
+
+    // --- functions and blocks -------------------------------------------------------------------------------
+
+    fn function(
+        &mut self,
+        params: &[Box<[u8]>],
+        vararg: bool,
+        body: &Block,
+        (line, end_line): (u32, u32),
+    ) -> u32 {
+        // The chunk's own function is the first.
+        let number = self.functions.len() as u32;
+        self.functions.push(Function::default());
+        self.under.push(Under {
+            function: Function {
+                params: params.len() as u32,
+                vararg,
+                line,
+                end_line,
+                ..Function::default()
+            },
+            // Above its parameters lies the function itself.
+            height: params.len() as Place + 1,
+            ..Under::default()
+        });
+        self.open(body);
+        for (i, name) in params.iter().enumerate() {
+            self.declare(name, i as Place);
+        }
+        self.statements(body, false);
+        let height = self.height();
+        self.emit(Op::Return(height), end_line, 0);
+        let under = self.under.pop().expect("pushed above");
+        self.functions[number as usize] = under.function;
+        number
+    }
+
+    fn open(&mut self, block: &Block) {
+        let labels = block.statements.iter().filter_map(|statement| {
+            let Statement::Label { name, .. } = statement else {
+                return None;
+            };
+            Some(Label {
+                name: name.clone(),
+                at: None,
+                jumps: Vec::new(),
+            })
+        });
+        let labels = labels.collect();
+        self.f().scopes.push(Scope {
+            labels,
+            ..Scope::default()
+        });
+    }
+
+    fn block(&mut self, block: &Block, line: u32) {
+        let height = self.height();
+        self.open(block);
+        self.statements(block, false);
+        self.close(height, line);
+    }
+
+    /// The end of the innermost block: its variables go.
+    fn close(&mut self, height: Place, line: u32) {
+        self.f().scopes.pop();
+        self.cut(height, line);
+    }
+
+    fn cut(&mut self, height: Place, line: u32) {
+        if self.height() > height {
+            self.emit(Op::Cut(height), line, 0);
+            self.f().height = height;
+        }
+    }
+
+    /// The statements of the block that is open. `tested`: what comes after them still sees its variables.
+    fn statements(&mut self, block: &Block, tested: bool) {
+        let base = self.height();
+        for (i, statement) in block.statements.iter().enumerate() {
+            if let Statement::Label { name, line } = statement {
+                // A label at the end of its block is outside of the variables declared before it.
+                let rest = &block.statements[i..];
+                let last = rest.iter().all(|s| matches!(s, Statement::Label { .. }));
+                if last && block.ret.is_none() && !tested {
+                    self.cut(base, *line);
+                }
+                self.label(name);
+                continue;
+            }
+            self.statement(statement);
+        }
+        if let Some((values, line)) = &block.ret {
+            self.give(values, *line);
+        }
+    }
+
+    fn label(&mut self, name: &[u8]) {
+        let at = (self.here(), self.height());
+        let scope = self.f().scopes.last_mut().expect("a block is open");
+        let label = scope.labels.iter_mut().find(|label| *label.name == *name);
+        let label = label.expect("collected as the block was opened");
+        label.at = Some(at);
+        for jump in std::mem::take(&mut label.jumps) {
+            self.arrive(jump, at);
+        }
+    }
+
+    fn arrive(&mut self, jump: usize, (target, height): (Target, Place)) {
+        self.f().function.ops[jump] = Op::Cut(height);
+        self.lead(jump + 1, target);
+    }
+
+    fn goto(&mut self, name: &[u8], line: u32) {
+        let height = self.height();
+        let jump = self.emit(Op::Cut(height), line, 0);
+        self.emit(Op::Jump(0), line, 0);
+        let mut scopes = self.f().scopes.iter_mut().rev();
+        let label = scopes.find_map(|scope| {
+            let mut labels = scope.labels.iter_mut();
+            labels.find(|label| *label.name == *name)
+        });
+        let label = label.expect("the interpreter found the label");
+        match label.at {
+            Some(at) => self.arrive(jump, at),
+            None => label.jumps.push(jump),
+        }
+    }
+
+    fn enter_loop(&mut self) {
+        let height = self.height();
+        self.f().loops.push(Loop {
+            height,
+            leaves: Vec::new(),
+        });
+    }
+
+    fn leave_loop(&mut self) {
+        let under = self.f().loops.pop().expect("a loop is open");
+        for jump in under.leaves {
+            self.land(jump);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement) {
+        match statement {
+            Statement::Call(call) => {
+                let height = self.height();
+                self.list(call, Want::Exactly(0));
+                debug_assert_eq!(self.height(), height);
+            }
+            Statement::Local {
+                names,
+                values,
+                line,
+            } => {
+                let first = self.height();
+                self.values(values, names.len() as u32, *line);
+                for (i, name) in names.iter().enumerate() {
+                    self.declare(name, first + i as Place);
+                }
+            }
+            Statement::Assign {
+                targets,
+                values,
+                line,
+            } => self.assign(targets, values, *line),
+            Statement::Do(body) => self.block(body, 0),
+            Statement::While { condition, body } => {
+                let head = self.here();
+                self.enter_loop();
+                self.expr(condition);
+                let end = self.emit(Op::Unless(0), condition.line, -1);
+                self.block(body, condition.line);
+                self.emit(Op::Jump(head), condition.line, 0);
+                self.land(end);
+                self.leave_loop();
+            }
+            Statement::Repeat { body, condition } => self.repeat(body, condition),
+            Statement::If { arms, otherwise } => self.conditional(arms, otherwise.as_ref()),
+            Statement::NumericFor {
+                var,
+                start,
+                limit,
+                step,
+                body,
+                line,
+            } => {
+                let first = self.height();
+                self.enter_loop();
+                self.expr(start);
+                self.expr(limit);
+                match step {
+                    Some(step) => self.expr(step),
+                    None => _ = self.emit(Op::Constant(Value::int(1)), *line, 1),
+                }
+                let count = self.emit(Op::Count(first, 0), *line, 0);
+                let head = self.here();
+                self.emit(Op::Local(first), *line, 1);
+                self.loop_body(std::slice::from_ref(var), body, first + 3, *line);
+                self.emit(Op::Again(first, head), *line, 0);
+                self.land(count);
+                self.leave_loop();
+                self.cut(first, *line);
+            }
+            Statement::GenericFor {
+                names,
+                values,
+                body,
+                call_line,
+                line,
+            } => {
+                let first = self.height();
+                self.enter_loop();
+                self.values(values, 3, *line);
+                let head = self.here();
+                let count = names.len() as u32;
+                let called: Vec<&Expr> = values.first().into_iter().collect();
+                self.emit_named(Op::Step(first, count), *call_line, count as i32, &called);
+                let leave = self.emit(Op::Leave(first, 0), *call_line, 0);
+                self.loop_body(names, body, first + 3, *line);
+                self.emit(Op::Jump(head), *line, 0);
+                self.land(leave);
+                self.leave_loop();
+                self.cut(first, *line);
+            }
+            Statement::LocalFunction { name, body } => {
+                let place = self.height();
+                self.emit(Op::Constant(NIL), body.line, 1);
+                self.declare(name, place);
+                self.closure(body);
+                self.emit(Op::SetLocal(place), body.line, -1);
+            }
+            Statement::Break { line } => {
+                let under = self.f().loops.last().expect("a loop is open").height;
+                let height = self.height();
+                self.emit(Op::Cut(under), *line, 0);
+                let jump = self.emit(Op::Jump(0), *line, 0);
+                let f = self.f();
+                f.height = height;
+                f.loops
+                    .last_mut()
+                    .expect("a loop is open")
+                    .leaves
+                    .push(jump);
+            }
+            Statement::Goto { label, line } => self.goto(label, *line),
+            Statement::Label { .. } => unreachable!("the block's own"),
+        }
+    }
+
+    /// A `for` loop's body: its variables lie on the stack from a place on, and go at the end of the round.
+    fn loop_body(&mut self, names: &[Box<[u8]>], body: &Block, first: Place, line: u32) {
+        self.open(body);
+        for (i, name) in names.iter().enumerate() {
+            self.declare(name, first + i as Place);
+        }
+        self.statements(body, false);
+        self.close(first, line);
+    }
+
+    /// The test still sees the body's variables, which go either way.
+    fn repeat(&mut self, body: &Block, condition: &Expr) {
+        let (head, height) = (self.here(), self.height());
+        self.enter_loop();
+        self.open(body);
+        self.statements(body, true);
+        self.expr(condition);
+        let again = self.emit(Op::Unless(0), condition.line, -1);
+        let inside = self.height();
+        self.cut(height, condition.line);
+        let end = self.emit(Op::Jump(0), condition.line, 0);
+        self.land(again);
+        self.f().height = inside;
+        self.close(height, condition.line);
+        self.emit(Op::Jump(head), condition.line, 0);
+        self.land(end);
+        self.leave_loop();
+    }
+
+    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) {
+        let mut ends = Vec::new();
+        for (i, (condition, body)) in arms.iter().enumerate() {
+            self.expr(condition);
+            let next = self.emit(Op::Unless(0), condition.line, -1);
+            self.block(body, condition.line);
+            if i + 1 < arms.len() || otherwise.is_some() {
+                ends.push(self.emit(Op::Jump(0), condition.line, 0));
+            }
+            self.land(next);
+        }
+        if let Some(body) = otherwise {
+            self.block(body, 0);
+        }
+        for end in ends {
+            self.land(end);
+        }
+    }
+
+    /// `return ...`: a call that is all there is takes the function's place.
+    fn give(&mut self, values: &[Expr], line: u32) {
+        let first = self.height();
+        match values {
+            [
+                call @ Expr {
+                    kind: ExprKind::Call(..) | ExprKind::Method(..),
+                    ..
+                },
+            ] => {
+                self.list(call, Want::All);
+                // The call is the last there was.
+                let f = self.f();
+                let ops = &mut f.function.ops;
+                if let Some(op @ Op::Call(..)) = ops.last_mut() {
+                    *op = Op::Tail(first);
+                }
+                f.height = first;
+            }
+            _ => {
+                self.all(values);
+                self.emit(Op::Return(first), line, 0);
+                self.f().height = first;
+            }
+        }
+    }
+
+    // --- assignments ----------------------------------------------------------------------------------------
+
+    /// Targets are evaluated first, then values; the stores go right to left.
+    fn assign(&mut self, targets: &[Expr], values: &[Expr], line: u32) {
+        if let ([target], [value]) = (targets, values)
+            && let ExprKind::Name(name) = &target.kind
+        {
+            self.expr(value);
+            self.store_name(name, line);
+            return;
+        }
+        let first = self.height();
+        let mut places = Vec::new();
+        for target in targets {
+            places.push(self.height());
+            if let ExprKind::Index(object, key) = &target.kind {
+                self.expr(object);
+                self.expr(key);
+            }
+        }
+        let literal = |e: &Expr| {
+            matches!(
+                e.kind,
+                ExprKind::Nil
+                    | ExprKind::True
+                    | ExprKind::False
+                    | ExprKind::Number(_)
+                    | ExprKind::String(_)
+            )
+        };
+        let computed = targets.len() > 1 || !values.first().is_some_and(literal);
+        let given = self.height();
+        self.values(values, targets.len() as u32, line);
+        for (i, (target, place)) in targets.iter().zip(places).enumerate().rev() {
+            let value = given + i as Place;
+            match &target.kind {
+                ExprKind::Name(name) => {
+                    self.emit(Op::Local(value), line, 1);
+                    self.store_name(name, line);
+                }
+                ExprKind::Index(object, key) => {
+                    // The interpreter names a table by its variable where `__newindex` leads to nothing that can be
+                    // indexed, too, but not when it stores what it computed under a constant name.
+                    let named = matches!(key.kind, ExprKind::String(_)) && computed;
+                    let after = if named { &[][..] } else { &[&**object] };
+                    let names = [&[&**object], after].concat();
+                    self.emit_named(Op::Store(place, value), line, 0, &names);
+                }
+                _ => unreachable!("the parser accepts no other target"),
+            }
+        }
+        self.cut(first, line);
+    }
+
+    fn store_name(&mut self, name: &[u8], line: u32) {
+        let op = match self.find(name) {
+            Some(Capture::Local(place)) => Op::SetLocal(place),
+            Some(Capture::Captured(i)) => Op::SetCaptured(i),
+            None => Op::SetGlobal(self.text(name)),
+        };
+        self.emit(op, line, -1);
+    }
+
+    // --- lists ----------------------------------------------------------------------------------------------
+
+    /// Exactly so many values of a list.
+    fn values(&mut self, values: &[Expr], count: u32, line: u32) {
+        let first = self.height();
+        for (i, value) in values.iter().enumerate() {
+            let missing = (first + count).saturating_sub(self.height());
+            if i + 1 == values.len() && value.is_multi() {
+                self.list(value, Want::Exactly(missing));
+            } else {
+                self.expr(value);
+            }
+        }
+        let given = self.height() - first;
+        if given != count {
+            self.emit(Op::Adjust(first, count), line, count as i32 - given as i32);
+        }
+    }
+
+    /// All values of a list; how many that is may only show when it runs, so what is next must take them all.
+    fn all(&mut self, values: &[Expr]) {
+        for (i, value) in values.iter().enumerate() {
+            if i + 1 == values.len() && value.is_multi() {
+                self.list(value, Want::All);
+            } else {
+                self.expr(value);
+            }
+        }
+    }
+
+    /// A call or `...`, for as many values as are wanted.
+    fn list(&mut self, e: &Expr, want: Want) {
+        let grows = match want {
+            Want::Exactly(count) => count as i32,
+            Want::All => 0,
+        };
+        match &e.kind {
+            ExprKind::Dots => _ = self.emit(Op::Rest(want), e.line, grows),
+            ExprKind::Call(..) | ExprKind::Method(..) => {
+                self.chain(e);
+                let last = self.f().function.ops.last_mut();
+                let Some(Op::Call(_, wanted)) = last else {
+                    unreachable!("a call ends with one");
+                };
+                *wanted = want;
+                self.f().height = self
+                    .height()
+                    .checked_add_signed(grows - 1)
+                    .expect("operands");
+            }
+            _ => unreachable!("only calls and `...` give lists"),
+        }
+    }
+
+    // --- expressions ----------------------------------------------------------------------------------------
+
+    /// The value of an expression, on top of the stack.
+    fn expr(&mut self, e: &Expr) {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Nil => _ = self.emit(Op::Constant(NIL), line, 1),
+            ExprKind::True => _ = self.emit(Op::Constant(Value::bool(true)), line, 1),
+            ExprKind::False => _ = self.emit(Op::Constant(Value::bool(false)), line, 1),
+            ExprKind::Number(n) => _ = self.emit(Op::Constant(Value::num(*n)), line, 1),
+            ExprKind::String(text) => {
+                let number = self.text(text);
+                self.emit(Op::Text(number), line, 1);
+            }
+            ExprKind::Dots => self.list(e, Want::Exactly(1)),
+            ExprKind::Function(body) => self.closure(body),
+            ExprKind::Table(fields) => self.table(fields, line),
+            ExprKind::Name(name) => {
+                let op = match self.find(name) {
+                    Some(Capture::Local(place)) => Op::Local(place),
+                    Some(Capture::Captured(i)) => Op::Captured(i),
+                    None => Op::Global(self.text(name)),
+                };
+                self.emit(op, line, 1);
+            }
+            ExprKind::Paren(inner) => self.expr(inner),
+            ExprKind::Unary(op, operand) => {
+                self.expr(operand);
+                match op {
+                    UnOp::Neg => self.emit_named(Op::Negate, line, 0, &[operand]),
+                    UnOp::Len => self.emit_named(Op::Length, line, 0, &[operand]),
+                    UnOp::Not => self.emit(Op::Not, line, 0),
+                };
+            }
+            ExprKind::Binary(BinOp::Concat, ..) => self.concat(e),
+            _ => self.chain(e),
+        }
+    }
+
+    /// Operations on operations: the first operands of each other may be any number, so they are gone through in turn.
+    fn chain(&mut self, e: &Expr) {
+        let mut outer = vec![e];
+        let mut inner = e;
+        while let ExprKind::Index(first, _)
+        | ExprKind::Call(first, _)
+        | ExprKind::Method(first, ..)
+        | ExprKind::Binary(_, first, _) = &inner.kind
+        {
+            inner = first;
+            let ends = matches!(inner.kind, ExprKind::Binary(BinOp::Concat, ..));
+            if ends || !is_chained(inner) {
+                break;
+            }
+            outer.push(inner);
+        }
+        self.expr(inner);
+        for e in outer.into_iter().rev() {
+            self.operation(e);
+        }
+    }
+
+    /// What an operation makes of its first operand, which lies on the stack.
+    fn operation(&mut self, e: &Expr) {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Index(object, key) => {
+                self.expr(key);
+                self.emit_named(Op::Index, line, -1, &[object]);
+            }
+            ExprKind::Call(callee, args) => {
+                let at = self.height() - 1;
+                self.all(args);
+                self.emit_named(Op::Call(at, Want::Exactly(1)), line, 0, &[callee]);
+                self.f().height = at + 1;
+            }
+            ExprKind::Method(object, name, args) => {
+                let (at, name) = (self.height() - 1, self.text(name));
+                self.emit_named(Op::Method(name), line, 1, &[object]);
+                self.all(args);
+                self.emit_named(Op::Call(at, Want::Exactly(1)), line, 0, &[e]);
+                self.f().height = at + 1;
+            }
+            ExprKind::Binary(BinOp::And, _, b) => self.decide(false, b, line),
+            ExprKind::Binary(BinOp::Or, _, b) => self.decide(true, b, line),
+            ExprKind::Binary(op, a, b) => {
+                self.expr(b);
+                self.binary(*op, (a, b), line);
+            }
+            _ => unreachable!("no operation on another"),
+        }
+    }
+
+    fn decide(&mut self, by: bool, b: &Expr, line: u32) {
+        let end = self.emit(Op::Decide(by, 0), line, -1);
+        self.expr(b);
+        self.land(end);
+    }
+
+    fn binary(&mut self, op: BinOp, (a, b): (&Expr, &Expr), line: u32) {
+        let less = |or_equal, swapped| Op::Less { or_equal, swapped };
+        let op = match op {
+            BinOp::Add => Op::Arithmetic(Arithmetic::Add),
+            BinOp::Sub => Op::Arithmetic(Arithmetic::Sub),
+            BinOp::Mul => Op::Arithmetic(Arithmetic::Mul),
+            BinOp::Div => Op::Arithmetic(Arithmetic::Div),
+            BinOp::Mod => Op::Arithmetic(Arithmetic::Mod),
+            BinOp::Pow => Op::Arithmetic(Arithmetic::Pow),
+            BinOp::Lt => less(false, false),
+            BinOp::Le => less(true, false),
+            BinOp::Gt => less(false, true),
+            BinOp::Ge => less(true, true),
+            BinOp::Eq | BinOp::Ne => {
+                self.emit(Op::Equal, line, -1);
+                if op == BinOp::Ne {
+                    self.emit(Op::Not, line, 0);
+                }
+                return;
+            }
+            BinOp::And | BinOp::Or | BinOp::Concat => unreachable!("not two values' own"),
+        };
+        self.emit_named(op, line, -1, &[a, b]);
+    }
+
+    /// `a .. b .. c` groups to the right: one join of all its operands.
+    fn concat(&mut self, e: &Expr) {
+        let (mut parts, mut rest) = (Vec::new(), e);
+        while let ExprKind::Binary(BinOp::Concat, part, next) = &rest.kind {
+            parts.push(&**part);
+            rest = next;
+        }
+        parts.push(rest);
+        let count = parts.len() as u32;
+        parts.iter().for_each(|part| self.expr(part));
+        self.emit_named(Op::Concat(count), e.line, 1 - count as i32, &parts);
+    }
+
+    fn closure(&mut self, body: &FunctionBody) {
+        let number = self.function(
+            &body.params,
+            body.vararg,
+            &body.body,
+            (body.line, body.end_line),
+        );
+        self.emit(Op::Closure(number), body.line, 1);
+    }
+
+    fn table(&mut self, fields: &[Field], line: u32) {
+        let place = self.height();
+        let items = fields.iter().filter(|f| matches!(f, Field::Positional(_)));
+        let items = items.count();
+        let sizes = Op::Table(items as u32, (fields.len() - items) as u32);
+        self.emit(sizes, line, 1);
+        let mut stored = 0;
+        for (i, field) in fields.iter().enumerate() {
+            match field {
+                Field::Positional(value) if i + 1 == fields.len() && value.is_multi() => {
+                    self.list(value, Want::All);
+                    self.items(place, &mut stored, value.line, true);
+                }
+                Field::Positional(value) => {
+                    self.expr(value);
+                    if self.height() - place > ITEMS {
+                        self.items(place, &mut stored, value.line, false);
+                    }
+                }
+                Field::Keyed(key, value) => {
+                    self.items(place, &mut stored, value.line, false);
+                    self.expr(key);
+                    self.expr(value);
+                    self.emit(Op::Field(place), value.line, -2);
+                }
+            }
+        }
+        self.items(place, &mut stored, line, false);
+    }
+
+    /// Stores the items above a table.
+    fn items(&mut self, place: Place, stored: &mut u32, line: u32, open: bool) {
+        let count = self.height() - place - 1;
+        if count > 0 || open {
+            self.emit(Op::Items(place, *stored + 1), line, -(count as i32));
+            *stored += count;
+        }
+    }
+}
+
+fn is_chained(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Index(..) | ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Binary(..)
+    )
+}

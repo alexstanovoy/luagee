@@ -2,7 +2,8 @@
 //!
 //! The types and methods have the names and meanings of the interpreter's own embedding interface (`luagee`), so a
 //! host changes where it imports them from. What differs is where code comes from: [`Lua::load`] finds the chunk that
-//! was compiled ahead of time from the same name and text, and refuses any other.
+//! was compiled ahead of time from the same name and text. Any other it runs as the interpreter does if the program was
+//! compiled to load more, and refuses if not.
 //!
 //! A host function is given values, never references into the program; what it keeps beyond its call it [pins].
 //!
@@ -18,6 +19,7 @@ pub use luagee::{
     Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError, number,
 };
 
+use crate::rt::dynamic::is_loaded;
 use crate::rt::{
     self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, HOSTED, NATIVE, Program, Proto, R, UserData,
 };
@@ -157,6 +159,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     vm.pay(1)?;
     vm.depth = depth + CALL;
     vm.x.hosting += 1;
+    let calls = vm.trace_depth();
     let n = function(
         &mut Vm {
             vm: &mut *vm,
@@ -166,6 +169,10 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     );
     vm.x.hosting -= 1;
     vm.depth = depth;
+    if n.is_ok() {
+        // An error in what it called may have ended with it.
+        vm.trace_cut(calls);
+    }
     n.map_err(|_| rt::Thrown)
 }
 
@@ -574,7 +581,14 @@ impl Vm<'_> {
         if model.proto >= NATIVE {
             return Err(self.error("Lua function expected"));
         }
-        let copy = Func::new(model.entry, model.quick, model.proto);
+        let mut copy = Func::new(model.entry, model.quick, model.proto);
+        if is_loaded(model.proto) {
+            if !model.more.is_empty() {
+                return Err(self.error("cannot instantiate closure with upvalues"));
+            }
+            copy.up = model.up;
+        }
+        copy.env = self.vm.environment().at() as u32;
         self.admit(rt::OBJECT)?;
         Ok(self.vm.new_func(copy).into())
     }
@@ -762,12 +776,14 @@ impl Lua {
         Ok(())
     }
 
-    /// The chunk that was compiled from this name and text. As with the interpreter, what the host holds without a pin
-    /// may be collected: here that happens after a call that ran out of memory.
+    /// The chunk that was compiled from this name and text, or a new one if the program may load more. As with the
+    /// interpreter, what the host holds without a pin may be collected: here that happens after a call that ran out of
+    /// memory. It spends no fuel.
     ///
     /// # Errors
     ///
-    /// A text that does not parse, or that was not compiled ahead of time; more than the limit on memory that is alive.
+    /// A text that does not parse; one that was not compiled ahead of time, where all must be; more than the limits on
+    /// sources and on memory that is alive.
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         if self.vm.is_over() {
             self.gives(|vm| {
@@ -786,6 +802,22 @@ impl Lua {
                 .vm
                 .new_func(Func::new(found.entry, found.quick, found.proto))
                 .into());
+        }
+        if let Some(loading) = program.loading {
+            let name = format!("@{chunk}");
+            let loaded = self.gives(|vm| {
+                let loaded = vm.vm.check_length(name.len());
+                let loaded = loaded.and_then(|()| (loading.load)(vm.vm, source, name.as_bytes()));
+                vm.spent(loaded)
+            })?;
+            return match loaded {
+                Ok(function) => Ok(function.into()),
+                Err(fault) => Err(Error::Syntax {
+                    chunk: chunk.to_owned(),
+                    line: fault.line,
+                    message: fault.message,
+                }),
+            };
         }
         luagee::Lua::new(
             self.limits,
@@ -908,6 +940,7 @@ impl Lua {
             0
         };
         let result = result.map_err(|error| self.taken(error, limit));
+        self.vm.trace_cut(0);
         self.vm.fuel.fill(rt::ENDLESS);
         (result, spent.unsigned_abs())
     }
@@ -922,7 +955,10 @@ impl Lua {
         }
         self.vm.fuel.fill(rt::ENDLESS);
         let error = self.vm.caught(rt::Thrown).unwrap_or(rt::NIL);
-        runtime(&self.vm.uncaught(error))
+        Error::Runtime {
+            message: self.vm.uncaught(error),
+            traceback: self.vm.trace_taken(),
+        }
     }
 
     fn gives<T>(&mut self, f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>) -> Result<T, Error> {
@@ -1002,14 +1038,15 @@ impl Lua {
             Value::Function(FuncId(f)) => &mut self.vm.funcs[f.at()],
             _ => return Err(runtime("Lua function expected")),
         };
-        let Some(proto) = self.vm.x.program.protos.get(func.proto as usize) else {
-            return Err(runtime("Lua function expected"));
-        };
-        if proto.globals == Globals::Program {
-            return Err(runtime(&format!(
-                "{} was compiled to have the program's globals",
-                self.vm().place(proto)
-            )));
+        match self.vm.x.program.protos.get(func.proto as usize) {
+            Some(proto) if proto.globals == Globals::Program => {
+                return Err(runtime(&format!(
+                    "{} was compiled to have the program's globals",
+                    self.vm().place(proto)
+                )));
+            }
+            None if !is_loaded(func.proto) => return Err(runtime("Lua function expected")),
+            _ => {}
         }
         func.env = env.0.at() as u32;
         Ok(())
@@ -1067,8 +1104,13 @@ impl Lua {
         self.vm.x.sink = Some(sink);
     }
 
-    /// Modules are compiled in: a loader has nothing to do.
-    pub fn set_loader(&mut self, _: impl Loader + 'static) {}
+    /// What `require`, `loadfile` and `dofile` read files from that were not compiled in, if the program may load more:
+    /// else a loader has nothing to do.
+    pub fn set_loader(&mut self, loader: impl Loader + 'static) {
+        if self.vm.x.program.loading.is_some() {
+            self.vm.x.loads.loader = Some(Box::new(loader));
+        }
+    }
 }
 
 fn runtime(message: &str) -> Error {

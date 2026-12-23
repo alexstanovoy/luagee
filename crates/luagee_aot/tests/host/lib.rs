@@ -933,7 +933,7 @@ fn source_that_does_not_parse_is_told_as_the_interpreter_tells_it() {
     });
 }
 
-#[cfg(not(feature = "interpreter"))]
+#[cfg(not(any(feature = "interpreter", feature = "open")))]
 mod compiled {
     use super::*;
 
@@ -976,6 +976,212 @@ mod compiled {
             let error = message(world.hook(own, "Unannounced", &[Value::Number(1.0)]));
             assert_eq!(error, "the function at hooks:25 was not compiled for the host to call");
         });
+    }
+}
+
+/// Sources nobody knew of when the program was compiled.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+mod loading {
+    use super::*;
+
+    #[test]
+    fn a_new_source_works_on_the_programs_own_values() {
+        with(|world| {
+            world.exec(SETTINGS, &[]).expect("the chunk runs");
+            world.exec(CALLBACKS, &[]).expect("the chunk runs");
+            let text = "local n = ... Mode = 'fast' local was = Reload(n) \
+                        function Extra(t) t.seen = Version + Double(n) return t end return was, Call('add', n), Shown";
+            let given = world.exec(("new", text), &[Value::Number(4.0)]).expect("the source runs");
+            assert_eq!(given[..2], [Value::Number(5.0), Value::Number(4.0)]);
+            assert_eq!(world.text(given[2]), "fast 5");
+            let given = world.exec(("newer", "return Extra({}).seen, Call('add', 1)"), &[]).expect("the source runs");
+            assert_eq!(given, [Value::Number(13.0), Value::Number(5.0)]);
+        });
+    }
+
+    #[test]
+    fn a_source_with_a_fault_is_told_with_its_line() {
+        with(|world| {
+            let fault = world.lua.load("broken", b"local x = 1\nlocal y = = x");
+            let Err(Error::Syntax { chunk, line, message }) = fault else { panic!("{fault:?}") };
+            assert_eq!((&*chunk, line, &*message), ("broken", 2, "broken:2: unexpected symbol near '='"));
+        });
+    }
+
+    #[test]
+    fn an_error_in_a_new_source_says_where_it_was_raised() {
+        with(|world| {
+            let given = world.exec(("new", "local t = {}\nreturn t.x.y"), &[]);
+            assert_eq!(message(given), "new:2: attempt to index field 'x' (a nil value)");
+        });
+    }
+
+    #[test]
+    fn an_error_lists_the_calls_it_came_through() {
+        with(|world| {
+            let text = "local function inner(t) return (t.x.y) end\nlocal function outer(t) local v = inner(t) return v end\nouter({})";
+            for _ in 0..2 {
+                let Err(Error::Runtime { traceback, .. }) = world.exec(("new", text), &[]) else { panic!("an error") };
+                assert_eq!(traceback, ["new:1", "new:2", "new:3"]);
+            }
+        });
+    }
+
+    #[test]
+    fn calls_whose_error_a_function_of_the_host_kept_are_over() {
+        with(|world| {
+            let attempt: HostFunction = Arc::new(|vm, args| {
+                let failed = vm.call(vm.arg(args, 0), &[]).is_err();
+                vm.results(&[Value::Boolean(failed)])
+            });
+            let attempt = world.lua.function("Attempt", attempt).expect("a function");
+            world.lua.set_global("Attempt", attempt).expect("a global");
+            let text = "local function fails() local t t.x = 1 end\nlocal function tries() return (Attempt(fails)) end\n\
+                        assert(tries() and tries())\nlocal text = debug.traceback('now') return text";
+            let given = world.exec(("new", text), &[]).expect("the source runs");
+            assert_eq!(world.text(given[0]), "now\nstack traceback:\n\tnew:4: in main chunk");
+        });
+    }
+
+    #[test]
+    fn files_come_from_the_hosts_loader() {
+        with(|world| {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let names = asked.clone();
+            world.lua.set_loader(move |module: &engine::ModuleName| {
+                names.lock().expect("the names").push(module.to_string());
+                match module.to_string().as_str() {
+                    "made/up" => Some(b"local name = ... return { name = name, twice = Double }".to_vec()),
+                    "file" => Some(b"return 'a file'".to_vec()),
+                    _ => None,
+                }
+            });
+            let text = "local m = require('made' .. '.up') assert(m == require('made.up')) \
+                        return m.name, m.twice(4), dofile('fi' .. 'le'), select(2, pcall(require, 'no.where'))";
+            let given = world.exec(("new", text), &[]).expect("the source runs");
+            assert_eq!(world.text(given[0]), "made.up");
+            assert_eq!(given[1], Value::Number(8.0));
+            assert_eq!(world.text(given[2]), "a file");
+            assert_eq!(
+                world.text(given[3]),
+                "module 'no.where' not found:\n\tno field package.preload['no.where']\n\tno module 'no/where'"
+            );
+            assert_eq!(*asked.lock().expect("the names"), ["made/up", "file", "no/where"]);
+        });
+    }
+
+    #[test]
+    fn a_new_source_takes_globals_of_its_own() {
+        with(|world| {
+            let chunk = world.lua.load("new", b"state = (state or 0) + 1 return state, Double(state)").expect("a chunk");
+            world.lua.pin(chunk).expect("pinned");
+            for _ in 0..2 {
+                let vm = &mut world.lua.vm();
+                let (instance, own) = (vm.instantiate_chunk(chunk).expect("an instance"), own_globals(vm).expect("globals"));
+                world.lua.set_env(instance, own).expect("set");
+                assert_eq!(world.lua.env(instance), Some(own));
+                for round in [1.0, 2.0] {
+                    let given = world.lua.call(instance, &[]).expect("the source runs");
+                    assert_eq!(given, [round, round * 2.0].map(Value::Number));
+                }
+            }
+            assert_eq!(world.lua.global("state"), Ok(Value::Nil));
+        });
+    }
+
+    #[test]
+    fn a_function_that_captured_values_is_no_chunk_to_make_others_of() {
+        with(|world| {
+            let given = world.exec(("new", "local n = 1 return function() return n end"), &[]).expect("the source runs");
+            assert!(world.lua.vm().instantiate_chunk(given[0]).is_err());
+        });
+    }
+
+    #[test]
+    fn functions_of_a_new_source_are_called_back_for_as_long_as_they_are_pinned() {
+        for stress in [GcStress::Off, GcStress::Full] {
+            with(|world| {
+                world.lua.set_gc_stress(stress);
+                let text = "local count = 0 Subscribe('add', function(n) count = count + n return count, { count } end) \
+                            Subscribe('double', coroutine.wrap(function(n) while true do n = coroutine.yield(n * 2) end end))";
+                world.exec(("new", text), &[]).expect("the source runs");
+                world.lua.collect().expect("collected");
+                for round in 1..=3 {
+                    let (add, double) = (world.subscribed("add"), world.subscribed("double"));
+                    let given = world.lua.call(add, &[Value::Number(2.0)]).expect("a sum");
+                    assert_eq!(given[0], Value::Number(f64::from(round) * 2.0));
+                    let given = world.lua.call(double, &[given[0]]).expect("a number");
+                    assert_eq!(given[0], Value::Number(f64::from(round) * 4.0));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn what_the_host_loads_counts_against_the_limits_on_sources() {
+        on_its_stack(limits(), || {
+            let mut world = World::open(limits().with_module_count(2).with_module_size(1 << 10), HASHES[0]);
+            let long = "-".repeat(1100);
+            assert_eq!(world.lua.load("long", long.as_bytes()), Err(Error::Limit(Limit::ModuleSize)));
+            for _ in 0..2 {
+                world.lua.load("new", b"return 1").expect("a chunk");
+            }
+            assert_eq!(world.lua.load("new", b"return 1"), Err(Error::Limit(Limit::ModuleCount)));
+        });
+    }
+
+    #[test]
+    fn code_that_is_let_go_gives_its_memory_back() {
+        with(|world| {
+            let text = format!("return {{ {} }}", "'some text', ".repeat(2_000));
+            let load = |world: &mut World| {
+                world.lua.load("new", text.as_bytes()).expect("a chunk");
+                world.lua.collect().expect("collected");
+                world.lua.memory()
+            };
+            load(world);
+            let (before, chunk) = (load(world), world.lua.load("new", text.as_bytes()).expect("a chunk"));
+            world.lua.pin(chunk).expect("pinned");
+            world.lua.collect().expect("collected");
+            assert!(world.lua.memory() > before + text.len() / 2, "{before} and {}", world.lua.memory());
+            world.lua.unpin(chunk).expect("let go");
+            for _ in 0..50 {
+                load(world);
+            }
+            assert!(world.lua.memory() < before + before / 10, "{before} and {}", world.lua.memory());
+        });
+    }
+
+    #[test]
+    fn a_new_source_moves_to_another_thread_with_its_coroutines() {
+        with(|world| {
+            let text = "local co = coroutine.wrap(function(n) while true do n = coroutine.yield(Double(n)) end end) co(1) return co";
+            let given = world.exec(("new", text), &[]).expect("the source runs");
+            world.lua.pin(given[0]).expect("pinned");
+            on_its_stack(limits(), || {
+                assert_eq!(world.lua.call(given[0], &[Value::Number(21.0)]), Ok(vec![Value::Number(42.0)]));
+            });
+        });
+    }
+
+    #[test]
+    fn a_new_source_spends_fuel_as_it_runs_and_none_as_the_host_loads_it() {
+        let spent = HASHES.map(|hash| {
+            let mut spent = 0;
+            on_its_stack(limits(), || {
+                let mut world = World::open(limits(), hash);
+                let work = world.lua.load("new", WORK.1.replace("item", "thing").as_bytes()).expect("a chunk");
+                assert_eq!(world.lua.tick_fuel_left(), limits().fuel_per_tick);
+                let given = world.lua.call_with_budget(work, &[Value::Number(500.0)], 1 << 30, Limit::FuelPerCall, false);
+                assert_eq!(given.0.expect("the counts")[0], Value::Number(13.0));
+                spent = given.1;
+                let endless = world.lua.load("endless", b"while true do pcall(function() while true do end end) end").expect("a chunk");
+                assert_eq!(world.lua.call(endless, &[]), Err(Error::Limit(Limit::FuelPerCall)));
+            });
+            spent
+        });
+        assert_eq!(spent[0], spent[1]);
+        assert!((5_000..100_000).contains(&spent[0]), "{spent:?}");
     }
 }
 

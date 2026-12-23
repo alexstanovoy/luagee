@@ -174,7 +174,7 @@ impl Vm {
     }
 
     /// A new library function with upvalues.
-    pub(super) fn native(&mut self, library: &str, name: &str, up: [Value; 3]) -> Value {
+    pub(in super::super) fn native(&mut self, library: &str, name: &str, up: [Value; 3]) -> Value {
         let model = function(library, name).unwrap_or(NIL);
         let mut f = self.funcs[model.at()].clone();
         f.up = up;
@@ -234,7 +234,12 @@ impl Vm {
         self.arg_error(i, format!("{expected} expected, got {}", v.type_name()))
     }
 
-    fn type_error(&mut self, a: Args, i: usize, expected: &str) -> super::Thrown {
+    pub(in super::super) fn type_error(
+        &mut self,
+        a: Args,
+        i: usize,
+        expected: &str,
+    ) -> super::Thrown {
         let got = if i < a.n {
             self.arg(a, i).type_name()
         } else {

@@ -142,7 +142,7 @@ impl Plan {
             objects: Fixed::default(),
             calls,
             polls: HashSet::default(),
-            lexical: watches_collection(flow),
+            lexical: flow.open || watches_collection(flow),
         };
         plan.place_objects(flow);
         plan.place_fields(flow);
@@ -174,7 +174,7 @@ impl Plan {
                 && func.captures.iter().all(|v| is_static(flow, *v, lexical))
                 && match func.parent {
                     Some(parent) => !func.in_loop && flow.infos[parent].once,
-                    None => flow.infos[*f].once,
+                    None => flow.infos[*f].once || *f == flow.main,
                 }
         });
         let (pinned, others): (Vec<_>, Vec<_>) = once
@@ -458,6 +458,15 @@ impl Plan {
             looped.push(loops);
         }
         self.find_recursion(&edges);
+        if flow.open {
+            // Whoever calls a function nobody knows may be called by it.
+            for (f, func) in flow.hir.funcs.iter().enumerate() {
+                let mut sites = Vec::new();
+                sites_of(&func.body, &mut sites, &mut Vec::new());
+                let mut sites = sites.iter();
+                self.funcs[f].recursive |= sites.any(|e| flow.host_calls.contains(&e.site));
+            }
+        }
         self.spread(&edges, |f| &mut f.allocates);
         self.spread(&edges, |f| &mut f.writes);
         self.spread(&edges, |f| &mut f.yields);

@@ -140,3 +140,9 @@ fn compiled_patterns_find_what_the_interpreter_finds() {
 fn compiled_patterns_that_count_fuel_find_the_same() {
     check("patterns_fuel", true);
 }
+
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN]);
+}

@@ -8,7 +8,7 @@ use super::error::R;
 use super::memory::{bytes_of, vacant};
 use super::table::{Spare, Table};
 use super::value::{NIL, Value};
-use super::{Cold, Func, Tm, User, Vm};
+use super::{Cold, Func, Tm, User, UserData, Vm};
 
 /// The least allocation between two collections, in bytes.
 pub(super) const FLOOR: isize = 1 << 20;
@@ -263,6 +263,9 @@ impl Vm {
         m.gray.extend_from_slice(&x.loading);
         m.gray.extend(&x.condemned);
         m.gray.extend([x.err, x.string_meta]);
+        let environments = x.loads.environments.values();
+        m.gray
+            .extend(environments.map(|table| Value::table(*table)));
         x.trace.children(&mut m.gray);
         let active = x
             .threads
@@ -492,6 +495,7 @@ impl Vm {
             stress,
             hosted,
             texts,
+            loads,
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
@@ -562,6 +566,9 @@ impl Vm {
         let users = free.users.sweep(users, 1, link, |_, user| {
             if user.mark == epoch {
                 return Found::Alive(user.size());
+            }
+            if let UserData::Unit(unit) = &user.data {
+                loads.remove(unit);
             }
             *user = User {
                 mark: FREE,

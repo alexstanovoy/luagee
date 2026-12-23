@@ -13,11 +13,16 @@ use super::{NATIVE, Tm, Vm};
 const FIRST: usize = 12;
 const LAST: usize = 10;
 
+/// The calls a host is told of.
+const TAKEN: usize = 16;
+
 /// A call under way: of what, and from where. The site's first name is what its caller calls it.
 #[derive(Clone, Copy, Debug)]
 struct Call {
     function: Value,
     site: Site,
+    /// The function whose last call this is, for one that no other called.
+    replaced: Value,
 }
 
 /// The calls of one coroutine, and where the innermost is.
@@ -34,15 +39,16 @@ impl Trace {
 
     /// What the collector finds here: a function may be under way that nothing else holds any more.
     pub(super) fn children(&self, gray: &mut Vec<Value>) {
-        gray.extend(self.calls.iter().map(|call| call.function));
+        let calls = self.calls.iter();
+        gray.extend(calls.flat_map(|call| [call.function, call.replaced]));
     }
 }
 
 /// A Lua function under way: its prototype, the line it is at, and the name it was called by, if any.
-struct Active {
+struct Active<'a> {
     function: Value,
     line: u32,
-    name: &'static [u8],
+    name: &'a [u8],
 }
 
 impl Vm {
@@ -57,6 +63,7 @@ impl Vm {
         self.x.trace.calls.push(Call {
             function,
             site: *site,
+            replaced: NIL,
         });
         let grown = self.x.trace.calls.capacity() - before;
         self.stack_grew((grown * size_of::<Call>()) as isize);
@@ -71,6 +78,9 @@ impl Vm {
     pub fn trace_tail(&mut self, called: Value) {
         if let Some(call) = self.x.trace.calls.pop() {
             self.trace_call(called, &call.site);
+            if let Some(last) = self.x.trace.calls.last_mut() {
+                last.replaced = call.function;
+            }
         }
     }
 
@@ -96,6 +106,18 @@ impl Vm {
             self.x.trace.here = call.site.unnamed();
             self.x.trace.calls.truncate(calls);
         }
+    }
+
+    /// The calls an error came through to the host, innermost first, as `chunk:line`. They have ended.
+    pub(crate) fn trace_taken(&mut self) -> Vec<String> {
+        let calls = self.active(&self.x.trace).take(TAKEN);
+        let lines = calls.filter_map(|call| {
+            let chunk = luagee::aot::chunk_id(self.about(call.function)?.source);
+            Some(format!("{chunk}:{}", call.line))
+        });
+        let lines = lines.collect();
+        self.trace_cut(0);
+        lines
     }
 
     /// The runtime itself calls a function: a metamethod by its event's name.
@@ -147,7 +169,7 @@ impl Vm {
     }
 
     /// The Lua functions under way, the innermost first.
-    fn active<'a>(&'a self, trace: &'a Trace) -> impl Iterator<Item = Active> + 'a {
+    fn active<'a>(&'a self, trace: &'a Trace) -> impl Iterator<Item = Active<'a>> + 'a {
         let outer = trace.calls.iter().skip(1).map(|call| call.site);
         let places: Vec<Site> = outer.chain([trace.here]).collect();
         let calls = trace.calls.iter().zip(places).rev();
@@ -161,9 +183,34 @@ impl Vm {
                 name: if call.site.names.1 == 0 {
                     b""
                 } else {
-                    self.x.program.callee(&call.site).1
+                    self.callee(&call.site).1
                 },
             })
+    }
+
+    /// The function that is so many calls up from the library function that asks. One in tail position has taken the
+    /// place of its caller; of a coroutine's or a program's first function it still is the caller that is meant.
+    pub(super) fn caller(&self, level: usize) -> Option<Value> {
+        let calls = &self.x.trace.calls;
+        let at = calls.len().checked_sub(level + 1);
+        match at {
+            Some(at) => Some(calls[at].function),
+            None if level == 1 && calls.len() == 1 => Some(calls[0].replaced),
+            None => None,
+        }
+        .filter(|f| *f != NIL)
+    }
+
+    /// The innermost Lua function under way.
+    pub(super) fn innermost(&self) -> Option<Value> {
+        let mut active = self.active(&self.x.trace);
+        active.next().map(|active| active.function)
+    }
+
+    /// Where the running library function was called, as it goes in front of a message.
+    pub(super) fn place_of_caller(&self) -> Vec<u8> {
+        let call = self.x.trace.calls.last();
+        call.map_or_else(Vec::new, |call| self.position(&call.site))
     }
 
     /// `debug.getinfo` of a level: 1 is the innermost Lua function. Nil when there is none.
@@ -178,7 +225,7 @@ impl Vm {
     /// The lines of a traceback, of another coroutine or the running one.
     pub(super) fn traceback(&self, co: Option<Value>, skip: usize, text: &mut Vec<u8>) {
         let trace = co.map_or(Some(&self.x.trace), |co| self.x.traces.get(co.at()));
-        let calls: Vec<Active> = trace
+        let calls: Vec<Active<'_>> = trace
             .into_iter()
             .flat_map(|trace| self.active(trace))
             .skip(skip)
@@ -193,10 +240,12 @@ impl Vm {
                 text.extend_from_slice(if i == hidden.start { b"\n\t..." } else { b"" });
                 continue;
             }
-            let proto = &self.x.program.protos[self.funcs[call.function.at()].proto as usize];
-            let chunk = luagee::aot::chunk_id(self.x.program.texts.get(proto.source));
+            let Some(about) = self.about(call.function) else {
+                continue;
+            };
+            let chunk = luagee::aot::chunk_id(about.source);
             text.extend_from_slice(format!("\n\t{chunk}:{}: ", call.line).as_bytes());
-            match (call.name, proto.line) {
+            match (call.name, about.line) {
                 (b"", 0) => text.extend_from_slice(b"in main chunk"),
                 (b"", line) => {
                     text.extend_from_slice(format!("in function <{chunk}:{line}>").as_bytes())

@@ -55,7 +55,7 @@ impl Vm {
         Matcher::new(
             source,
             pattern,
-            self.x.pattern_depth,
+            self.x.limits.pattern_depth,
             left,
             Limit::FuelPerCall,
         )

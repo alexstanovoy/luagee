@@ -265,6 +265,12 @@ fn numbers_of_programs_that_count_fuel_end_the_same() {
     check("numbers_fuel", true);
 }
 
+/// The same as sources that show only when a program runs.
+#[test]
+fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
+    Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN]);
+}
+
 /// Every function the math mode chooses, called in each way there is: by name, as a value, with text for a number, and
 /// `^` with exponents that are known and that are not.
 const CHOSEN: &str = "
