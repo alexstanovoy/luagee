@@ -113,3 +113,30 @@ local function uses(n, start)
     show(x < 2 ^ 53, x <= 2 ^ 53 + 2, x == 2 ^ 53, ("%d"):format(x), ("%5.1f"):format(x), select("#", x, x))
 end
 uses(2) uses(2, 2 ^ 31) uses(2, 2 ^ 32) uses(2, 2 ^ 51 - 2) uses(3, 2 ^ 51) uses(1, 2 ^ 53 - 2) uses(3, 2 ^ 53) uses(1, 2 ^ 57) uses(1, -2 ^ 53)
+
+-- Loops that begin where a counter went, up to limits that may be no integers, or NaN.
+local function rounds(n, limit, step)
+    local start, count, last = 0, 0, nil
+    while start < n do start = start + 1 end
+    if n == 0 then start = 1125899906842624 end
+    if n == -1 then start = -1125899906842624 end
+    if step then
+        for i = start, limit / 2, -1 do count, last = count + 1, i if count == 3 then break end end
+    else
+        for i = start, limit / 2 do count, last = count + 1, i if count == 3 then break end end
+    end
+    show(n, limit, count, last)
+end
+for _, limit in ipairs({ 21, 20, 1e300, -1e300, 1 / 0, -1 / 0, 0 / 0, 2 ^ 51 + 2, -2 ^ 51 - 2 }) do
+    rounds(3, limit) rounds(0, limit) rounds(-1, limit) rounds(3, limit, true) rounds(0, limit, true) rounds(-1, limit, true)
+end
+local function small(n, limit, by)
+    local start, count = 0, 0
+    while start < n do start = start + 1 end
+    if n == 0 then start = 1125899906842624 end
+    local half = (limit % 100) / 3
+    for i = start, half do count = count + 1 end
+    for i = start, half, by do count = count + 1 if count > 200 then break end end
+    show(n, half, count)
+end
+for _, by in ipairs({ 1, 2, -1 }) do small(3, 64, by) small(0, 64, by) small(0, 0 / 0, by) small(3, 0 / 0, by) end
