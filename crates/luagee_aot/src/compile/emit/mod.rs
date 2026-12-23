@@ -1649,7 +1649,7 @@ impl Emit<'_, '_> {
                 .map(|statement| loops.rewrite(statement))
                 .collect();
             let mut parts = loops.functions;
-            if text.is_async || text.repeats || body.len() < self.longest() {
+            if text.repeats || body.len() < self.longest() {
                 statements
                     .iter()
                     .for_each(|statement| out.push_str(statement));

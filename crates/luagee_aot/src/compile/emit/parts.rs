@@ -121,6 +121,7 @@ impl Emit<'_, '_> {
                     name: format!("{name}_{count}"),
                     throws: own.throws,
                     apart: false,
+                    suspends: own.is_async,
                 };
                 part.print(out, &mut parts, run, &known, |name| last[name] >= to);
                 count += 1;
@@ -138,6 +139,8 @@ pub(super) struct Part {
     pub throws: bool,
     /// Where it is called is not where the compiler should expect to be.
     pub apart: bool,
+    /// A coroutine may be suspended in it.
+    pub suspends: bool,
 }
 
 impl Part {
@@ -169,7 +172,11 @@ impl Part {
             .filter(|(name, _)| assigned(name) && is_used_later(name))
             .collect();
         back.extend(&declared);
-        let context: Vec<_> = CONTEXT.iter().filter(|(name, ..)| uses(name)).collect();
+        // What may be suspended borrows the state anew, whenever it goes on.
+        let context: Vec<_> = CONTEXT
+            .iter()
+            .filter(|(name, ..)| uses(name) && !(self.suspends && *name == "vm"))
+            .collect();
         declared
             .iter()
             .for_each(|(name, ty)| _ = writeln!(out, "let mut {name}: {ty};"));
@@ -190,13 +197,21 @@ impl Part {
             .iter()
             .map(|(_, _, code)| format!("{code}, "))
             .collect();
-        writeln!(
-            out,
-            "({}) = {name}({own_args}{}){fails};",
-            list(&back),
-            list(&given)
-        )
-        .ok();
+        let (back_list, given_list) = (list(&back), list(&given));
+        if self.suspends {
+            writeln!(
+                out,
+                "drop(vm);\nlet r = {name}(&cx, {own_args}{given_list}).await;\ncell = cx.cell();\n\
+                 vm = cell.borrow_mut();\n({back_list}) = r{fails};"
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "({back_list}) = {name}({own_args}{given_list}){fails};"
+            )
+            .ok();
+        }
         let params: String = context
             .iter()
             .map(|(name, ty, _)| format!("{name}: {ty}, "))
@@ -214,9 +229,18 @@ impl Part {
         } else {
             "#[inline(never)]"
         };
-        writeln!(parts, "{attributes}\nfn {name}({params}) -> {result} {{").ok();
+        if self.suspends {
+            writeln!(
+                parts,
+                "{attributes}\nasync fn {name}(cx: &Cx, {params}) -> {result} {{\nlet mut cell = cx.cell();\n\
+                 let mut vm = cell.borrow_mut();"
+            )
+            .ok();
+        } else {
+            writeln!(parts, "{attributes}\nfn {name}({params}) -> {result} {{").ok();
+        }
         run.iter().for_each(|piece| parts.push_str(piece.text));
-        writeln!(parts, "{open}({}){close}\n}}", list(&back)).ok();
+        writeln!(parts, "{open}({back_list}){close}\n}}").ok();
     }
 }
 

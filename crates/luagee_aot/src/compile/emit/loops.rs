@@ -238,6 +238,7 @@ impl<'a> Loops<'a> {
             name: format!("{}_l{number}", self.name),
             throws: self.throws,
             apart,
+            suspends: false,
         };
         part.print(
             &mut call,
