@@ -71,7 +71,7 @@ rustc and LLVM do everything else; there is no code generator, no register alloc
 What makes the difference in speed:
 
 - **Calls are direct.** A call goes to a Rust function whose parameters are `i64`, `f64` or `bool` where that is what they always are, and rustc inlines it.
-- **Integers are integers.** A number whose range is known to stay within 2^51 is an `i64`; loops over them vectorise.
+- **Integers are integers.** A number whose range is known to stay within 2^51 is an `i64`; loops over them vectorise. A counter whose range is not known is one, too: where a double would begin to round, so does the operation that adds to it.
 - **Fields are slots.** Tables that can meet in one place share a layout: a field is at one offset, and reading it takes no lookup.
 - **Loops hold what they use.** A read that no round of a loop can change is made once, before it, and a loop that works on arrays holds them in local variables, so rustc sees that they do not overlap.
 - **Tables are stored as their use allows.** The interpreter's order of keys and its `#t` decide how arrays and maps grow, but a table that is never listed or measured may start its array at any small index and keep short gaps in it. In `t[k] = (t[k] or 0) + 1` the write goes to where the read found the key.
@@ -81,7 +81,7 @@ What makes the difference in speed:
 
 ## Fuel
 
-A program compiled with `--fuel` pays about one unit for each operation the interpreter runs an instruction for: a function for its body when it is entered, a loop for its body at the end of each round. The runtime charges for what it does in one go (searches, copies, sorting, allocation) at about the interpreter's prices, and before the work if that has no other bound. No `pcall` catches the end of the fuel, and nothing the host can see happens after it. The amount is the same on every run, but it is not the interpreter's: on the benchmark programs it is between 0.4 and 2.6 times that, and work that is left out costs nothing.
+A program compiled with `--fuel` pays about one unit for each operation the interpreter runs an instruction for: a function for its body when it is entered, a loop for its body at the end of each round. The runtime charges for what it does in one go (searches, copies, sorting, allocation) at about the interpreter's prices, and before the work if that has no other bound. No `pcall` catches the end of the fuel, and nothing the host can see happens after it. The amount is the same on every run, but it is not the interpreter's: on the benchmark programs it is between 0.4 and 2.6 times that, and work that is left out costs nothing. No loop is left out.
 
 ## Where it differs from the interpreter
 
@@ -94,12 +94,14 @@ Besides what it refuses:
 - **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`.
 - **There is no limit on memory or on the complexity of patterns**, and `package.loaders` is empty.
 - **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
+- **A `for` loop whose limit may be any number** counts at least 2^48 rounds, which takes days, and then ends with an error.
+- **While a module loads**, `package.loaded` has nothing under its name. A module that requires itself, by way of others or not, gets the interpreter's error.
 - **Fuel** has other prices.
 - **A host** calls what the program handed over or what it takes by name, and nothing else. It cannot give a program the table of its globals, where the compiler left only some of them. While one of its functions runs, nothing is collected, and what it does outside a call costs no fuel.
 
 ## Tests
 
-`cargo test -p luagee_aot --profile test-release` compiles programs and runs them: without and with fuel, under other hash seeds, and with a collection at every chance. What they print is compared with what is recorded, or with the interpreter's output for the same text.
+`cargo test -p luagee_aot --profile test-release` compiles programs and runs them: without and with fuel, under other hash seeds, and with a collection at every chance. Then what was collected stays empty instead of being used again, and a program stops where it goes on with it all the same. What they print is compared with what is recorded, or with the interpreter's output for the same text.
 
 - **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Lines that are refused are listed in [`tests/skips.txt`](tests/skips.txt), and must still be refused.
 - **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
