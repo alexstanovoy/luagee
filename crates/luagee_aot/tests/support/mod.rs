@@ -174,8 +174,12 @@ impl Batch {
             .into_iter()
             .filter_map(|(name, text)| Some((name, text.ok()?)))
             .collect();
-        // What all programs need of the runtime is the same but for the fuel, and built once for all tests.
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aot");
+        // What all programs need of the runtime is the same but for the fuel, and built once for all tests. Cargo builds one
+        // project at a time in a target folder, so tests that run side by side may have a folder for each group of them.
+        let group = std::env::var("LUAGEE_AOT_GROUP").unwrap_or_default();
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("aot")
+            .join(group);
         let shared = if options.fuel {
             "target_fuel"
         } else {

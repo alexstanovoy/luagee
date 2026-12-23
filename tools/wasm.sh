@@ -118,10 +118,27 @@ aot)
     ulimit -s "$(ulimit -H -s)"
     settings="-W max-wasm-stack=1000000000"
     # A module holds a whole corpus and starts once for each program, many at a time: it is compiled once, before.
-    LUAGEE_AOT_TARGET=$target \
-        LUAGEE_AOT_COMPILER="$runtime compile $settings" LUAGEE_AOT_RUNNER="$runtime run --allow-precompiled $settings" \
-        cargo test --locked --profile test-release -p luagee_aot --test programs --test patterns --test loops --test calls --test numbers \
-            --test order --test branches --test objects --test states --test tables --test values --test corpora --test suites
+    export LUAGEE_AOT_TARGET=$target
+    export LUAGEE_AOT_COMPILER="$runtime compile $settings"
+    export LUAGEE_AOT_RUNNER="$runtime run --allow-precompiled $settings"
+    # Groups that take about as long as each other run side by side.
+    groups=("corpora patterns values" "objects order loops" "numbers calls states" "programs branches suites tables")
+    group_tests() { printf -- '--test %s ' $1; }
+    tests=(cargo test --locked --profile test-release -p luagee_aot)
+    "${tests[@]}" --no-run $(group_tests "${groups[*]}")
+    told=$(mktemp -d "$tools/aot.XXXXXX")
+    running=()
+    trap 'kill "${running[@]}" 2> /dev/null || true; rm -r -- "$told"' EXIT
+    for i in "${!groups[@]}"; do
+        LUAGEE_AOT_GROUP=$i "${tests[@]}" $(group_tests "${groups[i]}") > "$told/$i" 2>&1 &
+        running+=($!)
+    done
+    failed=0
+    for i in "${!groups[@]}"; do
+        wait "${running[i]}" || failed=1
+        cat "$told/$i"
+    done
+    exit "$failed"
     ;;
 size)
     rustup target list --installed | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
