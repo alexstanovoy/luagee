@@ -23,7 +23,7 @@ pub(super) enum Kind {
     Raised,
     /// An error still this many call sites away from the one that locates it.
     Pending(u64),
-    /// The called value is no function; the call site may know a name for it.
+    /// The called value leads to no function; the call site may know a name for it.
     NotCallable,
     /// Out of fuel: no `pcall` catches it.
     Fuel,
@@ -237,10 +237,13 @@ impl Vm {
             return;
         }
         let plain = self.text(self.x.err);
+        let Some(value) = plain.strip_prefix(b"attempt to call ") else {
+            return;
+        };
         let mut text = b"attempt to call ".to_vec();
         text.extend_from_slice(name);
         text.extend_from_slice(b" (");
-        text.extend_from_slice(&plain["attempt to call ".len()..]);
+        text.extend_from_slice(value);
         text.push(b')');
         self.x.err = self.str(&text);
     }

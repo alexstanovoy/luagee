@@ -93,7 +93,8 @@ impl Vm {
             a.n += 1;
             f = handler;
         }
-        Err(self.error("loop in __call"))
+        _ = self.error("loop in __call");
+        Err(self.thrown(Kind::NotCallable))
     }
 
     /// A call from the runtime itself, one level deeper.
