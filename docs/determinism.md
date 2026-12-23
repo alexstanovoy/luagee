@@ -49,6 +49,17 @@ To verify determinism objectively across the Lua ecosystem, 22 configurations ac
 
 Only `luagee`, `dellingr`, `moonseed`, `rustia` (via `libm`), and `moo` (Q48.16 fixed-point) ship portable cross-platform math instead of host `libm`; among all 16 runtimes, only `luagee` combines portable IEEE-754 math, keyed hash-flood resistance decoupled from insertion-ordered `pairs()`, tracked memory limits, instruction-counted fuel, and Lua weak tables / `__gc`. `Zenroom` builds PUC-Rio Lua 5.4 with `LUA_32BITS=1`, host `libm`, pointer-formatted `tostring`, address-hashed object keys in `pairs()`, and default `os`/`io` globals in Lua mode (even with `rngseed` set, `pairs()` and `tostring` still vary across ASLR processes).
 
+## Programs Compiled Ahead of Time
+
+A program compiled by [`luagee_aot`](../crates/luagee_aot/README.md) prints what the interpreter prints for the same text: number formatting, transcendental functions, `math.random` and insertion-ordered `pairs()` are the interpreter's. `cargo test -p luagee_aot` and `tools/wasm.sh aot` compare the two, and check that nothing a compiled program prints depends on
+
+- **the hash key**: the corpora, the suites and the benchmarks run under two or three (`LUAGEE_AOT_SEED`);
+- **the moment of a collection**: the conformance corpus, the LuaJIT cases, random loops and the programs for corner cases run again with a collection at every chance (`LUAGEE_AOT_STRESS`);
+- **fuel**: everything is compiled with and without counting it, and what counts spends the same amount under either key;
+- **the processor**: everything but the host's tests runs natively and as `wasm32-wasip1`, where pointers have half the size and no instruction of x86-64 can be relied on.
+
+The generated Rust is the same on every run for the same sources and options. Multiplications and additions are never fused, whatever `target-cpu` allows. The address `tostring` shows of a table or function is deterministic, but not the interpreter's.
+
 ## Pinned Real-World Suites (34 Golden SHA-256 Pins)
 
 All **17 pinned real-world suites** (15 extended suites via `tools/extended_suites.sh` plus 2 offline in-repo suites) and their **34 SHA-256 pins** (golden output/transcript digests and verified upstream archives) enforce bit-identical output and exact fuel consumption under `MathMode::Deterministic` across hash seeds (`Keys::hash` / `luagee_set_keys`), garbage collection stress modes (`GcStress::Off` vs `GcStress::Incremental`, or explicit `lua_gc` collection passes in C-API harnesses), cross-thread `Send` migration, cross-architecture WebAssembly (`wasm32-wasip1` under pinned `wasmtime`), C11 compilers and link modes (GCC + Clang against both `libluagee_capi.so` and `libluagee_capi.a`), and reference LuaJIT `-joff` / PUC Lua 5.1.5. The offline suites also run under `tools/wasm.sh corpus`.
