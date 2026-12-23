@@ -65,9 +65,10 @@ impl Build {
         };
         let manifest = format!(
             "{MARK}[package]\nname = \"program\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-             [dependencies]\nluagee_aot = {{ path = {:?}, default-features = false{features} }}\n\n\
+             [dependencies]\nluagee_aot = {{ path = {}, default-features = false{features} }}\n\n\
              [profile.release]\nopt-level = {}\npanic = \"abort\"\n{checks}{whole}",
-            runtime, self.level
+            quoted(&runtime.to_string_lossy()),
+            self.level
         );
         write_new(&self.folder.join("Cargo.toml"), &manifest)?;
         let mut main = String::from("#![forbid(unsafe_code)]\n");
@@ -113,10 +114,14 @@ impl Build {
             flags.push("-Clink-arg=-zstack-size=268435456".to_owned());
         }
         let system = self.system.iter().flat_map(|system| ["--target", system]);
+        let flags: Vec<String> = flags.iter().map(|flag| quoted(flag)).collect();
         // Flags for every target are added to those Cargo's own configuration has for one.
         let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .args(["build", "--release", "--offline", "--quiet", "--config"])
-            .arg(format!("target.'cfg(all())'.rustflags = {flags:?}"))
+            .arg(format!(
+                "target.'cfg(all())'.rustflags = [{}]",
+                flags.join(", ")
+            ))
             .args(system)
             .arg("--manifest-path")
             .arg(self.folder.join("Cargo.toml"))
@@ -151,9 +156,36 @@ fn has_static_libc() -> bool {
     cfg!(target_env = "gnu") && found.is_ok_and(|found| found.stdout.starts_with(b"/"))
 }
 
+/// A string as TOML writes one.
+fn quoted(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => quoted.extend(['\\', c]),
+            _ if c.is_control() => _ = write!(quoted, "\\U{:08X}", c as u32),
+            _ => quoted.push(c),
+        }
+    }
+    quoted + "\""
+}
+
 fn write_new(path: &Path, text: &str) -> io::Result<()> {
     match std::fs::read_to_string(path) {
         Ok(old) if old == text => Ok(()),
         _ => std::fs::write(path, text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_in_a_manifest_is_escaped_as_toml_has_it() {
+        assert_eq!(quoted("-Ctarget-cpu=native"), r#""-Ctarget-cpu=native""#);
+        assert_eq!(
+            quoted("a \"b\" \\ \u{7f}\n\u{e9}"),
+            "\"a \\\"b\\\" \\\\ \\U0000007F\\U0000000A\u{e9}\""
+        );
     }
 }

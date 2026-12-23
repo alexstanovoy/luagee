@@ -1,8 +1,9 @@
 //! `luagee-aot`: compiles a Lua program ahead of time.
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -96,13 +97,22 @@ fn parse() -> Option<Args> {
                     .ok()
                     .filter(|level| *level <= 3)?
             }
-            Some("--cpu") => args.processor = given.next()?.into_string().ok()?,
-            Some("--target") => args.system = Some(given.next()?.into_string().ok()?),
+            Some("--cpu") => args.processor = name(given.next()?)?,
+            Some("--target") => args.system = Some(name(given.next()?)?),
             Some(option) if option.starts_with('-') => return None,
             _ => args.files.push(arg.into()),
         }
     }
     (!args.files.is_empty()).then_some(args)
+}
+
+/// What rustc calls a processor or a system.
+fn name(given: OsString) -> Option<String> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-+".contains(c);
+    given
+        .into_string()
+        .ok()
+        .filter(|name| !name.is_empty() && !name.starts_with('-') && name.chars().all(is_plain))
 }
 
 fn main() -> ExitCode {
@@ -123,18 +133,50 @@ fn main() -> ExitCode {
     }
 }
 
-/// Whether an executable may take a file's place: there is no such file, it is empty, or an executable itself.
+/// Whether an executable may take a file's place: there is no such file, or it is an executable itself.
 fn may_be_replaced(file: &Path) -> bool {
-    // ELF, Windows, WebAssembly and macOS.
-    let known: [&[u8]; 4] = [b"\x7fELF", b"MZ", b"\0asm", b"\xcf\xfa\xed\xfe"];
-    let mut start = Vec::new();
     match File::open(file) {
-        Ok(file) => {
-            file.take(4).read_to_end(&mut start).is_ok()
-                && (start.is_empty() || known.iter().any(|known| start.starts_with(known)))
-        }
+        Ok(file) => is_executable(file).unwrap_or(false),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+fn is_executable(mut file: File) -> std::io::Result<bool> {
+    let mut start = [0; 4];
+    file.read_exact(&mut start)?;
+    if !start.starts_with(b"MZ") {
+        // ELF, WebAssembly and macOS.
+        return Ok([*b"\x7fELF", *b"\0asm", *b"\xcf\xfa\xed\xfe"].contains(&start));
+    }
+    // For Windows two letters are little to go by: the place they lead to has a header of its own.
+    let mut header = [0; 4];
+    file.seek(SeekFrom::Start(0x3c))?;
+    file.read_exact(&mut header)?;
+    file.seek(SeekFrom::Start(u32::from_le_bytes(header).into()))?;
+    file.read_exact(&mut header)?;
+    Ok(header == *b"PE\0\0")
+}
+
+/// Whether two paths lead to one file.
+fn is_same(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Puts an executable in a file's place in one step: whoever looks finds the old one or the new one, all of it.
+fn put(built: &Path, output: &Path) -> std::io::Result<()> {
+    // What a link leads to is replaced, not the link.
+    let output = &output.canonicalize().unwrap_or(output.to_owned());
+    let mut name = OsString::from(".");
+    name.push(output.file_name().unwrap_or_default());
+    name.push(format!(".{}", std::process::id()));
+    let beside = output.with_file_name(name);
+    // It is new, so nobody else's.
+    File::create_new(&beside)?;
+    let done = std::fs::copy(built, &beside).and_then(|_| std::fs::rename(&beside, output));
+    if done.is_err() {
+        std::fs::remove_file(&beside).ok();
+    }
+    done
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -147,6 +189,12 @@ fn run(args: &Args) -> Result<(), String> {
             output.display()
         ));
     }
+    if !prints && args.files.iter().any(|file| is_same(file, &output)) {
+        return Err(format!(
+            "{} is what is to be compiled: name another file with -o",
+            output.display()
+        ));
+    }
     let mut programs = Vec::new();
     let mut failures = Vec::new();
     for file in &args.files {
@@ -155,10 +203,9 @@ fn run(args: &Args) -> Result<(), String> {
             Err(message) => failures.push(message),
         }
     }
-    if !failures.is_empty() && (args.project.is_none() || programs.is_empty()) {
+    if !failures.is_empty() {
         return Err(failures.join("\n"));
     }
-    failures.iter().for_each(|message| eprintln!("{message}"));
     if prints {
         let mut out = std::io::stdout().lock();
         let printed = programs
@@ -185,9 +232,7 @@ fn run(args: &Args) -> Result<(), String> {
     let built = build
         .run()
         .map_err(|e| format!("the generated program does not build: {e}"))?;
-    std::fs::copy(&built, &output)
-        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
-    Ok(())
+    put(&built, &output).map_err(|e| format!("cannot write {}: {e}", output.display()))
 }
 
 fn translate(file: &Path, args: &Args) -> Result<String, String> {

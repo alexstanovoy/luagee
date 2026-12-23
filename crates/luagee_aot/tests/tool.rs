@@ -186,3 +186,130 @@ fn what_is_wrong_with_the_source_is_told_in_one_line() {
         "cannot read no.lua: No such file or directory (os error 2)",
     );
 }
+
+/// What Windows takes for an executable: two letters, and where the header is.
+fn for_windows() -> Vec<u8> {
+    let mut file = vec![0; 0x44];
+    file[..2].copy_from_slice(b"MZ");
+    file[0x3c] = 0x40;
+    file[0x40..].copy_from_slice(b"PE\0\0");
+    file
+}
+
+#[test]
+fn a_source_is_not_taken_for_an_executable_by_its_first_letters() {
+    let files = [
+        ("empty", ""),
+        ("letters", "MZ = 1 print(MZ)"),
+        ("main.lua", "print('built')"),
+    ];
+    let folder = folder("sources", &files);
+    for (file, _) in &files[..2] {
+        let message =
+            format!("{file} is there already, and is no executable: name another file with -o");
+        fails(&folder, &[file], &message);
+        fails(&folder, &["-o", file, "main.lua"], &message);
+    }
+    for (file, text) in files {
+        let kept = std::fs::read_to_string(folder.join(file)).expect("it is there");
+        assert_eq!(kept, text);
+    }
+    std::fs::write(folder.join("program.exe"), for_windows()).expect("a file");
+    let args = ["-O", "1", "-o", "program.exe", "main.lua"];
+    assert_eq!(
+        tool(&folder, &args),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(run(&folder, &folder.join("program.exe"), &[]).1, "built\n");
+}
+
+#[test]
+fn an_executable_is_never_written_over_what_it_is_compiled_from() {
+    let folder = folder("itself", &[]);
+    let mut text = for_windows();
+    text.extend_from_slice(b"\nprint('a source that is an executable as well')");
+    std::fs::write(folder.join("both"), &text).expect("a file");
+    for output in ["both", "./both", "src/../both"] {
+        let message = format!("{output} is what is to be compiled: name another file with -o");
+        fails(&folder, &["-o", output, "both"], &message);
+    }
+    assert_eq!(
+        std::fs::read(folder.join("both")).expect("it is there"),
+        text
+    );
+}
+
+#[test]
+fn a_program_that_runs_is_replaced_in_one_step() {
+    let folder = folder(
+        "replaced",
+        &[("main.lua", "while true do print('old') end")],
+    );
+    let build = ["-O", "1", "main.lua"];
+    let quiet = (Some(0), String::new(), String::new());
+    assert_eq!(tool(&folder, &build), quiet);
+    // It waits for somebody to read what it prints.
+    let mut old = Command::new(folder.join("main"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the program runs");
+    let mut line = [0; 4];
+    let mut output = old.stdout.take().expect("its output");
+    output.read_exact(&mut line).expect("a line");
+    std::fs::write(folder.join("main.lua"), "print('new')").expect("the source");
+    assert_eq!(tool(&folder, &build), quiet);
+    assert_eq!(run(&folder, &folder.join("main"), &[]).1, "new\n");
+    output.read_exact(&mut line).expect("the old one goes on");
+    assert_eq!(&line, b"old\n");
+    drop(output);
+    old.wait().expect("it ends");
+    let mut left: Vec<_> = std::fs::read_dir(&folder)
+        .expect("the folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, ["main", "main.aot", "main.lua", "src"]);
+}
+
+#[test]
+fn nothing_is_built_when_one_of_several_programs_does_not_compile() {
+    let files = [
+        ("good.lua", "print('good')"),
+        ("bad.lua", "print('bad'"),
+        ("worse.lua", "return getfenv(3)"),
+    ];
+    let folder = folder("several", &files);
+    let args = [
+        "--project",
+        "new",
+        "-o",
+        "all",
+        "good.lua",
+        "bad.lua",
+        "worse.lua",
+    ];
+    let (code, printed, said) = tool(&folder, &args);
+    assert_eq!((code, printed), (Some(1), String::new()));
+    assert!(
+        said.contains("error: bad.lua:1: ')' expected near '<eof>'"),
+        "{said}"
+    );
+    assert!(said.contains("error: worse.lua:1: "), "{said}");
+    assert!(!folder.join("all").exists());
+    assert!(!folder.join("new").exists());
+}
+
+#[test]
+fn a_processor_has_a_name_that_is_one_word() {
+    let folder = folder("processors", &[("main.lua", "print('built')")]);
+    for args in [
+        ["--cpu", ""],
+        ["--cpu", "a\"b"],
+        ["--cpu", "-x"],
+        ["--target", "a b"],
+    ] {
+        let (code, printed, said) = tool(&folder, &[&args[..], &["main.lua"]].concat());
+        assert_eq!((code, printed), (Some(2), String::new()));
+        assert!(said.starts_with("usage: luagee-aot"), "{said}");
+    }
+}
