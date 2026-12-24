@@ -178,6 +178,10 @@ impl Vm {
             let message = format!("loop or previous error loading module '{text}'");
             return Err(self.error(message));
         }
+        if self.get(LOADED, name) != NIL {
+            // `false` is there, which counts as not loaded: it is not what this run leaves.
+            self.put_any(LOADED, name, NIL)?;
+        }
         self.x.loading.push(name);
         let result = self.invoke(loader, &[name]);
         let mut loading = std::mem::take(&mut self.x.loading);

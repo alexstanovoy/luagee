@@ -309,6 +309,10 @@ impl Flow<'_> {
             .filter(|stems| stems.iter().all(|stem| !stem.is_empty()))
             .unwrap_or_default()
             .to_vec();
+        if !stems.is_empty() {
+            // Whoever runs the program may have others that begin so.
+            self.leave_to_the_run();
+        }
         let mut names = Vec::new();
         for stem in &stems {
             let stem = String::from_utf8_lossy(stem);

@@ -177,6 +177,37 @@ fn a_program_looks_for_files_only_where_it_is_told_to() {
     }
 }
 
+/// A build sees the modules there are. Where code is loaded, others may be there when the program runs.
+#[test]
+fn a_module_that_turns_up_after_the_build_is_asked_for_and_run() {
+    let source = "\
+loadstring('return 1 --' .. tostring(1))()
+local function get(i) return require('m' .. tostring(i)).value * 2 end
+local function try(i) local ok, m = pcall(require, 'k' .. tostring(i)) return ok and m.value * 2 or 'without' end
+local function optional() local ok, m = pcall(require, 'optional') return ok and m.value or 'without' end
+print(get(1), pcall(get, 2)) print(try(1), try(2)) print(optional())
+";
+    let files = [("main.lua", source), ("m1.lua", "return { value = 1 }")];
+    let folder = folder("late", &files);
+    assert_eq!(tool(&folder, &["-O", "1", "main.lua"]).0, Some(0));
+    let printed = || {
+        let output = Command::new(folder.join("main"))
+            .env("LUAGEE_AOT_PATH", &folder)
+            .output()
+            .expect("the program runs");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let missing = "module 'm2' not found:\n\tno field package.preload['m2']\n\tno module 'm2'";
+    let without = "without\twithout\nwithout\n";
+    let expected = format!("2\tfalse\tmain.lua:2: {missing}\n{without}");
+    assert_eq!(printed(), expected);
+    for (file, value) in [("m2", "'21'"), ("k1", "'4'"), ("optional", "'found'")] {
+        let text = format!("return {{ value = {value} }}");
+        std::fs::write(folder.join(file).with_extension("lua"), text).expect("a file");
+    }
+    assert_eq!(printed(), "2\ttrue\t42\n8\twithout\nfound\n");
+}
+
 #[test]
 fn a_program_ends_when_nobody_reads_its_output_any_more() {
     let folder = folder("endless", &[("main.lua", "while true do print('y') end")]);
