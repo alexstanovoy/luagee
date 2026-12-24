@@ -31,6 +31,8 @@ usage: luagee-aot [options] FILE.lua...
                  the program never gets to this call: what it would load need not be known, and to get there is an error
                  (repeatable)
   --open         have it bring that in any case
+  --varies NAMES the globals and fields such code is likely to change, between commas: `OnTick,Config.debug`. Then no
+                 compiled code counts on them, so that a change makes nothing slower
   --trace        keep the calls under way, for the traceback of errors a Rust host sees
   --give NAMES   globals the Rust host sets before the program runs, between commas (with --emit)
   --take NAMES   globals the host reads, and functions it calls. A program with a host is refused if it loads code
@@ -89,7 +91,11 @@ fn parse() -> Option<Args> {
             Some("--trace") => args.options.trace = true,
             Some("--closed") => args.options.closed = true,
             Some("--open") => args.options.open = true,
-            Some("--strangers") => args.options.strangers = true,
+            Some("--varies") => {
+                let names = given.next()?.into_string().ok()?;
+                let names = names.split(',').map(str::to_owned);
+                args.options.varies.extend(names);
+            }
             Some("--unreached") => {
                 let place = given.next()?.into_string().ok()?;
                 let (file, line) = place.rsplit_once(':')?;

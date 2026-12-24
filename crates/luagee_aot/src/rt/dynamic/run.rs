@@ -759,10 +759,11 @@ impl Activation {
                 });
             }
         }
-        let watched = vm.x.program.loading.and_then(|loading| loading.watched);
-        let entries = watched.map(|watched| watched.entries[made.function as usize]);
+        let entries = vm
+            .watched()
+            .map(|watched| watched.entries[made.function as usize]);
         let Some((entry, quick)) = entries else {
-            unreachable!("only what is watched is evaluated");
+            unreachable!("only a program that loads code is evaluated");
         };
         let first = std::array::from_fn(|i| held.get(i).copied().unwrap_or(NIL));
         let more = held.get(3..).unwrap_or_default().into();

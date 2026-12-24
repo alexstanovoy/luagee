@@ -276,10 +276,8 @@ pub fn compile(
 
 /// Tells the analysis whether the program may load code nobody knows.
 fn meet(flow: &mut flow::Flow<'_>, open: bool, options: &emit::Options) {
-    if open && options.strangers {
+    if open {
         flow.meet_strangers(&options.varies, options.exits_everywhere);
-    } else if open {
-        flow.open_world();
     }
 }
 

@@ -436,3 +436,20 @@ fn a_processor_has_a_name_that_is_one_word() {
         assert!(said.starts_with("usage: luagee-aot"), "{said}");
     }
 }
+
+#[test]
+fn a_program_is_told_what_varies_in_it() {
+    let source = "function OnTick(n) return n + 1 end print(OnTick(1)) loadstring(arg and '' or 'OnTick = nil --' .. tostring(1))() print(OnTick)";
+    let folder = folder("varies", &[("main.lua", source)]);
+    let emitted = |options: &[&str]| {
+        let (code, printed, _) = tool(&folder, &[&["--emit"], options, &["main.lua"]].concat());
+        assert_eq!(code, Some(0));
+        printed
+    };
+    let (sure, varies) = (emitted(&[]), emitted(&["--varies", "Other.field,OnTick"]));
+    let calls = |text: &str| text.matches("vm.call_any(").count();
+    assert!(calls(&varies) > calls(&sure), "it calls whatever is there");
+    let (code, _, said) = tool(&folder, &["--varies"]);
+    assert_eq!(code, Some(2));
+    assert!(said.starts_with("usage: "), "{said}");
+}

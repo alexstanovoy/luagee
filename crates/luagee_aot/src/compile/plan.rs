@@ -168,7 +168,7 @@ impl Plan {
             left_at: HashSet::default(),
             asked_at: HashSet::default(),
             unsure: HashSet::default(),
-            lexical: flow.open || watches_collection(flow),
+            lexical: watches_collection(flow),
         };
         plan.place_objects(flow);
         plan.find_exits(flow);
@@ -623,13 +623,10 @@ impl Plan {
             looped.push(loops);
         }
         self.find_recursion(&edges);
-        if flow.open {
+        if let Some(strangers) = &flow.strangers {
             // Whoever calls a function nobody knows may be called by it.
             for (f, func) in flow.hir.funcs.iter().enumerate() {
-                let mut sites = Vec::new();
-                sites_of(&func.body, &mut sites, &mut Vec::new());
-                let mut sites = sites.iter();
-                self.funcs[f].recursive |= sites.any(|e| flow.host_calls.contains(&e.site));
+                self.funcs[f].recursive |= func.body.has_any(&strangers.meetings);
             }
         }
         self.spread(&edges, |f| &mut f.allocates);

@@ -561,7 +561,9 @@ impl Vm<'_> {
         let why = match proto {
             Some((_, proto)) if !proto.exported => "was not compiled for the host to call",
             Some((func, proto))
-                if proto.globals == Globals::Own && func.env == GLOBALS.at() as u32 =>
+                if proto.globals == Globals::Own
+                    && func.env == GLOBALS.at() as u32
+                    && self.vm.x.program.loading.is_none() =>
             {
                 "was compiled to have globals of its own"
             }
@@ -600,11 +602,15 @@ impl Vm<'_> {
             return Err(self.error("Lua function expected"));
         }
         let mut copy = Func::new(model.entry, model.quick, model.proto);
-        if is_loaded(model.proto) {
-            if !model.more.is_empty() {
-                return Err(self.error("cannot instantiate closure with upvalues"));
-            }
+        let captures = if is_loaded(model.proto) {
             copy.up = model.up;
+            !model.more.is_empty()
+        } else {
+            let captures = self.vm.captures(copy.proto);
+            self.spent(captures)?
+        };
+        if captures {
+            return Err(self.error("cannot instantiate closure with upvalues"));
         }
         copy.env = self.vm.environment().at() as u32;
         self.admit(rt::OBJECT)?;
@@ -738,6 +744,8 @@ pub struct Lua {
     vm: rt::Vm,
     limits: Limits,
     tick: u64,
+    /// The main chunk ran.
+    ran: bool,
 }
 
 impl Lua {
@@ -764,6 +772,7 @@ impl Lua {
             vm,
             limits,
             tick: limits.fuel_per_tick,
+            ran: false,
         }
     }
 
@@ -856,6 +865,9 @@ impl Lua {
     /// What it raised.
     pub fn run(&mut self, args: &[Value]) -> Result<Vec<Value>, Error> {
         let main = rt::Value::func(self.vm.x.program.main_index);
+        if !std::mem::replace(&mut self.ran, true) {
+            self.vm.vouch_for(main);
+        }
         self.enter(
             main,
             args,
@@ -1056,21 +1068,26 @@ impl Lua {
     ///
     /// A value that is no compiled function, or one compiled to have the program's globals.
     pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
-        let func = match function {
-            Value::Function(FuncId(f)) => &mut self.vm.funcs[f.at()],
-            _ => return Err(runtime("Lua function expected")),
+        let Value::Function(FuncId(f)) = function else {
+            return Err(runtime("Lua function expected"));
         };
-        match self.vm.x.program.protos.get(func.proto as usize) {
-            Some(proto) if proto.globals == Globals::Program => {
+        let (program, proto) = (self.vm.x.program, self.vm.funcs[f.at()].proto);
+        match program.protos.get(proto as usize) {
+            // Where code may be loaded, the runtime does without what was compiled for other globals.
+            Some(proto) if proto.globals == Globals::Program && program.loading.is_none() => {
                 return Err(runtime(&format!(
                     "{} was compiled to have the program's globals",
                     self.vm().place(proto)
                 )));
             }
-            None if !is_loaded(func.proto) => return Err(runtime("Lua function expected")),
+            None if !is_loaded(proto) => return Err(runtime("Lua function expected")),
             _ => {}
         }
-        func.env = env.0.at() as u32;
+        self.gives(|vm| {
+            let checked = vm.vm.stray_globals(f, env.0);
+            vm.spent(checked)
+        })?;
+        self.vm.funcs[f.at()].env = env.0.at() as u32;
         Ok(())
     }
 

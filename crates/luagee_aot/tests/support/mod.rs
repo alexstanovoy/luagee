@@ -511,7 +511,6 @@ pub fn check_left_everywhere(name: &str, programs: &[Program]) {
     let left = Options {
         open: true,
         closed: false,
-        strangers: true,
         exits_everywhere: true,
         ..closed.clone()
     };

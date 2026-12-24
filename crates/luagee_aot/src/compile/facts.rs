@@ -333,6 +333,7 @@ impl Facts<'_, '_> {
                 (told::ENTERED, entered),
                 (told::MODULE, self.flow.modules.values().any(|m| *m == f)),
                 (told::WAITS, plan.yields && !(plan.twin && entered)),
+                (told::CAPTURES, !func.captures.is_empty()),
             ] {
                 if set {
                     flags |= flag;

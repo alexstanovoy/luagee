@@ -28,7 +28,7 @@ impl Vm {
         let rest = self.hand_over((function, at, depth), extra, frame, given);
         let done = rest.and_then(|rest| match self.x.program.loading {
             Some(loading) => (loading.go_on)(self, rest),
-            None => unreachable!("only what is watched is left"),
+            None => unreachable!("only a program that loads code is left"),
         });
         self.end_left(home, done)
     }

@@ -114,52 +114,6 @@ impl Flow<'_> {
         });
     }
 
-    /// From here on code that nobody knows may do anything with what it can reach.
-    pub fn open_world(&mut self) {
-        if self.outside.is_none() {
-            self.open_host(&Host::default(), &[]);
-        }
-        let Some(outside) = &mut self.outside else {
-            unreachable!("made just now");
-        };
-        outside.given = outside.held;
-        let (class, held) = (outside.class, outside.held);
-        (self.open, self.traced) = (true, true);
-        (self.thrown, self.into, self.out) = (held, held, held);
-        let library: Vec<ClassId> = (1..lib::TABLES).collect();
-        self.unite(&[&[class], &library[..]].concat());
-        self.seed_host();
-    }
-
-    /// What a value becomes once it is among what the outside holds: any of its tables, any function.
-    pub(super) fn let_out(&mut self, ty: &Ty) -> Ty {
-        let Some(class) = self.outside.as_ref().map(|outside| outside.class) else {
-            return ty.clone();
-        };
-        let mut classes = self.classes_of(ty);
-        classes.retain(|c| *c != class);
-        if !classes.is_empty() {
-            classes.insert(0, class);
-            self.unite(&classes);
-        }
-        for f in ty.functions().iter().filter(|f| **f < BUILTIN) {
-            self.reach((f - FUNCTION) as FuncId);
-        }
-        let mut out = ty.without(TABLE | FUNC);
-        for (tag, stands) in [(TABLE, class as Obj), (FUNC, HOST)] {
-            if ty.has(tag) {
-                out.join(&Ty::obj(stands));
-            }
-        }
-        out
-    }
-
-    /// Whether a place is the one for all the outside holds.
-    pub(super) fn is_held(&self, loc: LocId) -> bool {
-        let held = self.outside.as_ref().map(|outside| outside.held);
-        self.open && held == Some(loc)
-    }
-
     /// Whether another program runs this one.
     pub(super) fn is_hosted(&self) -> bool {
         match &self.strangers {
@@ -210,7 +164,7 @@ impl Flow<'_> {
 
     /// The functions a host may call: those it holds, and the chunks it loads.
     pub fn exported(&self) -> Vec<bool> {
-        let mut exported = vec![self.open; self.hir.funcs.len()];
+        let mut exported = vec![self.loads_more(); self.hir.funcs.len()];
         if let Some(outside) = &self.outside {
             let held = &self.locs[outside.held].ty;
             held.functions()
@@ -239,8 +193,7 @@ impl Flow<'_> {
             return;
         };
         let tables = Ty::obj(outside.class as Obj);
-        let anybody = self.open || self.strangers.is_some();
-        let threads = if anybody { ty::THREAD } else { 0 };
+        let threads = if self.loads_more() { ty::THREAD } else { 0 };
         let any = Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER | threads)
             .or(&tables)
             .or(&Ty::obj(HOST));
@@ -258,11 +211,6 @@ impl Flow<'_> {
             .is_none_or(|strangers| strangers.hosted)
         {
             self.join(self.classes[0].meta, &tables);
-        }
-        if self.open {
-            // It may have changed whatever was there.
-            self.outside = Some(outside);
-            return;
         }
         for (_, globals) in &outside.chunks {
             if let Some(globals) = globals {
@@ -306,7 +254,7 @@ impl Flow<'_> {
     }
 
     pub(super) fn call_host(&mut self, function: Obj, args: &Many, site: usize) -> Many {
-        match self.host_function(function).filter(|_| !self.open) {
+        match self.host_function(function) {
             Some(Given::Text(text)) => return Many::one(Ty::string(text)),
             Some(Given::Require) => {
                 let mut result = Ty::BOTTOM;
@@ -331,10 +279,6 @@ impl Flow<'_> {
         for ty in args.vals.iter().chain(&args.rest) {
             self.join(held, ty);
         }
-        if self.open {
-            self.yields.insert(site);
-            self.collects.insert(site);
-        }
         Many::any(self.read(given))
     }
 
@@ -342,7 +286,7 @@ impl Flow<'_> {
     pub fn gives_globals(&self) -> bool {
         self.outside.as_ref().is_some_and(|outside| {
             let given = &self.locs[outside.given].ty;
-            self.open || self.classes_of(given).contains(&GLOBALS)
+            self.loads_more() || self.classes_of(given).contains(&GLOBALS)
         })
     }
 
@@ -357,30 +301,6 @@ impl Flow<'_> {
             return self.let_strangers_call(&chunks, &takes);
         }
         self.loops += 1;
-        if self.open {
-            // Every function there is, whoever made it; a coroutine may begin with it, too.
-            let given = Many::any(self.read(given));
-            for f in 0..self.infos.len() {
-                if self.infos[f].reached && f != self.anyone {
-                    self.bodies.insert(f);
-                    let results = self.call_function(f, &given, usize::MAX, true);
-                    let results = results.unwrap_or_default();
-                    for ty in results.vals.iter().chain(&results.rest) {
-                        self.join(held, ty);
-                    }
-                }
-            }
-            for f in chunks
-                .iter()
-                .map(|(f, _)| *f)
-                .filter(|f| !self.infos[*f].reached)
-                .collect::<Vec<_>>()
-            {
-                self.reach(f);
-            }
-            self.loops -= 1;
-            return;
-        }
         for (f, globals) in &chunks {
             let globals = globals.unwrap_or(GLOBALS);
             self.join(self.infos[*f].env, &Ty::obj(globals as Obj));

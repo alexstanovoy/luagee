@@ -19,7 +19,9 @@ const FUNCTIONS: [&str; 8] = [
     "Shout",
     "Subscribe",
 ];
-const TAKES: [&str; 7] = [
+const TAKES: [&str; 9] = [
+    "Color",
+    "Greeting",
     "OnTick",
     "OnFail",
     "OnMissing",

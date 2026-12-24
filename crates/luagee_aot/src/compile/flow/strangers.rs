@@ -109,7 +109,7 @@ impl Flow<'_> {
 
     /// Whether code nobody knows may run besides the program's.
     pub fn loads_more(&self) -> bool {
-        self.open || self.strangers.is_some()
+        self.strangers.is_some()
     }
 
     /// What is there of them before any walk.

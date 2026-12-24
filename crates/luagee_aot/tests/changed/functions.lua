@@ -171,3 +171,27 @@ run("Template = nil") print(pcall(size))
 function known(a) return a end
 print(run("local i = debug.getinfo(known) return i.short_src, i.linedefined, i.what"))
 print(run("return pcall(string.dump or error, known) == false"))
+
+--- a ring of calls among functions that know nothing of each other
+function first(n) if n > 0 then return 1 + hook(n - 1) end return 0 end
+function second(n) return 1 + first(n) end
+run("hook = second")
+print(first(10))
+print(pcall(first, 1e7))
+local t = setmetatable({}, { __index = function(t, k) return hook(k) end })
+local function look(k) return t[k] end
+rawset(_G, "looks", look)
+run("hook = function(k) return looks(k) end")
+print(pcall(look, "x"))
+run("hook = looks")
+print(pcall(look, "x"))
+run("hook = first")
+print(pcall(first, 5e6))
+print(select("#", pcall(coroutine.wrap(first), 5e6)))
+
+--- a function is called with more arguments than it names, of another kind
+function area(...) local first, second = ... return first * second end
+print(area(1, 2), area(3, 4))
+print(run("return area('3', 2)"))
+print(run("return pcall(area, {}, 2)"))
+print(run("return pcall(area)"))

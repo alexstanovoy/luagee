@@ -719,26 +719,14 @@ impl Vm {
             }
             Err(thrown) => {
                 let error = self.caught(thrown)?;
-                self.clear_away(error)?;
                 self.ret(a, &[FALSE, error])
             }
-        }
-    }
-
-    /// An error that goes from one protected call to the next leaves garbage at each. In a program whose code is all
-    /// known, its compiler says where that is collected; and so it does for the code it knows of any program that is
-    /// watched, where the evaluator looks for garbage itself.
-    fn clear_away(&mut self, error: Value) -> R<()> {
-        match self.x.program.loading {
-            Some(_) if !self.is_watching() => self.poll(&[error]),
-            _ => Ok(()),
         }
     }
 
     /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
     pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
         let error = self.caught(thrown)?;
-        self.clear_away(error)?;
         // There is no room for the handler's own call either; the library's functions need none.
         if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
             return Ok(self.str(b"error in error handling"));

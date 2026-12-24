@@ -14,6 +14,10 @@
 
 mod compile;
 mod load;
+#[cfg_attr(
+    not(feature = "compiler"),
+    allow(dead_code, reason = "only the compiler writes functions down")
+)]
 pub(crate) mod own;
 mod run;
 pub(crate) mod unit;
@@ -68,18 +72,11 @@ pub struct Loading {
     pub(super) go_on: fn(&mut Vm, Rest) -> R<usize>,
     pub(super) go_on_suspendable: fn(Cx, Rest) -> Body,
     /// What the compiler tells of the program's own places, for the runtime to watch what loaded code stores there.
-    pub(super) watched: Option<&'static facts::Watched>,
+    pub(super) watched: &'static facts::Watched,
 }
 
-pub static LOADING: Loading = Loading::new(None);
-
 impl Loading {
-    /// The same for a program whose places are watched.
-    pub const fn watching(watched: &'static facts::Watched) -> Loading {
-        Loading::new(Some(watched))
-    }
-
-    const fn new(watched: Option<&'static facts::Watched>) -> Loading {
+    pub const fn new(watched: &'static facts::Watched) -> Loading {
         Loading {
             open: load::open,
             load: load::load,

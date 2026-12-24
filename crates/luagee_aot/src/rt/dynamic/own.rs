@@ -56,8 +56,8 @@ impl Vm {
     #[cold]
     fn read_own(&mut self, f: usize) -> R<Shared<Unit>> {
         let program = self.x.program;
-        let Some(watched) = program.loading.and_then(|loading| loading.watched) else {
-            unreachable!("only the program's functions of a watched one are evaluated");
+        let Some(watched) = self.watched() else {
+            unreachable!("only a program that loads code has its functions evaluated");
         };
         if self.x.loads.own.starts.is_empty() {
             let count = program.protos.len();

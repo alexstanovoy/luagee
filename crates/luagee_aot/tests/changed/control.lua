@@ -72,6 +72,12 @@ local function deep(n) if n == 0 then run("unit = 0.5") return 0 end return deep
 print(deep(150))
 print(deep(10))
 
+--- five thousand calls deep
+unit = 1
+local function deep(n) if n == 0 then run("unit = 0.5") return 0 end return deep(n - 1) + unit end
+print(deep(5000))
+print(deep(5000))
+
 --- while a coroutine waits
 rate = 2
 local co = coroutine.wrap(function() for i = 1, 4 do coroutine.yield(i * rate) end return "done " .. rate end)

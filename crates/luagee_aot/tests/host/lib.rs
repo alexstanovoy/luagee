@@ -51,6 +51,8 @@ scripts!(
 );
 #[cfg(feature = "counts")]
 scripts!(ENDLESS "endless");
+#[cfg(any(feature = "interpreter", feature = "open"))]
+scripts!(NAMES "names");
 
 const HASHES: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 
@@ -1220,6 +1222,70 @@ mod loading {
                 }
             });
         }
+    }
+
+    #[test]
+    fn a_program_goes_by_what_the_host_or_a_new_source_put_in_place_of_its_own() {
+        with(|world| {
+            world.exec(SETTINGS, &[]).expect("the chunk runs");
+            let reload = world.lua.global("Reload").expect("a function");
+            let shown = |world: &mut World| {
+                let shown = world.lua.global("Shown").expect("a string");
+                world.text(shown)
+            };
+            // As a table of the host's that is none of the numbers it was only ever given.
+            let meta = world.lua.vm().new_table().expect("a table");
+            let add: HostFunction = Arc::new(|vm, _| vm.results(&[Value::Number(0.5)]));
+            let add = world.lua.function("add", add).expect("a function");
+            world.lua.vm().raw_set_field(meta, b"__add", add).expect("a field");
+            let from = world.lua.vm().new_table().expect("a table");
+            world.lua.vm().set_metatable(from, Some(meta)).expect("a metatable");
+            assert_eq!(world.lua.call(reload, &[Value::Table(from)]), Ok(vec![Value::Number(0.5)]));
+            assert_eq!(shown(world), "slow 0.5");
+            world.exec(("new", "function Reload(from) Version = 'v' .. from return Version end"), &[]).expect("it runs");
+            let given = world.exec(("newer", "Reload(1) return Version"), &[]).expect("the source runs");
+            assert_eq!(world.text(given[0]), "v1");
+            assert_eq!(world.lua.call(reload, &[Value::Number(1.0)]), Ok(vec![Value::Number(2.0)]));
+            assert_eq!(shown(world), "slow 2");
+            let own = own_globals(&mut world.lua.vm()).expect("globals");
+            world.lua.set_env(reload, own).expect("set");
+            assert_eq!(world.lua.call(reload, &[Value::Number(2.0)]), Ok(vec![Value::Number(3.0)]));
+            assert_eq!(world.lua.global("Version"), Ok(Value::Number(2.0)));
+            assert_eq!(world.lua.vm().raw_get_field(own, b"Version").expect("a field"), Value::Number(3.0));
+        });
+    }
+
+    #[test]
+    fn a_compiled_function_goes_by_the_globals_and_the_metatable_the_host_gives_another_value() {
+        with(|world| {
+            world.exec(NAMES, &[]).expect("the chunk runs");
+            let given = |world: &mut World, name: &str| {
+                let function = world.lua.global(name).expect("a function");
+                let given = world.lua.call(function, &[]).expect("a result")[0];
+                if given == Value::Nil { "nil".to_owned() } else { world.text(given) }
+            };
+            assert_eq!((given(world, "Greeting"), given(world, "Color")), ("hello program".into(), "nil".into()));
+            let Value::Table(defaults) = world.lua.global("Defaults").expect("a table") else { panic!("a table") };
+            let [name, red] = [&b"host"[..], b"red"].map(|text| world.lua.string(text).expect("a string"));
+            let vm = &mut world.lua.vm();
+            let (own, meta, colors) = (own_globals(vm).expect("globals"), vm.new_table().expect("a table"), vm.new_table().expect("a table"));
+            vm.raw_set_field(own, b"Name", name).expect("a field");
+            vm.raw_set_field(colors, b"color", red).expect("a field");
+            vm.raw_set_field(meta, b"__index", Value::Table(colors)).expect("a field");
+            vm.set_metatable(defaults, Some(meta)).expect("a metatable");
+            let who = world.lua.global("Who").expect("a function");
+            world.lua.set_env(who, own).expect("set");
+            assert_eq!((given(world, "Greeting"), given(world, "Color")), ("hello host".into(), "red".into()));
+        });
+    }
+
+    #[test]
+    fn a_compiled_function_that_uses_variables_is_no_chunk_to_make_others_of() {
+        with(|world| {
+            world.exec(CALLBACKS, &[]).expect("the chunk runs");
+            let add = world.subscribed("add");
+            assert!(world.lua.vm().instantiate_chunk(add).is_err());
+        });
     }
 
     #[test]

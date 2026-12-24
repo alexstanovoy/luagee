@@ -1,0 +1,139 @@
+-- What goes in and out of the program's coroutines gets to loaded code, too, that holds one of them or waits in one.
+local function run(text, ...) return assert(loadstring(text .. " --" .. tostring(1)))(...) end
+
+--- a table that a coroutine gave
+local kept = { x = 1 }
+function gen() return coroutine.wrap(function() coroutine.yield(kept) end) end
+local function read() return kept.x + 1 end
+print(read())
+run("local t = gen()() t.x = '41'")
+print(read())
+run("local t = gen()() t.x = 'a'")
+print(pcall(read))
+
+--- a table that a coroutine gave at its end
+local held = { v = 2 }
+co = coroutine.create(function() return held end)
+local function twice() return held.v * 2 end
+print(twice())
+run("local _, h = coroutine.resume(co) h.v = nil")
+print(pcall(twice))
+
+--- a table that a coroutine failed with
+local failed = { w = 3 }
+bad = coroutine.wrap(function() error(failed) end)
+local function thrice() return failed.w * 3 end
+print(thrice())
+run("local ok, e = pcall(bad) e.w = 'q'")
+print(pcall(thrice))
+
+--- a function and the fields of a table that only a coroutine gives
+local function secret(x) return "secret " .. tostring(x) end
+local point = { c = 3, a = 1, b = 2 }
+co = coroutine.wrap(function() local got = coroutine.yield(secret) local again = coroutine.yield(point) return got, again end)
+print(run("local f = co() return f(5)"))
+print(run("local p = co('x') local names = {} for k, v in pairs(p) do names[#names + 1] = k .. v end p.a = 'one' p[1] = 'first' return table.concat(names, ' ')"))
+print(point.a, point.b, #point, point[1])
+print(pcall(co, "y"))
+
+--- a value that loaded code passes to a coroutine
+local seen
+function body(...) local t = coroutine.yield({ y = 1 }) seen = t return t end
+wrapped = coroutine.wrap(function() local a = coroutine.yield() seen = a return a end)
+wrapped()
+run("wrapped({ z = 'text' })")
+print(type(seen), seen.z)
+local mine = { n = 1 }
+local function total() return mine.n * 2 end
+thread = coroutine.create(function() local got = coroutine.yield(mine) return got end)
+print(total())
+run("local _, m = coroutine.resume(thread) m.n = {}")
+print(pcall(total))
+
+--- what the program passes to a coroutine that loaded code waits in
+local function inner(n) return n * 2 end
+local list = {}
+for i = 1, 3 do list[i] = i end
+local co = coroutine.create(function() return run("local f = coroutine.yield() local l = coroutine.yield(f(4)) l[2] = 'two' l.x = 1 return #l") end)
+print(coroutine.resume(co))
+print(coroutine.resume(co, inner))
+print(coroutine.resume(co, list))
+print(list[1], list[2], list[3], inner(5))
+local sum = 0
+print(pcall(function() for i = 1, #list do sum = sum + list[i] end end), sum)
+
+--- functions that loaded code only finds among the calls under way
+local function add(a, b)
+    local f = run("return debug.getinfo(2, 'f').func")
+    if a > 10 then return "large" end
+    found = f
+    return a + b
+end
+print(add(1, 2))
+print(run("local f = found return pcall(f, 'x', 'y')"))
+print(run("local f = found return f(20, {}), f(2.5, 1)"))
+
+--- the calls of a coroutine that waited when a function was replaced
+function step(n) return n end
+local function part(n) coroutine.yield(n) return step(n) + 1 end
+local co = coroutine.wrap(function() for i = 1, 3 do local got = part(i) coroutine.yield(got) end return "end" end)
+print(co(), co())
+run("function step(n) local lines = {} for level = 1, 4 do local i = debug.getinfo(level, 'l') lines[#lines + 1] = i and i.currentline or '-' end print(table.concat(lines, ' ')) return n * 100 end")
+print(co(), co(), co(), co(), co())
+
+--- the calls of a coroutine that waits in its own function when a function is replaced
+function step(n) return n end
+local co = coroutine.wrap(function() local s = 0 while true do s = s + step(1) coroutine.yield(s) end end)
+print(co(), co())
+run("function step(n) local lines = {} for level = 1, 3 do local i = debug.getinfo(level, 'l') lines[#lines + 1] = i and i.currentline or '-' end print(table.concat(lines, ' ')) return n * 100 end")
+print(co(), co())
+
+--- an environment for the caller, set in a coroutine that waited
+function step() return where end
+where = "outside"
+local function part() coroutine.yield() local s = step() return s, where end
+local co = coroutine.wrap(function() part() coroutine.yield() return part() end)
+co() co() co()
+run("local env = setmetatable({ where = 'inside' }, { __index = _G }) function step() setfenv(2, env) return 'set' end")
+print(co())
+
+--- a coroutine of loaded code waits in a compiled function that never did
+function wait(n) return coroutine.yield(n) end
+function outer(n) local v = wait(n) return v * 2 end
+print(pcall(outer, 1))
+print(pcall(outer, 2))
+print(run([[local co = coroutine.wrap(function() return outer(1) end)
+  local first = co()
+  return first, co(21)]]))
+
+--- a coroutine changes a global before it gives back control
+rate = 5
+rate = 6
+thread = coroutine.create(function() coroutine.yield() end)
+local function once() coroutine.resume(thread) return rate * 2 end
+print(once())
+run("thread = coroutine.create(function() rate = '7' end)")
+print(once())
+
+--- a global changes while a compiled loop waits in its coroutine
+rate = 5
+rate = 6
+local function body() local s = 0 for i = 1, 3 do coroutine.yield(s) s = s + rate * 2 end return s end
+local function turns() local co = coroutine.wrap(body) co() co() run("rate = '7'") print(pcall(co)) print(pcall(co)) end
+local co = coroutine.wrap(body)
+print(co(), co(), co())
+rate = 6
+turns()
+
+--- a value loaded code passes to a coroutine comes out of it to compiled code
+local function body() local a = coroutine.yield(0) coroutine.yield(0) return a end
+local function last(co) local ok, v = coroutine.resume(co, 2) return v * 2 end
+local function made() local co = coroutine.create(body) coroutine.resume(co) return co end
+local first = made()
+coroutine.resume(first, 1) print(last(first))
+local second = made()
+run("coroutine.resume((...), '21')", second)
+print(last(second))
+local third = made()
+run("coroutine.resume((...), {})", third)
+print(pcall(last, third))

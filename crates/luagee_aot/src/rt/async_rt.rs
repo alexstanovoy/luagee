@@ -276,7 +276,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
 pub async fn leave(cx: &Cx, rest: R<Rest>) -> Thrown {
     let begun = rest.and_then(|rest| {
         let Some(loading) = cx.with(|vm| vm.x.program.loading) else {
-            unreachable!("only what is watched is left");
+            unreachable!("only a program that loads code is left");
         };
         let body = (loading.go_on_suspendable)(cx.clone(), rest);
         let code = cx.with(|vm| vm.count_code(rest.function, size_of_val(&*body)))?;

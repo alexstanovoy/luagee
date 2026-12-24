@@ -348,12 +348,8 @@ pub struct Flow<'a> {
     pub vouched: Vec<(String, u32)>,
     pub unreached: HashSet<usize>,
     pub outside: Option<host::Outside>,
-    /// Code that nobody knows may run, too.
-    pub open: bool,
-    /// The same, for a program that is analysed as if there were none: what is found holds until such code changes it.
+    /// Code that nobody knows may run, too: what is found of the program by itself holds until such code changes it.
     pub strangers: Option<strangers::Strangers>,
-    /// The files the program may load, by the names it will ask for them, once it does not all by itself.
-    pub known_files: BTreeMap<Name, FuncId>,
     /// The types places had when this pass began: what a descending pass reads.
     old: Vec<Ty>,
     descending: bool,
@@ -439,9 +435,7 @@ impl<'a> Flow<'a> {
             vouched: Vec::new(),
             unreached: HashSet::default(),
             outside: None,
-            open: false,
             strangers: None,
-            known_files: BTreeMap::new(),
             old: Vec::new(),
             descending: false,
             order: order::Order::default(),
@@ -490,7 +484,7 @@ impl<'a> Flow<'a> {
     /// Walks the program until nothing changes, then a few times more to take back what widening gave away.
     pub fn run(&mut self) {
         self.reach(self.main);
-        self.infos[self.main].once = !self.open;
+        self.infos[self.main].once = true;
         self.pass_extra(self.main, &Many::any(Ty::STR));
         self.drain();
         // Not all that a walk looks at is a place, which would call it back: another walk of everything must find nothing.
@@ -777,9 +771,6 @@ impl<'a> Flow<'a> {
 
     fn join(&mut self, loc: LocId, ty: &Ty) {
         let mut ty = self.current(ty);
-        if self.is_held(loc) {
-            ty = self.let_out(&ty);
-        }
         if let Some(wide) = self.widened(loc, &ty) {
             ty = wide;
         }
@@ -1036,7 +1027,7 @@ impl<'a> Flow<'a> {
         if let Some(loc) = self.classes[c].index.get(name) {
             return *loc;
         }
-        if self.open && self.is_outside(c) || self.is_strange(c) {
+        if self.is_strange(c) {
             return self.classes[c].all;
         }
         let loc = self.new_loc();
@@ -1457,10 +1448,6 @@ impl<'a> Flow<'a> {
             if self.locs[self.infos[f].env].ty.is_bottom() {
                 self.join(self.infos[f].env, &globals);
             }
-            if self.open {
-                // Anybody may call it.
-                self.enqueue(self.main);
-            }
             if !self.locs[self.running].readers.is_empty() {
                 self.join(self.running, &Ty::obj(FUNCTION + f as Obj));
             }
@@ -1485,11 +1472,6 @@ impl<'a> Flow<'a> {
         }
         if callee.functions().iter().any(|f| *f >= HOST) {
             self.host_calls.insert(site);
-            if self.open {
-                // That is any function: those that are known besides are called as any other is, too.
-                self.let_out(callee);
-                return self.call_host(HOST, args, site);
-            }
         }
         // `pcall` of anything calls `pcall` of anything: such calls are all the same one, made by a function of its own.
         let library = callee.functions().iter().filter(|f| **f >= BUILTIN).count();

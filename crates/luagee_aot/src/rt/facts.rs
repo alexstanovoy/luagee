@@ -74,6 +74,8 @@ pub const ENTERED: usize = 16;
 pub const MODULE: usize = 32;
 /// A coroutine may have to wait in it, and its compiled code cannot.
 pub const WAITS: usize = 64;
+/// It uses variables of the functions around it.
+pub const CAPTURES: usize = 128;
 
 /// How a call of one of the program's functions is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -474,12 +476,12 @@ impl Vm {
     /// Whether anything is asked of what strangers store.
     #[inline(always)]
     pub fn is_watching(&self) -> bool {
-        self.watched().is_some()
+        self.x.program.loading.is_some()
     }
 
     #[inline(always)]
-    fn watched(&self) -> Option<&'static Watched> {
-        self.x.program.loading?.watched
+    pub(super) fn watched(&self) -> Option<&'static Watched> {
+        self.x.program.loading.map(|loading| loading.watched)
     }
 
     /// The facts, for as long as `work` takes. They are read when first asked for, and count as memory from then on.
@@ -808,6 +810,19 @@ impl Vm {
         facts.flags & VARARG == 0 || known
     }
 
+    /// The next call of a function that runs once is the one its compiled code is for.
+    pub(crate) fn vouch_for(&mut self, f: Value) {
+        self.x.vouched = self.funcs[f.at()].proto + 1;
+    }
+
+    /// Whether one of the program's functions uses variables of those around it, as far as the runtime is told.
+    pub(crate) fn captures(&mut self, proto: u32) -> R<bool> {
+        self.watching(|_, watch| {
+            let facts = watch.functions.get(proto as usize);
+            facts.is_some_and(|facts| facts.flags & CAPTURES != 0)
+        })
+    }
+
     /// Whether a compiled function must be left: strangers may just have run.
     #[inline(always)]
     pub fn leaves(&mut self, f: u32) -> bool {
@@ -957,7 +972,24 @@ impl Vm {
     fn holds(&self, watch: &Watch, place: u32, value: Value) -> bool {
         let own = &watch.places[place as usize];
         let unset = own.ordered && value == NIL;
-        place == 0 || own.broken || unset || self.fits(watch, own.kind, value)
+        place == 0
+            || own.broken
+            || unset
+            || self.fits(watch, own.kind, value)
+            || self.is_given_up(watch, own.kind, value)
+    }
+
+    /// Whether a value is one of a place's functions, but with other globals than its compiled code is for: then that and
+    /// all that call it are unsound, whatever place they find it in.
+    fn is_given_up(&self, watch: &Watch, kind: u32, value: Value) -> bool {
+        let Some(func) = self.funcs.get(value.at()).filter(|_| value.is_func()) else {
+            return false;
+        };
+        let listed = &watch.kinds[kind as usize].functions;
+        let facts = watch.functions.get(func.proto as usize);
+        !func.fresh
+            && facts.is_some_and(|facts| facts.unsound)
+            && listed.binary_search(&(func.proto * 2)).is_ok()
     }
 
     /// What a table holds in a field of its class.

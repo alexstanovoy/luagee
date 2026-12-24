@@ -61,12 +61,10 @@ pub struct Options {
     pub limits: luagee::Limits,
     /// Refuse a program that loads code nobody knows when it is compiled, rather than have it bring what runs that.
     pub closed: bool,
-    /// Compile a program as one of those though it is none: it does the same, more slowly.
+    /// Compile a program as one of those though it is none.
     pub open: bool,
-    /// Analyse such a program as a closed one, and let the runtime watch what the code nobody knows changes.
-    #[doc(hidden)]
-    pub strangers: bool,
-    /// The globals and fields that code nobody knows is likely to change, by their paths (`OnTick`, `Config.debug`).
+    /// The globals and fields that code nobody knows is likely to change, by their paths (`OnTick`, `Config.debug`):
+    /// compiled code takes nothing about them for granted, so a change makes nothing slower.
     pub varies: Vec<String>,
     /// For tests: compiled code can be left after everything the runtime does for it, and is where LUAGEE_AOT_LEAVE says.
     #[doc(hidden)]
@@ -283,7 +281,6 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
     }
     emit.by_value
         .extend(flow.modules.values().filter(|_| flow.by_value));
-    emit.by_value.extend(flow.known_files.values());
     if flow.strangers.is_some() {
         emit.note_entered();
     }
@@ -1958,7 +1955,7 @@ impl Emit<'_, '_> {
         let library = facts::library_numbers(plan);
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::watching(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
             bytes(&facts),
             bytes(&own::write_all(&units)),
             1 + self.strings.len(),
@@ -1999,29 +1996,17 @@ impl Emit<'_, '_> {
             .into_iter()
             .map(|f| chunk(f, shown(f)))
             .collect();
-        let files: BTreeSet<(&Name, FuncId)> = match flow.strangers {
-            Some(_) => flow
-                .files
-                .values()
-                .flatten()
-                .map(|(name, f)| (name, *f))
-                .collect(),
-            None => flow
-                .known_files
-                .iter()
-                .map(|(name, f)| (name, *f))
-                .collect(),
-        };
+        // Loaded code finds what was compiled with the program before it looks for a source.
+        let files = flow.files.values().flatten().filter(|_| flow.loads_more());
+        let files: BTreeSet<(&Name, FuncId)> = files.map(|(name, f)| (name, *f)).collect();
         let files: String = files
             .into_iter()
             .map(|(name, f)| chunk(f, &String::from_utf8_lossy(name)))
             .collect();
-        let loading = match (&flow.strangers, flow.open) {
-            (Some(_), _) => "Some(&LOADING)",
-            (_, true) => "Some(&dynamic::LOADING)",
-            _ => "None",
+        let loading = match flow.loads_more() {
+            true => "Some(&LOADING)",
+            false => "None",
         };
-        let watched = flow.strangers.is_some().then(|| self.watched());
         let limits = &self.options.limits;
         let loads = match flow.loads_more() {
             true => format!(
@@ -2039,6 +2024,9 @@ impl Emit<'_, '_> {
                 .collect();
             write!(layouts, "&[{}], ", keys.join(", ")).ok();
         }
+        // Texts are numbered after the strings, of which the facts name more.
+        let watched = flow.loads_more().then(|| self.watched());
+        let strings = self.strings.len();
         let exported = flow.exported();
         let mut protos = String::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
@@ -2056,7 +2044,7 @@ impl Emit<'_, '_> {
             writeln!(
                 protos,
                 "Proto {{ source: {}, line: {}, end_line: {}, resumable: {twin}, frame: {}, exported: {}, globals: Globals::{globals} }},",
-                1 + self.strings.len() + source,
+                1 + strings + source,
                 func.line,
                 func.end_line,
                 frames.get(&f).copied().unwrap_or(0),
@@ -2106,7 +2094,8 @@ impl Emit<'_, '_> {
         .ok();
         out.push_str(&watched.unwrap_or_default());
         writeln!(out, "static S: [Site; {}] = [", self.sites.len()).ok();
-        let after = 1 + self.strings.len();
+        assert_eq!(strings, self.strings.len(), "all were known by then");
+        let after = 1 + strings;
         for (chunk, line, names, count) in &self.sites {
             writeln!(
                 out,

@@ -521,8 +521,8 @@ impl Vm {
         assert!(opened.is_ok(), "nothing limits a new state");
         (program.open)(&mut vm);
         vm.tables[GLOBALS.at()].layout = program.global_layout;
-        if let Some(watched) = program.loading.and_then(|loading| loading.watched) {
-            let library = vm.tables.iter_mut().zip(watched.library);
+        if let Some(loading) = program.loading {
+            let library = vm.tables.iter_mut().zip(loading.watched.library);
             library.for_each(|(table, number)| table.layout = *number);
         }
         vm.x.account.aside += vm.measure() - vm.held();
