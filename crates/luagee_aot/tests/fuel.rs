@@ -254,10 +254,10 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
     }
     };
     let programs: Vec<Program> = HUGE.iter().map(program).collect();
-    // Nothing but the fuel is short.
+    // Nothing but the fuel is short. Pointers of 32 bits can count that much, too.
     let limits = luagee::Limits::DEFAULT
         .with_string_length(1 << 30)
-        .with_memory(4 << 30);
+        .with_memory(3 << 30);
     let options = Options {
         fuel: true,
         limits,
