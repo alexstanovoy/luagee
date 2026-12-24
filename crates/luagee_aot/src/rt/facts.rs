@@ -10,7 +10,9 @@
 //! characters, five bits in each and one that says that more follow, so that they take little room in the source of a
 //! program.
 
+use super::call::{Args, Entry, Quick, Trust};
 use super::error::R;
+use super::fuel::FUEL;
 use super::lib::LOADERS;
 use super::value::{FALSE, NIL, TRUE, Value};
 use super::{GLOBALS, NATIVE, PLAIN, Vm, num};
@@ -44,22 +46,44 @@ pub const KEYS: usize = 4;
 pub const META: usize = 5;
 pub const FIELD: usize = 6;
 pub const VARIABLE: usize = 7;
+/// Not a place, but the slots of a class in the order its fields show.
+pub const ORDER: usize = SPECIAL + SPECIALS;
 pub const SPECIAL: usize = 8;
 
+/// The integers the compiler counts on to be exact end there.
+pub const EXACT: f64 = 2_251_799_813_685_248.0;
+
 /// The places that are no table's and no variable's: raised errors, what coroutines are given and give, the metatables
-/// of userdata, and those of decoded tables.
-pub const SPECIALS: usize = 5;
+/// of userdata, those of decoded tables, and the table chunks have their globals in when they are loaded.
+pub const SPECIALS: usize = 6;
 pub const RAISED: usize = 0;
 pub const PASSED_IN: usize = 1;
 pub const PASSED_OUT: usize = 2;
 pub const USER_METAS: usize = 3;
 pub const DECODED_METAS: usize = 4;
+pub const ENVIRONMENT: usize = 5;
 
-// What is known of a function.
-pub const COMPILED: usize = 1;
+// What is known of a function: whether the program ever gets to it by itself, whether that is only once, ...
+pub const REACHED: usize = 1;
 pub const ONCE: usize = 2;
 pub const VARARG: usize = 4;
 pub const ASKS_CALLER: usize = 8;
+/// Its compiled code can be called through its value.
+pub const ENTERED: usize = 16;
+/// The code of a module, which runs when that is first asked for.
+pub const MODULE: usize = 32;
+/// A coroutine may have to wait in it, and its compiled code cannot.
+pub const WAITS: usize = 64;
+
+/// How a call of one of the program's functions is run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Way {
+    #[default]
+    Compiled,
+    Evaluated,
+    /// The same with other variables than those there is one of in the program.
+    Afresh,
+}
 
 /// What the compiler tells the runtime of a program that strangers may change.
 #[derive(Debug)]
@@ -68,6 +92,12 @@ pub struct Watched {
     pub facts: &'static [u8],
     /// The numbers of the library's tables, by their indexes.
     pub library: &'static [u32],
+    /// Its functions, for the evaluator.
+    pub code: &'static [u8],
+    /// The number of the first text places go by.
+    pub texts: u32,
+    /// How each function is entered through its value.
+    pub entries: &'static [(Entry, Quick)],
 }
 
 /// Writes numbers as printable characters: neither a quote nor a backslash is among them.
@@ -153,6 +183,11 @@ impl Reader {
         self.wide() as usize
     }
 
+    /// How many characters are left.
+    pub fn left(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn float(&mut self) -> f64 {
         match self.wide() {
             1 => f64::from_bits(self.wide()),
@@ -202,6 +237,8 @@ struct ClassFacts {
     own: [u32; META + 1],
     /// By the bits of their names.
     fields: Vec<Field>,
+    /// The slots in use, in the order their fields show.
+    order: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,14 +261,8 @@ struct FunctionFacts {
     callers: Vec<u32>,
     /// Something it relies on, or a function it calls does, is true no more.
     unsound: bool,
-}
-
-/// Who stores a value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
-    /// Compiled code, which knows what it stores.
-    Program,
-    Stranger,
+    /// The code of a module ran.
+    ran: bool,
 }
 
 /// The facts of a program, as far as they are still true.
@@ -266,6 +297,11 @@ impl Watch {
                 break;
             }
             while let Some((tag, place)) = watch.place(&mut from) {
+                if tag == ORDER {
+                    let order = (0..from.number()).map(|_| from.number() as u32);
+                    watch.classes[class].order = order.collect();
+                    continue;
+                }
                 match (watch.classes.get_mut(class), tag) {
                     (Some(facts), FIELD) => {
                         let name = Value(from.wide());
@@ -310,6 +346,9 @@ impl Watch {
         if tag == 0 {
             return None;
         }
+        if tag / 2 == ORDER {
+            return Some((ORDER, 0));
+        }
         self.places.push(Place {
             ordered: tag % 2 == 1,
             kind: from.number() as u32,
@@ -324,7 +363,8 @@ impl Watch {
         let kinds = self.kinds.iter();
         let kinds = kinds.map(|k| 12 + 2 * k.texts.len() + k.tables.len() + k.functions.len());
         let places = self.places.iter().map(|p| 8 + p.needed.len());
-        let classes = self.classes.iter().map(|c| 12 + 6 * c.fields.len());
+        let classes = self.classes.iter();
+        let classes = classes.map(|c| 18 + 6 * c.fields.len() + c.order.len());
         let functions = self.functions.iter();
         let functions = functions.map(|f| 24 + f.params.len() + f.callers.len());
         let words = kinds.sum::<usize>() + places.sum::<usize>() + classes.sum::<usize>();
@@ -400,7 +440,7 @@ impl FunctionFacts {
             flags,
             ..FunctionFacts::default()
         };
-        if flags & COMPILED == 0 {
+        if flags & REACHED == 0 {
             return facts;
         }
         loop {
@@ -418,6 +458,11 @@ impl FunctionFacts {
         facts.callers = from.list();
         facts
     }
+}
+
+/// Whether a number is one the compiler takes the keys of items to be.
+fn is_plain_index(n: f64) -> bool {
+    n.trunc() == n && n.abs() <= EXACT
 }
 
 /// The number of a table's class; 0 is one nobody knows.
@@ -460,10 +505,6 @@ impl Vm {
     // --- does it fit ----------------------------------------------------------------------------------------
 
     fn fits(&self, watch: &Watch, kind: u32, value: Value) -> bool {
-        self.fits_by(By::Stranger, watch, kind, value)
-    }
-
-    fn fits_by(&self, by: By, watch: &Watch, kind: u32, value: Value) -> bool {
         let Some(kind) = watch.kinds.get(kind as usize) else {
             return false;
         };
@@ -477,7 +518,7 @@ impl Vm {
         }
         if value.is_func() {
             return has(HAS_FUNCTION)
-                && (has(ANY_FUNCTION) || self.fits_function(by, watch, kind, value));
+                && (has(ANY_FUNCTION) || self.fits_function(watch, kind, value));
         }
         if value.is_str() {
             return has(HAS_STRING) && self.fits_text(kind, value);
@@ -494,7 +535,7 @@ impl Vm {
     fn fits_text(&self, kind: &Kind, value: Value) -> bool {
         let mut texts = kind.texts.iter();
         if kind.allows & LISTED != 0 {
-            return texts.any(|text| self.raw_eq(*text, value));
+            return texts.any(|text| self.priced(|| self.raw_eq(*text, value)));
         }
         let begins = |text: &Value| {
             let (mut own, mut other) = ([0; 8], [0; 8]);
@@ -504,11 +545,12 @@ impl Vm {
         kind.allows & BEGINNING == 0 || texts.any(begins)
     }
 
-    fn fits_function(&self, by: By, watch: &Watch, kind: &Kind, value: Value) -> bool {
+    fn fits_function(&self, watch: &Watch, kind: &Kind, value: Value) -> bool {
         let func = &self.funcs[value.at()];
         let number = match func.proto.checked_sub(NATIVE) {
-            // Each wrapped coroutine and each `gmatch` is a function of its own, about which the compiler knows more.
-            Some(_) if func.up[0] != NIL && by == By::Stranger => return false,
+            // Each wrapped coroutine and each `gmatch` is a function of its own: of those the program itself makes, the
+            // compiler knows what they give.
+            Some(_) if func.fresh => return false,
             Some(index) => index * 2 + 1,
             None => func.proto * 2,
         };
@@ -523,18 +565,43 @@ impl Vm {
         let Some(facts) = watch.functions.get(func.proto as usize) else {
             return false;
         };
-        let compiled = facts.flags & COMPILED != 0;
-        !func.fresh && (!compiled || self.fits(watch, facts.globals, Value::table(func.env)))
+        let reached = facts.flags & REACHED != 0;
+        !func.fresh && (!reached || self.fits(watch, facts.globals, Value::table(func.env)))
     }
 
     // --- what strangers store -------------------------------------------------------------------------------
 
-    /// A stranger is about to store `t[key] = value`, past all metamethods. The key is neither nil nor NaN.
+    /// Somebody is about to store `t[key] = value`, past all metamethods. The key is neither nil nor NaN.
     #[inline]
     pub fn stray(&mut self, t: Value, key: Value, value: Value) -> R<()> {
-        if self.tables[t.at()].layout != 0 && self.is_watching() {
+        if self.tables[t.at()].layout != 0 && self.x.trust == Trust::None && self.is_watching() {
             return self.stray_far(t, key, value);
         }
+        Ok(())
+    }
+
+    /// `rawset` by anybody.
+    #[inline]
+    pub fn set_any(&mut self, t: Value, key: Value, value: Value) -> R<()> {
+        self.check_key(key)?;
+        self.put_any(t, key, value)
+    }
+
+    /// The same with a key that is neither nil nor NaN.
+    #[inline]
+    pub fn put_any(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
+        if key.is_long() {
+            // Both would look for it.
+            key = self.canonical(key)?;
+        }
+        self.stray(t, key, value)?;
+        self.put(t, key, value)
+    }
+
+    /// `setmetatable` by anybody.
+    pub fn set_any_meta(&mut self, t: Value, meta: Value) -> R<()> {
+        self.stray_meta(t, meta)?;
+        self.set_meta(t, meta);
         Ok(())
     }
 
@@ -550,6 +617,9 @@ impl Vm {
             let (all, keys) = (facts.own[ANY_NAME], facts.own[KEYS]);
             if key.is_num() {
                 vm.hold_against(watch, items, value);
+                if value != NIL && !is_plain_index(key.f()) {
+                    vm.hold_against(watch, keys, key);
+                }
                 return;
             }
             let field = facts.fields.binary_search_by_key(&key, |field| field.name);
@@ -580,6 +650,7 @@ impl Vm {
     /// Some function is unsound from here on. The first time, what code expects to be set by now, and is not, may never
     /// be: the order in which the program does things is not certain any more.
     fn note_break(&mut self, watch: &mut Watch) {
+        self.x.wary = true;
         if std::mem::replace(&mut self.x.broken, true) {
             return;
         }
@@ -615,10 +686,10 @@ impl Vm {
         }
     }
 
-    /// A stranger is about to give a table another metatable, or none.
+    /// Somebody is about to give a table another metatable, or none.
     pub fn stray_meta(&mut self, t: Value, meta: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
-        if class == 0 || !self.is_watching() {
+        if class == 0 || self.x.trust != Trust::None || !self.is_watching() {
             return Ok(());
         }
         self.watching(|vm, watch| {
@@ -627,10 +698,10 @@ impl Vm {
         })
     }
 
-    /// A stranger is about to clear a table: every key loses its value.
+    /// Somebody is about to clear a table: every key loses its value.
     pub fn stray_clear(&mut self, t: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
-        if class == 0 || !self.is_watching() {
+        if class == 0 || self.x.trust != Trust::None || !self.is_watching() {
             return Ok(());
         }
         self.watching(|vm, watch| {
@@ -641,74 +712,222 @@ impl Vm {
         })
     }
 
-    /// Code of the program that the evaluator runs is about to set a captured variable.
-    pub fn stray_variable(&mut self, var: usize, value: Value) -> R<()> {
+    /// Code of the program that the evaluator runs is about to set a captured variable. Whether it is what compiled code
+    /// takes it to be.
+    pub fn stray_variable(&mut self, var: usize, value: Value) -> R<bool> {
         self.watching(|vm, watch| {
             let place = watch.variables.get(var).map_or(0, |own| own.0);
             vm.hold_against(watch, place, value);
+            place == 0 || !watch.places[place as usize].broken
         })
     }
 
-    /// A value is about to come from strangers to one of the places that are no table's.
+    /// A value is about to come to one of the places that are no table's.
     pub fn stray_special(&mut self, special: usize, value: Value) -> R<()> {
         self.watching(|vm, watch| vm.hold_against(watch, watch.specials[special], value))
     }
 
-    /// A stranger is about to give a function other globals.
+    /// The same for all values of a list on the stack.
+    pub(super) fn stray_list(&mut self, special: usize, a: Args) -> R<()> {
+        self.watching(|vm, watch| {
+            let place = watch.specials[special];
+            (a.base..a.base + a.n).for_each(|at| vm.hold_against(watch, place, vm.stack[at]));
+        })
+    }
+
+    /// Somebody is about to give a function other globals.
     pub fn stray_globals(&mut self, f: Value, env: Value) -> R<()> {
         let proto = self.funcs[f.at()].proto;
-        if proto >= super::dynamic::LOADED {
+        if proto >= super::dynamic::LOADED || self.x.trust != Trust::None {
             return Ok(());
         }
         self.watching(|vm, watch| {
             let Some(facts) = watch.functions.get(proto as usize) else {
                 return;
             };
-            let compiled = facts.flags & COMPILED != 0;
-            if compiled && !vm.fits(watch, facts.globals, env) && watch.mark(vec![proto]) {
+            let reached = facts.flags & REACHED != 0;
+            if reached && !vm.fits(watch, facts.globals, env) && watch.mark(vec![proto]) {
                 vm.note_break(watch);
             }
         })
     }
 
-    // --- may it run as compiled -----------------------------------------------------------------------------
+    // --- how it is run --------------------------------------------------------------------------------------
 
-    /// Whether a stranger's call of a function of the program may run its compiled code: it relies on nothing that is
-    /// true no more, and what it is given is what the compiler reckoned with.
-    pub fn may_run(&mut self, f: Value, a: super::Args) -> R<bool> {
-        let proto = self.funcs[f.at()].proto as usize;
-        self.watching(|vm, watch| {
-            let Some(facts) = watch.functions.get(proto) else {
-                return false;
-            };
-            let runs = facts.flags & (COMPILED | ONCE | ASKS_CALLER) == COMPILED;
-            if !runs || facts.unsound || !vm.is_ordinary(watch, f) {
-                return false;
-            }
-            let count = facts.params.len();
-            let mut params = facts.params.iter().enumerate();
-            if !params.all(|(i, kind)| vm.fits(watch, *kind, vm.arg(a, i))) {
-                return false;
-            }
-            let extra = a.n.saturating_sub(count);
-            let known = extra >= facts.extra_min
-                && (facts.extra_end == 0 || extra < facts.extra_end)
-                && (count..count + extra).all(|i| vm.fits(watch, facts.extra, vm.arg(a, i)));
-            facts.flags & VARARG == 0 || known
-        })
+    /// How a call runs that no compiled code vouches for: as compiled if the function relies on nothing that is true no
+    /// more, and is given what the compiler reckoned with. `waits`: a coroutine may be suspended in it.
+    pub(super) fn way(&mut self, f: Value, a: Args, waits: bool) -> R<Way> {
+        let proto = self.funcs[f.at()].proto;
+        if proto >= super::dynamic::LOADED {
+            return Ok(Way::Compiled);
+        }
+        // The library may be called before what it calls.
+        let vouched = self.x.vouched == proto + 1;
+        if vouched {
+            self.x.vouched = 0;
+        }
+        self.watching(|vm, watch| vm.way_of(watch, f, a, (vouched, waits)))
+    }
+
+    /// `vouched`: it is the one call there is of a function that runs once.
+    fn way_of(&self, watch: &mut Watch, f: Value, a: Args, (vouched, waits): (bool, bool)) -> Way {
+        let func = &self.funcs[f.at()];
+        let Some(facts) = watch.functions.get_mut(func.proto as usize) else {
+            return Way::Evaluated;
+        };
+        let once = facts.flags & ONCE != 0;
+        let first = once && (vouched || facts.flags & MODULE != 0 && !facts.ran);
+        if func.fresh || once && !first {
+            return Way::Afresh;
+        }
+        facts.ran |= first;
+        let facts = &watch.functions[func.proto as usize];
+        match self.runs(watch, facts, f, a) && !(waits && facts.flags & WAITS != 0) {
+            true => Way::Compiled,
+            false => Way::Evaluated,
+        }
+    }
+
+    fn runs(&self, watch: &Watch, facts: &FunctionFacts, f: Value, a: Args) -> bool {
+        let compiled = facts.flags & (REACHED | ENTERED | ASKS_CALLER) == REACHED | ENTERED;
+        if !compiled || facts.unsound || !self.is_ordinary(watch, f) {
+            return false;
+        }
+        let count = facts.params.len();
+        let mut params = facts.params.iter().enumerate();
+        if !params.all(|(i, kind)| self.fits(watch, *kind, self.arg(a, i))) {
+            return false;
+        }
+        let extra = a.n.saturating_sub(count);
+        let known = extra >= facts.extra_min
+            && (facts.extra_end == 0 || extra < facts.extra_end)
+            && (count..count + extra).all(|i| self.fits(watch, facts.extra, self.arg(a, i)));
+        facts.flags & VARARG == 0 || known
     }
 
     /// Whether a compiled function must be left: strangers may just have run.
     #[inline(always)]
-    pub fn leaves(&self, f: u32) -> bool {
-        self.x.broken && self.is_unsound(f)
+    pub fn leaves(&mut self, f: u32) -> bool {
+        self.x.wary && self.must_leave(f)
     }
 
     #[cold]
     #[inline(never)]
-    fn is_unsound(&self, f: u32) -> bool {
+    fn must_leave(&mut self, f: u32) -> bool {
+        if self.x.leave_every != 0 {
+            self.x.until_left = self.x.until_left.saturating_sub(1);
+            if self.x.until_left == 0 {
+                self.x.until_left = self.x.leave_every;
+                return true;
+            }
+        }
+        self.is_unsound(f)
+    }
+
+    /// From here on every so many places where a function might have to be left, it is, though nothing changed. 0: none.
+    pub(super) fn leave_every(&mut self, count: u32) {
+        (self.x.leave_every, self.x.until_left) = (count, count);
+        self.x.wary = count != 0;
+    }
+
+    /// Whether tests leave functions to compare what the two ways to run them spend. The evaluator does some things more
+    /// often than compiled code, and keeps values for longer or shorter; neither may show there.
+    #[inline(always)]
+    pub(super) fn is_compared(&self) -> bool {
+        FUEL && self.x.leave_every != 0
+    }
+
+    /// Does what one of the two does less often or never, or what costs more the more is kept: that is paid for, but not
+    /// where they are compared.
+    pub(super) fn priced<T>(&self, work: impl FnOnce() -> T) -> T {
+        let before = self.fuel.left();
+        let done = work();
+        if self.is_compared() {
+            self.fuel.fill(before);
+        }
+        done
+    }
+
+    pub(super) fn is_unsound(&self, f: u32) -> bool {
         let watch = self.x.watch.as_ref();
         watch.is_some_and(|watch| watch.functions[f as usize].unsound)
+    }
+
+    // --- fields in slots ------------------------------------------------------------------------------------
+
+    /// What a table has in a slot.
+    fn in_slot(&self, t: Value, slot: usize) -> Value {
+        match t {
+            GLOBALS => self.s[self.x.program.first_global + slot],
+            _ => self.tables[t.at()].slot(slot),
+        }
+    }
+
+    /// How many fields a table has in slots.
+    pub(super) fn count_slotted(&self, t: Value) -> usize {
+        let table = &self.tables[t.at()];
+        let slots = match table.has_slots() {
+            true => self.x.program.layouts[table.layout as usize].len(),
+            false => 0,
+        };
+        let used = (0..slots).filter(|slot| self.in_slot(t, *slot) != NIL);
+        used.count()
+    }
+
+    /// The fields a table has in slots, in the order they first show in the program: that is where the interpreter has
+    /// them, as far as a compiler can tell.
+    pub(super) fn slotted(&mut self, t: Value) -> R<Vec<(Value, Value)>> {
+        let layout = self.tables[t.at()].layout as usize;
+        if !self.tables[t.at()].has_slots() {
+            return Ok(Vec::new());
+        }
+        self.watching(|vm, watch| {
+            let names = vm.x.program.layouts[layout];
+            let fields = watch.classes[layout].order.iter().map(|slot| {
+                let slot = *slot as usize;
+                (names[slot], vm.in_slot(t, slot))
+            });
+            fields.collect()
+        })
+    }
+
+    /// The key and value after `key` in a table that has fields in slots: they come after its items.
+    #[cold]
+    pub(super) fn next_slotted(&mut self, t: Value, key: Value) -> R<Option<(Value, Value)>> {
+        let fields = self.slotted(t)?;
+        let table = &self.tables[t.at()];
+        let items = table.arr.len();
+        let field = fields.iter().position(|(name, _)| *name == key);
+        let from = match (field, table.position(key, self.seed)) {
+            (Some(at), _) => items + at + 1,
+            (None, Some(at)) if at > items => at + fields.len(),
+            (None, Some(at)) => at,
+            (None, None) => return Err(self.error("invalid key to 'next'")),
+        };
+        self.spend(1_u64);
+        if from < items
+            && let Some((key, value, _)) = table.at(from).filter(|found| found.2 <= items)
+        {
+            return Ok(Some((key, value)));
+        }
+        let left = fields.iter().skip(from.saturating_sub(items));
+        if let Some(field) = left.into_iter().find(|(_, value)| *value != NIL) {
+            return Ok(Some(*field));
+        }
+        let next = table.at(from.saturating_sub(fields.len()).max(items));
+        Ok(next.map(|(key, value, _)| (key, value)))
+    }
+
+    /// Clears a table, its fields in slots as well.
+    pub(super) fn clear_all(&mut self, t: Value) -> R<()> {
+        self.stray_clear(t)?;
+        self.tm(t).clear();
+        if t == GLOBALS && self.tables[t.at()].has_slots() {
+            let slots = self.x.program.layouts[self.tables[t.at()].layout as usize].len();
+            let first = self.x.program.first_global;
+            self.s[first..first + slots].fill(NIL);
+        }
+        Ok(())
     }
 
     // --- for tests ------------------------------------------------------------------------------------------
@@ -735,7 +954,7 @@ impl Vm {
     fn holds(&self, watch: &Watch, place: u32, value: Value) -> bool {
         let own = &watch.places[place as usize];
         let unset = own.ordered && value == NIL;
-        place == 0 || own.broken || unset || self.fits_by(By::Program, watch, own.kind, value)
+        place == 0 || own.broken || unset || self.fits(watch, own.kind, value)
     }
 
     /// What a table holds in a field of its class.
@@ -830,7 +1049,7 @@ mod tests {
     #[test]
     fn a_broken_place_marks_whoever_leads_to_a_function_that_relied_on_it() {
         let function = |callers: &[u32]| FunctionFacts {
-            flags: COMPILED,
+            flags: REACHED,
             callers: callers.to_vec(),
             ..FunctionFacts::default()
         };

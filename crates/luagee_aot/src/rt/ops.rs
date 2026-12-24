@@ -286,7 +286,8 @@ impl Vm {
     ) -> R<Step> {
         let mut o = object;
         for step in 0..CHAIN {
-            let present = o.is_table() && self.get(o, key) != NIL;
+            // Without a metatable it need not be looked for.
+            let present = o.is_table() && (self.t(o).meta == 0 || self.get(o, key) != NIL);
             let handler = match present {
                 true => NIL,
                 false => self.metamethod(o, Tm::NewIndex),
@@ -296,7 +297,7 @@ impl Vm {
             }
             if handler == NIL {
                 if o.is_table() {
-                    self.set(o, key, value).map_err(|e| self.at(e, site))?;
+                    self.set_any(o, key, value).map_err(|e| self.at(e, site))?;
                     return Ok(Step::Value(NIL));
                 }
                 // The site's second name is for what a table's `__newindex` led to.

@@ -48,7 +48,7 @@ fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     vm.spend(vm.t(t).slots() / VALUES);
-    vm.tm(t).clear();
+    vm.clear_all(t)?;
     Ok(0)
 }
 
@@ -62,7 +62,8 @@ fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let first = vm.t(t).at(0).map(|(_, _, after)| after);
     vm.spend(first.unwrap_or(vm.t(t).slots()) / VALUES);
-    vm.ret(a, &[Value::bool(first.is_none())])
+    let empty = first.is_none() && vm.count_slotted(t) == 0;
+    vm.ret(a, &[Value::bool(empty)])
 }
 
 fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -78,6 +79,11 @@ fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let copy = vm.making(|vm| vm.table_made(end, keys))?;
     if let Ok([from, to]) = vm.tables.get_disjoint_mut([t.at(), copy.at()]) {
         to.arr.extend_from_slice(&from.arr[..end]);
+    }
+    for (key, value) in vm.slotted(t)? {
+        if value != NIL {
+            vm.put(copy, key, value)?;
+        }
     }
     for i in 0..vm.t(t).entries().len() {
         let entry = vm.t(t).entries()[i];
@@ -116,7 +122,8 @@ impl Vm {
     /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
     pub(super) fn shape(&self, t: Value) -> (usize, usize) {
         self.spend(self.t(t).slots() / VALUES);
-        self.t(t).shape()
+        let (end, keys) = self.t(t).shape();
+        (end, keys + self.count_slotted(t))
     }
 
     #[inline(always)]
@@ -418,10 +425,16 @@ impl Vm {
 
 fn insert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
+    // All items are one place to the compiler.
+    let item = Value::int(1);
     match a.n {
-        2 => vm.append_to(t, vm.arg(a, 1))?,
+        2 => {
+            vm.stray(t, item, vm.arg(a, 1))?;
+            vm.append_to(t, vm.arg(a, 1))?;
+        }
         3 => {
             let position = vm.check_int(a, 1)?;
+            vm.stray(t, item, vm.arg(a, 2))?;
             vm.insert_at(t, position, vm.arg(a, 2))?;
         }
         _ => return Err(vm.error("wrong number of arguments to 'insert'")),
@@ -542,7 +555,7 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
         let mut i = start;
         while if backward { i >= end } else { i <= end } {
             let value = vm.get(source, key_of(i));
-            vm.put(target, key_of(num::add(i, shift)), value)?;
+            vm.put_any(target, key_of(num::add(i, shift)), value)?;
             if stays(i) {
                 vm.pay(u64::MAX)?;
             }

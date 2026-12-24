@@ -14,17 +14,19 @@
 
 mod compile;
 mod load;
+pub(crate) mod own;
 mod run;
-pub(super) mod unit;
+pub(crate) mod unit;
 
 use std::any::Any;
 use std::collections::BTreeMap;
 
-use super::async_rt;
+use super::async_rt::{self, Body, Cx};
 use super::call::Args;
 use super::error::R;
+use super::facts::{self, Way};
 use super::share::Shared;
-use super::{GLOBALS, NATIVE, UserData, Value, Vm};
+use super::{GLOBALS, NATIVE, NIL, UserData, Value, Vm};
 pub(super) use unit::Unit;
 
 /// The first `proto` of functions loaded at run time, and the first number of the chunks their sites name: what follows is
@@ -59,32 +61,57 @@ pub struct Loading {
     pub(crate) load: fn(&mut Vm, &[u8], Value) -> R<Loaded>,
     pub(super) call: fn(&mut Vm, Loader, Args) -> R<usize>,
     pub(super) resumable: async_rt::Entry,
+    /// Runs one of the program's own functions without its compiled code, here or in a coroutine; or what is left of a
+    /// call of one.
+    pub(super) evaluate: fn(&mut Vm, Value, Args, Way) -> R<usize>,
+    pub(super) evaluate_suspendable: fn(Cx, Value, Args, Way) -> Body,
+    pub(super) go_on: fn(&mut Vm, Rest) -> R<usize>,
+    pub(super) go_on_suspendable: fn(Cx, Rest) -> Body,
     /// What the compiler tells of the program's own places, for the runtime to watch what loaded code stores there.
-    pub(super) watched: Option<&'static super::facts::Watched>,
+    pub(super) watched: Option<&'static facts::Watched>,
 }
 
 pub static LOADING: Loading = Loading::new(None);
 
 impl Loading {
     /// The same for a program whose places are watched.
-    pub const fn watching(watched: &'static super::facts::Watched) -> Loading {
+    pub const fn watching(watched: &'static facts::Watched) -> Loading {
         Loading::new(Some(watched))
     }
 
-    const fn new(watched: Option<&'static super::facts::Watched>) -> Loading {
+    const fn new(watched: Option<&'static facts::Watched>) -> Loading {
         Loading {
             open: load::open,
             load: load::load,
             call: load::call,
             resumable: run::enter_suspendable,
+            evaluate: run::evaluate,
+            evaluate_suspendable: run::evaluate_suspendable,
+            go_on: run::go_on,
+            go_on_suspendable: run::go_on_suspendable,
             watched,
         }
     }
 }
 
+/// What is left of a call that compiled code was left in: the values it held lie on the stack, as the evaluator has them.
+#[derive(Clone, Copy, Debug)]
+pub struct Rest {
+    /// The program's function, and the instruction to go on with.
+    pub function: u32,
+    pub at: u32,
+    /// Where its variables begin; how many of the values above are the results of the call it was left at.
+    pub base: usize,
+    pub given: usize,
+    /// The arguments beyond its parameters.
+    pub extra: Args,
+    pub depth: u32,
+}
+
 /// What a program holds that loads code.
 #[derive(Default)]
 pub(crate) struct Loads {
+    own: own::Own,
     units: Vec<Option<Shared<Unit>>>,
     free: Vec<u32>,
     /// The interpreter that reads the sources. Only what makes it knows its type: no other program has any of it.
@@ -102,7 +129,8 @@ const ENVIRONMENT: usize = 16;
 
 impl Loads {
     pub(super) fn size(&self) -> usize {
-        self.units.capacity() * size_of::<Option<Shared<Unit>>>()
+        self.own.size()
+            + self.units.capacity() * size_of::<Option<Shared<Unit>>>()
             + self.free.capacity() * size_of::<u32>()
             + self.interpreter_size
             + self.environments.len() * ENVIRONMENT
@@ -162,13 +190,18 @@ pub(super) struct About {
     pub end_line: u32,
 }
 
-/// The unit a function's code is in, and its number there.
-fn unit_of(vm: &Vm, f: Value) -> (Shared<Unit>, usize) {
-    let [unit, number, _] = vm.funcs[f.at()].up;
+/// The unit a function's code is in, and its number there. One of the program's own is a unit by itself.
+fn unit_of(vm: &mut Vm, f: Value) -> R<(Shared<Unit>, usize)> {
+    let func = &vm.funcs[f.at()];
+    if func.proto < LOADED {
+        let own = func.proto;
+        return Ok((vm.own_unit(own)?, 0));
+    }
+    let [unit, number, _] = func.up;
     let UserData::Unit(unit) = &vm.x.users[unit.at()].data else {
         unreachable!("such a function captures its unit");
     };
-    (Shared::clone(unit), number.i() as usize)
+    Ok((Shared::clone(unit), number.i() as usize))
 }
 
 impl Vm {
@@ -203,7 +236,13 @@ impl Vm {
     pub(super) fn source_of(&mut self, f: Value) -> Value {
         let name = match self.funcs[f.at()].proto {
             NATIVE.. => b"=[C]",
-            LOADED.. => return unit_of(self, f).0.source,
+            LOADED.. => {
+                let unit = self.funcs[f.at()].up[0];
+                return match &self.x.users[unit.at()].data {
+                    UserData::Unit(unit) => unit.source,
+                    _ => NIL,
+                };
+            }
             proto => {
                 let program = self.x.program;
                 program.texts.get(program.protos[proto as usize].source)
@@ -218,8 +257,10 @@ impl Vm {
         set.unwrap_or(GLOBALS)
     }
 
-    pub(super) fn set_environment(&mut self, table: Value) {
+    pub(super) fn set_environment(&mut self, table: Value) -> R<()> {
+        self.stray_special(facts::ENVIRONMENT, table)?;
         self.give_environment(self.x.current, table);
+        Ok(())
     }
 
     fn give_environment(&mut self, co: u32, table: Value) {
@@ -233,6 +274,15 @@ impl Vm {
     pub(super) fn inherit_environment(&mut self, co: Value) {
         if let Some(table) = self.x.loads.environment(self.x.current) {
             self.give_environment(co.at() as u32, table);
+        }
+    }
+
+    /// Runs one of the program's functions without its compiled code.
+    #[cold]
+    pub(super) fn evaluate(&mut self, f: Value, a: Args, way: Way) -> R<usize> {
+        match self.x.program.loading {
+            Some(loading) => (loading.evaluate)(self, f, a, way),
+            None => unreachable!("only a program that loads code is not known to its end"),
         }
     }
 

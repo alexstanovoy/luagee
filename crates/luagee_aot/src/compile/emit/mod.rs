@@ -15,7 +15,9 @@ mod library;
 mod loops;
 mod parts;
 mod pattern;
+mod unit;
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::ops::Range;
 
@@ -25,7 +27,9 @@ use super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
 use super::map::{HashMap, HashSet};
 use super::plan::{Plan, Repr, Ret, Store};
 use super::ty::{self, FALSE, HEAP, NIL, NUM, Num, STR, Ty};
+use crate::rt::dynamic::own::{self, Code};
 use crate::rt::{SHORT_MAX, Value, lib};
+use unit::{Exits, Step};
 
 /// The values of a native frame that takes the stack room of one unit of depth.
 const FRAME: u32 = 100;
@@ -64,6 +68,9 @@ pub struct Options {
     pub strangers: bool,
     /// The globals and fields that code nobody knows is likely to change, by their paths (`OnTick`, `Config.debug`).
     pub varies: Vec<String>,
+    /// For tests: compiled code can be left after everything the runtime does for it, and is where LUAGEE_AOT_LEAVE says.
+    #[doc(hidden)]
+    pub exits_everywhere: bool,
     /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
     pub longest: Option<usize>,
 }
@@ -178,6 +185,14 @@ pub struct Emit<'a, 'f> {
     looks: Looks,
     /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
     pure: [HashSet<FuncId>; 2],
+    /// Where the function being printed can be left for the evaluator, and what it holds for that.
+    leaving: Exits,
+    /// The operation being printed, when it is not what its expression comes to.
+    step: Option<Step>,
+    /// The last call after which the function was left if it must be.
+    asked: Option<Step>,
+    /// The functions as the evaluator has them.
+    units: Vec<Code>,
 }
 
 /// A read whose place among the hash entries of a table the same statement writes to.
@@ -247,6 +262,10 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         by_value: std::iter::once(flow.main).collect(),
         looks: Looks::default(),
         pure: Default::default(),
+        leaving: Exits::default(),
+        step: None,
+        asked: None,
+        units: vec![Code::default(); flow.hir.funcs.len()],
     };
     emit.find_pure();
     for (f, info) in flow.infos.iter().enumerate() {
@@ -257,6 +276,9 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
     emit.by_value
         .extend(flow.modules.values().filter(|_| flow.by_value));
     emit.by_value.extend(flow.known_files.values());
+    if flow.strangers.is_some() {
+        emit.enter_by_value();
+    }
     let mut texts: HashMap<(FuncId, bool), Text> = HashMap::default();
     let reached: Vec<FuncId> = (0..flow.hir.funcs.len())
         .filter(|f| flow.infos[*f].reached)
@@ -288,11 +310,27 @@ impl<'a> Emit<'a, '_> {
 }
 
 impl Emit<'_, '_> {
+    /// The functions strangers may call, or the evaluator where it takes over from those that call them.
+    fn enter_by_value(&mut self) {
+        let (flow, plan) = (self.flow, self.plan);
+        self.by_value.extend(flow.modules.values());
+        for (f, info) in flow.infos.iter().enumerate() {
+            let mut callers = info.callers.iter();
+            let evaluated = callers.any(|caller| plan.funcs[caller.func].exits);
+            if info.reached && (evaluated || flow.is_function_known(f)) {
+                self.by_value.insert(f);
+            }
+        }
+    }
+
     // --- functions ------------------------------------------------------------------------------------------
 
     fn function(&mut self, f: FuncId, twin: bool) -> Text {
         let (flow, plan) = (self.flow, self.plan);
         let func = &flow.hir.funcs[f];
+        if flow.strangers.is_some() {
+            (self.units[f], self.leaving) = self.lower(f);
+        }
         (self.cur, self.twin, self.temps) = (f, twin, 0);
         self.slots = plan.funcs[f].root_of.len();
         (self.peak, self.most_slots) = (self.slots, self.slots);
@@ -413,6 +451,7 @@ impl Emit<'_, '_> {
             || by_name
             || self.has_own_globals(f)
             || self.flow.infos[f].names_itself
+            || self.plan.funcs[f].exits && self.plan.funcs[f].index.is_none()
     }
 
     /// Whether a function's globals may be another table than the program's.
@@ -475,6 +514,19 @@ impl Emit<'_, '_> {
 
     /// The place of an operation that can fail, and its operands' names.
     fn site(&mut self, line: u32, names: &[Vec<u8>]) -> String {
+        format!("&S[{}]", self.site_number(line, names))
+    }
+
+    fn site_number(&mut self, line: u32, names: &[Vec<u8>]) -> usize {
+        let site = self.whereabouts(line, names);
+        *self.site_of.entry(site).or_insert_with(|| {
+            self.sites.push(site);
+            self.sites.len() - 1
+        })
+    }
+
+    /// The numbers of the texts a place goes by: the chunk's name, and the first of so many operands' names.
+    fn whereabouts(&mut self, line: u32, names: &[Vec<u8>]) -> Site {
         let chunk = Name::from(
             self.flow.hir.chunks[self.flow.hir.funcs[self.cur].chunk]
                 .shown
@@ -486,12 +538,7 @@ impl Emit<'_, '_> {
             .map_or(0, |i| i + 1);
         let names: Vec<Name> = names[..last].iter().map(|n| Name::from(&n[..])).collect();
         let count = names.len();
-        let site = (self.texts(vec![chunk]), line, self.texts(names), count);
-        let index = *self.site_of.entry(site).or_insert_with(|| {
-            self.sites.push(site);
-            self.sites.len() - 1
-        });
-        format!("&S[{index}]")
+        (self.texts(vec![chunk]), line, self.texts(names), count)
     }
 
     /// The number of the first of some texts that follow each other.
@@ -936,8 +983,7 @@ impl Emit<'_, '_> {
 
     /// Whether a variable needs no place: all know what it holds, or nobody asks.
     fn is_placeless(&self, var: VarId) -> bool {
-        let plan = &self.plan.vars[var];
-        self.plan.is_pinned(&plan.ty) && !plan.watched || self.plan.is_unread(self.flow, var)
+        self.plan.vars[var].known || self.plan.is_unread(self.flow, var)
     }
 
     /// Clears the slot of the variable another stands for from here on.
@@ -1006,7 +1052,7 @@ impl Emit<'_, '_> {
             }
             Store::Static(k) => {
                 self.text.vm = true;
-                let int = plan.repr == Repr::Int && !plan.watched;
+                let int = plan.repr == Repr::Int && !plan.open;
                 let (bank, code) = if int {
                     ("n", code)
                 } else {
@@ -1066,6 +1112,7 @@ impl Emit<'_, '_> {
                         let steady = matches!(e.kind, Kind::Var(var) if !sets(var));
                         if targets.len() > 1 && !steady {
                             self.hold(val);
+                            self.note_value(e.id, 0, val);
                         }
                     }
                     let rest: Vec<&Expr> = targets[i + 1..].iter().chain(values).collect();
@@ -1086,6 +1133,10 @@ impl Emit<'_, '_> {
         if targets.len() > 1 {
             // Every value is read before the first is stored.
             vals.iter_mut().for_each(|val| self.hold(val));
+            let last = values.len().saturating_sub(1);
+            for (i, val) in vals.iter().enumerate().filter(|_| !values.is_empty()) {
+                self.note_value(values[i.min(last)].id, i.saturating_sub(last), val);
+            }
         }
         // Metamethods the stores call are known by the last value's number.
         let id = values.last().map_or(usize::MAX, |v| v.id);
@@ -1101,7 +1152,8 @@ impl Emit<'_, '_> {
             }
             self.protect(val);
         }
-        for ((target, place), val) in targets.iter().zip(places).zip(vals).rev() {
+        for (i, ((target, place), val)) in targets.iter().zip(places).zip(vals).enumerate().rev() {
+            self.step = Some(Step::Store(id, i));
             match (&target.kind, place) {
                 (Kind::Var(var), _) => self.store(*var, val),
                 (Kind::Global(name), _) => self.set_global(name, val, (line, id)),
@@ -1124,6 +1176,7 @@ impl Emit<'_, '_> {
                 _ => unreachable!("the parser accepts no other target"),
             }
         }
+        self.step = None;
     }
 
     /// Whether a store to a target may call `__newindex`.
@@ -1284,6 +1337,8 @@ impl Emit<'_, '_> {
             format!("while num::for_in_range({counter}, {to}, {by})")
         };
         let ty = self.place(self.flow.vars[var]).clone();
+        let controls = [&counter, &to, &by].map(|code| self.encode(code, repr));
+        self.note_control(id, controls);
         let early = self.read_early(&[var], None, body);
         self.looped(&head, |p| {
             let depth = p.scope.len();
@@ -1334,7 +1389,12 @@ impl Emit<'_, '_> {
         line: u32,
         (step, id): (usize, usize),
     ) {
-        if let Some((s, head, vals)) = self.gmatch_loop(values, vars.len()) {
+        // One that may be left in the middle needs an iterator the evaluator can go on with.
+        let whole = !self.may_leave(body);
+        if let Some((s, head, vals)) = whole
+            .then(|| self.gmatch_loop(values, vars.len()))
+            .flatten()
+        {
             let kept = self.hidden.len();
             match self.body_collects(body) {
                 true => self.protect(&s),
@@ -1352,7 +1412,10 @@ impl Emit<'_, '_> {
             f.ty.single()
                 .and_then(|f| f.checked_sub(ty::BUILTIN))
                 .and_then(|f| lib::describe(Value::func(f)));
-        let table = held[1].ty.only(ty::TABLE) && !held[1].ty.is_bottom();
+        // One that nobody knows may have fields where only the general operation finds them.
+        let table = held[1].ty.only(ty::TABLE)
+            && !held[1].ty.is_bottom()
+            && !self.flow.may_be_strange(&held[1].ty);
         let collects = self.body_collects(body) || self.is_collecting(step);
         let kept = self.hidden.len();
         for val in &held {
@@ -1389,6 +1452,8 @@ impl Emit<'_, '_> {
         let at = self.temp();
         self.line(&format!("let mut {at} = Cursor::default();"));
         let (k, v) = (self.temp(), self.temp());
+        let next = lib::function("_G", "next").unwrap_or(crate::rt::NIL);
+        self.note_control(id, [literal(next, Repr::Value), self.value(t), k.clone()]);
         let head = format!(
             "while let Some(({k}, {v})) = vm.advance({}, &mut {at})",
             t.code
@@ -1435,6 +1500,9 @@ impl Emit<'_, '_> {
 
     fn ipairs_loop(&mut self, vars: &[VarId], t: &Val, body: &Block, line: u32, id: usize) {
         let (i, v) = (self.temp(), self.temp());
+        let step = lib::function("", "ipairs_aux").unwrap_or(crate::rt::NIL);
+        let at = self.encode(&i, Repr::Int);
+        self.note_control(id, [literal(step, Repr::Value), self.value(t), at]);
         self.line(&format!("let mut {i}: i64 = 0;"));
         self.looped("loop", |p| {
             let depth = p.scope.len();
@@ -1478,6 +1546,8 @@ impl Emit<'_, '_> {
         let control = self.temp();
         let first = self.value(&held[2]);
         self.line(&format!("let mut {control}: Value = {first};"));
+        let controls = [self.value(&held[0]), self.value(&held[1]), control.clone()];
+        self.note_control(id, controls);
         let collects = self.body_collects(body);
         let kept = self.hidden.len();
         self.looped("loop", |p| {
@@ -1707,7 +1777,8 @@ impl Emit<'_, '_> {
     }
 
     /// Calls the function with parameters `p0`, `p1`, ...: the result is `r`.
-    fn call_typed(&self, body: &mut String, f: FuncId, text: &Text) {
+    /// `left` is what it gives where the function was left.
+    fn call_typed(&self, body: &mut String, f: FuncId, text: &Text, left: &str) {
         let func = &self.flow.hir.funcs[f];
         let mut args = String::new();
         if self.needs_self(f) {
@@ -1728,9 +1799,17 @@ impl Emit<'_, '_> {
             if text.is_async { ".await" } else { "" }
         )
         .ok();
-        body.push_str(if text.throws { "?;\n" } else { ";\n" });
+        let exits = self.plan.funcs[f].exits;
+        body.push_str(if text.throws && !exits { "?;\n" } else { ";\n" });
         if text.is_async {
             body.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
+        }
+        if exits {
+            writeln!(
+                body,
+                "let r = match r {{ Ok(r) => r, Err(e) => return {left} }};"
+            )
+            .ok();
         }
     }
 
@@ -1752,7 +1831,7 @@ impl Emit<'_, '_> {
             )
             .ok();
         }
-        self.call_typed(&mut body, f, text);
+        self.call_typed(&mut body, f, text, "vm.gave_one(e)");
         let first = match &self.plan.funcs[f].ret {
             Some(Ret::Fixed(reprs)) => match &reprs[..] {
                 [] => "NIL".to_owned(),
@@ -1795,7 +1874,7 @@ impl Emit<'_, '_> {
         } else {
             body.push_str("vm.top = a.base;\n");
         }
-        self.call_typed(&mut body, f, text);
+        self.call_typed(&mut body, f, text, "vm.gave(e, a)");
         match &self.plan.funcs[f].ret {
             Some(Ret::Fixed(reprs)) => {
                 let one = reprs.len() == 1;
@@ -1838,11 +1917,25 @@ impl Emit<'_, '_> {
     /// What the runtime is told of the program's places, to watch what strangers store there.
     fn watched(&mut self) -> String {
         let (flow, plan, looks) = (self.flow, self.plan, std::mem::take(&mut self.looks));
-        let facts = facts::told(flow, plan, &looks, &mut |name| self.key_value(name).0);
+        for (f, info) in flow.infos.iter().enumerate() {
+            if !info.reached {
+                self.units[f] = self.lower(f).0;
+            }
+        }
+        let units = std::mem::take(&mut self.units);
+        let entered = std::mem::take(&mut self.by_value);
+        let facts = facts::told(flow, plan, &looks, &entered, &mut |name| {
+            self.key_value(name).0
+        });
+        self.by_value = entered;
         let library = facts::library_numbers(plan);
+        let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::watching(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\n}};\n\n",
-            bytes(&facts)
+            "static LOADING: dynamic::Loading = dynamic::Loading::watching(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            bytes(&facts),
+            bytes(&own::write_all(&units)),
+            1 + self.strings.len(),
+            entries.collect::<String>()
         )
     }
 
@@ -1879,9 +1972,22 @@ impl Emit<'_, '_> {
             .into_iter()
             .map(|f| chunk(f, shown(f)))
             .collect();
-        let files = flow.known_files.iter();
+        let files: BTreeSet<(&Name, FuncId)> = match flow.strangers {
+            Some(_) => flow
+                .files
+                .values()
+                .flatten()
+                .map(|(name, f)| (name, *f))
+                .collect(),
+            None => flow
+                .known_files
+                .iter()
+                .map(|(name, f)| (name, *f))
+                .collect(),
+        };
         let files: String = files
-            .map(|(name, f)| chunk(*f, &String::from_utf8_lossy(name)))
+            .into_iter()
+            .map(|(name, f)| chunk(f, &String::from_utf8_lossy(name)))
             .collect();
         let loading = match (&flow.strangers, flow.open) {
             (Some(_), _) => "Some(&LOADING)",
@@ -1932,7 +2038,7 @@ impl Emit<'_, '_> {
             .ok();
         }
         let mut modules: Vec<String> = Vec::new();
-        if flow.by_value {
+        if flow.by_value || flow.strangers.is_some() {
             let indexed = flow
                 .modules
                 .iter()
@@ -1951,7 +2057,7 @@ impl Emit<'_, '_> {
             "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
-            self.traced(),
+            self.traced() || flow.strangers.is_some(),
             self.options.fuel,
             bytes(&texts.concat()),
             ends.join(", "),

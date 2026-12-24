@@ -63,6 +63,12 @@ impl Emit<'_, '_> {
 
     /// Evaluates an expression to one value.
     pub(super) fn expr(&mut self, e: &Expr) -> Val {
+        let val = self.evaluate(e);
+        self.note_value(e.id, 0, &val);
+        val
+    }
+
+    fn evaluate(&mut self, e: &Expr) -> Val {
         if let Some(known) = self.known(e) {
             return known;
         }
@@ -159,8 +165,34 @@ impl Emit<'_, '_> {
         }
     }
 
-    /// The code of an operation on values of any type. Where a metamethod may yield, the coroutine waits for it.
+    /// The code of an operation on values of any type.
     pub(super) fn operation(&mut self, id: usize, name: &str, args: &str, site: &str) -> String {
+        let vouches = self.plan.vouches(self.flow, id);
+        let code = self.bare_operation(id, name, args, site, vouches);
+        if !self.plan.leaves(self.flow, id) {
+            return code;
+        }
+        let given = match name {
+            "eq" | "lt" | "le" => "vm.args(&[Value::bool(r)])",
+            "set_index_slow" => "Ok(Args { base: 0, n: 0 })",
+            _ => "vm.args(&[r])",
+        };
+        let left = self.leave_with(self.step_of(id), given, false);
+        format!(
+            "{{ let r = {code};\nif vm.leaves({}) {{\n{left}\n}}\nr }}",
+            self.cur
+        )
+    }
+
+    /// Where a metamethod may yield, the coroutine waits for it. `vouches`: the runtime need not ask what it calls.
+    fn bare_operation(
+        &mut self,
+        id: usize,
+        name: &str,
+        args: &str,
+        site: &str,
+        vouches: bool,
+    ) -> String {
         self.text.vm = true;
         self.text.throws = true;
         let suspends = self.twin && self.plan.suspends(self.flow, id);
@@ -169,25 +201,39 @@ impl Emit<'_, '_> {
             self.text.depth = true;
             self.line("vm.depth = d;");
         }
+        let (trust, end) = match vouches {
+            true => ("vm.vouch(); ", " vm.doubt();"),
+            false => ("", ""),
+        };
+        let fails = if vouches {
+            ".map_err(|e| vm.doubt_after(e))?"
+        } else {
+            "?"
+        };
+        if !suspends && vouches {
+            return format!("{{ {trust}let r = vm.{name}({args}, {site});{end} r? }}");
+        }
         if !suspends {
             return format!("vm.{name}({args}, {site})?");
         }
-        let given_back = "cell = cx.cell();\nvm = cell.borrow_mut();";
+        let given_back = format!("cell = cx.cell();\nvm = cell.borrow_mut();{end}");
         if name == "concat" {
             return format!(
-                "{{ drop(vm); let r = async_rt::concat(&cx, {args}, {site}).await; {given_back} r? }}"
+                "{{ {trust}drop(vm); let r = async_rt::concat(&cx, {args}, {site}).await; {given_back} r? }}"
             );
         }
         let wait =
             format!("drop(vm); let r = async_rt::finish(&cx, s, {site}).await; {given_back}");
         match name {
-            "eq" => format!("{{ let s = vm.eq_step({args}); {wait} r?.truthy() }}"),
-            "lt" => format!("{{ let s = vm.lt_step({args}, {site})?; {wait} r?.truthy() }}"),
+            "eq" => format!("{{ {trust}let s = vm.eq_step({args}); {wait} r?.truthy() }}"),
+            "lt" => format!(
+                "{{ {trust}let s = vm.lt_step({args}, {site}){fails}; {wait} r?.truthy() }}"
+            ),
             "le" => format!(
-                "{{ let (s, not) = vm.le_step({args}, {site})?; {wait} r?.truthy() != not }}"
+                "{{ {trust}let (s, not) = vm.le_step({args}, {site}){fails}; {wait} r?.truthy() != not }}"
             ),
             _ => format!(
-                "{{ let s = vm.{}_step({args}, {site})?; {wait} r? }}",
+                "{{ {trust}let s = vm.{}_step({args}, {site}){fails}; {wait} r? }}",
                 name.trim_end_matches("_slow")
             ),
         }
@@ -248,7 +294,7 @@ impl Emit<'_, '_> {
             Store::Local => format!("x{var}"),
             Store::Static(k) => {
                 self.text.vm = true;
-                if own == Repr::Int && !plan.watched {
+                if own == Repr::Int && !plan.open {
                     return self.bind(&format!("vm.n[{k}]"), Repr::Int, ty);
                 }
                 return self.bind_value(&format!("vm.s[{k}]"), ty);
@@ -605,7 +651,7 @@ impl Emit<'_, '_> {
         });
         let names = [format!("metamethod '{event}'").into_bytes()];
         let site = self.site(e.line, &names);
-        let given = self.call_known(&handler, vals.to_vec(), &site);
+        let given = self.call_known(&handler, vals.to_vec(), &site, self.step_of(e.id));
         Some(self.first_of(given, 1).swap_remove(0))
     }
 
@@ -914,8 +960,13 @@ impl Emit<'_, '_> {
         };
         let mut vals = Vec::new();
         for (i, e) in first.iter().enumerate() {
-            if i >= k {
+            if i >= k && !self.exits() {
                 self.effect(e);
+                continue;
+            }
+            if i >= k {
+                // Another function than the one that was reckoned with may take it.
+                self.expr(e);
                 continue;
             }
             let val = self.expr(e);
@@ -934,6 +985,7 @@ impl Emit<'_, '_> {
             self.wanted.most = wanted;
             let given = self.multi(last);
             let rest = self.first_of(given, wanted);
+            let from = vals.len();
             vals.extend(
                 rest.into_iter()
                     .enumerate()
@@ -945,6 +997,9 @@ impl Emit<'_, '_> {
                         false => val,
                     }),
             );
+            for (i, val) in vals[from..].iter().enumerate() {
+                self.note_value(last.id, i, val);
+            }
         } else {
             vals.push(self.expr(last));
             vals.resize_with(k, || self.nil());

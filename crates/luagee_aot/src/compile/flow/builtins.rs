@@ -198,7 +198,7 @@ impl Flow<'_> {
             }
             ("_G", "getfenv") if !given.get(0).has(FUNC) => {
                 if given.get(0).only(NUM) && given.get(0).num.constant() == Some(0.0) {
-                    return Many::one(Ty::obj(GLOBALS as Obj));
+                    return Many::one(self.environment_of_chunks());
                 }
                 let mut env = Ty::BOTTOM;
                 for f in self.at_level(e, &given, "getfenv") {
@@ -515,7 +515,8 @@ impl Flow<'_> {
         match f {
             Ok(f) => {
                 // Though its host may run it with others, here it has the program's globals.
-                self.join(self.infos[f].env, &Ty::obj(GLOBALS as Obj));
+                let globals = self.environment_of_chunks();
+                self.join(self.infos[f].env, &globals);
                 Some(f)
             }
             Err(message) => {
@@ -538,7 +539,7 @@ impl Flow<'_> {
         }
         let Some(texts) = source_texts(&source) else {
             self.fail(shown.id, "source text that is not a constant");
-            return Many::one(Ty::BOTTOM);
+            return self.known_sources(e.id);
         };
         let name = given.get(1);
         let mut results = Vec::new();
@@ -566,8 +567,9 @@ impl Flow<'_> {
             };
             results.push(match known {
                 Ok(f) => {
-                    let env = Ty::obj(GLOBALS as Obj);
+                    let env = self.environment_of_chunks();
                     self.join(self.infos[f].env, &env);
+                    self.note_known_source(e.id, f);
                     Many::one(Ty::obj(FUNCTION + f as Obj))
                 }
                 Err(message) => {
@@ -847,7 +849,7 @@ impl Flow<'_> {
                         env.join(&self.read(self.infos[(*f - FUNCTION) as usize].env));
                     }
                 }
-                Many::one(env.or(&Ty::obj(GLOBALS as Obj)))
+                Many::one(env.or(&self.environment_of_chunks()))
             }
             "setfenv" => {
                 let env = args.get(1).keep(TABLE);

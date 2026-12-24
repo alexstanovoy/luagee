@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::flow::{ClassId, Flow, LocId};
 use super::hir::{FuncId, Name, VarId};
-use super::map::HashMap;
+use super::map::{HashMap, HashSet};
 use super::plan::{Plan, Store};
 use super::ty::{BUILTIN, FUNCTION, HOST, NIL, NUM, STR, Ty};
 use crate::rt::facts::{self as told, Writer};
@@ -39,6 +39,8 @@ pub struct Facts<'a, 'f> {
     plan: &'a Plan,
     kinds: Vec<Vec<u8>>,
     known: HashMap<Vec<u8>, usize>,
+    /// The functions that can be called through their values.
+    entered: &'a HashSet<FuncId>,
     /// By place: the functions that rely on it.
     needed: BTreeMap<LocId, BTreeSet<FuncId>>,
     absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>>,
@@ -51,6 +53,7 @@ pub fn told(
     flow: &Flow<'_>,
     plan: &Plan,
     looks: &Looks,
+    entered: &HashSet<FuncId>,
     value_of: &mut dyn FnMut(&Name) -> u64,
 ) -> Vec<u8> {
     let mut needed: BTreeMap<LocId, BTreeSet<FuncId>> = BTreeMap::new();
@@ -73,6 +76,7 @@ pub fn told(
         plan,
         kinds: Vec::new(),
         known: HashMap::default(),
+        entered,
         needed,
         absent,
         value_of,
@@ -202,6 +206,7 @@ impl Facts<'_, '_> {
             }
             let mut own = Writer::default();
             self.class(&mut own, c);
+            self.order(&mut own, c);
             let own = own.done();
             if !own.is_empty() {
                 out.number(self.plan.classes[c].layout);
@@ -263,10 +268,26 @@ impl Facts<'_, '_> {
         }
     }
 
-    /// Captured variables that change: where each is, and what it may hold.
+    /// The slots of a class strangers know, in the order the program first names their fields.
+    fn order(&mut self, out: &mut Writer, c: ClassId) {
+        let names = &self.plan.layouts[self.plan.classes[c].layout];
+        let class = &self.flow.classes[c];
+        let slot = |(name, _): &(Name, LocId)| {
+            let same = |other: &Option<Name>| other.as_ref() == Some(name);
+            names.iter().position(same)
+        };
+        let slots: Vec<usize> = class.fields.iter().filter_map(slot).collect();
+        if !slots.is_empty() && self.flow.is_known_to_strangers(c) {
+            out.number(told::ORDER * 2);
+            out.number(slots.len());
+            slots.into_iter().for_each(|slot| out.number(slot));
+        }
+    }
+
+    /// Captured variables: where each is, and what it may hold.
     fn variables(&mut self, out: &mut Writer) {
         for var in 0..self.flow.vars.len() {
-            if !self.plan.vars[var].watched {
+            if !self.flow.hir.vars[var].captured {
                 continue;
             }
             let own = &self.flow.hir.vars[var];
@@ -302,11 +323,16 @@ impl Facts<'_, '_> {
         for (f, func) in self.flow.hir.funcs.iter().enumerate() {
             let info = &self.flow.infos[f];
             let mut flags = 0;
+            let entered = self.entered.contains(&f);
+            let plan = &self.plan.funcs[f];
             for (flag, set) in [
-                (told::COMPILED, info.reached),
+                (told::REACHED, info.reached),
                 (told::ONCE, info.once),
                 (told::VARARG, func.vararg),
                 (told::ASKS_CALLER, info.asks_caller),
+                (told::ENTERED, entered),
+                (told::MODULE, self.flow.modules.values().any(|m| *m == f)),
+                (told::WAITS, plan.yields && !(plan.twin && entered)),
             ] {
                 if set {
                     flags |= flag;

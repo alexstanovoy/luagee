@@ -125,7 +125,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if loader == NIL {
         let module = vm.library_module(name)?;
         if module != NIL {
-            vm.put(LOADED, name, module)?;
+            vm.put_any(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
         let text = vm.text(name)?;
@@ -162,7 +162,8 @@ impl Vm {
             return Ok(NIL);
         };
         let table = super::library("table").unwrap_or(NIL);
-        self.set_field(table, extension, f)?;
+        let name = self.str(extension.as_bytes());
+        self.put_any(table, name, f)?;
         Ok(f)
     }
 
@@ -184,12 +185,12 @@ impl Vm {
         self.x.loading = loading;
         let result = result?;
         if result != NIL {
-            self.put(LOADED, name, result)?;
+            self.put_any(LOADED, name, result)?;
         }
         let mut value = self.get(LOADED, name);
         if value == NIL {
             value = TRUE;
-            self.put(LOADED, name, value)?;
+            self.put_any(LOADED, name, value)?;
         }
         Ok(value)
     }
@@ -250,7 +251,8 @@ fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// A collection the program asks for: no allocation paid for it.
     fn collect_now(&mut self) -> R<()> {
-        self.pay(self.collection_work())?;
+        self.priced(|| self.spend(self.collection_work()));
+        self.burn(0)?;
         self.collect(&[])
     }
 }
@@ -342,7 +344,7 @@ fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         f = match at_level(vm, a)? {
             Some(f) => f,
             None if vm.x.program.loading.is_some() => {
-                vm.set_environment(env);
+                vm.set_environment(env)?;
                 return Ok(0);
             }
             None => return Err(vm.arg_error(0, "invalid level")),
@@ -351,6 +353,7 @@ fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if vm.funcs[f.at()].proto >= NATIVE {
         return Err(vm.error("'setfenv' cannot change environment of given object"));
     }
+    vm.stray_globals(f, env)?;
     vm.funcs[f.at()].env = env.at() as u32;
     vm.ret(a, &[f])
 }
@@ -388,8 +391,7 @@ impl Vm {
         if current != 0 && self.metamethod_of(current, Tm::Metatable) != NIL {
             return Err(self.error("cannot change a protected metatable"));
         }
-        self.set_meta(t, meta);
-        Ok(())
+        self.set_any_meta(t, meta)
     }
 
     /// The key and value after `key`; None at the end.
@@ -399,6 +401,9 @@ impl Vm {
         } else {
             key
         };
+        if self.t(t).has_slots() {
+            return self.next_slotted(t, key);
+        }
         let Some(position) = self.t(t).position(key, self.seed) else {
             return Err(self.error("invalid key to 'next'"));
         };
@@ -568,7 +573,7 @@ fn rawget(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn rawset(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let (key, value) = (vm.check_any(a, 1)?, vm.check_any(a, 2)?);
-    vm.set(t, key, value)?;
+    vm.set_any(t, key, value)?;
     vm.ret(a, &[t])
 }
 
@@ -809,9 +814,9 @@ fn seeall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let mut meta = Value::table(vm.t(module).meta);
     if meta.at() == 0 {
         meta = vm.table_with(0, 1)?;
-        vm.set_meta(module, meta);
+        vm.set_any_meta(module, meta)?;
     }
     let globals = vm.environment();
-    vm.put(meta, Tm::Index.name(), globals)?;
+    vm.put_any(meta, Tm::Index.name(), globals)?;
     Ok(0)
 }

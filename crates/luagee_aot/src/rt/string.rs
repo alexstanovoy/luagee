@@ -244,6 +244,10 @@ impl Vm {
     fn intern(&mut self, bytes: &[u8], long: bool) -> Value {
         let hash = self.hash_bytes(bytes);
         if let Some(found) = self.find_interned(bytes, hash) {
+            // Whether it is there still depends on what else was kept: where that may not show, it costs what a new one does.
+            if self.is_compared() {
+                self.spend(self.strs[found as usize].size().unsigned_abs() / BYTES);
+            }
             return Value::heap_str(found, long);
         }
         let data = if long {
@@ -291,7 +295,7 @@ impl Vm {
         if text.hash != 0 {
             return Ok(s);
         }
-        let hash = self.hash_bytes(text.bytes());
+        let hash = self.priced(|| self.hash_bytes(text.bytes()));
         if let Some(found) = self.find_interned(text.bytes(), hash) {
             return Ok(Value::heap_str(found, true));
         }
@@ -307,7 +311,7 @@ impl Vm {
         if text.hash != 0 {
             return Some(s);
         }
-        let hash = self.hash_bytes(text.bytes());
+        let hash = self.priced(|| self.hash_bytes(text.bytes()));
         let found = self.find_interned(text.bytes(), hash);
         found.map(|found| Value::heap_str(found, true))
     }

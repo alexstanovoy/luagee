@@ -3,6 +3,7 @@
 use super::super::async_rt::{self, Body, Cx, Status};
 use super::super::call::{Args, Entry};
 use super::super::error::R;
+use super::super::facts::PASSED_IN;
 use super::super::value::{FALSE, NIL, TRUE, Value};
 use super::super::{Tm, Vm};
 
@@ -161,6 +162,7 @@ fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         base: a.base + 1,
         n: a.n - 1,
     };
+    vm.stray_list(PASSED_IN, given)?;
     match vm.resume(co, given)? {
         Ok(n) => {
             vm.stack[a.base] = TRUE;
@@ -172,6 +174,7 @@ fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     let co = vm.funcs[me.at()].up[0];
+    vm.stray_list(PASSED_IN, a)?;
     match vm.resume(co, a)? {
         Ok(n) => Ok(n),
         // Its caller's position goes in front of a string error, as Lua 5.1 does.

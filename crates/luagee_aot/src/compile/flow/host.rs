@@ -72,6 +72,11 @@ pub struct Outside {
 impl Flow<'_> {
     /// Makes the places of a host that loads some chunks, each with globals of its own or the program's.
     pub fn open_host(&mut self, host: &Host, chunks: &[(FuncId, &Source, bool)]) {
+        self.make_host(host, chunks);
+        self.seed_host();
+    }
+
+    pub(super) fn make_host(&mut self, host: &Host, chunks: &[(FuncId, &Source, bool)]) {
         let held = self.new_loc();
         let given = if host.gives_its_own {
             self.new_loc()
@@ -107,7 +112,6 @@ impl Flow<'_> {
             chunks: own,
             fallback,
         });
-        self.seed_host();
     }
 
     /// From here on code that nobody knows may do anything with what it can reach.

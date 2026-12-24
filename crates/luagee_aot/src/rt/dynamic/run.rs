@@ -1,4 +1,4 @@
-//! Runs the functions of a [`Unit`].
+//! Runs the functions of a [`Unit`]: those that were loaded, and the program's own where their compiled code cannot.
 //!
 //! An [`Activation`] goes on until it has something called: a function, or a metamethod. Then it says so, and is told
 //! what that gave. So it does not matter to it whether a coroutine is suspended meanwhile: [`enter`] calls as any
@@ -7,16 +7,20 @@
 use super::super::async_rt::{self, Body, Cx};
 use super::super::call::{Args, spill};
 use super::super::error::{R, Site, Thrown};
+use super::super::facts::Way;
+use super::super::lib::LOADED as MODULES;
 use super::super::share::Shared;
-use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, Value, Vm, num};
-use super::unit::{Capture, Function, Op, Place, Unit, Want};
-use super::{LOADED, unit_of};
+use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, TRUE, Value, Vm, num};
+use super::unit::{Capture, Function, Op, Place, Unit, Want, Whose};
+use super::{LOADED, Rest, unit_of};
 
 /// What an activation asks for.
 enum Next {
     /// It is over, with so many results where its arguments were.
     Returned(usize),
     Call(Value, Args),
+    /// The same of a function whose compiled code can surely run.
+    Compiled(Value, Args),
     Metamethod(Step),
 }
 
@@ -50,53 +54,104 @@ struct Activation {
     rest: Args,
     depth: u32,
     after: After,
+    /// Of one of the program's own functions: the variables there is one of in the program are others here.
+    fresh: bool,
+    /// The same: a variable all code knows the value of has another. What is made from here on takes all it uses along.
+    odd: bool,
+    /// What calls it makes may suspend the coroutine they are in.
+    suspends: bool,
+    /// The class of what the next call makes, if it is of that function.
+    told: (u32, Value),
 }
 
 /// Calls a function of a unit.
 pub(super) fn enter(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     let depth = vm.depth + CALL;
-    let mut activation = Activation::begin(vm, me, a, depth)?;
-    let mut next = activation.run(vm)?;
-    loop {
-        next = match next {
-            Next::Returned(n) => return Ok(n),
-            Next::Call(f, a) => {
-                let given = vm.call(f, a);
-                activation.returned(vm, given)?
-            }
-            Next::Metamethod(step) => {
-                let value = vm.finish(step, &activation.site())?;
-                activation.told(vm, value)?
-            }
-        }
-    }
+    let activation = Activation::begin(vm, me, a, depth, Way::Evaluated)?;
+    activation.finish_all(vm)
+}
+
+/// The same for one of the program's own.
+pub(super) fn evaluate(vm: &mut Vm, me: Value, a: Args, way: Way) -> R<usize> {
+    let depth = vm.depth + CALL;
+    let activation = Activation::begin(vm, me, a, depth, way)?;
+    activation.finish_all(vm)
+}
+
+/// Goes on with a call of one, where its compiled code was left.
+pub(super) fn go_on(vm: &mut Vm, rest: Rest) -> R<usize> {
+    let activation = Activation::go_on(vm, rest)?;
+    activation.finish_all(vm)
 }
 
 /// The same in a coroutine, which may be suspended in what is called.
 pub(super) fn enter_suspendable(cx: Cx, me: Value, a: Args) -> Body {
+    evaluate_suspendable(cx, me, a, Way::Evaluated)
+}
+
+pub(super) fn evaluate_suspendable(cx: Cx, me: Value, a: Args, way: Way) -> Body {
     Box::pin(async move {
         let begun = cx.with(|vm| {
             let depth = vm.depth + CALL;
-            let mut activation = Activation::begin(vm, me, a, depth)?;
-            let next = activation.run(vm)?;
-            Ok((activation, next))
+            Activation::begin(vm, me, a, depth, way)
         });
-        let (mut activation, mut next) = begun?;
+        begun?.finish_all_suspendable(cx).await
+    })
+}
+
+pub(super) fn go_on_suspendable(cx: Cx, rest: Rest) -> Body {
+    Box::pin(async move {
+        let begun = cx.with(|vm| Activation::go_on(vm, rest));
+        begun?.finish_all_suspendable(cx).await
+    })
+}
+
+impl Activation {
+    /// Runs to the end, with all that is called on the way.
+    fn finish_all(mut self, vm: &mut Vm) -> R<usize> {
+        let mut next = self.run(vm)?;
         loop {
             next = match next {
                 Next::Returned(n) => return Ok(n),
                 Next::Call(f, a) => {
-                    let given = async_rt::call(&cx, f, a).await;
-                    cx.with(|vm| activation.returned(vm, given))?
+                    let given = vm.call_any(f, a);
+                    self.returned(vm, given)?
+                }
+                Next::Compiled(f, a) => {
+                    let given = vm.call(f, a);
+                    self.returned(vm, given)?
                 }
                 Next::Metamethod(step) => {
-                    let site = activation.site();
-                    let value = async_rt::finish(&cx, step, &site).await?;
-                    cx.with(|vm| activation.told(vm, value))?
+                    let value = vm.finish(step, &self.site())?;
+                    self.told(vm, value)?
                 }
             }
         }
-    })
+    }
+
+    /// The same where the coroutine may be suspended in what is called.
+    async fn finish_all_suspendable(mut self, cx: Cx) -> R<usize> {
+        self.suspends = true;
+        let mut next = cx.with(|vm| self.run(vm))?;
+        loop {
+            next = match next {
+                Next::Returned(n) => return Ok(n),
+                Next::Call(f, a) => {
+                    let given = async_rt::call_any(&cx, f, a).await;
+                    cx.with(|vm| self.returned(vm, given))?
+                }
+                Next::Compiled(f, a) => {
+                    let given = async_rt::call(&cx, f, a).await;
+                    cx.with(|vm| self.returned(vm, given))?
+                }
+                Next::Metamethod(step) => {
+                    let site = self.site();
+                    let value = async_rt::finish(&cx, step, &site).await?;
+                    cx.with(|vm| self.told(vm, value))?
+                }
+            }
+        }
+    }
 }
 
 impl Vm {
@@ -136,11 +191,11 @@ impl Vm {
 
 impl Activation {
     /// Lays out a call's arguments as the function's variables. What it takes no parameter for stays below them.
-    fn begin(vm: &mut Vm, me: Value, a: Args, depth: u32) -> R<Activation> {
+    fn begin(vm: &mut Vm, me: Value, a: Args, depth: u32, way: Way) -> R<Activation> {
         if depth > CALL_DEPTH {
             return Err(Thrown);
         }
-        let (unit, function) = unit_of(vm, me);
+        let (unit, function) = unit_of(vm, me)?;
         let f = &unit.functions[function];
         let params = f.params as usize;
         let (base, rest) = if f.vararg {
@@ -171,7 +226,53 @@ impl Activation {
             rest,
             depth,
             after: After::Nothing,
+            fresh: way == Way::Afresh,
+            odd: false,
+            suspends: false,
+            told: (0, NIL),
         })
+    }
+
+    /// Takes a call over from compiled code. What it was left at has given its results: they lie on top of what the
+    /// function holds, as they do after the instruction before the one to go on with.
+    fn go_on(vm: &mut Vm, rest: Rest) -> R<Activation> {
+        let activation = Activation {
+            unit: vm.own_unit(rest.function)?,
+            function: 0,
+            at: rest.at as usize,
+            base: rest.base,
+            home: rest.base,
+            rest: rest.extra,
+            depth: rest.depth,
+            after: After::Nothing,
+            fresh: false,
+            odd: false,
+            suspends: false,
+            told: (0, NIL),
+        };
+        let first = vm.top - rest.given;
+        match activation.function().ops[activation.at - 1] {
+            Op::Call(_, Want::All) => {}
+            Op::Call(_, Want::Exactly(count)) | Op::Step(_, count) => {
+                vm.adjust(first, count as usize)?;
+            }
+            Op::Store(..) | Op::SetGlobal(_) => vm.top = first,
+            Op::Method(_) => {
+                vm.adjust(first, 1)?;
+                vm.stack.swap(first - 1, first);
+            }
+            Op::Equal | Op::Less { .. } => {
+                vm.adjust(first, 1)?;
+                vm.stack[first] = Value::bool(vm.stack[first].truthy());
+            }
+            _ => vm.adjust(first, 1)?,
+        }
+        Ok(activation)
+    }
+
+    /// Whether it is one of the program's own functions.
+    fn is_own(&self) -> bool {
+        self.unit.source == NIL
     }
 
     fn function(&self) -> &Function {
@@ -200,22 +301,59 @@ impl Activation {
         Value::table(vm.funcs[self.me(vm).at()].env)
     }
 
+    /// What the function captured. One that was loaded has its unit where others have the first of that.
     fn captured(&self, vm: &Vm, i: u32) -> Value {
-        vm.funcs[self.me(vm).at()].more[i as usize]
+        let me = &vm.funcs[self.me(vm).at()];
+        match self.is_own() {
+            true => me.upvalue(i as usize),
+            false => me.more[i as usize],
+        }
+    }
+
+    /// Where one of the program's own functions keeps a variable there is one of, if it is not the one compiled code
+    /// uses: a place on the stack, or a cell.
+    fn other(&self, vm: &Vm, at: Capture) -> Option<Capture> {
+        let is_other = match at {
+            Capture::Local(_) => self.fresh,
+            Capture::Captured(i) => self.is_afresh(vm) && self.captured(vm, i).is_cell(),
+            Capture::Me => false,
+        };
+        is_other.then_some(at)
+    }
+
+    /// Whether the function took all it uses along when it was made.
+    fn is_afresh(&self, vm: &Vm) -> bool {
+        vm.funcs[self.me(vm).at()].fresh
     }
 
     /// Goes on until something is to be called. Everything it holds is on the stack, so each instruction may collect,
-    /// and each costs a unit of fuel.
+    /// and each costs a unit of fuel. The program's own functions cost what their compiled code does, and collect where
+    /// that would, as long as nothing the compiler took for true is known to be false.
     fn run(&mut self, vm: &mut Vm) -> R<Next> {
         loop {
+            // A call that is the last thing a function does puts another in its place.
+            let own = self.is_own();
             let op = self.function().ops[self.at];
             self.at += 1;
-            vm.burn(1)?;
-            vm.poll(&[])?;
+            if !own {
+                vm.burn(1)?;
+            }
+            if !own || vm.x.broken && self.turns(op) {
+                vm.poll(&[])?;
+            }
             if let Some(next) = self.step(vm, op)? {
                 vm.depth = self.depth;
                 return Ok(next);
             }
+        }
+    }
+
+    /// Whether an instruction begins a function or another round of a loop: without those no code runs for long.
+    fn turns(&self, op: Op) -> bool {
+        match op {
+            Op::Jump(to) => (to as usize) < self.at,
+            Op::Again(..) => true,
+            _ => self.at == 1,
         }
     }
 
@@ -237,6 +375,59 @@ impl Activation {
             Op::Captured(i) => {
                 let value = vm.variable(self.captured(vm, i));
                 vm.push(value)?;
+            }
+            Op::Static(..) | Op::Fixed(..) | Op::Me => {
+                let value = self.known(vm, op);
+                vm.push(value)?;
+            }
+            Op::SetStatic(k, at) => {
+                let value = vm.pop();
+                match self.other(vm, at) {
+                    Some(Capture::Local(place)) => {
+                        let place = self.place(place);
+                        match vm.stack[place] {
+                            cell if cell.is_cell() => vm.cells[cell.at()] = value,
+                            _ => vm.stack[place] = value,
+                        }
+                    }
+                    Some(Capture::Captured(i)) => {
+                        let cell = self.captured(vm, i);
+                        vm.cells[cell.at()] = value;
+                    }
+                    _ => {
+                        vm.s[k as usize] = value;
+                        if let Capture::Local(place) = at {
+                            // What it was declared with would live on there.
+                            let place = self.place(place);
+                            vm.stack[place] = NIL;
+                        }
+                    }
+                }
+            }
+            Op::Share(place) => {
+                let place = self.place(place);
+                vm.stack[place] = vm.new_cell(vm.stack[place]);
+            }
+            Op::Check(var, whose) => {
+                // Compiled code does not know the variables of a function that runs again.
+                if !self.fresh || whose == Whose::Captured {
+                    let fits = vm.stray_variable(var as usize, vm.stack[vm.top - 1])?;
+                    self.odd |= whose == Whose::Known && !fits;
+                }
+            }
+            Op::Burn(units) => vm.burn(i64::from(units))?,
+            Op::Poll => vm.poll(&[])?,
+            Op::Function(number) => self.make(vm, number)?,
+            Op::Object(place, number) => self.build(vm, self.place(place), number)?,
+            Op::Tell(number, function) => self.told = (number, Value::func(function)),
+            Op::Key => {
+                let checked = vm.check_key(vm.stack[vm.top - 2]);
+                checked.map_err(|e| vm.at(e, &self.site()))?;
+            }
+            Op::Once(function) => {
+                if !self.fresh && !self.is_afresh(vm) {
+                    vm.x.vouched = function + 1;
+                }
             }
             Op::SetCaptured(i) => {
                 let cell = self.captured(vm, i);
@@ -309,6 +500,25 @@ impl Activation {
                 return self.join(vm, vm.top - count, count);
             }
             Op::Jump(to) => self.at = to as usize,
+            Op::Sound(to) => {
+                let function = vm.funcs[self.me(vm).at()].proto;
+                if !self.fresh && !self.is_afresh(vm) && !vm.is_unsound(function) {
+                    self.at = to as usize;
+                }
+            }
+            Op::Module(name, function) => {
+                let (name, function) = (self.text(name), Value::func(function));
+                let loaded = vm.get(MODULES, name);
+                let module = match loaded.truthy() {
+                    true => loaded,
+                    false => {
+                        vm.depth = self.depth;
+                        let made = vm.load_module(name, function);
+                        made.map_err(|e| vm.at(e, &self.site()))?
+                    }
+                };
+                vm.push(module)?;
+            }
             Op::Unless(to) => {
                 if !vm.pop().truthy() {
                     self.at = to as usize;
@@ -414,6 +624,7 @@ impl Activation {
 
     fn call(&mut self, vm: &mut Vm, at: usize, want: Want) -> Next {
         let f = vm.stack[at];
+        self.tell(vm, f);
         if vm.x.program.traced {
             vm.trace_call(f, &self.site());
         }
@@ -449,26 +660,134 @@ impl Activation {
     /// may follow each other without end.
     fn tail(&mut self, vm: &mut Vm, at: usize) -> R<Option<Next>> {
         let (f, a) = (vm.stack[at], arguments(vm, at));
+        self.tell(vm, f);
         if vm.x.program.traced {
             vm.trace_tail(f);
         }
-        if f.is_func() && super::is_loaded(vm.funcs[f.at()].proto) {
-            vm.stack.copy_within(a.base..a.base + a.n, self.home);
-            let a = Args {
-                base: self.home,
-                n: a.n,
-            };
-            *self = Activation::begin(vm, f, a, self.depth)?;
-            return Ok(None);
-        }
         self.after = After::Return(at);
-        Ok(Some(Next::Call(f, a)))
+        if !f.is_func() {
+            return Ok(Some(Next::Call(f, a)));
+        }
+        let own = vm.funcs[f.at()].proto < LOADED;
+        let way = match own {
+            true => vm.way(f, a, self.suspends)?,
+            false => Way::Evaluated,
+        };
+        if way == Way::Compiled || !own && !super::is_loaded(vm.funcs[f.at()].proto) {
+            vm.x.maker = std::mem::take(&mut vm.x.told);
+            return Ok(Some(Next::Compiled(f, a)));
+        }
+        vm.stack.copy_within(a.base..a.base + a.n, self.home);
+        let a = Args {
+            base: self.home,
+            n: a.n,
+        };
+        let suspends = self.suspends;
+        *self = Activation::begin(vm, f, a, self.depth, way)?;
+        self.suspends = suspends;
+        Ok(None)
     }
 
     /// Ends with all from a place on as results.
     fn leave(&mut self, vm: &mut Vm, at: usize) -> Next {
         vm.stack.copy_within(at..vm.top, self.home);
         Next::Returned(vm.top - at)
+    }
+
+    // --- the program's own functions ------------------------------------------------------------------------
+
+    /// What a variable is that compiled code finds without a look at the function.
+    fn known(&self, vm: &Vm, op: Op) -> Value {
+        match op {
+            Op::Static(k, at) => match self.other(vm, at) {
+                Some(Capture::Local(place)) => vm.variable(vm.stack[self.place(place)]),
+                Some(Capture::Captured(i)) => vm.variable(self.captured(vm, i)),
+                _ => vm.s[k as usize],
+            },
+            Op::Fixed(_, i) if self.is_afresh(vm) => vm.variable(self.captured(vm, i)),
+            Op::Fixed(value, _) => value,
+            _ => self.me(vm),
+        }
+    }
+
+    /// Has the library know what it makes, as compiled code does.
+    fn tell(&mut self, vm: &mut Vm, f: Value) {
+        let (number, function) = std::mem::replace(&mut self.told, (0, NIL));
+        if number != 0 && f == function {
+            vm.x.told = number;
+        }
+    }
+
+    /// The cell of a variable that is shared from here on.
+    fn shared(&self, vm: &mut Vm, place: usize) -> Value {
+        if !vm.stack[place].is_cell() {
+            vm.stack[place] = vm.new_cell(vm.stack[place]);
+        }
+        vm.stack[place]
+    }
+
+    /// Makes one of the program's functions. One made where variables are others than compiled code has takes all it
+    /// uses along.
+    fn make(&self, vm: &mut Vm, number: u32) -> R<()> {
+        let made = &self.unit.made[number as usize];
+        let me = self.me(vm);
+        let env = vm.funcs[me.at()].env;
+        let afresh = self.fresh || self.odd || self.is_afresh(vm);
+        if let (Some(index), false) = (made.index, afresh) {
+            let f = Value::func(index);
+            vm.stray_globals(f, Value::table(env))?;
+            vm.funcs[f.at()].env = env;
+            return vm.push(f);
+        }
+        let mut held = Vec::with_capacity(made.held.len());
+        for capture in &made.held {
+            held.push(match *capture {
+                Capture::Local(place) => vm.stack[self.place(place)],
+                Capture::Captured(i) => self.captured(vm, i),
+                Capture::Me => me,
+            });
+        }
+        if afresh {
+            for (capture, value) in &made.others {
+                held.push(match *capture {
+                    // One there is one of is where compiled code has it.
+                    Capture::Local(_) if *value == TRUE && !self.fresh => NIL,
+                    Capture::Local(place) => self.shared(vm, self.place(place)),
+                    Capture::Captured(i) if self.is_afresh(vm) => self.captured(vm, i),
+                    Capture::Captured(_) => *value,
+                    Capture::Me => me,
+                });
+            }
+        }
+        let watched = vm.x.program.loading.and_then(|loading| loading.watched);
+        let entries = watched.map(|watched| watched.entries[made.function as usize]);
+        let Some((entry, quick)) = entries else {
+            unreachable!("only what is watched is evaluated");
+        };
+        let first = std::array::from_fn(|i| held.get(i).copied().unwrap_or(NIL));
+        let more = held.get(3..).unwrap_or_default().into();
+        let f = Func {
+            env,
+            fresh: afresh,
+            ..Func::closure(entry, quick, made.function, first, more)
+        };
+        let f = vm.new_func(f);
+        vm.push(f)
+    }
+
+    /// Makes one of the program's tables of the values from a place on.
+    fn build(&self, vm: &mut Vm, first: usize, number: u32) -> R<()> {
+        let form = &self.unit.forms[number as usize];
+        let once = form.index.is_some();
+        let index = form.index.filter(|_| !self.fresh && !self.is_afresh(vm));
+        let class = if once && index.is_none() {
+            0
+        } else {
+            form.number
+        };
+        let table = vm.make_form(form, (class, index), first)?;
+        vm.top = first;
+        vm.push(table)
     }
 
     // --- the rest -------------------------------------------------------------------------------------------
@@ -498,12 +817,9 @@ impl Activation {
                 Capture::Captured(i) => self.captured(vm, i),
                 Capture::Local(place) => {
                     // From here on the variable is shared: it moves to a cell.
-                    let place = self.place(place);
-                    if !vm.stack[place].is_cell() {
-                        vm.stack[place] = vm.new_cell(vm.stack[place]);
-                    }
-                    vm.stack[place]
+                    self.shared(vm, self.place(place))
                 }
+                Capture::Me => self.me(vm),
             });
         }
         let me = &vm.funcs[self.me(vm).at()];

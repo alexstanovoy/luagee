@@ -29,7 +29,7 @@ pub const HEAP: u16 = STR | TABLE | FUNC | USER | THREAD;
 /// constant.
 ///
 /// [`num::int`]: crate::rt::num::int
-pub const EXACT: f64 = 2_251_799_813_685_248.0;
+pub use crate::rt::facts::EXACT;
 /// 2^53: where a double that counts by ones stands still, as it is the closest one to every sum. One that counts by at
 /// most 2^n does 2^n times as far. A counter that starts below never gets past that, and is an `i64`, too: one that
 /// [`num::count`] rounds as a double is.

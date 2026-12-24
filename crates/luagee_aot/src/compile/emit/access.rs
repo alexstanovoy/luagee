@@ -93,6 +93,10 @@ impl Emit<'_, '_> {
     /// Reads a table's own value under a key: the code of a [`Value`].
     pub(super) fn get_own(&mut self, o: &Val, key: &Val) -> String {
         let t = &o.code;
+        if self.flow.may_be_strange(&o.ty) {
+            // It may be one of the program's own, with its fields wherever they are.
+            return format!("vm.get({t}, {})", self.value(key));
+        }
         if let Some(name) = key.ty.one_string() {
             match self.static_field(&o.ty, name) {
                 Ok(Some(slot)) => return format!("vm.s[{slot}]"),
@@ -619,7 +623,7 @@ impl Emit<'_, '_> {
 
     pub(super) fn table(&mut self, e: &Expr, fields: &[Field]) -> Val {
         self.text.vm = true;
-        if data_size(fields) >= DATA && self.plan.layouts.len() < build::LAYOUTS {
+        if self.is_built(e, fields) {
             return self.build(e);
         }
         let ty = self.ty(e).clone();
@@ -720,6 +724,14 @@ impl Emit<'_, '_> {
             ));
         }
         made
+    }
+
+    /// Whether a constructor is large enough for that. One in which the function may be left is made step by step, as the
+    /// evaluator does it.
+    pub(super) fn is_built(&self, e: &Expr, fields: &[Field]) -> bool {
+        data_size(fields) >= DATA
+            && self.plan.layouts.len() < build::LAYOUTS
+            && !self.plan.leaves_in(self.flow, e)
     }
 
     /// A large constructor as data the runtime reads once: less code than a store for every field, and quicker.
@@ -823,7 +835,7 @@ impl Emit<'_, '_> {
     }
 
     /// Whether tables that a constructor makes hold items, and may do so in any way that is quick.
-    fn is_loose(&self, ty: &Ty) -> bool {
+    pub(super) fn is_loose(&self, ty: &Ty) -> bool {
         let holds = |c: ClassId| !self.place(self.flow.classes[c].elem).is_bottom();
         let classes = self.flow.classes_of(ty);
         classes.iter().all(|&c| holds(c) && self.flow.is_loose(c))

@@ -201,7 +201,7 @@ impl Vm {
                 let mut next = self.get(t, key);
                 if next == NIL {
                     next = self.table_with(0, 1)?;
-                    self.put(t, key, next)?;
+                    self.put_any(t, key, next)?;
                 }
                 if !next.is_table() {
                     let shown = shown(self.bytes(name, &mut [0; 8]));
@@ -209,16 +209,17 @@ impl Vm {
                 }
                 t = next;
             }
-            self.put(lib::LOADED, name, t)?;
+            self.put_any(lib::LOADED, name, t)?;
         }
         let key = self.str(b"_NAME");
         if self.index(t, key, site)? == NIL {
             let text = self.text(name)?;
             let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
             let package = self.str(&text[..package]);
-            self.set_field(t, "_M", t)?;
-            self.set_field(t, "_NAME", name)?;
-            self.set_field(t, "_PACKAGE", package)?;
+            for (field, value) in [("_M", t), ("_NAME", name), ("_PACKAGE", package)] {
+                let field = self.str(field.as_bytes());
+                self.put_any(t, field, value)?;
+            }
         }
         Ok(t)
     }
@@ -290,6 +291,8 @@ struct Settings {
     seed: u64,
     /// Everything dead is collected at every chance.
     stress: bool,
+    /// Compiled code that can be left is at every so many places; 0: only where it must be.
+    leaves: u32,
     /// How much fuel there is, for a program that counts it, and whether to tell what it spent.
     fuel: i64,
     tells: bool,
@@ -311,6 +314,9 @@ impl Settings {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0x5bd1_e995_9d1b_5fc7),
             stress: std::env::var_os("LUAGEE_AOT_STRESS").is_some(),
+            leaves: number("LUAGEE_AOT_LEAVE")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
             fuel: number("LUAGEE_AOT_FUEL")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(fuel::ENDLESS),
@@ -350,6 +356,7 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     vm.x.is_process = true;
     vm.set_limits(&settings.limits);
     vm.set_stress(settings.stress);
+    vm.leave_every(settings.leaves);
     vm.fuel.fill(settings.fuel);
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
     let main = Value::func(program.main_index);

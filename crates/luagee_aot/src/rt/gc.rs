@@ -8,7 +8,7 @@ use super::error::R;
 use super::memory::{bytes_of, vacant};
 use super::table::{Spare, Table};
 use super::value::{NIL, Value};
-use super::{Cold, Func, Tm, User, UserData, Vm};
+use super::{Cold, Func, GLOBALS, Tm, User, UserData, Vm};
 
 /// The least allocation between two collections, in bytes.
 pub(super) const FLOOR: isize = 1 << 20;
@@ -260,7 +260,7 @@ impl Vm {
 
     fn mark_roots(&mut self, m: &mut Marker) {
         m.gray.extend_from_slice(&self.stack[..self.top]);
-        m.gray.extend_from_slice(&self.s);
+        self.mark_statics(m);
         let x = &self.x;
         m.gray.extend_from_slice(&x.roots);
         m.gray.extend_from_slice(&x.pins);
@@ -280,6 +280,19 @@ impl Vm {
         );
         m.gray.extend((0..tables as u32).map(Value::table));
         m.gray.extend((0..funcs as u32).map(Value::func));
+    }
+
+    /// The program's variables. Its globals are among them, and may be weak as any table's fields.
+    fn mark_statics(&self, m: &mut Marker) {
+        let (globals, first) = (&self.tables[GLOBALS.at()], self.x.program.first_global);
+        if globals.meta == 0 || !globals.has_slots() || !self.weakness(globals).values {
+            m.gray.extend_from_slice(&self.s);
+            return;
+        }
+        let end = first + self.x.program.layouts[globals.layout as usize].len();
+        let strings = self.s[first..end].iter().filter(|v| v.is_heap_str());
+        m.gray.extend(strings);
+        m.gray.extend(self.s[..first].iter().chain(&self.s[end..]));
     }
 
     fn trace(&mut self, m: &mut Marker) {
@@ -331,8 +344,10 @@ impl Vm {
             if t.meta != 0 {
                 m.gray.push(Value::table(t.meta));
             }
-            m.gray.extend(t.slots.iter().filter(|v| v.is_object()));
-            m.gray.extend(t.more.iter().filter(|v| v.is_object()));
+            // The names of fields in slots are strings, which no table lets go of.
+            let fields = t.slots.iter().chain(&t.more);
+            m.gray
+                .extend(fields.filter(|v| v.is_object() && (!weak.values || v.is_heap_str())));
             if weak.keys || weak.values {
                 m.weak.push((i, weak));
             }
@@ -416,11 +431,19 @@ impl Vm {
             let dead = |v: Value| !self.is_marked(v, m.epoch) && v != Value::table(table as u32);
             // As a weak value, a userdata is gone once its finalizer ran, even if that kept it alive.
             let gone = |v: Value| dead(v) || (v.is_user() && !self.x.users[v.at()].finalize);
+            let mut globals = Vec::new();
             if weak.values {
                 t.arr
                     .iter_mut()
                     .filter(|v| gone(**v))
                     .for_each(|v| *v = NIL);
+                let fields = t.slots.iter_mut().chain(&mut t.more);
+                fields.filter(|v| gone(**v)).for_each(|v| *v = NIL);
+                if table == GLOBALS.at() && t.has_slots() {
+                    let first = self.x.program.first_global;
+                    let end = first + self.x.program.layouts[t.layout as usize].len();
+                    globals.extend((first..end).filter(|i| gone(self.s[*i])));
+                }
             }
             let len = t.hash_len as usize;
             for entry in &mut t.hash[..len] {
@@ -433,6 +456,7 @@ impl Vm {
                     t.absent.set(0);
                 }
             }
+            globals.into_iter().for_each(|i| self.s[i] = NIL);
             self.tables[table] = t;
         }
     }
@@ -467,6 +491,7 @@ impl Vm {
         self.stack[base..base + live.len()].copy_from_slice(live);
         self.top += live.len();
         self.x.finalizing += 1;
+        let trust = std::mem::take(&mut self.x.trust);
         let mut outcome = Ok(());
         while outcome.is_ok() {
             let Some(user) = self.x.condemned.pop_front() else {
@@ -479,6 +504,7 @@ impl Vm {
             }
         }
         self.x.finalizing -= 1;
+        self.x.trust = trust;
         self.top = base;
         outcome
     }
@@ -486,6 +512,7 @@ impl Vm {
     /// Frees what is dead. The bytes of the objects that live are returned; what else is held is counted aside.
     fn sweep(&mut self, epoch: u8) -> isize {
         let (strings, lasting) = self.sweep_strings(epoch);
+        let compared = self.is_compared();
         let Cold {
             free,
             spare,
@@ -515,12 +542,13 @@ impl Vm {
             .sum::<isize>();
         *spare = Spare::default();
         let link = |t: &mut Table, next| t.meta = next;
+        let kept = if compared { 0 } else { 8 };
         let tables = free.tables.sweep(&mut self.tables, *tables, link, |_, t| {
             if t.mark == epoch {
                 return Found::Alive(super::TABLE_SIZE + t.storage());
             }
-            // A small array's storage serves the next table made here.
-            if t.arr.capacity() > 8 {
+            // A small array's storage serves the next table made here, for nothing.
+            if t.arr.capacity() > kept {
                 spare.keep_array(take(&mut t.arr));
             }
             t.arr.clear();

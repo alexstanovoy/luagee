@@ -234,6 +234,15 @@ impl Emit<'_, '_> {
         site: &str,
         results: &Many,
     ) -> Option<Values> {
+        let stores = matches!(name, "insert" | "rawset" | "setmetatable");
+        if stores
+            && args
+                .first()
+                .is_some_and(|t| self.flow.may_be_strange(&t.ty))
+        {
+            // It may be one of the program's own, where the value may not belong.
+            return None;
+        }
         let special = match library {
             "math" => self.math_call(name, args, results),
             "bit" => self.bit_call(name, args, site),
@@ -431,6 +440,9 @@ impl Emit<'_, '_> {
     /// `string.format` with a constant template that only asks for strings and integers as they are: a concatenation.
     fn format_call(&mut self, args: &[Val], site: &str, results: &Many) -> Option<Values> {
         let template = args.first()?.ty.one_string()?.clone();
+        if self.is_tested() {
+            return None;
+        }
         let (mut parts, mut given) = (Vec::new(), args[1..].iter());
         let mut rest = &template[..];
         while let Some(at) = rest.iter().position(|&c| c == b'%') {
@@ -466,6 +478,9 @@ impl Emit<'_, '_> {
             .single()
             .filter(|f| less.ty.only(FUNC) && (FUNCTION..ty::BUILTIN).contains(f))?;
         let f = (f - FUNCTION) as usize;
+        if self.plan.funcs[f].exits || self.flow.may_be_strange(&t.ty) {
+            return None;
+        }
         if !t.ty.only(TABLE) || self.traced() || self.flow.hir.funcs[f].vararg {
             return None;
         }
@@ -684,6 +699,9 @@ impl Emit<'_, '_> {
         site: &str,
         results: &Many,
     ) -> Option<Values> {
+        if self.is_tested() {
+            return None;
+        }
         let [
             which,
             Expr {

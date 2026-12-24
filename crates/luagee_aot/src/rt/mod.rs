@@ -13,6 +13,7 @@ mod fuel;
 mod gc;
 mod r#gen;
 mod held;
+mod leave;
 pub mod lib;
 mod memory;
 pub mod num;
@@ -145,7 +146,7 @@ pub struct Func {
     pub env: u32,
     mark: u8,
     /// It was made by code of the program that is to run once and ran again: it captured other variables than the ones
-    /// compiled code uses, and never runs as compiled.
+    /// compiled code uses, and never runs as compiled. Or it is one of the library's, and not the program made it.
     pub fresh: bool,
 }
 
@@ -423,9 +424,23 @@ pub struct Cold {
     account: memory::Account,
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
-    pub broken: bool,
-    /// The class of the tables that the library makes in the call under way, when its caller knows one.
+    broken: bool,
+    /// Whether a compiled function may have to be left at all; and for tests, that one is at every so many places.
+    wary: bool,
+    leave_every: u32,
+    until_left: u32,
+    /// The class of the tables that the library makes in the call under way, when its caller knows one; or that the
+    /// function it makes is the program's own.
     pub maker: u32,
+    /// Whether compiled code that asked for what the runtime does right now knows what that stores and whom it calls:
+    /// then nobody has to look.
+    trust: call::Trust,
+    /// The class the evaluator says the next call of the library makes a table of.
+    told: u32,
+    /// The number, plus one, of a function that runs once, if the call about to be made is the one there is of it.
+    vouched: u32,
+    /// Where the results are of a function the evaluator ran to its end.
+    given: Args,
 }
 
 /// What the cell of a coroutine that is not running holds.
@@ -574,7 +589,14 @@ impl Vm {
             account: memory::Account::default(),
             watch: None,
             broken: false,
+            wary: false,
+            leave_every: 0,
+            until_left: 0,
             maker: 0,
+            trust: call::Trust::None,
+            told: 0,
+            vouched: 0,
+            given: Args { base: 0, n: 0 },
         };
         Vm {
             tables: Vec::new(),

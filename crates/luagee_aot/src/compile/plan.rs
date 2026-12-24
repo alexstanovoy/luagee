@@ -48,8 +48,10 @@ pub struct VarPlan {
     pub repr: Repr,
     /// What it can hold where it is read.
     pub ty: Ty,
-    /// Strangers may set it: it is where they find it, as a [`Value`], whatever is known of it.
-    pub watched: bool,
+    /// All code knows what it holds: it has no place.
+    pub known: bool,
+    /// Its static place is for a [`Value`], whatever form code has it in: the evaluator may put any there.
+    pub open: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -128,6 +130,11 @@ pub struct Plan {
     pub calls: HashMap<usize, Vec<FuncId>>,
     /// Loops and calls where a collection may happen.
     pub polls: HashSet<usize>,
+    /// The operations and calls after which a function may have to be left: strangers may run in them, or functions that
+    /// let them.
+    left_at: HashSet<usize>,
+    /// The operations that may run what this compiler does not know, or a module's code once more.
+    unsure: HashSet<usize>,
     /// The program can see what the collector took (weak tables, finalizers): a variable holds its value until its
     /// block ends, read again or not.
     pub lexical: bool,
@@ -156,6 +163,8 @@ impl Plan {
             objects: Fixed::default(),
             calls,
             polls: HashSet::default(),
+            left_at: HashSet::default(),
+            unsure: HashSet::default(),
             lexical: flow.open || watches_collection(flow),
         };
         plan.place_objects(flow);
@@ -408,19 +417,24 @@ impl Plan {
     fn place_vars(&mut self, flow: &Flow<'_>) {
         for (v, var) in flow.hir.vars.iter().enumerate() {
             let mut ty = flow.locs[flow.vars[v]].ty.clone();
-            // Code that strangers run reads and writes the variable's place, too: the truth is there.
-            let watched = flow.strangers.is_some() && var.captured && var.writes > 0;
+            // The evaluator reads and writes the variable's place, too, and takes over what a function holds: the truth
+            // is there.
+            let open = flow.strangers.is_some();
+            let shared = open && var.captured && var.writes > 0;
+            let whole = shared || open && self.funcs[var.func].exits;
             // A nil no read can see needs no room, unless others look.
             if var.starts_nil && flow.seen[v].has(NIL) {
                 ty.join(&Ty::NIL);
-            } else if !flow.seen[v].has(NIL) && !ty.only(NIL) && !watched {
+            } else if !flow.seen[v].has(NIL) && !ty.only(NIL) && !whole {
                 ty = ty.without(NIL);
             }
             let repr = Repr::of(&ty);
-            let store = if !var.captured || self.is_pinned(&ty) && !watched {
+            // Of what the analysis never got to nothing is known.
+            let known = self.is_pinned(&ty) && !shared && !(open && ty.is_bottom());
+            let store = if !var.captured || known {
                 Store::Local
             } else if is_static(flow, v, self.lexical) {
-                let count = if repr == Repr::Int && !watched {
+                let count = if repr == Repr::Int && !open {
                     &mut self.ints
                 } else {
                     &mut self.statics
@@ -436,14 +450,15 @@ impl Plan {
                 store,
                 repr,
                 ty,
-                watched,
+                known,
+                open,
             });
         }
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             let held = |v: &VarId| {
                 let plan = &self.vars[*v];
                 let placed = !matches!(plan.store, Store::Static(_))
-                    && (!self.is_pinned(&plan.ty) || plan.watched)
+                    && !plan.known
                     && !self.is_unread(flow, *v);
                 Some(*v) != func.own_name && placed
             };
@@ -477,9 +492,14 @@ impl Plan {
         let Some(strangers) = &flow.strangers else {
             return;
         };
+        // Whether a module's code ran already, only the runtime knows.
+        let modules = flow.modules.values().flat_map(|f| &flow.infos[*f].callers);
+        self.unsure = modules.map(|caller| caller.site).collect();
+        self.unsure.extend(&strangers.sites);
         let mut next: Vec<FuncId> = Vec::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
-            if flow.infos[f].reached && func.body.has_any(&strangers.sites) {
+            let meets = strangers.everywhere || func.body.has_any(&self.unsure);
+            if flow.infos[f].reached && meets {
                 self.funcs[f].exits = true;
                 next.push(f);
             }
@@ -491,6 +511,36 @@ impl Plan {
                 }
             }
         }
+        let lets_them = |fs: &Vec<FuncId>| fs.iter().any(|f| self.funcs[*f].exits);
+        let calls = self.calls.iter().filter(|(_, fs)| lets_them(fs));
+        self.left_at = calls.map(|(site, _)| *site).collect();
+        self.left_at.extend(&self.unsure);
+    }
+
+    /// Whether a function may have to be left after an operation: strangers may run in it, or a function that lets them.
+    pub fn leaves(&self, flow: &Flow<'_>, site: usize) -> bool {
+        // What has no number of its own, as a store to a table under construction, calls nobody.
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        site != usize::MAX && (everywhere || self.left_at.contains(&site))
+    }
+
+    /// Whether it may after some operation of a block.
+    pub fn may_leave(&self, flow: &Flow<'_>, block: &Block) -> bool {
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        everywhere || block.has_any(&self.left_at)
+    }
+
+    /// Whether it may within an expression.
+    pub fn leaves_in(&self, flow: &Flow<'_>, e: &Expr) -> bool {
+        let mut found = self.leaves(flow, e.id);
+        e.children(&mut |child| found = found || self.leaves_in(flow, child));
+        found
+    }
+
+    /// Whether compiled code knows all that an operation may call, and says so to the runtime, which would look at
+    /// everything itself.
+    pub fn vouches(&self, flow: &Flow<'_>, site: usize) -> bool {
+        flow.strangers.is_some() && self.calls.contains_key(&site) && !self.unsure.contains(&site)
     }
 
     /// Whether a function reaches its own object through its name.

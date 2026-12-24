@@ -568,24 +568,37 @@ impl Codec {
         for i in 0..end {
             self.write(vm, out, vm.t(t).arr[i], depth - 1)?;
         }
+        for (key, value) in vm.slotted(t)? {
+            self.write_entry(vm, out, (key, value), depth)?;
+        }
         for i in 0..vm.t(t).entries().len() {
             let entry = vm.t(t).entries()[i];
-            if entry.value == NIL {
-                continue;
-            }
-            let known = match self.strings != NIL && entry.key.is_str() {
-                true => vm.get(self.strings, entry.key),
-                false => NIL,
-            };
-            if known == NIL {
-                self.write(vm, out, entry.key, depth - 1)?;
-            } else {
-                vm.add(out, &[TAG_DICT_STR as u8])?;
-                write_size(vm, out, known.i() as u32)?;
-            }
-            self.write(vm, out, entry.value, depth - 1)?;
+            self.write_entry(vm, out, (entry.key, entry.value), depth)?;
         }
         Ok(())
+    }
+
+    fn write_entry(
+        &self,
+        vm: &mut Vm,
+        out: &mut Text,
+        (key, value): (Value, Value),
+        depth: u32,
+    ) -> R<()> {
+        if value == NIL {
+            return Ok(());
+        }
+        let known = match self.strings != NIL && key.is_str() {
+            true => vm.get(self.strings, key),
+            false => NIL,
+        };
+        if known == NIL {
+            self.write(vm, out, key, depth - 1)?;
+        } else {
+            vm.add(out, &[TAG_DICT_STR as u8])?;
+            write_size(vm, out, known.i() as u32)?;
+        }
+        self.write(vm, out, value, depth - 1)
     }
 
     fn known(&self, vm: &mut Vm, dict: Value, input: &mut &[u8]) -> R<Value> {

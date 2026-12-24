@@ -4,7 +4,8 @@ use super::super::flow::{Many, source_texts};
 use super::super::hir::{Expr, FuncId, Kind, Name};
 use super::super::plan::{Repr, Ret};
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, STR, TABLE, Ty};
-use super::{END, Emit, MARK, Val, Values, Wanted};
+use super::unit::{Chunk, Known};
+use super::{END, Emit, MARK, Step, Val, Values, Wanted};
 use crate::rt::{Value, lib};
 
 /// The most functions a call chooses from by itself.
@@ -28,6 +29,7 @@ impl Emit<'_, '_> {
             self.line(&format!("Err::<(), _>(vm.reached()){fails};"));
             return Values::List(vec![self.nil()]);
         }
+        self.asked = None;
         match &e.kind {
             Kind::Call(callee, args) => {
                 let f_ty = self.ty(callee).clone();
@@ -42,6 +44,9 @@ impl Emit<'_, '_> {
                 if let Some(done) =
                     named.and_then(|named| self.loader(named, e, callee, args, &site, wanted))
                 {
+                    if !wanted.tail {
+                        self.ask(e.id, &done);
+                    }
                     return done;
                 }
                 if named == Some(("_G", "select")) && f_ty.only(FUNC) && !wanted.tail {
@@ -64,6 +69,7 @@ impl Emit<'_, '_> {
                     self.protect(&o);
                 }
                 let f = self.method(&o, name, e, object);
+                self.note_method(e.id, &f);
                 if args.iter().any(|a| self.collects(a)) {
                     self.protect(&o);
                     self.protect(&f);
@@ -130,7 +136,10 @@ impl Emit<'_, '_> {
         }
         let key = self.string(name);
         let site = self.site_of(e.line, &[object]);
-        self.index(o, &key, &site, ty, e.id)
+        self.step = Some(Step::Lookup(e.id));
+        let method = self.index(o, &key, &site, ty, e.id);
+        self.step = None;
+        method
     }
 
     /// Calls a value with arguments already evaluated.
@@ -139,6 +148,8 @@ impl Emit<'_, '_> {
     }
 
     fn dispatch(&mut self, f: &Val, args: Values, id: usize, site: &str, wanted: Wanted) -> Values {
+        // It may have been printed before: a coroutine's body is there twice.
+        self.asked = None;
         // Nothing of this function is left when a call in tail position fails.
         self.in_tail = wanted.tail;
         let asks = |f: &u32| {
@@ -148,17 +159,19 @@ impl Emit<'_, '_> {
             self.text.vm = true;
             self.line("vm.x.caller = me;");
         }
-        self.tell_class(id);
+        self.tell_class(id, &f.ty);
         let given = self.dispatch_in_place(f, args, id, site, wanted);
         self.in_tail = false;
+        if !wanted.tail {
+            self.ask(id, &given);
+        }
         given
     }
 
     /// Before a call of the library that makes a table: strangers may get it, so it must be known by its class.
-    fn tell_class(&mut self, id: usize) {
-        if let Some(c) = self.flow.made_by_library(id) {
+    fn tell_class(&mut self, id: usize, callee: &Ty) {
+        if let Some(number) = self.told_class(id, callee) {
             self.text.vm = true;
-            let number = self.plan.classes[c].number();
             self.line(&format!("vm.x.maker = {number};"));
         }
     }
@@ -191,10 +204,10 @@ impl Emit<'_, '_> {
                     && !self.flow.hir.funcs[g].vararg
                     && (!self.needs_self(g) || f.code == "me");
                 if let (true, true, Values::List(vals)) = (wanted.tail, itself, &args) {
-                    self.enter(f, site);
+                    self.enter(f, site, self.records());
                     return self.repeat(vals);
                 }
-                return self.call_function(g, f, args, site, &results);
+                return self.call_function(g, f, args, site, &results, Some(Step::Value(id)));
             }
             let named = function
                 .checked_sub(BUILTIN)
@@ -214,13 +227,13 @@ impl Emit<'_, '_> {
                 return self.dispatch_in_place(&sure, args, id, site, wanted);
             }
             if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
-                self.stop_at(f, site);
+                self.stop_at(f, site, self.records());
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
                     let done = match name {
                         "pcall" | "xpcall" => {
                             self.protected_call(name, vals, id, site, wanted, &results)
                         }
-                        "resume" => self.resume(vals, wanted, site, &results),
+                        "resume" => self.resume(vals, id, wanted, site, &results),
                         "sort" if !wanted.open => self.sort_call(vals, site),
                         "unpack" if !wanted.open => {
                             self.unpack_call(vals, wanted.most, site, &results)
@@ -267,6 +280,7 @@ impl Emit<'_, '_> {
     fn resume(
         &mut self,
         args: &[Val],
+        id: usize,
         wanted: Wanted,
         site: &str,
         results: &Many,
@@ -306,14 +320,12 @@ impl Emit<'_, '_> {
             repr: Repr::Bool,
             ty: Ty::BOOL,
         }];
-        for i in 1..kept {
-            vals.push(self.refine(Val {
-                code: format!("{ran}.1[{}]", i - 1),
-                repr: Repr::Value,
-                ty: results.get(i),
-            }));
-        }
-        Some(Values::List(vals))
+        vals.extend((1..kept).map(|i| Val {
+            code: format!("{ran}.1[{}]", i - 1),
+            repr: Repr::Value,
+            ty: results.get(i),
+        }));
+        Some(Values::List(self.ask_first(id, vals)))
     }
 
     /// `pcall` or `xpcall` of a function the types name: a call whose error stays here.
@@ -342,7 +354,9 @@ impl Emit<'_, '_> {
         let handled = handler.is_none_or(|h| h.ty.only(FUNC));
         let suspends = self.twin && self.plan.suspends(self.flow, id);
         let count = results.exact().map_or(wanted.most, |k| k.min(wanted.most));
+        // Where the function may be left, the results must be there whatever became of the call.
         if !handled
+            || self.plan.leaves(self.flow, id)
             || wanted.tail
             || wanted.open
             || count > 5
@@ -367,7 +381,7 @@ impl Emit<'_, '_> {
             let args = Values::List(given.to_vec());
             p.protecting = Some(site.to_owned());
             let given = match known {
-                Some(g) => p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM)),
+                Some(g) => p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM), None),
                 None => p.call_protected(f, args, suspends, count <= 2),
             };
             p.protecting = None;
@@ -531,7 +545,8 @@ impl Emit<'_, '_> {
         ));
         for g in functions {
             self.line(&format!("{g} => {{"));
-            let given = self.call_function(g, f, Values::List(vals.clone()), site, results);
+            let args = Values::List(vals.clone());
+            let given = self.call_function(g, f, args, site, results, Some(Step::Value(id)));
             let vals = self.first_of(given, count);
             let codes: Vec<String> = vals
                 .iter()
@@ -616,14 +631,23 @@ impl Emit<'_, '_> {
             let mut codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
             codes.resize(3, "NIL".to_owned());
             let code = self.value(f);
-            self.enter(f, site);
+            let recorded = self.records();
+            self.enter(f, site, recorded);
             self.pass_depth();
             let fails = self.fails_at(site);
             let ty = results.get(0);
-            let call = format!("vm.quick({code}, {}, {n}){fails}", codes.join(", "));
-            let given = self.bind_value(&call, ty);
-            self.leave();
-            return Values::List(vec![given]);
+            let quick = match self.is_strange(id) {
+                true => "quick_any",
+                false => "quick",
+            };
+            let call = format!("vm.{quick}({code}, {}, {n}){fails}", codes.join(", "));
+            let given = match self.plan.leaves(self.flow, id) && !self.in_tail {
+                false => self.bind_value(&call, ty),
+                true => self.bind(&call, Repr::Value, ty),
+            };
+            self.leave(recorded);
+            let given = self.ask_first(id, vec![given]);
+            return Values::List(given);
         }
         let library =
             f.ty.single()
@@ -637,39 +661,53 @@ impl Emit<'_, '_> {
         self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
         // What asks for a level of the calls under way counts from its own.
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
-        let recorded = named.is_none() || self.flow.is_untold(id);
-        if recorded {
-            self.enter(f, site);
-        }
+        let recorded = self.records() && (named.is_none() || self.flow.is_untold(id));
+        self.enter(f, site, recorded);
         self.pass_depth();
         let code = self.value(f);
         let count = self.temp();
         let fails = self.fails_at(site);
+        let any = if self.is_strange(id) { "_any" } else { "" };
+        // The library calls what it is given, which compiled code knows as well as whom it calls itself.
+        let vouches = named.is_some() && self.plan.vouches(self.flow, id);
+        let (trust, end) = match vouches {
+            true => ("vm.vouch();\n", "vm.doubt();\n"),
+            false => ("", ""),
+        };
         if suspends {
             let call = match library {
                 Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
-                _ => format!("call(&cx, {code}, {a})"),
+                _ => format!("call{any}(&cx, {code}, {a})"),
             };
-            self.line(&format!("drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = r{fails};"));
+            self.line(&format!("{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};"));
         } else if self.twin && library == Some(("", "wrap")) {
             self.line(&format!("drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = r{fails};\nvm.top = {a}.base;"));
         } else if let (Some(function), true) = (
             f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
             f.ty.only(FUNC),
         ) {
-            self.line(&format!("vm.top = {a}.base + {a}.n;\nlet {count} = (const {{ lib::entry({function}) }})(&mut *vm, {code}, {a}){fails};\nvm.top = {a}.base;"));
+            let call = format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})");
+            let call = match vouches {
+                true => format!("{trust}let r = {call};\n{end}let {count} = r{fails};"),
+                false => format!("let {count} = {call}{fails};"),
+            };
+            self.line(&format!(
+                "vm.top = {a}.base + {a}.n;\n{call}\nvm.top = {a}.base;"
+            ));
         } else {
-            self.line(&format!("let {count} = vm.call({code}, {a}){fails};"));
+            self.line(&format!("let {count} = vm.call{any}({code}, {a}){fails};"));
         }
-        if recorded {
-            self.leave();
-        }
+        self.leave(recorded);
         if catches(&f.ty) && self.is_collecting(id) {
             // As after a protected call in sight.
             let poll = self.polling("");
             self.line(&format!(
                 "vm.top = {a}.base + {count};\n{poll}\nvm.top = {a}.base;"
             ));
+        }
+        if !self.in_tail {
+            let (base, n) = (format!("{a}.base"), count.clone());
+            self.ask(id, &Values::Stack { base, n });
         }
         self.given(&format!("{a}.base"), &count, results)
     }
@@ -681,8 +719,13 @@ impl Emit<'_, '_> {
         self.flow.traced || self.options.trace
     }
 
-    fn enter(&mut self, f: &Val, site: &str) {
-        if !self.traced() {
+    /// Whether it keeps a call: strangers may ask for all that are under way.
+    fn records(&self) -> bool {
+        self.traced() || self.flow.strangers.is_some()
+    }
+
+    fn enter(&mut self, f: &Val, site: &str, recorded: bool) {
+        if !recorded {
             return;
         }
         self.text.vm = true;
@@ -694,17 +737,17 @@ impl Emit<'_, '_> {
         });
     }
 
-    fn leave(&mut self) {
-        if self.traced() && !self.in_tail {
+    fn leave(&mut self, recorded: bool) {
+        if recorded && !self.in_tail {
             self.line("vm.trace_return();");
         }
     }
 
     /// Before a call of the library, which may call back or ask where it was called.
-    fn stop_at(&mut self, f: &Val, site: &str) {
-        if self.traced() && self.in_tail {
-            self.enter(f, site);
-        } else if self.traced() {
+    fn stop_at(&mut self, f: &Val, site: &str, recorded: bool) {
+        if recorded && self.in_tail {
+            self.enter(f, site, recorded);
+        } else if recorded {
             self.text.vm = true;
             self.line(&format!("vm.trace_here({site});"));
         }
@@ -750,8 +793,14 @@ impl Emit<'_, '_> {
         Values::List(typed.collect())
     }
 
+    /// Whether a call may be of anybody: the runtime must look whom it calls with what.
+    fn is_strange(&self, id: usize) -> bool {
+        let strangers = self.flow.strangers.as_ref();
+        strangers.is_some_and(|s| s.sites.contains(&id))
+    }
+
     /// Calls a function value that is always the same compiled function.
-    pub(super) fn call_known(&mut self, f: &Val, args: Vec<Val>, site: &str) -> Values {
+    pub(super) fn call_known(&mut self, f: &Val, args: Vec<Val>, site: &str, step: Step) -> Values {
         let Some(function) =
             f.ty.functions()
                 .first()
@@ -765,10 +814,12 @@ impl Emit<'_, '_> {
             Values::List(args),
             site,
             &Many::any(Ty::BOTTOM),
+            Some(step),
         )
     }
 
-    /// Calls a known function with typed arguments.
+    /// Calls a known function with typed arguments. `step`: what the call is of the function being printed, which must be
+    /// left if the other one was.
     fn call_function(
         &mut self,
         f: FuncId,
@@ -776,6 +827,7 @@ impl Emit<'_, '_> {
         args: Values,
         site: &str,
         results: &Many,
+        step: Option<Step>,
     ) -> Values {
         let func = &self.flow.hir.funcs[f];
         let count = func.params.len();
@@ -840,23 +892,29 @@ impl Emit<'_, '_> {
                 .body
                 .replace_range(at..at + wrong.len(), &format!("let {base} = vm.top;"));
         }
+        let recorded = self.records();
+        let step = step.filter(|_| self.plan.funcs[f].exits && !self.in_tail);
         let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
         let name = self.temp();
-        self.enter(callee, site);
+        self.enter(callee, site, recorded);
         if self.plan.funcs[f].recursive && self.text.recursion.is_none() && !site.is_empty() {
             self.text.recursion = Some(site.to_owned());
         }
         if self.twin && self.plan.funcs[f].twin {
-            self.await_function(f, &codes, site, &name);
+            self.await_function(f, &codes, site, &name, step, base.as_deref());
         } else {
             self.text.calls.push(f);
             let (kind, site) = if self.in_tail { ('t', "") } else { ('c', site) };
             match self.protecting.is_some() {
                 true => self.line(&format!("let {name} = match {MARK}r{f}{END}{MARK}{kind}{f}{END}{args}){MARK}e{f}{END} {{ Ok(r) => r, {PROTECTED} }};")),
+                false if step.is_some() => {
+                    self.line(&format!("let r = {MARK}{kind}{f}{END}{args});"));
+                    self.take_or_leave(f, &name, site, step, base.as_deref());
+                }
                 false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}q{f},{site}{END};")),
             }
         }
-        self.leave();
+        self.leave(recorded);
         if let Some((_, top)) = top {
             self.line(&format!("vm.top = {top};"));
         }
@@ -883,7 +941,51 @@ impl Emit<'_, '_> {
         }
     }
 
-    fn await_function(&mut self, f: FuncId, codes: &[String], site: &str, name: &str) {
+    /// Takes what a function gave that may have been left: then the one being printed is left, too, and so it is if
+    /// strangers changed what it relies on itself. `base` is where results on the stack are.
+    fn take_or_leave(
+        &mut self,
+        f: FuncId,
+        name: &str,
+        site: &str,
+        step: Option<Step>,
+        base: Option<&str>,
+    ) {
+        let Some(step) = step else {
+            return;
+        };
+        self.asked = Some(step);
+        let results = match (&self.plan.funcs[f].ret, base) {
+            (_, Some(base)) => format!("Ok(Args {{ base: {base}, n: r }})"),
+            (Some(Ret::Fixed(reprs)), _) => {
+                let one = reprs.len() == 1;
+                let codes = reprs.iter().enumerate().map(|(i, repr)| match one {
+                    true => self.encode("r", *repr),
+                    false => self.encode(&format!("r.{i}"), *repr),
+                });
+                format!("vm.args(&[{}])", codes.collect::<Vec<_>>().join(", "))
+            }
+            _ => "vm.args(&[])".to_owned(),
+        };
+        let given = format!(
+            "match r {{ Ok(r) => {results}, Err(e) => vm.given(e).map_err(|e| vm.at(e, {site})) }}"
+        );
+        let left = self.leave_with(step, &given, true);
+        self.line(&format!(
+            "let {name} = match r {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",
+            self.cur
+        ));
+    }
+
+    fn await_function(
+        &mut self,
+        f: FuncId,
+        codes: &[String],
+        site: &str,
+        name: &str,
+        step: Option<Step>,
+        base: Option<&str>,
+    ) {
         // The arguments are read before the state is given up.
         let names: Vec<String> = codes
             .iter()
@@ -911,6 +1013,7 @@ impl Emit<'_, '_> {
             true => self.line(&format!(
                 "let {name} = match {MARK}R{f}{END}r{MARK}E{f}{END} {{ Ok(r) => r, {PROTECTED} }};"
             )),
+            false if step.is_some() => self.take_or_leave(f, name, site, step, base),
             false => self.line(&format!("let {name} = r{MARK}w{f},{site}{END};")),
         }
     }
@@ -947,7 +1050,10 @@ impl Emit<'_, '_> {
             && match name {
                 "require" => self.own_module(&first).is_some(),
                 "load" | "loadstring" => first.has(STR | NUM),
-                "dofile" | "loadfile" => self.flow.files.contains_key(&e.id),
+                "dofile" | "loadfile" => {
+                    let files = self.flow.files.get(&e.id);
+                    files.is_some_and(|files| files.len() == 1 || !self.is_tested())
+                }
                 // The calling function itself, which no record of calls is needed for.
                 "getinfo" => !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0),
                 "module" => true,
@@ -1006,12 +1112,14 @@ impl Emit<'_, '_> {
                     return Some(Values::List(vec![function]));
                 }
                 let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                Some(self.call_function(f, &function, Values::List(Vec::new()), site, &results))
+                let step = Some(Step::Value(e.id));
+                let none = Values::List(Vec::new());
+                Some(self.call_function(f, &function, none, site, &results, step))
             }
             "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
                 self.text.vm = true;
-                self.tell_class(e.id);
+                self.tell_class(e.id, &Ty::BOTTOM);
                 let (ty, fails) = (self.ty(e).clone(), self.fails());
                 Some(Values::List(vec![self.bind(
                     &format!("vm.function_info(me, {}){fails}", e.line),
@@ -1107,21 +1215,68 @@ impl Emit<'_, '_> {
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
+        if !in_tail {
+            self.ask(e.id, &Values::List(vec![val.clone()]));
+        }
         Some(Values::List(vec![match self.plan.constant(&ty) {
             Some(value) => self.constant(value, &ty),
             None => val,
         }]))
     }
 
+    /// The function that a loader with these arguments makes of a text, or what is wrong with that.
+    fn made_of(&self, args: &[Expr], text: &Name) -> Option<Result<FuncId, String>> {
+        let name = args.get(1).and_then(|a| self.ty(a).one_string());
+        let chunk = name.unwrap_or(text).clone();
+        self.flow.sources.get(&(chunk, text.clone())).cloned()
+    }
+
+    /// What a call of a loader comes to, where that is known.
+    pub(super) fn chunks_of(&self, e: &Expr) -> Option<Known> {
+        let Kind::Call(callee, args) = &e.kind else {
+            return None;
+        };
+        let callee = self.ty(callee);
+        let function = callee.single().filter(|_| callee.only(FUNC))?;
+        let named = lib::describe(Value::func(function.checked_sub(BUILTIN)?));
+        let Some(("_G", name)) = named.filter(|_| !self.flow.is_untold(e.id)) else {
+            return None;
+        };
+        let given = self.ty(args.first()?);
+        match name {
+            "load" | "loadstring" => {
+                let texts = source_texts(given)?.into_iter();
+                let made = |text: Name| Some((text.clone(), self.made_of(args, &text)?));
+                let all = texts.map(made).collect::<Option<Vec<Chunk>>>()?;
+                Some(Known::Chunks { all, runs: false })
+            }
+            "dofile" | "loadfile" => {
+                let files = self
+                    .flow
+                    .files
+                    .get(&e.id)
+                    .filter(|files| files.len() == 1)?;
+                let all = files
+                    .iter()
+                    .map(|(name, f)| (name.clone(), Ok(*f)))
+                    .collect();
+                Some(Known::Chunks {
+                    all,
+                    runs: name == "dofile",
+                })
+            }
+            "require" => {
+                let (_, function) = self.own_module(given)?;
+                Some(Known::Module(given.one_string()?.clone(), function))
+            }
+            _ => None,
+        }
+    }
+
     /// `load` of constant text: the function it is, or nil and the message.
     fn load(&mut self, e: &Expr, args: &[Expr], source: &Ty, site: &str, wanted: Wanted) -> Values {
         let texts = source_texts(source).unwrap_or_default();
-        let name = args.get(1).and_then(|a| self.ty(a).one_string().cloned());
-        let known = |text: &Name| {
-            let chunk = name.clone().unwrap_or_else(|| text.clone());
-            self.flow.sources.get(&(chunk, text.clone())).cloned()
-        };
-        let known: Vec<_> = texts.iter().map(known).collect();
+        let known: Vec<_> = texts.iter().map(|text| self.made_of(args, text)).collect();
         if let ([Some(known)], true) = (&known[..], source.only(STR) || source.only(NUM)) {
             args.iter().for_each(|a| self.effect(a));
             return Values::List(match known {

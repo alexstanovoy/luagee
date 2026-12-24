@@ -26,10 +26,15 @@ pub(super) enum Kind {
     Raised,
     /// An error still this many call sites away from the one that locates it.
     Pending(u64),
-    /// The called value leads to no function; the call site may know a name for it.
+    /// The called value, which is what was thrown until then, leads to no function; the call site may know a name for it.
     NotCallable,
+    /// The values `__call` leads to lead to each other.
+    CallsLoop,
     /// Out of fuel or memory: no `pcall` catches it.
     Limit(Limit),
+    /// No error: compiled code was left in the middle of a function, and the evaluator ran the rest. Its results wait
+    /// where [`Vm::given`] says.
+    Left,
 }
 
 /// What the message of a pending error still lacks.
@@ -50,7 +55,7 @@ pub(crate) struct Fault {
 
 /// Where an operation that can fail is, and how its operands are written. A program has tens of thousands of these, so
 /// texts go by their numbers among the program's [`Texts`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Site {
     /// The chunk's name as positions print it.
     pub chunk: u32,
@@ -254,15 +259,19 @@ impl Vm {
     #[inline(never)]
     pub fn at(&mut self, thrown: Thrown, site: &Site) -> Thrown {
         match self.x.thrown {
-            Kind::Raised | Kind::Limit(_) => return thrown,
-            Kind::Overflow => {
-                let thrown = self.error("stack overflow");
+            Kind::Raised | Kind::Limit(_) | Kind::Left => return thrown,
+            kind @ (Kind::Overflow | Kind::NotCallable | Kind::CallsLoop) => {
+                let message = match kind {
+                    Kind::Overflow => b"stack overflow".to_vec(),
+                    Kind::CallsLoop => b"loop in __call".to_vec(),
+                    _ => self.not_called(site),
+                };
+                let thrown = self.error(message);
                 if self.is_spent() {
                     return thrown;
                 }
-                self.x.deep = true;
+                self.x.deep = kind == Kind::Overflow;
             }
-            Kind::NotCallable => self.name_callee(site),
             Kind::Pending(1) => self.finish_message(site),
             Kind::Pending(level) => return self.thrown(Kind::Pending(level - 1)),
         }
@@ -286,22 +295,17 @@ impl Vm {
     }
 
     /// `attempt to call a nil value`, with the name the site has for the value.
-    fn name_callee(&mut self, site: &Site) {
-        let name = self.operand(site, 0).to_vec();
-        if name.is_empty() || name.starts_with(b"metamethod ") {
-            return;
-        }
-        let mut scratch = [0; 8];
-        let plain = self.bytes(self.x.err, &mut scratch);
-        let Some(value) = plain.strip_prefix(b"attempt to call ") else {
-            return;
-        };
+    fn not_called(&self, site: &Site) -> Vec<u8> {
+        let kind = self.x.err.type_name();
+        let name = self.operand(site, 0);
         let mut text = b"attempt to call ".to_vec();
-        text.extend_from_slice(&name);
-        text.extend_from_slice(b" (");
-        text.extend_from_slice(value);
-        text.push(b')');
-        self.x.err = self.str(&text);
+        if name.is_empty() || name.starts_with(b"metamethod ") {
+            text.extend_from_slice(format!("a {kind} value").as_bytes());
+        } else {
+            text.extend_from_slice(name);
+            text.extend_from_slice(format!(" (a {kind} value)").as_bytes());
+        }
+        text
     }
 
     /// Words a pending argument error with the name the site calls the function by.
@@ -330,7 +334,7 @@ impl Vm {
     #[cold]
     pub fn in_tail(&mut self, thrown: Thrown, site: &Site) -> Thrown {
         match self.x.thrown {
-            Kind::NotCallable => self.at(thrown, site),
+            Kind::NotCallable | Kind::CallsLoop => self.at(thrown, site),
             _ => thrown,
         }
     }
@@ -338,14 +342,20 @@ impl Vm {
     /// Ends the travel of an error at a library function: no position is added.
     pub fn nowhere(&mut self, thrown: Thrown) -> Thrown {
         match self.x.thrown {
-            Kind::Raised | Kind::Limit(_) => thrown,
-            Kind::Overflow | Kind::NotCallable | Kind::Pending(1) => self.at(thrown, Site::NONE),
+            Kind::Raised | Kind::Limit(_) | Kind::Left => thrown,
+            Kind::Overflow | Kind::NotCallable | Kind::CallsLoop | Kind::Pending(1) => {
+                self.at(thrown, Site::NONE)
+            }
             Kind::Pending(_) => self.thrown(Kind::Raised),
         }
     }
 
     /// The value a protected call gives for an error, unless nothing may catch it.
     pub fn caught(&mut self, thrown: Thrown) -> R<Value> {
+        debug_assert!(
+            self.x.thrown != Kind::Left,
+            "whoever calls compiled code takes what it gave"
+        );
         let thrown = self.nowhere(thrown);
         if self.is_spent() {
             return Err(thrown);

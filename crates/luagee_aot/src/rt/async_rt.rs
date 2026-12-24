@@ -7,9 +7,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
-use super::call::Args;
-use super::dynamic::LOADED;
+use super::call::{Args, Trust};
+use super::dynamic::{LOADED, Rest};
 use super::error::{R, Site, Thrown};
+use super::facts::{PASSED_OUT, RAISED, Way};
 pub use super::share::Body;
 use super::share::{Lent, Shared};
 use super::value::{NIL, Value};
@@ -157,7 +158,11 @@ pub fn pause() -> impl Future<Output = ()> {
 
 /// `coroutine.yield` of the values at `a`; those of the next resume take their place.
 pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
-    cx.with(|vm| vm.part(a.base, a.n));
+    cx.with(|vm| {
+        vm.stray_list(PASSED_OUT, a)?;
+        vm.part(a.base, a.n);
+        Ok(())
+    })?;
     pause().await;
     Ok(cx.with(|vm| vm.passed()))
 }
@@ -184,22 +189,30 @@ pub fn call_wrapped(cx: &Cx, f: Value, a: Args) -> R<usize> {
 
 /// [`Vm::call`] of a function that may yield.
 pub async fn call(cx: &Cx, f: Value, a: Args) -> R<usize> {
-    enter(cx, f, a, 0).await
+    enter(cx, f, a, (0, true)).await
+}
+
+/// [`Vm::call_any`] of a function that may yield.
+pub async fn call_any(cx: &Cx, f: Value, a: Args) -> R<usize> {
+    enter(cx, f, a, (0, false)).await
 }
 
 /// [`Vm::nested`] of a function that may yield.
 pub async fn nested(cx: &Cx, f: Value, a: Args) -> R<usize> {
-    cx.with(|vm| vm.entered(f));
-    let outcome = enter(cx, f, a, CALL).await;
+    let vouched = cx.with(|vm| {
+        vm.entered(f);
+        vm.is_vouched()
+    });
+    let outcome = enter(cx, f, a, (CALL, vouched)).await;
     cx.with(|vm| vm.left(&outcome));
     outcome
 }
 
-/// A call `deeper` than the running code.
-async fn enter(cx: &Cx, f: Value, a: Args, deeper: u32) -> R<usize> {
+/// A call `deeper` than the running code. `vouched`: compiled code knows whom it calls with what.
+async fn enter(cx: &Cx, f: Value, a: Args, (deeper, vouched): (u32, bool)) -> R<usize> {
     enum Entered {
         Done(usize),
-        Running(Body, Code, Args, u32),
+        Running(Body, Code, Args, u32, Trust),
     }
     let entered = cx.with(|vm| {
         let depth = vm.depth;
@@ -207,24 +220,31 @@ async fn enter(cx: &Cx, f: Value, a: Args, deeper: u32) -> R<usize> {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
-        let Some(entry) = vm.resumable(f) else {
+        let trust = std::mem::take(&mut vm.x.trust);
+        let way = if vouched {
+            Way::Compiled
+        } else {
+            vm.x.maker = std::mem::take(&mut vm.x.told);
+            vm.way(f, a, true)?
+        };
+        let Some(body) = vm.body_of(cx, f, a, way) else {
             vm.depth = depth + deeper;
             let n = vm.call(f, a);
-            vm.depth = depth;
+            (vm.depth, vm.x.trust) = (depth, trust);
             return n.map(Entered::Done);
         };
-        let body = entry(cx.clone(), f, a);
         let code = vm.count_code(vm.funcs[f.at()].proto, size_of_val(&*body))?;
         (vm.top, vm.depth) = (a.base + a.n, depth + deeper);
-        Ok(Entered::Running(body, code, a, depth))
+        Ok(Entered::Running(body, code, a, depth, trust))
     })?;
     match entered {
         Entered::Done(n) => Ok(n),
-        Entered::Running(body, code, a, depth) => {
+        Entered::Running(body, code, a, depth, trust) => {
             let n = body.await;
             cx.with(|vm| {
                 vm.drop_code(code);
                 (vm.top, vm.depth) = (a.base, depth);
+                vm.x.trust = trust;
             });
             n
         }
@@ -245,6 +265,27 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
         let given = vm.protected(a, outcome);
         vm.trace_cut(calls);
         given
+    })
+}
+
+/// [`Vm::leave`] where what is left of the function may suspend the coroutine.
+pub async fn leave(cx: &Cx, rest: R<Rest>) -> Thrown {
+    let begun = rest.and_then(|rest| {
+        let Some(loading) = cx.with(|vm| vm.x.program.loading) else {
+            unreachable!("only what is watched is left");
+        };
+        let body = (loading.go_on_suspendable)(cx.clone(), rest);
+        let code = cx.with(|vm| vm.count_code(rest.function, size_of_val(&*body)))?;
+        Ok((body, code, rest.base))
+    });
+    let (body, code, home) = match begun {
+        Ok(begun) => begun,
+        Err(thrown) => return thrown,
+    };
+    let done = body.await;
+    cx.with(|vm| {
+        vm.drop_code(code);
+        vm.end_left(home, done)
     })
 }
 
@@ -292,6 +333,7 @@ struct Run {
     body: Option<Body>,
     from: u32,
     depth: u32,
+    trust: Trust,
     /// Where the resumer's values are, and those the coroutine gives go.
     at: Args,
 }
@@ -304,6 +346,16 @@ impl Vm {
             native @ NATIVE.. => super::lib::coroutine::resumable(Value::func(native - NATIVE)),
             LOADED.. => self.x.program.loading.map(|loading| loading.resumable),
             proto => self.x.program.protos[proto as usize].resumable,
+        }
+    }
+
+    /// The code of a call that may be suspended; None if it never is.
+    fn body_of(&self, cx: &Cx, f: Value, a: Args, way: Way) -> Option<Body> {
+        match (way, self.x.program.loading) {
+            (Way::Evaluated | Way::Afresh, Some(loading)) => {
+                Some((loading.evaluate_suspendable)(cx.clone(), f, a, way))
+            }
+            _ => self.resumable(f).map(|entry| entry(cx.clone(), f, a)),
         }
     }
 
@@ -444,7 +496,7 @@ impl Vm {
         std::mem::swap(&mut body, &mut thread.body);
         let starts = body.is_none();
         if starts {
-            body = Some(self.start(co, given)?);
+            body = Some(self.start(co, given, a)?);
         }
         let x = &mut *self.x;
         (x.nesting, x.transfer) = (x.nesting + 1, given);
@@ -463,6 +515,7 @@ impl Vm {
             body,
             from,
             depth,
+            trust: std::mem::take(&mut self.x.trust),
             at: a,
         }))
     }
@@ -512,17 +565,18 @@ impl Vm {
     }
 
     /// The first resume: the function's value stays at the bottom of the stack, which keeps it alive.
+    /// Its arguments are at `a` as well, where they came from.
     #[inline(never)]
-    fn start(&mut self, co: Value, given: Args) -> R<Body> {
+    fn start(&mut self, co: Value, given: Args, a: Args) -> R<Body> {
         let place = self.shared_place();
         let thread = &mut self.x.threads[co.at()];
         let f = thread.function;
         thread.stack[0] = f;
         thread.top = given.base + given.n;
-        let entry = self
-            .resumable(f)
-            .unwrap_or(|cx, f, given| Box::pin(async move { cx.with(|vm| vm.call(f, given)) }));
-        let body = entry(place, f, given);
+        let way = self.way(f, a, true)?;
+        let body = self.body_of(&place, f, given, way);
+        let body =
+            body.unwrap_or_else(|| Box::pin(async move { place.with(|vm| vm.call(f, given)) }));
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
         self.depth += CALL;
@@ -537,13 +591,20 @@ impl Vm {
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
-        self.depth = run.depth;
-        let out = match polled {
-            Poll::Pending => self.x.transfer,
-            Poll::Ready(Ok(n)) => Args { base: BOTTOM, n },
-            Poll::Ready(Err(thrown)) => return self.broken(&run, thrown),
+        (self.depth, self.x.trust) = (run.depth, run.trust);
+        let ended = match polled {
+            Poll::Pending => Ok(self.x.transfer),
+            Poll::Ready(Ok(n)) => {
+                let out = Args { base: BOTTOM, n };
+                self.stray_list(PASSED_OUT, out).map(|()| out)
+            }
+            Poll::Ready(Err(thrown)) => Err(thrown),
         };
-        let mut thread = leave(&mut self.x, &mut self.stack, &mut self.top, &run);
+        let out = match ended {
+            Ok(out) => out,
+            Err(thrown) => return self.broken(&run, thrown),
+        };
+        let mut thread = go_back(&mut self.x, &mut self.stack, &mut self.top, &run);
         if run.at.base + out.n + MARGIN > self.stack.len() {
             let stretched = self.stretch(run.at.base + out.n);
             thread = &mut self.x.threads[run.co.at()];
@@ -606,9 +667,11 @@ impl Vm {
     #[cold]
     fn broken(&mut self, run: &Run, thrown: Thrown) -> R<Result<usize, Value>> {
         let error = self.caught(thrown);
-        leave(&mut self.x, &mut self.stack, &mut self.top, run).status = Status::Dead;
+        go_back(&mut self.x, &mut self.stack, &mut self.top, run).status = Status::Dead;
         self.empty_thread(run.co);
-        Ok(Err(error?))
+        let error = error?;
+        self.stray_special(RAISED, error)?;
+        Ok(Err(error))
     }
 
     #[cold]
@@ -627,7 +690,7 @@ impl Vm {
 
 /// Makes the resumer's stack the current one again.
 #[inline(always)]
-fn leave<'t>(
+fn go_back<'t>(
     x: &'t mut super::Cold,
     stack: &mut Box<[Value]>,
     top: &mut usize,

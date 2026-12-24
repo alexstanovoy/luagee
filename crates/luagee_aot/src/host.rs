@@ -371,7 +371,7 @@ impl Vm<'_> {
     /// A key that is nil or NaN, or the end of the memory.
     #[inline]
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
-        let set = self.vm.set(table.0, key.into(), value.into());
+        let set = self.vm.set_any(table.0, key.into(), value.into());
         self.vm.tables[table.0.at()].absent.set(0);
         self.spent(set)
     }
@@ -453,9 +453,9 @@ impl Vm<'_> {
         table: TableId,
         metatable: Option<TableId>,
     ) -> Result<(), LuaError> {
-        self.vm
-            .set_meta(table.0, metatable.map_or(rt::NIL, |meta| meta.0));
-        Ok(())
+        let meta = metatable.map_or(rt::NIL, |meta| meta.0);
+        let set = self.vm.set_any_meta(table.0, meta);
+        self.spent(set)
     }
 
     /// A value of the host as an opaque object that holds `retained` bytes besides.

@@ -1,6 +1,7 @@
 //! Dynamic calls: arguments on the stack, results in their place.
 
 use super::error::{Kind, R, Thrown};
+use super::facts::Way;
 use super::value::{NIL, Value};
 use super::{CALL, CALL_DEPTH, Tm, Vm};
 
@@ -27,6 +28,16 @@ pub fn spill(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, n: u32) -> R<
     };
     let n = vm.call(me, a)?;
     Ok(vm.result(a, n))
+}
+
+/// How much compiled code knows of an operation it has the runtime do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Trust {
+    /// It may call anybody, with anything.
+    #[default]
+    None,
+    /// It calls whom that knows, with what it knows.
+    Called,
 }
 
 /// The entry of a reserved function not made yet, and of one that is gone.
@@ -59,6 +70,33 @@ impl Vm {
         n
     }
 
+    /// The same for code that nobody vouches for, or that may call anybody: a function of the program's own runs as
+    /// compiled if what the compiler took for true is.
+    #[inline]
+    pub fn call_any(&mut self, f: Value, a: Args) -> R<usize> {
+        if self.is_watching() {
+            self.call_watched(f, a)
+        } else {
+            self.call(f, a)
+        }
+    }
+
+    #[inline(never)]
+    fn call_watched(&mut self, f: Value, a: Args) -> R<usize> {
+        self.top = a.base;
+        let (f, a) = self.callable(f, a)?;
+        self.top = a.base + a.n;
+        let trust = std::mem::take(&mut self.x.trust);
+        self.x.maker = std::mem::take(&mut self.x.told);
+        let n = match self.way(f, a, false)? {
+            Way::Compiled => (self.funcs[f.at()].entry)(self, f, a),
+            way => self.evaluate(f, a, way),
+        };
+        self.x.trust = trust;
+        self.top = a.base;
+        n
+    }
+
     /// Calls a value with at most three arguments for its first result.
     #[inline(always)]
     pub fn quick(&mut self, f: Value, x: Value, y: Value, z: Value, n: u32) -> R<Value> {
@@ -66,6 +104,20 @@ impl Vm {
             return spill(self, f, x, y, z, n);
         }
         (self.funcs[f.at()].quick)(self, f, x, y, z, n)
+    }
+
+    /// The same for anybody.
+    #[inline]
+    pub fn quick_any(&mut self, f: Value, x: Value, y: Value, z: Value, n: u32) -> R<Value> {
+        if !self.is_watching() {
+            return self.quick(f, x, y, z, n);
+        }
+        let a = Args {
+            n: n as usize,
+            ..self.args(&[x, y, z])?
+        };
+        let n = self.call_watched(f, a)?;
+        Ok(self.result(a, n))
     }
 
     #[cold]
@@ -84,8 +136,8 @@ impl Vm {
             }
             let handler = self.metamethod(f, Tm::Call);
             if handler == NIL {
-                let message = format!("attempt to call a {} value", f.type_name());
-                return Err(self.not_called(&message));
+                self.x.err = f;
+                return Err(self.thrown(Kind::NotCallable));
             }
             self.reserve(a.base + a.n + 1 - self.top.min(a.base))?;
             self.stack.copy_within(a.base..a.base + a.n, a.base + 1);
@@ -93,15 +145,38 @@ impl Vm {
             a.n += 1;
             f = handler;
         }
-        Err(self.not_called("loop in __call"))
+        Err(self.thrown(Kind::CallsLoop))
     }
 
-    fn not_called(&mut self, message: &str) -> Thrown {
-        let thrown = self.error(message);
-        if self.is_spent() {
-            return thrown;
-        }
-        self.thrown(Kind::NotCallable)
+    /// From here on compiled code knows whom the operation under way calls, and with what.
+    #[inline(always)]
+    pub fn vouch(&mut self) {
+        self.x.trust = Trust::Called;
+    }
+
+    /// The operation is over.
+    #[inline(always)]
+    pub fn doubt(&mut self) {
+        self.x.trust = Trust::None;
+    }
+
+    /// The same when it failed.
+    #[cold]
+    pub fn doubt_after(&mut self, thrown: Thrown) -> Thrown {
+        self.doubt();
+        thrown
+    }
+
+    /// Whether anybody may ask who called whom while what runs now is under way.
+    #[inline(always)]
+    pub(super) fn is_traced(&self) -> bool {
+        self.x.program.traced
+    }
+
+    /// Whether compiled code vouches for what the runtime calls: all it goes by is true, still.
+    #[inline(always)]
+    pub(super) fn is_vouched(&self) -> bool {
+        self.x.trust != Trust::None && !self.x.broken
     }
 
     /// A call from the runtime itself, one level deeper.
@@ -112,7 +187,14 @@ impl Vm {
         }
         self.depth = depth + CALL;
         self.entered(f);
-        let n = self.call(f, a);
+        let n = if self.is_vouched() {
+            let trust = std::mem::take(&mut self.x.trust);
+            let n = self.call(f, a);
+            self.x.trust = trust;
+            n
+        } else {
+            self.call_any(f, a)
+        };
         self.left(&n);
         self.depth = depth;
         n
@@ -133,7 +215,15 @@ impl Vm {
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
         self.depth = depth + CALL;
         self.entered(f);
-        let result = self.quick(f, value(0), value(1), value(2), values.len() as u32);
+        let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
+        let result = if self.is_vouched() {
+            let trust = std::mem::take(&mut self.x.trust);
+            let result = self.quick(f, x, y, z, n);
+            self.x.trust = trust;
+            result
+        } else {
+            self.quick_any(f, x, y, z, n)
+        };
         self.left(&result);
         self.depth = depth;
         result

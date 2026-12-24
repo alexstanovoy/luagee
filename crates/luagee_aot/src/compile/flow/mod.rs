@@ -508,27 +508,32 @@ impl<'a> Flow<'a> {
         self.refine();
         if self.strangers.is_some() {
             self.face_strangers();
-            self.refine();
+            if !self.refine() {
+                // What is found by only ever adding to it is true at any rate.
+                self.face_strangers();
+            }
         }
         self.order = order::Order::find(self);
         self.infos[self.anyone].reached = false;
     }
 
-    /// Passes over the program that take back what widening gave away.
-    fn refine(&mut self) {
+    /// Passes over the program that take back what widening gave away. False if the last one found more than it went by:
+    /// what seems known may lead to a call of what is not, after which that seems known no more, and so on.
+    fn refine(&mut self) -> bool {
         // What is refused gives nothing, so the code after it seems not to run, which may be what makes the next pass
         // refuse nothing. Such a program is only taken in a state that another pass leaves as it is.
         let mut refused = std::mem::take(&mut self.failures);
-        let (mut passes, mut settled) = (0, false);
+        let (mut passes, mut settled, mut holds) = (0, false, true);
         while !settled
             && passes
-                < if refused.is_empty() {
+                < if refused.is_empty() && holds {
                     PASSES
                 } else {
                     2 * PASSES
                 }
         {
             passes += 1;
+            let callers: Vec<usize> = self.infos.iter().map(|info| info.callers.len()).collect();
             self.find_once();
             self.order = order::Order::find(self);
             self.descend();
@@ -536,6 +541,7 @@ impl<'a> Flow<'a> {
             let mut places = self.locs.iter().zip(&self.old);
             settled =
                 self.old.len() == self.locs.len() && places.all(|(place, old)| place.ty == *old);
+            holds = self.strangers.is_none() || settled || self.goes_by_enough(&callers);
             if !self.failures.is_empty() {
                 refused.clone_from(&self.failures);
             }
@@ -543,6 +549,20 @@ impl<'a> Flow<'a> {
         if !settled && self.failures.is_empty() {
             self.failures = refused;
         }
+        holds
+    }
+
+    /// Whether the pass just over found nothing that it did not go by itself: `callers` is how many each function had.
+    fn goes_by_enough(&self, callers: &[usize]) -> bool {
+        let within = |old: &Ty, new: &Ty| !old.clone().join(new);
+        let mut places = self.locs.iter().zip(&self.old);
+        let known = |(f, info): (usize, &Info)| {
+            callers
+                .get(f)
+                .is_some_and(|count| info.callers.len() <= *count)
+        };
+        places.all(|(place, old)| within(old, &place.ty))
+            && self.infos.iter().enumerate().all(known)
     }
 
     /// How much is known by now: it only grows.

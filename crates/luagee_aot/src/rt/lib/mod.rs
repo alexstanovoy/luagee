@@ -178,6 +178,7 @@ impl Vm {
         let model = function(library, name).unwrap_or(NIL);
         let mut f = self.funcs[model.at()].clone();
         f.up = up;
+        f.fresh = std::mem::take(&mut self.x.maker) == 0;
         self.new_func(f)
     }
 

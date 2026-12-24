@@ -5,6 +5,7 @@
 
 use std::mem::swap;
 
+use super::call::Args;
 use super::error::{R, Site};
 use super::value::{NIL, Value};
 use super::{NATIVE, Tm, Vm};
@@ -97,6 +98,14 @@ impl Vm {
         }
     }
 
+    /// The same for a call that may have failed.
+    #[cold]
+    pub fn trace_given(&mut self, given: &R<Args>) {
+        if given.is_ok() {
+            self.trace_return();
+        }
+    }
+
     pub fn trace_return(&mut self) {
         if let Some(call) = self.x.trace.calls.pop() {
             self.x.trace.here = call.site.unnamed();
@@ -136,7 +145,7 @@ impl Vm {
     /// The runtime itself calls a function: a metamethod by its event's name.
     #[inline]
     pub(super) fn entered(&mut self, called: Value) {
-        if self.x.program.traced {
+        if self.is_traced() {
             let site = self.x.trace.here;
             self.trace_call(called, &site);
         }
@@ -144,7 +153,7 @@ impl Vm {
 
     #[inline]
     pub(super) fn left<T>(&mut self, outcome: &Result<T, super::Thrown>) {
-        if self.x.program.traced && outcome.is_ok() {
+        if self.is_traced() && outcome.is_ok() {
             self.trace_return();
         }
     }
@@ -152,7 +161,7 @@ impl Vm {
     /// Where the next call of the runtime comes from, and by which event.
     #[inline]
     pub(super) fn handles(&mut self, event: Tm, site: &Site) {
-        if self.x.program.traced {
+        if self.is_traced() {
             self.x.trace.here = site.of_event(event);
         }
     }

@@ -507,6 +507,9 @@ impl Emit<'_, '_> {
         results: &Many,
     ) -> Option<Values> {
         let text = args.get(1)?.ty.one_string()?.clone();
+        if self.is_tested() {
+            return None;
+        }
         match name {
             "find" | "match" => {
                 self.search(name == "find", &text, args, (open, most), site, results)

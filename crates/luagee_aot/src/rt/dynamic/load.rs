@@ -160,12 +160,22 @@ enum Found {
 /// Looks for a file: among those that were compiled, then where the host or the process keeps them. Else the reason
 /// is given that there is none. What was compiled is part of the program, as its functions are: nobody's loader is
 /// asked for it, and it counts against no limit on what is loaded.
-fn find(vm: &mut Vm, name: &[u8]) -> Result<Found, String> {
+fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
     let program = vm.x.program;
+    if as_module && vm.is_watching() {
+        let slashed = |b: &u8| if *b == b'.' { b'/' } else { *b };
+        let mut modules = program.modules.iter();
+        let own = modules.find(|(module, _)| module.iter().map(slashed).eq(name.iter().copied()));
+        if let Some((_, f)) = own {
+            return Ok(Found::Compiled(Value::func(*f)));
+        }
+    }
     let compiled = program.files.iter().find(|f| f.name.as_bytes() == name);
     if let Some(file) = compiled {
         let mut f = Func::new(file.entry, file.quick, file.proto);
         f.env = vm.environment().at() as u32;
+        // The compiled code of a file that is watched is for where the program itself runs it.
+        f.fresh = vm.is_watching();
         return Ok(Found::Compiled(vm.new_func(f)));
     }
     let module = module_name(name)?;
@@ -284,8 +294,8 @@ fn load_file(vm: &mut Vm, a: Args) -> R<usize> {
         return function_or_message(vm, a, Err(message));
     }
     let name = file_name(vm, a)?;
-    let found =
-        find(vm, &name).map_err(|reason| format!("cannot open '{}': {reason}", shown(&name)));
+    let found = find(vm, &name, false)
+        .map_err(|reason| format!("cannot open '{}': {reason}", shown(&name)));
     let loaded = match found {
         Ok(found) => load_found(vm, found, &name)?,
         Err(message) => Err(message),
@@ -295,7 +305,7 @@ fn load_file(vm: &mut Vm, a: Args) -> R<usize> {
 
 fn do_file(vm: &mut Vm, a: Args) -> R<usize> {
     let name = file_name(vm, a)?;
-    let found = find(vm, &name).map_err(|reason| vm.error(reason))?;
+    let found = find(vm, &name, false).map_err(|reason| vm.error(reason))?;
     let f = load_found(vm, found, &name)?;
     let f = f.map_err(|message| not_loaded(vm, &name, &message))?;
     let results = vm.nested(f, Args { base: a.base, n: 0 });
@@ -330,7 +340,7 @@ fn search_files(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         .iter()
         .map(|b| if *b == b'.' { b'/' } else { *b })
         .collect();
-    let found = match find(vm, &path) {
+    let found = match find(vm, &path, true) {
         Ok(found) => found,
         Err(reason) => {
             let shown = shown(&path);

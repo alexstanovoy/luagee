@@ -1,0 +1,777 @@
+//! The program's own functions as units.
+//!
+//! Compiled code goes by what the analysis found of the program. Where a stranger made that untrue, or calls a function
+//! with what its code was not made for, the evaluator runs the function instead, and takes over calls under way where
+//! they are. The compiler writes each function down for that, in the characters of the facts; it is read when it is first
+//! needed.
+
+use super::super::Op as Arithmetic;
+use super::super::error::{R, Site};
+use super::super::facts::{Reader, Writer};
+use super::super::share::Shared;
+use super::super::value::{NIL, Value};
+use super::super::{SLOTS, Vm, num};
+use super::unit::{Capture, Form, Function, Made, Op, Part, Unit, Want, Whose};
+
+/// A function as the compiler hands it over.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(crate) struct Code {
+    pub params: u32,
+    pub vararg: bool,
+    /// Each with its place, whose texts are counted from the first one such places go by.
+    pub ops: Vec<(Op, Site)>,
+    pub constants: Vec<Value>,
+    pub made: Vec<Made>,
+    pub forms: Vec<Form>,
+}
+
+/// The program's own units, as far as they were needed.
+#[derive(Default)]
+pub(super) struct Own {
+    /// Where each function begins.
+    starts: Vec<u32>,
+    units: Vec<Option<Shared<Unit>>>,
+}
+
+impl Own {
+    pub fn size(&self) -> usize {
+        self.starts.capacity() * size_of::<u32>()
+            + self.units.capacity() * size_of::<Option<Shared<Unit>>>()
+    }
+}
+
+/// So many bytes a unit takes at most for each character it is written in, and besides.
+const READ: usize = 64;
+const LEAST: usize = 256;
+
+impl Vm {
+    /// The unit of one of the program's functions.
+    pub(super) fn own_unit(&mut self, f: u32) -> R<Shared<Unit>> {
+        match self.x.loads.own.units.get(f as usize) {
+            Some(Some(unit)) => Ok(Shared::clone(unit)),
+            _ => self.read_own(f as usize),
+        }
+    }
+
+    #[cold]
+    fn read_own(&mut self, f: usize) -> R<Shared<Unit>> {
+        let program = self.x.program;
+        let Some(watched) = program.loading.and_then(|loading| loading.watched) else {
+            unreachable!("only the program's functions of a watched one are evaluated");
+        };
+        if self.x.loads.own.starts.is_empty() {
+            let count = program.protos.len();
+            self.admit(count * size_of::<(u32, Option<Shared<Unit>>)>())?;
+            let own = Own {
+                starts: starts(watched.code),
+                units: vec![None; count],
+            };
+            self.count_aside(own.size() as isize);
+            self.x.loads.own = own;
+        }
+        let starts = &self.x.loads.own.starts;
+        let end = starts
+            .get(f + 1)
+            .map_or(watched.code.len(), |end| *end as usize);
+        let code = &watched.code[starts[f] as usize..end];
+        self.admit(LEAST + code.len() * READ)?;
+        let proto = &program.protos[f];
+        let unit = unit(read(code), watched.texts, (proto.line, proto.end_line));
+        self.count_aside(unit.size() as isize);
+        let unit = Shared::new(unit);
+        self.x.loads.own.units[f] = Some(Shared::clone(&unit));
+        Ok(unit)
+    }
+}
+
+impl Vm {
+    /// One of the program's tables, made of the values from a place of the stack on as its compiled code makes it. The
+    /// class it is of may be another where the program has one such table already.
+    pub(super) fn make_form(
+        &mut self,
+        form: &Form,
+        (class, index): (u32, Option<u32>),
+        first: usize,
+    ) -> R<Value> {
+        // Where the items are, and the keys with their values, each with the number of items before it.
+        let (mut items, mut keyed, mut at) = (Vec::new(), Vec::new(), first);
+        for part in &form.parts {
+            match part {
+                Part::Item => items.push(at),
+                Part::Keyed => {
+                    keyed.push((at, items.len()));
+                    at += 1;
+                }
+            }
+            at += 1;
+        }
+        if form.open {
+            // Where the list is as long as expected, its values are items like any other.
+            let expected = (form.whole as usize).saturating_sub(items.len());
+            let end = self.top.min(at + expected);
+            items.extend(at..end);
+            at = at.max(end);
+        }
+        let t = self.start_form(form, (class, index), &items);
+        for (i, at) in items.iter().enumerate() {
+            self.put_item(t, i + 1, self.stack[*at])?;
+        }
+        let mut numbered = false;
+        for (i, (at, before)) in keyed.iter().enumerate() {
+            let (key, value) = (self.stack[*at], self.stack[at + 1]);
+            self.set_any(t, key, value)?;
+            // An item written after a numbered key is stored after it, too.
+            numbered |= key.is_num();
+            let end = keyed.get(i + 1).map_or(items.len(), |(_, before)| *before);
+            for i in (*before..end).filter(|_| numbered) {
+                self.put_item(t, i + 1, self.stack[items[i]])?;
+            }
+        }
+        if form.open {
+            let more = self.top - at;
+            for i in 0..more {
+                self.stray(t, Value::int(1), self.stack[at + i])?;
+            }
+            self.extend(t, items.len(), at, more)?;
+        }
+        Ok(t)
+    }
+
+    fn put_item(&mut self, t: Value, i: usize, value: Value) -> R<()> {
+        self.stray(t, Value::int(1), value)?;
+        self.put_int(t, i as i64, value)
+    }
+
+    /// The table with all the room it gets, and nothing in it. Counted is what compiled code counts.
+    fn start_form(
+        &mut self,
+        form: &Form,
+        (class, index): (u32, Option<u32>),
+        items: &[usize],
+    ) -> Value {
+        let slots = match self.x.program.layouts.get(class as usize) {
+            Some(names) => names.len(),
+            None => 0,
+        };
+        let (more, keys) = (slots.saturating_sub(SLOTS), form.keys as usize);
+        let whole = (form.whole as usize).min(items.len());
+        let t = match index {
+            Some(index) if form.data => {
+                self.init_table(index as usize, class, more, &[], keys);
+                Value::table(index)
+            }
+            Some(index) => {
+                let items: Vec<Value> = items[..whole].iter().map(|at| self.stack[*at]).collect();
+                self.init_table(index as usize, class, more, &items, keys);
+                self.tables[index as usize].arr.clear();
+                Value::table(index)
+            }
+            None if more == 0 && keys == 0 => self.new_table(class),
+            None => self.make_table(class, more, &[], keys),
+        };
+        if whole > 0 && (index.is_none() || form.data) {
+            self.allocated((whole * size_of::<Value>()) as isize);
+            let items = &mut self.tables[t.at()].arr;
+            if items.capacity() < whole {
+                *items = Vec::with_capacity(whole);
+            }
+        }
+        if form.loose {
+            self.loosen(t);
+        }
+        t
+    }
+}
+
+fn unit(code: Code, texts: u32, (line, end_line): (u32, u32)) -> Unit {
+    let site = |(_, site): &(Op, Site)| Site {
+        chunk: texts + site.chunk,
+        names: (texts + site.names.0, site.names.1),
+        ..*site
+    };
+    let function = Function {
+        sites: code.ops.iter().map(site).collect(),
+        ops: code.ops.iter().map(|(op, _)| *op).collect(),
+        params: code.params,
+        vararg: code.vararg,
+        captures: Box::default(),
+        line,
+        end_line,
+    };
+    Unit {
+        slot: 0,
+        source: NIL,
+        texts: Box::default(),
+        constants: code.constants.into(),
+        functions: Box::new([function]),
+        made: code.made.into(),
+        forms: code.forms.into(),
+    }
+}
+
+// --- all functions ------------------------------------------------------------------------------------------
+
+/// Writes all functions of a program: how long each is, and they themselves.
+pub(crate) fn write_all(functions: &[Code]) -> Vec<u8> {
+    let written: Vec<Vec<u8>> = functions.iter().map(write).collect();
+    let mut out = Writer::default();
+    out.number(written.len());
+    written.iter().for_each(|code| out.number(code.len()));
+    written.iter().for_each(|code| out.raw(code));
+    out.done()
+}
+
+fn starts(code: &'static [u8]) -> Vec<u32> {
+    let mut from = Reader::new(code);
+    let lengths: Vec<usize> = (0..from.number()).map(|_| from.number()).collect();
+    let mut at = code.len() - from.left();
+    let begins = lengths.iter().map(|length| {
+        at += length;
+        (at - length) as u32
+    });
+    begins.collect()
+}
+
+// --- a function ---------------------------------------------------------------------------------------------
+
+fn write(code: &Code) -> Vec<u8> {
+    let mut out = Writer::default();
+    out.number(code.params as usize * 2 + usize::from(code.vararg));
+    out.number(code.constants.len());
+    code.constants
+        .iter()
+        .for_each(|value| write_value(&mut out, *value));
+    out.number(code.made.len());
+    code.made.iter().for_each(|made| write_made(&mut out, made));
+    out.number(code.forms.len());
+    code.forms
+        .iter()
+        .for_each(|form| write_form(&mut out, form));
+    let chunk = code
+        .ops
+        .iter()
+        .find(|(op, _)| fails(*op))
+        .map_or(0, |(_, site)| site.chunk);
+    out.number(chunk as usize);
+    out.number(code.ops.len());
+    let mut last = Site::default();
+    for (op, site) in &code.ops {
+        write_op(&mut out, *op);
+        if fails(*op) {
+            write_site(&mut out, site, &mut last);
+        }
+    }
+    out.done()
+}
+
+fn read(code: &'static [u8]) -> Code {
+    let from = &mut Reader::new(code);
+    let params = from.number() as u32;
+    let mut code = Code {
+        params: params / 2,
+        vararg: params % 2 == 1,
+        ..Code::default()
+    };
+    code.constants
+        .extend((0..from.number()).map(|_| read_value(from)));
+    code.made
+        .extend((0..from.number()).map(|_| read_made(from)));
+    code.forms
+        .extend((0..from.number()).map(|_| read_form(from)));
+    let mut last = Site {
+        chunk: from.number() as u32,
+        ..Site::default()
+    };
+    for _ in 0..from.number() {
+        let op = read_op(from);
+        let site = if fails(op) {
+            read_site(from, &mut last)
+        } else {
+            Site::default()
+        };
+        code.ops.push((op, site));
+    }
+    code
+}
+
+/// Most places are on the line of the last one or the next, and have at most one name: they take a character or two.
+fn write_site(out: &mut Writer, site: &Site, last: &mut Site) {
+    let (first, count) = site.names;
+    out.wide(away(site.line, last.line) * 3 + u64::from(count.min(2)));
+    if count > 0 {
+        out.wide(away(first, last.names.0));
+        last.names.0 = first;
+    }
+    if count >= 2 {
+        out.number(count as usize - 2);
+    }
+    last.line = site.line;
+}
+
+fn read_site(from: &mut Reader, last: &mut Site) -> Site {
+    let (away, mut count) = {
+        let both = from.wide();
+        (both / 3, (both % 3) as u32)
+    };
+    last.line = near(last.line, away);
+    if count > 0 {
+        last.names.0 = near(last.names.0, from.wide());
+    }
+    if count == 2 {
+        count += from.number() as u32;
+    }
+    Site {
+        names: if count > 0 {
+            (last.names.0, count)
+        } else {
+            (0, 0)
+        },
+        ..*last
+    }
+}
+
+/// How far a number is from the last one of its kind, and to which side.
+fn away(n: u32, last: u32) -> u64 {
+    let away = i64::from(n) - i64::from(last);
+    away.unsigned_abs() << 1 | u64::from(away < 0)
+}
+
+fn near(last: u32, away: u64) -> u32 {
+    let distance = (away >> 1) as u32;
+    match away % 2 {
+        0 => last.wrapping_add(distance),
+        _ => last.wrapping_sub(distance),
+    }
+}
+
+/// Integers of moderate size are short, and so are the numbers of constants and objects.
+fn write_value(out: &mut Writer, value: Value) {
+    let n = value.is_num().then(|| value.f());
+    let n = n.filter(|n| n.abs() < 1e12 && n.trunc() == *n && (*n != 0.0 || n.is_sign_positive()));
+    match n {
+        Some(n) => out.wide((n.abs() as u64) << 2 | u64::from(n < 0.0) << 1 | 1),
+        None => {
+            out.number(0);
+            out.wide(value.0.rotate_left(16));
+        }
+    }
+}
+
+fn read_value(from: &mut Reader) -> Value {
+    match from.wide() {
+        0 => Value(from.wide().rotate_right(16)),
+        n if n & 2 != 0 => Value::num(num::neg((n >> 2) as f64)),
+        n => Value::num((n >> 2) as f64),
+    }
+}
+
+fn write_option(out: &mut Writer, n: Option<u32>) {
+    out.number(n.map_or(0, |n| n as usize + 1));
+}
+
+fn read_option(from: &mut Reader) -> Option<u32> {
+    from.number().checked_sub(1).map(|n| n as u32)
+}
+
+fn write_capture(out: &mut Writer, capture: Capture) {
+    out.number(match capture {
+        Capture::Me => 0,
+        Capture::Local(place) => 1 + 2 * place as usize,
+        Capture::Captured(i) => 2 + 2 * i as usize,
+    });
+}
+
+fn read_capture(from: &mut Reader) -> Capture {
+    match from.number() as u32 {
+        0 => Capture::Me,
+        n if n % 2 == 1 => Capture::Local(n / 2),
+        n => Capture::Captured(n / 2 - 1),
+    }
+}
+
+fn write_made(out: &mut Writer, made: &Made) {
+    out.number(made.function as usize);
+    write_option(out, made.index);
+    out.number(made.held.len());
+    made.held
+        .iter()
+        .for_each(|capture| write_capture(out, *capture));
+    out.number(made.others.len());
+    for (capture, value) in &made.others {
+        write_capture(out, *capture);
+        write_value(out, *value);
+    }
+}
+
+fn read_made(from: &mut Reader) -> Made {
+    Made {
+        function: from.number() as u32,
+        index: read_option(from),
+        held: (0..from.number()).map(|_| read_capture(from)).collect(),
+        others: (0..from.number())
+            .map(|_| (read_capture(from), read_value(from)))
+            .collect(),
+    }
+}
+
+fn write_form(out: &mut Writer, form: &Form) {
+    out.number(form.number as usize);
+    write_option(out, form.index);
+    out.number(form.whole as usize);
+    out.number(form.keys as usize);
+    let flags = [form.data, form.loose, form.open];
+    out.number(
+        flags
+            .iter()
+            .fold(0, |all, flag| all * 2 + usize::from(*flag)),
+    );
+    out.number(form.parts.len());
+    let mut parts = form.parts.iter().peekable();
+    while let Some(part) = parts.next() {
+        let mut more = 0;
+        while parts.next_if_eq(&part).is_some() {
+            more += 1;
+        }
+        out.number(more * 2 + usize::from(*part == Part::Keyed));
+    }
+}
+
+fn read_form(from: &mut Reader) -> Form {
+    let (number, index) = (from.number() as u32, read_option(from));
+    let (whole, keys, flags) = (from.number() as u32, from.number() as u32, from.number());
+    let (count, mut parts) = (from.number(), Vec::new());
+    while parts.len() < count {
+        let run = from.number();
+        let part = if run % 2 == 1 {
+            Part::Keyed
+        } else {
+            Part::Item
+        };
+        parts.extend(std::iter::repeat_n(part, run / 2 + 1));
+    }
+    Form {
+        parts: parts.into(),
+        number,
+        index,
+        whole,
+        keys,
+        open: flags & 1 != 0,
+        loose: flags & 2 != 0,
+        data: flags & 4 != 0,
+    }
+}
+
+// --- instructions -------------------------------------------------------------------------------------------
+
+/// Whether an instruction can fail, or call something: then it has a place in the program.
+fn fails(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Global(_)
+            | Op::SetGlobal(_)
+            | Op::Index
+            | Op::Store(..)
+            | Op::Method(_)
+            | Op::Arithmetic(_)
+            | Op::Negate
+            | Op::Length
+            | Op::Equal
+            | Op::Less { .. }
+            | Op::Concat(_)
+            | Op::Call(..)
+            | Op::Tail(_)
+            | Op::Count(..)
+            | Op::Step(..)
+            | Op::Key
+            | Op::Module(..)
+    )
+}
+
+const ARITHMETIC: [Arithmetic; 6] = [
+    Arithmetic::Add,
+    Arithmetic::Sub,
+    Arithmetic::Mul,
+    Arithmetic::Div,
+    Arithmetic::Mod,
+    Arithmetic::Pow,
+];
+
+fn write_want(out: &mut Writer, want: Want) {
+    out.number(match want {
+        Want::All => 0,
+        Want::Exactly(count) => 1 + count as usize,
+    });
+}
+
+fn read_want(from: &mut Reader) -> Want {
+    match from.number() as u32 {
+        0 => Want::All,
+        count => Want::Exactly(count - 1),
+    }
+}
+
+/// The number of an instruction, and those of what it takes, but for values, lists and variables' places.
+fn numbered(op: Op) -> (usize, Vec<u32>) {
+    match op {
+        // The most frequent ones take one character.
+        Op::Local(place) => (0, vec![place]),
+        Op::SetLocal(place) => (1, vec![place]),
+        Op::Text(number) => (2, vec![number]),
+        Op::Global(name) => (3, vec![name]),
+        Op::Index => (4, vec![]),
+        Op::Store(target, value) => (5, vec![target, value]),
+        Op::Method(name) => (6, vec![name]),
+        Op::Arithmetic(op) => (7 + op as usize, vec![]),
+        Op::Call(place, _) => (13, vec![place]),
+        Op::Unless(to) => (14, vec![to]),
+        Op::Jump(to) => (15, vec![to]),
+        Op::Cut(place) => (16, vec![place]),
+        Op::Return(place) => (17, vec![place]),
+        Op::Burn(units) => (18, vec![units]),
+        Op::Static(k, _) => (19, vec![k]),
+        Op::Captured(i) => (20, vec![i]),
+        Op::Equal => (21, vec![]),
+        Op::Not => (22, vec![]),
+        Op::Less { or_equal, swapped } => (
+            23 + usize::from(or_equal) * 2 + usize::from(swapped),
+            vec![],
+        ),
+        Op::Decide(by, to) => (27 + usize::from(by), vec![to]),
+        Op::Concat(count) => (29, vec![count]),
+        Op::Fixed(_, i) => (30, vec![i]),
+        Op::Object(place, number) => (31, vec![place, number]),
+        Op::Constant(_) => (32, vec![]),
+        Op::SetCaptured(i) => (33, vec![i]),
+        Op::SetGlobal(name) => (34, vec![name]),
+        Op::Rest(_) => (35, vec![]),
+        Op::Negate => (36, vec![]),
+        Op::Length => (37, vec![]),
+        Op::Adjust(place, count) => (38, vec![place, count]),
+        Op::Table(items, keys) => (39, vec![items, keys]),
+        Op::Items(place, first) => (40, vec![place, first]),
+        Op::Field(place) => (41, vec![place]),
+        Op::Closure(number) => (42, vec![number]),
+        Op::Tail(place) => (43, vec![place]),
+        Op::Count(place, to) => (44, vec![place, to]),
+        Op::Again(place, to) => (45, vec![place, to]),
+        Op::Step(place, count) => (46, vec![place, count]),
+        Op::Leave(place, to) => (47, vec![place, to]),
+        Op::Poll => (48, vec![]),
+        Op::SetStatic(k, _) => (49, vec![k]),
+        Op::Me => (50, vec![]),
+        Op::Share(place) => (51, vec![place]),
+        Op::Function(number) => (52, vec![number]),
+        Op::Tell(number, function) => (53, vec![number, function]),
+        Op::Once(function) => (54, vec![function]),
+        Op::Key => (55, vec![]),
+        Op::Check(var, Whose::Own) => (56, vec![var]),
+        Op::Check(var, Whose::Known) => (57, vec![var]),
+        Op::Check(var, Whose::Captured) => (58, vec![var]),
+        Op::Sound(to) => (59, vec![to]),
+        Op::Module(name, function) => (60, vec![name, function]),
+    }
+}
+
+fn write_op(out: &mut Writer, op: Op) {
+    let (number, takes) = numbered(op);
+    out.number(number);
+    takes.iter().for_each(|n| out.number(*n as usize));
+    match op {
+        Op::Constant(value) | Op::Fixed(value, _) => write_value(out, value),
+        Op::Call(_, want) | Op::Rest(want) => write_want(out, want),
+        Op::Static(_, place) | Op::SetStatic(_, place) => write_capture(out, place),
+        _ => {}
+    }
+}
+
+fn read_op(from: &mut Reader) -> Op {
+    let number = from.number();
+    let mut n = || from.number() as u32;
+    match number {
+        0 => Op::Local(n()),
+        1 => Op::SetLocal(n()),
+        2 => Op::Text(n()),
+        3 => Op::Global(n()),
+        4 => Op::Index,
+        5 => Op::Store(n(), n()),
+        6 => Op::Method(n()),
+        7..=12 => Op::Arithmetic(ARITHMETIC[number - 7]),
+        13 => Op::Call(n(), read_want(from)),
+        14 => Op::Unless(n()),
+        15 => Op::Jump(n()),
+        16 => Op::Cut(n()),
+        17 => Op::Return(n()),
+        18 => Op::Burn(n()),
+        19 => Op::Static(n(), read_capture(from)),
+        20 => Op::Captured(n()),
+        21 => Op::Equal,
+        22 => Op::Not,
+        23..=26 => Op::Less {
+            or_equal: number >= 25,
+            swapped: number.is_multiple_of(2),
+        },
+        27 | 28 => Op::Decide(number == 28, n()),
+        29 => Op::Concat(n()),
+        30 => {
+            let i = n();
+            Op::Fixed(read_value(from), i)
+        }
+        31 => Op::Object(n(), n()),
+        32 => Op::Constant(read_value(from)),
+        33 => Op::SetCaptured(n()),
+        34 => Op::SetGlobal(n()),
+        35 => Op::Rest(read_want(from)),
+        36 => Op::Negate,
+        37 => Op::Length,
+        38 => Op::Adjust(n(), n()),
+        39 => Op::Table(n(), n()),
+        40 => Op::Items(n(), n()),
+        41 => Op::Field(n()),
+        42 => Op::Closure(n()),
+        43 => Op::Tail(n()),
+        44 => Op::Count(n(), n()),
+        45 => Op::Again(n(), n()),
+        46 => Op::Step(n(), n()),
+        47 => Op::Leave(n(), n()),
+        48 => Op::Poll,
+        49 => Op::SetStatic(n(), read_capture(from)),
+        50 => Op::Me,
+        51 => Op::Share(n()),
+        52 => Op::Function(n()),
+        53 => Op::Tell(n(), n()),
+        54 => Op::Once(n()),
+        55 => Op::Key,
+        56 => Op::Check(n(), Whose::Own),
+        57 => Op::Check(n(), Whose::Known),
+        58 => Op::Check(n(), Whose::Captured),
+        59 => Op::Sound(n()),
+        60 => Op::Module(n(), n()),
+        _ => unreachable!("the compiler wrote it for this very runtime"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::value::{FALSE, TRUE};
+    use super::*;
+
+    /// One of every kind of instruction.
+    fn all() -> Vec<Op> {
+        let less = |or_equal, swapped| Op::Less { or_equal, swapped };
+        let mut ops = vec![
+            Op::Constant(NIL),
+            Op::Constant(TRUE),
+            Op::Constant(FALSE),
+            Op::Text(3),
+            Op::Local(70),
+            Op::SetLocal(1),
+            Op::Captured(2),
+            Op::SetCaptured(4),
+            Op::Global(5),
+            Op::SetGlobal(6),
+            Op::Rest(Want::All),
+            Op::Rest(Want::Exactly(2)),
+            Op::Index,
+            Op::Store(7, 9),
+            Op::Method(8),
+            Op::Negate,
+            Op::Length,
+            Op::Not,
+            Op::Equal,
+            less(false, false),
+            less(false, true),
+            less(true, false),
+            less(true, true),
+            Op::Concat(3),
+            Op::Jump(1000),
+            Op::Unless(12),
+            Op::Decide(true, 13),
+            Op::Decide(false, 14),
+            Op::Cut(5),
+            Op::Adjust(6, 7),
+            Op::Table(1, 2),
+            Op::Items(3, 4),
+            Op::Field(5),
+            Op::Closure(6),
+            Op::Call(7, Want::Exactly(0)),
+            Op::Call(7, Want::All),
+            Op::Tail(8),
+            Op::Return(9),
+            Op::Count(1, 20),
+            Op::Again(1, 21),
+            Op::Step(2, 3),
+            Op::Leave(2, 22),
+            Op::Burn(17),
+            Op::Poll,
+            Op::Static(3, Capture::Local(4)),
+            Op::Static(3, Capture::Captured(0)),
+            Op::SetStatic(5, Capture::Local(0)),
+            Op::Fixed(Value::int(-3), 6),
+            Op::Me,
+            Op::Share(2),
+            Op::Check(40, Whose::Own),
+            Op::Check(41, Whose::Known),
+            Op::Check(42, Whose::Captured),
+            Op::Sound(43),
+            Op::Module(44, 45),
+            Op::Function(3),
+            Op::Object(4, 5),
+            Op::Tell(1 << 31, 12),
+            Op::Once(9),
+            Op::Key,
+        ];
+        ops.extend(ARITHMETIC.map(Op::Arithmetic));
+        let numbers = [0.0, 1.0, -1.0, 0.5, 1e300, f64::INFINITY, 1e12, -1e11];
+        ops.extend(numbers.map(|n| Op::Constant(Value::num(n))));
+        ops.push(Op::Constant(Value(0x8000_0000_0000_0000)));
+        ops
+    }
+
+    #[test]
+    fn a_function_is_read_as_it_was_written() {
+        let names = [(0, 0), (5, 1), (3, 2), (1_000_000, 7)];
+        let site = |i: usize| Site {
+            chunk: 4,
+            line: [7, 7, 9, 1, 80_000][i % 5],
+            names: names[i % 4],
+        };
+        let ops = all().into_iter().enumerate();
+        let ops = ops.map(|(i, op)| (op, if fails(op) { site(i) } else { Site::default() }));
+        let code = Code {
+            params: 3,
+            vararg: true,
+            ops: ops.collect(),
+            constants: vec![
+                Value::short(b"abc"),
+                Value::heap_str(40, false),
+                Value::func(5),
+            ],
+            made: vec![Made {
+                function: 7,
+                index: Some(0),
+                held: Box::new([Capture::Local(2), Capture::Captured(3), Capture::Me]),
+                others: Box::new([(Capture::Local(0), NIL), (Capture::Captured(1), TRUE)]),
+            }],
+            forms: vec![Form {
+                number: 9 | 1 << 31,
+                index: None,
+                whole: 2,
+                keys: 1,
+                loose: true,
+                data: true,
+                parts: Box::new([Part::Item, Part::Keyed, Part::Keyed, Part::Item]),
+                open: true,
+            }],
+        };
+        let empty = Code::default();
+        let written = write_all(&[empty.clone(), code.clone()]);
+        assert!(written.iter().all(u8::is_ascii_graphic));
+        let written: &'static [u8] = written.leak();
+        let starts = starts(written);
+        assert_eq!(
+            read(&written[starts[0] as usize..starts[1] as usize]),
+            empty
+        );
+        assert_eq!(read(&written[starts[1] as usize..]), code);
+    }
+}

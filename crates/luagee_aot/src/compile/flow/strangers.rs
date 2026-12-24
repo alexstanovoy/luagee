@@ -13,7 +13,7 @@
 //! ever sets a speed to 5 and 6 would mind a 7. So once all is known, the places strangers can get at are given what
 //! their values have in common instead, unless one value is stored there once and for all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, VarId};
 use super::super::map::{HashMap, HashSet};
@@ -30,6 +30,8 @@ pub struct Strangers {
     pub sites: HashSet<usize>,
     /// The calls of library functions that ask for something only a run can tell.
     pub untold: HashSet<usize>,
+    /// The functions of the sources each call of a loader was ever known to be given.
+    loaded: BTreeMap<usize, BTreeSet<FuncId>>,
     /// The tables and functions the program hands them, by itself.
     handed: BTreeSet<Obj>,
     /// All they can get at.
@@ -46,8 +48,12 @@ pub struct Strangers {
     /// The functions that may, and whether a coroutine's may.
     raising: HashMap<FuncId, LocId>,
     bodies_raise: LocId,
+    /// The table chunks have their globals in when they are loaded: the program's, for all it knows by itself.
+    environment: LocId,
     /// They are a host's, which may give userdata of its own from the start.
     pub hosted: bool,
+    /// Compiled code asks after every operation that may call anything whether it must be left, for tests.
+    pub everywhere: bool,
 }
 
 /// Any value whatever.
@@ -59,18 +65,20 @@ fn anything(class: ClassId) -> Ty {
 
 impl Flow<'_> {
     /// From here on the program may run code nobody knows. `varies`: the places its author says such code changes.
-    pub fn meet_strangers(&mut self, varies: &[String]) {
+    /// `everywhere`: any operation is taken for one in which it does.
+    pub fn meet_strangers(&mut self, varies: &[String], everywhere: bool) {
         let hosted = self.outside.is_some();
         if !hosted {
-            self.open_host(&super::host::Host::default(), &[]);
+            self.make_host(&super::host::Host::default(), &[]);
         }
         let class = self.outside.as_ref().map_or(0, |outside| outside.class);
-        let bodies_raise = self.new_loc();
+        let (bodies_raise, environment) = (self.new_loc(), self.new_loc());
         let varies = varies.iter().map(|path| Name::from(path.as_bytes()));
         self.strangers = Some(Strangers {
             class,
             sites: HashSet::default(),
             untold: HashSet::default(),
+            loaded: BTreeMap::new(),
             handed: BTreeSet::new(),
             known: BTreeSet::new(),
             wide: HashSet::default(),
@@ -80,7 +88,9 @@ impl Flow<'_> {
             raises: false,
             raising: HashMap::default(),
             bodies_raise,
+            environment,
             hosted,
+            everywhere,
         });
         self.seed_host();
         self.seed_strangers();
@@ -100,6 +110,9 @@ impl Flow<'_> {
             strangers.sites.clear();
             strangers.untold.clear();
             strangers.handed.clear();
+        }
+        if let Some(environment) = self.strangers.as_ref().map(|s| s.environment) {
+            self.join(environment, &Ty::obj(GLOBALS as Obj));
         }
         let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
         for loc in varying.collect::<Vec<_>>() {
@@ -191,9 +204,26 @@ impl Flow<'_> {
     }
 
     /// The places that are no table's and no variable's, in the order the runtime knows them by.
-    pub fn special_places(&self) -> [LocId; 5] {
+    pub fn special_places(&self) -> [LocId; 6] {
         let none = &self.classes[0];
-        [self.thrown, self.into, self.out, none.meta, none.other]
+        // Only a program with strangers is asked.
+        let environment = self.strangers.as_ref().map_or(0, |s| s.environment);
+        [
+            self.thrown,
+            self.into,
+            self.out,
+            none.meta,
+            none.other,
+            environment,
+        ]
+    }
+
+    /// The table that a chunk loaded by the function being walked has its globals in.
+    pub(super) fn environment_of_chunks(&mut self) -> Ty {
+        match self.strangers.as_ref().map(|s| s.environment) {
+            Some(environment) => self.read(environment),
+            None => Ty::obj(GLOBALS as Obj),
+        }
     }
 
     /// The class of the tables that a call of the library makes, in a program where the runtime must know it.
@@ -322,6 +352,24 @@ impl Flow<'_> {
             }
             None => false,
         }
+    }
+
+    /// Notes a function that a loader makes of a source in sight.
+    pub(super) fn note_known_source(&mut self, site: usize, f: FuncId) {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.loaded.entry(site).or_default().insert(f);
+        }
+    }
+
+    /// What a loader gives that may be given any source: also what was in sight before. What that does may be why any
+    /// other source gets there.
+    pub(super) fn known_sources(&self, site: usize) -> Many {
+        let loaded = self.strangers.as_ref().and_then(|s| s.loaded.get(&site));
+        let mut known = Ty::BOTTOM;
+        for f in loaded.into_iter().flatten() {
+            known.join(&Ty::obj(FUNCTION + *f as Obj));
+        }
+        Many::one(known)
     }
 
     /// Walks a call that may ask for something only a run can tell: then it gives anything besides.

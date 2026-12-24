@@ -83,6 +83,8 @@ pub(super) fn compile(vm: &mut Vm, slot: u32, source: Value, shown: String, tree
         texts: compiler.texts.into(),
         constants: compiler.constants.into(),
         functions: compiler.functions.into(),
+        made: Box::default(),
+        forms: Box::default(),
     }
 }
 
@@ -173,7 +175,7 @@ impl Compiler<'_> {
                 }
                 ExprKind::Name(name) => match self.find(name) {
                     Some(Capture::Local(_)) => ("local", name),
-                    Some(Capture::Captured(_)) => ("upvalue", name),
+                    Some(_) => ("upvalue", name),
                     None => ("global", name),
                 },
                 ExprKind::Method(_, name, _) => ("method", name),
@@ -623,7 +625,7 @@ impl Compiler<'_> {
         let op = match self.find(name) {
             Some(Capture::Local(place)) => Op::SetLocal(place),
             Some(Capture::Captured(i)) => Op::SetCaptured(i),
-            None => Op::SetGlobal(self.text(name)),
+            _ => Op::SetGlobal(self.text(name)),
         };
         self.emit(op, line, -1);
     }
@@ -703,7 +705,7 @@ impl Compiler<'_> {
                 let op = match self.find(name) {
                     Some(Capture::Local(place)) => Op::Local(place),
                     Some(Capture::Captured(i)) => Op::Captured(i),
-                    None => Op::Global(self.text(name)),
+                    _ => Op::Global(self.text(name)),
                 };
                 self.emit(op, line, 1);
             }
