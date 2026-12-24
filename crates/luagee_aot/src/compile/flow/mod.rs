@@ -2677,7 +2677,11 @@ fn beginning(parts: &[Ty]) -> Ty {
         Some(stem) if constant > 0 => Ty::starting_with(stem.into()),
         _ => Ty {
             strs: None,
-            stems: parts[0].stems().map(Into::into),
+            // A number's text begins like none of the strings it might be instead.
+            stems: parts[0]
+                .stems()
+                .filter(|_| parts[0].only(STR))
+                .map(Into::into),
             ..Ty::STR
         },
     }

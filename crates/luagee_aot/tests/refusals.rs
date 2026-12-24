@@ -134,6 +134,19 @@ fn modules_and_files_whose_names_nobody_knows_are_refused() {
     );
 }
 
+/// The modules beginning with the text were taken for all there are.
+#[test]
+fn a_module_whose_name_begins_with_a_number_or_known_text_is_refused() {
+    let refused = refusals(
+        "local function name(i) if i > 1 then return i end return 'm' .. tostring(i) end\nfor i = 1, 2 do print(require(name(i) .. 'x')) end",
+        &[("m1x", "return 'first'"), ("2x", "return 'second'")],
+    );
+    assert_eq!(
+        refused,
+        ["main.lua:2: require of a module whose name is not a constant: `name(i) .. \"x\"`"]
+    );
+}
+
 #[test]
 fn a_file_that_is_not_there_is_refused() {
     refuses(
