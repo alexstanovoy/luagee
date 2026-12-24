@@ -226,6 +226,11 @@ fn the_suites_that_count_fuel_end_as_on_the_interpreter() {
     check("suites_fuel", true);
 }
 
+#[test]
+fn the_suites_end_the_same_wherever_compiled_code_is_left() {
+    support::check_left_everywhere("suites", &all_of(Lists::of));
+}
+
 /// With all their lines, those that load code nobody knows before they run. Luau's are descendants of the same files of
 /// PUC Lua and load the same: they run when all programs do.
 #[test]

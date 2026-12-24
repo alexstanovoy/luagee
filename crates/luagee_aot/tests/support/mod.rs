@@ -498,6 +498,51 @@ impl Ended {
     }
 }
 
+/// Compiled code hands over to the evaluator where something it went by is true no more. Here it does so at every so
+/// many of all the places where that is possible, though nothing changed: programs must end as they do where all their
+/// code is known, and spend as much as where they are never left.
+pub fn check_left_everywhere(name: &str, programs: &[Program]) {
+    const EVERY: [&str; 4] = ["1", "2", "3", "7"];
+    let closed = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let left = Options {
+        open: true,
+        closed: false,
+        strangers: true,
+        exits_everywhere: true,
+        ..closed.clone()
+    };
+    let known = Batch::build(&format!("{name}_known"), programs, &closed);
+    let batch = Batch::build(&format!("{name}_left"), programs, &left);
+    let differences = each(programs, |program| {
+        let ended = known.run(program, PLAIN);
+        let never = u32::MAX.to_string();
+        let spent = batch
+            .run_counting(program, &[("LUAGEE_AOT_LEAVE", &never)])
+            .1;
+        let differs = |every: &str| {
+            let (other, units) = batch.run_counting(program, &[("LUAGEE_AOT_LEAVE", every)]);
+            let what = ended.difference(&other);
+            let what = what.or_else(|| {
+                (units != spent).then(|| format!("{units} units were spent, and not {spent}"))
+            })?;
+            Some(format!("{}, left every {every}: {what}", program.name))
+        };
+        let settings = [never.as_str()].into_iter().chain(EVERY);
+        settings.filter_map(differs).collect::<Vec<_>>()
+    });
+    let differences = differences.concat();
+    assert!(
+        differences.is_empty(),
+        "{} ended otherwise:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
 /// Numbers that are the same on every run (xorshift64*).
 pub struct Dice(u64);
 

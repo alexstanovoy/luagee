@@ -32,7 +32,8 @@ fn counting_fuel(fuel: bool) -> Options {
     }
 }
 
-fn conformance(name: &str, fuel: bool) {
+/// The conformance scripts without the lines that are refused, and the names of those that had some.
+fn known_scripts() -> (Vec<Program>, Vec<String>) {
     let mut programs = Program::all(&root().join("crates/luagee/tests/conformance"));
     let skips = Skips::read(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skips.txt"),
@@ -52,6 +53,11 @@ fn conformance(name: &str, fuel: bool) {
         }
     }
     assert_eq!(skips.unused(), Vec::<String>::new());
+    (programs, changed)
+}
+
+fn conformance(name: &str, fuel: bool) {
+    let (programs, changed) = known_scripts();
     let batch = Batch::build(name, &programs, &counting_fuel(fuel));
     let expected = |program: &Program| {
         if changed.contains(&program.name) {
@@ -71,6 +77,11 @@ fn conformance_scripts_print_what_is_recorded() {
 #[test]
 fn conformance_scripts_that_count_fuel_print_what_is_recorded() {
     conformance("conformance_fuel", true);
+}
+
+#[test]
+fn conformance_scripts_end_the_same_wherever_compiled_code_is_left() {
+    support::check_left_everywhere("conformance", &known_scripts().0);
 }
 
 /// With all their lines, those that load code nobody knows before they run.

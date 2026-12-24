@@ -35,6 +35,11 @@ fn programs_end_as_on_the_interpreter() {
     check("programs", &Options::default());
 }
 
+#[test]
+fn programs_end_the_same_wherever_compiled_code_is_left() {
+    support::check_left_everywhere("programs", &programs());
+}
+
 /// Loaded at run time, they cannot be run with a collection at every step: they print what is collected by then, or
 /// have so many objects or steps that it would take minutes.
 const UNSTRESSED: [&str; 12] = [

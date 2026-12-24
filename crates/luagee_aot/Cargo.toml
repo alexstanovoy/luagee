@@ -42,6 +42,10 @@ name = "calls"
 required-features = ["compiler"]
 
 [[test]]
+name = "changed"
+required-features = ["compiler"]
+
+[[test]]
 name = "corpora"
 required-features = ["compiler"]
 
@@ -51,6 +55,10 @@ required-features = ["compiler"]
 
 [[test]]
 name = "host"
+required-features = ["compiler"]
+
+[[test]]
+name = "left"
 required-features = ["compiler"]
 
 [[test]]

@@ -1,0 +1,196 @@
+#s
+s:len()
+string.len(s)
+s:sub(2, 3)
+s:sub(2)
+s:upper()
+s:lower()
+s:reverse()
+s:rep(3)
+s:rep(3, ",")
+s:byte(1)
+s:byte(1, -1)
+string.char(n + 60)
+string.char(n + 60, n + 61)
+s:find("3")
+s:find("3", 1, true)
+s:find("%d")
+s:find("(%d)(%d)")
+s:find(s)
+s:match("%d+")
+s:match("(%d)(%a)")
+s:gsub("%d", "x")
+s:gsub("%d", "%0%0")
+s:gsub("%d", { ["1"] = "one" })
+s:gsub("%d", function(d) return d .. "!" end)
+s:gsub("%d", f)
+s:gsub("", "-")
+string.format("%d", n)
+string.format("%s", s)
+string.format("%5.2f", n)
+string.format("%q", s)
+string.format("%s %s", s, n)
+string.format("%x", n)
+string.format("%s", u)
+string.format("%s", t[1])
+string.format("plain")
+string.format("%c", n + 60)
+string.format("%g", n / 3)
+tostring(n)
+tostring(s)
+tostring(nil)
+tostring(true)
+tostring(u)
+tostring(n / 3)
+tonumber(s)
+tonumber("12")
+tonumber("0x" .. n)
+tonumber(n)
+tonumber("z", 36)
+type(s)
+type(u)
+select("#", n, s)
+select(2, n, s)
+select(-1, n, s)
+select("#", f(1, 2, 3))
+select(n - 3, f(1, 2, 3))
+unpack(t)
+unpack(t, 2)
+unpack(t, 2, 3)
+rawget(t, 1)
+rawget(u, "x")
+rawset(t, 1, 2)
+rawset(t, "x", 2)
+rawequal(t, u)
+next(t)
+next({})
+next({ x = 1 })
+pairs(t)
+ipairs(t)
+getmetatable(u)
+getmetatable("")
+setmetatable({}, getmetatable(u))
+pcall(f, 1)
+pcall(f)
+pcall(error, "x")
+pcall(function() error("x") end)
+pcall(function() error({}) end)
+pcall(function() return n .. {} end)
+xpcall(f, f)
+xpcall(function() error("y") end, function(e) return e .. "!" end)
+pcall(string.rep)
+pcall(string.rep, "x", 5)
+assert(n)
+assert(n, "no")
+pcall(assert, false, "no")
+pcall(assert, nil)
+table.concat(t)
+table.concat(t, ",")
+table.concat(t, ",", 2)
+table.concat(t, ", ", 2, 3)
+table.insert(t, 9)
+table.insert(t, 1, 9)
+table.remove(t)
+table.remove(t, 1)
+table.getn(t)
+table.maxn(t)
+table.sort(t)
+table.sort(t, function(a, b) return a > b end)
+table.foreach(t, f)
+table.move(t, 1, 2, 3)
+math.floor(n / 2)
+math.ceil(n / 2)
+math.max(n, 3)
+math.max(n, 3, 4)
+math.min(n, 3)
+math.abs(-n)
+math.sqrt(n)
+math.sin(n)
+math.fmod(n, 3)
+math.modf(n / 3)
+math.huge
+math.random(3)
+math.pow(n, 2)
+bit.band(n, 3)
+bit.bor(n, 3)
+bit.lshift(n, 3)
+bit.tohex(n)
+coroutine.create(f)
+coroutine.wrap(f)(1)
+coroutine.resume(coroutine.create(f), 1)
+coroutine.resume(coroutine.create(function() coroutine.yield(1) end))
+coroutine.status(coroutine.create(f))
+coroutine.running()
+collectgarbage("count") > 0
+loadstring("return 1")
+loadstring("return 1")()
+loadstring("x x")
+load("return 2")()
+getfenv(f)
+setfenv(f, _G)
+newproxy(true)
+debug.traceback("x")
+debug.getinfo(1, "l").currentline
+debug.getinfo(f).what
+print(s)
+print(n, s, nil, true)
+print(u)
+s .. n
+s .. n .. s
+n .. ""
+u .. s
+s .. u
+-n
+-u
+n + 1
+u + 1
+n == 5
+u == t
+s == "x"
+n < 3
+u < u
+s < "x"
+u <= u
+#t
+#u
+t[1]
+t.x
+u.x
+u[1]
+t[s]
+{}
+{ 1, 2, 3 }
+{ x = 1, y = s }
+{ s, n, x = 1 }
+{ f(1, 2, 3) }
+{ [n] = 1, [s] = 2 }
+{ { 1 }, { 2 } }
+{ x = 1, y = "text", 1, 2, 3 }
+function() return n end
+function() return 1 end
+function() n = n + 1 return n end
+f(1, 2, 3)
+u(1)
+pcall(u.x, 1)
+(f(1, 2))
+n and s or t
+not n
+_G.print
+_G[s]
+undefined
+require("string")
+package.loaded.string
+s:len() + #s
+("x"):rep(3)
+("%d"):format(3)
+("abc"):upper()
+#"abc"
+"a" .. "b"
+1 + 2
+tostring(5)
+tonumber("5")
+math.floor(2.5)
+string.char(65)
+select(2, 1, 2)
+type(1)
+require("string.buffer").new():put(1, "x"):tostring()
