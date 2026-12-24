@@ -1004,7 +1004,7 @@ impl Emit<'_, '_> {
         );
         let left = self.leave_with(step, &given, true);
         self.line(&format!(
-            "let {name} = match r {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",
+            "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",
             self.cur
         ));
     }

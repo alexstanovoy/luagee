@@ -573,7 +573,8 @@ impl Vm {
 
     // --- what strangers store -------------------------------------------------------------------------------
 
-    /// Somebody is about to store `t[key] = value`, past all metamethods. The key is neither nil nor NaN.
+    /// Somebody is about to store `t[key] = value`, past all metamethods. The key is neither nil nor NaN, and the one
+    /// there is of its text.
     #[inline]
     pub fn stray(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         if self.tables[t.at()].layout != 0 && self.x.trust == Trust::None && self.is_watching() {
@@ -593,7 +594,7 @@ impl Vm {
     #[inline]
     pub fn put_any(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
         if key.is_long() {
-            // Both would look for it.
+            // The names of fields are known by the one there is of each text.
             key = self.canonical(key)?;
         }
         self.stray(t, key, value)?;
@@ -608,10 +609,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn stray_far(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
-        if key.is_long() {
-            key = self.canonical(key)?;
-        }
+    fn stray_far(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
         self.watching(|vm, watch| {
             let facts = &watch.classes[class];

@@ -184,3 +184,57 @@ print(read(3))
 run("local p = newproxy(true) getmetatable(p).__gc = function() flag = 'collected' end")
 collectgarbage() collectgarbage()
 print(flag == "collected" or flag == 1, pcall(function() return #(flag .. "") > 0 end))
+
+--- a finalizer of loaded code changes a global while a compiled loop makes garbage
+flag = 1
+flag = 2
+flag = 1
+held = {}
+local kept = {}
+local function sum(n)
+  local s = 0
+  for i = 1, n do
+    held[i] = nil
+    kept[i % 10 + 1] = { i }
+    s = s + flag
+  end
+  return s
+end
+print(sum(100))
+run([[for i = 1, 100 do
+    held[i] = newproxy(true)
+    getmetatable(held[i]).__gc = function() if i == 50 then flag = "3" end end
+  end]])
+local s = sum(100)
+print(s >= 100 and s <= 300)
+collectgarbage()
+print(flag, sum(1))
+
+--- a finalizer of loaded code changes a global when a compiled function collects
+flag = 1
+flag = 2
+flag = 1
+held = {}
+local function collect() held[1] = nil collectgarbage() return flag * 2 end
+print(collect())
+run("held[1] = newproxy(true) getmetatable(held[1]).__gc = function() flag = '3' end")
+print(collect())
+
+--- a finalizer of loaded code fails when a compiled function collects
+held = {}
+local function collect() held[1] = nil local ok, e = pcall(collectgarbage) return ok, type(e) end
+print(collect())
+run("held[1] = newproxy(true) getmetatable(held[1]).__gc = function() error({}) end")
+print(collect())
+print(collect())
+
+--- a finalizer of loaded code runs when a compiled function makes a userdata
+flag = 1
+flag = 2
+flag = 1
+local function sum(n) local s = 0 for i = 1, n do newproxy(Model) s = s + flag end return s end
+run("Model = newproxy(true) getmetatable(Model).__gc = function() flag = '3' end")
+local s = sum(100)
+print(s >= 100 and s <= 300)
+collectgarbage()
+print(flag, sum(1))

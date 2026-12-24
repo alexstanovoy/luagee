@@ -125,7 +125,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if loader == NIL {
         let module = vm.library_module(name)?;
         if module != NIL {
-            vm.put_any(LOADED, name, module)?;
+            vm.put(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
         let text = vm.text(name)?;
@@ -208,6 +208,10 @@ fn assert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    if vm.is_watching() {
+        // A compiled loop that makes them may be the only code that runs: those that died would pile up.
+        vm.poll_openly(&[])?;
+    }
     let model = vm.arg(a, 0);
     let meta = match model {
         NIL | FALSE => 0,

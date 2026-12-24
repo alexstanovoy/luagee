@@ -264,7 +264,7 @@ impl Vm {
         if self.is_over() {
             self.fall_due();
         }
-        self.poll(live)
+        self.poll_openly(live)
     }
 
     /// While a host's function runs nothing is collected, so all it can do about memory is to end.

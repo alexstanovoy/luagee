@@ -688,7 +688,7 @@ impl Codec {
             keys + usize::from(items > 0 && first == 0),
         )?;
         if meta.is_table() {
-            vm.set_meta(t, meta);
+            vm.set_any_meta(t, meta)?;
         }
         for i in first..items {
             let value = self.read(vm, input, depth - 1)?;

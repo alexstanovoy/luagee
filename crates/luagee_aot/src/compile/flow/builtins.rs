@@ -869,6 +869,9 @@ impl Flow<'_> {
                 let user = Ty::tags(ty::USER);
                 let finalizer = self.own_field(meta, &Name::from(&b"__gc"[..]), site);
                 self.call(&finalizer, &Many::one(user.clone()), site, true);
+                // Those of strangers that waited to be run are now.
+                self.touch(site);
+                self.raise();
                 Many::one(user)
             }
             "print" => {

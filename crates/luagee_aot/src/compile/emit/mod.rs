@@ -1824,7 +1824,7 @@ impl Emit<'_, '_> {
             if text.is_async { ".await" } else { "" }
         )
         .ok();
-        let exits = self.plan.funcs[f].exits;
+        let exits = self.plan.funcs[f].exits && text.throws;
         body.push_str(if text.throws && !exits { "?;\n" } else { ";\n" });
         if text.is_async {
             body.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");

@@ -339,7 +339,7 @@ impl Activation {
                 vm.burn(1)?;
             }
             if !own || vm.x.broken && self.turns(op) {
-                vm.poll(&[])?;
+                vm.poll_openly(&[])?;
             }
             if let Some(next) = self.step(vm, op)? {
                 vm.depth = self.depth;
@@ -734,8 +734,8 @@ impl Activation {
         let env = vm.funcs[me.at()].env;
         let afresh = self.fresh || self.odd || self.is_afresh(vm);
         if let (Some(index), false) = (made.index, afresh) {
+            // Whoever keeps or calls it asks whether its globals are those its compiled code is for.
             let f = Value::func(index);
-            vm.stray_globals(f, Value::table(env))?;
             vm.funcs[f.at()].env = env;
             return vm.push(f);
         }

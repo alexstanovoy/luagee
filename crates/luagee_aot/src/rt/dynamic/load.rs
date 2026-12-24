@@ -371,7 +371,7 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     if !preload.is_table() || vm.get(preload, name) == NIL {
         let module = vm.library_module(name)?;
         if module != NIL {
-            vm.put(MODULES, name, module)?;
+            vm.put_any(MODULES, name, module)?;
             return vm.ret(a, &[module]);
         }
     }

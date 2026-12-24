@@ -176,6 +176,16 @@ impl Vm {
         }
     }
 
+    /// [`Vm::poll`] where anybody's code may run: the finalizers that had to wait for that do.
+    pub(super) fn poll_openly(&mut self, live: &[Value]) -> R<()> {
+        self.poll(live)?;
+        let waits = self.is_watching() && !self.x.condemned.is_empty();
+        if waits && self.x.hosting == 0 && self.x.finalizing == 0 {
+            self.run_finalizers(live)?;
+        }
+        Ok(())
+    }
+
     /// [`Vm::poll`] in a program without finalizers and weak tables: nothing it can see happens.
     #[inline(always)]
     pub fn tidy(&mut self, live: &[Value]) -> R<()> {
@@ -183,13 +193,14 @@ impl Vm {
     }
 
     /// What a host's function holds nobody told the collector: it waits until that function is over. Nor does a finalizer
-    /// make way for others, unless it asks for a collection itself.
+    /// make way for others, unless it asks for a collection itself. And where code is loaded, one may be of that code:
+    /// then it must not run in the middle of a compiled function, which would not notice what it changes.
     #[inline(never)]
     #[cold]
     fn collect_unless_hosting(&mut self, live: &[Value]) -> R<()> {
         if self.x.hosting > 0 {
             self.check_ceiling()
-        } else if self.x.finalizing > 0 {
+        } else if self.x.finalizing > 0 || self.is_watching() {
             self.free_dead(live)
         } else {
             self.collect(live)
