@@ -222,7 +222,10 @@ impl Vm {
         if max <= 0 {
             return Ok((s, 0));
         }
-        self.with_text(|vm, copy| {
+        // They become no string together, so only the memory limits what they come to.
+        let lengths = [s, pattern, by].map(|text| self.str_len(text));
+        let total = lengths.into_iter().fold(0, usize::saturating_add);
+        self.with_text_up_to(total, |vm, copy| {
             for text in [s, pattern, by] {
                 vm.add_value(copy, text)?;
             }
