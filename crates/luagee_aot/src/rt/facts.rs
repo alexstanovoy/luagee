@@ -151,6 +151,17 @@ impl Writer {
         }
     }
 
+    /// Functions in ascending order, for a reader that may never ask for them.
+    pub fn functions(&mut self, numbers: &[usize]) {
+        let (mut list, mut before) = (Writer::default(), 0);
+        for n in numbers {
+            list.number(n - before);
+            before = *n;
+        }
+        self.number(list.0.len());
+        self.raw(&list.0);
+    }
+
     pub fn raw(&mut self, written: &[u8]) {
         self.0.extend_from_slice(written);
     }
@@ -209,6 +220,31 @@ impl Reader {
         }
         list
     }
+
+    fn functions(&mut self) -> Functions {
+        let count = self.number().min(self.0.len());
+        let (list, rest) = self.0.as_slice().split_at(count);
+        self.0 = rest.iter();
+        Functions(list)
+    }
+}
+
+/// The numbers of some functions, as they were written: they matter only once a fact is true no more.
+#[derive(Clone, Copy, Debug, Default)]
+struct Functions(&'static [u8]);
+
+impl Functions {
+    fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn read_into(self, all: &mut Vec<u32>) {
+        let (mut from, mut before) = (Reader::new(self.0), 0);
+        while from.left() > 0 {
+            before += from.wide() as u32;
+            all.push(before);
+        }
+    }
 }
 
 /// What a place may hold.
@@ -230,7 +266,7 @@ struct Place {
     /// Some code goes by when it was set.
     ordered: bool,
     broken: bool,
-    needed: Vec<u32>,
+    needed: Functions,
 }
 
 /// The places of a class of tables, by the numbers of the facts; 0 is none.
@@ -260,7 +296,7 @@ struct FunctionFacts {
     /// One more than the most there may be; 0 when there is no limit.
     extra_end: usize,
     globals: u32,
-    callers: Vec<u32>,
+    callers: Functions,
     /// Something it relies on, or a function it calls does, is true no more.
     unsound: bool,
     /// The code of a module ran.
@@ -307,12 +343,11 @@ impl Watch {
                 match (watch.classes.get_mut(class), tag) {
                     (Some(facts), FIELD) => {
                         let name = Value(from.wide());
-                        let slot = layouts[class].iter().position(|key| *key == name);
-                        facts.fields.push(Field {
-                            name,
-                            place,
-                            slot: slot.unwrap_or(usize::MAX),
-                        });
+                        let slot = from.number().wrapping_sub(1);
+                        debug_assert!(
+                            slot == usize::MAX || layouts[class].get(slot) == Some(&name)
+                        );
+                        facts.fields.push(Field { name, place, slot });
                     }
                     (Some(facts), _) if tag <= META => facts.own[tag] = place,
                     _ => {}
@@ -355,7 +390,7 @@ impl Watch {
             ordered: tag % 2 == 1,
             kind: from.number() as u32,
             broken: false,
-            needed: from.list(),
+            needed: from.functions(),
         });
         Some((tag / 2, self.places.len() as u32 - 1))
     }
@@ -364,12 +399,11 @@ impl Watch {
     fn size(&self) -> usize {
         let kinds = self.kinds.iter();
         let kinds = kinds.map(|k| 12 + 2 * k.texts.len() + k.tables.len() + k.functions.len());
-        let places = self.places.iter().map(|p| 8 + p.needed.len());
         let classes = self.classes.iter();
         let classes = classes.map(|c| 18 + 6 * c.fields.len() + c.order.len());
         let functions = self.functions.iter();
-        let functions = functions.map(|f| 24 + f.params.len() + f.callers.len());
-        let words = kinds.sum::<usize>() + places.sum::<usize>() + classes.sum::<usize>();
+        let functions = functions.map(|f| 24 + f.params.len());
+        let words = kinds.sum::<usize>() + 8 * self.places.len() + classes.sum::<usize>();
         4 * (words + functions.sum::<usize>() + 2 * self.variables.len())
     }
 
@@ -380,7 +414,8 @@ impl Watch {
         if std::mem::replace(&mut own.broken, true) {
             return false;
         }
-        let needed = std::mem::take(&mut own.needed);
+        let mut needed = Vec::new();
+        own.needed.read_into(&mut needed);
         self.mark(needed)
     }
 
@@ -391,7 +426,7 @@ impl Watch {
                 && !std::mem::replace(&mut facts.unsound, true)
             {
                 any = true;
-                next.append(&mut facts.callers);
+                facts.callers.read_into(&mut next);
             }
         }
         any
@@ -569,7 +604,7 @@ impl FunctionFacts {
             (facts.extra_min, facts.extra_end) = (from.number(), from.number());
         }
         facts.globals = from.number() as u32;
-        facts.callers = from.list();
+        facts.callers = from.functions();
         facts
     }
 }
@@ -1206,16 +1241,21 @@ mod tests {
 
     #[test]
     fn a_broken_place_marks_whoever_leads_to_a_function_that_relied_on_it() {
-        let function = |callers: &[u32]| FunctionFacts {
+        let written = |numbers: &[usize]| {
+            let mut out = Writer::default();
+            out.functions(numbers);
+            Reader::new(out.done().leak()).functions()
+        };
+        let function = |callers: &[usize]| FunctionFacts {
             flags: REACHED,
-            callers: callers.to_vec(),
+            callers: written(callers),
             ..FunctionFacts::default()
         };
         let mut watch = Watch {
             places: vec![
                 Place::default(),
                 Place {
-                    needed: vec![2],
+                    needed: written(&[2]),
                     ..Place::default()
                 },
             ],

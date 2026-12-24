@@ -192,7 +192,7 @@ impl Facts<'_, '_> {
         let ordered = self.flow.order.is_relied_on(loc);
         out.number(tag * 2 + usize::from(ordered));
         out.number(kind);
-        out.list(&needed.into_iter().collect::<Vec<_>>());
+        out.functions(&needed.into_iter().collect::<Vec<_>>());
         true
     }
 
@@ -247,9 +247,8 @@ impl Facts<'_, '_> {
                 let kind = self.kind(&named.clone().or(&Ty::NIL));
                 out.number(told::FIELD * 2);
                 out.number(kind);
-                out.list(&needed.into_iter().collect::<Vec<_>>());
-                let value = (self.value_of)(&name);
-                out.wide(value);
+                out.functions(&needed.into_iter().collect::<Vec<_>>());
+                self.name(out, c, &name);
             }
         }
         let mut fields: Vec<(Name, LocId)> = class.fields.clone();
@@ -260,23 +259,28 @@ impl Facts<'_, '_> {
             let mut own = Writer::default();
             let ty = self.flow.locs[loc].ty.clone().or(&named);
             if self.place_of(&mut own, told::FIELD, loc, ty, !there || forgets) {
-                let own = own.done();
-                let value = (self.value_of)(&name);
-                out.raw(&own);
-                out.wide(value);
+                out.raw(&own.done());
+                self.name(out, c, &name);
             }
         }
     }
 
+    /// The name of a field, and one more than its slot; 0 for a hash entry.
+    fn name(&mut self, out: &mut Writer, c: ClassId, name: &Name) {
+        let value = (self.value_of)(name);
+        out.wide(value);
+        out.number(self.slot(c, name).map_or(0, |slot| slot + 1));
+    }
+
+    fn slot(&self, c: ClassId, name: &Name) -> Option<usize> {
+        let names = &self.plan.layouts[self.plan.classes[c].layout];
+        names.iter().position(|own| own.as_ref() == Some(name))
+    }
+
     /// The slots of a class strangers know, in the order the program first names their fields.
     fn order(&mut self, out: &mut Writer, c: ClassId) {
-        let names = &self.plan.layouts[self.plan.classes[c].layout];
-        let class = &self.flow.classes[c];
-        let slot = |(name, _): &(Name, LocId)| {
-            let same = |other: &Option<Name>| other.as_ref() == Some(name);
-            names.iter().position(same)
-        };
-        let slots: Vec<usize> = class.fields.iter().filter_map(slot).collect();
+        let fields = self.flow.classes[c].fields.iter();
+        let slots: Vec<usize> = fields.filter_map(|(name, _)| self.slot(c, name)).collect();
         if !slots.is_empty() && self.flow.is_known_to_strangers(c) {
             out.number(told::ORDER * 2);
             out.number(slots.len());
@@ -360,7 +364,7 @@ impl Facts<'_, '_> {
             let kind = self.kind(&env);
             out.number(kind);
             let callers: BTreeSet<FuncId> = info.callers.iter().map(|caller| caller.func).collect();
-            out.list(&callers.into_iter().collect::<Vec<_>>());
+            out.functions(&callers.into_iter().collect::<Vec<_>>());
         }
     }
 
