@@ -1,0 +1,197 @@
+-- Loaded code changes tables that compiled code relies on. Every case is a program of its own, after these lines.
+local function run(text, ...) return assert(loadstring(text .. " --" .. tostring(1)))(...) end
+
+--- a field gets another type
+local point = { x = 1, y = 2 }
+local function length() return point.x * point.x + point.y * point.y end
+print(length())
+run("(...).x = '3'", point)
+print(length())
+run("(...).y = {}", point)
+print(pcall(length))
+
+--- a field is removed
+local point = { x = 1, y = 2 }
+local function sum() return point.x + point.y end
+print(sum())
+run("(...).y = nil", point)
+print(pcall(sum))
+print(point.x, point.y)
+
+--- a field static code asks for in vain appears
+local item = { name = "stone" }
+local function describe() if item.weight then return item.name .. " of " .. item.weight end return item.name end
+print(describe())
+run("(...).weight = 5", item)
+print(describe())
+
+--- one of many tables of a class is changed
+local function new(v) return { value = v, next = false } end
+local a, b = new(1), new(2)
+a.next = b
+local function total(node) local s = 0 while node do s = s + node.value node = node.next end return s end
+print(total(a))
+run("(...).value = 2.5", b)
+print(total(a))
+run("(...).next = { value = 10, next = { value = 'x' } }", b)
+print(pcall(total, a))
+
+--- a table made by loaded code takes the place of a known one
+local config = { size = { width = 2, height = 3 } }
+Config = config
+local function area() return config.size.width * config.size.height end
+print(area())
+run("Config.size = { height = 5, width = 4, depth = 6 }")
+print(area())
+run("Config.size = { width = '7', height = 2 }")
+print(area())
+run("Config.size = nil")
+print(pcall(area))
+
+--- a table of one class is put where one of another is known
+local cat, dog = { sound = "meow", lives = 9 }, { sound = "woof", owner = "somebody" }
+Pets = { first = cat, second = dog }
+local function talk() return Pets.first.sound .. Pets.first.lives .. " " .. Pets.second.sound .. Pets.second.owner end
+print(talk())
+run("Pets.first, Pets.second = Pets.second, Pets.first")
+print(pcall(talk))
+run("Pets.first.lives, Pets.second.owner = 1, 'nobody'")
+print(talk())
+
+--- items get other types
+local list = { 1, 2, 3 }
+local function sum() local s = 0 for i = 1, #list do s = s + list[i] end return s end
+print(sum())
+run("(...)[2] = 2.5", list) print(sum())
+run("(...)[2] = '20'", list) print(sum())
+run("(...)[2] = {}", list) print(pcall(sum))
+
+--- items are inserted and removed and moved
+local list = { 1, 2, 3 }
+local function all() local s = "" for i = 1, #list do s = s .. list[i] .. " " end return s end
+print(all())
+run("table.insert(..., 4) table.insert(..., 1, 0)", list) print(all())
+run("table.remove(..., 2)", list) print(all())
+run("table.insert(..., 'word')", list) print(all())
+run("for i = 1, 100 do (...)[i] = nil end", list) print(all(), #list)
+
+--- a gap is made in a list
+local list = {}
+for i = 1, 10 do list[i] = i end
+local function sum() local s = 0 for i = 1, 10 do s = s + (list[i] or 0) end return s end
+print(sum())
+run("(...)[5] = nil", list) print(sum(), list[5])
+run("(...)[1000000] = 7", list) print(sum(), list[1000000])
+
+--- a list gets keys of every kind
+local list = { "a", "b" }
+local function use() local n = 0 for k, v in pairs(list) do n = n + 1 end return #list, n, list[1] end
+print(use())
+run("local t = ... t.x = 1 t[1.5] = 2 t[true] = 3 t[t] = 4 t[-1] = 5", list) print(use())
+
+--- a list is sorted by loaded code while it is read
+local list = { 3, 1, 2 }
+local function first_two() local a = list[1] run("table.sort(...)", list) return a, list[1], list[2] end
+print(first_two())
+
+--- a table is changed while compiled code lists it
+local t = { a = 1, b = 2, c = 3 }
+local function walk()
+  local n, s = 0, 0
+  for k, v in pairs(t) do n = n + 1 s = s + v if n == 1 then run("local t, k = ... for other in pairs(t) do if other ~= k then t[other] = nil end end", t, k) end end
+  return n
+end
+print(walk())
+
+--- values change while compiled code lists a table
+local t = { 1, 2, 3 }
+local function walk()
+  local s = {}
+  for i, v in ipairs(t) do s[#s + 1] = tostring(v) if i == 1 then run("(...)[2] = 'two' (...)[3] = nil", t) end end
+  return table.concat(s, " ")
+end
+print(walk())
+
+--- a set of names is listed by static code and grows
+local set = { red = 1, green = 2 }
+local function names() local l = {} for k in pairs(set) do l[#l + 1] = tostring(k) end table.sort(l) return table.concat(l, " ") end
+print(names())
+run("(...).blue = 3 (...)[7] = 4", set) print(names())
+run("(...).red = nil", set) print(names())
+
+--- a table is listed by loaded code
+local object = { b = 2, a = 1 }
+object.c = 3
+local function sum() return object.a + object.b + object.c end
+print(sum())
+print(run("local l = {} for k, v in pairs(...) do l[#l + 1] = k .. '=' .. v end table.sort(l) return table.concat(l, ' ')", object))
+object.b = nil
+print(run("local l = {} for k, v in pairs(...) do l[#l + 1] = k .. '=' .. v end table.sort(l) return table.concat(l, ' ')", object))
+print(run("return next({}), next(...) ~= nil", object))
+
+--- a table with fields at fixed places is cleared while it is listed
+local object = { a = 1, b = 2, c = 3 }
+local function left() return object.a, object.b, object.c end
+print(left())
+run("for k in pairs(...) do (...)[k] = nil end", object)
+print(left())
+print(run("return next(...)", object))
+
+--- a fixed field is written under a key made at run time
+local object = { alpha = 1, beta = 2 }
+local function read() return object.alpha + object.beta end
+print(read())
+run("(...)['al' .. 'pha'] = 10 rawset(..., 'be' .. 'ta', 20)", object) print(read())
+print(run("return (...)['al' .. 'pha'], rawget(..., 'beta'), rawget(..., 'gamma')", object))
+
+--- objects of both sides meet in one list
+local list = {}
+local function add(v) list[#list + 1] = { v = v, twice = function(self) return self.v * 2 end } end
+local function total() local s = 0 for i = 1, #list do s = s + list[i]:twice() end return s end
+add(1) add(2)
+print(total())
+run("local l = ... l[#l + 1] = { v = 10, twice = function(self) return self.v * 200 end }", list)
+print(total())
+add(3)
+print(total())
+
+--- loaded code keeps tables of a class and changes them much later
+local kept = {}
+local function make(i) local t = { id = i, tag = "t" .. i } run("Kept = Kept or {} Kept[#Kept + 1] = ...", t) return t end
+for i = 1, 3 do kept[i] = make(i) end
+local function ids() local s = 0 for i = 1, 3 do s = s + kept[i].id end return s end
+print(ids())
+run("Kept[2].id = 'two' Kept[3].tag = nil")
+print(pcall(ids))
+print(kept[1].tag, kept[2].id, kept[3].tag)
+
+--- a large constructor's table is changed
+local data = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, name = "tens", unit = "none", first = 10, last = 180 }
+local function sum() local s = 0 for i = 1, #data do s = s + data[i] end return s + data.first + data.last end
+print(sum(), data.name)
+run("local t = ... t[18] = nil t.last = 0.5 t.name = 7", data)
+print(sum(), data.name)
+
+--- library functions of loaded code write into known tables
+local a, b = { 1, 2, 3 }, { 4, 5, 6 }
+local function sum() local s = 0 for i = 1, 3 do s = s + a[i] + b[i] end return s end
+print(sum())
+run("local a, b = ... if table.move then table.move(a, 1, 2, 2, b) else b[2], b[3] = a[1], a[2] end", a, b) print(sum())
+run("local a, b = ... table.sort(b, function(x, y) return x > y end)", a, b) print(sum(), b[1])
+run("local a, b = ... b[1] = 'x' table.sort(a, function(x, y) return x > y end)", a, b) print(pcall(sum))
+
+--- a table that holds itself is given away
+local loop = { depth = 1 }
+loop.me = loop
+local function deep() return loop.me.me.me.depth end
+print(deep())
+run("local t = ... t.me = { me = { me = { depth = 'other' } } }", loop)
+print(deep())
+
+--- weak keys appear on a table compiled code fills
+local cache = {}
+local function fill(n) for i = 1, n do cache[i] = { i } end local c = 0 for i = 1, n do if cache[i] then c = c + 1 end end return c end
+print(fill(5))
+run("setmetatable(..., { __mode = 'v' })", cache)
+collectgarbage() collectgarbage()
+print(cache[1], cache[5])

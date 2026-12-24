@@ -1,0 +1,186 @@
+-- Loaded code changes metatables that compiled code relies on. Every case is a program of its own, after these lines.
+local function run(text, ...) return assert(loadstring(text .. " --" .. tostring(1)))(...) end
+
+--- a table without a metatable gets one
+local t = { 1, 2 }
+local function read(i) return t[i] end
+print(read(1), read(9))
+run("setmetatable(..., { __index = function(_, k) return 'none at ' .. k end })", t)
+print(read(1), read(9))
+run("setmetatable(..., nil)", t)
+print(read(9))
+
+--- a method is replaced in the class
+local Account = {} Account.__index = Account
+function Account.new(b) return setmetatable({ balance = b }, Account) end
+function Account:deposit(v) self.balance = self.balance + v return self.balance end
+local account = Account.new(10)
+local function pay(n) local last for i = 1, n do last = account:deposit(i) end return last end
+print(pay(3))
+run("local A = ... local old = A.deposit A.deposit = function(self, v) return old(self, v * 100) end", Account)
+print(pay(3))
+run("(...).deposit = nil", Account)
+print(pcall(pay, 1))
+
+--- an object gets a method of its own
+local Class = {} Class.__index = Class
+function Class:name() return "class" end
+local one, two = setmetatable({}, Class), setmetatable({}, Class)
+local function names() return one:name() .. " " .. two:name() end
+print(names())
+run("(...).name = function() return 'own' end", two)
+print(names())
+
+--- an object gets another class
+local Cat, Dog = {}, {} Cat.__index, Dog.__index = Cat, Dog
+function Cat:speak() return "meow" end
+function Dog:speak() return "woof" end
+local pet = setmetatable({}, Cat)
+local function speak() return pet:speak() end
+print(speak(), Dog.speak())
+run("setmetatable(...)", pet, Dog)
+print(speak())
+run("setmetatable(..., { __index = { speak = function() return 'moo' end } })", pet)
+print(speak())
+run("setmetatable(..., nil)", pet)
+print(pcall(speak))
+
+--- the class a class inherits from is changed
+local Base = {} Base.__index = Base
+function Base:who() return "base" end
+local Derived = setmetatable({}, { __index = Base }) Derived.__index = Derived
+local object = setmetatable({}, Derived)
+local function who() return object:who() end
+print(who())
+run("getmetatable(...).__index = { who = function() return 'other base' end }", Derived)
+print(who())
+run("(...).who = function() return 'derived' end", Derived)
+print(who())
+
+--- operators appear and change
+local Vector = {} Vector.__index = Vector
+local function vector(x) return setmetatable({ x = x }, Vector) end
+Vector.__add = function(a, b) return vector(a.x + b.x) end
+local a, b = vector(1), vector(2)
+local function add() return (a + b).x end
+local function less() return a < b end
+print(add(), pcall(less))
+run("local V = ... V.__add = function() return { x = 'added' } end V.__lt = function() return true end", Vector)
+print(add(), pcall(less))
+run("(...).__add = nil", Vector)
+print(pcall(add))
+
+--- equality and order and length and concat are given handlers
+local mt = {}
+local a, b = setmetatable({}, mt), setmetatable({}, mt)
+local function all() return a == b, a ~= b, #a, pcall(function() return a <= b end) end
+print(all())
+run([[local mt = ...
+  mt.__eq = function() return true end
+  mt.__le = function() return true end
+  mt.__len = function() return 42 end
+  mt.__concat = function() return 'joined' end
+  mt.__unm = function() return 'negated' end]], mt)
+print(all())
+print(pcall(function() return a .. b, -a end))
+
+--- tables become callable
+local mt = {}
+local t = setmetatable({}, mt)
+local function call(...) return t(...) end
+print(pcall(call, 1))
+run("(...).__call = function(self, ...) return select('#', ...), ... end", mt)
+print(call(1, nil, 3))
+
+--- writes are intercepted
+local t, seen = {}, {}
+local function write(k, v) t[k] = v return rawget(t, k) end
+print(write("a", 1))
+run("local t, seen = ... setmetatable(t, { __newindex = function(_, k, v) seen[#seen + 1] = k .. '=' .. tostring(v) end })", t, seen)
+print(write("a", 2), write("b", 3))
+print(table.concat(seen, " "))
+run("local t, seen = ... setmetatable(t, { __newindex = seen })", t, seen)
+print(write("c", 4), seen.c)
+
+--- a field at a fixed place is removed and its write is intercepted
+local mt = {}
+local t = setmetatable({ x = 1, y = 2 }, mt)
+local function bump() t.x = (t.x or 0) + 1 return t.x end
+print(bump())
+run("local t, mt = ... t.x = nil mt.__newindex = function(t, k, v) rawset(t, k, v * 100) end", t, mt)
+print(bump(), bump())
+
+--- a handler changes the type of the field being read
+local mt = { __index = function(t, k) return 1 end }
+local t = setmetatable({}, mt)
+local function sum() local s = 0 for i = 1, 4 do s = s + t[i] end return s end
+print(sum())
+run("local n = 0 (...).__index = function(t, k) n = n + 1 if n == 3 then return '0x10' end return n end", mt)
+print(sum())
+
+--- a handler of loaded code changes a fact in the middle of an expression
+rate = 2
+local t = setmetatable({}, { __index = function(_, k) return k end })
+local function price(n) return rate * t[n] + rate end
+print(price(3))
+run("getmetatable(...).__index = function(_, k) rate = 'x' .. k rate = 10 rate = 0.5 return k end", t)
+print(price(3), price(4))
+
+--- a handler of a pure operator changes a global
+unit = 1
+local mt = { __add = function(a, b) return 5 end }
+local v = setmetatable({}, mt)
+local function twice() local a = v + 1 local b = unit local c = v + 1 return a + b + c + unit end
+print(twice())
+run("(...).__add = function() unit = unit .. '0' return 7 end", mt)
+print(twice())
+
+--- the metatable is protected
+local t = setmetatable({}, { __metatable = "locked" })
+local function get() return getmetatable(t) end
+print(get())
+print(pcall(run, "setmetatable(..., {})", t))
+print(get())
+
+--- a protected field appears in a known metatable
+local mt = {}
+local t = setmetatable({}, mt)
+local function get() return getmetatable(t) == mt, pcall(setmetatable, t, mt) == true end
+print(get())
+run("(...).__metatable = 'mine'", mt)
+print(get())
+print(getmetatable(t))
+
+--- tostring is given a handler
+local mt = {}
+local t = setmetatable({}, mt)
+local function show() return (tostring(t):gsub("0x%x+", "address")) end
+print(show())
+run("(...).__tostring = function() return 'shown' end", mt)
+print(show())
+
+--- __index becomes a chain of both sides
+local Base = { deep = "deep" }
+local Middle = setmetatable({}, { __index = Base })
+local top = setmetatable({}, { __index = Middle })
+local function get() return top.deep, top.shallow end
+print(get())
+run("local Middle = ... setmetatable(Middle, { __index = function(t, k) return k .. ' of loaded code' end })", Middle)
+print(get())
+
+--- a metatable used by many is emptied
+local mt = { __index = { a = 1 }, __len = function() return 3 end }
+local list = {}
+for i = 1, 3 do list[i] = setmetatable({}, mt) end
+local function sum() local s = 0 for i = 1, 3 do s = s + (list[i].a or 0) end return s end
+print(sum())
+run("for k in pairs(...) do (...)[k] = nil end", mt)
+print(sum())
+
+--- a finalizer of loaded code changes a global
+flag = 1
+local function read(n) local s = 0 for i = 1, n do s = s + flag end return s end
+print(read(3))
+run("local p = newproxy(true) getmetatable(p).__gc = function() flag = 'collected' end")
+collectgarbage() collectgarbage()
+print(flag == "collected" or flag == 1, pcall(function() return #(flag .. "") > 0 end))
