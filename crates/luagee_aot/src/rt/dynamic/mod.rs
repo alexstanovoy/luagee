@@ -59,14 +59,28 @@ pub struct Loading {
     pub(crate) load: fn(&mut Vm, &[u8], Value) -> R<Loaded>,
     pub(super) call: fn(&mut Vm, Loader, Args) -> R<usize>,
     pub(super) resumable: async_rt::Entry,
+    /// What the compiler tells of the program's own places, for the runtime to watch what loaded code stores there.
+    pub(super) watched: Option<&'static super::facts::Watched>,
 }
 
-pub static LOADING: Loading = Loading {
-    open: load::open,
-    load: load::load,
-    call: load::call,
-    resumable: run::enter_suspendable,
-};
+pub static LOADING: Loading = Loading::new(None);
+
+impl Loading {
+    /// The same for a program whose places are watched.
+    pub const fn watching(watched: &'static super::facts::Watched) -> Loading {
+        Loading::new(Some(watched))
+    }
+
+    const fn new(watched: Option<&'static super::facts::Watched>) -> Loading {
+        Loading {
+            open: load::open,
+            load: load::load,
+            call: load::call,
+            resumable: run::enter_suspendable,
+            watched,
+        }
+    }
+}
 
 /// What a program holds that loads code.
 #[derive(Default)]

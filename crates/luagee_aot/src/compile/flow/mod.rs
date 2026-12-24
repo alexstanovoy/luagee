@@ -398,6 +398,8 @@ pub struct Flow<'a> {
     anyone: FuncId,
     /// Where it does.
     anything: usize,
+    /// Those that make such calls.
+    through_anyone: BTreeSet<FuncId>,
     /// Raised values, and what coroutines pass in and out.
     thrown: LocId,
     into: LocId,
@@ -467,6 +469,7 @@ impl<'a> Flow<'a> {
             within: 0,
             anyone: 0,
             anything: 0,
+            through_anyone: BTreeSet::new(),
             thrown: 0,
             into: 0,
             out: 0,
@@ -575,6 +578,8 @@ impl<'a> Flow<'a> {
                 effect.extend(callers.iter().map(|caller| caller.site));
             }
         }
+        self.through_anyone
+            .extend(callers.iter().map(|caller| caller.func));
         for info in &mut self.infos {
             let before = info.callers.len();
             info.callers.retain(|caller| caller.func != self.anyone);
@@ -979,6 +984,16 @@ impl<'a> Flow<'a> {
                 self.move_loc(from, to);
             }
         }
+    }
+
+    /// The functions whose walks have read a place.
+    pub fn readers_of(&self, place: &Loc) -> BTreeSet<FuncId> {
+        let mut readers: BTreeSet<FuncId> = place.readers.iter().copied().collect();
+        if readers.remove(&self.anyone) {
+            readers.extend(self.through_anyone.iter());
+        }
+        readers.retain(|f| self.infos[*f].reached);
+        readers
     }
 
     fn move_loc(&mut self, from: LocId, to: LocId) {

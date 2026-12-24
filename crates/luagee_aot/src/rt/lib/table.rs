@@ -41,7 +41,7 @@ const PIVOT: usize = 2;
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let array = vm.check_int(a, 0)?.clamp(0, 1 << 12) as usize;
     let keys = vm.check_int(a, 1)?.clamp(0, 1 << 12) as usize;
-    let t = vm.table_with(array, keys)?;
+    let t = vm.making(|vm| vm.table_made(array, keys))?;
     vm.ret(a, &[t])
 }
 
@@ -75,7 +75,7 @@ fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let (end, keys) = vm.shape(t);
-    let copy = vm.table_with(end, keys)?;
+    let copy = vm.making(|vm| vm.table_made(end, keys))?;
     if let Ok([from, to]) = vm.tables.get_disjoint_mut([t.at(), copy.at()]) {
         to.arr.extend_from_slice(&from.arr[..end]);
     }

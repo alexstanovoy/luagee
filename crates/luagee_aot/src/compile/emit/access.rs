@@ -40,7 +40,7 @@ impl Emit<'_, '_> {
     }
 
     fn metas(&self, c: ClassId) -> Ty {
-        self.flow.locs[self.flow.classes[c].meta].ty.without(NIL)
+        self.place(self.flow.classes[c].meta).without(NIL)
     }
 
     /// The slot of a constant field, when all tables of a type have it in one; `Some(None)` is a field none has.
@@ -66,7 +66,7 @@ impl Emit<'_, '_> {
         let live = self.flow.classes[c]
             .fields
             .iter()
-            .filter(|(_, loc)| !self.flow.locs[*loc].ty.is_bottom());
+            .filter(|(_, loc)| !self.place(*loc).is_bottom());
         live.map(|(n, _)| n)
             .position(|n| &n[..] == name)
             .unwrap_or(0)
@@ -168,7 +168,7 @@ impl Emit<'_, '_> {
     /// Whether every table of a class has a metatable where `id` is evaluated.
     fn has_meta(&self, c: ClassId, id: usize) -> bool {
         let class = &self.flow.classes[c];
-        let meta = &self.flow.locs[class.meta].ty;
+        let meta = self.place(class.meta);
         let set = class.once && self.flow.order.is_set(self.cur, id, class.meta);
         !meta.is_bottom() && !meta.has(NIL) && (!class.bare || set)
     }
@@ -176,11 +176,11 @@ impl Emit<'_, '_> {
     /// Whether every table of a class has a field where `id` is evaluated.
     fn always_has(&self, c: ClassId, name: &[u8], id: usize) -> bool {
         let class = &self.flow.classes[c];
-        let Some(loc) = self.flow.find_field(c, name) else {
+        let Some(loc) = self.find_field(c, name) else {
             return false;
         };
         let set = class.once && self.flow.order.is_set(self.cur, id, loc);
-        let ty = &self.flow.locs[loc].ty;
+        let ty = self.place(loc);
         let kept = !class.dynamic && !self.flow.forgets(c);
         (set || class.born.contains(name)) && !ty.has(NIL) && !ty.is_bottom() && kept
     }
@@ -189,11 +189,11 @@ impl Emit<'_, '_> {
     pub(super) fn event(&self, metas: &Ty, event: &[u8], id: usize) -> (Ty, bool) {
         let (mut handler, mut sure) = (Ty::BOTTOM, true);
         for m in self.flow.classes_of(metas) {
-            if let Some(loc) = self.flow.find_field(m, event) {
-                handler.join(&self.flow.locs[loc].ty);
+            if let Some(loc) = self.find_field(m, event) {
+                handler.join(self.place(loc));
             }
             if self.flow.classes[m].dynamic {
-                handler.join(&self.flow.locs[self.flow.classes[m].named].ty);
+                handler.join(self.place(self.flow.classes[m].named));
             }
             sure &= self.always_has(m, event, id);
         }
@@ -215,11 +215,11 @@ impl Emit<'_, '_> {
     fn may_have(&self, classes: &[ClassId], key: &Ty) -> bool {
         classes.iter().any(|c| {
             let class = &self.flow.classes[*c];
-            let holds = |loc: usize| !self.flow.locs[loc].ty.is_bottom();
+            let holds = |loc: usize| !self.place(loc).is_bottom();
             let named = match key.strings() {
                 Some(names) => {
                     let mut names = names.iter();
-                    names.any(|n| self.flow.find_field(*c, n).is_some_and(holds))
+                    names.any(|n| self.find_field(*c, n).is_some_and(holds))
                         || (class.dynamic && holds(class.named))
                 }
                 None => key.has(STR) && holds(class.all),
@@ -824,7 +824,7 @@ impl Emit<'_, '_> {
 
     /// Whether tables that a constructor makes hold items, and may do so in any way that is quick.
     fn is_loose(&self, ty: &Ty) -> bool {
-        let holds = |c: ClassId| !self.flow.locs[self.flow.classes[c].elem].ty.is_bottom();
+        let holds = |c: ClassId| !self.place(self.flow.classes[c].elem).is_bottom();
         let classes = self.flow.classes_of(ty);
         classes.iter().all(|&c| holds(c) && self.flow.is_loose(c))
     }
@@ -834,21 +834,22 @@ impl Emit<'_, '_> {
         let list = format!("[{}]", codes.join(", "));
         let c = self.flow.classes_of(ty).first().copied().unwrap_or(0);
         let plan = &self.plan.classes[c];
-        let (slots, layout) = (plan.slots.is_some(), plan.layout);
+        let (slots, layout, number) = (plan.slots.is_some(), plan.layout, plan.number());
         let more = self.plan.layouts[layout]
             .len()
             .saturating_sub(crate::rt::SLOTS);
         let keys = if slots { 0 } else { keys };
         if let Some(index) = plan.index {
             self.line(&format!(
-                "vm.init_table({index}, {layout}, {more}, &{list}, {keys});"
+                "vm.init_table({index}, {number}, {more}, &{list}, {keys});"
             ));
             return self.constant(Value::table(index as u32), ty);
         }
         let code = match (codes.is_empty(), more, keys) {
-            (true, 0, 0) => format!("vm.new_table({layout})"),
+            (true, 0, 0) => format!("vm.new_table({number})"),
             (false, 0, 0) if layout == 0 => format!("vm.table_of(&{list})"),
-            _ => format!("vm.make_table({layout}, {more}, &{list}, {keys})"),
+            (false, 0, 0) if plan.plain => format!("vm.table_in({number}, &{list})"),
+            _ => format!("vm.make_table({number}, {more}, &{list}, {keys})"),
         };
         self.bind(&code, Repr::Value, ty.clone())
     }

@@ -5,6 +5,7 @@
 //! [`Error`] that names the file, the line and the expression.
 
 pub mod emit;
+pub mod facts;
 pub mod flow;
 pub mod hir;
 mod map;

@@ -6,6 +6,7 @@ use luagee::aot::{module_name, shown};
 use super::super::call::{Args, Entry};
 use super::super::dynamic::Loader;
 use super::super::error::{Kind, R, Thrown};
+use super::super::facts::USER_METAS;
 use super::super::fuel::{BYTES, VALUES};
 use super::super::table::PROXY;
 use super::super::value::{FALSE, NIL, TRUE, Value};
@@ -210,8 +211,9 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let meta = match model {
         NIL | FALSE => 0,
         TRUE => {
-            let meta = vm.table_with(0, 0)?;
+            let meta = vm.making(|vm| vm.table_made(0, 0))?;
             vm.tm(meta).flags |= PROXY;
+            vm.stray_special(USER_METAS, meta)?;
             meta.at() as u32
         }
         _ => match vm.meta(model) {
@@ -719,11 +721,12 @@ impl Vm {
     }
 
     /// An error that goes from one protected call to the next leaves garbage at each. In a program whose code is all
-    /// known, its compiler says where that is collected.
+    /// known, its compiler says where that is collected; and so it does for the code it knows of any program that is
+    /// watched, where the evaluator looks for garbage itself.
     fn clear_away(&mut self, error: Value) -> R<()> {
         match self.x.program.loading {
-            Some(_) => self.poll(&[error]),
-            None => Ok(()),
+            Some(_) if !self.is_watching() => self.poll(&[error]),
+            _ => Ok(()),
         }
     }
 

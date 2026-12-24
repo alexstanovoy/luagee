@@ -728,11 +728,11 @@ impl Emit<'_, '_> {
     /// Whether some metatable a table may have now forbids changing it.
     pub(super) fn is_protected(&self, t: &Ty) -> bool {
         self.flow.classes_of(t).iter().any(|c| {
-            let metas = &self.flow.locs[self.flow.classes[*c].meta].ty;
+            let metas = self.place(self.flow.classes[*c].meta);
             self.flow.classes_of(metas).iter().any(|m| {
-                let field = self.flow.find_field(*m, b"__metatable");
+                let field = self.find_field(*m, b"__metatable");
                 self.flow.classes[*m].dynamic
-                    || field.is_some_and(|loc| !self.flow.locs[loc].ty.is_bottom())
+                    || field.is_some_and(|loc| !self.place(loc).is_bottom())
             })
         })
     }

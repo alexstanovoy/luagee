@@ -248,7 +248,7 @@ impl Emit<'_, '_> {
             Store::Local => format!("x{var}"),
             Store::Static(k) => {
                 self.text.vm = true;
-                if own == Repr::Int {
+                if own == Repr::Int && !plan.watched {
                     return self.bind(&format!("vm.n[{k}]"), Repr::Int, ty);
                 }
                 return self.bind_value(&format!("vm.s[{k}]"), ty);
@@ -280,7 +280,7 @@ impl Emit<'_, '_> {
 
     /// The type of the table a function's globals are in.
     pub(super) fn environment(&self) -> &Ty {
-        &self.flow.locs[self.flow.infos[self.cur].env].ty
+        self.place(self.flow.infos[self.cur].env)
     }
 
     /// The table a function's globals are in.

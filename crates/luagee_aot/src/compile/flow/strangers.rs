@@ -182,6 +182,27 @@ impl Flow<'_> {
         Many::any(self.anything().unwrap_or_default())
     }
 
+    /// Whether a type allows any value there is.
+    pub fn holds_anything(&self, ty: &Ty) -> bool {
+        self.anything().is_some_and(|any| {
+            let mut both = ty.clone();
+            !both.join(&any)
+        })
+    }
+
+    /// The places that are no table's and no variable's, in the order the runtime knows them by.
+    pub fn special_places(&self) -> [LocId; 5] {
+        let none = &self.classes[0];
+        [self.thrown, self.into, self.out, none.meta, none.other]
+    }
+
+    /// The class of the tables that a call of the library makes, in a program where the runtime must know it.
+    pub fn made_by_library(&self, site: usize) -> Option<ClassId> {
+        self.strangers.as_ref()?;
+        let c = self.class(*self.class_of.get(&site)?);
+        self.classes[c].foreign.then_some(c)
+    }
+
     // --- errors of theirs -----------------------------------------------------------------------------------
 
     /// Notes that an error nobody knows may come up here.
@@ -427,7 +448,9 @@ impl Flow<'_> {
         }
         for loc in &mut self.locs {
             loc.growths = 0;
+            loc.readers.clear();
         }
+        self.through_anyone.clear();
         // What runs once, and when, is found again: wider types may lead to more calls.
         self.order = Order::default();
         self.calls.clear();

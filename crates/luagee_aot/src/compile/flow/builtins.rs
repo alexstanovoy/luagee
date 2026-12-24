@@ -83,6 +83,9 @@ impl Flow<'_> {
             "__index",
             &Ty::obj(lib::BUFFER_META.at() as Obj),
         );
+        if self.strangers.is_some() {
+            self.seed(lib::BUFFER_META.at(), "__metatable", &Ty::STR);
+        }
         let string = lib::library("string").map_or(0, Value::at);
         self.seed(lib::STRING_META.at(), "__index", &Ty::obj(string as Obj));
         self.seed_host();
@@ -412,12 +415,15 @@ impl Flow<'_> {
             return loaded.or(&Ty::obj(lib::library(library).map_or(0, Value::at) as Obj));
         }
         if &name[..] == b"string.buffer" {
-            return loaded.or(&Ty::obj(lib::BUFFER.at() as Obj));
+            let module = Ty::obj(lib::BUFFER.at() as Obj);
+            self.note_loaded(name, &module);
+            return loaded.or(&module);
         }
         if let Some(extension) = name.strip_prefix(b"table.") {
             let extension = String::from_utf8_lossy(extension);
             if lib::function("table.*", &extension).is_some() {
                 let f = Ty::obj(builtin("table.*", &extension));
+                self.note_loaded(name, &f);
                 let table = lib::library("table").map_or(0, Value::at);
                 self.set_own(
                     table,
@@ -465,6 +471,15 @@ impl Flow<'_> {
         let own = if hosted { Ty::STR } else { Ty::string(name) };
         let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
         self.module_value(name, &given.unwrap_or_default(), site)
+    }
+
+    /// The library keeps what it brings in `package.loaded`, where strangers look, too.
+    fn note_loaded(&mut self, name: &Name, module: &Ty) {
+        if self.strangers.is_some() {
+            let loc = self.field(lib::LOADED.at(), name);
+            self.join(loc, module);
+            self.join(self.classes[lib::LOADED.at()].all, module);
+        }
     }
 
     fn read_field(&mut self, c: usize, name: &Name) -> Ty {

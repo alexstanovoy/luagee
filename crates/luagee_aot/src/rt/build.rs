@@ -3,10 +3,10 @@
 //! The array holds a table's items, then its keys each followed by a value. A value is a constant, a table in the same
 //! form, or a hole for one the code computed before.
 
-use super::Vm;
 use super::error::R;
 use super::table::SLOTS;
 use super::value::{NIL, Value};
+use super::{PLAIN, Vm};
 
 /// Such parts are values of nil's tag that no Lua value has: what they are is in the bits below it.
 const TAG: u64 = 0xfff9 << 48;
@@ -84,9 +84,10 @@ impl Vm {
         };
         let count = |shift: u32| (start >> shift) as usize & ((1 << COUNT) - 1);
         let (layout, items, keys) = ((start >> (2 * COUNT)) as u32, count(COUNT), count(0));
-        let more = self.x.program.layouts[layout as usize]
-            .len()
-            .saturating_sub(SLOTS);
+        let slots = self.x.program.layouts[layout as usize].len();
+        let more = slots.saturating_sub(SLOTS);
+        let plain = if slots == 0 && layout > 0 { PLAIN } else { 0 };
+        let layout = layout | plain;
         let t = match reserved {
             Some(index) => {
                 self.init_table(index as usize, layout, more, &[], keys);

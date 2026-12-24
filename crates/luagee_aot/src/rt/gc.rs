@@ -209,6 +209,9 @@ impl Vm {
     }
 
     fn free_dead(&mut self, live: &[Value]) -> R<()> {
+        if self.x.stress {
+            self.check_facts()?;
+        }
         self.x.epoch ^= FREE;
         self.x.round = self.x.round.wrapping_add(1);
         let mut m = Marker {

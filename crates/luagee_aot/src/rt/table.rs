@@ -181,7 +181,7 @@ pub struct Table {
     pub hash_len: u32,
     /// The metatable's index; 0 is none.
     pub meta: u32,
-    /// Which keys the slots hold; 0 is none.
+    /// Which keys the slots hold; 0 is none, and so is a number with [`PLAIN`](super::PLAIN) in it.
     pub layout: u32,
     /// Metamethods this table is known to lack as a metatable: forgotten by any write of a hash entry.
     pub absent: Cell<u16>,
@@ -211,6 +211,12 @@ impl Table {
     #[inline(always)]
     pub fn storage(&self) -> isize {
         bytes_of_array(&self.arr) + bytes_of(&self.more) + bytes_of(&self.hash)
+    }
+
+    /// Whether some of its fields are in slots.
+    #[inline(always)]
+    pub fn has_slots(&self) -> bool {
+        self.layout as i32 > 0
     }
 
     /// How many places iteration goes through.

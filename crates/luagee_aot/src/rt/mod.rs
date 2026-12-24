@@ -8,6 +8,7 @@ pub mod build;
 mod call;
 pub mod dynamic;
 mod error;
+pub mod facts;
 mod fuel;
 mod gc;
 mod r#gen;
@@ -143,7 +144,13 @@ pub struct Func {
     /// Its environment's table.
     pub env: u32,
     mark: u8,
+    /// It was made by code of the program that is to run once and ran again: it captured other variables than the ones
+    /// compiled code uses, and never runs as compiled.
+    pub fresh: bool,
 }
+
+/// In a table's `layout`: it has no slots, and the number only tells which class of tables it is one of.
+pub const PLAIN: u32 = 1 << 31;
 
 /// The first `proto` of library functions.
 pub const NATIVE: u32 = 1 << 31;
@@ -414,6 +421,11 @@ pub struct Cold {
     /// Collects at every chance.
     pub(crate) stress: bool,
     account: memory::Account,
+    /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
+    watch: Option<Box<facts::Watch>>,
+    pub broken: bool,
+    /// The class of the tables that the library makes in the call under way, when its caller knows one.
+    pub maker: u32,
 }
 
 /// What the cell of a coroutine that is not running holds.
@@ -494,6 +506,10 @@ impl Vm {
         assert!(opened.is_ok(), "nothing limits a new state");
         (program.open)(&mut vm);
         vm.tables[GLOBALS.at()].layout = program.global_layout;
+        if let Some(watched) = program.loading.and_then(|loading| loading.watched) {
+            let library = vm.tables.iter_mut().zip(watched.library);
+            library.for_each(|(table, number)| table.layout = *number);
+        }
         vm.x.account.aside += vm.measure() - vm.held();
         vm
     }
@@ -556,6 +572,9 @@ impl Vm {
             traces: Vec::new(),
             stress: false,
             account: memory::Account::default(),
+            watch: None,
+            broken: false,
+            maker: 0,
         };
         Vm {
             tables: Vec::new(),
@@ -633,6 +652,20 @@ impl Vm {
         Ok(t)
     }
 
+    /// The same for a table that the library makes for its caller.
+    pub fn table_made(&mut self, array: usize, keys: usize) -> R<Value> {
+        let t = self.table_with(array, keys)?;
+        self.tables[t.at()].layout = self.x.maker;
+        Ok(t)
+    }
+
+    /// Runs a function of the library that makes such tables: no later one is of the same class unless told so.
+    pub fn making<T>(&mut self, make: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+        let made = make(self);
+        self.x.maker = 0;
+        made
+    }
+
     /// A table holding `items` at 1..n.
     #[inline]
     pub fn table_of(&mut self, items: &[Value]) -> Value {
@@ -643,6 +676,14 @@ impl Vm {
             *arr = Vec::with_capacity(items.len());
         }
         arr.extend_from_slice(items);
+        t
+    }
+
+    /// The same for a table of a class that has a number.
+    #[inline]
+    pub fn table_in(&mut self, number: u32, items: &[Value]) -> Value {
+        let t = self.table_of(items);
+        self.tables[t.at()].layout = number;
         t
     }
 
@@ -832,6 +873,7 @@ impl Func {
             proto,
             env: GLOBALS.at() as u32,
             mark: 0,
+            fresh: false,
         }
     }
 

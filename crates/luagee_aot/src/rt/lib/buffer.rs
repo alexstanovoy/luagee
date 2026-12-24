@@ -7,6 +7,7 @@ use luagee::aot::wire::{
 
 use super::super::call::{Args, Entry};
 use super::super::error::R;
+use super::super::facts::DECODED_METAS;
 use super::super::fuel::BYTES;
 use super::super::num::{self, NAN};
 use super::super::string::INTERNED;
@@ -223,6 +224,10 @@ fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value>
         };
         if !valid && value != FALSE {
             return Err(vm.error("bad options table"));
+        }
+        if tables && valid {
+            // Whatever is decoded from here on may have it.
+            vm.stray_special(DECODED_METAS, value)?;
         }
         vm.put(dict, Value::int(i), value)?;
         if valid && vm.get(dict, value) == NIL {
@@ -466,7 +471,7 @@ fn decode(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let value = vm.with_text(|vm, text| {
         vm.add_value(text, given)?;
         let mut input = &text[..];
-        let value = PLAIN.read(vm, &mut input, DEPTH)?;
+        let value = vm.making(|vm| PLAIN.read(vm, &mut input, DEPTH))?;
         if !input.is_empty() {
             return Err(vm.error("left-over data in buffer"));
         }
@@ -481,7 +486,7 @@ fn decode_from(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (value, taken) = vm.with_text(|vm, text| {
         vm.add_unread(text, user)?;
         let mut input = &text[..];
-        let value = codec.read(vm, &mut input, DEPTH)?;
+        let value = vm.making(|vm| codec.read(vm, &mut input, DEPTH))?;
         Ok((value, text.len() - input.len()))
     })?;
     let (_, buffer) = vm.check_buffer(a, 0)?;
@@ -665,7 +670,7 @@ impl Codec {
         {
             return Err(vm.error("unexpected end of buffer"));
         }
-        let t = vm.table_with(
+        let t = vm.table_made(
             items.saturating_sub(1),
             keys + usize::from(items > 0 && first == 0),
         )?;

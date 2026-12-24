@@ -5,7 +5,7 @@ use super::flow::{Class, ClassId, Flow, GLOBALS, RESULTS};
 use super::hir::{Block, Expr, Func, FuncId, Kind, Name, Part, Stat, Var, VarId};
 use super::map::{HashMap, HashSet};
 use super::ty::{self, BUILTIN, FUNCTION, HEAP, NIL, NUM, Obj, Ty};
-use crate::rt::{Value, lib};
+use crate::rt::{PLAIN, Value, lib};
 
 /// How a value is held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,6 +48,8 @@ pub struct VarPlan {
     pub repr: Repr,
     /// What it can hold where it is read.
     pub ty: Ty,
+    /// Strangers may set it: it is where they find it, as a [`Value`], whatever is known of it.
+    pub watched: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -71,6 +73,8 @@ pub struct FuncPlan {
     pub writes: bool,
     pub collects: bool,
     pub yields: bool,
+    /// Strangers may run while it does.
+    pub exits: bool,
     /// Runs in coroutines and may yield there: it also has a form that can be suspended.
     pub twin: bool,
     /// The variables that must outlive a collection, and their shadow stack slots.
@@ -86,6 +90,16 @@ pub struct ClassPlan {
     /// Its fields' slots; None: they are hash entries.
     pub slots: Option<HashMap<Name, usize>>,
     pub layout: usize,
+    /// It has no slots, and its number is there to tell its tables from others: the runtime looks at what strangers
+    /// store in them.
+    pub plain: bool,
+}
+
+impl ClassPlan {
+    /// What a table's own number is.
+    pub fn number(&self) -> usize {
+        self.layout | if self.plain { PLAIN as usize } else { 0 }
+    }
 }
 
 /// Objects with fixed indexes.
@@ -145,6 +159,7 @@ impl Plan {
             lexical: flow.open || watches_collection(flow),
         };
         plan.place_objects(flow);
+        plan.find_exits(flow);
         plan.place_fields(flow);
         plan.place_vars(flow);
         plan.find_effects(flow);
@@ -299,6 +314,20 @@ impl Plan {
             self.classes[GLOBALS].layout = self.layouts.len();
             self.layouts.push(names.into_iter().map(Some).collect());
         }
+        if flow.strangers.is_some() {
+            self.number_classes(flow);
+        }
+    }
+
+    /// Gives every class a layout, though it has no slots: the runtime tells by it what a table's places may hold.
+    fn number_classes(&mut self, flow: &Flow<'_>) {
+        for c in 0..self.classes.len() {
+            if flow.class(c) == c && !flow.is_strange(c) && self.classes[c].layout == 0 && c > 0 {
+                self.classes[c].layout = self.layouts.len();
+                self.classes[c].plain = true;
+                self.layouts.push(Vec::new());
+            }
+        }
     }
 
     fn can_have_slots(&self, flow: &Flow<'_>, c: ClassId) -> bool {
@@ -379,17 +408,19 @@ impl Plan {
     fn place_vars(&mut self, flow: &Flow<'_>) {
         for (v, var) in flow.hir.vars.iter().enumerate() {
             let mut ty = flow.locs[flow.vars[v]].ty.clone();
-            // A nil no read can see needs no room.
+            // Code that strangers run reads and writes the variable's place, too: the truth is there.
+            let watched = flow.strangers.is_some() && var.captured && var.writes > 0;
+            // A nil no read can see needs no room, unless others look.
             if var.starts_nil && flow.seen[v].has(NIL) {
                 ty.join(&Ty::NIL);
-            } else if !flow.seen[v].has(NIL) && !ty.only(NIL) {
+            } else if !flow.seen[v].has(NIL) && !ty.only(NIL) && !watched {
                 ty = ty.without(NIL);
             }
             let repr = Repr::of(&ty);
-            let store = if !var.captured || self.is_pinned(&ty) {
+            let store = if !var.captured || self.is_pinned(&ty) && !watched {
                 Store::Local
             } else if is_static(flow, v, self.lexical) {
-                let count = if repr == Repr::Int {
+                let count = if repr == Repr::Int && !watched {
                     &mut self.ints
                 } else {
                     &mut self.statics
@@ -401,13 +432,18 @@ impl Plan {
             } else {
                 Store::Local
             };
-            self.vars.push(VarPlan { store, repr, ty });
+            self.vars.push(VarPlan {
+                store,
+                repr,
+                ty,
+                watched,
+            });
         }
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             let held = |v: &VarId| {
                 let plan = &self.vars[*v];
                 let placed = !matches!(plan.store, Store::Static(_))
-                    && !self.is_pinned(&plan.ty)
+                    && (!self.is_pinned(&plan.ty) || plan.watched)
                     && !self.is_unread(flow, *v);
                 Some(*v) != func.own_name && placed
             };
@@ -428,7 +464,33 @@ impl Plan {
 
     /// Whether no code that runs reads a variable, so that it needs no place.
     pub fn is_unread(&self, flow: &Flow<'_>, var: VarId) -> bool {
-        flow.seen[var].is_bottom() && self.vars[var].store == Store::Local && !self.lexical
+        let own = &flow.hir.vars[var];
+        flow.seen[var].is_bottom()
+            && self.vars[var].store == Store::Local
+            && !self.lexical
+            && !(flow.strangers.is_some() && (own.captured || self.funcs[own.func].exits))
+    }
+
+    /// Finds the functions that let strangers run, by themselves or by what they call: they may go on in the evaluator
+    /// from there, which runs what the compiler takes for dead as well.
+    fn find_exits(&mut self, flow: &Flow<'_>) {
+        let Some(strangers) = &flow.strangers else {
+            return;
+        };
+        let mut next: Vec<FuncId> = Vec::new();
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            if flow.infos[f].reached && func.body.has_any(&strangers.sites) {
+                self.funcs[f].exits = true;
+                next.push(f);
+            }
+        }
+        while let Some(f) = next.pop() {
+            for caller in &flow.infos[f].callers {
+                if !std::mem::replace(&mut self.funcs[caller.func].exits, true) {
+                    next.push(caller.func);
+                }
+            }
+        }
     }
 
     /// Whether a function reaches its own object through its name.

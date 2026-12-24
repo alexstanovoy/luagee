@@ -148,9 +148,19 @@ impl Emit<'_, '_> {
             self.text.vm = true;
             self.line("vm.x.caller = me;");
         }
+        self.tell_class(id);
         let given = self.dispatch_in_place(f, args, id, site, wanted);
         self.in_tail = false;
         given
+    }
+
+    /// Before a call of the library that makes a table: strangers may get it, so it must be known by its class.
+    fn tell_class(&mut self, id: usize) {
+        if let Some(c) = self.flow.made_by_library(id) {
+            self.text.vm = true;
+            let number = self.plan.classes[c].number();
+            self.line(&format!("vm.x.maker = {number};"));
+        }
     }
 
     fn dispatch_in_place(
@@ -203,7 +213,7 @@ impl Emit<'_, '_> {
                 };
                 return self.dispatch_in_place(&sure, args, id, site, wanted);
             }
-            if named.is_some() && f.ty.only(FUNC) {
+            if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
                 self.stop_at(f, site);
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
                     let done = match name {
@@ -625,8 +635,10 @@ impl Emit<'_, '_> {
         let (base, n) = self.on_top(args);
         let a = self.temp();
         self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
+        // What asks for a level of the calls under way counts from its own.
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
-        if named.is_none() {
+        let recorded = named.is_none() || self.flow.is_untold(id);
+        if recorded {
             self.enter(f, site);
         }
         self.pass_depth();
@@ -649,7 +661,7 @@ impl Emit<'_, '_> {
         } else {
             self.line(&format!("let {count} = vm.call({code}, {a}){fails};"));
         }
-        if named.is_none() {
+        if recorded {
             self.leave();
         }
         if catches(&f.ty) && self.is_collecting(id) {
@@ -862,7 +874,7 @@ impl Emit<'_, '_> {
                     ty: if i < results.vals.len() {
                         results.get(i)
                     } else {
-                        self.flow.locs[self.flow.infos[f].results[i]].ty.clone()
+                        self.place(self.flow.infos[f].results[i]).clone()
                     },
                 });
                 Values::List(vals.collect())
@@ -999,6 +1011,7 @@ impl Emit<'_, '_> {
             "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
                 self.text.vm = true;
+                self.tell_class(e.id);
                 let (ty, fails) = (self.ty(e).clone(), self.fails());
                 Some(Values::List(vec![self.bind(
                     &format!("vm.function_info(me, {}){fails}", e.line),

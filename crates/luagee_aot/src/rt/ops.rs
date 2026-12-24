@@ -84,7 +84,7 @@ impl Vm {
             key = known;
         }
         let table = &self.tables[t.at()];
-        if table.layout != 0
+        if table.has_slots()
             && let Some(slot) = self.slot_of(table.layout, key)
         {
             let value = match t {
@@ -151,9 +151,9 @@ impl Vm {
         if key.is_long() {
             key = self.canonical(key)?;
         }
-        let layout = self.t(t).layout;
-        if layout != 0
-            && let Some(slot) = self.slot_of(layout, key)
+        let table = self.t(t);
+        if table.has_slots()
+            && let Some(slot) = self.slot_of(table.layout, key)
         {
             // It may be a metatable, the globals too.
             self.tm(t).absent.set(0);

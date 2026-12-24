@@ -4,8 +4,10 @@
 //! by an earlier statement is there whenever the function reads it: no check for nil, and a call through the field is
 //! a direct call.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
+use std::rc::Rc;
 
 use super::super::hir::{Block, Expr, FuncId, Kind, Part, Stat};
 use super::super::map::HashMap;
@@ -26,6 +28,8 @@ pub struct Order {
     set: Vec<usize>,
     /// The time of its one write, if that ever happens.
     written: Vec<usize>,
+    /// The places some code found to be set by then, or not to be: it goes by that.
+    relied: Rc<RefCell<BTreeSet<LocId>>>,
 }
 
 /// How often an expression of run-once code is evaluated.
@@ -83,6 +87,7 @@ impl Order {
                 in_order: vec![false; count],
                 set: vec![NEVER; flow.locs.len()],
                 written: vec![NEVER; flow.locs.len()],
+                relied: flow.order.relied.clone(),
             },
         };
         clock.run(flow.main, Runs::Surely);
@@ -143,7 +148,16 @@ impl Order {
             Some(true) => self.times.get(&site).map(|(time, _)| *time),
             _ => self.first.get(f).copied(),
         };
-        read.is_some_and(|read| read > written)
+        let is_set = read.is_some_and(|read| read > written);
+        if is_set {
+            self.relied.borrow_mut().insert(loc);
+        }
+        is_set
+    }
+
+    /// Whether some code goes by the time a place is set at.
+    pub fn is_relied_on(&self, loc: LocId) -> bool {
+        self.relied.borrow().contains(&loc)
     }
 
     /// Whether nothing was written to a place when `site` in `f` reads it.

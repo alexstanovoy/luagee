@@ -19,7 +19,8 @@ mod pattern;
 use std::fmt::Write;
 use std::ops::Range;
 
-use super::flow::Flow;
+use super::facts::{self, Looks};
+use super::flow::{ClassId, Flow, LocId};
 use super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
 use super::map::{HashMap, HashSet};
 use super::plan::{Plan, Repr, Ret, Store};
@@ -173,6 +174,8 @@ pub struct Emit<'a, 'f> {
     protecting: Option<String>,
     /// Functions called through their value: they need entries that take any arguments.
     by_value: HashSet<FuncId>,
+    /// What it takes for true of places besides what the walks of its functions have read.
+    looks: Looks,
     /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
     pure: [HashSet<FuncId>; 2],
 }
@@ -242,6 +245,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         in_tail: false,
         protecting: None,
         by_value: std::iter::once(flow.main).collect(),
+        looks: Looks::default(),
         pure: Default::default(),
     };
     emit.find_pure();
@@ -264,6 +268,23 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         }
     }
     emit.finish(&reached, texts)
+}
+
+impl<'a> Emit<'a, '_> {
+    /// What a place holds. The function being printed goes by that.
+    fn place(&self, loc: LocId) -> &'a Ty {
+        self.looks.note(loc, self.cur);
+        &self.flow.locs[loc].ty
+    }
+
+    /// The place of a field; that there is none is something to go by as well.
+    fn find_field(&self, c: ClassId, name: &[u8]) -> Option<LocId> {
+        let found = self.flow.find_field(c, name);
+        if found.is_none() {
+            self.looks.note_absent(c, name, self.cur);
+        }
+        found
+    }
 }
 
 impl Emit<'_, '_> {
@@ -396,7 +417,7 @@ impl Emit<'_, '_> {
 
     /// Whether a function's globals may be another table than the program's.
     fn has_own_globals(&self, f: FuncId) -> bool {
-        let env = &self.flow.locs[self.flow.infos[f].env].ty;
+        let env = self.place(self.flow.infos[f].env);
         self.plan.constant(env).is_none()
     }
 
@@ -483,11 +504,15 @@ impl Emit<'_, '_> {
 
     /// A constant string's value.
     fn key(&mut self, s: &[u8]) -> String {
+        format!("Value({:#x})", self.key_value(s).0)
+    }
+
+    fn key_value(&mut self, s: &[u8]) -> Value {
         if s.len() <= SHORT_MAX {
-            return format!("Value({:#x})", Value::short(s).0);
+            return Value::short(s);
         }
         if let Some(i) = crate::rt::NAMES.iter().position(|n| *n == s) {
-            return format!("Value({:#x})", Value::heap_str(i as u32, false).0);
+            return Value::heap_str(i as u32, false);
         }
         let name: Name = s.into();
         let index = *self.keys.entry(name.clone()).or_insert_with(|| {
@@ -495,10 +520,7 @@ impl Emit<'_, '_> {
             self.strings.len() - 1
         });
         let index = (crate::rt::NAMES.len() + index) as u32;
-        format!(
-            "Value({:#x})",
-            Value::heap_str(index, s.len() > crate::rt::INTERNED).0
-        )
+        Value::heap_str(index, s.len() > crate::rt::INTERNED)
     }
 
     /// `?` for a runtime operation that places its own errors.
@@ -914,7 +936,8 @@ impl Emit<'_, '_> {
 
     /// Whether a variable needs no place: all know what it holds, or nobody asks.
     fn is_placeless(&self, var: VarId) -> bool {
-        self.plan.is_pinned(&self.plan.vars[var].ty) || self.plan.is_unread(self.flow, var)
+        let plan = &self.plan.vars[var];
+        self.plan.is_pinned(&plan.ty) && !plan.watched || self.plan.is_unread(self.flow, var)
     }
 
     /// Clears the slot of the variable another stands for from here on.
@@ -983,7 +1006,7 @@ impl Emit<'_, '_> {
             }
             Store::Static(k) => {
                 self.text.vm = true;
-                let int = plan.repr == Repr::Int;
+                let int = plan.repr == Repr::Int && !plan.watched;
                 let (bank, code) = if int {
                     ("n", code)
                 } else {
@@ -1260,7 +1283,7 @@ impl Emit<'_, '_> {
         } else {
             format!("while num::for_in_range({counter}, {to}, {by})")
         };
-        let ty = self.flow.locs[self.flow.vars[var]].ty.clone();
+        let ty = self.place(self.flow.vars[var]).clone();
         let early = self.read_early(&[var], None, body);
         self.looped(&head, |p| {
             let depth = p.scope.len();
@@ -1380,7 +1403,7 @@ impl Emit<'_, '_> {
                 Some(code) => Val {
                     code: code.clone(),
                     repr: Repr::Value,
-                    ty: p.flow.locs[p.flow.vars[*var]].ty.clone(),
+                    ty: p.place(p.flow.vars[*var]).clone(),
                 },
                 None => p.nil(),
             };
@@ -1431,7 +1454,7 @@ impl Emit<'_, '_> {
                     1 => Val {
                         code: v.clone(),
                         repr: Repr::Value,
-                        ty: p.flow.locs[p.flow.vars[var]].ty.clone(),
+                        ty: p.place(p.flow.vars[var]).clone(),
                     },
                     _ => p.nil(),
                 };
@@ -1463,7 +1486,7 @@ impl Emit<'_, '_> {
             let arg = Val {
                 code: control.clone(),
                 repr: Repr::Value,
-                ty: p.flow.locs[p.flow.vars[vars[0]]].ty.clone().or(&held[2].ty),
+                ty: p.place(p.flow.vars[vars[0]]).clone().or(&held[2].ty),
             };
             let given = p.call_value(&held[0], &[held[1].clone(), arg], step, site);
             let vals = p.first_of(given, vars.len());
@@ -1812,6 +1835,17 @@ impl Emit<'_, '_> {
         }
     }
 
+    /// What the runtime is told of the program's places, to watch what strangers store there.
+    fn watched(&mut self) -> String {
+        let (flow, plan, looks) = (self.flow, self.plan, std::mem::take(&mut self.looks));
+        let facts = facts::told(flow, plan, &looks, &mut |name| self.key_value(name).0);
+        let library = facts::library_numbers(plan);
+        format!(
+            "static LOADING: dynamic::Loading = dynamic::Loading::watching(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\n}};\n\n",
+            bytes(&facts)
+        )
+    }
+
     fn print_program(&mut self, functions: &str, frames: &HashMap<FuncId, u32>) -> String {
         let (flow, plan) = (self.flow, self.plan);
         let mut out = String::from(
@@ -1849,11 +1883,12 @@ impl Emit<'_, '_> {
         let files: String = files
             .map(|(name, f)| chunk(*f, &String::from_utf8_lossy(name)))
             .collect();
-        let loading = if flow.loads_more() {
-            "Some(&dynamic::LOADING)"
-        } else {
-            "None"
+        let loading = match (&flow.strangers, flow.open) {
+            (Some(_), _) => "Some(&LOADING)",
+            (_, true) => "Some(&dynamic::LOADING)",
+            _ => "None",
         };
+        let watched = flow.strangers.is_some().then(|| self.watched());
         let limits = &self.options.limits;
         let loads = match flow.loads_more() {
             true => format!(
@@ -1921,7 +1956,7 @@ impl Emit<'_, '_> {
             bytes(&texts.concat()),
             ends.join(", "),
             self.strings.len(),
-            plan.classes[super::flow::GLOBALS].layout,
+            plan.classes[super::flow::GLOBALS].number(),
             plan.globals.values().min().unwrap_or(&0),
             flow.gives_globals(),
             modules.join(", "),
@@ -1936,6 +1971,7 @@ impl Emit<'_, '_> {
             limits.math_mode
         )
         .ok();
+        out.push_str(&watched.unwrap_or_default());
         writeln!(out, "static S: [Site; {}] = [", self.sites.len()).ok();
         let after = 1 + self.strings.len();
         for (chunk, line, names, count) in &self.sites {
