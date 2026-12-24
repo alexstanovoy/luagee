@@ -39,6 +39,7 @@ The compiler is told what the host gives (`Host::gives`: functions and values, b
 | Feature | Default | |
 |---|---|---|
 | `compiler` | yes | The compiler and `luagee-aot`. A crate around generated code needs the runtime alone: `default-features = false`. |
+| `fs` | yes | An executable that loads code finds files in the folders `LUAGEE_AOT_PATH` lists; what `luagee-aot` builds has it. A runtime without it has nothing that reads a file, and a host's programs never look for one: they have what `set_loader` gives. |
 | `fuel` | no | Programs compiled with `--fuel` can count. Without it they do not build. |
 | `send` | no | Interpreters may move between threads; a coroutine's resume then costs several times more. |
 
@@ -57,9 +58,9 @@ note: main.lua:7: require of a module whose name is not a constant: `tostring(ma
 
 Such a program can do whatever the interpreter can: load any text, by a function that reads it, too; look for modules whose names it computes, with searchers of its own in `package.loaders`; ask for the environment of any level, and set it. What it loads works on the same tables, functions, coroutines and globals as what was compiled, under the same limits on fuel, memory and sources, and nothing is ever copied from one to the other. Loaded code takes one to five times as long as on the interpreter: it is there to be right, not fast. Compiled code stays compiled, but takes less for granted: anyone may call its functions with anything, replace what it called a moment ago, and change every table that is within reach.
 
-`--closed` refuses these programs instead, with the same words as errors. Do that where code must not come from anywhere but the build. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
+`--closed` refuses these programs instead, with the same words as errors. Do that where code must not come from anywhere but the build. For a Rust host that is what happens unless it asks for more: `compile_hosted` refuses them if neither `Host::loads_more` nor `Options::open` is set. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
 
-A program looks for files it was not compiled with in the folders `LUAGEE_AOT_PATH` lists, or in the one its executable is in. A host gives them with `set_loader`, as on the interpreter, and its `load` takes any source if the compiler was told so (`Host::loads_more`). `--modules COUNT` raises how many sources a program may load in its life.
+A program looks for files it was not compiled with in the folders `LUAGEE_AOT_PATH` lists, and nowhere else: not where it is started, and not where its executable lies, as anybody may have put a file there. Whoever sets that variable chooses code the program runs. A host gives files with `set_loader`, as on the interpreter, and its `load` takes any source if the compiler was told so (`Host::loads_more`). Files that were compiled with the program are part of it: they are found first, no loader is asked for them, and they count against no limit on sources. `--modules COUNT` raises how many sources a program may load in its life.
 
 A module `require` does not find is an error of the run, as programs test for modules with `pcall`.
 

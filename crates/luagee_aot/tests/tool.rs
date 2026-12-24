@@ -140,7 +140,7 @@ fn a_program_that_loads_code_nobody_knows_says_why_and_is_refused_if_it_must_not
 }
 
 #[test]
-fn a_program_looks_for_files_beside_itself_unless_it_is_told_where() {
+fn a_program_looks_for_files_only_where_it_is_told_to() {
     let source = "for i = 1, 3 do print(select(2, pcall(dofile, 'part' .. #tostring(i)))) end";
     let folder = folder("files", &[("main.lua", source)]);
     let args = ["-O", "1", "--modules", "2", "main.lua"];
@@ -157,17 +157,20 @@ fn a_program_looks_for_files_beside_itself_unless_it_is_told_where() {
         (text(output.stdout), text(output.stderr))
     };
     std::fs::write(folder.join("src/part1.lua"), "return 'in a folder'").expect("a file");
+    // Nor is where it lies: anybody may have put something there.
+    std::fs::write(folder.join("part1.lua"), "return 'beside it'").expect("a file");
     let missing = "module 'part1' not found\n".repeat(3);
-    assert_eq!(given(None), (missing, String::new()));
+    assert_eq!(given(None), (missing.clone(), String::new()));
+    assert_eq!(given(Some("".into())), (missing, String::new()));
 
     // The third is one source more than it may load.
     let limit = "more modules were loaded than a script may load\n";
     let twice = |text: &str| (format!("{text}\n").repeat(2), limit.to_owned());
-    std::fs::write(folder.join("part1.lua"), "return 'beside it'").expect("a file");
-    assert_eq!(given(None), twice("beside it"));
-    let paths = std::env::join_paths([folder.join("none"), folder.join("src")]);
-    let paths = paths.expect("a list of folders");
-    assert_eq!(given(Some(paths)), twice("in a folder"));
+    for (first, text) in [("none", "in a folder"), (".", "beside it")] {
+        let paths = std::env::join_paths([folder.join(first), folder.join("src")]);
+        let paths = paths.expect("a list of folders");
+        assert_eq!(given(Some(paths)), twice(text));
+    }
 }
 
 #[test]

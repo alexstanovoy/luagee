@@ -209,6 +209,9 @@ pub struct Compiled {
 
 /// Compiles chunks for a host to load and call. A `main` chunk, if there is one, is what the host runs first, and once.
 ///
+/// A program that loads what nobody knows yet is refused, unless the host says that it loads more, or the options that
+/// the program may: to run code from elsewhere is nothing a host should come by unasked.
+///
 /// # Errors
 ///
 /// As [`compile`].
@@ -227,7 +230,11 @@ pub fn compile_hosted(
         .into_iter()
         .chain(entries.iter().map(|entry| &entry.source))
         .collect();
-    either_way(options, host.loads_more, resolver, |resolver, open| {
+    let world = match host.loads_more || options.open {
+        true => World::Open,
+        false => World::Closed,
+    };
+    in_world(world, resolver, |resolver, open| {
         let (hir, functions) = read(&sources, host.limits)?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
         let chunks = entries.iter().zip(&functions[1..]);
@@ -255,7 +262,12 @@ pub fn compile(
     resolver: &mut dyn Resolver,
     options: &emit::Options,
 ) -> Result<Compiled, Vec<Error>> {
-    either_way(options, false, resolver, |resolver, open| {
+    let world = match (options.open, options.closed) {
+        (true, _) => World::Open,
+        (_, true) => World::Closed,
+        _ => World::AsNeeded,
+    };
+    in_world(world, resolver, |resolver, open| {
         let (hir, functions) = read(&[main], luagee::Limits::default())?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
         if open {
@@ -264,6 +276,7 @@ pub fn compile(
         finish(flow, options)
     })
 }
+
 /// Reads the sources a program begins with: the function of each.
 fn read(sources: &[&Source], limits: luagee::Limits) -> Result<(Hir, Vec<FuncId>), Vec<Error>> {
     let mut hir = Hir {
@@ -284,19 +297,26 @@ fn read(sources: &[&Source], limits: luagee::Limits) -> Result<(Hir, Vec<FuncId>
     }
 }
 
-/// Compiles a program that knows all its code as such, and any other as one in an open world. That is only tried once
-/// the first is refused: a program that does not need it has nothing of it.
-fn either_way(
-    options: &emit::Options,
-    open: bool,
+/// Whether a program may load code nobody knows when it is compiled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum World {
+    Closed,
+    Open,
+    /// If it does so. That is only tried once it is refused as one that does not: so a program that needs nothing of it
+    /// has nothing of it.
+    AsNeeded,
+}
+
+fn in_world(
+    world: World,
     resolver: &mut dyn Resolver,
     attempt: impl Fn(&mut dyn Resolver, bool) -> Result<String, Vec<Error>>,
 ) -> Result<Compiled, Vec<Error>> {
     let mut loads = Vec::new();
-    if !open && !options.open {
+    if world != World::Open {
         match attempt(resolver, false) {
             Ok(text) => return Ok(Compiled { text, loads }),
-            Err(refused) if options.closed => return Err(refused),
+            Err(refused) if world == World::Closed => return Err(refused),
             Err(refused) => loads = refused,
         }
     }

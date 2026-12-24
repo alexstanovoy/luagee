@@ -63,13 +63,13 @@ impl Build {
             ""
         };
         let features = if self.fuel {
-            ", features = [\"fuel\"]"
+            "\"fs\", \"fuel\""
         } else {
-            ""
+            "\"fs\""
         };
         let manifest = format!(
             "{MARK}[package]\nname = {}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-             [dependencies]\nluagee_aot = {{ path = {}, default-features = false{features} }}\n\n\
+             [dependencies]\nluagee_aot = {{ path = {}, default-features = false, features = [{features}] }}\n\n\
              [profile.release]\nopt-level = {}\npanic = \"abort\"\n{checks}{whole}",
             quoted(&self.name),
             quoted(&runtime.to_string_lossy()),

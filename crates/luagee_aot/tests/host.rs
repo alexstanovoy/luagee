@@ -177,3 +177,42 @@ fn a_host_loads_sources_nobody_compiled_into_a_compiled_program() {
 fn a_host_drives_the_interpreter_with_the_same_code() {
     run("host_interpreter", "interpreter", &[]);
 }
+
+/// A host's chunk that loads what nobody knows when it is compiled.
+fn compile_one_that_loads(host: &Host, options: &Options) -> Result<Vec<String>, Vec<String>> {
+    let chunk = Entry {
+        source: Source {
+            name: b"@loads".to_vec(),
+            text: b"local text = ...\nreturn loadstring(text)()".to_vec(),
+        },
+        own_globals: false,
+    };
+    let told = |all: Vec<luagee_aot::compile::Error>| all.iter().map(ToString::to_string).collect();
+    let compiled = compile_hosted(host, None, &[chunk], &mut Folders::default(), options);
+    compiled.map(|compiled| told(compiled.loads)).map_err(told)
+}
+
+#[test]
+fn a_host_that_does_not_ask_for_it_gets_no_program_that_loads_more() {
+    let reasons = vec!["loads:2: source text that is not a constant: `text`".to_owned()];
+    let (asks, open) = (
+        Host {
+            loads_more: true,
+            ..Host::default()
+        },
+        Options {
+            open: true,
+            ..Options::default()
+        },
+    );
+    let none = Options::default();
+    assert_eq!(
+        compile_one_that_loads(&Host::default(), &none),
+        Err(reasons)
+    );
+    assert_eq!(compile_one_that_loads(&asks, &none), Ok(Vec::new()));
+    assert_eq!(
+        compile_one_that_loads(&Host::default(), &open),
+        Ok(Vec::new())
+    );
+}

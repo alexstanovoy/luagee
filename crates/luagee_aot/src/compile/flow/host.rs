@@ -49,7 +49,7 @@ pub struct Host {
     /// Its functions give, and it calls the program's with, nothing but values of its own: never a table or a function
     /// that the program handed over. The more is known of what such a value is.
     pub gives_its_own: bool,
-    /// It loads chunks at run time that the compiler was not told of.
+    /// It loads chunks at run time that the compiler was not told of, or lets the program do so.
     pub loads_more: bool,
     /// How large its sources may be, and how many variables their functions may capture.
     pub limits: luagee::Limits,

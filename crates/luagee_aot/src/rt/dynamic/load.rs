@@ -1,7 +1,5 @@
 //! Finds sources and makes functions of them, as the interpreter's library does.
 
-use std::path::PathBuf;
-
 use luagee::aot::{chunk_id, module_name, parse, shown};
 use luagee::{Error, Keys, Limits, Lua, ModuleName};
 
@@ -17,9 +15,6 @@ use super::{Fault, Loaded, Loader, run};
 /// So many bytes of source are read for one unit of fuel.
 const SOURCE: usize = 4;
 
-/// The folders a process looks for files in; without it, the one its executable is in.
-const PATH: &str = "LUAGEE_AOT_PATH";
-
 /// Puts the two searchers into `package.loaders`.
 pub(super) fn open(vm: &mut Vm) -> R<()> {
     let searchers: [Entry; 2] = [search_preloaded, search_files];
@@ -31,25 +26,36 @@ pub(super) fn open(vm: &mut Vm) -> R<()> {
     Ok(())
 }
 
+/// The folders a process looks for files in, and nowhere else: neither where it is started nor where it lies.
+#[cfg(feature = "fs")]
+const PATH: &str = "LUAGEE_AOT_PATH";
+
 /// Where a process finds its files.
-fn folders(limits: &Limits) -> Vec<luagee::FolderLoader> {
-    let folders = match std::env::var_os(PATH) {
+#[cfg(feature = "fs")]
+fn folders(limits: &Limits) -> impl luagee::Loader + 'static {
+    let paths = std::env::var_os(PATH).unwrap_or_default();
+    let folders: Vec<std::path::PathBuf> = if cfg!(target_family = "wasm") {
         // The standard library knows no lists of paths there.
-        Some(paths) if cfg!(target_family = "wasm") => {
-            let paths = paths.to_string_lossy();
-            paths.split(':').map(PathBuf::from).collect()
-        }
-        Some(paths) => std::env::split_paths(&paths).collect(),
-        None => {
-            let own = std::env::current_exe();
-            let own = own.ok().and_then(|own| Some(own.parent()?.to_owned()));
-            own.into_iter().collect::<Vec<_>>()
-        }
+        let paths = paths.to_string_lossy();
+        paths.split(':').map(Into::into).collect()
+    } else {
+        std::env::split_paths(&paths).collect()
     };
     let size = limits.module_size as u64;
-    let folders = folders.iter();
+    // No path is no folder, and not the one the process happens to be in.
+    let folders = folders.iter().filter(|path| !path.as_os_str().is_empty());
     let loaders = folders.filter_map(|folder| luagee::FolderLoader::new(folder, size).ok());
-    loaders.collect()
+    let mut loaders: Vec<_> = loaders.collect();
+    move |module: &ModuleName| {
+        let mut sources = loaders.iter_mut();
+        sources.find_map(|folder| luagee::Loader::load(folder, module))
+    }
+}
+
+/// A runtime without files has none.
+#[cfg(not(feature = "fs"))]
+fn folders(_: &Limits) -> impl luagee::Loader + 'static {
+    |_: &ModuleName| None
 }
 
 pub(super) fn call(vm: &mut Vm, loader: Loader, a: Args) -> R<usize> {
@@ -152,12 +158,7 @@ fn find(vm: &mut Vm, name: &[u8]) -> Result<Found, String> {
     }
     let module = module_name(name)?;
     if vm.x.loads.loader.is_none() && vm.x.is_process {
-        let mut folders = folders(&vm.x.limits);
-        let search = move |module: &ModuleName| {
-            let mut sources = folders.iter_mut();
-            sources.find_map(|folder| luagee::Loader::load(folder, module))
-        };
-        vm.x.loads.loader = Some(Box::new(search));
+        vm.x.loads.loader = Some(Box::new(folders(&vm.x.limits)));
     }
     let loader = vm.x.loads.loader.as_mut();
     let source = loader.and_then(|loader| loader.load(&module));

@@ -33,7 +33,8 @@ usage: luagee-aot [options] FILE.lua...
   --open         have it bring that in any case
   --trace        keep the calls under way, for the traceback of errors a Rust host sees
   --give NAMES   globals the Rust host sets before the program runs, between commas (with --emit)
-  --take NAMES   globals the host reads, and functions it calls
+  --take NAMES   globals the host reads, and functions it calls. A program with a host is refused if it loads code
+                 nobody knows, unless --open is given, too
   -O LEVEL       optimisation level, 0 to 3 (default 3)
   --cpu NAME     the processor to compile for, as rustc names it (default native: this machine's)
   --target NAME  the system to compile for, as rustc names it (default: this one)

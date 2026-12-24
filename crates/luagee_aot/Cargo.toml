@@ -11,16 +11,19 @@ keywords = ["lua", "compiler", "aot", "transpiler", "luajit"]
 categories = ["compilers", "development-tools"]
 
 [features]
-default = ["compiler"]
+default = ["compiler", "fs"]
 # The transpiler and its command line; a transpiled program needs the runtime (`rt`) alone.
 compiler = []
+# A program that runs as a process, and loads code, finds files in the folders `LUAGEE_AOT_PATH` lists. A host's never does:
+# it is given what its host's loader has.
+fs = ["luagee/fs"]
 # Programs can count fuel (those compiled with `--fuel`); without it the runtime has nothing to count with.
 fuel = []
 # Interpreters may move between threads. A coroutine's resume then costs several times more.
 send = []
 
 [dependencies]
-luagee = { path = "../luagee", version = "1.0.1", default-features = false, features = ["fs"] }
+luagee = { path = "../luagee", version = "1.0.1", default-features = false }
 
 [dev-dependencies]
 luagee = { path = "../luagee", default-features = false, features = ["fs"] }
