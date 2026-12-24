@@ -202,8 +202,8 @@ impl Emit<'_, '_> {
             self.line("vm.depth = d;");
         }
         let (trust, end) = match vouches {
-            true => ("vm.vouch(); ", " vm.doubt();"),
-            false => ("", ""),
+            true => (format!("{} ", self.vouching(id)), " vm.doubt();"),
+            false => (String::new(), ""),
         };
         let fails = if vouches {
             ".map_err(|e| vm.doubt_after(e))?"

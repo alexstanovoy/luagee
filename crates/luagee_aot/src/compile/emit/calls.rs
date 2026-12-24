@@ -204,7 +204,7 @@ impl Emit<'_, '_> {
                     && !self.flow.hir.funcs[g].vararg
                     && (!self.needs_self(g) || f.code == "me");
                 if let (true, true, Values::List(vals)) = (wanted.tail, itself, &args) {
-                    self.enter(f, site, self.records());
+                    self.enter(f, site, self.records(id));
                     return self.repeat(vals);
                 }
                 return self.call_function(g, f, args, site, &results, Some(Step::Value(id)));
@@ -227,7 +227,7 @@ impl Emit<'_, '_> {
                 return self.dispatch_in_place(&sure, args, id, site, wanted);
             }
             if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
-                self.stop_at(f, site, self.records());
+                self.stop_at(f, site, self.records(id));
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
                     let done = match name {
                         "pcall" | "xpcall" => {
@@ -631,7 +631,7 @@ impl Emit<'_, '_> {
             let mut codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
             codes.resize(3, "NIL".to_owned());
             let code = self.value(f);
-            let recorded = self.records();
+            let recorded = self.records(id);
             self.enter(f, site, recorded);
             self.pass_depth();
             let fails = self.fails_at(site);
@@ -661,7 +661,7 @@ impl Emit<'_, '_> {
         self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
         // What asks for a level of the calls under way counts from its own.
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
-        let recorded = self.records() && (named.is_none() || self.flow.is_untold(id));
+        let recorded = self.records(id) && (named.is_none() || self.flow.is_untold(id));
         self.enter(f, site, recorded);
         self.pass_depth();
         let code = self.value(f);
@@ -671,8 +671,8 @@ impl Emit<'_, '_> {
         // The library calls what it is given, which compiled code knows as well as whom it calls itself.
         let vouches = named.is_some() && self.plan.vouches(self.flow, id);
         let (trust, end) = match vouches {
-            true => ("vm.vouch();\n", "vm.doubt();\n"),
-            false => ("", ""),
+            true => (format!("{}\n", self.vouching(id)), "vm.doubt();\n"),
+            false => (String::new(), ""),
         };
         if suspends {
             let call = match library {
@@ -719,9 +719,18 @@ impl Emit<'_, '_> {
         self.flow.traced || self.options.trace
     }
 
-    /// Whether it keeps a call: strangers may ask for all that are under way.
-    fn records(&self) -> bool {
-        self.traced() || self.flow.strangers.is_some()
+    /// Whether it keeps a call: any, or only those strangers may run in, who may ask for all that are under way.
+    fn records(&self, id: usize) -> bool {
+        self.traced() || self.flow.strangers.is_some() && self.plan.leaves(self.flow, id)
+    }
+
+    /// Tells the runtime that compiled code knows whom an operation calls, and whether that lets strangers run.
+    pub(super) fn vouching(&self, id: usize) -> &'static str {
+        if self.records(id) {
+            "vm.vouch();"
+        } else {
+            "vm.hush();"
+        }
     }
 
     fn enter(&mut self, f: &Val, site: &str, recorded: bool) {
@@ -892,7 +901,10 @@ impl Emit<'_, '_> {
                 .body
                 .replace_range(at..at + wrong.len(), &format!("let {base} = vm.top;"));
         }
-        let recorded = self.records();
+        let recorded = match step {
+            Some(Step::Value(id) | Step::Lookup(id) | Step::Store(id, _)) => self.records(id),
+            None => self.traced(),
+        };
         let step = step.filter(|_| self.plan.funcs[f].exits && !self.in_tail);
         let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
         let name = self.temp();

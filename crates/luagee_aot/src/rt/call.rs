@@ -36,8 +36,10 @@ pub enum Trust {
     /// It may call anybody, with anything.
     #[default]
     None,
-    /// It calls whom that knows, with what it knows.
+    /// It calls whom that knows, with what it knows; those may call anybody.
     Called,
+    /// Nobody it does not know runs in it.
+    All,
 }
 
 /// The entry of a reserved function not made yet, and of one that is gone.
@@ -148,10 +150,16 @@ impl Vm {
         Err(self.thrown(Kind::CallsLoop))
     }
 
-    /// From here on compiled code knows whom the operation under way calls, and with what.
+    /// From here on compiled code knows whom the operation under way calls, and with what; not whom those call.
     #[inline(always)]
     pub fn vouch(&mut self) {
         self.x.trust = Trust::Called;
+    }
+
+    /// Nobody it does not know runs in the operation, so nobody asks who called whom.
+    #[inline(always)]
+    pub fn hush(&mut self) {
+        self.x.trust = Trust::All;
     }
 
     /// The operation is over.
@@ -170,7 +178,7 @@ impl Vm {
     /// Whether anybody may ask who called whom while what runs now is under way.
     #[inline(always)]
     pub(super) fn is_traced(&self) -> bool {
-        self.x.program.traced
+        self.x.program.traced && self.x.trust != Trust::All
     }
 
     /// Whether compiled code vouches for what the runtime calls: all it goes by is true, still.
