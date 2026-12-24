@@ -36,6 +36,14 @@ SUITES = ROOT / "temp/suites"
 ENGINES = ("luagee", "luajit-interp", "luajit-jit", "lua51")
 # The ahead-of-time compiler, without and with fuel: every workload is an executable of its own.
 AOT_ENGINES = ("luagee-aot", "luagee-aot-fuel")
+# The same after a chunk the compiler knows nothing of: one that changes nothing the program uses, and one that replaces
+# a function every program calls. What each runs stands before a program's first line, on that line.
+LOADED = {
+    "luagee-aot-idle": "local sum = 0 for i = 1, 10 do sum = sum + i end return sum",
+    "luagee-aot-broken": "local old = print print = function(...) return old(...) end",
+}
+OPEN_ENGINES = (*LOADED, *(f"{engine}-fuel" for engine in LOADED))
+COMPILED_ENGINES = (*AOT_ENGINES, *OPEN_ENGINES)
 MATRIX_ENGINES = (
     "luagee",
     "luajit-jit",
@@ -69,11 +77,11 @@ MEMORY_LIMIT = 512 << 20
 OUTPUT_LIMIT = 32 << 20
 SHA256 = re.compile(r"[0-9a-f]{64}")
 EXTENSIONS = {
-    "bit_mixer.lua": ("luagee", *JITS, *AOT_ENGINES),
-    "string_buffer.lua": ("luagee", *JITS, *AOT_ENGINES),
-    "table_reuse.lua": ("luagee", *JITS, *AOT_ENGINES),
-    "table_shape.lua": ("luagee", *AOT_ENGINES),
-    "utf8_scan.lua": ("luagee", *AOT_ENGINES),
+    "bit_mixer.lua": ("luagee", *JITS, *COMPILED_ENGINES),
+    "string_buffer.lua": ("luagee", *JITS, *COMPILED_ENGINES),
+    "table_reuse.lua": ("luagee", *JITS, *COMPILED_ENGINES),
+    "table_shape.lua": ("luagee", *COMPILED_ENGINES),
+    "utf8_scan.lua": ("luagee", *COMPILED_ENGINES),
 }
 # Calls the Factorio data stage never gets to: serpent's own loader of what it wrote.
 AOT_UNREACHED = {"factorio": ("serpent:140", "serpent:141")}
@@ -261,7 +269,7 @@ def engines_and_build(args, target, skipped):
         for engine in selected:
             if engine == "luagee":
                 commands[engine] = [str(target / "release/examples/lua")]
-            elif engine in AOT_ENGINES:
+            elif engine in COMPILED_ENGINES:
                 commands[engine] = [str(target / "release/luagee-aot"), *(["--fuel"] if engine.endswith("-fuel") else [])]
             elif shutil.which(refs[engine][0]):
                 commands[engine] = [executable(refs[engine][0]), *refs[engine][1:]]
@@ -269,8 +277,8 @@ def engines_and_build(args, target, skipped):
                 raise ValueError(f"{engine} unavailable; run tools/ref/build.sh or use --fetch")
             else:
                 skipped.append({"engine": engine, "reason": "pinned reference unavailable; use --fetch"})
-        sources = {engine: ROOT for engine in ("luagee", *AOT_ENGINES) if engine in commands}
-        if any(engine in commands for engine in AOT_ENGINES) and not args.no_build:
+        sources = {engine: ROOT for engine in ("luagee", *COMPILED_ENGINES) if engine in commands}
+        if any(engine in commands for engine in COMPILED_ENGINES) and not args.no_build:
             prepare_command(["cargo", "build", "--release", "--locked", "--offline",
                              "--target-dir", target, "-p", "luagee_aot"])
         if "luagee" in commands and not args.no_build:
@@ -304,7 +312,7 @@ def micro_workloads(args, commands, skipped):
         supported = EXTENSIONS.get(name) if folder == HERE else None
         workload = Workload("micro", file_sha256(script))
         for engine, command in commands.items():
-            if supported is not None and engine in (*ENGINES, *AOT_ENGINES) and engine not in supported:
+            if supported is not None and engine in (*ENGINES, *COMPILED_ENGINES) and engine not in supported:
                 skipped.append({"workload": name, "engine": engine, "reason": "required stdlib extensions unavailable"})
                 continue
             fuel = engine == "luagee" and not args.candidate
@@ -443,7 +451,7 @@ def macro_workloads(args, target, commands, skipped, scratch):
         for name in ("valkey", "bevy_mod_scripting"):
             skipped.append({"workload": f"macro/{name}", "reason": "requires luagee"})
 
-    if any(engine in commands for engine in AOT_ENGINES):
+    if any(engine in commands for engine in COMPILED_ENGINES):
         yield from static_workloads(commands, skipped, scratch)
     yield from wave2_workloads(args, commands, skipped, scratch)
 
@@ -468,11 +476,11 @@ def static_workloads(commands, skipped, scratch):
         wave2.check(f"{name} static driver stderr", stderr, b"")
         wave2.check(f"{name} static driver", stdout.replace(b"\n", b""), original.replace(b"\n", b""))
         for engine, command in commands.items():
-            if engine in ("luagee", *JITS, *AOT_ENGINES):
+            if engine in ("luagee", *JITS, *COMPILED_ENGINES):
                 fuel = engine == "luagee"
                 env = {**wave2.LUA_PATHS, **({"LUAGEE_BENCH_STATS": "1"} if fuel else {})}
                 unreached = [flag for place in AOT_UNREACHED.get(name, ()) for flag in ("--unreached", place)]
-                flags = unreached if engine in AOT_ENGINES else []
+                flags = unreached if engine in COMPILED_ENGINES else []
                 workload.invocations[engine] = Invocation(
                     [*command, *flags, str(folder / "run.lua")], Output(sha256(stdout), exact=stdout, fuel=fuel), env, folder)
         yield f"macro/{name}_static", workload
@@ -485,7 +493,7 @@ def wave2_workloads(args, commands, skipped, scratch):
         if name == "libdeflate":
             variants = [(f"{name}_{mode}", f"{mode}.lua", pin[f"{mode}_sha256"])
                         for mode in ("compress", "decompress")]
-        compiled = [engine for engine in AOT_ENGINES if engine in commands]
+        compiled = [engine for engine in COMPILED_ENGINES if engine in commands]
         if compiled and name == "fennel":
             skipped.extend({"workload": f"macro/{name}", "engine": engine, "reason": "compiles Lua it makes at run time"}
                            for engine in compiled)
@@ -506,7 +514,7 @@ def wave2_workloads(args, commands, skipped, scratch):
             static.edit_teal(folder)
         if name == "libdeflate":
             # Validate the full byte transcript and build exact output fixtures before sampling.
-            command = next(command for engine, command in supported.items() if engine not in AOT_ENGINES)
+            command = next(command for engine, command in supported.items() if engine not in COMPILED_ENGINES)
             env = {**benchmark_environment(), **wave2.LUA_PATHS}
             stdout, stderr = wave2.run_script([*command, str(folder / "run.lua")], folder, env, args.timeout)
             wave2.check("LibDeflate verification stderr", stderr, b"")
@@ -569,9 +577,23 @@ def luau_workloads(args, commands, include_tests=True, include_micro=False):
             yield f"luau/{script.relative_to(base).as_posix()}", workload
 
 
+def after_loaded_code(engine, command, folder):
+    """The command, with a copy of the script that first loads and runs what the engine is named after."""
+    chunk = LOADED.get(engine.removesuffix("-fuel"))
+    if chunk is None:
+        return command
+    at = next(i for i, part in enumerate(command) if part.endswith(".lua"))
+    script = Path(command[at])
+    folder.mkdir(parents=True, exist_ok=True)
+    # The compiler would find out what a constant says.
+    before = f'assert(loadstring("{chunk} --" .. tostring(1)))() '
+    (folder / script.name).write_bytes(before.encode() + script.read_bytes())
+    return [*command[:at], "--path", str(script.resolve().parent), str(folder / script.name), *command[at + 1:]]
+
+
 def compile_programs(workloads, folder):
     """Turn each invocation of the ahead-of-time compiler into one of the executable it makes, several at once."""
-    jobs = [(name, engine) for name, workload in workloads.items() for engine in workload.invocations if engine in AOT_ENGINES]
+    jobs = [(name, engine) for name, workload in workloads.items() for engine in workload.invocations if engine in COMPILED_ENGINES]
     if not jobs:
         return
     folder.mkdir(parents=True, exist_ok=True)
@@ -581,7 +603,8 @@ def compile_programs(workloads, folder):
         name, engine = job
         invocation = workloads[name].invocations[engine]
         output = folder / re.sub("[^a-z0-9]+", "_", f"{name}_{engine}".lower())
-        command = [invocation.command[0], "-o", str(output), *invocation.command[1:]]
+        command = after_loaded_code(engine, invocation.command, output.with_suffix(".lua"))
+        command = [command[0], "-o", str(output), *command[1:]]
         started = time.perf_counter()
         result = subprocess.run(command, cwd=invocation.cwd, capture_output=True, text=True)
         if result.returncode:
@@ -837,9 +860,9 @@ def ratios(summaries):
              ("luagee_mlua", "luagee")]
     seen = set(pairs)
     for engines in summaries.values():
-        for ours in ("luagee", *AOT_ENGINES):
+        for ours in ("luagee", *COMPILED_ENGINES):
             for engine in engines if ours in engines else ():
-                if engine not in (ours, "luagee_mlua", *AOT_ENGINES) and (ours, engine) not in seen:
+                if engine not in (ours, "luagee_mlua", *COMPILED_ENGINES) and (ours, engine) not in seen:
                     pairs.append((ours, engine))
                     seen.add((ours, engine))
     by_workload = {}
@@ -1248,7 +1271,7 @@ def parse_args():
                 else:
                     expanded.append(name)
         args.engines = expanded
-        known = (*MATRIX_ENGINES, *AOT_ENGINES)
+        known = (*MATRIX_ENGINES, *COMPILED_ENGINES)
         if set(args.engines) - set(known) or len(set(args.engines)) != len(args.engines):
             parser.error(f"--engines requires unique names from {', '.join(known)} (or 'matrix')")
     if not 1 <= args.runs <= 100 or not 0 <= args.warmups <= 20 or not 0 < args.timeout <= 3600:

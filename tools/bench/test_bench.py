@@ -329,6 +329,22 @@ class PlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "answer.lua: luagee-aot"):
             bench.compile_programs({"answer.lua": workload}, self.folder / "aot")
 
+    def test_programs_can_be_measured_after_code_nobody_knew(self):
+        import bench
+
+        script = self.folder / "answer.lua"
+        script.write_text("print(41)\nprint(42)\n")
+        self.assertEqual(bench.after_loaded_code("luagee-aot", ["compiler", str(script)], self.folder / "staged"),
+                         ["compiler", str(script)])
+        for engine in bench.OPEN_ENGINES:
+            command = bench.after_loaded_code(engine, ["compiler", "--fuel", str(script)], self.folder / engine)
+            staged = self.folder / engine / "answer.lua"
+            self.assertEqual(command, ["compiler", "--fuel", "--path", str(self.folder.resolve()), str(staged)])
+            first, *others = staged.read_text().splitlines()
+            self.assertTrue(first.startswith("assert(loadstring(") and first.endswith(" print(41)"), first)
+            self.assertEqual(others, ["print(42)"])
+        self.assertEqual(script.read_text(), "print(41)\nprint(42)\n")
+
     def test_mlcache_requires_engine_specific_raw_pin_before_canonical_hash(self):
         import bench
 

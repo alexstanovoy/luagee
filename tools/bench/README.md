@@ -39,6 +39,12 @@ modules that their drivers load written out as files (`tools/suites/static.py`),
 run by every engine and checked against the original driver's output. Fennel
 is skipped, because it compiles Lua at run time.
 
+A program that loads code nobody knew when it was compiled should cost no more
+than one that does not. `luagee-aot-idle` measures it after a loaded chunk that
+changes nothing the program uses, `luagee-aot-broken` after one that replaces a
+function every program calls (`print`); both also with `-fuel`. The chunk stands
+before the program's first line, on that line.
+
 Build all 22 cross-engine configurations from [docs/benchmarks.md](../../docs/benchmarks.md) into `temp/engines/` with `tools/bench/engines/build.sh` and run with `--engines matrix --allow-engine-failures --check-hash-seeds` to verify dual-hash-seed determinism on `luagee`, classify dialect/stdlib `n/a` skips explicitly, and exclude any engine failing verification or output matching from timing tables.
 
 For per-tick responsiveness tail-latency percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs), run `examples/bench_latency` over the 8 workloads in `tools/bench/latency/*.lua`.
