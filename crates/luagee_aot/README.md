@@ -56,7 +56,17 @@ note: main.lua:2: source text that is not a constant: `"return " .. n`
 note: main.lua:7: require of a module whose name is not a constant: `tostring(math.random(3))`
 ```
 
-Such a program can do whatever the interpreter can: load any text, by a function that reads it, too; look for modules whose names it computes, with searchers of its own in `package.loaders`; ask for the environment of any level, and set it. What it loads works on the same tables, functions, coroutines and globals as what was compiled, under the same limits on fuel, memory and sources, and nothing is ever copied from one to the other. Loaded code takes one to five times as long as on the interpreter: it is there to be right, not fast. Compiled code stays compiled, but takes less for granted: anyone may call its functions with anything, replace what it called a moment ago, and change every table that is within reach.
+Such a program can do whatever the interpreter can: load any text, by a function that reads it, too; look for modules whose names it computes, with searchers of its own in `package.loaders`; ask for the environment of any level, and set it. What it loads works on the same tables, functions, coroutines and globals as what was compiled, under the same limits on fuel, memory and sources, and nothing is ever copied from one to the other. Loaded code takes one to five times as long as on the interpreter: it is there to be right, not fast.
+
+Compiled code is the same as in a program that loads nothing, and about as fast; only the first chunk that is loaded costs something once, the more the bigger the program. It takes for granted what the analysis found of the program itself: that a global always holds one function, a field always a whole number. So what loaded code stores is checked, not what compiled code reads. As long as it fits, nothing happens. Once it does not, the functions that count on it are left where they are, at the end of the operation in which it happened, and go on in the evaluator that runs loaded code, with the same variables, for the rest of the program's run. They do what the interpreter would, only more slowly. The other functions stay compiled.
+
+What counts as fitting depends on the program: where it stores one value in one place, that value; elsewhere a value of the same kind, so a program that sets a speed to 5 and to 6 does not mind a 7. To see what did not fit, run it with `LUAGEE_AOT_EXPLAIN=1`; a Rust host asks with `Lua::explain`:
+
+```text
+luagee: global `update` was a function of main.lua:12, set to a function at mod.lua:3; 14 functions now run in the evaluator
+```
+
+Name what is meant to change, and compiled code takes nothing about it for granted from the start: `--varies OnTick,Config.debug`, or `Options::varies`. A global that the program calls but never sets, as a hook, needs no such help. A module that is not there when the program is built, and that it only tries with `pcall(require, ...)`, counts as absent: if whoever runs the program may have it, name `package.loaded.NAME`.
 
 `--closed` refuses these programs instead, with the same words as errors. Do that where code must not come from anywhere but the build. For a Rust host that is what happens unless it asks for more: `compile_hosted` refuses them if neither `Host::loads_more` nor `Options::open` is set. A call that is in the source but that the program never makes can be vouched for with `--unreached FILE:LINE`; if it is made after all, it raises an error.
 
@@ -75,8 +85,9 @@ A module `require` does not find is an error of the run, as programs test for mo
 | Print | [`emit/`](src/compile/emit) | Rust, one function for each of Lua's. |
 | Run | [`rt/`](src/rt) | Tagged 8-byte values, objects in arenas, a mark-and-sweep collector, the library. |
 | Load | [`rt/dynamic/`](src/rt/dynamic) | For programs that need it: the interpreter checks a source, its tree becomes a list of instructions, and those run on the same stack and values. |
+| Watch | [`rt/facts.rs`](src/rt/facts.rs) | For these programs, too: what every place may hold and which functions count on it, checked when loaded code or a host stores something. The compiler writes that down, and every function as instructions, to go on with where compiled code no longer holds. |
 
-rustc and LLVM do everything else; there is no code generator, no register allocator and no intermediate language of our own. Types come from the analysis alone, never from a profile or from annotations. Where a type is not known the code checks it and goes on with a general operation; nothing is ever undone.
+rustc and LLVM do everything else; there is no code generator, no register allocator and no intermediate language of our own. Types come from the analysis alone, never from a profile or from annotations. Where a type is not known the code checks it and goes on with a general operation. Only code that is loaded can make a type untrue.
 
 What makes the difference in speed:
 
@@ -105,9 +116,9 @@ Making an object costs nothing more for all that: the collector counted bytes be
 
 - **Work without an effect is left out**: a pure call whose result nobody uses is not made. One that makes a text is, as the text may be too long.
 - **Calls in tail position take native stack.** A function that calls itself so is a loop, however often; others nest about 640,000 deep, or as deep as a host's `Limits` say, then raise `stack overflow`. A call that was compiled away takes no part in that.
-- **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block.
+- **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block. In a program that loads code, a finalizer runs only where loaded code may run anyway: in such code, at `collectgarbage` and `newproxy`, and between a host's calls.
 - **The callbacks of `table.sort` and `string.gsub` cannot yield.**
-- **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`.
+- **Tracebacks and `debug.getinfo` levels** are kept in programs that use them, or with `--trace`. A program that loads code keeps the calls during which loaded code may run, as that may ask.
 - **A pattern that is a constant** may be as complex as it likes: the interpreter's limit holds for those a run computes. `package.loaders` is empty in a program that knows all its code.
 - **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
 - **A `for` loop whose limit may be any number** counts at least 2^48 rounds, which takes days, and then ends with an error.
@@ -121,11 +132,12 @@ Making an object costs nothing more for all that: the collector counted bytes be
 
 - **Programs of others**: the interpreter's conformance corpus, the PUC-Rio, Luau and LuaJIT suites it borrows, and every benchmark. Programs that must know all their code leave out the lines listed in [`tests/skips.txt`](tests/skips.txt), which must still be refused; the same files run whole where they may load code.
 - **All of those once more as code that is loaded**: one small program is given each source when it starts, and may know nothing of it. [`tests/loaded`](tests/loaded) has programs for the border between the two: values, errors, metatables, coroutines, environments and modules that go through it both ways. [`tests/changed`](tests/changed) has small ones in which loaded code replaces a function, a field, a metatable, part of the library or an environment while compiled functions that use it are under way.
+- **Compiled code left everywhere**: programs built to leave a function wherever that is possible do so at every, every second, third and seventh place, though nothing changed. They must print the same and spend the same fuel. That is done with the corpora and suites above, and with a program for each kind of expression and statement ([`tests/left`](tests/left)).
 - **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
-- **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
+- **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, loaded code that stores anything anywhere in the middle of whatever compiled code does, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
 - **Programs that want all the memory there is**: the interpreter's hostile corpus, and a program for each way to ask for more, texts begun in the middle of others among them, under a limit of the system's own (`ulimit -v`) a little above theirs; and programs that make garbage in every place there is, in 2 MiB.
 - **A Rust host's tests**, the same for a compiled program and for the interpreter; and the tool's own, for what it says and writes.
 
-`LUAGEE_AOT_OPEN=1` compiles every program of these tests as one that may load more: they must do the same, and it takes a few times as long.
+`LUAGEE_AOT_OPEN=1` compiles every program of these tests as one that may load more: they must do the same.
 
 `tools/wasm.sh aot` runs the programs on 32-bit WebAssembly.
