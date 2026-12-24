@@ -118,7 +118,8 @@ fn check(vm: &mut Vm, source: &[u8], shown: &str) -> R<Result<(), Fault>> {
                 hash: [0; 2],
                 random: 0,
             };
-            let made = Lua::new(limits, keys);
+            // It runs nothing, so it needs no library.
+            let made = Lua::new_empty(limits, keys);
             Box::new(made.map_err(|error| refused(vm, &error))?)
         }
     };
