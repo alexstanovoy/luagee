@@ -701,10 +701,18 @@ impl Flow<'_> {
     /// What a library function gives for its arguments; None when it cannot return.
     pub(super) fn builtin(&mut self, index: Obj, args: &Many, site: usize) -> Option<Many> {
         let (library, name) = lib::describe(Value::func(index))?;
-        if let ("_G", "collectgarbage") | ("coroutine", "resume") | ("", "wrap") = (library, name) {
-            self.collects.insert(site);
-            // The finalizers of strangers, and what they do while a coroutine of theirs runs.
-            self.touch(site);
+        match (library, name) {
+            ("_G", "collectgarbage") => {
+                self.collects.insert(site);
+                // The finalizers of strangers.
+                self.touch(site);
+                self.raise();
+            }
+            ("coroutine", "resume") | ("", "wrap") => {
+                self.collects.insert(site);
+                self.disturb(site);
+            }
+            _ => {}
         }
         if self.may_be_strange(&args.get(0)) && writes_unseen(library, name) {
             args.vals
@@ -1475,6 +1483,7 @@ impl Flow<'_> {
             "create" | "wrap" => {
                 let into = self.read(self.into);
                 let mut bodies = first.keep(FUNC);
+                self.create(site, &bodies);
                 let (given, theirs) =
                     self.raising(|flow| flow.call(&bodies, &Many::any(into.clone()), site, true));
                 self.note_bodies(theirs);
@@ -1508,8 +1517,7 @@ impl Flow<'_> {
                 }
             }
             "yield" => {
-                self.yields.insert(site);
-                self.touch(site);
+                self.wait(site);
                 self.give(self.out, args);
                 let into = self.read(self.into);
                 Many::any(into)

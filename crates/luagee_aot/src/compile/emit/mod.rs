@@ -127,6 +127,8 @@ struct Text {
 
 /// The longest code of a function that is unrolled into itself.
 const UNROLLED: usize = 3000;
+/// A function with one call is part of its caller, though strangers may call it too, up to so many bytes: it is there twice.
+const SINGLE: usize = 6000;
 
 /// Marks the final pass replaces.
 const MARK: char = '\u{1}';
@@ -181,6 +183,10 @@ pub struct Emit<'a, 'f> {
     protecting: Option<String>,
     /// Functions called through their value: they need entries that take any arguments.
     by_value: HashSet<FuncId>,
+    /// Those only strangers or the evaluator may call so.
+    entered: HashSet<FuncId>,
+    /// Of these, the ones compiled code has one call of, which is as quick as if it were the only one.
+    single: HashSet<FuncId>,
     /// What it takes for true of places besides what the walks of its functions have read.
     looks: Looks,
     /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
@@ -260,6 +266,8 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         in_tail: false,
         protecting: None,
         by_value: std::iter::once(flow.main).collect(),
+        entered: HashSet::default(),
+        single: HashSet::default(),
         looks: Looks::default(),
         pure: Default::default(),
         leaving: Exits::default(),
@@ -277,7 +285,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         .extend(flow.modules.values().filter(|_| flow.by_value));
     emit.by_value.extend(flow.known_files.values());
     if flow.strangers.is_some() {
-        emit.enter_by_value();
+        emit.note_entered();
     }
     let mut texts: HashMap<(FuncId, bool), Text> = HashMap::default();
     let reached: Vec<FuncId> = (0..flow.hir.funcs.len())
@@ -311,16 +319,35 @@ impl<'a> Emit<'a, '_> {
 
 impl Emit<'_, '_> {
     /// The functions strangers may call, or the evaluator where it takes over from those that call them.
-    fn enter_by_value(&mut self) {
+    fn note_entered(&mut self) {
         let (flow, plan) = (self.flow, self.plan);
-        self.by_value.extend(flow.modules.values());
+        self.entered.extend(flow.modules.values());
         for (f, info) in flow.infos.iter().enumerate() {
             let mut callers = info.callers.iter();
             let evaluated = callers.any(|caller| plan.funcs[caller.func].exits);
             if info.reached && (evaluated || flow.is_function_known(f)) {
-                self.by_value.insert(f);
+                self.entered.insert(f);
             }
         }
+    }
+
+    fn has_entry(&self, f: FuncId) -> bool {
+        self.by_value.contains(&f) || self.entered.contains(&f)
+    }
+
+    /// Finds the functions that would be part of their caller if nobody else could call them.
+    fn find_single(&mut self, texts: &HashMap<(FuncId, bool), Text>) {
+        let mut calls: HashMap<FuncId, usize> = HashMap::default();
+        let called = texts.values().flat_map(|text| &text.calls);
+        called.for_each(|f| *calls.entry(*f).or_default() += 1);
+        let entered = self.entered.difference(&self.by_value);
+        let single = entered.filter(|f| {
+            let short = |text: &Text| !text.is_async && text.body.len() < SINGLE;
+            !self.plan.funcs[**f].recursive
+                && calls.get(f) == Some(&1)
+                && texts.get(&(**f, false)).is_some_and(short)
+        });
+        self.single = single.copied().collect();
     }
 
     // --- functions ------------------------------------------------------------------------------------------
@@ -1621,6 +1648,7 @@ impl Emit<'_, '_> {
                 }
             }
         }
+        self.find_single(&texts);
         let mut out = String::new();
         for &f in reached {
             for twin in [false, true] {
@@ -1697,10 +1725,10 @@ impl Emit<'_, '_> {
         // A small function that calls itself contains a copy of itself: half of its calls are none.
         let unrolls = !text.is_async && text.calls.contains(&f) && text.body.len() < UNROLLED;
         for copy in 0..=usize::from(unrolls) {
-            let (attribute, name) = if copy == 1 {
-                ("#[inline(always)]\n", "g")
-            } else {
-                ("", name)
+            let (attribute, name) = match copy {
+                1 => ("#[inline(always)]\n", "g"),
+                _ if self.single.contains(&f) => ("#[inline(always)]\n", name),
+                _ => ("", name),
             };
             let name = format!("{name}{f}");
             write!(out, "{attribute}{keyword} {name}(").ok();
@@ -1757,9 +1785,9 @@ impl Emit<'_, '_> {
             out.push_str("}\n");
             out.push_str(&parts);
         }
-        if self.by_value.contains(&f) {
+        if self.has_entry(f) {
             self.print_entry(out, f, text, texts);
-            if !text.is_async && !func.vararg {
+            if !text.is_async && !func.vararg && self.by_value.contains(&f) {
                 self.print_quick(out, f, text, texts);
             }
         }
@@ -1767,10 +1795,10 @@ impl Emit<'_, '_> {
 
     /// The names of a function's entries: on the stack, and in registers.
     fn entries(&self, f: FuncId) -> String {
-        if !self.by_value.contains(&f) || !self.flow.infos[f].reached {
+        if !self.has_entry(f) || !self.flow.infos[f].reached {
             return "uncalled, spill".to_owned();
         }
-        match self.flow.hir.funcs[f].vararg {
+        match self.flow.hir.funcs[f].vararg || !self.by_value.contains(&f) {
             true => format!("e{f}, spill"),
             false => format!("e{f}, q{f}"),
         }
@@ -1923,11 +1951,10 @@ impl Emit<'_, '_> {
             }
         }
         let units = std::mem::take(&mut self.units);
-        let entered = std::mem::take(&mut self.by_value);
+        let entered = self.entered.union(&self.by_value).copied().collect();
         let facts = facts::told(flow, plan, &looks, &entered, &mut |name| {
             self.key_value(name).0
         });
-        self.by_value = entered;
         let library = facts::library_numbers(plan);
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
@@ -2015,7 +2042,7 @@ impl Emit<'_, '_> {
         let exported = flow.exported();
         let mut protos = String::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
-            let twin = if plan.funcs[f].twin && self.by_value.contains(&f) {
+            let twin = if plan.funcs[f].twin && self.has_entry(f) {
                 format!("Some(b{f})")
             } else {
                 "None".to_owned()

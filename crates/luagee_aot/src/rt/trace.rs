@@ -174,17 +174,24 @@ impl Vm {
         }
     }
 
-    /// Exchanges the running coroutine's calls with those of another.
-    #[inline(always)]
-    pub(super) fn swap_trace(x: &mut super::Cold, co: Value) {
-        if x.program.traced {
-            Vm::exchange_traces(x, co);
+    /// Begins the record of a coroutine with the call of its function. `current`: it is the one that is kept now.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn trace_start(&mut self, co: Value, current: bool) {
+        if !current {
+            Vm::exchange_traces(&mut self.x, co);
+        }
+        self.trace_cut(0);
+        self.entered(self.stack[0]);
+        if !current {
+            Vm::exchange_traces(&mut self.x, co);
         }
     }
 
+    /// Exchanges the running coroutine's calls with those of another.
     #[cold]
     #[inline(never)]
-    fn exchange_traces(x: &mut super::Cold, co: Value) {
+    pub(super) fn exchange_traces(x: &mut super::Cold, co: Value) {
         if x.traces.len() <= co.at() {
             x.traces.resize_with(co.at() + 1, Trace::default);
         }

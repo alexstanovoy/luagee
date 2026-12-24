@@ -588,12 +588,15 @@ impl<'a> Flow<'a> {
                 ..caller
             })
             .collect();
-        let sites = self
-            .strangers
-            .as_mut()
-            .map(|strangers| &mut strangers.sites);
+        let theirs = self.strangers.iter_mut().flat_map(|strangers| {
+            [
+                &mut strangers.sites,
+                &mut strangers.meetings,
+                &mut strangers.pauses,
+            ]
+        });
         let effects = [&mut self.yields, &mut self.collects];
-        for effect in effects.into_iter().chain(sites) {
+        for effect in effects.into_iter().chain(theirs) {
             if effect.contains(&self.anything) {
                 effect.extend(callers.iter().map(|caller| caller.site));
             }

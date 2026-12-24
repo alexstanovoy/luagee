@@ -76,7 +76,10 @@ pub struct Thread {
     stack: Box<[Value]>,
     top: usize,
     /// Where the next resume puts its values; in a free place, the next one.
-    at: usize,
+    at: u32,
+    /// What the code that made it knows: `Called`: whom it calls; `All`: also that nobody asks for the calls in it, nor
+    /// does it keep any while it waits.
+    trust: Trust,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -97,7 +100,8 @@ impl Thread {
             body: None,
             stack: Box::default(),
             top: BOTTOM,
-            at: BOTTOM,
+            at: BOTTOM as u32,
+            trust: Trust::None,
             mark: 0,
             round: 0,
             code: 0,
@@ -121,7 +125,7 @@ impl Thread {
 
     /// Makes a dead one lead to the next free place.
     pub(super) fn link(&mut self, next: u32) {
-        self.at = next as usize;
+        self.at = next;
     }
 }
 
@@ -334,6 +338,8 @@ struct Run {
     from: u32,
     depth: u32,
     trust: Trust,
+    /// Its calls are the ones under way as long as it runs.
+    traced: bool,
     /// Where the resumer's values are, and those the coroutine gives go.
     at: Args,
 }
@@ -361,6 +367,7 @@ impl Vm {
 
     pub fn new_thread(&mut self, function: Value) -> Value {
         let co = self.place_thread(function);
+        self.x.threads[co.at()].trust = self.x.trust;
         self.inherit_environment(co);
         co
     }
@@ -381,7 +388,7 @@ impl Vm {
             self.x.threads = threads;
             return Value::thread(self.x.threads.len() as u32 - 1);
         }
-        self.x.free.threads.next = self.x.threads[index as usize].at as u32;
+        self.x.free.threads.next = self.x.threads[index as usize].at;
         self.x.threads[index as usize] = thread;
         self.forget_trace(Value::thread(index));
         Value::thread(index)
@@ -477,7 +484,7 @@ impl Vm {
             return Ok(Err(self.cannot_resume(co)));
         }
         let given = Args {
-            base: thread.at,
+            base: thread.at as usize,
             n: a.n,
         };
         if thread.stack.is_empty() {
@@ -501,21 +508,26 @@ impl Vm {
         let x = &mut *self.x;
         (x.nesting, x.transfer) = (x.nesting + 1, given);
         let from = std::mem::replace(&mut x.current, co.at() as u32);
+        let trust = std::mem::take(&mut x.trust);
         let thread = &mut x.threads[co.at()];
         thread.status = Status::Active;
+        // Once something is not as compiled code takes it to be, anybody may be called in it.
+        let traced = x.program.traced && (thread.trust != Trust::All || x.broken);
         self.top = std::mem::replace(&mut thread.top, a.base);
         std::mem::swap(&mut self.stack, &mut thread.stack);
-        Vm::swap_trace(x, co);
-        if starts {
-            self.trace_cut(0);
-            self.entered(self.stack[0]);
+        if traced {
+            Vm::exchange_traces(x, co);
+        }
+        if starts && x.program.traced {
+            self.trace_start(co, traced);
         }
         Ok(Ok(Run {
             co,
             body,
             from,
             depth,
-            trust: std::mem::take(&mut self.x.trust),
+            trust,
+            traced,
             at: a,
         }))
     }
@@ -573,7 +585,11 @@ impl Vm {
         let f = thread.function;
         thread.stack[0] = f;
         thread.top = given.base + given.n;
-        let way = self.way(f, a, true)?;
+        // Compiled code made it of a function it knows, and other such code resumes it with what it knows.
+        let way = match thread.trust != Trust::None && self.is_vouched() {
+            true => Way::Compiled,
+            false => self.way(f, a, true)?,
+        };
         let body = self.body_of(&place, f, given, way);
         let body =
             body.unwrap_or_else(|| Box::pin(async move { place.with(|vm| vm.call(f, given)) }));
@@ -591,15 +607,16 @@ impl Vm {
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
-        (self.depth, self.x.trust) = (run.depth, run.trust);
+        self.depth = run.depth;
         let ended = match polled {
             Poll::Pending => Ok(self.x.transfer),
             Poll::Ready(Ok(n)) => {
                 let out = Args { base: BOTTOM, n };
-                self.stray_list(PASSED_OUT, out).map(|()| out)
+                self.check_given(run.co, out).map(|()| out)
             }
             Poll::Ready(Err(thrown)) => Err(thrown),
         };
+        self.x.trust = run.trust;
         let out = match ended {
             Ok(out) => out,
             Err(thrown) => return self.broken(&run, thrown),
@@ -621,13 +638,24 @@ impl Vm {
             &thread.stack[out.base..out.base + out.n],
         );
         if polled.is_pending() {
-            (thread.status, thread.at) = (Status::Suspended, out.base);
+            (thread.status, thread.at) = (Status::Suspended, out.base as u32);
             std::mem::swap(&mut thread.body, &mut run.body);
         } else {
             thread.status = Status::Dead;
             self.empty_thread(run.co);
         }
         Ok(Ok(out.n))
+    }
+
+    /// What a coroutine gives as it ends. Compiled code may resume any there is, but only knows what those give that such
+    /// code made, and only as long as all it goes by is true.
+    #[inline]
+    fn check_given(&mut self, co: Value, out: Args) -> R<()> {
+        if self.x.threads[co.at()].trust != Trust::None && !self.x.broken {
+            return Ok(());
+        }
+        self.doubt();
+        self.stray_list(PASSED_OUT, out)
     }
 
     /// What the compiler takes a coroutine's code to need.
@@ -697,7 +725,9 @@ fn go_back<'t>(
     run: &Run,
 ) -> &'t mut Thread {
     (x.current, x.nesting) = (run.from, x.nesting - 1);
-    Vm::swap_trace(x, run.co);
+    if run.traced {
+        Vm::exchange_traces(x, run.co);
+    }
     let thread = &mut x.threads[run.co.at()];
     std::mem::swap(top, &mut thread.top);
     std::mem::swap(stack, &mut thread.stack);

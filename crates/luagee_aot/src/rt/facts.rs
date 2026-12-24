@@ -729,6 +729,9 @@ impl Vm {
 
     /// The same for all values of a list on the stack.
     pub(super) fn stray_list(&mut self, special: usize, a: Args) -> R<()> {
+        if self.x.trust != Trust::None {
+            return Ok(());
+        }
         self.watching(|vm, watch| {
             let place = watch.specials[special];
             (a.base..a.base + a.n).for_each(|at| vm.hold_against(watch, place, vm.stack[at]));

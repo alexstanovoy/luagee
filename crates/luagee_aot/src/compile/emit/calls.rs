@@ -299,15 +299,16 @@ impl Emit<'_, '_> {
             "let {a} = Args {{ base: {base}, n: {n} }};\nvm.depth = d;"
         ));
         let fails = self.fails_at(site);
+        let (trust, end) = self.trust(id);
         let (resumed, outcome) = match self.twin {
             // The state stays in the cell both coroutines find it in.
             true => (
                 format!(
-                    "drop(vm);\nlet r = async_rt::resume(&cx, {co}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n"
+                    "{trust}drop(vm);\nlet r = async_rt::resume(&cx, {co}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"
                 ),
                 "r".to_owned(),
             ),
-            false => (String::new(), format!("vm.resume({co}, {a})")),
+            false => trusted(&trust, end, &format!("vm.resume({co}, {a})")),
         };
         let nils = "NIL, ".repeat(kept.saturating_sub(2));
         self.line(&format!(
@@ -382,7 +383,7 @@ impl Emit<'_, '_> {
             p.protecting = Some(site.to_owned());
             let given = match known {
                 Some(g) => p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM), None),
-                None => p.call_protected(f, args, suspends, count <= 2),
+                None => p.call_protected(f, args, id, suspends, count <= 2),
             };
             p.protecting = None;
             p.first_of(given, count.saturating_sub(1))
@@ -460,7 +461,15 @@ impl Emit<'_, '_> {
     }
 
     /// The call of any value under protection; `single` when only its first result matters.
-    fn call_protected(&mut self, f: &Val, args: Values, suspends: bool, single: bool) -> Values {
+    fn call_protected(
+        &mut self,
+        f: &Val,
+        args: Values,
+        id: usize,
+        suspends: bool,
+        single: bool,
+    ) -> Values {
+        let (trust, end) = self.trust(id);
         if let (Values::List(vals), true) = (&args, single && !suspends)
             && vals.len() <= 3
         {
@@ -470,7 +479,10 @@ impl Emit<'_, '_> {
                 .collect();
             let (code, result) = (self.value(f), self.temp());
             self.stop_at_guard();
-            self.line(&format!("vm.depth = d;\nlet {result} = match vm.nested_quick({code}, &[{codes}]) {{ Ok(r) => r, {PROTECTED} }};"));
+            let (made, r) = trusted(&trust, end, &format!("vm.nested_quick({code}, &[{codes}])"));
+            self.line(&format!(
+                "vm.depth = d;\n{made}let {result} = match {r} {{ Ok(r) => r, {PROTECTED} }};"
+            ));
             return Values::List(vec![Val {
                 code: result,
                 repr: Repr::Value,
@@ -486,10 +498,14 @@ impl Emit<'_, '_> {
         ));
         let outcome = match suspends {
             true => {
-                self.line(&format!("drop(vm);\nlet r = async_rt::nested(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();"));
+                self.line(&format!("{trust}drop(vm);\nlet r = async_rt::nested(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"));
                 "r".to_owned()
             }
-            false => format!("vm.nested({code}, {a})"),
+            false => {
+                let (made, r) = trusted(&trust, end, &format!("vm.nested({code}, {a})"));
+                self.text.body.push_str(&made);
+                r
+            }
         };
         self.line(&format!(
             "let {count} = match {outcome} {{ Ok(r) => r, {PROTECTED} }};"
@@ -669,10 +685,9 @@ impl Emit<'_, '_> {
         let fails = self.fails_at(site);
         let any = if self.is_strange(id) { "_any" } else { "" };
         // The library calls what it is given, which compiled code knows as well as whom it calls itself.
-        let vouches = named.is_some() && self.plan.vouches(self.flow, id);
-        let (trust, end) = match vouches {
-            true => (format!("{}\n", self.vouching(id)), "vm.doubt();\n"),
-            false => (String::new(), ""),
+        let (trust, end) = match named {
+            Some(_) => self.trust(id),
+            None => (String::new(), ""),
         };
         if suspends {
             let call = match library {
@@ -681,18 +696,15 @@ impl Emit<'_, '_> {
             };
             self.line(&format!("{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};"));
         } else if self.twin && library == Some(("", "wrap")) {
-            self.line(&format!("drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = r{fails};\nvm.top = {a}.base;"));
+            self.line(&format!("{trust}drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};\nvm.top = {a}.base;"));
         } else if let (Some(function), true) = (
             f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
             f.ty.only(FUNC),
         ) {
             let call = format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})");
-            let call = match vouches {
-                true => format!("{trust}let r = {call};\n{end}let {count} = r{fails};"),
-                false => format!("let {count} = {call}{fails};"),
-            };
+            let (made, r) = trusted(&trust, end, &call);
             self.line(&format!(
-                "vm.top = {a}.base + {a}.n;\n{call}\nvm.top = {a}.base;"
+                "vm.top = {a}.base + {a}.n;\n{made}let {count} = {r}{fails};\nvm.top = {a}.base;"
             ));
         } else {
             self.line(&format!("let {count} = vm.call{any}({code}, {a}){fails};"));
@@ -721,7 +733,7 @@ impl Emit<'_, '_> {
 
     /// Whether it keeps a call: any, or only those strangers may run in, who may ask for all that are under way.
     fn records(&self, id: usize) -> bool {
-        self.traced() || self.flow.strangers.is_some() && self.plan.leaves(self.flow, id)
+        self.traced() || self.flow.strangers.is_some() && self.plan.asks(self.flow, id)
     }
 
     /// Tells the runtime that compiled code knows whom an operation calls, and whether that lets strangers run.
@@ -730,6 +742,14 @@ impl Emit<'_, '_> {
             "vm.vouch();"
         } else {
             "vm.hush();"
+        }
+    }
+
+    /// What is printed before and after an operation the runtime need not look at: nothing if it must.
+    fn trust(&self, id: usize) -> (String, &'static str) {
+        match self.plan.vouches(self.flow, id) {
+            true => (format!("{}\n", self.vouching(id)), "vm.doubt();\n"),
+            false => (String::new(), ""),
         }
     }
 
@@ -805,7 +825,7 @@ impl Emit<'_, '_> {
     /// Whether a call may be of anybody: the runtime must look whom it calls with what.
     fn is_strange(&self, id: usize) -> bool {
         let strangers = self.flow.strangers.as_ref();
-        strangers.is_some_and(|s| s.sites.contains(&id))
+        strangers.is_some_and(|s| s.meetings.contains(&id))
     }
 
     /// Calls a function value that is always the same compiled function.
@@ -1413,4 +1433,15 @@ fn catches(f: &Ty) -> bool {
     let named = |f: &u32| lib::describe(Value::func(f.checked_sub(BUILTIN)?));
     let mut names = f.functions().iter().filter_map(named);
     names.any(|(_, name)| matches!(name, "pcall" | "xpcall"))
+}
+
+/// An operation between what goes before and after it, and the code of its outcome.
+fn trusted(trust: &str, end: &str, operation: &str) -> (String, String) {
+    if trust.is_empty() {
+        return (String::new(), operation.to_owned());
+    }
+    (
+        format!("{trust}let r = {operation};\n{end}"),
+        "r".to_owned(),
+    )
 }

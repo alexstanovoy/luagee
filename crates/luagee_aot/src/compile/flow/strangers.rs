@@ -26,8 +26,15 @@ use crate::rt::lib;
 pub struct Strangers {
     /// All tables whose maker nobody knows.
     pub class: ClassId,
-    /// Where strangers may run, by the expression's number.
+    /// Where strangers may run, by the expression's number: somewhere, while another coroutine does.
     pub sites: HashSet<usize>,
+    /// Those of them where the running code may call one, and those where it waits to be resumed.
+    pub meetings: HashSet<usize>,
+    pub pauses: HashSet<usize>,
+    /// The expressions that make a coroutine of a function, which are among its calls.
+    pub creations: HashSet<usize>,
+    /// They may hold a coroutine of the program, or one may begin with their code.
+    pub in_coroutines: bool,
     /// The calls of library functions that ask for something only a run can tell.
     pub untold: HashSet<usize>,
     /// The functions of the sources each call of a loader was ever known to be given.
@@ -77,6 +84,10 @@ impl Flow<'_> {
         self.strangers = Some(Strangers {
             class,
             sites: HashSet::default(),
+            meetings: HashSet::default(),
+            pauses: HashSet::default(),
+            creations: HashSet::default(),
+            in_coroutines: false,
             untold: HashSet::default(),
             loaded: BTreeMap::new(),
             handed: BTreeSet::new(),
@@ -108,6 +119,9 @@ impl Flow<'_> {
         };
         if let Some(strangers) = &mut self.strangers {
             strangers.sites.clear();
+            strangers.meetings.clear();
+            strangers.pauses.clear();
+            strangers.creations.clear();
             strangers.untold.clear();
             strangers.handed.clear();
         }
@@ -170,11 +184,37 @@ impl Flow<'_> {
     /// Notes that strangers may run at an expression.
     pub(super) fn touch(&mut self, site: usize) {
         if let Some(strangers) = &mut self.strangers {
-            strangers.sites.insert(site);
-            // They may wait there for another coroutine, and leave garbage.
+            strangers.meetings.insert(site);
+            // They may wait there for another coroutine.
             self.yields.insert(site);
+            self.disturb(site);
+        }
+    }
+
+    /// Notes that strangers may have run after an expression, whoever called them, and left garbage.
+    pub(super) fn disturb(&mut self, site: usize) {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.sites.insert(site);
             self.collects.insert(site);
             self.host_calls.insert(site);
+        }
+    }
+
+    /// Notes that a coroutine waits at an expression.
+    pub(super) fn wait(&mut self, site: usize) {
+        self.yields.insert(site);
+        self.disturb(site);
+        if let Some(strangers) = &mut self.strangers {
+            strangers.pauses.insert(site);
+        }
+    }
+
+    /// Notes a call that makes a coroutine of some functions.
+    pub(super) fn create(&mut self, site: usize, bodies: &Ty) {
+        let known = bodies.functions().iter().all(|f| *f < BUILTIN);
+        if let Some(strangers) = &mut self.strangers {
+            strangers.creations.insert(site);
+            strangers.in_coroutines |= !known;
         }
     }
 
@@ -182,6 +222,7 @@ impl Flow<'_> {
     pub(super) fn hand_over(&mut self, ty: &Ty) {
         if let Some(strangers) = &mut self.strangers {
             strangers.handed.extend(ty.objects());
+            strangers.in_coroutines |= ty.has(ty::THREAD);
         }
     }
 
@@ -402,7 +443,8 @@ impl Flow<'_> {
     // --- what they can get at -------------------------------------------------------------------------------
 
     /// Follows everything strangers can get at from what they have: the globals and all the library, what the program
-    /// hands them, what it raises, and what leads from there to more. True if that is more than before.
+    /// hands them, what it raises, what goes in and out of coroutines, and what leads from there to more. True if that
+    /// is more than before.
     fn find_known(&mut self) -> bool {
         let Some(strangers) = &self.strangers else {
             return false;
@@ -410,9 +452,11 @@ impl Flow<'_> {
         let mut known = strangers.known.clone();
         let mut next: Vec<Obj> = strangers.handed.iter().copied().collect();
         next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
-        next.extend(self.locs[self.thrown].ty.objects());
+        for loc in [self.thrown, self.into, self.out] {
+            next.extend(self.locs[loc].ty.objects());
+        }
         next.extend(known.iter());
-        let mut met: BTreeSet<Obj> = BTreeSet::new();
+        let (mut met, mut coroutines): (BTreeSet<Obj>, _) = (BTreeSet::new(), false);
         while let Some(o) = next.pop() {
             let o = match o {
                 BUILTIN.. => continue,
@@ -422,6 +466,7 @@ impl Flow<'_> {
             if met.insert(o) {
                 for loc in self.leading_from(o) {
                     next.extend(self.locs[loc].ty.objects());
+                    coroutines |= self.locs[loc].ty.has(ty::THREAD);
                 }
             }
         }
@@ -430,6 +475,7 @@ impl Flow<'_> {
         let Some(strangers) = &mut self.strangers else {
             return false;
         };
+        strangers.in_coroutines |= coroutines;
         let more = known.len() > strangers.known.len();
         strangers.known = known;
         more

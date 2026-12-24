@@ -133,7 +133,9 @@ pub struct Plan {
     /// The operations and calls after which a function may have to be left: strangers may run in them, or functions that
     /// let them.
     left_at: HashSet<usize>,
-    /// The operations that may run what this compiler does not know, or a module's code once more.
+    /// Those of them during which strangers may ask for all calls under way.
+    asked_at: HashSet<usize>,
+    /// The operations that may call what this compiler does not know, or run a module's code once more.
     unsure: HashSet<usize>,
     /// The program can see what the collector took (weak tables, finalizers): a variable holds its value until its
     /// block ends, read again or not.
@@ -164,6 +166,7 @@ impl Plan {
             calls,
             polls: HashSet::default(),
             left_at: HashSet::default(),
+            asked_at: HashSet::default(),
             unsure: HashSet::default(),
             lexical: flow.open || watches_collection(flow),
         };
@@ -495,26 +498,65 @@ impl Plan {
         // Whether a module's code ran already, only the runtime knows.
         let modules = flow.modules.values().flat_map(|f| &flow.infos[*f].callers);
         self.unsure = modules.map(|caller| caller.site).collect();
-        self.unsure.extend(&strangers.sites);
+        self.unsure.extend(&strangers.meetings);
+        let mut disturbed = self.unsure.clone();
+        disturbed.extend(&strangers.sites);
+        let (exits, left_at) = self.leading_to(flow, &disturbed);
+        for (func, exits) in self.funcs.iter_mut().zip(exits) {
+            func.exits = exits;
+        }
+        self.asked_at = self.find_asked(flow, &left_at);
+        self.left_at = left_at;
+    }
+
+    /// Where strangers may ask for the calls under way, now or once the coroutine they are in goes on. Whoever runs in a
+    /// coroutine or holds it may ask for its calls, but not for those of the one that resumed it.
+    fn find_asked(&self, flow: &Flow<'_>, left_at: &HashSet<usize>) -> HashSet<usize> {
+        let Some(strangers) = &flow.strangers else {
+            return HashSet::default();
+        };
+        let (asked, mut asked_at) = self.leading_to(flow, &self.unsure);
+        if strangers.in_coroutines || flow.bodies.iter().any(|f| asked[*f]) {
+            return left_at.clone();
+        }
+        let (_, mut waiting) = self.leading_to(flow, &strangers.pauses);
+        waiting.retain(|site| !strangers.pauses.contains(site));
+        // A coroutine that waits in what its function calls keeps a record: so does whoever makes it know.
+        let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&waiting);
+        let creations = strangers.creations.iter();
+        let kept = creations.filter(|site| self.calls.get(site).into_iter().flatten().any(keeps));
+        asked_at.extend(kept);
+        asked_at.extend(&waiting);
+        asked_at
+    }
+
+    /// The functions with one of some operations, or that call such a function, and where they call it, together with
+    /// those operations.
+    fn leading_to(&self, flow: &Flow<'_>, sites: &HashSet<usize>) -> (Vec<bool>, HashSet<usize>) {
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        let made = flow.strangers.as_ref().map(|s| &s.creations);
+        let mut found = vec![false; flow.hir.funcs.len()];
         let mut next: Vec<FuncId> = Vec::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
-            let meets = strangers.everywhere || func.body.has_any(&self.unsure);
-            if flow.infos[f].reached && meets {
-                self.funcs[f].exits = true;
+            if flow.infos[f].reached && (everywhere || func.body.has_any(sites)) {
+                found[f] = true;
                 next.push(f);
             }
         }
+        let mut leading = sites.clone();
         while let Some(f) = next.pop() {
             for caller in &flow.infos[f].callers {
-                if !std::mem::replace(&mut self.funcs[caller.func].exits, true) {
+                // The body of a coroutine does not run where that is made.
+                if made.is_some_and(|made| made.contains(&caller.site)) {
+                    continue;
+                }
+                leading.insert(caller.site);
+                if !std::mem::replace(&mut found[caller.func], true) {
                     next.push(caller.func);
                 }
             }
         }
-        let lets_them = |fs: &Vec<FuncId>| fs.iter().any(|f| self.funcs[*f].exits);
-        let calls = self.calls.iter().filter(|(_, fs)| lets_them(fs));
-        self.left_at = calls.map(|(site, _)| *site).collect();
-        self.left_at.extend(&self.unsure);
+        (found, leading)
     }
 
     /// Whether a function may have to be left after an operation: strangers may run in it, or a function that lets them.
@@ -522,6 +564,12 @@ impl Plan {
         // What has no number of its own, as a store to a table under construction, calls nobody.
         let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
         site != usize::MAX && (everywhere || self.left_at.contains(&site))
+    }
+
+    /// Whether strangers may ask who called whom while an operation is under way.
+    pub fn asks(&self, flow: &Flow<'_>, site: usize) -> bool {
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        site != usize::MAX && (everywhere || self.asked_at.contains(&site))
     }
 
     /// Whether it may after some operation of a block.
@@ -540,7 +588,12 @@ impl Plan {
     /// Whether compiled code knows all that an operation may call, and says so to the runtime, which would look at
     /// everything itself.
     pub fn vouches(&self, flow: &Flow<'_>, site: usize) -> bool {
-        flow.strangers.is_some() && self.calls.contains_key(&site) && !self.unsure.contains(&site)
+        let known = self.calls.contains_key(&site)
+            || flow
+                .strangers
+                .as_ref()
+                .is_some_and(|s| s.sites.contains(&site));
+        flow.strangers.is_some() && known && !self.unsure.contains(&site)
     }
 
     /// Whether a function reaches its own object through its name.
