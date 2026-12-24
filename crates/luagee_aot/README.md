@@ -95,9 +95,9 @@ A program compiled with `--fuel` pays about one unit for each operation the inte
 
 ## Memory
 
-The limit is the interpreter's `Limits::memory`, with its meaning: a collection that finds more alive ends the program, and between collections it may hold a quarter more. Tables, strings, closures, captured variables, coroutines with their code and stacks, buffers and what a host's objects say they retain all count, as does the room the runtime keeps for later. Whatever can be large is checked before it is allocated, so a program ends by its own limit and not by the system's. No `pcall` catches that; a host gets `Error::Limit(Limit::Memory)` and can go on with the interpreter, whose next call collects what the last one left.
+The limit is the interpreter's `Limits::memory`, with its meaning: a collection that finds more alive ends the program, and between collections it may hold a quarter more. Tables, strings, closures, captured variables, coroutines with their code and stacks, buffers and what a host's objects say they retain all count, as does the room the runtime keeps for later. So does a text that is not done yet, whatever code of the program runs in the middle of it: the `__tostring` a format calls, the function of a `gsub`, the one that gives `load` its source. Whatever can be large is checked before it is allocated, so a program ends by its own limit and not by the system's. No `pcall` catches that; a host gets `Error::Limit(Limit::Memory)` and can go on with the interpreter, whose next call collects what the last one left.
 
-In a program that loads code, that code and what checks it count as well.
+In a program that loads code, that code and what checks it count as well, and so does, while a source is read, its syntax tree: about as much as the interpreter counts for one.
 
 Making an object costs nothing more for all that: the collector counted bytes before there was a limit. What grows seldom (arenas, tables, stacks) looks at the limit when it grows, and text only from 64 KiB on. Programs need about as much memory as on the interpreter, and most need less.
 
@@ -123,7 +123,7 @@ Making an object costs nothing more for all that: the collector counted bytes be
 - **All of those once more as code that is loaded**: one small program is given each source when it starts, and may know nothing of it. [`tests/loaded`](tests/loaded) has programs for the border between the two: values, errors, metatables, coroutines, environments and modules that go through it both ways.
 - **Programs for the corners** that a compiler has and an interpreter has not, in [`tests/programs`](tests/programs).
 - **Random programs**, one generator for each thing that can go wrong: patterns, tables filled from any place on and in any order, loops over tables that change under them, fields and metatables that come and go, statements that change in one part what another part reads, lists of values of every length that go into calls and come out of them, nested loops left by every way there is, objects kept in every way while others are collected, library calls with arguments of every kind, and numbers at the edges of doubles. `LUAGEE_AOT_DICE=N` makes others.
-- **Programs that want all the memory there is**: the interpreter's hostile corpus, and a program for each way to ask for more, under a limit of the system's own (`ulimit -v`) a little above theirs; and programs that make garbage in every place there is, in 2 MiB.
+- **Programs that want all the memory there is**: the interpreter's hostile corpus, and a program for each way to ask for more, texts begun in the middle of others among them, under a limit of the system's own (`ulimit -v`) a little above theirs; and programs that make garbage in every place there is, in 2 MiB.
 - **A Rust host's tests**, the same for a compiled program and for the interpreter; and the tool's own, for what it says and writes.
 
 `LUAGEE_AOT_OPEN=1` compiles every program of these tests as one that may load more: they must do the same, and it takes a few times as long.

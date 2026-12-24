@@ -309,7 +309,7 @@ impl Vm {
     pub fn opt_text(&mut self, a: Args, i: usize) -> R<Vec<u8>> {
         match self.arg(a, i) {
             NIL => Ok(Vec::new()),
-            _ => self.check_str(a, i).map(|s| self.text(s)),
+            _ => self.check_str(a, i).and_then(|s| self.text(s)),
         }
     }
 
@@ -324,6 +324,7 @@ impl Vm {
 
     /// Returns a string from an [`Entry`].
     pub fn ret_str(&mut self, a: Args, bytes: &[u8]) -> R<usize> {
+        self.check_length(bytes.len())?;
         let s = self.str(bytes);
         self.ret(a, &[s])
     }

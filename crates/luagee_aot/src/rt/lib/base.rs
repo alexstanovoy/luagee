@@ -113,7 +113,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let mut loader = vm.get(preload, name);
     if loader == NIL {
-        let text = vm.text(name);
+        let text = vm.text(name)?;
         let own =
             vm.x.program
                 .modules
@@ -127,7 +127,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             vm.put(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
-        let text = vm.text(name);
+        let text = vm.text(name)?;
         let too_long = text.len() > luagee::ModuleName::MAX_LENGTH;
         let dot = if too_long { b'.' } else { b'/' };
         let path = text.iter().map(|b| if *b == b'.' { dot } else { *b });
@@ -148,7 +148,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
     pub(in super::super) fn library_module(&mut self, name: Value) -> R<Value> {
-        let text = self.text(name);
+        let text = self.text(name)?;
         if text == b"string.buffer" {
             return Ok(super::BUFFER);
         }
@@ -172,10 +172,9 @@ impl Vm {
     pub fn load_module(&mut self, name: Value, loader: Value) -> R<Value> {
         let asked = |vm: &Vm, other: Value| vm.str_eq(name, other);
         if self.x.loading.iter().any(|other| asked(self, *other)) {
-            let mut text = b"loop or previous error loading module '".to_vec();
-            self.append(&mut text, name);
-            text.push(b'\'');
-            return Err(self.error(text));
+            let text = shown(self.bytes(name, &mut [0; 8]));
+            let message = format!("loop or previous error loading module '{text}'");
+            return Err(self.error(message));
         }
         self.x.loading.push(name);
         let result = self.invoke(loader, &[name]);
@@ -203,16 +202,7 @@ fn assert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if a.n < 2 {
         return Err(vm.error("assertion failed!"));
     }
-    if message.is_num() {
-        let text = vm.num_str(message.f());
-        let text = vm.text(text);
-        return Err(vm.error(text));
-    }
-    if message.is_str() {
-        let text = vm.text(message);
-        return Err(vm.error(text));
-    }
-    Err(vm.raise(message))
+    Err(vm.asserted(message))
 }
 
 fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -248,7 +238,7 @@ fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         b"stop" | b"restart" => Value::int(0),
         b"setpause" | b"setstepmul" => Value::int(200),
         _ => {
-            let shown = String::from_utf8_lossy(&option).into_owned();
+            let shown = shown(&option);
             return Err(vm.arg_error(0, format!("invalid option '{shown}'")));
         }
     };
@@ -283,9 +273,22 @@ impl Vm {
             return thrown;
         }
         // A pending error whose message is already the value.
-        _ = self.error("");
+        let thrown = self.error("");
+        if self.is_spent() {
+            return thrown;
+        }
         self.x.err = value;
         self.thrown(Kind::Pending(level as u64))
+    }
+
+    /// The error of a failed `assert` with a message: a string gets the position of the caller.
+    pub(in super::super) fn asserted(&mut self, message: Value) -> Thrown {
+        let message = if message.is_num() {
+            self.num_str(message.f())
+        } else {
+            message
+        };
+        self.error_value(message, 1)
     }
 }
 
@@ -488,28 +491,28 @@ fn pairs(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.burn(0)?;
-    let mut line = Vec::new();
-    for i in 0..a.n {
-        if i > 0 {
-            line.push(b'\t');
+    vm.with_text(|vm, line| {
+        for i in 0..a.n {
+            if i > 0 {
+                vm.add(line, b"\t")?;
+            }
+            let shown = vm.tostring(vm.arg(a, i))?;
+            if !vm.add_value(line, shown)? {
+                return Err(vm.error("'tostring' must return a string to 'print'"));
+            }
         }
-        let shown = vm.tostring(vm.arg(a, i))?;
-        if shown.is_str() {
-            vm.burn(0)?;
-            vm.admit(line.len() + vm.str_len(shown))?;
-        }
-        if !vm.append(&mut line, shown) {
-            return Err(vm.error("'tostring' must return a string to 'print'"));
-        }
-    }
-    line.push(b'\n');
-    vm.write(&line);
-    Ok(0)
+        line.push(b'\n');
+        vm.burn(0)?;
+        vm.write(&line[..]);
+        Ok(0)
+    })
 }
 
 /// How a shell shows the end of a program that a signal ended because nobody reads what it writes.
 const UNREAD: i32 = 141;
+
+/// So much of what a process prints waits to be written together.
+const WAITING: usize = 1 << 16;
 
 impl Vm {
     /// Writes to the program's output: where the host takes it, or the standard output of a process of its own.
@@ -518,17 +521,29 @@ impl Vm {
         if let Some(sink) = &mut self.x.sink {
             sink(bytes);
         } else if self.x.is_process {
+            // What is large is not kept here as well.
+            if bytes.len() >= WAITING {
+                self.flush();
+                self.write_out(bytes);
+                return;
+            }
             self.x.out.extend_from_slice(bytes);
-            if self.x.out.len() >= 1 << 16 {
+            if self.x.out.len() >= WAITING {
                 self.flush();
             }
         }
     }
 
     pub fn flush(&mut self) {
+        if !self.x.out.is_empty() {
+            let text = std::mem::take(&mut self.x.out);
+            self.write_out(&text);
+        }
+    }
+
+    fn write_out(&self, bytes: &[u8]) {
         use std::io::{ErrorKind, Write};
-        let text = std::mem::take(&mut self.x.out);
-        let written = std::io::stdout().write_all(&text);
+        let written = std::io::stdout().write_all(bytes);
         if written.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
             std::process::exit(UNREAD);
         }

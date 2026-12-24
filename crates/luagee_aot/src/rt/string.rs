@@ -14,8 +14,8 @@ pub const INTERNED: usize = 38;
 /// those get is not known before.
 const GUESSED: usize = 96;
 
-/// The most storage the buffer strings are put together in keeps.
-const KEPT: usize = 1 << 20;
+/// The least buckets of the interned strings.
+const LEAST: usize = 256;
 
 #[derive(Debug)]
 enum Data {
@@ -106,6 +106,23 @@ impl Interner {
         self.count = 0;
     }
 
+    /// Has about so many buckets from here on, and puts the strings into them again.
+    fn resize(&mut self, buckets: usize, strings: &mut [Str]) {
+        // The old ones go before there are new ones.
+        self.buckets = Vec::new();
+        self.buckets = vec![0; buckets.next_power_of_two().max(LEAST)];
+        self.count = 0;
+        let strings = strings.iter_mut().enumerate();
+        strings.for_each(|(i, s)| self.link(i, s));
+    }
+
+    /// Gives back buckets that far fewer strings are left for than there were once.
+    pub(super) fn shrink(&mut self, strings: &mut [Str]) {
+        if self.buckets.len() > (4 * self.count).max(LEAST) {
+            self.resize(2 * self.count, strings);
+        }
+    }
+
     /// Puts a string into its bucket, if it is an interned one.
     fn link(&mut self, index: usize, s: &mut Str) {
         let bucket = s.hash as usize & self.buckets.len().wrapping_sub(1);
@@ -133,10 +150,12 @@ impl Vm {
         text.bytes()
     }
 
-    /// A copy of a string's bytes.
-    pub fn text(&self, s: Value) -> Vec<u8> {
-        self.spend(self.str_len(s) / BYTES);
-        self.bytes(s, &mut [0; 8]).to_vec()
+    /// A copy of a string's bytes, for code that calls nothing while it has it: what does takes a [`Text`](super::Text).
+    pub fn text(&mut self, s: Value) -> R<Vec<u8>> {
+        let len = self.str_len(s);
+        self.check_length(len)?;
+        self.spend(len / BYTES);
+        Ok(self.bytes(s, &mut [0; 8]).to_vec())
     }
 
     #[inline]
@@ -155,25 +174,6 @@ impl Vm {
             self.intern(bytes, false)
         } else {
             self.string(bytes.into())
-        }
-    }
-
-    /// A string whose text is put together in a buffer kept for that: most are short, and need no storage of their own.
-    pub fn built(&mut self, build: impl FnOnce(&mut Vm, &mut Vec<u8>) -> R<()>) -> R<Value> {
-        let mut text = std::mem::take(&mut self.x.scratch);
-        text.clear();
-        let made = build(self, &mut text).and_then(|()| {
-            self.check_length(text.len())?;
-            Ok(self.str(&text))
-        });
-        self.keep_scratch(text);
-        made
-    }
-
-    /// Keeps the buffer strings are put together in for the next one, if it did not get too large for that.
-    pub(super) fn keep_scratch(&mut self, text: Vec<u8>) {
-        if text.capacity() <= KEPT {
-            self.x.scratch = text;
         }
     }
 
@@ -243,44 +243,61 @@ impl Vm {
 
     fn intern(&mut self, bytes: &[u8], long: bool) -> Value {
         let hash = self.hash_bytes(bytes);
-        let interner = &mut self.x.interner;
-        if interner.count >= interner.buckets.len() {
-            let before = interner.size();
-            interner.buckets = vec![0; (interner.buckets.len() * 2).max(256)];
-            interner.count = 0;
-            let strings = self.strs.iter_mut().enumerate();
-            strings.for_each(|(i, s)| interner.link(i, s));
-            let grown = interner.size() - before;
-            self.count_aside(grown);
-        }
-        let bucket = hash as usize & (self.x.interner.buckets.len() - 1);
-        let mut at = self.x.interner.buckets[bucket];
-        while at != 0 {
-            let s = &self.strs[at as usize - 1];
-            if s.hash == hash && s.bytes() == bytes {
-                return Value::heap_str(at - 1, long);
-            }
-            at = s.next;
+        if let Some(found) = self.find_interned(bytes, hash) {
+            return Value::heap_str(found, long);
         }
         let data = if long {
             Data::Heap(bytes.into())
         } else {
             Data::inline(bytes)
         };
+        self.add_interned(data, hash, long)
+    }
+
+    /// Makes the string that stands for all with these bytes, of which there is none.
+    #[inline(always)]
+    fn add_interned(&mut self, data: Data, hash: u32, long: bool) -> Value {
+        let interner = &mut self.x.interner;
+        if interner.count >= interner.buckets.len() {
+            let before = interner.size();
+            interner.resize(interner.buckets.len() * 2, &mut self.strs);
+            let grown = interner.size() - before;
+            self.count_aside(grown);
+        }
         let value = self.new_str(data, hash, long);
         let index = value.at();
         self.x.interner.link(index, &mut self.strs[index]);
         value
     }
 
+    #[inline(always)]
+    fn find_interned(&self, bytes: &[u8], hash: u32) -> Option<u32> {
+        let buckets = &self.x.interner.buckets;
+        let mut at = *buckets.get(hash as usize & buckets.len().wrapping_sub(1))?;
+        while at != 0 {
+            let s = &self.strs[at as usize - 1];
+            if s.hash == hash && s.bytes() == bytes {
+                return Some(at - 1);
+            }
+            at = s.next;
+        }
+        None
+    }
+
     /// The one string that stands for every equal one as a table key.
     #[cold]
-    pub fn canonical(&mut self, s: Value) -> Value {
-        if self.strs[s.at()].hash != 0 {
-            return s;
+    pub fn canonical(&mut self, s: Value) -> R<Value> {
+        let text = &self.strs[s.at()];
+        if text.hash != 0 {
+            return Ok(s);
         }
-        let bytes = self.text(s);
-        self.intern(&bytes, true)
+        let hash = self.hash_bytes(text.bytes());
+        if let Some(found) = self.find_interned(text.bytes(), hash) {
+            return Ok(Value::heap_str(found, true));
+        }
+        self.check_length(self.str_len(s))?;
+        let copy = self.strs[s.at()].bytes().into();
+        Ok(self.add_interned(Data::Heap(copy), hash, true))
     }
 
     /// The canonical form of a long string that is already some table's key.
@@ -291,19 +308,8 @@ impl Vm {
             return Some(s);
         }
         let hash = self.hash_bytes(text.bytes());
-        let mut at = *self
-            .x
-            .interner
-            .buckets
-            .get(hash as usize & self.x.interner.buckets.len().wrapping_sub(1))?;
-        while at != 0 {
-            let found = &self.strs[at as usize - 1];
-            if found.hash == hash && found.bytes() == text.bytes() {
-                return Some(Value::heap_str(at - 1, true));
-            }
-            at = found.next;
-        }
-        None
+        let found = self.find_interned(text.bytes(), hash);
+        found.map(|found| Value::heap_str(found, true))
     }
 
     /// Frees the strings the collector did not reach, and links the others again. The program's own constants, first
@@ -404,15 +410,17 @@ impl Vm {
         if let Some(short) = Value::short_join(parts) {
             return Ok(short);
         }
-        let (mut len, mut guessed) = (0, false);
+        // Where pointers are small, the sum of many long ones is more than they can say.
+        let (mut len, mut guessed) = (0_u64, false);
         for &part in parts {
             guessed |= part.is_num();
             len += if part.is_num() {
                 24
             } else {
-                self.str_len(part)
+                self.str_len(part) as u64
             };
         }
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len <= INTERNED || guessed && len <= GUESSED {
             let mut buffer = [0u8; GUESSED];
             let mut at = 0;

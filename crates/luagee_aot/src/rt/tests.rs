@@ -1,0 +1,267 @@
+//! What no program can show for sure: how the state looks after memory ran out in the middle of something.
+
+use luagee::aot::wire::{TAG_STR, TAG_TABLE, encode_u124};
+use luagee::{Limit, Limits};
+
+use super::async_rt::Status;
+use super::value::NIL;
+use super::{HOLLOW, Site, TableEntry, Thrown, Value, Vm, lib};
+
+/// A state that may hold so many bytes more than it does.
+fn with_room(room: isize) -> Vm {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    give_room(&mut vm, room);
+    vm
+}
+
+/// The ceiling is a quarter above the limit.
+fn give_room(vm: &mut Vm, room: isize) {
+    let limit = (vm.held() + room) * 4 / 5;
+    vm.set_limits(&Limits::DEFAULT.with_memory(limit.unsigned_abs()));
+}
+
+fn function(library: &str, name: &str) -> Value {
+    lib::function(library, name).expect("the library has it")
+}
+
+const LINE: Site = Site {
+    chunk: 0,
+    line: 1,
+    names: (0, 0),
+};
+
+// --- errors --------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_error_made_where_no_more_may_be_held_is_the_end_of_the_memory() {
+    type Fail = fn(&mut Vm) -> Thrown;
+    let cases: [(&str, Fail); 5] = [
+        ("an overflow at a line", |vm| vm.at(Thrown, &LINE)),
+        ("an overflow at none", |vm| vm.nowhere(Thrown)),
+        ("a call of nothing", |vm| {
+            let a = vm.args(&[NIL]).expect("room on the stack");
+            vm.call(NIL, a).expect_err("nil is no function")
+        }),
+        ("an error of a caller", |vm| {
+            let word = vm.str(b"word");
+            vm.error_value(word, 3)
+        }),
+        ("a failed assertion", |vm| {
+            let word = vm.str(b"word");
+            vm.assertion(&[NIL, word], &LINE)
+        }),
+    ];
+    for (name, fail) in cases {
+        let mut vm = with_room(100_000);
+        // Nobody asks about short texts.
+        for _ in 0..4 {
+            vm.str(&[b'x'; 50_000]);
+        }
+        let thrown = fail(&mut vm);
+        let thrown = vm.at(thrown, &LINE);
+        assert_eq!(vm.caught(thrown), Err(Thrown), "{name}");
+        assert_eq!(vm.ended(), Some(Limit::Memory), "{name}");
+    }
+}
+
+// --- coroutines ----------------------------------------------------------------------------------------------
+
+/// Begins a coroutine that gives thousands of values, with less and less room: at each place where that can fail.
+fn coroutines_without_room(mut check: impl FnMut(&Vm, Value, bool)) {
+    let rooms = (0..64).map(|i| i * 64).chain((1..64).map(|i| i << 12));
+    for room in rooms {
+        let mut vm = Vm::new(&HOLLOW, 0);
+        let items = vm.table_of(&[super::TRUE; 7000]);
+        let co = vm.new_thread(function("_G", "unpack"));
+        let a = vm.args(&[items]).expect("room on the stack");
+        vm.top = a.base + a.n;
+        give_room(&mut vm, room);
+        let outcome = vm.resume(co, a);
+        assert!(
+            outcome.is_ok() || vm.ended() == Some(Limit::Memory),
+            "{room}"
+        );
+        check(&vm, co, outcome.is_ok());
+    }
+}
+
+#[test]
+fn a_coroutine_whose_values_find_no_room_is_over_and_holds_nothing() {
+    let mut lost = 0;
+    coroutines_without_room(|vm, co, fine| {
+        assert_ne!(vm.status(co), Status::Active);
+        if !fine && vm.status(co) == Status::Dead {
+            lost += 1;
+            assert_eq!(vm.x.threads[co.at()].size(), 0);
+        }
+    });
+    assert!(lost > 0, "in no case were there values to lose");
+}
+
+#[test]
+fn a_coroutine_that_finds_no_room_to_begin_nests_no_deeper_for_that() {
+    let mut refused = 0;
+    coroutines_without_room(|vm, co, fine| {
+        refused += u32::from(!fine && vm.status(co) == Status::Suspended);
+        assert_eq!((vm.depth, vm.x.nesting, vm.x.current), (0, 0, 0));
+    });
+    assert!(refused > 0, "in no case was there too little room to begin");
+}
+
+// --- texts ---------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_text_under_way_is_counted_until_the_work_on_it_ends_whichever_way() {
+    for fails in [false, true] {
+        let mut vm = with_room(1 << 20);
+        vm.give_back();
+        let before = vm.held();
+        let outcome = vm.with_text(|vm, text| {
+            vm.add(text, &[b'x'; 200_000])?;
+            assert!(vm.held() >= before + 200_000);
+            vm.with_text(|vm, other| vm.add(other, &[b'y'; 300_000]))?;
+            assert_eq!(vm.held(), vm.measure());
+            match fails {
+                true => Err(vm.error("over")),
+                false => Ok(text.len()),
+            }
+        });
+        assert_eq!(outcome.is_err(), fails);
+        assert_eq!(vm.held(), vm.measure());
+        vm.give_back();
+        assert!(vm.held() < before + 1_000, "{before} and {}", vm.held());
+    }
+}
+
+#[test]
+fn what_is_kept_for_the_next_text_goes_before_the_memory_is_said_to_be_gone() {
+    let mut vm = with_room(4 << 20);
+    let added = vm.with_text(|vm, text| vm.add(text, &[b'x'; 1_000_000]));
+    assert_eq!(added, Ok(()));
+    let left = vm.memory_left();
+    assert_eq!(vm.admit(left + 1_000_000), Ok(()));
+    assert_eq!(vm.held(), vm.measure());
+    assert_eq!(vm.admit(vm.memory_left() + 1), Err(Thrown));
+}
+
+#[test]
+fn a_text_grows_as_far_as_there_is_room_and_no_farther() {
+    let mut vm = with_room(1_000_000);
+    let ceiling = vm.held() + 1_000_000;
+    let mut length = 0;
+    let outcome = vm.with_text(|vm, text| {
+        loop {
+            vm.add(text, &[b'x'; 1_000])?;
+            length = text.len();
+            assert!(vm.held() <= ceiling);
+        }
+    });
+    let outcome: Result<(), Thrown> = outcome;
+    assert_eq!((outcome, vm.ended()), (Err(Thrown), Some(Limit::Memory)));
+    assert!(length > 900_000, "{length}");
+}
+
+#[test]
+fn a_text_with_many_strings_in_it_is_decoded_within_the_limit() {
+    let mut text = vec![TAG_TABLE as u8 + 4];
+    let size = |text: &mut Vec<u8>, n: u32| {
+        let (bytes, count) = encode_u124(n);
+        text.extend_from_slice(&bytes[..count]);
+    };
+    size(&mut text, 100_001);
+    for i in 0..100_000 {
+        size(&mut text, TAG_STR + 6);
+        text.extend_from_slice(format!("{i:06}").as_bytes());
+    }
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let text = vm.str(&text);
+    give_room(&mut vm, 3 << 20);
+    let ceiling = vm.held() + (3 << 20);
+    let a = vm.args(&[text]).expect("room on the stack");
+    let decoded = vm.call(function("string.buffer", "decode"), a);
+    assert_eq!((decoded, vm.ended()), (Err(Thrown), Some(Limit::Memory)));
+    // The last arena may have grown by a part of itself.
+    assert!(
+        vm.held() < ceiling + (1 << 17),
+        "{} of {ceiling}",
+        vm.held()
+    );
+}
+
+#[cfg(feature = "fuel")]
+#[test]
+fn a_text_with_many_values_in_it_is_decoded_no_farther_than_the_fuel_lasts() {
+    let mut text = vec![TAG_TABLE as u8 + 4];
+    let (bytes, count) = encode_u124(100_001);
+    text.extend_from_slice(&bytes[..count]);
+    text.extend_from_slice(&[luagee::aot::wire::TAG_NIL as u8; 100_000]);
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let text = vm.str(&text);
+    let a = vm.args(&[text]).expect("room on the stack");
+    let copied = 100_000 / 16 + 8 * 100_000 / 16;
+    vm.fuel.fill(copied + 1_000);
+    let decoded = vm.call(function("string.buffer", "decode"), a);
+    assert_eq!(
+        (decoded, vm.ended()),
+        (Err(Thrown), Some(Limit::FuelPerCall))
+    );
+    assert!(vm.fuel.left() > -1_000, "{}", vm.fuel.left());
+}
+
+// --- amounts -------------------------------------------------------------------------------------------------
+
+/// Bytes that no pointer can count: where the sum went round in a circle it looked like few.
+#[test]
+fn a_table_of_more_places_than_there_is_memory_is_refused() {
+    let around = usize::MAX / size_of::<Value>() + 1;
+    let entries = usize::MAX / (2 * size_of::<TableEntry>()) + 1;
+    let mut vm = with_room(1 << 20);
+    for (array, keys) in [(around, 0), (0, entries), (around, entries), (1 << 20, 0)] {
+        assert_eq!(vm.table_with(array, keys), Err(Thrown), "{array}, {keys}");
+        assert_eq!(vm.ended(), Some(Limit::Memory));
+    }
+    vm.allow_growth();
+    assert!(vm.x.spare.allows::<Value>(1 << 10));
+    assert!(!vm.x.spare.allows::<Value>(around));
+    assert!(!vm.x.spare.allows::<Value>(1 << 20));
+}
+
+#[test]
+fn a_long_string_becomes_a_key_only_where_there_is_room_for_its_copy() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let long = vm.string(vec![b'x'; 1 << 20].into());
+    let t = vm.new_table(0);
+    give_room(&mut vm, 1 << 19);
+    let ceiling = vm.held() + (1 << 19);
+    assert_eq!(vm.put(t, long, Value::int(1)), Err(Thrown));
+    assert_eq!(vm.ended(), Some(Limit::Memory));
+    assert!(vm.held() <= ceiling, "{} of {ceiling}", vm.held());
+    give_room(&mut vm, 1 << 21);
+    assert_eq!(vm.put(t, long, Value::int(1)), Ok(()));
+    let same = vm.string(vec![b'x'; 1 << 20].into());
+    assert_eq!(vm.get(t, same), Value::int(1));
+}
+
+#[test]
+fn the_index_of_strings_shrinks_when_most_of_them_are_gone() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let kept = vm.str(b"some text that is kept");
+    vm.x.roots.push(kept);
+    for i in 0..100_000 {
+        vm.str(format!("text number {i}").as_bytes());
+    }
+    let most = vm.x.interner.size();
+    vm.collect(&[]).expect("nothing limits it");
+    assert_eq!(vm.x.interner.size(), most);
+    vm.give_back();
+    assert!(
+        vm.x.interner.size() < most / 100,
+        "{} of {most}",
+        vm.x.interner.size()
+    );
+    assert_eq!(vm.held(), vm.measure());
+    // Whoever was in it is found, and so are the new ones.
+    assert_eq!(vm.str(b"some text that is kept"), kept);
+    let new = vm.str(b"another text");
+    assert_eq!(vm.str(b"another text"), new);
+}

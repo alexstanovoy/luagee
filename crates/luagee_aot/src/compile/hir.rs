@@ -347,8 +347,7 @@ impl Hir {
             Err(luagee::Error::Syntax { message, .. }) => return Err(message),
             Err(e) => return Err(e.to_string()),
         }
-        let (block, end_line) =
-            ast::parse(source, &limits).map_err(|(line, message)| worded(line, message))?;
+        let tree = ast::parse(source, &limits).map_err(|(line, message)| worded(line, message))?;
         self.chunks.push(Chunk {
             source: name.into(),
             shown,
@@ -357,9 +356,9 @@ impl Hir {
         let body = FunctionBody {
             params: Vec::new(),
             vararg: true,
-            body: block,
+            body: tree.block,
             line: 0,
-            end_line,
+            end_line: tree.end_line,
         };
         let mut lower = Lower {
             chunk: self.chunks.len() - 1,

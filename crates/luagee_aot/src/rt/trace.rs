@@ -65,8 +65,21 @@ impl Vm {
             site: *site,
             replaced: NIL,
         });
+        if self.x.trace.calls.capacity() > before {
+            self.count_calls(before);
+        }
+    }
+
+    /// Counts what the list of calls grew by, among what the state holds: it goes with its coroutine, and no collection
+    /// has to find it.
+    #[cold]
+    #[inline(never)]
+    fn count_calls(&mut self, before: usize) {
         let grown = self.x.trace.calls.capacity() - before;
-        self.stack_grew((grown * size_of::<Call>()) as isize);
+        self.count_aside((grown * size_of::<Call>()) as isize);
+        if self.is_over() {
+            self.fall_due();
+        }
     }
 
     /// The same for a call that names nothing: a protected one.
@@ -112,7 +125,7 @@ impl Vm {
     pub(crate) fn trace_taken(&mut self) -> Vec<String> {
         let calls = self.active(&self.x.trace).take(TAKEN);
         let lines = calls.filter_map(|call| {
-            let chunk = luagee::aot::chunk_id(self.about(call.function)?.source);
+            let chunk = self.about(call.function)?.chunk;
             Some(format!("{chunk}:{}", call.line))
         });
         let lines = lines.collect();
@@ -147,7 +160,8 @@ impl Vm {
     /// Forgets the calls of a coroutine that ended, or whose place a new one takes.
     pub(super) fn forget_trace(&mut self, co: Value) {
         if let Some(trace) = self.x.traces.get_mut(co.at()) {
-            *trace = Trace::default();
+            let size = std::mem::take(trace).size();
+            self.count_aside(-size);
         }
     }
 
@@ -223,7 +237,8 @@ impl Vm {
     }
 
     /// The lines of a traceback, of another coroutine or the running one.
-    pub(super) fn traceback(&self, co: Option<Value>, skip: usize, text: &mut Vec<u8>) {
+    pub(super) fn traceback(&self, co: Option<Value>, skip: usize) -> Vec<u8> {
+        let mut text = b"stack traceback:".to_vec();
         let trace = co.map_or(Some(&self.x.trace), |co| self.x.traces.get(co.at()));
         let calls: Vec<Active<'_>> = trace
             .into_iter()
@@ -243,7 +258,7 @@ impl Vm {
             let Some(about) = self.about(call.function) else {
                 continue;
             };
-            let chunk = luagee::aot::chunk_id(about.source);
+            let chunk = about.chunk;
             text.extend_from_slice(format!("\n\t{chunk}:{}: ", call.line).as_bytes());
             match (call.name, about.line) {
                 (b"", 0) => text.extend_from_slice(b"in main chunk"),
@@ -253,5 +268,6 @@ impl Vm {
                 (name, _) => text.extend_from_slice(&[b"in function '", name, b"'"].concat()),
             }
         }
+        text
     }
 }

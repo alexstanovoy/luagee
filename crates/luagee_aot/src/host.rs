@@ -156,7 +156,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
         return Err(rt::Thrown);
     }
     // Nothing the host can see happens once the fuel has ended.
-    vm.pay(1)?;
+    vm.pay(1_u64)?;
     vm.depth = depth + CALL;
     vm.x.hosting += 1;
     let calls = vm.trace_depth();
@@ -169,9 +169,15 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     );
     vm.x.hosting -= 1;
     vm.depth = depth;
-    if n.is_ok() {
-        // An error in what it called may have ended with it.
-        vm.trace_cut(calls);
+    match n {
+        Ok(_) => {
+            // An error in what it called may have ended with it.
+            vm.trace_cut(calls);
+            vm.forget_error();
+        }
+        // Whatever it called since it was told so.
+        Err(LuaError::Limit(limit)) => return Err(vm.end(limit)),
+        Err(LuaError::Runtime) => {}
     }
     n.map_err(|_| rt::Thrown)
 }
@@ -179,10 +185,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
 impl Vm<'_> {
     #[inline]
     fn spent<T>(&self, result: R<T>) -> Result<T, LuaError> {
-        result.map_err(|_| {
-            let limit = self.vm.ended();
-            limit.map_or(LuaError::Runtime, LuaError::Limit)
-        })
+        result.map_err(|_| self.raised())
     }
 
     /// Spends fuel for the host's own work, if the program counts any.
@@ -192,7 +195,7 @@ impl Vm<'_> {
     /// The end of the fuel.
     #[inline]
     pub fn charge_fuel(&mut self, fuel: u64) -> Result<(), LuaError> {
-        let paid = self.vm.pay(usize::try_from(fuel).unwrap_or(usize::MAX));
+        let paid = self.vm.pay(fuel);
         self.spent(paid)
     }
 
@@ -228,7 +231,13 @@ impl Vm<'_> {
     /// An error with a message, placed where the program called the function.
     pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
         _ = self.vm.error(message);
-        LuaError::Runtime
+        self.raised()
+    }
+
+    /// What the runtime ended with just now.
+    fn raised(&self) -> LuaError {
+        let limit = self.vm.ended();
+        limit.map_or(LuaError::Runtime, LuaError::Limit)
     }
 
     /// `bad argument #i to 'name' (message)`.
@@ -512,7 +521,8 @@ impl Vm<'_> {
         Ok(at.is_some())
     }
 
-    /// Calls a function from a host function, under what is left of its fuel.
+    /// Calls a function from a host function, under what is left of its fuel. An error of an earlier call that the host
+    /// still has can be passed on afterwards.
     ///
     /// # Errors
     ///
@@ -520,14 +530,22 @@ impl Vm<'_> {
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
         let f = function.into();
         self.check_call(f, args)?;
-        let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
         let top = self.vm.top;
+        let kept = self.vm.set_aside();
+        // It stays below the arguments, where a collection finds its value.
+        let given = [kept.value].into_iter();
+        let given: Vec<_> = given.chain(args.iter().map(|arg| (*arg).into())).collect();
         let a = self.vm.args(&given);
         let a = self.spent(a)?;
+        let a = Args {
+            base: a.base + 1,
+            n: args.len(),
+        };
         let called = self.vm.nested(f, a);
         self.vm.top = top;
         let called = called.map_err(|e| self.vm.nowhere(e));
         let n = self.spent(called)?;
+        self.vm.resume_error(kept);
         Ok(self.vm.stack[a.base..a.base + n]
             .iter()
             .map(|v| (*v).into())
@@ -798,16 +816,15 @@ impl Lua {
             .iter()
             .find(|c| c.text == text && c.name == chunk)
         {
-            return Ok(self
-                .vm
-                .new_func(Func::new(found.entry, found.quick, found.proto))
-                .into());
+            let mut function = Func::new(found.entry, found.quick, found.proto);
+            function.env = self.vm.environment().at() as u32;
+            return Ok(self.vm.new_func(function).into());
         }
         if let Some(loading) = program.loading {
             let name = format!("@{chunk}");
             let loaded = self.gives(|vm| {
-                let loaded = vm.vm.check_length(name.len());
-                let loaded = loaded.and_then(|()| (loading.load)(vm.vm, source, name.as_bytes()));
+                let name = vm.new_string(name.as_bytes())?;
+                let loaded = (loading.load)(vm.vm, source, name.into());
                 vm.spent(loaded)
             })?;
             return match loaded {
@@ -929,6 +946,8 @@ impl Lua {
             true => i64::try_from(budget).unwrap_or(rt::ENDLESS),
             false => rt::ENDLESS,
         };
+        // Whatever the last call ended with, this one begins with nothing wrong.
+        self.vm.forget_error();
         self.vm.fuel.fill(budget);
         self.vm.depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
         let top = self.vm.top;
@@ -945,19 +964,22 @@ impl Lua {
         (result, spent.unsigned_abs())
     }
 
-    /// The error as the host gets it.
+    /// The error as the host gets it. The state has nothing of it any more.
     fn taken(&mut self, error: LuaError, limit: Limit) -> Error {
-        if let LuaError::Limit(end) = error {
-            return Error::Limit(match end {
-                Limit::FuelPerCall | Limit::FuelPerTick => limit,
-                _ => end,
-            });
-        }
         self.vm.fuel.fill(rt::ENDLESS);
-        let error = self.vm.caught(rt::Thrown).unwrap_or(rt::NIL);
-        Error::Runtime {
-            message: self.vm.uncaught(error),
-            traceback: self.vm.trace_taken(),
+        let caught = match error {
+            LuaError::Limit(end) => Err(end),
+            // To place it may take more memory than there is.
+            LuaError::Runtime => self.vm.caught(rt::Thrown).map_err(|_| Limit::Memory),
+        };
+        self.vm.forget_error();
+        match caught {
+            Ok(error) => Error::Runtime {
+                message: self.vm.uncaught(error),
+                traceback: self.vm.trace_taken(),
+            },
+            Err(Limit::FuelPerCall | Limit::FuelPerTick) => Error::Limit(limit),
+            Err(end) => Error::Limit(end),
         }
     }
 

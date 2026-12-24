@@ -2,8 +2,8 @@
 //!
 //! What a program holds is counted in two parts. [`Vm::memory`] is what its objects take: the collector goes by it, and
 //! it is the same on every platform. The [`Account`] has the rest: the places of arenas no object is in, stacks, the
-//! index of strings, coroutines' code. A collection measures that; until the next one only what grows by itself, and
-//! seldom, is added to it. So what generated code does all the time, making objects, counts nothing it did not count
+//! index of strings, coroutines' code, texts under way. A collection measures that; until the next one only what grows
+//! by itself, and seldom, is added to it. So what generated code does all the time, making objects, counts nothing it did not count
 //! without a limit.
 //!
 //! As with the interpreter, a collection that finds more alive than the limit allows is the end of the program. Up to
@@ -12,7 +12,7 @@
 
 use luagee::Limit;
 
-use super::error::{Kind, R, Thrown};
+use super::error::{R, Thrown};
 use super::table::Spare;
 use super::value::Value;
 use super::{Cold, FUNC_SIZE, Limits, STR_SIZE, TABLE_SIZE, USER_SIZE, Vm, async_rt, trace};
@@ -35,6 +35,8 @@ pub(super) struct Account {
     limit: isize,
     /// The bytes held besides those of [`Vm::memory`], but for what waits for its next use ([`Spare`]).
     pub aside: isize,
+    /// Those among them that code of the library holds only until it is done: no part of what is alive.
+    pub passing: isize,
     /// The longest text a program may build, and the longest one that is not asked about.
     longest: usize,
     small: usize,
@@ -46,6 +48,7 @@ impl Default for Account {
         Account {
             limit: isize::MAX / 2,
             aside: 0,
+            passing: 0,
             longest: usize::MAX,
             small: SMALL,
         }
@@ -162,6 +165,8 @@ impl Vm {
     #[inline(never)]
     fn make_way(&mut self, bytes: isize) -> R<()> {
         self.x.spare = Spare::default();
+        let scratch = std::mem::take(&mut self.x.scratch);
+        self.count_aside(-(scratch.capacity() as isize));
         if self.held().saturating_add(bytes) <= self.x.account.ceiling() {
             return Ok(());
         }
@@ -170,7 +175,7 @@ impl Vm {
 
     #[cold]
     pub(super) fn out_of_memory(&mut self) -> Thrown {
-        self.thrown(Kind::Limit(Limit::Memory))
+        self.end(Limit::Memory)
     }
 
     /// Tells the storage of tables how much more there may be.
@@ -200,10 +205,9 @@ impl Vm {
         usize::try_from(self.x.room(self.debt)).unwrap_or(0)
     }
 
-    /// The longest text there may be now: [`check_length`](Vm::check_length) fails for any longer one.
-    pub(super) fn longest_text(&self) -> usize {
-        let room = usize::try_from(self.x.room(self.debt)).unwrap_or(0);
-        self.x.account.longest.min(room.max(self.x.account.small))
+    /// The longest text there may be.
+    pub(super) fn longest(&self) -> usize {
+        self.x.account.longest
     }
 
     /// Text of some length may be made.
@@ -230,9 +234,29 @@ impl Vm {
         self.x.account.aside += bytes;
     }
 
-    /// Whether more is held than may be alive: some of it is garbage, or the program is at its end.
+    /// Counts bytes that code of the library holds until it is done, or gave back.
+    pub(super) fn pass(&mut self, bytes: isize) {
+        self.x.account.passing += bytes;
+        self.count_aside(bytes);
+        if bytes > 0 && self.held() > self.x.account.ceiling() {
+            self.fall_due();
+        }
+    }
+
+    /// Runs code that holds so many bytes in a way of its own.
+    pub(super) fn passing<T>(&mut self, bytes: usize, work: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+        self.admit(bytes)?;
+        let bytes = bytes as isize;
+        self.pass(bytes);
+        let outcome = work(self);
+        self.pass(-bytes);
+        outcome
+    }
+
+    /// Whether more is held than may be: some of it is garbage, or the program is at its end.
     pub(crate) fn is_over(&self) -> bool {
-        self.held() > self.x.account.limit
+        let (held, account) = (self.held(), &self.x.account);
+        held - account.passing > account.limit || held > account.ceiling()
     }
 
     /// Before a host's call: what earlier ones left is garbage, and this one may have no loop of its own to collect it.
@@ -253,7 +277,7 @@ impl Vm {
         if self.is_over() {
             self.give_back();
             if self.is_over() {
-                return Err(self.thrown(Kind::Limit(Limit::Memory)));
+                return Err(self.out_of_memory());
             }
         }
         Ok(())
@@ -274,6 +298,7 @@ impl Vm {
             + traces.sum::<isize>()
             + x.interner.size()
             + (buffers + 8 * values + hosted) as isize
+            + x.account.passing
     }
 
     /// Everything a program holds, looked at one by one.

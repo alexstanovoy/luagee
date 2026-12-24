@@ -35,6 +35,7 @@ scripts!(
     HOOKS "hooks",
     LISTED "listed",
     LOADS "loads",
+    MARK "mark",
     MEMORY "memory",
     MIRROR "mirror",
     MODULES "modules",
@@ -44,6 +45,7 @@ scripts!(
     RANDOM "random",
     SETTINGS "settings",
     TABLES "tables",
+    TEXTS "texts",
     USERDATA "userdata",
     WORK "work"
 );
@@ -844,6 +846,57 @@ fn a_program_goes_on_after_it_ran_out_of_memory_and_a_collection_gives_that_back
     });
 }
 
+/// A call that nests too deep, whose error the program catches: the text it gives for that.
+fn overflows(world: &mut World) -> Result<String, Error> {
+    let given = world.exec(DEEP, &[Value::Number(1e6)])?;
+    assert_eq!(given[0], Value::Boolean(false));
+    assert!(world.lua.bytes(given[1]).is_some(), "{given:?}");
+    Ok(world.text(given[1]))
+}
+
+#[test]
+fn a_stack_overflow_after_the_end_of_the_memory_is_caught_as_what_it_is() {
+    with_little_memory(|world| {
+        for _ in 0..2 {
+            assert_eq!(world.make("bomb", Value::Nil), Err(Error::Limit(Limit::Memory)));
+            world.lua.collect().expect("collected");
+            assert_eq!(overflows(world), Ok("stack overflow".to_owned()));
+        }
+    });
+}
+
+/// Has a function of the host call `error` with a word, and then a chunk that catches a stack overflow of its own.
+fn with_an_error_kept(world: &mut World, passes_on: bool) -> Result<Vec<Value>, Error> {
+    let deep = world.lua.load(DEEP.0, DEEP.1.as_bytes())?;
+    let raise = world.lua.global("error")?;
+    let both: HostFunction = Arc::new(move |vm, _| {
+        let word = vm.new_string(b"kept for later")?;
+        let kept = vm.call(raise, &[word]);
+        assert!(kept.is_err());
+        let given = vm.call(deep, &[Value::Number(1e6)])?;
+        if passes_on { kept?; }
+        vm.results(&given)
+    });
+    let both = world.lua.function("both", both)?;
+    world.lua.call(both, &[])
+}
+
+#[test]
+fn a_stack_overflow_after_an_error_the_host_kept_is_caught_as_what_it_is() {
+    with(|world| {
+        let given = with_an_error_kept(world, false).expect("it runs");
+        assert_eq!(given[0], Value::Boolean(false));
+        assert!(world.lua.bytes(given[1]).is_some(), "{given:?}");
+        assert_eq!(world.text(given[1]), "stack overflow");
+        assert_eq!(overflows(world), Ok("stack overflow".to_owned()));
+    });
+}
+
+#[test]
+fn an_error_the_host_passes_on_is_the_one_it_kept_whatever_it_called_since() {
+    with(|world| assert_eq!(message(with_an_error_kept(world, true)), "kept for later"));
+}
+
 /// What a host makes counts as what the program makes does, and the program cannot catch that it is too much.
 #[test]
 fn a_host_that_makes_too_much_for_the_program_ends_the_call() {
@@ -894,6 +947,27 @@ fn the_limit_on_the_length_of_strings_holds_for_the_program_and_for_the_host() {
         assert!(world.lua.string(&[b'x'; 1000]).is_ok());
         let error = message(world.lua.string(&[b'x'; 1001]).map(|text| vec![text]));
         assert_eq!(error, "string length overflow");
+    });
+}
+
+/// What makes texts asks how long they get, wherever it is.
+#[test]
+fn no_function_of_the_library_makes_a_text_longer_than_the_limit() {
+    with(|world| {
+        assert_eq!(world.exec(TEXTS, &[]), Ok(vec![Value::Number(7.0)]));
+        world.lua.set_limits(limits().with_string_length(100)).expect("limits");
+        for way in 1..=7 {
+            let make = |world: &mut World, length: f64| {
+                let args = [Value::Number(f64::from(way)), Value::Number(length)];
+                let given = world.exec(TEXTS, &args).expect("the chunk runs");
+                (given[0], world.text(given[1]))
+            };
+            let (fine, text) = make(world, 128.0);
+            assert_eq!(fine, Value::Boolean(false), "way {way}: {} bytes", text.len());
+            assert!(text.ends_with("string length overflow"), "way {way}: {text}");
+            let (fine, text) = make(world, 32.0);
+            assert_eq!(fine, Value::Boolean(true), "way {way}: {text}");
+        }
     });
 }
 
@@ -1005,6 +1079,37 @@ mod loading {
             let fault = world.lua.load("broken", b"local x = 1\nlocal y = = x");
             let Err(Error::Syntax { chunk, line, message }) = fault else { panic!("{fault:?}") };
             assert_eq!((&*chunk, line, &*message), ("broken", 2, "broken:2: unexpected symbol near '='"));
+        });
+    }
+
+    #[test]
+    fn a_number_is_no_way_to_a_text_longer_than_the_limit() {
+        with(|world| {
+            world.lua.set_limits(limits().with_string_length(100)).expect("limits");
+            let text = "local length, joins = ... local buffer = require('string.buffer').new():put(('x'):rep(length)) \
+                        return pcall(function() return joins and buffer .. 123456 or buffer:put(123456):tostring() end)";
+            for joins in [false, true] {
+                let mut make = |length: f64| {
+                    let given = world.exec(("new", text), &[Value::Number(length), Value::Boolean(joins)]);
+                    let given = given.expect("the source runs");
+                    (given[0], world.text(given[1]))
+                };
+                let (fine, message) = make(95.0);
+                assert_eq!(fine, Value::Boolean(false), "{message}");
+                assert!(message.ends_with("string length overflow"), "{message}");
+                assert_eq!(make(94.0), (Value::Boolean(true), format!("{}123456", "x".repeat(94))));
+            }
+        });
+    }
+
+    #[test]
+    fn a_chunk_has_the_globals_the_program_set_in_place_of_its_own() {
+        with(|world| {
+            let marked = |world: &mut World| world.exec(MARK, &[]).map(|given| given[0]);
+            assert_eq!(marked(world), Ok(Value::Nil));
+            let text = "setfenv(0, setmetatable({ Mark = 7 }, { __index = _G }))";
+            world.exec(("new", text), &[]).expect("the source runs");
+            assert_eq!(marked(world), Ok(Value::Number(7.0)));
         });
     }
 
@@ -1203,6 +1308,19 @@ mod with_fuel {
             world.lua.begin_tick();
             assert_eq!(world.exec(MODULES, &[]).expect("the chunk runs")[0], Value::Number(12.0));
             assert_eq!(*printed.lock().expect("the sink"), b"");
+        });
+    }
+
+    #[test]
+    fn a_stack_overflow_after_the_end_of_the_fuel_is_caught_as_what_it_is() {
+        on_its_stack(limits(), || {
+            let mut world = World::open(limits().with_fuel_per_call(100_000).with_fuel_per_tick(350_000), HASHES[0]);
+            assert_eq!(world.exec(ENDLESS, &[]), Err(Error::Limit(Limit::FuelPerCall)));
+            assert_eq!(overflows(&mut world), Ok("stack overflow".to_owned()));
+            world.lua.set_limits(limits().with_fuel_per_call(100_000).with_fuel_per_tick(50_000)).expect("limits");
+            assert_eq!(world.exec(ENDLESS, &[]), Err(Error::Limit(Limit::FuelPerTick)));
+            world.lua.begin_tick();
+            assert_eq!(overflows(&mut world), Ok("stack overflow".to_owned()));
         });
     }
 

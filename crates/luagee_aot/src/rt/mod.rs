@@ -20,6 +20,9 @@ pub mod pattern;
 mod share;
 mod string;
 mod table;
+#[cfg(test)]
+mod tests;
+mod text;
 mod trace;
 mod value;
 
@@ -33,6 +36,7 @@ pub use luagee::{Limits, MathMode};
 pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
 pub use table::{Entry as TableEntry, SLOTS, Seed, Table};
+pub use text::Text;
 pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 
 use memory::CELL_SIZE;
@@ -387,6 +391,8 @@ pub struct Cold {
     funcs: usize,
     cell_marks: Vec<u8>,
     epoch: u8,
+    /// How many collections there were, in a circle: what was counted in the last one is not what is there now.
+    round: u16,
     /// What `debt` is counted from: together they are the bytes in use.
     base: isize,
     /// The names of the modules whose code is running.
@@ -488,7 +494,7 @@ impl Vm {
         assert!(opened.is_ok(), "nothing limits a new state");
         (program.open)(&mut vm);
         vm.tables[GLOBALS.at()].layout = program.global_layout;
-        vm.x.account.aside = vm.measure() - vm.held();
+        vm.x.account.aside += vm.measure() - vm.held();
         vm
     }
 
@@ -536,6 +542,7 @@ impl Vm {
             funcs: 0,
             cell_marks: Vec::new(),
             epoch: 1,
+            round: 1,
             base: gc::FLOOR,
             loading: Vec::new(),
             condemned: std::collections::VecDeque::new(),
@@ -612,7 +619,9 @@ impl Vm {
 
     /// An empty table with room for `array` items and `keys` other keys.
     pub fn table_with(&mut self, array: usize, keys: usize) -> R<Value> {
-        self.admit(array * size_of::<Value>() + 2 * keys * size_of::<table::Entry>())?;
+        let items = array.saturating_mul(size_of::<Value>());
+        let entries = keys.saturating_mul(2 * size_of::<table::Entry>());
+        self.admit(items.saturating_add(entries))?;
         let t = self.new_table(0);
         let table = &mut self.tables[t.at()];
         if table.arr.capacity() < array {

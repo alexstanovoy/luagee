@@ -185,10 +185,8 @@ impl Flow<'_> {
     /// Whether a function is a chunk that must have globals of its own: its host runs it so, and the program never runs it
     /// with the program's.
     pub fn has_own_globals(&self, f: FuncId) -> bool {
-        let shares = self.locs[self.infos[f].env]
-            .ty
-            .classes()
-            .any(|c| c as ClassId == GLOBALS);
+        let environments = self.classes_of(&self.locs[self.infos[f].env].ty);
+        let shares = environments.contains(&self.class(GLOBALS));
         let own = self.outside.as_ref().is_some_and(|outside| {
             outside
                 .chunks

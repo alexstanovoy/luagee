@@ -1,0 +1,10 @@
+-- A source without a name goes by its own text, however long it is.
+local source = "return debug.getinfo(1).source, debug.getinfo(1).short_src --" .. ("x"):rep(100000)
+local name, short = loadstring(source .. tostring(1))()
+print(#name, name == source .. "1", short)
+print(loadstring("return debug.getinfo(1).source " .. "--")())
+print(loadstring("return debug.getinfo(1).source " .. "--", "=n")())
+print(loadstring("return debug.getinfo(1).source " .. "--", ("y"):rep(70000))() == ("y"):rep(70000))
+print(loadstring("return " .. "debug.traceback('here')")())
+collectgarbage()
+print(loadstring("error('e') " .. "--") ~= nil, pcall(loadstring("error('e') " .. "--")))

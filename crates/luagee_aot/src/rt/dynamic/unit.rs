@@ -90,12 +90,12 @@ pub(super) enum Capture {
 
 #[derive(Debug, Default)]
 pub(super) struct Function {
-    pub ops: Vec<Op>,
+    pub ops: Box<[Op]>,
     /// Where each is, and how its operands are written.
-    pub sites: Vec<Site>,
+    pub sites: Box<[Site]>,
     pub params: u32,
     pub vararg: bool,
-    pub captures: Vec<Capture>,
+    pub captures: Box<[Capture]>,
     /// 0 for the chunk itself.
     pub line: u32,
     pub end_line: u32,
@@ -107,18 +107,29 @@ pub struct Unit {
     /// Its number among those there are.
     pub(super) slot: u32,
     /// The chunk's name as given.
-    pub(super) source: Box<[u8]>,
+    pub(super) source: Value,
     /// The name as positions print it, and how operands are written.
-    pub(super) texts: Vec<Box<[u8]>>,
-    pub(super) constants: Vec<Value>,
-    pub(super) functions: Vec<Function>,
+    pub(super) texts: Box<[Box<[u8]>]>,
+    pub(super) constants: Box<[Value]>,
+    pub(super) functions: Box<[Function]>,
 }
 
 /// What a text takes besides its bytes, and a function besides its instructions: the same on every platform.
 const TEXT: usize = 16;
-const FUNCTION: usize = 128;
+const FUNCTION: usize = 64;
+
+/// What the unit itself takes, where it is shared.
+const UNIT: usize = 80;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Box<[u8]>>() == TEXT);
+    assert!(size_of::<Function>() == FUNCTION);
+    assert!(size_of::<Unit>() + 2 * size_of::<usize>() == UNIT);
+};
 
 impl Unit {
+    /// All its bytes but those of its strings, which are objects of their own.
     pub(super) fn size(&self) -> usize {
         let texts = self.texts.iter().map(|text| TEXT + text.len());
         let functions = self.functions.iter().map(|f| {
@@ -126,14 +137,13 @@ impl Unit {
                 + f.ops.len() * (size_of::<Op>() + size_of::<Site>())
                 + f.captures.len() * size_of::<Capture>()
         });
-        self.source.len()
-            + self.constants.len() * size_of::<Value>()
+        UNIT + self.constants.len() * size_of::<Value>()
             + texts.sum::<usize>()
             + functions.sum::<usize>()
     }
 
     /// What only this keeps alive.
     pub(in super::super) fn children(&self) -> impl Iterator<Item = Value> + '_ {
-        self.constants.iter().copied()
+        self.constants.iter().copied().chain([self.source])
     }
 }

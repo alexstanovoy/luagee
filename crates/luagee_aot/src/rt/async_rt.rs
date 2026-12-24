@@ -63,6 +63,8 @@ pub enum Status {
 pub struct Thread {
     pub status: Status,
     pub(super) mark: u8,
+    /// The collection its code was counted in, by what the compiler takes that to need.
+    round: u16,
     /// The bytes its code takes.
     code: u32,
     /// What to call, until the first resume.
@@ -96,6 +98,7 @@ impl Thread {
             top: BOTTOM,
             at: BOTTOM,
             mark: 0,
+            round: 0,
             code: 0,
         }
     }
@@ -127,8 +130,8 @@ impl Thread {
 pub struct Code {
     bytes: u32,
     guessed: u32,
-    /// The state of the collector then.
-    epoch: u8,
+    /// The collection it was counted in.
+    round: u16,
 }
 
 /// Suspends the running coroutine until the next resume.
@@ -306,7 +309,7 @@ impl Vm {
 
     pub fn new_thread(&mut self, function: Value) -> Value {
         let co = self.place_thread(function);
-        self.x.loads.inherit(self.x.current, co.at() as u32);
+        self.inherit_environment(co);
         co
     }
 
@@ -485,7 +488,7 @@ impl Vm {
         let code = Code {
             bytes: bytes as u32,
             guessed: guessed.map_or(LIBRARY, |proto| proto.frame),
-            epoch: self.x.epoch,
+            round: self.x.round,
         };
         self.debt += code.guessed as isize;
         self.count_aside(code.bytes as isize - code.guessed as isize);
@@ -497,7 +500,7 @@ impl Vm {
     /// That code ended.
     pub fn drop_code(&mut self, code: Code) {
         // A collection since then counted what there was, and nothing guessed.
-        let guessed = if code.epoch == self.x.epoch {
+        let guessed = if code.round == self.x.round {
             code.guessed as isize
         } else {
             0
@@ -511,7 +514,6 @@ impl Vm {
     /// The first resume: the function's value stays at the bottom of the stack, which keeps it alive.
     #[inline(never)]
     fn start(&mut self, co: Value, given: Args) -> R<Body> {
-        self.depth += CALL;
         let place = self.shared_place();
         let thread = &mut self.x.threads[co.at()];
         let f = thread.function;
@@ -523,7 +525,9 @@ impl Vm {
         let body = entry(place, f, given);
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
-        self.x.threads[co.at()].code = bytes as u32;
+        self.depth += CALL;
+        let thread = &mut self.x.threads[co.at()];
+        (thread.code, thread.round) = (bytes as u32, self.x.round);
         let guessed = self.guessed_code(co);
         self.debt += guessed;
         self.count_aside(bytes as isize - guessed);
@@ -541,8 +545,14 @@ impl Vm {
         };
         let mut thread = leave(&mut self.x, &mut self.stack, &mut self.top, &run);
         if run.at.base + out.n + MARGIN > self.stack.len() {
-            self.stretch(run.at.base + out.n)?;
+            let stretched = self.stretch(run.at.base + out.n);
             thread = &mut self.x.threads[run.co.at()];
+            if let Err(thrown) = stretched {
+                // Nobody gets what it gave: it cannot go on from there.
+                thread.status = Status::Dead;
+                self.empty_thread(run.co);
+                return Err(thrown);
+            }
         }
         copy(
             &mut self.stack,
@@ -573,10 +583,10 @@ impl Vm {
     /// Takes from a coroutine that ended what it held. Its stack is kept for the next one, if it is of the size most
     /// have.
     fn empty_thread(&mut self, co: Value) {
-        // One that saw a collection was counted there, as it was.
-        let guessed = match self.x.threads[co.at()].mark {
-            0 => self.guessed_code(co),
-            _ => 0,
+        // A collection since it began has counted it as it was.
+        let guessed = match self.x.threads[co.at()].round == self.x.round {
+            true => self.guessed_code(co),
+            false => 0,
         };
         let thread = &mut self.x.threads[co.at()];
         let stack = std::mem::take(&mut thread.stack);
@@ -589,6 +599,8 @@ impl Vm {
             self.count_aside(-super::memory::bytes_of(&stack));
         }
         self.forget_trace(co);
+        let left = self.x.loads.leave(co.at() as u32);
+        self.count_aside(-(left as isize));
     }
 
     #[cold]

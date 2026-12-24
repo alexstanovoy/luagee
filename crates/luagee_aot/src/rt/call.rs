@@ -84,8 +84,8 @@ impl Vm {
             }
             let handler = self.metamethod(f, Tm::Call);
             if handler == NIL {
-                _ = self.error(format!("attempt to call a {} value", f.type_name()));
-                return Err(self.thrown(Kind::NotCallable));
+                let message = format!("attempt to call a {} value", f.type_name());
+                return Err(self.not_called(&message));
             }
             self.reserve(a.base + a.n + 1 - self.top.min(a.base))?;
             self.stack.copy_within(a.base..a.base + a.n, a.base + 1);
@@ -93,8 +93,15 @@ impl Vm {
             a.n += 1;
             f = handler;
         }
-        _ = self.error("loop in __call");
-        Err(self.thrown(Kind::NotCallable))
+        Err(self.not_called("loop in __call"))
+    }
+
+    fn not_called(&mut self, message: &str) -> Thrown {
+        let thrown = self.error(message);
+        if self.is_spent() {
+            return thrown;
+        }
+        self.thrown(Kind::NotCallable)
     }
 
     /// A call from the runtime itself, one level deeper.

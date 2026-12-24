@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use luagee::aot::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement, UnOp};
+use luagee::aot::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement, Tree, UnOp};
 
 use super::super::{NIL, Op as Arithmetic, Site, Value, Vm};
 use super::LOADED;
@@ -35,7 +35,13 @@ struct Loop {
 
 #[derive(Default)]
 struct Under {
-    function: Function,
+    params: u32,
+    vararg: bool,
+    line: u32,
+    end_line: u32,
+    ops: Vec<Op>,
+    sites: Vec<Site>,
+    captures: Vec<Capture>,
     scopes: Vec<Scope>,
     loops: Vec<Loop>,
     captured: Vec<Box<[u8]>>,
@@ -54,14 +60,8 @@ pub(super) struct Compiler<'a> {
     under: Vec<Under>,
 }
 
-/// Compiles a chunk.
-pub(super) fn compile(
-    vm: &mut Vm,
-    slot: u32,
-    source: &[u8],
-    shown: String,
-    (block, end_line): (&Block, u32),
-) -> Unit {
+/// Compiles a chunk with a name.
+pub(super) fn compile(vm: &mut Vm, slot: u32, source: Value, shown: String, tree: Tree) -> Unit {
     let mut compiler = Compiler {
         vm,
         slot,
@@ -72,13 +72,13 @@ pub(super) fn compile(
         functions: Vec::new(),
         under: Vec::new(),
     };
-    compiler.function(&[], true, block, (0, end_line));
+    compiler.function(&[], true, &tree.block, (0, tree.end_line));
     Unit {
         slot,
-        source: source.into(),
-        texts: compiler.texts,
-        constants: compiler.constants,
-        functions: compiler.functions,
+        source,
+        texts: compiler.texts.into(),
+        constants: compiler.constants.into(),
+        functions: compiler.functions.into(),
     }
 }
 
@@ -116,13 +116,13 @@ impl Compiler<'_> {
         };
         let f = self.f();
         f.height = f.height.checked_add_signed(grows).expect("operands");
-        f.function.ops.push(op);
-        f.function.sites.push(site);
-        f.function.ops.len() - 1
+        f.ops.push(op);
+        f.sites.push(site);
+        f.ops.len() - 1
     }
 
     fn here(&mut self) -> Target {
-        self.f().function.ops.len() as Target
+        self.f().ops.len() as Target
     }
 
     /// Leads a jump here.
@@ -132,7 +132,7 @@ impl Compiler<'_> {
     }
 
     fn lead(&mut self, jump: usize, to: Target) {
-        match &mut self.f().function.ops[jump] {
+        match &mut self.f().ops[jump] {
             Op::Jump(target)
             | Op::Unless(target)
             | Op::Decide(_, target)
@@ -219,7 +219,7 @@ impl Compiler<'_> {
             .find_map(|i| Some((i, has(&self.under[i])?)))?;
         for under in &mut self.under[owner + 1..=level] {
             under.captured.push(name.into());
-            under.function.captures.push(found);
+            under.captures.push(found);
             found = Capture::Captured(under.captured.len() as u32 - 1);
         }
         Some(found)
@@ -244,13 +244,10 @@ impl Compiler<'_> {
         let number = self.functions.len() as u32;
         self.functions.push(Function::default());
         self.under.push(Under {
-            function: Function {
-                params: params.len() as u32,
-                vararg,
-                line,
-                end_line,
-                ..Function::default()
-            },
+            params: params.len() as u32,
+            vararg,
+            line,
+            end_line,
             // Above its parameters lies the function itself.
             height: params.len() as Place + 1,
             ..Under::default()
@@ -263,7 +260,15 @@ impl Compiler<'_> {
         let height = self.height();
         self.emit(Op::Return(height), end_line, 0);
         let under = self.under.pop().expect("pushed above");
-        self.functions[number as usize] = under.function;
+        self.functions[number as usize] = Function {
+            ops: under.ops.into(),
+            sites: under.sites.into(),
+            params: under.params,
+            vararg: under.vararg,
+            captures: under.captures.into(),
+            line: under.line,
+            end_line: under.end_line,
+        };
         number
     }
 
@@ -338,7 +343,7 @@ impl Compiler<'_> {
     }
 
     fn arrive(&mut self, jump: usize, (target, height): (Target, Place)) {
-        self.f().function.ops[jump] = Op::Cut(height);
+        self.f().ops[jump] = Op::Cut(height);
         self.lead(jump + 1, target);
     }
 
@@ -541,7 +546,7 @@ impl Compiler<'_> {
                 self.list(call, Want::All);
                 // The call is the last there was.
                 let f = self.f();
-                let ops = &mut f.function.ops;
+                let ops = &mut f.ops;
                 if let Some(op @ Op::Call(..)) = ops.last_mut() {
                     *op = Op::Tail(first);
                 }
@@ -658,7 +663,7 @@ impl Compiler<'_> {
             ExprKind::Dots => _ = self.emit(Op::Rest(want), e.line, grows),
             ExprKind::Call(..) | ExprKind::Method(..) => {
                 self.chain(e);
-                let last = self.f().function.ops.last_mut();
+                let last = self.f().ops.last_mut();
                 let Some(Op::Call(_, wanted)) = last else {
                     unreachable!("a call ends with one");
                 };

@@ -716,9 +716,7 @@ impl Emit<'_, '_> {
             Some(false) => "f.captures[0]",
             Some(true) => return None,
         };
-        Some(format!(
-            "{{\nvm.append_mapped(out, {s}, {span}, {map});\nOk(())\n}}"
-        ))
+        Some(format!("vm.append_mapped(out, {s}, {span}, {map})"))
     }
 
     /// `for ... in string.gmatch(s, "constant")`: the string, and the code of the loop's head and of its variables.

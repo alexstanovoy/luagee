@@ -9,19 +9,21 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[("getinfo", getinfo), ("traceback", tr
 
 fn traceback(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let at = usize::from(vm.arg(a, 0).is_thread());
-    let message = vm.arg(a, at);
-    let mut text = Vec::new();
-    if a.n > at {
-        if !vm.append(&mut text, message) {
-            return vm.ret(a, &[message]);
+    let text = vm.with_text(|vm, text| {
+        if a.n > at {
+            let message = vm.arg(a, at);
+            if !vm.add_value(text, message)? {
+                return Ok(message);
+            }
+            vm.add(text, b"\n")?;
         }
-        text.push(b'\n');
-    }
-    let co = Some(vm.arg(a, 0)).filter(|co| at == 1 && co.at() != vm.x.current as usize);
-    let level = vm.opt_int(a, at + 1, i64::from(co.is_none()))?;
-    text.extend_from_slice(b"stack traceback:");
-    vm.traceback(co, num::amount(level).saturating_sub(1), &mut text);
-    vm.ret_str(a, &text)
+        let co = Some(vm.arg(a, 0)).filter(|co| at == 1 && co.at() != vm.x.current as usize);
+        let level = vm.opt_int(a, at + 1, i64::from(co.is_none()))?;
+        let calls = vm.traceback(co, num::amount(level).saturating_sub(1));
+        vm.add(text, &calls)?;
+        vm.finished(text)
+    })?;
+    vm.ret(a, &[text])
 }
 
 /// `debug.getinfo` of a function, or of a level: 0 is this one.
@@ -42,21 +44,18 @@ fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
 impl Vm {
     pub fn function_info(&mut self, f: Value, line: i64) -> R<Value> {
         let info = self.table_with(0, 7)?;
-        let (source, what, defined, end) = match self.about(f) {
-            None => (b"=[C]".to_vec(), "C", -1, -1),
+        let (short, what, defined, end) = match self.about(f) {
+            None => ("[C]".to_owned(), "C", -1, -1),
             Some(about) => (
-                about.source.to_vec(),
+                about.chunk,
                 if about.line == 0 { "main" } else { "Lua" },
                 i64::from(about.line),
                 i64::from(about.end_line),
             ),
         };
-        let short = luagee::aot::chunk_id(&source);
-        for (name, text) in [
-            ("source", &source[..]),
-            ("short_src", short.as_bytes()),
-            ("what", what.as_bytes()),
-        ] {
+        let source = self.source_of(f);
+        self.set_field(info, "source", source)?;
+        for (name, text) in [("short_src", short.as_bytes()), ("what", what.as_bytes())] {
             let text = self.str(text);
             self.set_field(info, name, text)?;
         }

@@ -6,6 +6,7 @@ use super::memory::bytes_of;
 use super::value::{NIL, Value};
 use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
 use luagee::Limit;
+use luagee::aot::shown;
 
 /// Where a `pairs` loop is: a position, good as long as the array part keeps its length.
 #[derive(Clone, Copy, Debug)]
@@ -170,12 +171,7 @@ impl Vm {
     pub fn assertion(&mut self, values: &[Value], site: &Site) -> Thrown {
         let thrown = match values.get(1) {
             None => self.error("assertion failed!"),
-            Some(&message) if message.is_str() || message.is_num() => {
-                let mut text = Vec::new();
-                self.append(&mut text, message);
-                self.error(text)
-            }
-            Some(&message) => self.raise(message),
+            Some(&message) => self.asserted(message),
         };
         self.at(thrown, site)
     }
@@ -187,7 +183,7 @@ impl Vm {
         if separator.is_short() {
             return self.table_concat(t, &scratch[..len], first, last);
         }
-        let separator = self.text(separator);
+        let separator = self.text(separator)?;
         self.table_concat(t, &separator, first, last)
     }
 
@@ -200,7 +196,7 @@ impl Vm {
         if !t.is_table() {
             // `a.b.c` is a field of a field of a global; tables on the way are made.
             t = self.environment();
-            for part in self.text(name).split(|b| *b == b'.') {
+            for part in self.text(name)?.split(|b| *b == b'.') {
                 let key = self.str(part);
                 let mut next = self.get(t, key);
                 if next == NIL {
@@ -208,7 +204,7 @@ impl Vm {
                     self.put(t, key, next)?;
                 }
                 if !next.is_table() {
-                    let shown = String::from_utf8_lossy(&self.text(name)).into_owned();
+                    let shown = shown(self.bytes(name, &mut [0; 8]));
                     return Err(self.error(format!("name conflict for module '{shown}'")));
                 }
                 t = next;
@@ -217,7 +213,7 @@ impl Vm {
         }
         let key = self.str(b"_NAME");
         if self.index(t, key, site)? == NIL {
-            let text = self.text(name);
+            let text = self.text(name)?;
             let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
             let package = self.str(&text[..package]);
             self.set_field(t, "_M", t)?;
@@ -245,9 +241,10 @@ impl Vm {
     /// What `dofile` and `loadfile` say of a name that is none of the program's files.
     #[cold]
     pub fn no_file(&mut self, given: Value, opening: bool) -> Value {
-        let name = self.text(given);
-        let shown = luagee::aot::shown(&name);
-        let why = luagee::aot::module_name(&name).err();
+        let mut scratch = [0; 8];
+        let name = self.bytes(given, &mut scratch);
+        let shown = shown(name);
+        let why = luagee::aot::module_name(name).err();
         let why = why.unwrap_or_else(|| format!("module '{shown}' not found"));
         let text = if opening {
             format!("cannot open '{shown}': {why}")
@@ -305,7 +302,7 @@ impl Settings {
         let mut limits = program.limits;
         limits.memory = number("LUAGEE_AOT_MEMORY")
             .and_then(|bytes| bytes.parse().ok())
-            .unwrap_or(limits.memory);
+            .map_or(limits.memory, |bytes: usize| bytes.max(Limits::MIN_MEMORY));
         limits.math_mode = number("LUAGEE_AOT_MATH")
             .and_then(|name| math_mode(&name))
             .unwrap_or(limits.math_mode);

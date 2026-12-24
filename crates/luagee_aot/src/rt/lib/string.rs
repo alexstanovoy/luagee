@@ -2,16 +2,16 @@
 
 use luagee::Limit;
 use luagee::aot::{
-    Capture, CaptureBuf, FirstItem, Matcher, PatternError, Rendered, Spec, is_plain,
-    knuth_morris_pratt, parse_spec, quoted_byte, render_number, run_find,
+    Capture, CaptureBuf, FirstItem, Matcher, PatternError, Spec, is_plain, knuth_morris_pratt,
+    parse_spec, quoted_byte, render_number, run_find, shown,
 };
 
 use super::super::call::{Args, Entry};
-use super::super::error::{Kind, R, Thrown};
+use super::super::error::{R, Thrown};
 use super::super::fuel::{BYTES, VALUES};
-use super::super::string::{INTERNED, append_number};
+use super::super::string::INTERNED;
 use super::super::value::{NIL, SHORT_MAX, Value};
-use super::super::{Vm, num};
+use super::super::{Text, Vm, num};
 use super::base::{MAX_RESULTS, identity};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
@@ -41,14 +41,6 @@ fn position(i: i64, length: usize) -> i64 {
 }
 
 impl Vm {
-    /// Text of some length may grow further. What repeats a string there is, as often as it is told, asks each time: the
-    /// text gets far larger than all that is in memory, which nothing else would stop.
-    #[inline]
-    pub(in super::super) fn check_text(&mut self, length: usize) -> R<()> {
-        self.burn(0)?;
-        self.check_length(length)
-    }
-
     /// The interpreter's matcher, with the fuel there is.
     fn matcher<'a>(&self, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
         let left = u64::try_from(self.fuel.left()).unwrap_or(0);
@@ -65,6 +57,13 @@ impl Vm {
     #[inline]
     fn matched(&self, m: &Matcher<'_>) {
         self.fuel.fill(m.fuel as i64);
+    }
+
+    /// A string of some length may be made of another. It is paid for as it is allocated.
+    #[inline]
+    fn check_copy(&mut self, length: usize) -> R<()> {
+        self.check_length(length)?;
+        self.afford(length / BYTES)
     }
 
     /// The bytes `start..end` of a string, as a string.
@@ -86,7 +85,7 @@ impl Vm {
             copy[..len].copy_from_slice(&bytes[start..end]);
             return Ok(self.str(&copy[..len]));
         }
-        self.check_length(len)?;
+        self.check_copy(len)?;
         let copy = self.strs[s.at()].bytes()[start..end].into();
         Ok(self.string(copy))
     }
@@ -133,7 +132,7 @@ impl Vm {
     fn pattern_error(&mut self, e: PatternError) -> Thrown {
         match e {
             PatternError::Message(message) => self.error(message),
-            PatternError::Limit(limit) => self.thrown(Kind::Limit(limit)),
+            PatternError::Limit(limit) => self.end(limit),
         }
     }
 
@@ -211,16 +210,43 @@ impl Vm {
         self.put_captures(s, &captures, (start, end), true, self.top)
     }
 
-    /// `string.gsub` with each match's replacement appended by `replace`, which gets the captures' matcher state.
+    /// `string.gsub` with each match's replacement appended by `replace`, which gets copies of the string and of `by`,
+    /// and where the match is. What it calls may let go of the strings themselves.
     fn substitute(
         &mut self,
-        (source, pattern): (&[u8], &[u8]),
+        [s, pattern, by]: [Value; 3],
         max: i64,
-        mut replace: impl FnMut(&mut Vm, &mut Vec<u8>, &CaptureBuf, usize, usize) -> R<()>,
-    ) -> R<Option<(Vec<u8>, i64)>> {
+        mut replace: impl FnMut(&mut Vm, &mut Text, [&[u8]; 2], &CaptureBuf, [usize; 2]) -> R<()>,
+    ) -> R<(Value, i64)> {
+        self.check_length(self.str_len(s))?;
         if max <= 0 {
-            return Ok(None);
+            return Ok((s, 0));
         }
+        self.with_text(|vm, copy| {
+            for text in [s, pattern, by] {
+                vm.add_value(copy, text)?;
+            }
+            let (source, rest) = copy.split_at(vm.str_len(s));
+            let (pattern, by) = rest.split_at(vm.str_len(pattern));
+            vm.with_text(|vm, out| {
+                let replace = |vm: &mut Vm, out: &mut Text, captures: &CaptureBuf, span| {
+                    replace(vm, out, [source, by], captures, span)
+                };
+                let count = vm.substitute_into(out, source, pattern, max, replace)?;
+                let result = if count == 0 { s } else { vm.finished(out)? };
+                Ok((result, count))
+            })
+        })
+    }
+
+    fn substitute_into(
+        &mut self,
+        out: &mut Text,
+        source: &[u8],
+        pattern: &[u8],
+        max: i64,
+        mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
+    ) -> R<i64> {
         let anchored = pattern.first() == Some(&b'^');
         let mut m = self.matcher(source, pattern);
         let first = match anchored {
@@ -230,7 +256,6 @@ impl Vm {
                 prepared.map_err(|e| self.failed(&m, e))?
             }
         };
-        let mut out = Vec::new();
         let (mut s, mut copied, mut count) = (0, 0, 0);
         while count < max {
             let end = match first {
@@ -252,21 +277,18 @@ impl Vm {
             };
             match end.map_err(|e| self.failed(&m, e))? {
                 Some(end) => {
-                    if out.capacity() == 0 {
-                        out.reserve(source.len() + 16);
-                    }
-                    out.extend_from_slice(&source[copied..s]);
-                    count += 1;
                     self.matched(&m);
-                    self.spend(1);
-                    replace(self, &mut out, m.captures(), s, end)?;
-                    self.check_text(out.len())?;
+                    self.spend(1_u64);
+                    self.add(out, &source[copied..s])?;
+                    count += 1;
+                    replace(self, out, m.captures(), [s, end])?;
+                    self.burn(0)?;
                     m.fuel = self.fuel.left() as u64;
                     copied = end;
                     if end > s {
                         s = end;
                     } else if s < source.len() {
-                        out.push(source[s]);
+                        self.add(out, &source[s..=s])?;
                         s += 1;
                         copied = s;
                     } else {
@@ -281,12 +303,10 @@ impl Vm {
             }
         }
         self.matched(&m);
-        if count == 0 {
-            return Ok(None);
+        if count > 0 {
+            self.add(out, &source[copied..])?;
         }
-        self.check_length(out.len() + source.len() - copied)?;
-        out.extend_from_slice(&source[copied..]);
-        Ok(Some((out, count)))
+        Ok(count)
     }
 
     /// `string.gsub`: the new string and the number of matches. `call` computes the replacement for a match from its
@@ -298,27 +318,25 @@ impl Vm {
         max: i64,
         mut call: impl FnMut(&mut Vm, Args) -> R<Value>,
     ) -> R<(Value, i64)> {
-        self.check_length(self.str_len(s))?;
-        let (source, pattern) = (self.text(s), self.text(p));
-        let changed =
-            self.substitute((&source, &pattern), max, |vm, out, captures, start, end| {
+        let texts = [s, p, super::EMPTY];
+        self.substitute(
+            texts,
+            max,
+            |vm, out, [source, _], captures, [start, end]| {
                 let base = vm.top;
                 vm.reserve(captures.len())?;
                 let n = vm.put_captures(s, captures, (start, end), true, base)?;
                 let value = call(vm, Args { base, n })?;
                 vm.replaced(out, value, &source[start..end])
-            })?;
-        Ok(match changed {
-            Some((out, count)) => (self.string(out.into_boxed_slice()), count),
-            None => (s, 0),
-        })
+            },
+        )
     }
 
     /// Appends what a table or function gave for a match: false and nil keep it.
-    fn replaced(&mut self, out: &mut Vec<u8>, value: Value, matched: &[u8]) -> R<()> {
+    fn replaced(&mut self, out: &mut Text, value: Value, matched: &[u8]) -> R<()> {
         if !value.truthy() {
-            out.extend_from_slice(matched);
-        } else if !self.append(out, value) {
+            self.add(out, matched)?;
+        } else if !self.add_value(out, value)? {
             let message = format!("invalid replacement value (a {})", value.type_name());
             return Err(self.error(message));
         }
@@ -327,52 +345,36 @@ impl Vm {
 
     /// `string.gsub` with a replacement string.
     pub fn gsub_str(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
-        self.check_length(self.str_len(s))?;
-        let (source, pattern, by) = (self.text(s), self.text(p), self.text(by));
-        let plain = !by.contains(&b'%');
-        let changed =
-            self.substitute((&source, &pattern), max, |vm, out, captures, start, end| {
-                vm.spend(by.len() / BYTES);
-                if plain {
-                    out.extend_from_slice(&by);
-                    return Ok(());
-                }
-                let mut rest = by.iter();
-                while let Some(&c) = rest.next() {
-                    match (c, rest.clone().next()) {
-                        (b'%', Some(d @ b'0'..=b'9')) => {
-                            rest.next();
-                            let d = usize::from(d - b'0');
-                            let capture = if d == 0 { None } else { captures.get(d - 1) };
-                            match capture {
-                                None if d <= 1 => {
-                                    vm.spend((end - start) / BYTES);
-                                    out.extend_from_slice(&source[start..end]);
-                                }
-                                None => return Err(vm.error("invalid capture index")),
-                                Some(Capture::Span(at, len)) => {
-                                    vm.spend(len / BYTES);
-                                    out.extend_from_slice(&source[at..at + len]);
-                                }
-                                Some(Capture::Position(p)) => append_number(out, (p + 1) as f64),
-                                Some(Capture::Unfinished(_)) => {
-                                    return Err(vm.error("unfinished capture"));
-                                }
-                            }
-                            vm.check_text(out.len())?;
-                        }
-                        (b'%', next) => {
-                            out.push(next.copied().unwrap_or(0));
-                            rest.next();
-                        }
-                        _ => out.push(c),
+        self.substitute([s, p, by], max, |vm, out, [source, by], captures, span| {
+            vm.spend(by.len() / BYTES);
+            let mut rest = by;
+            while let Some(plain) = rest.iter().position(|byte| *byte == b'%') {
+                vm.add(out, &rest[..plain])?;
+                let next = rest.get(plain + 1).copied().unwrap_or(0);
+                rest = rest.get(plain + 2..).unwrap_or_default();
+                let Some(d) = next.checked_sub(b'0').filter(|d| *d <= 9) else {
+                    vm.add(out, &[next])?;
+                    continue;
+                };
+                let [start, end] = span;
+                let capture = match usize::from(d).checked_sub(1) {
+                    None => None,
+                    Some(i) => captures.get(i),
+                };
+                let (at, len) = match capture {
+                    None if d <= 1 => (start, end - start),
+                    None => return Err(vm.error("invalid capture index")),
+                    Some(Capture::Span(at, len)) => (at, len),
+                    Some(Capture::Position(p)) => {
+                        vm.add_number(out, (p + 1) as f64)?;
+                        continue;
                     }
-                }
-                Ok(())
-            })?;
-        Ok(match changed {
-            Some((out, count)) => (self.string(out.into_boxed_slice()), count),
-            None => (s, 0),
+                    Some(Capture::Unfinished(_)) => return Err(vm.error("unfinished capture")),
+                };
+                vm.spend(len / BYTES);
+                vm.add(out, &source[at..at + len])?;
+            }
+            vm.add(out, rest)
         })
     }
 
@@ -420,7 +422,7 @@ impl Vm {
             bytes.iter_mut().for_each(|byte| *byte = map(byte));
             return Ok(self.str(&bytes[..len]));
         }
-        self.check_length(self.str_len(s))?;
+        self.check_copy(self.str_len(s))?;
         let mapped = self.strs[s.at()].bytes().iter().map(map).collect();
         Ok(self.string(mapped))
     }
@@ -445,26 +447,33 @@ impl Vm {
             let len = bytes.len();
             return Ok(self.str(&copy[..len]));
         }
-        self.check_length(self.str_len(s))?;
+        self.check_copy(self.str_len(s))?;
         let reversed = self.bytes(s, &mut [0; 8]).iter().rev().copied().collect();
         Ok(self.string(reversed))
     }
 
     /// Where a plain string first occurs, from a byte offset.
-    pub fn find_plain(&self, s: Value, needle: Value, from: usize) -> Option<usize> {
+    pub fn find_plain(&mut self, s: Value, needle: Value, from: usize) -> R<Option<usize>> {
+        /// The table a search in linear time needs is on the stack for a needle up to this length.
+        const SHORT: usize = 32;
+        let length = self.str_len(needle);
+        if length > SHORT {
+            self.admit(length.saturating_mul(size_of::<usize>()))?;
+        }
         let (mut a, mut b) = ([0; 8], [0; 8]);
-        let (source, needle) = (
-            self.bytes(s, &mut a).get(from..)?,
-            self.bytes(needle, &mut b),
-        );
-        self.spend((source.len() + needle.len()) / BYTES);
+        let (source, needle) = (self.bytes(s, &mut a), self.bytes(needle, &mut b));
+        let Some(source) = source.get(from..) else {
+            return Ok(None);
+        };
+        self.spend((source.len() + length) / BYTES);
         let at = match needle {
             [] => Some(0),
             [byte] => source.iter().position(|c| c == byte),
-            _ if needle.len() > source.len() => None,
-            _ => knuth_morris_pratt(source, needle, &mut vec![0; needle.len()]),
+            _ if length > source.len() => None,
+            _ if length <= SHORT => knuth_morris_pratt(source, needle, &mut [0; SHORT][..length]),
+            _ => knuth_morris_pratt(source, needle, &mut vec![0; length]),
         };
-        at.map(|at| from + at)
+        Ok(at.map(|at| from + at))
     }
 }
 
@@ -533,6 +542,7 @@ fn byte(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn char(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.spend(a.n / VALUES);
+    vm.check_length(a.n)?;
     let mut out = Vec::with_capacity(a.n);
     for i in 0..a.n {
         let c = vm.check_int(a, i)?;
@@ -557,7 +567,7 @@ fn find_or_match(vm: &mut Vm, a: Args, find: bool) -> R<usize> {
     let len = vm.str_len(s);
     let from = (position(vm.opt_int32(a, 2, 1)?, len).max(1) - 1).min(len as i64) as usize;
     if find && (vm.arg(a, 3).truthy() || is_plain(vm.bytes(p, &mut [0; 8]))) {
-        return match vm.find_plain(s, p, from) {
+        return match vm.find_plain(s, p, from)? {
             Some(at) => {
                 let end = at + vm.str_len(p);
                 vm.ret(a, &[Value::int(at as i64 + 1), Value::int(end as i64)])
@@ -632,101 +642,142 @@ fn format(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 /// Formats as `string.format` whose template is argument `at`.
-pub fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Vec<u8>) -> R<()> {
+pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<()> {
+    // It stays among the arguments, whatever the objects shown do meanwhile.
     let template = vm.check_str(a, at)?;
-    let template = vm.text(template);
-    let mut argument = at + 1;
-    let mut rest = &template[..];
-    while let Some(at) = rest.iter().position(|&c| c == b'%') {
-        let (literal, item) = rest.split_at(at);
-        out.extend_from_slice(literal);
-        if item.get(1) == Some(&b'%') {
-            out.push(b'%');
-            rest = &item[2..];
-            continue;
-        }
+    vm.spend(vm.str_len(template) / BYTES);
+    let (mut argument, mut from) = (at + 1, 0);
+    loop {
+        let mut scratch = [0; 8];
+        let rest = &vm.bytes(template, &mut scratch)[from..];
+        let Some(literal) = rest.iter().position(|&c| c == b'%') else {
+            let end = from + rest.len();
+            return vm.add_unpaid(out, template, from, end);
+        };
+        let item = &rest[literal..];
+        let doubled = item.get(1) == Some(&b'%');
         let (spec, tail) = parse_spec(&item[1..]);
-        let after = tail.get(1..).unwrap_or_default();
         let conversion = tail.first().copied().unwrap_or(0);
-        if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
-            let shown = String::from_utf8_lossy(&item[..item.len() - after.len()]);
-            return Err(vm.error(format!("invalid option '{shown}' to 'format'")));
+        let length = if doubled {
+            2
+        } else {
+            item.len() - tail.len().saturating_sub(1)
+        };
+        if !doubled && !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
+            let shown = shown(&item[..length]);
+            let message = format!("invalid option '{shown}' to 'format'");
+            return Err(vm.error(message));
+        }
+        if !out.takes(&rest[..literal]) {
+            vm.add_unpaid(out, template, from, from + literal)?;
+        }
+        from += literal + length;
+        if doubled {
+            vm.add(out, b"%")?;
+            continue;
         }
         if argument >= a.n {
             return Err(vm.arg_error(argument, "value expected"));
         }
         format_item(vm, a, out, argument, conversion, &spec)?;
         argument += 1;
-        rest = after;
     }
-    out.extend_from_slice(rest);
-    Ok(())
 }
 
 fn format_item(
     vm: &mut Vm,
     a: Args,
-    out: &mut Vec<u8>,
+    out: &mut Text,
     i: usize,
     conversion: u8,
     spec: &Spec,
 ) -> R<()> {
     vm.spend(CONVERSION);
-    vm.check_text(out.len())?;
     let value = vm.arg(a, i);
     if matches!(conversion, b'q' | b's') {
         let shown = vm.tostring(value)?;
-        let mut text = Vec::new();
-        if !vm.append(&mut text, shown) {
-            let shown = vm.tostring_raw(shown);
-            text = vm.text(shown);
-        }
-        if conversion == b'q' {
-            quote(out, &text);
-        } else {
-            let kept = spec.precision.map_or(text.len(), |p| p.min(text.len()));
-            pad(out, spec, b"", &text[..kept], false);
-        }
-        return Ok(());
+        // It may be anything that a `__tostring` gave.
+        let shown = vm.tostring_raw(shown);
+        vm.spend(vm.str_len(shown) / BYTES);
+        return match conversion {
+            b'q' => quote(vm, out, shown),
+            _ => pad_string(vm, out, spec, shown),
+        };
     }
     if conversion == b'p' {
-        out.extend_from_slice(identity(value).as_bytes());
-        return Ok(());
+        return vm.add(out, identity(value).as_bytes());
     }
     let n = vm.check_num(a, i)?;
     if conversion == b'c' {
-        pad(out, spec, b"", &[num::to_int32_indefinite(n) as u8], false);
-        return Ok(());
+        let byte = num::to_int32_indefinite(n) as u8;
+        return pad(vm, out, spec, [b"", &[byte]], false);
     }
-    append_rendered(out, &render_number(n, conversion, spec), spec);
+    let text = render_number(n, conversion, spec);
+    pad(
+        vm,
+        out,
+        spec,
+        [text.prefix(), text.body.as_bytes()],
+        text.numeric,
+    )
+}
+
+/// `%q`: how long the text gets is known before it is there.
+fn quote(vm: &mut Vm, out: &mut Text, s: Value) -> R<()> {
+    let escaped = |text: &[u8], i: usize| quoted_byte(text[i], text.get(i + 1));
+    let mut scratch = [0; 8];
+    let text = vm.bytes(s, &mut scratch);
+    let length: usize = (0..text.len()).map(|i| escaped(text, i).1).sum();
+    vm.make_room(out, length.saturating_add(2))?;
+    let text = vm.bytes(s, &mut scratch);
+    out.push(b'"');
+    for i in 0..text.len() {
+        let (bytes, length) = escaped(text, i);
+        out.extend_from_slice(&bytes[..length]);
+    }
+    out.push(b'"');
     Ok(())
 }
 
-pub fn append_rendered(out: &mut Vec<u8>, text: &Rendered, spec: &Spec) {
-    pad(out, spec, text.prefix(), text.body.as_bytes(), text.numeric);
+/// How many bytes a text of some length lacks to fill its field.
+fn lacking(spec: &Spec, length: usize) -> usize {
+    spec.width.saturating_sub(length)
 }
 
-fn quote(out: &mut Vec<u8>, text: &[u8]) {
-    out.push(b'"');
-    for (i, &byte) in text.iter().enumerate() {
-        let (escaped, length) = quoted_byte(byte, text.get(i + 1));
-        out.extend_from_slice(&escaped[..length]);
-    }
-    out.push(b'"');
+/// `%s`, of a string that may be long.
+fn pad_string(vm: &mut Vm, out: &mut Text, spec: &Spec, s: Value) -> R<()> {
+    let length = vm.str_len(s);
+    let length = spec.precision.map_or(length, |most| most.min(length));
+    let fill = lacking(spec, length);
+    vm.make_room(out, length.saturating_add(fill))?;
+    let (before, after) = if spec.left { (0, fill) } else { (fill, 0) };
+    out.fill(before, b' ');
+    vm.add_unpaid(out, s, 0, length)?;
+    out.fill(after, b' ');
+    Ok(())
 }
 
-fn pad(out: &mut Vec<u8>, spec: &Spec, prefix: &[u8], body: &[u8], numeric: bool) {
-    let fill = spec.width.saturating_sub(prefix.len() + body.len());
+fn pad(
+    vm: &mut Vm,
+    out: &mut Text,
+    spec: &Spec,
+    [prefix, body]: [&[u8]; 2],
+    numeric: bool,
+) -> R<()> {
+    let length = prefix.len() + body.len();
+    let fill = lacking(spec, length);
+    vm.make_room(out, length + fill)?;
     let zeros = spec.zero && numeric && !spec.left;
     if !spec.left && !zeros {
-        out.resize(out.len() + fill, b' ');
+        out.fill(fill, b' ');
     }
     out.extend_from_slice(prefix);
     if zeros {
-        out.resize(out.len() + fill, b'0');
+        out.fill(fill, b'0');
     }
     out.extend_from_slice(body);
     if spec.left {
-        out.resize(out.len() + fill, b' ');
+        out.fill(fill, b' ');
     }
+    Ok(())
 }

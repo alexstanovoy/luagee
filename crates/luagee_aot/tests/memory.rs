@@ -148,7 +148,7 @@ fn hostile_scripts_loaded_at_run_time_end_as_on_the_interpreter() {
 // --- bombs --------------------------------------------------------------------------------------------------
 
 /// Work that would need all the memory there is, each kind in another way.
-const BOMBS: [(&str, &str); 36] = [
+const BOMBS: [(&str, &str); 48] = [
     (
         "an array",
         "local t = {}; for i = 1, 1e9 do t[i] = i end; return #t",
@@ -287,6 +287,55 @@ const BOMBS: [(&str, &str); 36] = [
         "objects a finalizer keeps",
         "local kept = {}; while true do local p = newproxy(true); getmetatable(p).__gc = function(o) kept[#kept + 1] = o end end",
     ),
+    (
+        "a plain text looked for in itself",
+        "local s = ('a'):rep(3 * 2 ^ 20); return s:find(s, 1, true)",
+    ),
+    // Texts under way: code of the program runs in the middle of each, and begins another.
+    (
+        "substitutions within substitutions",
+        "local s = ('x'):rep(5e5); local function f(d) if d == '1' then return s end; string.gsub('12', '.', f); return '' end; f()",
+    ),
+    (
+        "substitutions by a pattern made at run time within others",
+        "local s, p = ('x'):rep(5e5), ('.'):rep(1); local function f(d) if d == '1' then return s end; string.gsub('12', p, f); return '' end; f()",
+    ),
+    (
+        "substitutions by a table within others",
+        "local s, t = ('x'):rep(5e5), setmetatable({}, {}); getmetatable(t).__index = function(_, d) if d == '1' then return s end; string.gsub('12', '.', t); return '' end; string.gsub('12', '.', t)",
+    ),
+    (
+        "short texts within others, more than nesting has room for",
+        "local s = ('x'):rep(6e4); local function f(d) if d == '1' then return s end; string.gsub('12', '.', f); return '' end; f()",
+    ),
+    (
+        "formats within formats",
+        "local s, o = ('x'):rep(5e5), setmetatable({}, {}); getmetatable(o).__tostring = function() return string.format('%s%s', s, o) end; return string.format('%s%s', s, o)",
+    ),
+    (
+        "formats made at run time within others",
+        "local s, o, f = ('x'):rep(5e5), setmetatable({}, {}), ('%s'):rep(2); getmetatable(o).__tostring = function() return f:format(s, o) end; return f:format(s, o)",
+    ),
+    (
+        "lines printed within lines",
+        "local s, o = ('x'):rep(5e5), setmetatable({}, {}); getmetatable(o).__tostring = function() print(s, o) return '' end; print(s, o)",
+    ),
+    (
+        "buffers given objects that give objects to buffers",
+        "local new, s, o = require('string.buffer').new, ('x'):rep(5e5), setmetatable({}, {}); getmetatable(o).__tostring = function() new():put(s, o) return '' end; new():put(s, o)",
+    ),
+    (
+        "formats put into buffers within others",
+        "local new, s, o = require('string.buffer').new, ('x'):rep(5e5), setmetatable({}, {}); getmetatable(o).__tostring = function() new():putf('%s%s', s, o) return '' end; new():putf('%s%s', s, o)",
+    ),
+    (
+        "sources read within others",
+        "local s = '--' .. ('x'):rep(5e5); local function source() local n = 0; return function() n = n + 1; if n == 1 then return s end; load(source()) end end; load(source())",
+    ),
+    (
+        "modules looked for within others",
+        "local s, n = ('x'):rep(5e5), 0; package.loaders = { function() return s end, function() n = n + 1; pcall(require, 'm' .. n) end }; require('m')",
+    ),
 ];
 
 /// What tries to go on after its memory is gone. `BOMB` is a function.
@@ -322,11 +371,18 @@ fn bombs() -> Vec<Program> {
 }
 
 fn check_bombs(programs: &[Program], batch: &Batch) {
-    let memory = LITTLE.to_string();
-    let limits = [("LUAGEE_AOT_MEMORY", &memory[..]), ENOUGH];
-    let little = Limits::DEFAULT.with_memory(LITTLE);
+    check_bombs_within(LITTLE, programs, batch);
+    let mut nested = bombs();
+    nested.retain(|program| program.name.contains(" within "));
+    check_bombs_within(LITTLE / 2, &nested, batch);
+}
+
+fn check_bombs_within(memory: usize, programs: &[Program], batch: &Batch) {
+    let text = memory.to_string();
+    let limits = [("LUAGEE_AOT_MEMORY", &text[..]), ENOUGH];
+    let little = Limits::DEFAULT.with_memory(memory);
     let wrong = support::each(programs, |program| {
-        let ended = batch.run_within(room(LITTLE), program, &limits);
+        let ended = batch.run_within(room(memory), program, &limits);
         let stopped =
             ended.printed == b"start\n" && ended.error.as_deref() == Some("out of memory");
         if !stopped {
@@ -352,6 +408,167 @@ fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
 #[test]
 fn whatever_loaded_code_makes_too_much_of_it_ends_before_it_has_it() {
     check_bombs(&bombs(), &Batch::launcher(true));
+}
+
+/// A buffer is joined by the other operand's handler, sixty times one within the other: none has begun a text by then.
+#[test]
+fn a_buffer_that_a_handler_joins_takes_nothing_until_it_does() {
+    let text = "local new, n, o = require('string.buffer').new, 0, setmetatable({}, {})\n\
+                local b = new():put(('x'):rep(1e6))\n\
+                getmetatable(o).__concat = function() n = n + 1; return n < 60 and b .. o or b end\n\
+                print(#(b .. o), n, pcall(function() return b .. {} end))\n";
+    let programs = [named("joined", text.to_owned())];
+    let limits = [("LUAGEE_AOT_MEMORY", &LITTLE.to_string()[..]), ENOUGH];
+    let expected = programs[0].interpret_within(Limits::DEFAULT.with_memory(LITTLE));
+    let batches = [
+        Batch::build("joined", &programs, &counting_fuel()),
+        Batch::launcher(true),
+    ];
+    for batch in &batches {
+        let ended = batch.run_within(room(LITTLE), &programs[0], &limits);
+        assert_eq!(expected.0.difference(&ended), None);
+    }
+}
+
+/// Errors made in the middle of code that has just taken more than there may be, before anybody asked whether it did.
+const LAST_WORDS: [(&str, &str); 5] = [
+    ("a call of nothing", "local none = tonumber('x'); none()"),
+    (
+        "a call of nothing by a library function",
+        "pcall(tonumber('x'))",
+    ),
+    (
+        "a call that goes in a ring",
+        "local t = setmetatable({}, {}); getmetatable(t).__call = t; pcall(t)",
+    ),
+    ("an error of a caller", "pcall(error, 'x', 2)"),
+    ("an error of a caller far away", "error('x', 9)"),
+];
+
+#[test]
+fn an_error_made_when_the_memory_is_gone_does_not_take_the_place_of_its_end() {
+    let texts: String = (0..12)
+        .map(|i| format!("local s{i} = ('x'):rep(60000 + {i})\n"))
+        .collect();
+    let programs: Vec<Program> = LAST_WORDS
+        .iter()
+        .map(|(name, body)| {
+            let text = format!(
+                "print('start')\npcall(function()\n{texts}{body}\nreturn s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11 end)\ncollectgarbage()\nprint('after')\n"
+            );
+            named(name, text)
+        })
+        .collect();
+    let batches = [
+        Batch::build("last_words", &programs, &counting_fuel()),
+        Batch::launcher(true),
+    ];
+    for batch in &batches {
+        check_bombs_within(512 << 10, &programs, batch);
+    }
+}
+
+/// Sources that a function gives in pieces that are numbers, without end.
+const NUMBERS: [(&str, &str); 2] = [
+    ("short numbers of the library", "load(gcinfo)"),
+    (
+        "long numbers",
+        "load(function() return 123456789012345 end)",
+    ),
+];
+
+#[test]
+fn a_source_given_in_numbers_is_held_to_every_limit() {
+    let programs: Vec<Program> = NUMBERS
+        .iter()
+        .map(|(name, body)| named(name, format!("print('start')\n{body}\nprint('after')\n")))
+        .collect();
+    let batches = [
+        Batch::build("numbers_loaded", &programs, &counting_fuel()),
+        Batch::launcher(true),
+    ];
+    let too_large = Limit::ModuleSize.to_string();
+    for (memory, fuel, end) in [
+        (2 << 20, "20000", "out of fuel"),
+        (512 << 10, ENOUGH.1, "out of memory"),
+        (2 << 20, ENOUGH.1, &too_large),
+    ] {
+        let limits = [
+            ("LUAGEE_AOT_MEMORY", &memory.to_string()[..]),
+            (ENOUGH.0, fuel),
+        ];
+        for (batch, program) in batches
+            .iter()
+            .flat_map(|b| programs.iter().map(move |p| (b, p)))
+        {
+            let ended = batch.run_within(room(memory), program, &limits);
+            assert_eq!(ended.printed, b"start\n", "{}", told(program, &ended));
+            assert_eq!(ended.error.as_deref(), Some(end), "{}", program.name);
+        }
+        if fuel == ENOUGH.1 {
+            for program in &programs {
+                let given = Limits::DEFAULT.with_memory(memory);
+                let error = program.interpret_within(given).0.error.unwrap_or_default();
+                let same = error == end || end == "out of memory" && error.contains(end);
+                assert!(same, "{}: {error}", program.name);
+            }
+        }
+    }
+}
+
+/// Texts far longer than one may be, made of what takes little memory. An error is all there is to see of them.
+const FOLDED: [(&str, &str); 5] = [
+    (
+        "a table met again and again",
+        "local t = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }; for i = 1, 21 do t = { t, t } end; return #encode(t)",
+    ),
+    (
+        "a table met again and again, encoded into a buffer",
+        "local t = { true, false, true }; for i = 1, 24 do t = { t, a = t } end; return #new():encode(t)",
+    ),
+    (
+        "a text whose every byte is escaped",
+        "return #('%q'):format(('\\1'):rep(2 ^ 21))",
+    ),
+    (
+        "a text escaped into a buffer",
+        "local f = ('%q'):rep(1); return #new():putf(f, ('\\1'):rep(2 ^ 21))",
+    ),
+    (
+        "a buffer joined with itself",
+        "local b = new():put(('x'):rep(2 ^ 21 + 1)); return #(b .. b)",
+    ),
+];
+
+#[test]
+fn a_text_that_would_be_too_long_is_an_error_before_it_is_in_memory() {
+    let programs: Vec<Program> = FOLDED
+        .iter()
+        .map(|(name, body)| {
+            let text = format!(
+                "local new, encode = require('string.buffer').new, require('string.buffer').encode\nprint(pcall(function() {body} end))\nprint('after')\n"
+            );
+            named(name, text)
+        })
+        .collect();
+    let memory = 8 << 20;
+    let limits = [("LUAGEE_AOT_MEMORY", &memory.to_string()[..]), ENOUGH];
+    let batches = [
+        Batch::build("folded", &programs, &counting_fuel()),
+        Batch::launcher(true),
+    ];
+    for (batch, program) in batches
+        .iter()
+        .flat_map(|b| programs.iter().map(move |p| (b, p)))
+    {
+        let expected = program
+            .interpret_within(Limits::DEFAULT.with_memory(memory))
+            .0;
+        assert!(expected.printed.starts_with(b"false\t"), "{}", program.name);
+        let ended = batch.run_within(room(memory), program, &limits);
+        let differs = expected.difference(&ended);
+        assert_eq!(differs, None, "{}", program.name);
+    }
 }
 
 // --- what fits ----------------------------------------------------------------------------------------------
@@ -547,7 +764,7 @@ fn garbage_of_loaded_code_takes_no_memory_wherever_it_is_made() {
 }
 
 /// Texts longer than a string may be, each made in another way; `s` and `t` have half of that.
-const LONG: [&str; 15] = [
+const LONG: [&str; 19] = [
     "s .. t .. 'x'",
     "s:rep(3)",
     "('x'):rep(3e6, 'yy')",
@@ -563,6 +780,10 @@ const LONG: [&str; 15] = [
     "require('string.buffer').encode({ s, t, s })",
     "require('string.buffer').new():put(s, t, s)",
     "require('string.buffer').new():put(s, t):put(s):tostring()",
+    "require('string.buffer').new():put(s, t):put(1)",
+    "require('string.buffer').new():put(s, t) .. 1",
+    "1 .. require('string.buffer').new():put(s, t)",
+    "debug.traceback(s .. t)",
 ];
 
 #[test]
@@ -580,4 +801,34 @@ fn a_text_that_is_too_long_is_an_error_in_the_interpreters_words() {
     let batch = Batch::build("long", &programs, &Options::default());
     batch.check(&programs, Program::interpret, &[&[]]);
     Batch::launcher(false).check(&programs, Program::interpret, &[&[]]);
+}
+
+/// 128 texts of 32 MiB have more bytes together than 32 bits can say: the sum must not come out as that of short ones.
+#[test]
+fn texts_whose_lengths_add_up_to_more_than_32_bits_are_too_long_together() {
+    let joined = [128, 129].map(|count| vec!["s"; count].join(" .. "));
+    let [least, more] = joined;
+    let formatted = format!(
+        "('{}'):format({})",
+        "%s".repeat(128),
+        vec!["s"; 128].join(", ")
+    );
+    let programs: Vec<Program> = [("joined", least), ("and one more", more), ("formatted", formatted)]
+        .iter()
+        .map(|(name, made)| {
+            let text = format!(
+                "local s = ('x'):rep(2 ^ 25)\nprint(pcall(function() return #({made}) end))\nprint(#s)\n"
+            );
+            named(name, text)
+        })
+        .collect();
+    let options = Options {
+        limits: Limits::DEFAULT
+            .with_string_length(1 << 26)
+            .with_memory(1 << 28),
+        ..Options::default()
+    };
+    let batch = Batch::build("past_32_bits", &programs, &options);
+    let expected = |program: &Program| program.interpret_within(options.limits).0;
+    batch.check(&programs, expected, &[&[]]);
 }

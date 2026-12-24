@@ -19,28 +19,31 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 
 const MAX_UNICODE: u32 = 0x10_ffff;
 
-/// Appends the UTF-8 form of a code point; surrogates too, which `char` would refuse.
-fn encode(out: &mut Vec<u8>, c: u32) {
+/// The UTF-8 form of a code point, and how long it is; surrogates have one too, which `char` would refuse.
+fn encode(c: u32) -> ([u8; 4], usize) {
     let low = |shift: u32| 0x80 | (c >> shift & 0x3f) as u8;
     match c {
-        0..0x80 => out.push(c as u8),
-        0x80..0x800 => out.extend([0xc0 | (c >> 6) as u8, low(0)]),
-        0x800..0x1_0000 => out.extend([0xe0 | (c >> 12) as u8, low(6), low(0)]),
-        _ => out.extend([0xf0 | (c >> 18) as u8, low(12), low(6), low(0)]),
+        0..0x80 => ([c as u8, 0, 0, 0], 1),
+        0x80..0x800 => ([0xc0 | (c >> 6) as u8, low(0), 0, 0], 2),
+        0x800..0x1_0000 => ([0xe0 | (c >> 12) as u8, low(6), low(0), 0], 3),
+        _ => ([0xf0 | (c >> 18) as u8, low(12), low(6), low(0)], 4),
     }
 }
 
 fn char(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.spend(a.n / VALUES);
-    let mut out = Vec::with_capacity(a.n);
-    for i in 0..a.n {
-        let n = vm.check_num(a, i)?;
-        if !(0.0..=f64::from(MAX_UNICODE)).contains(&n) {
-            return Err(vm.arg_error(i, "value out of range"));
+    let text = vm.built(|vm, out| {
+        for i in 0..a.n {
+            let n = vm.check_num(a, i)?;
+            if !(0.0..=f64::from(MAX_UNICODE)).contains(&n) {
+                return Err(vm.arg_error(i, "value out of range"));
+            }
+            let (bytes, length) = encode(num::truncate(n) as u32);
+            vm.add(out, &bytes[..length])?;
         }
-        encode(&mut out, num::truncate(n) as u32);
-    }
-    vm.ret_str(a, &out)
+        Ok(())
+    })?;
+    vm.ret(a, &[text])
 }
 
 fn invalid(vm: &mut Vm) -> Thrown {
@@ -127,7 +130,7 @@ fn len(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let mut i = first as usize - 1;
     let mut count = 0;
     while (i as i64) < last {
-        vm.spend(1);
+        vm.spend(1_u64);
         let Some((_, width)) = decode(vm, s, i) else {
             return vm.ret(a, &[NIL, Value::int(i as i64 + 1)]);
         };

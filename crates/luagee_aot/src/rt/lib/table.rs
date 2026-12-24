@@ -192,7 +192,7 @@ impl Vm {
     pub fn insert_at(&mut self, t: Value, position: i64, value: Value) -> R<()> {
         let n = self.t(t).border();
         // From far below the first item there may be more to move than there is time for.
-        self.pay(num::amount(n.saturating_sub(position)))?;
+        self.pay(n.saturating_sub(position).max(0).unsigned_abs())?;
         if position < 1 || position > n {
             for i in (position..=n).rev() {
                 let moved = self.at_int(t, i);
@@ -252,17 +252,16 @@ impl Vm {
             while i <= last {
                 vm.spend(1 + separator.len() / BYTES);
                 let value = vm.t(t).get_int(i, vm.seed);
-                if !vm.append(out, value) {
+                if !vm.add_value(out, value)? {
                     let kind = value.type_name();
                     let message =
                         format!("invalid value ({kind}) at index {i} in table for 'concat'");
                     return Err(vm.error(message));
                 }
-                vm.check_text(out.len())?;
                 if i == last {
                     break;
                 }
-                out.extend_from_slice(separator);
+                vm.add(out, separator)?;
                 i += 1;
             }
             Ok(())
@@ -405,7 +404,7 @@ impl Vm {
     /// `table.sort(t)` by `<`.
     pub fn sort_default(&mut self, t: Value) -> R<()> {
         self.sort_with(t, NIL, |vm, a, b| {
-            vm.pay(1)?;
+            vm.pay(1_u64)?;
             if a.is_num() && b.is_num() {
                 return Ok(a.f() < b.f());
             }
@@ -536,8 +535,8 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
         };
         let stays = |i: f64| num::add(i, step) == i;
         vm.pay(match stays(first) || stays(last) {
-            true => usize::MAX,
-            false => num::sub(last, first) as usize,
+            true => u64::MAX,
+            false => num::sub(last, first) as u64,
         })?;
         // Positions may have fractions: they are counted from where the copy starts.
         let mut i = start;
@@ -545,7 +544,7 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
             let value = vm.get(source, key_of(i));
             vm.put(target, key_of(num::add(i, shift)), value)?;
             if stays(i) {
-                vm.pay(usize::MAX)?;
+                vm.pay(u64::MAX)?;
             }
             i = num::add(i, step);
         }

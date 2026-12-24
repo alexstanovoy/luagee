@@ -1,19 +1,26 @@
 //! Finds sources and makes functions of them, as the interpreter's library does.
 
-use luagee::aot::{chunk_id, module_name, parse, shown};
-use luagee::{Error, Keys, Limits, Lua, ModuleName};
+use luagee::aot::{Tree, chunk_id, module_name, parse, shown};
+use luagee::{Error, Keys, Limit, Limits, Lua, ModuleName};
 
 use super::super::call::{Args, Entry};
-use super::super::error::{Kind, R, Thrown};
+use super::super::error::{R, Thrown};
 use super::super::fuel::BYTES;
 use super::super::lib::{self, LOADED as MODULES, LOADERS};
 use super::super::share::Shared;
-use super::super::{Func, NIL, Site, UserData, Value, Vm};
+use super::super::{Func, NIL, Site, Text, UserData, Value, Vm};
 use super::compile::compile;
 use super::{Fault, Loaded, Loader, run};
 
 /// So many bytes of source are read for one unit of fuel.
 const SOURCE: usize = 4;
+
+/// How large the unit of a source gets: most instructions take no more than half of what the part of the tree they are
+/// made of is counted as. Functions, loops and the ends of assignments have more to them than is written there.
+fn estimate(source: &[u8], tree: &Tree) -> usize {
+    let count = |word: &[u8]| source.windows(word.len()).filter(|w| *w == word).count();
+    tree.size / 2 + 128 * (count(b"function") + count(b"for")) + 64 * count(b"=")
+}
 
 /// Puts the two searchers into `package.loaders`.
 pub(super) fn open(vm: &mut Vm) -> R<()> {
@@ -71,22 +78,19 @@ pub(super) fn call(vm: &mut Vm, loader: Loader, a: Args) -> R<usize> {
 // --- sources ------------------------------------------------------------------------------------------------
 
 /// Makes a function of a source with a name.
-pub(super) fn load(vm: &mut Vm, source: &[u8], name: &[u8]) -> R<Loaded> {
-    let shown = chunk_id(name);
+pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
+    let shown = chunk_id(vm.bytes(name, &mut [0; 8]));
     if let Err(fault) = check(vm, source, &shown)? {
         return Ok(Err(fault));
     }
-    let tree = parse(source, &vm.x.limits);
-    let (block, end_line) = match tree {
-        Ok(tree) => tree,
-        Err((line, message)) => {
-            let message = format!("{shown}:{line}: {message}");
-            return Ok(Err(Fault { line, message }));
-        }
+    // The interpreter took the source, so all that can be wrong with it is that its tree has no room any more.
+    let limits = vm.x.limits.with_memory(vm.memory_left());
+    let Ok(tree) = parse(source, &limits) else {
+        return Err(vm.out_of_memory());
     };
     let slot = vm.x.loads.next();
-    let unit = compile(vm, slot, name, shown, (&block, end_line));
-    drop(block);
+    let both = tree.size.saturating_add(estimate(source, &tree));
+    let unit = vm.passing(both, |vm| Ok(compile(vm, slot, name, shown, tree)))?;
     let (size, unit) = (unit.size(), Shared::new(unit));
     let value = vm.new_user(0, UserData::Unit(Shared::clone(&unit)), size)?;
     vm.x.loads.add(unit);
@@ -96,17 +100,17 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: &[u8]) -> R<Loaded> {
 }
 
 /// The same for the program, which pays for it.
-fn load_paid(vm: &mut Vm, source: &[u8], name: &[u8]) -> R<Result<Value, String>> {
-    vm.pay(source.len() / SOURCE)?;
+fn load_paid(vm: &mut Vm, source: &[u8], name: Value) -> R<Result<Value, String>> {
+    vm.pay(1 + source.len() / SOURCE)?;
     let loaded = load(vm, source, name)?;
     Ok(loaded.map_err(|fault| fault.message))
 }
 
 /// Has the interpreter compile a source. It counts what it is given over the program's whole life, and has the memory
-/// that is left.
+/// that is left, besides what it holds already.
 fn check(vm: &mut Vm, source: &[u8], shown: &str) -> R<Result<(), Fault>> {
-    let mut limits = vm.x.limits;
-    limits.memory = vm.memory_left().max(Limits::MIN_MEMORY);
+    let room = vm.memory_left().saturating_add(vm.x.loads.interpreter_size);
+    let limits = vm.x.limits.with_memory(room.max(Limits::MIN_MEMORY));
     let mut interpreter = match vm.x.loads.interpreter.take() {
         Some(interpreter) => interpreter,
         None => {
@@ -115,7 +119,7 @@ fn check(vm: &mut Vm, source: &[u8], shown: &str) -> R<Result<(), Fault>> {
                 random: 0,
             };
             let made = Lua::new(limits, keys);
-            Box::new(made.map_err(|error| vm.error(error.to_string()))?)
+            Box::new(made.map_err(|error| refused(vm, &error))?)
         }
     };
     let Some(lua) = interpreter.downcast_mut::<Lua>() else {
@@ -134,8 +138,15 @@ fn check(vm: &mut Vm, source: &[u8], shown: &str) -> R<Result<(), Fault>> {
     match checked.and(collected) {
         Ok(()) => Ok(Ok(())),
         Err(Error::Syntax { line, message, .. }) => Ok(Err(Fault { line, message })),
-        Err(Error::Limit(limit)) => Err(vm.thrown(Kind::Limit(limit))),
-        Err(error) => Err(vm.error(error.to_string())),
+        Err(error) => Err(refused(vm, &error)),
+    }
+}
+
+/// What the interpreter ended with: a limit of its own is one of the program's.
+fn refused(vm: &mut Vm, error: &Error) -> Thrown {
+    match error {
+        Error::Limit(limit) => vm.end(*limit),
+        error => vm.error(error.to_string()),
     }
 }
 
@@ -147,7 +158,8 @@ enum Found {
 }
 
 /// Looks for a file: among those that were compiled, then where the host or the process keeps them. Else the reason
-/// is given that there is none.
+/// is given that there is none. What was compiled is part of the program, as its functions are: nobody's loader is
+/// asked for it, and it counts against no limit on what is loaded.
 fn find(vm: &mut Vm, name: &[u8]) -> Result<Found, String> {
     let program = vm.x.program;
     let compiled = program.files.iter().find(|f| f.name.as_bytes() == name);
@@ -172,10 +184,12 @@ fn find(vm: &mut Vm, name: &[u8]) -> Result<Found, String> {
 fn load_found(vm: &mut Vm, found: Found, name: &[u8]) -> R<Result<Value, String>> {
     match found {
         Found::Compiled(f) => Ok(Ok(f)),
-        Found::Source(source) => {
-            vm.admit(source.len())?;
-            load_paid(vm, &source, &[b"@", name].concat())
-        }
+        Found::Source(source) => vm.passing(source.capacity(), |vm| {
+            let name = [b"@", name].concat();
+            vm.check_length(name.len())?;
+            let name = vm.str(&name);
+            load_paid(vm, &source, name)
+        }),
     }
 }
 
@@ -185,7 +199,7 @@ fn file_name(vm: &mut Vm, a: Args) -> R<Vec<u8>> {
     let len = vm.str_len(name);
     vm.pay(1 + len / BYTES)?;
     let name = vm.slice(name, 0, len.min(ModuleName::MAX_LENGTH + 1))?;
-    Ok(vm.text(name))
+    vm.text(name)
 }
 
 fn not_loaded(vm: &mut Vm, name: &[u8], message: &str) -> Thrown {
@@ -195,31 +209,33 @@ fn not_loaded(vm: &mut Vm, name: &[u8], message: &str) -> Thrown {
 
 // --- the library's functions --------------------------------------------------------------------------------
 
-/// `load` and `loadstring`: of a text, or of the pieces a function gives.
+/// `load` and `loadstring`: of a text, or of the pieces a function gives. A text without a name goes by itself.
 fn load_given(vm: &mut Vm, a: Args) -> R<usize> {
     let given = vm.arg(a, 0);
     let name = match vm.arg(a, 1) {
         NIL => None,
-        _ => {
-            let name = vm.check_str(a, 1)?;
-            Some(vm.text(name))
-        }
+        _ => Some(vm.check_str(a, 1)?),
     };
-    let (source, name) = if given.is_func() {
-        match read(vm, given)? {
-            Ok(source) => (source, name.unwrap_or_else(|| b"=(load)".to_vec())),
-            Err(error) => return vm.ret_many(a, &[NIL, error]),
-        }
-    } else if given.is_str() || given.is_num() {
-        let text = vm.check_str(a, 0)?;
-        let source = vm.text(text);
-        let name = name.unwrap_or_else(|| source.clone());
-        (source, name)
-    } else {
-        return Err(vm.type_error(a, 0, "function"));
-    };
-    let loaded = load_paid(vm, &source, &name)?;
-    function_or_message(vm, a, loaded)
+    let most = vm.x.limits.module_size;
+    vm.with_text_up_to(most, |vm, source| {
+        let name = if given.is_func() {
+            if let Err(error) = read(vm, given, source)? {
+                return vm.ret_many(a, &[NIL, error]);
+            }
+            name.unwrap_or_else(|| vm.str(b"=(load)"))
+        } else if given.is_str() || given.is_num() {
+            let text = vm.check_str(a, 0)?;
+            if vm.str_len(text) > most {
+                return Err(vm.end(Limit::ModuleSize));
+            }
+            vm.add_value(source, text)?;
+            name.unwrap_or(text)
+        } else {
+            return Err(vm.type_error(a, 0, "function"));
+        };
+        let loaded = load_paid(vm, source, name)?;
+        function_or_message(vm, a, loaded)
+    })
 }
 
 fn function_or_message(vm: &mut Vm, a: Args, loaded: Result<Value, String>) -> R<usize> {
@@ -232,34 +248,33 @@ fn function_or_message(vm: &mut Vm, a: Args, loaded: Result<Value, String>) -> R
     }
 }
 
-/// The source a function gives piece by piece, up to nil or an empty one. An error in it is what `load` gives.
-fn read(vm: &mut Vm, reader: Value) -> R<Result<Vec<u8>, Value>> {
-    let mut source = Vec::new();
+/// Reads the source a function gives piece by piece, up to nil or an empty one. An error in it is what `load` gives.
+fn read(vm: &mut Vm, reader: Value, source: &mut Text) -> R<Result<(), Value>> {
     loop {
         let piece = match vm.nested_quick(reader, &[]) {
             Ok(piece) => piece,
             Err(thrown) => return vm.caught(thrown).map(Err),
         };
-        if !(piece == NIL || piece.is_str() || piece.is_num()) {
-            let place = vm.place_of_caller();
-            let message = [&place[..], b"reader function must return a string"].concat();
-            return Ok(Err(vm.str(&message)));
-        }
-        let before = source.len();
-        if piece != NIL {
-            if piece.is_str() {
-                let more = vm.str_len(piece);
-                vm.admit(source.len() + more)?;
-                if source.len() + more > vm.x.limits.module_size {
-                    return Err(vm.thrown(Kind::Limit(luagee::Limit::ModuleSize)));
-                }
+        let piece = match piece {
+            NIL => return Ok(Ok(())),
+            _ if piece.is_num() => vm.num_str(piece.f()),
+            _ if piece.is_str() => piece,
+            _ => {
+                let place = vm.place_of_caller();
+                let message = [&place[..], b"reader function must return a string"].concat();
+                return Ok(Err(vm.str(&message)));
             }
-            vm.append(&mut source, piece);
+        };
+        let more = vm.str_len(piece);
+        if more == 0 {
+            return Ok(Ok(()));
         }
-        if source.len() == before {
-            return Ok(Ok(source));
+        if source.len().saturating_add(more) > vm.x.limits.module_size {
+            return Err(vm.end(Limit::ModuleSize));
         }
-        vm.pay((source.len() - before) / SOURCE)?;
+        // A piece costs something, however short it is: there may be no end of them.
+        vm.pay(1 + more / SOURCE)?;
+        vm.add_value(source, piece)?;
     }
 }
 
@@ -354,28 +369,28 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     if !loaders.is_table() {
         return Err(vm.error("'package.loaders' must be a table"));
     }
-    let mut message = format!("module '{}' not found:", shown(&text)).into_bytes();
     let module = vm.holding(&[loaders, NIL], |vm, held| {
-        for i in 1.. {
-            vm.pay(1)?;
-            let searcher = vm.t(loaders).get_int(i, vm.seed);
-            if searcher == NIL {
-                break;
+        let found = vm.with_text(|vm, message| {
+            let missing = format!("module '{}' not found:", shown(&text));
+            vm.add(message, missing.as_bytes())?;
+            for i in 1.. {
+                vm.pay(1_u64)?;
+                let searcher = vm.t(loaders).get_int(i, vm.seed);
+                if searcher == NIL {
+                    break;
+                }
+                let found = vm.invoke(searcher, &[name])?;
+                if found.is_func() {
+                    return Ok(found);
+                }
+                vm.add_value(message, found)?;
             }
-            let found = vm.invoke(searcher, &[name])?;
-            if found.is_func() {
-                vm.stack[held + 1] = found;
-                return vm.load_module(name, found).map(Some);
-            }
-            vm.admit(message.len())?;
-            vm.append(&mut message, found);
-        }
-        Ok(None)
+            Err(vm.error(&message[..]))
+        })?;
+        vm.stack[held + 1] = found;
+        vm.load_module(name, found)
     })?;
-    match module {
-        Some(module) => vm.ret(a, &[module]),
-        None => Err(vm.error(message)),
-    }
+    vm.ret(a, &[module])
 }
 
 /// `module(name, ...)`: the globals of the function that calls it become the module's table.
@@ -390,4 +405,48 @@ fn module(vm: &mut Vm, a: Args) -> R<usize> {
         vm.invoke(vm.arg(a, i), &[table])?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{HOLLOW, Vm};
+    use super::{compile, estimate, parse};
+
+    #[test]
+    fn a_unit_takes_no_more_than_it_was_estimated_to_before_it_was_made() {
+        let many = |piece: &str| piece.repeat(500);
+        let list = |piece: &str| format!("return {{ {} }}", many(piece));
+        let sources = [
+            many("a = a "),
+            format!("local a {}", many("a = a.b.b.b.b.b.b ")),
+            format!("local a {}", many("a = #########a ")),
+            list("1, "),
+            list("{}, "),
+            list("function() end, "),
+            format!(
+                "local a, b, c {}",
+                many("f(function() return a, b, c end) ")
+            ),
+            (0..500).map(|i| format!("name{i}() ")).collect(),
+            many("for i = 1, 1 do end "),
+            many("for i in a do end "),
+            many("while a do break end "),
+            many("repeat until a "),
+            many("do local a, b, c end "),
+            many("a, b, c = 1 "),
+            many("do goto a ::a:: end "),
+        ];
+        let mut vm = Vm::new(&HOLLOW, 0);
+        for source in sources {
+            let tree = parse(source.as_bytes(), &vm.x.limits);
+            let tree = tree.unwrap_or_else(|(line, message)| panic!("{line}: {message}"));
+            let (most, name) = (estimate(source.as_bytes(), &tree), vm.str(b"=name"));
+            let unit = compile(&mut vm, 0, name, "name".to_owned(), tree);
+            assert!(
+                unit.size() <= most,
+                "{} of {most}: {source:.40}",
+                unit.size()
+            );
+        }
+    }
 }

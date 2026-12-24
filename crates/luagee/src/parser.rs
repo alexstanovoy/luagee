@@ -182,6 +182,8 @@ pub(crate) struct ParsedChunk {
     /// Capture modes in compiler declaration order.
     pub(crate) captured: Vec<CaptureMode>,
     pub(crate) end_line: u32,
+    /// How much of the budget the tree took.
+    pub(crate) size: usize,
 }
 
 /// Parses a chunk and resolves the locals captured by nested functions.
@@ -218,6 +220,7 @@ pub(crate) fn parse(
         block,
         captured: parser.captures.into_modes(),
         end_line: parser.line,
+        size: budget - parser.budget,
     })
 }
 

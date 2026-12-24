@@ -70,8 +70,10 @@ impl Spare {
     }
 
     /// Whether a table may take so many places more of a size.
-    fn allows<T>(&self, places: usize) -> bool {
-        isize::try_from(places * size_of::<T>()).is_ok_and(|bytes| bytes <= self.room)
+    pub(super) fn allows<T>(&self, places: usize) -> bool {
+        let bytes = places.checked_mul(size_of::<T>());
+        let bytes = bytes.and_then(|bytes| isize::try_from(bytes).ok());
+        bytes.is_some_and(|bytes| bytes <= self.room)
     }
 
     /// Gives an array room for `capacity` values; false when that is more than there may be.

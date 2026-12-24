@@ -56,7 +56,7 @@ pub struct Loading {
     /// Fills `package.loaders`; a process finds its files from here on.
     pub(super) open: fn(&mut Vm) -> R<()>,
     /// Makes a function of a source with a name.
-    pub(crate) load: fn(&mut Vm, &[u8], &[u8]) -> R<Loaded>,
+    pub(crate) load: fn(&mut Vm, &[u8], Value) -> R<Loaded>,
     pub(super) call: fn(&mut Vm, Loader, Args) -> R<usize>,
     pub(super) resumable: async_rt::Entry,
 }
@@ -78,15 +78,30 @@ pub(crate) struct Loads {
     /// The bytes it takes.
     interpreter_size: usize,
     pub(crate) loader: Option<Box<dyn luagee::Loader>>,
-    /// The tables that take the place of the globals, by coroutine (0 is the main program), where `setfenv(0)` set one.
-    pub(super) environments: BTreeMap<u32, u32>,
+    /// The tables that take the place of the globals, by coroutine (0 is the main program), where `setfenv(0)` set one:
+    /// each goes with its coroutine.
+    environments: BTreeMap<u32, u32>,
 }
+
+/// What an environment takes in its map, about.
+const ENVIRONMENT: usize = 16;
 
 impl Loads {
     pub(super) fn size(&self) -> usize {
         self.units.capacity() * size_of::<Option<Shared<Unit>>>()
             + self.free.capacity() * size_of::<u32>()
             + self.interpreter_size
+            + self.environments.len() * ENVIRONMENT
+    }
+
+    /// The table a coroutine has in place of the globals.
+    pub(super) fn environment(&self, co: u32) -> Option<Value> {
+        self.environments.get(&co).map(|table| Value::table(*table))
+    }
+
+    /// Forgets that of a coroutine that is gone; the bytes it took.
+    pub(super) fn leave(&mut self, co: u32) -> usize {
+        self.environments.remove(&co).map_or(0, |_| ENVIRONMENT)
     }
 
     /// The number the next unit gets.
@@ -105,15 +120,6 @@ impl Loads {
     pub(super) fn remove(&mut self, unit: &Unit) {
         self.units[unit.slot as usize] = None;
         self.free.push(unit.slot);
-    }
-
-    /// A new coroutine has the environment of the one that makes it.
-    pub(super) fn inherit(&mut self, from: u32, to: u32) {
-        match self.environments.get(&from).copied() {
-            Some(table) => _ = self.environments.insert(to, table),
-            None if self.environments.is_empty() => {}
-            None => _ = self.environments.remove(&to),
-        }
     }
 
     /// The unit of a function's `proto`, or of a site's chunk.
@@ -135,9 +141,9 @@ pub(crate) fn is_loaded(proto: u32) -> bool {
 }
 
 /// What there is to say of a Lua function, wherever its code is from.
-pub(super) struct About<'a> {
-    /// The chunk's name as given.
-    pub source: &'a [u8],
+pub(super) struct About {
+    /// The chunk's name as positions print it.
+    pub chunk: String,
     pub line: u32,
     pub end_line: u32,
 }
@@ -153,7 +159,7 @@ fn unit_of(vm: &Vm, f: Value) -> (Shared<Unit>, usize) {
 
 impl Vm {
     /// None for a library function.
-    pub(super) fn about(&self, f: Value) -> Option<About<'_>> {
+    pub(super) fn about(&self, f: Value) -> Option<About> {
         match self.funcs[f.at()].proto {
             NATIVE.. => None,
             LOADED.. => {
@@ -163,7 +169,7 @@ impl Vm {
                 };
                 let function = &unit.functions[number.i() as usize];
                 Some(About {
-                    source: &unit.source,
+                    chunk: String::from_utf8_lossy(&unit.texts[0]).into_owned(),
                     line: function.line,
                     end_line: function.end_line,
                 })
@@ -171,7 +177,7 @@ impl Vm {
             proto => {
                 let proto = &self.x.program.protos[proto as usize];
                 Some(About {
-                    source: self.x.program.texts.get(proto.source),
+                    chunk: luagee::aot::chunk_id(self.x.program.texts.get(proto.source)),
                     line: proto.line,
                     end_line: proto.end_line,
                 })
@@ -179,15 +185,41 @@ impl Vm {
         }
     }
 
+    /// The name of the chunk a function is from, as it was given.
+    pub(super) fn source_of(&mut self, f: Value) -> Value {
+        let name = match self.funcs[f.at()].proto {
+            NATIVE.. => b"=[C]",
+            LOADED.. => return unit_of(self, f).0.source,
+            proto => {
+                let program = self.x.program;
+                program.texts.get(program.protos[proto as usize].source)
+            }
+        };
+        self.str(name)
+    }
+
     /// The table new chunks have their globals in, and functions of the library: the running coroutine's.
     pub(crate) fn environment(&self) -> Value {
-        let set = self.x.loads.environments.get(&self.x.current);
-        set.map_or(GLOBALS, |table| Value::table(*table))
+        let set = self.x.loads.environment(self.x.current);
+        set.unwrap_or(GLOBALS)
     }
 
     pub(super) fn set_environment(&mut self, table: Value) {
-        let table = table.at() as u32;
-        self.x.loads.environments.insert(self.x.current, table);
+        self.give_environment(self.x.current, table);
+    }
+
+    fn give_environment(&mut self, co: u32, table: Value) {
+        let environments = &mut self.x.loads.environments;
+        if environments.insert(co, table.at() as u32).is_none() {
+            self.count_aside(ENVIRONMENT as isize);
+        }
+    }
+
+    /// A new coroutine has the environment of the one that makes it.
+    pub(super) fn inherit_environment(&mut self, co: Value) {
+        if let Some(table) = self.x.loads.environment(self.x.current) {
+            self.give_environment(co.at() as u32, table);
+        }
     }
 
     /// Has the program load something, if it can.

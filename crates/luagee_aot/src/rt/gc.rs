@@ -210,6 +210,7 @@ impl Vm {
 
     fn free_dead(&mut self, live: &[Value]) -> R<()> {
         self.x.epoch ^= FREE;
+        self.x.round = self.x.round.wrapping_add(1);
         let mut m = Marker {
             epoch: self.x.epoch,
             ..Marker::default()
@@ -263,9 +264,6 @@ impl Vm {
         m.gray.extend_from_slice(&x.loading);
         m.gray.extend(&x.condemned);
         m.gray.extend([x.err, x.string_meta]);
-        let environments = x.loads.environments.values();
-        m.gray
-            .extend(environments.map(|table| Value::table(*table)));
         x.trace.children(&mut m.gray);
         let active = x
             .threads
@@ -388,6 +386,7 @@ impl Vm {
             if let Some(trace) = self.x.traces.get(i) {
                 trace.children(&mut m.gray);
             }
+            m.gray.extend(self.x.loads.environment(i as u32));
         }
     }
 
@@ -496,6 +495,7 @@ impl Vm {
             hosted,
             texts,
             loads,
+            traces,
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
@@ -579,12 +579,16 @@ impl Vm {
         // What a coroutine holds is no part of what the pace of collections follows from: its code's size is not the same
         // everywhere.
         let mut suspended = threads[0].size();
-        free.threads.sweep(threads, 1, Thread::link, |_, thread| {
+        free.threads.sweep(threads, 1, Thread::link, |i, thread| {
             if thread.mark == epoch {
                 suspended += thread.size();
                 return Found::Alive(0);
             }
             thread.release();
+            loads.leave(i as u32);
+            if let Some(trace) = traces.get_mut(i) {
+                *trace = super::trace::Trace::default();
+            }
             thread.mark = FREE;
             Found::Dead(0)
         });
@@ -632,6 +636,7 @@ impl Vm {
             threads,
             stacks,
             scratch,
+            interner,
             ..
         } = &mut *self.x;
         (*spare, *stacks, *scratch) = (Spare::default(), Vec::new(), Vec::new());
@@ -647,6 +652,7 @@ impl Vm {
             |_, s| s.mark == FREE,
             super::string::Str::link,
         );
+        interner.shrink(&mut self.strs);
         let link = |cell: &mut Value, next| *cell = Value(u64::from(next));
         free.cells
             .trim(&mut self.cells, 1, |i, _| cell_marks[i] == FREE, link);

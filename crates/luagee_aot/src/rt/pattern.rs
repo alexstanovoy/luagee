@@ -4,9 +4,8 @@
 use super::call::Args;
 use super::error::R;
 use super::fuel::BYTES;
-use super::string::append_number;
 use super::value::Value;
-use super::{Site, Vm};
+use super::{Site, Text, Vm};
 
 /// Where a capture begins and ends.
 pub type Span = (usize, usize);
@@ -193,76 +192,82 @@ impl Vm {
         }
     }
 
-    fn copy_text(&self, out: &mut Vec<u8>, s: Value, start: usize, end: usize) {
-        self.spend((end - start) / BYTES);
-        out.extend_from_slice(&self.bytes(s, &mut [0; 8])[start..end]);
-    }
-
     /// `string.gsub`: every match replaced by what `by` appends for it. The new string and how many there were.
     #[inline]
     pub fn replace_in<P: Pattern<N>, const N: usize>(
         &mut self,
         s: Value,
         most: i64,
-        mut by: impl FnMut(&mut Vm, &mut Vec<u8>, &Found<N>) -> R<()>,
+        by: impl FnMut(&mut Vm, &mut Text, &Found<N>) -> R<()>,
     ) -> R<(Value, i64)> {
-        let mut out = std::mem::take(&mut self.x.scratch);
-        out.clear();
+        self.with_text(|vm, out| {
+            let count = vm.replace_into::<P, N>(out, s, most, by)?;
+            let result = if count == 0 { s } else { vm.finished(out)? };
+            Ok((result, count))
+        })
+    }
+
+    #[inline(always)]
+    fn replace_into<P: Pattern<N>, const N: usize>(
+        &mut self,
+        out: &mut Text,
+        s: Value,
+        most: i64,
+        mut by: impl FnMut(&mut Vm, &mut Text, &Found<N>) -> R<()>,
+    ) -> R<i64> {
         let len = self.str_len(s);
         let (mut at, mut copied, mut count) = (0, 0, 0);
         while count < most {
             let found = self.find_in::<P, N>(s, at);
-            self.check_text(out.len())?;
+            self.make_room(out, 0)?;
             let Some(found) = found else {
                 break;
             };
-            self.copy_text(&mut out, s, copied, found.start);
+            self.add_part(out, s, copied, found.start)?;
             count += 1;
-            by(self, &mut out, &found)?;
+            by(self, out, &found)?;
             (at, copied) = (found.end, found.end);
             if found.end == found.start {
                 // The byte an empty match is before is passed over.
                 if at == len {
                     break;
                 }
-                self.copy_text(&mut out, s, at, at + 1);
+                self.add_part(out, s, at, at + 1)?;
                 (at, copied) = (at + 1, at + 1);
             }
             if P::ANCHORED {
                 break;
             }
         }
-        if count == 0 {
-            self.keep_scratch(out);
-            return Ok((s, 0));
+        if count > 0 {
+            self.add_part(out, s, copied, len)?;
         }
-        self.check_length(out.len() + len - copied)?;
-        self.copy_text(&mut out, s, copied, len);
-        let result = self.str(&out);
-        self.keep_scratch(out);
-        Ok((result, count))
+        Ok(count)
     }
 
     /// A replacement string's text, where `%1` is a capture and `%0` the match.
     pub fn expand<const N: usize>(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut Text,
         s: Value,
         by: Value,
         found: &Found<N>,
     ) -> R<()> {
-        let mut scratch = [0; 8];
-        let most = self.longest_text();
         self.spend(self.str_len(by) / BYTES);
-        let mut rest = self.bytes(by, &mut scratch).iter();
-        while let Some(&byte) = rest.next() {
-            if byte != b'%' {
-                out.push(byte);
-                continue;
-            }
-            let next = rest.next().copied().unwrap_or(0);
+        let mut at = 0;
+        loop {
+            // Up to the next capture, as it is.
+            let mut scratch = [0; 8];
+            let rest = &self.bytes(by, &mut scratch)[at..];
+            let Some(plain) = rest.iter().position(|byte| *byte == b'%') else {
+                let end = at + rest.len();
+                return self.add_unpaid(out, by, at, end);
+            };
+            let next = rest.get(plain + 1).copied().unwrap_or(0);
+            self.add_unpaid(out, by, at, at + plain)?;
+            at = (at + plain + 2).min(self.str_len(by));
             let Some(i) = next.checked_sub(b'0').filter(|i| *i <= 9) else {
-                out.push(next);
+                self.add(out, &[next])?;
                 continue;
             };
             let whole = i == 0 || (N == 0 && i == 1);
@@ -273,45 +278,40 @@ impl Vm {
             };
             match span {
                 None => return Err(self.error("invalid capture index")),
-                Some((start, POSITION)) => append_number(out, (start + 1) as f64),
-                Some((start, end)) => self.copy_text(out, s, start, end),
-            }
-            // Only an error is worth giving up the text the captures are put into.
-            if self.is_dry() || out.len() > most {
-                return self.check_text(out.len());
+                Some(span) => self.append_capture(out, s, span)?,
             }
         }
-        Ok(())
     }
 
     /// Appends a capture's text.
     #[inline]
-    pub fn append_capture(&mut self, out: &mut Vec<u8>, s: Value, (start, end): Span) -> R<()> {
+    pub fn append_capture(&mut self, out: &mut Text, s: Value, (start, end): Span) -> R<()> {
         if end == POSITION {
-            append_number(out, (start + 1) as f64);
+            self.add_number(out, (start + 1) as f64)
         } else {
-            self.copy_text(out, s, start, end);
+            self.add_part(out, s, start, end)
         }
-        self.check_text(out.len())
     }
 
     /// Appends a capture's text with every byte mapped to another.
     #[inline]
     pub fn append_mapped(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut Text,
         s: Value,
         (start, end): Span,
         map: fn(&u8) -> u8,
-    ) {
+    ) -> R<()> {
         self.spend((end - start) / BYTES);
+        self.make_room(out, end - start)?;
         out.extend(self.bytes(s, &mut [0; 8])[start..end].iter().map(map));
+        Ok(())
     }
 
     /// Appends what a table or function gives for a match.
     pub fn ask<const N: usize>(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut Text,
         s: Value,
         by: Value,
         found: &Found<N>,
@@ -337,14 +337,14 @@ impl Vm {
     /// Appends a replacement: false and nil keep the match.
     pub fn replacement(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut Text,
         s: Value,
         value: Value,
         (start, end): Span,
     ) -> R<()> {
         if !value.truthy() {
-            self.copy_text(out, s, start, end);
-        } else if !self.append(out, value) {
+            self.add_part(out, s, start, end)?;
+        } else if !self.add_value(out, value)? {
             let message = format!("invalid replacement value (a {})", value.type_name());
             return Err(self.error(message));
         }

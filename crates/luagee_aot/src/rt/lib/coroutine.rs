@@ -66,9 +66,14 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
 
 async fn tostring(cx: Cx, a: Args) -> R<usize> {
     let value = cx.with(|vm| vm.check_any(a, 0))?;
-    let handler = cx.with(|vm| vm.metamethod(value, Tm::ToString));
+    // A string is itself, whatever its metatable says.
+    let handler = cx.with(|vm| match value.is_str() {
+        true => NIL,
+        false => vm.metamethod(value, Tm::ToString),
+    });
     if handler != NIL {
-        return async_rt::nested(&cx, handler, Args { n: 1, ..a }).await;
+        let given = async_rt::nested(&cx, handler, Args { n: 1, ..a }).await;
+        return given.map_err(|e| cx.with(|vm| vm.nowhere(e)));
     }
     cx.with(|vm| {
         let text = vm.tostring_raw(value);

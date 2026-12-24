@@ -39,6 +39,15 @@ pub(super) enum Pending {
     Argument(usize, String),
 }
 
+/// An error under way.
+#[derive(Debug)]
+pub(crate) struct Fault {
+    kind: Kind,
+    pub(crate) value: Value,
+    pending: Pending,
+    deep: bool,
+}
+
 /// Where an operation that can fail is, and how its operands are written. A program has tens of thousands of these, so
 /// texts go by their numbers among the program's [`Texts`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -181,6 +190,11 @@ impl Vm {
         Thrown
     }
 
+    /// An error that is the end of a limit.
+    pub(crate) fn end(&mut self, limit: Limit) -> Thrown {
+        self.thrown(Kind::Limit(limit))
+    }
+
     /// The limit the error passing through is the end of, if it is one: of the fuel, or of the memory.
     pub(crate) fn ended(&self) -> Option<Limit> {
         match self.x.thrown {
@@ -242,7 +256,10 @@ impl Vm {
         match self.x.thrown {
             Kind::Raised | Kind::Limit(_) => return thrown,
             Kind::Overflow => {
-                _ = self.error("stack overflow");
+                let thrown = self.error("stack overflow");
+                if self.is_spent() {
+                    return thrown;
+                }
                 self.x.deep = true;
             }
             Kind::NotCallable => self.name_callee(site),
@@ -259,7 +276,7 @@ impl Vm {
             } else {
                 0
             };
-            if let Err(thrown) = self.admit(2 * length) {
+            if let Err(thrown) = self.admit(length.saturating_mul(2)) {
                 return thrown;
             }
             self.append(&mut text, self.x.err);
@@ -274,7 +291,8 @@ impl Vm {
         if name.is_empty() || name.starts_with(b"metamethod ") {
             return;
         }
-        let plain = self.text(self.x.err);
+        let mut scratch = [0; 8];
+        let plain = self.bytes(self.x.err, &mut scratch);
         let Some(value) = plain.strip_prefix(b"attempt to call ") else {
             return;
         };
@@ -337,11 +355,39 @@ impl Vm {
         Ok(std::mem::replace(&mut self.x.err, NIL))
     }
 
+    /// Takes the error under way out of the state, which is then as if nothing had failed: what fails next may be calls
+    /// nested too deep, which nobody tells it of.
+    pub(crate) fn set_aside(&mut self) -> Fault {
+        Fault {
+            kind: std::mem::take(&mut self.x.thrown),
+            value: std::mem::replace(&mut self.x.err, NIL),
+            pending: std::mem::replace(&mut self.x.pending, Pending::None),
+            deep: std::mem::take(&mut self.x.deep),
+        }
+    }
+
+    /// Leaves nothing of an error that is over.
+    #[inline(always)]
+    pub(crate) fn forget_error(&mut self) {
+        // Nearly always there was none.
+        if !matches!(self.x.thrown, Kind::Overflow) || self.x.err != NIL {
+            _ = self.set_aside();
+        }
+    }
+
+    /// Puts it back.
+    pub(crate) fn resume_error(&mut self, fault: Fault) {
+        self.x.thrown = fault.kind;
+        self.x.err = fault.value;
+        self.x.pending = fault.pending;
+        self.x.deep = fault.deep;
+    }
+
     /// What an error that ends the program says: its text, or what it is when it is none.
     pub fn uncaught(&mut self, error: Value) -> String {
         if error.is_str() || error.is_num() || error == NIL {
             let text = self.tostring_raw(error);
-            return String::from_utf8_lossy(&self.text(text)).into_owned();
+            return String::from_utf8_lossy(self.bytes(text, &mut [0; 8])).into_owned();
         }
         format!("(error object is a {} value)", error.type_name())
     }

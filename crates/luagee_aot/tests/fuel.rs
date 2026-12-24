@@ -97,7 +97,7 @@ const ENDLESS: [(&str, &str); 27] = [
     ),
     (
         "a table that holds itself often",
-        "local t = {}; for i = 1, 90 do t = { t, t } end; require('string.buffer').encode(t)",
+        "local t = {}; for i = 1, 90 do t = { t, t } end; while true do pcall(require('string.buffer').encode, t) end",
     ),
     (
         "collections",
@@ -112,24 +112,28 @@ const ENDLESS: [(&str, &str); 27] = [
 /// Enough to start every one of them, and spent in a moment.
 const LIMIT: (&str, &str) = ("LUAGEE_AOT_FUEL", "20000000");
 
-fn programs() -> Vec<Program> {
-    let program = |&(name, body): &(&str, &str)| Program {
+/// The work of one of them, begun by a `pcall`.
+fn guarded(&(name, body): &(&str, &str)) -> Program {
+    Program {
         name: name.to_owned(),
         folder: PathBuf::new(),
         chunk: "endless.lua".to_owned(),
         text: format!("print('start')\nprint(pcall(function() {body}\nend))\nprint('after')\n")
             .into_bytes(),
-    };
-    ENDLESS.iter().map(program).collect()
+    }
 }
 
-fn check_endless(programs: &[Program], batch: &Batch) {
+fn programs() -> Vec<Program> {
+    ENDLESS.iter().map(guarded).collect()
+}
+
+fn check_endless(programs: &[Program], batch: &Batch, limit: (&str, &str)) {
     let wrong = support::each(programs, |program| {
-        let (ended, spent) = batch.run_counting(program, &[PLAIN, &[LIMIT]].concat());
-        let again = batch.run_counting(program, &[SEEDS[1], &[LIMIT]].concat());
+        let (ended, spent) = batch.run_counting(program, &[PLAIN, &[limit]].concat());
+        let again = batch.run_counting(program, &[SEEDS[1], &[limit]].concat());
         let stopped = ended.printed == b"start\n"
             && ended.error.as_deref() == Some("out of fuel")
-            && spent.to_string() == LIMIT.1;
+            && spent.to_string() == limit.1;
         (!stopped || again != (ended.clone(), spent)).then(|| {
             let printed = String::from_utf8_lossy(&ended.printed).into_owned();
             format!(
@@ -149,12 +153,41 @@ fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
         ..Options::default()
     };
     let programs = programs();
-    check_endless(&programs, &Batch::build("endless", &programs, &options));
+    let batch = Batch::build("endless", &programs, &options);
+    check_endless(&programs, &batch, LIMIT);
 }
 
 #[test]
 fn the_end_of_the_fuel_ends_every_kind_of_endless_work_of_loaded_code() {
-    check_endless(&programs(), &Batch::launcher(true));
+    check_endless(&programs(), &Batch::launcher(true), LIMIT);
+}
+
+/// Work of more steps than 32 bits can count, for a program with more fuel than they can count, too: it is all paid for
+/// before the first step.
+const FAR: [(&str, &str); 3] = [
+    ("an insertion", "table.insert({}, -1e15, 1)"),
+    ("a move", "table.move({}, 0, 1e15, 0)"),
+    (
+        "a move within a table",
+        "local t = { 1, 2 }; table.move(t, -1e15, 2, -1e15 + 1)",
+    ),
+];
+
+#[test]
+fn work_of_more_steps_than_32_bits_can_count_is_paid_for_before_it_begins() {
+    let programs: Vec<Program> = FAR.iter().map(guarded).collect();
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let limit = ("LUAGEE_AOT_FUEL", "5000000000");
+    let batches = [
+        Batch::build("far", &programs, &options),
+        Batch::launcher(true),
+    ];
+    for batch in &batches {
+        check_endless(&programs, batch, limit);
+    }
 }
 
 /// Text far larger than all the program has in memory, each kind made at once. `s` is a megabyte, `t` has it 900 times.

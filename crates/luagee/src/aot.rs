@@ -20,12 +20,20 @@ use crate::fuel::Fuel;
 use crate::parser::ParseError;
 use crate::{Limit, Limits};
 
-/// Parses a chunk the interpreter has already accepted: its tree and the line it ends on.
+/// A chunk's tree.
+pub struct Tree {
+    pub block: Block,
+    pub end_line: u32,
+    /// The bytes its nodes are counted as.
+    pub size: usize,
+}
+
+/// Parses a chunk the interpreter has already accepted. Its tree may take what the limit on memory allows.
 ///
 /// # Errors
 ///
 /// The line and Lua's words for a source that does not parse.
-pub fn parse(source: &[u8], limits: &Limits) -> Result<(Block, u32), (u32, String)> {
+pub fn parse(source: &[u8], limits: &Limits) -> Result<Tree, (u32, String)> {
     let mut fuel = Fuel {
         left: u64::MAX,
         limit: Limit::FuelPerCall,
@@ -38,7 +46,11 @@ pub fn parse(source: &[u8], limits: &Limits) -> Result<(Block, u32), (u32, Strin
         &mut fuel,
     );
     match parsed {
-        Ok(chunk) => Ok((chunk.block, chunk.end_line)),
+        Ok(chunk) => Ok(Tree {
+            block: chunk.block,
+            end_line: chunk.end_line,
+            size: chunk.size,
+        }),
         Err(ParseError::Syntax(error)) => Err((error.line, error.message)),
         Err(ParseError::Limit(limit)) => Err((0, limit.to_string())),
     }

@@ -969,7 +969,7 @@ impl Emit<'_, '_> {
                     }
                     let [f, message] = choice;
                     self.text.throws = true;
-                    self.line(&format!("if {} == NIL {{\nlet message = vm.text({});\nreturn Err(vm.fail({site}, message));\n}}", f.code, message.code));
+                    self.line(&format!("if {} == NIL {{\nlet message = vm.text({})?;\nreturn Err(vm.fail({site}, message));\n}}", f.code, message.code));
                     let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
                     return Some(self.call_dynamic(
                         &f,

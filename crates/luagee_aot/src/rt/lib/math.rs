@@ -193,6 +193,7 @@ fn tohex(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if digits == 0 {
         return vm.ret_str(a, b"");
     }
+    vm.check_length(digits)?;
     let kept = x & u32::MAX
         .checked_shr(32usize.saturating_sub(digits * 4) as u32)
         .unwrap_or(0);

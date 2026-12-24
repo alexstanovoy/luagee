@@ -149,7 +149,7 @@ impl Vm {
     #[inline(never)]
     fn put_far(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
         if key.is_long() {
-            key = self.canonical(key);
+            key = self.canonical(key)?;
         }
         let layout = self.t(t).layout;
         if layout != 0

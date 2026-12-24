@@ -10,7 +10,7 @@ use std::cell::Cell;
 use luagee::Limit;
 
 use super::Vm;
-use super::error::{Kind, R};
+use super::error::R;
 
 /// Whether this runtime can count fuel. A program compiled to count it does not build with one that cannot.
 pub const FUEL: bool = cfg!(feature = "fuel");
@@ -18,6 +18,25 @@ pub const FUEL: bool = cfg!(feature = "fuel");
 /// So many bytes, or values, are copied for one unit.
 pub(super) const BYTES: usize = 16;
 pub(super) const VALUES: usize = 8;
+
+/// An amount of fuel, as what there is to do is counted: more than pointers can say, where they are small.
+pub(crate) trait Units {
+    fn units(self) -> u64;
+}
+
+impl Units for u64 {
+    #[inline(always)]
+    fn units(self) -> u64 {
+        self
+    }
+}
+
+impl Units for usize {
+    #[inline(always)]
+    fn units(self) -> u64 {
+        self as u64
+    }
+}
 
 /// More than any program spends.
 pub const ENDLESS: i64 = i64::MAX;
@@ -57,7 +76,7 @@ impl Vm {
         if FUEL {
             self.fuel.fill(self.fuel.left() - cost);
             if self.fuel.left() < 0 {
-                return Err(self.thrown(Kind::Limit(Limit::FuelPerCall)));
+                return Err(self.end(Limit::FuelPerCall));
             }
         }
         Ok(())
@@ -65,30 +84,25 @@ impl Vm {
 
     /// Counts work done whether or not there is enough left: if there was not, the next [`Vm::burn`] fails.
     #[inline(always)]
-    pub(crate) fn spend(&self, units: usize) {
+    pub(crate) fn spend(&self, units: impl Units) {
         if FUEL {
-            let left = self.fuel.left().saturating_sub_unsigned(units as u64);
+            let left = self.fuel.left().saturating_sub_unsigned(units.units());
             // Far from where another subtraction would wrap.
             self.fuel.fill(left.max(i64::MIN / 2));
         }
     }
 
-    /// Whether more was spent than there was: what the runtime still does until the next [`Vm::burn`] is for nothing.
-    #[inline(always)]
-    pub(super) fn is_dry(&self) -> bool {
-        FUEL && self.fuel.left() < 0
-    }
-
     /// Pays for work that is not bounded by what is in memory, before it begins.
     #[inline(always)]
-    pub(crate) fn pay(&mut self, units: usize) -> R<()> {
+    pub(crate) fn pay(&mut self, units: impl Units) -> R<()> {
         self.spend(units);
         self.burn(0)
     }
 
     /// Makes sure that there is enough for work that counts what it costs itself, but only once it is done.
     #[inline(always)]
-    pub(crate) fn afford(&mut self, units: usize) -> R<()> {
+    pub(crate) fn afford(&mut self, units: impl Units) -> R<()> {
+        let units = units.units();
         if FUEL && self.fuel.left() < i64::try_from(units).unwrap_or(ENDLESS) {
             return self.pay(units);
         }

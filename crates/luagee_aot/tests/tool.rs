@@ -82,7 +82,7 @@ fn a_program_computes_in_the_math_mode_it_was_built_for_unless_it_is_told_anothe
 
 #[test]
 fn a_program_has_the_memory_it_was_built_for_unless_it_is_told_another_amount() {
-    let source = "local t = {} for i = 1, 2e5 do t[i] = { i } end print(#t)";
+    let source = "print('begun') local t = {} for i = 1, 2e5 do t[i] = { i } end print(#t)";
     let folder = folder("memory", &[("main.lua", source)]);
     let quiet = (Some(0), String::new(), String::new());
     let args = ["-O", "1", "--memory", "4194304", "main.lua"];
@@ -95,12 +95,16 @@ fn a_program_has_the_memory_it_was_built_for_unless_it_is_told_another_amount() 
         let text = |bytes| String::from_utf8(bytes).expect("text");
         (text(output.stdout), text(output.stderr))
     };
-    let short = (String::new(), "out of memory\n".to_owned());
-    let enough = ("200000\n".to_owned(), String::new());
+    let short = ("begun\n".to_owned(), "out of memory\n".to_owned());
+    let enough = ("begun\n200000\n".to_owned(), String::new());
     assert_eq!(ends("4194304"), short);
     assert_eq!(ends("1000000000"), enough);
     // What is no amount changes nothing.
     assert_eq!(ends("much"), short);
+    // What is less than any program can do with is taken for the least there may be.
+    for least in ["65536", "1", "0"] {
+        assert_eq!(ends(least), short, "{least}");
+    }
     let (code, _, said) = tool(&folder, &["--memory", "much", "main.lua"]);
     assert_eq!(code, Some(2));
     assert!(said.starts_with("usage: "), "{said}");
