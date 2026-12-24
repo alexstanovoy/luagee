@@ -341,7 +341,7 @@ class PlatformTests(unittest.TestCase):
             staged = self.folder / engine / "answer.lua"
             self.assertEqual(command, ["compiler", "--fuel", "--path", str(self.folder.resolve()), str(staged)])
             first, *others = staged.read_text().splitlines()
-            self.assertTrue(first.startswith("assert(loadstring(") and first.endswith(" print(41)"), first)
+            self.assertTrue(first.startswith("loadstring(") and first.endswith(" print(41)"), first)
             self.assertEqual(others, ["print(42)"])
         self.assertEqual(script.read_text(), "print(41)\nprint(42)\n")
 

@@ -585,8 +585,8 @@ def after_loaded_code(engine, command, folder):
     at = next(i for i, part in enumerate(command) if part.endswith(".lua"))
     script = Path(command[at])
     folder.mkdir(parents=True, exist_ok=True)
-    # The compiler would find out what a constant says.
-    before = f'assert(loadstring("{chunk} --" .. tostring(1)))() '
+    # The compiler would find out what a constant says. Some programs have an `assert` of their own.
+    before = f'loadstring("{chunk} --" .. tostring(1))() '
     (folder / script.name).write_bytes(before.encode() + script.read_bytes())
     return [*command[:at], "--path", str(script.resolve().parent), str(folder / script.name), *command[at + 1:]]
 
