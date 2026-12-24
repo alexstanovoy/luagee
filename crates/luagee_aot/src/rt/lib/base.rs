@@ -255,7 +255,13 @@ fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// A collection the program asks for: no allocation paid for it.
     fn collect_now(&mut self) -> R<()> {
-        self.priced(|| self.spend(self.collection_work()));
+        // Which objects live, and so what it costs, differs between runs that are compared.
+        let work = if self.is_compared() {
+            1000
+        } else {
+            self.collection_work()
+        };
+        self.spend(work);
         self.burn(0)?;
         self.collect(&[])
     }

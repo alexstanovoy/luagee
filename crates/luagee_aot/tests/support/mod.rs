@@ -165,6 +165,8 @@ pub struct Batch {
     /// The programs of each. One that is alone needs not be named.
     names: Vec<Vec<String>>,
     loads: bool,
+    /// Compiled code is left at every so many of the places where that is possible, in each run.
+    left: Option<&'static str>,
 }
 
 /// How much Rust goes into one executable when all programs may load more: rustc takes many times the memory for the
@@ -244,6 +246,7 @@ impl Batch {
             built: built.clone(),
             names: Vec::new(),
             loads: true,
+            left: None,
         }
     }
 
@@ -257,6 +260,7 @@ impl Batch {
         };
         Batch {
             loads: true,
+            left: None,
             ..Batch::build(name, &[launcher], options)
         }
     }
@@ -296,6 +300,7 @@ impl Batch {
             built: Vec::new(),
             names: Vec::new(),
             loads: false,
+            left: None,
         };
         for (i, texts) in parts.iter().enumerate() {
             let name = match i {
@@ -370,7 +375,7 @@ impl Batch {
             command.arg(&self.built[self.part(program)]);
             // Else glibc reserves 128 MiB for each thread, of which hardly anything is used.
             command.env("MALLOC_ARENA_MAX", "1");
-            self.finish(command, program, variables)
+            self.finish(command, program, &self.settings(variables))
         };
         Ended {
             error: ended.error.map(|_| said.trim_end().to_owned()),
@@ -378,8 +383,28 @@ impl Batch {
         }
     }
 
+    /// Programs whose functions go on in the evaluator wherever they can be left: what holds for compiled code must hold
+    /// for a call that is half that and half evaluated.
+    pub fn build_left(name: &str, programs: &[Program], options: &Options) -> Batch {
+        let options = Options {
+            open: true,
+            exits_everywhere: true,
+            ..options.clone()
+        };
+        Batch {
+            left: Some("1"),
+            ..Batch::build(name, programs, &options)
+        }
+    }
+
+    fn settings<'a>(&self, variables: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let left = self.left.map(|every| ("LUAGEE_AOT_LEAVE", every));
+        [variables, left.as_slice()].concat()
+    }
+
     /// Runs a program; what it wrote to its error output is returned too.
-    fn run_saying(&self, program: &Program, variables: &[(&str, &str)]) -> (Ended, String) {
+    pub fn run_saying(&self, program: &Program, variables: &[(&str, &str)]) -> (Ended, String) {
+        let variables = &self.settings(variables);
         // Elsewhere than on this system another program runs it, and is told the variables: `wasmtime run`.
         let command = match std::env::var("LUAGEE_AOT_RUNNER") {
             Err(_) => Command::new(&self.built[self.part(program)]),

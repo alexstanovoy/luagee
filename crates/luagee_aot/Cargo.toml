@@ -74,6 +74,10 @@ name = "memory"
 required-features = ["compiler"]
 
 [[test]]
+name = "mutated"
+required-features = ["compiler"]
+
+[[test]]
 name = "numbers"
 required-features = ["compiler"]
 

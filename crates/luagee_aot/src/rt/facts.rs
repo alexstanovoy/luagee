@@ -853,8 +853,7 @@ impl Vm {
         FUEL && self.x.leave_every != 0
     }
 
-    /// Does what one of the two does less often or never, or what costs more the more is kept: that is paid for, but not
-    /// where they are compared.
+    /// Does what one of the two does less often or never: that is paid for, but not where they are compared.
     pub(super) fn priced<T>(&self, work: impl FnOnce() -> T) -> T {
         let before = self.fuel.left();
         let done = work();

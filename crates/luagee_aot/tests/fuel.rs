@@ -158,6 +158,66 @@ fn the_end_of_the_fuel_ends_every_kind_of_endless_work() {
 }
 
 #[test]
+fn the_end_of_the_fuel_ends_every_kind_of_endless_work_of_functions_that_were_left() {
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let programs = programs();
+    let batch = Batch::build_left("endless_left", &programs, &options);
+    check_endless(&programs, &batch, LIMIT);
+}
+
+/// Work that ends, until loaded code changes what it relies on.
+const CHANGED: [(&str, &str); 7] = [
+    (
+        "a loop whose end is taken away",
+        "last = 3 local i = 0 while i < last do i = i + 1 if i == 2 then run('last = math.huge') end end",
+    ),
+    (
+        "a loop in the last call of a function that was left",
+        "value = 1 local function f() run('value = {}') return loadstring('while true do end --' .. tostring(value))() end f()",
+    ),
+    (
+        "calls in tail position that lead back",
+        "function one() return two() end function two() return 1 end one() run('two = one') one()",
+    ),
+    (
+        "a function compiled code calls in a loop",
+        "function step() return 1 end local n = 0 for i = 1, 3 do n = n + step() if i == 1 then run('function step() while true do end end') end end",
+    ),
+    (
+        "a coroutine that waited",
+        "function step() return 1 end local co = coroutine.wrap(function() while true do coroutine.yield(step()) end end) co() run('function step() while true do end end') co()",
+    ),
+    (
+        "a comparator",
+        "function less(a, b) return a < b end local t = { 3, 1, 2 } table.sort(t, function(a, b) return less(a, b) end) run('function less() while true do end end') table.sort(t, function(a, b) return less(a, b) end)",
+    ),
+    (
+        "a handler",
+        "t = setmetatable({}, { __index = function() return nil end }) local n = t.x run('getmetatable(t).__index = function(t, k) return 1 end') while t.x do end",
+    ),
+];
+
+#[test]
+fn the_end_of_the_fuel_ends_every_kind_of_work_that_a_change_makes_endless() {
+    let run =
+        "local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))() end";
+    let guarded = CHANGED.iter().map(guarded).map(|program| Program {
+        text: [run.as_bytes(), b" ", &program.text].concat(),
+        ..program
+    });
+    let programs: Vec<Program> = guarded.collect();
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("endless_changed", &programs, &options);
+    check_endless(&programs, &batch, LIMIT);
+}
+
+#[test]
 fn the_end_of_the_fuel_ends_every_kind_of_endless_work_of_loaded_code() {
     check_endless(&programs(), &Batch::launcher(true), LIMIT);
 }

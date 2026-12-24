@@ -406,6 +406,69 @@ fn whatever_a_program_makes_too_much_of_it_ends_before_it_has_it() {
 }
 
 #[test]
+fn whatever_a_function_that_was_left_makes_too_much_of_it_ends_before_it_has_it() {
+    let programs = bombs();
+    let batch = Batch::build_left("bombs_left", &programs, &counting_fuel());
+    check_bombs(&programs, &batch);
+}
+
+/// What loaded code makes of a harmless program, by a change of what it relies on.
+const CHANGED: [(&str, &str); 7] = [
+    (
+        "a list goes on once its items are others",
+        "item = 1 local list = {}\n\
+         while true do list[#list + 1] = { item } if #list == 10 then run('item = {}') end end",
+    ),
+    (
+        "a text grows by another part",
+        "part = 'x' local all = {}\n\
+         for i = 1, 1e9 do all[i] = part .. i if i == 8 then run('part = (\\'x\\'):rep(1e5)') end end",
+    ),
+    (
+        "functions are made by one that was left",
+        "made = 1 local keep = {} run('made = {}')\n\
+         while true do local n = {} keep[#keep + 1] = function() return n, made end end",
+    ),
+    (
+        "coroutines wait in one that was left",
+        "kind = 1 local keep = {} run('kind = nil')\n\
+         while true do local co = coroutine.create(function() local t = { 1, 2, 3 } coroutine.yield(t) return kind end) coroutine.resume(co) keep[#keep + 1] = co end",
+    ),
+    (
+        "loaded code fills a list and asks compiled code for the items",
+        "store = {} function count() return #store end count()\n\
+         run('while true do store[#store + 1] = { count() } end')",
+    ),
+    (
+        "loaded code gives a table names nobody knew",
+        "names = { first = 1 } local function first() return names.first end first()\n\
+         run('for i = 1, 1e9 do names[\\'name\\' .. i] = i end') first()",
+    ),
+    (
+        "a handler of loaded code never lets go",
+        "t = setmetatable({}, { __index = function() return 1 end }) local n = t.x\n\
+         run('local keep = {} getmetatable(t).__index = function(t, k) keep[#keep + 1] = { k } return 1 end')\n\
+         while true do n = n + t[n] end",
+    ),
+];
+
+#[test]
+fn whatever_a_change_makes_too_much_of_it_ends_before_it_has_it() {
+    let run =
+        "local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))() end";
+    let mut programs = Vec::new();
+    for (what, body) in CHANGED {
+        for (guard, call) in GUARDS {
+            let call = call.replace("BOMB", &format!("function() {body}\nend"));
+            let text = format!("{run} print('start')\n{call}\nprint('after')\n");
+            programs.push(named(&format!("{what} under {guard}"), text));
+        }
+    }
+    let batch = Batch::build("bombs_changed", &programs, &counting_fuel());
+    check_bombs_within(LITTLE, &programs, &batch);
+}
+
+#[test]
 fn whatever_loaded_code_makes_too_much_of_it_ends_before_it_has_it() {
     check_bombs(&bombs(), &Batch::launcher(true));
 }
@@ -760,6 +823,13 @@ fn check_wasters(programs: &[Program], batch: &Batch) {
 fn garbage_takes_no_memory_wherever_it_is_made() {
     let programs = wasters();
     let batch = Batch::build("wasters", &programs, &Options::default());
+    check_wasters(&programs, &batch);
+}
+
+#[test]
+fn garbage_of_functions_that_were_left_takes_no_memory_wherever_it_is_made() {
+    let programs = wasters();
+    let batch = Batch::build_left("wasters_left", &programs, &Options::default());
     check_wasters(&programs, &batch);
 }
 
