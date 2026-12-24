@@ -322,6 +322,22 @@ fn searchers_for_modules_are_refused() {
         "main.lua:1: a searcher added to package.loaders, though modules are found when the program is compiled: \
          `table.insert(package.loaders, function)`",
     );
+    let what = "main.lua:1: package.loaders replaced, though modules are found when the program is compiled";
+    refuses("package.loaders = {}", &format!("{what}: `{{}}`"));
+    refuses(
+        "for _, k in ipairs({ ... }) do package[k] = 1 end",
+        &format!("{what}: `1`"),
+    );
+}
+
+/// What else is in `package` changes nothing about where modules come from.
+#[test]
+fn a_path_for_modules_is_no_searcher() {
+    let told = refusals(
+        "package.path = './?.lua' package.cpath = '' print(package.path)",
+        &[],
+    );
+    assert_eq!(told, Vec::<String>::new());
 }
 
 /// A refused call seems never to return, so the code after it seems not to run: what only that code makes must not turn

@@ -1172,6 +1172,16 @@ impl<'a> Flow<'a> {
             // Nobody would ask it.
             self.doubt(site, "a searcher added to package.loaders, though modules are found when the program is compiled");
         }
+        let may_be_loaders = |names: &[Name]| names.iter().any(|name| **name == *b"loaders");
+        if lib::library("package").is_some_and(|package| c == package.at())
+            && key.has(STR)
+            && key.strings().is_none_or(may_be_loaders)
+        {
+            self.doubt(
+                site,
+                "package.loaders replaced, though modules are found when the program is compiled",
+            );
+        }
         if key.has(NUM) {
             self.write(self.classes[c].elem, value, site);
             if !key.num.is_exact() {
