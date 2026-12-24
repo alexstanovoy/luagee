@@ -730,7 +730,8 @@ fn quote(vm: &mut Vm, out: &mut Text, s: Value) -> R<()> {
     let escaped = |text: &[u8], i: usize| quoted_byte(text[i], text.get(i + 1));
     let mut scratch = [0; 8];
     let text = vm.bytes(s, &mut scratch);
-    let length: usize = (0..text.len()).map(|i| escaped(text, i).1).sum();
+    let lengths = (0..text.len()).map(|i| escaped(text, i).1);
+    let length = lengths.fold(0, usize::saturating_add);
     vm.make_room(out, length.saturating_add(2))?;
     let text = vm.bytes(s, &mut scratch);
     out.push(b'"');

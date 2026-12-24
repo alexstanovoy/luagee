@@ -1168,12 +1168,12 @@ impl<'a> Flow<'a> {
 
     /// Stores into a class without metamethods.
     pub fn set_own(&mut self, c: ClassId, key: &Ty, value: &Ty, site: usize) {
-        if c == lib::LOADERS.at() {
+        if c == self.class(lib::LOADERS.at()) {
             // Nobody would ask it.
             self.doubt(site, "a searcher added to package.loaders, though modules are found when the program is compiled");
         }
         let may_be_loaders = |names: &[Name]| names.iter().any(|name| **name == *b"loaders");
-        if lib::library("package").is_some_and(|package| c == package.at())
+        if lib::library("package").is_some_and(|package| c == self.class(package.at()))
             && key.has(STR)
             && key.strings().is_none_or(may_be_loaders)
         {

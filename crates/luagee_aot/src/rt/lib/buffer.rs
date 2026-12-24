@@ -68,7 +68,8 @@ impl Buffer {
     /// Whether some bytes fit in without anybody being asked. Then they are in.
     #[inline(always)]
     fn takes(&mut self, text: &[u8], small: usize) -> bool {
-        let fits = self.bytes.len() + text.len() <= self.bytes.capacity().min(small);
+        let most = self.bytes.capacity().min(small);
+        let fits = text.len() <= most.saturating_sub(self.bytes.len());
         if fits {
             self.bytes.extend_from_slice(text);
         }
