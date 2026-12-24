@@ -1288,6 +1288,32 @@ mod loading {
         });
     }
 
+    #[cfg(not(feature = "interpreter"))]
+    #[test]
+    fn the_host_is_told_what_was_changed_that_the_program_relied_on() {
+        let told = |change: fn(&mut World)| {
+            let mut told = Vec::new();
+            with(|world| {
+                world.lua.explain(true);
+                world.exec(("same", "ticks = 3 Shown = 1"), &[]).expect("the source runs");
+                assert_eq!(world.lua.explained(), [""; 0], "nothing relies on more than that");
+                change(world);
+                told = world.lua.explained();
+                change(world);
+                assert_eq!(world.lua.explained(), [""; 0], "each place is told of once");
+            });
+            told
+        };
+        let by_the_host = told(|world| {
+            let text = world.lua.string(b"text").expect("a string");
+            world.lua.set_global("ticks", text).expect("a global");
+        });
+        let by_a_source = told(|world| _ = world.exec(("new", "local none\nticks = {}"), &[]).expect("it runs"));
+        let line = |change: &str| [format!("global `ticks` was nil or a whole number, set to {change}; 3 functions now run in the evaluator")];
+        assert_eq!(by_the_host, line("\"text\" by the host"));
+        assert_eq!(by_a_source, line("a table at new:2"));
+    }
+
     #[test]
     fn what_the_host_loads_counts_against_the_limits_on_sources() {
         on_its_stack(limits(), || {

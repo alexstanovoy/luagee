@@ -145,3 +145,88 @@ print(before)
     );
     assert!(ended("native").printed.starts_with(b"true\tstring\n"));
 }
+
+/// Whoever wonders why a program became slower is told which places changed.
+#[test]
+fn what_changed_is_told_to_those_who_ask() {
+    let text = "\
+speed = 5
+names = { first = 'one', 1, 2, 3 }
+function update(n) return n * speed end
+local function step() return update(2) + #names, names.first, math.floor(2.5) end
+print(step())
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+run('speed = 5 names[1] = 7')
+run('speed = 7')
+run('\\n\\nfunction update(n) return n end')
+run('names.first = nil rawset(math, \"floor\", print)')
+run('setmetatable(names, {})')
+print(step())
+";
+    let program = Program {
+        name: "told".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let programs = [program];
+    let batch = Batch::build("changed_told", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(ended.printed, programs[0].interpret().printed);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: global `speed` was 5, set to 7 at mod.lua:1; 3 functions now run in the evaluator",
+            "luagee: global `update` was a function of main.lua:3, set to a function at mod.lua:3; 3 functions now run in the evaluator",
+            "luagee: field `first` was \"one\", set to nil at mod.lua:1; 3 functions now run in the evaluator",
+            "luagee: field `floor` was the library's `math.floor`, set to a function at mod.lua:1; 3 functions now run in the evaluator",
+            "luagee: the metatable of a table was nil, set to a table at mod.lua:1; 3 functions now run in the evaluator",
+        ]
+    );
+    let (_, told) = batch.run_saying(&programs[0], PLAIN);
+    assert_eq!(told, "", "nobody asked");
+}
+
+/// What the program's author says varies is a change nobody needs to be told of.
+#[test]
+fn a_change_of_what_varies_breaks_nothing() {
+    let text = "\
+speed, Config = 5, { debug = false, level = 1 }
+function update(n) return n * speed end
+local function step() if Config.debug then return 'debug' end return update(2) end
+print(step(), Config.level)
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+run('speed = 7.5')
+print(step())
+run('function update(n) return -n end')
+print(step())
+run('Config.debug = 1')
+print(step())
+run('update = nil Config.debug = nil')
+print(pcall(step))
+run('Config.level = \"high\"')
+print(Config.level)
+";
+    let program = Program {
+        name: "varies".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let programs = [program];
+    let options = Options {
+        varies: ["speed", "update", "Config.debug"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Options::default()
+    };
+    let batch = Batch::build("changed_varies", &programs, &options);
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(ended.printed, programs[0].interpret().printed);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: field `level` was 1, set to \"high\" at mod.lua:1; 1 function now runs in the evaluator"
+        ]
+    );
+}

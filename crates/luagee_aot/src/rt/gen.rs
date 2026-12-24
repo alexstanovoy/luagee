@@ -2,6 +2,7 @@
 
 use super::call::Args;
 use super::error::{R, Site, Thrown};
+use super::explain::Explaining;
 use super::memory::bytes_of;
 use super::value::{NIL, Value};
 use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
@@ -293,6 +294,8 @@ struct Settings {
     stress: bool,
     /// Compiled code that can be left is at every so many places; 0: only where it must be.
     leaves: u32,
+    /// To tell why compiled code goes on in the evaluator.
+    explains: bool,
     /// How much fuel there is, for a program that counts it, and whether to tell what it spent.
     fuel: i64,
     tells: bool,
@@ -317,6 +320,7 @@ impl Settings {
             leaves: number("LUAGEE_AOT_LEAVE")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
+            explains: number("LUAGEE_AOT_EXPLAIN").is_some_and(|value| value == "1"),
             fuel: number("LUAGEE_AOT_FUEL")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(fuel::ENDLESS),
@@ -357,6 +361,9 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     vm.set_limits(&settings.limits);
     vm.set_stress(settings.stress);
     vm.leave_every(settings.leaves);
+    if settings.explains {
+        vm.x.explaining = Explaining::Printing;
+    }
     vm.fuel.fill(settings.fuel);
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
     let main = Value::func(program.main_index);

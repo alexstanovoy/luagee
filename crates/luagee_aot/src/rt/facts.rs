@@ -398,7 +398,119 @@ impl Watch {
     }
 }
 
+/// A place that holds what the compiler did not reckon with.
+pub(super) struct Broken {
+    pub place: &'static str,
+    pub name: Option<Value>,
+    /// What it held until now.
+    pub was: Vec<Known>,
+    pub value: Value,
+}
+
+/// What a place may hold, for whoever reads of it.
+pub(super) enum Known {
+    Kind(&'static str),
+    Exactly(Value),
+    /// The program's function with this number.
+    Function(u32),
+    Library(&'static str, &'static str),
+}
+
+impl Watch {
+    /// How many functions run in the evaluator.
+    fn unsound(&self) -> usize {
+        let functions = self.functions.iter();
+        functions
+            .filter(|facts| facts.unsound && facts.flags & REACHED != 0)
+            .count()
+    }
+
+    fn describe(&self, place: u32, value: Value, globals: u32) -> Broken {
+        let (what, name) = self.name(place, globals);
+        Broken {
+            place: what,
+            name,
+            was: self.kinds[self.places[place as usize].kind as usize].describe(),
+            value,
+        }
+    }
+
+    fn name(&self, place: u32, globals: u32) -> (&'static str, Option<Value>) {
+        for (class, facts) in self.classes.iter().enumerate() {
+            let is_global = class as u32 == globals;
+            if let Some(field) = facts.fields.iter().find(|field| field.place == place) {
+                return (if is_global { "global" } else { "field" }, Some(field.name));
+            }
+            if let Some(own) = facts.own.iter().position(|own| *own == place) {
+                let what = match (own, is_global) {
+                    (ITEMS, _) => "an item of a table",
+                    (META, true) => "the metatable of the globals",
+                    (META, false) => "the metatable of a table",
+                    (KEYS, _) => "a key of a table",
+                    (ANY_NAME, true) => "a global with a computed name",
+                    _ => "a field with a computed name",
+                };
+                return (what, None);
+            }
+        }
+        let special = self.specials.iter().position(|own| *own == place);
+        let what = match special {
+            Some(RAISED) => "an error",
+            Some(PASSED_IN) => "a value given to a coroutine",
+            Some(PASSED_OUT) => "a value a coroutine gave",
+            Some(ENVIRONMENT) => "the globals of loaded code",
+            Some(USER_METAS) => "the metatable of a userdata",
+            Some(_) => "the metatable of a decoded table",
+            None => "a variable that functions share",
+        };
+        (what, None)
+    }
+}
+
 impl Kind {
+    fn describe(&self) -> Vec<Known> {
+        let has = |tag: usize| self.allows & tag != 0;
+        let mut known = Vec::new();
+        if has(HAS_NIL) {
+            known.push(Known::Kind("nil"));
+        }
+        if has(HAS_FALSE | HAS_TRUE) {
+            known.push(Known::Kind("boolean"));
+        }
+        if has(HAS_NUMBER) {
+            known.push(match self.low == self.high {
+                true => Known::Exactly(Value::num(self.low)),
+                false if has(FRACTIONS) => Known::Kind("number"),
+                false => Known::Kind("whole number"),
+            });
+        }
+        if has(HAS_STRING) {
+            match (&self.texts[..], has(LISTED)) {
+                ([text], true) => known.push(Known::Exactly(*text)),
+                _ => known.push(Known::Kind("string")),
+            }
+        }
+        if has(HAS_TABLE) {
+            known.push(Known::Kind("table"));
+        }
+        if has(HAS_FUNCTION) {
+            let library = |index: u32| super::lib::describe(Value::func(index));
+            known.push(match self.functions[..] {
+                [one] if one % 2 == 0 => Known::Function(one / 2),
+                [one] => library(one / 2).map_or(Known::Kind("function"), |(library, name)| {
+                    Known::Library(library, name)
+                }),
+                _ => Known::Kind("function"),
+            });
+        }
+        for (tag, name) in [(HAS_USER, "userdata"), (HAS_THREAD, "thread")] {
+            if has(tag) {
+                known.push(Known::Kind(name));
+            }
+        }
+        known
+    }
+
     fn read(from: &mut Reader) -> Kind {
         let allows = from.number();
         let mut kind = Kind {
@@ -636,14 +748,19 @@ impl Vm {
     fn hold_against(&mut self, watch: &mut Watch, place: u32, value: Value) {
         let own = &watch.places[place as usize];
         if place != 0 && !own.broken && !self.fits(watch, own.kind, value) {
-            self.give_up(watch, place);
+            self.give_up(watch, place, value);
         }
     }
 
-    /// From here on a place may hold anything.
-    fn give_up(&mut self, watch: &mut Watch, place: u32) {
-        if place != 0 && watch.break_place(place) {
+    /// From here on a place may hold anything: first of all this.
+    fn give_up(&mut self, watch: &mut Watch, place: u32, value: Value) {
+        let relied_on = !watch.places[place as usize].needed.is_empty();
+        if watch.break_place(place) {
             self.note_break(watch);
+        }
+        if relied_on && self.x.explaining.is_on() {
+            let globals = class_of(self.tables[GLOBALS.at()].layout);
+            self.explain(&watch.describe(place, value, globals), watch.unsound());
         }
     }
 
@@ -751,6 +868,15 @@ impl Vm {
             let reached = facts.flags & REACHED != 0;
             if reached && !vm.fits(watch, facts.globals, env) && watch.mark(vec![proto]) {
                 vm.note_break(watch);
+                if vm.x.explaining.is_on() {
+                    let what = Broken {
+                        place: "the globals of a function",
+                        name: None,
+                        was: vec![Known::Kind("table the program knows")],
+                        value: env,
+                    };
+                    vm.explain(&what, watch.unsound());
+                }
             }
         })
     }

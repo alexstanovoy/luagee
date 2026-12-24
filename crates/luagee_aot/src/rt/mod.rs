@@ -8,6 +8,7 @@ pub mod build;
 mod call;
 pub mod dynamic;
 mod error;
+mod explain;
 pub mod facts;
 mod fuel;
 mod gc;
@@ -30,6 +31,7 @@ mod value;
 
 pub use call::{Args, Entry, Quick, spill};
 pub use error::{R, Site, Texts, Thrown};
+pub(crate) use explain::Explaining;
 pub(crate) use fuel::ENDLESS;
 pub use fuel::FUEL;
 pub use r#gen::{Cursor, UNSET, math_mode, run, uncalled};
@@ -429,6 +431,7 @@ pub struct Cold {
     wary: bool,
     leave_every: u32,
     until_left: u32,
+    pub(crate) explaining: explain::Explaining,
     /// The class of the tables that the library makes in the call under way, when its caller knows one; or that the
     /// function it makes is the program's own.
     pub maker: u32,
@@ -592,6 +595,7 @@ impl Vm {
             wary: false,
             leave_every: 0,
             until_left: 0,
+            explaining: explain::Explaining::Off,
             maker: 0,
             trust: call::Trust::None,
             told: 0,

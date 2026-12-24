@@ -117,6 +117,15 @@ impl Vm {
         self.x.trace.here = site.unnamed();
     }
 
+    /// Where the code under way is, as far as that was noted. What a library function does is done where it was called.
+    pub(super) fn traced_at(&self) -> Site {
+        let is_library = |f: Value| f.is_func() && self.funcs[f.at()].proto >= NATIVE;
+        match self.x.trace.calls.last() {
+            Some(call) if is_library(call.function) => call.site,
+            _ => self.x.trace.here,
+        }
+    }
+
     /// How many calls are under way.
     pub fn trace_depth(&self) -> usize {
         self.x.trace.calls.len()

@@ -858,6 +858,27 @@ impl Lua {
         )))
     }
 
+    /// From now on notes what loaded code or this host changes that the program was compiled to rely on, for
+    /// [`explained`](Lua::explained); or no longer.
+    ///
+    /// The functions that rely on it do the same from then on, but not as compiled, which takes longer. A place that is
+    /// meant to change belongs in `Options::varies`: the compiler then takes nothing about it for granted.
+    pub fn explain(&mut self, notes: bool) {
+        self.vm.x.explaining = match notes {
+            true => rt::Explaining::Noting(Vec::new()),
+            false => rt::Explaining::Off,
+        };
+    }
+
+    /// What was noted since this was last asked, in the order it happened: each a line like ``global `update` was a
+    /// function of main.lua:12, set to a function at mod.lua:3; 14 functions now run in the evaluator``.
+    pub fn explained(&mut self) -> Vec<String> {
+        match &mut self.vm.x.explaining {
+            rt::Explaining::Noting(texts) => std::mem::take(texts),
+            _ => Vec::new(),
+        }
+    }
+
     /// Runs the program's main chunk.
     ///
     /// # Errors

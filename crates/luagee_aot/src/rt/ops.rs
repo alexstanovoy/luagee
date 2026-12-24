@@ -297,6 +297,7 @@ impl Vm {
             }
             if handler == NIL {
                 if o.is_table() {
+                    self.storing_at(site);
                     self.set_any(o, key, value).map_err(|e| self.at(e, site))?;
                     return Ok(Step::Value(NIL));
                 }
