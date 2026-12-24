@@ -392,3 +392,24 @@ end
 local function none() return {} end
 print(put(none, {}))
 print(put(run("return function() return Config end"), { __index = { color = "red" } }))
+
+--- nothing in a known table that compiled code got back and clears itself
+local clear = require("table.clear")
+Config = { size = 1 }
+Config.size = 2
+local function wipe(get) clear(get()) return type(Config.size), Config.size end
+local function none() return {} end
+print(wipe(none))
+print(pcall(wipe, run("return function() return Config end")))
+
+--- items moved into a known list that compiled code got back
+List = { 1, 2 }
+local function fill(get, from)
+  table.move(from, 1, #from, 1, get())
+  local s = 0
+  for i = 1, #List do s = s + List[i] end
+  return s
+end
+local function none() return {} end
+print(fill(none, { 3 }))
+print(fill(run("return function() return List end"), { "5", "6", "7" }))

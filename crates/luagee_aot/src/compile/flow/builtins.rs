@@ -668,6 +668,11 @@ impl Flow<'_> {
                 self.collects.insert(site);
                 self.disturb(site);
             }
+            ("table", "move") | ("table.*", "clear") => {
+                if let Some(strangers) = &mut self.strangers {
+                    strangers.stores.insert(site);
+                }
+            }
             _ => {}
         }
         if self.may_be_strange(&args.get(0)) && writes_unseen(library, name) {

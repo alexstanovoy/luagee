@@ -33,6 +33,8 @@ pub struct Strangers {
     pub pauses: HashSet<usize>,
     /// The expressions that make a coroutine of a function, which are among its calls.
     pub creations: HashSet<usize>,
+    /// Where the library stores something in a table it is given, which nobody need look at if the program made that.
+    pub stores: HashSet<usize>,
     /// They may hold a coroutine of the program, or one may begin with their code.
     pub in_coroutines: bool,
     /// The calls of library functions that ask for something only a run can tell.
@@ -87,6 +89,7 @@ impl Flow<'_> {
             meetings: HashSet::default(),
             pauses: HashSet::default(),
             creations: HashSet::default(),
+            stores: HashSet::default(),
             in_coroutines: false,
             untold: HashSet::default(),
             loaded: BTreeMap::new(),
@@ -122,6 +125,7 @@ impl Flow<'_> {
             strangers.meetings.clear();
             strangers.pauses.clear();
             strangers.creations.clear();
+            strangers.stores.clear();
             strangers.untold.clear();
             strangers.handed.clear();
         }

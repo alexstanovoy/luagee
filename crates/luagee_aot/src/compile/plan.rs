@@ -588,12 +588,13 @@ impl Plan {
     /// Whether compiled code knows all that an operation may call, and says so to the runtime, which would look at
     /// everything itself.
     pub fn vouches(&self, flow: &Flow<'_>, site: usize) -> bool {
+        let Some(strangers) = &flow.strangers else {
+            return false;
+        };
         let known = self.calls.contains_key(&site)
-            || flow
-                .strangers
-                .as_ref()
-                .is_some_and(|s| s.sites.contains(&site));
-        flow.strangers.is_some() && known && !self.unsure.contains(&site)
+            || strangers.sites.contains(&site)
+            || strangers.stores.contains(&site);
+        known && !self.unsure.contains(&site)
     }
 
     /// Whether a function reaches its own object through its name.
