@@ -7,11 +7,30 @@ use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, Num, STR, TABLE,
 use super::Emit;
 use crate::rt::{Value, lib};
 
+/// Which texts an expression may make that is to do nothing else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Texts {
+    /// Those the compiler has made itself: they are as long as they are.
+    Known,
+    Any,
+}
+
 impl Emit<'_, '_> {
     /// Whether evaluating an expression only makes its value: it changes nothing, cannot fail, and ends.
     pub(super) fn is_pure(&self, e: &Expr) -> bool {
+        self.only_makes(e, Texts::Known)
+    }
+
+    /// The same but for texts that may get too long, or longer than there is memory for: that is an error, but changes
+    /// nothing either.
+    pub(super) fn is_quiet(&self, e: &Expr) -> bool {
+        self.only_makes(e, Texts::Any)
+    }
+
+    fn only_makes(&self, e: &Expr, texts: Texts) -> bool {
         let ty = |e: &Expr| &self.flow.types[e.id];
         let calls = self.plan.calls.contains_key(&e.id);
+        let fits = texts == Texts::Any || ty(e).one_string().is_some();
         match &e.kind {
             Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) | Kind::Var(_) | Kind::Dots => {
                 true
@@ -24,33 +43,36 @@ impl Emit<'_, '_> {
                 !calls
                     && is_only(ty(o), TABLE | STR)
                     && !self.index_calls(ty(o))
-                    && self.is_pure(o)
-                    && self.is_pure(k)
+                    && self.only_makes(o, texts)
+                    && self.only_makes(k, texts)
             }
             Kind::Binary(op, a, b) => {
                 let equality = matches!(op, BinOp::Eq | BinOp::Ne)
                     && !calls
                     && !(self.has_metas(ty(a)) && self.has_metas(ty(b)));
                 let plain = |e| ty(e).only(NUM) || equality;
-                plain(a) && plain(b) && self.is_pure(a) && self.is_pure(b)
+                plain(a) && plain(b) && self.only_makes(a, texts) && self.only_makes(b, texts)
             }
-            Kind::Not(a) => self.is_pure(a),
-            Kind::Neg(a) => ty(a).only(NUM) && self.is_pure(a),
-            Kind::Len(a) => is_only(ty(a), TABLE | STR) && self.is_pure(a),
-            Kind::And(a, b) | Kind::Or(a, b) => self.is_pure(a) && self.is_pure(b),
-            Kind::Concat(parts) => parts
-                .iter()
-                .all(|p| self.is_pure(p) && ty(p).only(STR | NUM)),
-            Kind::One(inner) => self.is_pure(inner),
-            Kind::Table(fields) => self.are_pure(fields),
+            Kind::Not(a) => self.only_makes(a, texts),
+            Kind::Neg(a) => ty(a).only(NUM) && self.only_makes(a, texts),
+            Kind::Len(a) => is_only(ty(a), TABLE | STR) && self.only_makes(a, texts),
+            Kind::And(a, b) | Kind::Or(a, b) => {
+                self.only_makes(a, texts) && self.only_makes(b, texts)
+            }
+            Kind::Concat(parts) => {
+                let mut parts = parts.iter();
+                fits && parts.all(|p| self.only_makes(p, texts) && ty(p).only(STR | NUM))
+            }
+            Kind::One(inner) => self.only_makes(inner, texts),
+            Kind::Table(fields) => self.only_make(fields, texts),
             Kind::Call(callee, args) => {
                 let types: Vec<&Ty> = args.iter().map(ty).collect();
                 // A list may be empty, an error to functions that take nil.
                 let given = args.last().is_none_or(|e| !e.is_multi() || !ty(e).has(NIL));
                 given
-                    && self.is_pure(callee)
-                    && args.iter().all(|a| self.is_pure(a))
-                    && self.is_pure_call(ty(callee), &types)
+                    && self.only_makes(callee, texts)
+                    && args.iter().all(|a| self.only_makes(a, texts))
+                    && self.is_pure_call(ty(callee), &types, texts, fits)
             }
             Kind::Method(o, _, args) => {
                 let callee = self.flow.callees.get(&e.id);
@@ -58,12 +80,12 @@ impl Emit<'_, '_> {
                 // A lookup through `__index` functions would be another call.
                 let direct = !self.index_calls(ty(o))
                     && callee.is_some_and(|f| {
-                        self.plan.constant(f).is_some() && self.is_pure_call(f, &types)
+                        self.plan.constant(f).is_some() && self.is_pure_call(f, &types, texts, fits)
                     });
                 direct
                     && is_only(ty(o), TABLE | STR)
-                    && self.is_pure(o)
-                    && args.iter().all(|a| self.is_pure(a))
+                    && self.only_makes(o, texts)
+                    && args.iter().all(|a| self.only_makes(a, texts))
             }
         }
     }
@@ -88,20 +110,27 @@ impl Emit<'_, '_> {
 
     /// Whether fields of a constructor only make their values, too.
     pub(super) fn are_pure(&self, fields: &[Field]) -> bool {
+        self.only_make(fields, Texts::Known)
+    }
+
+    fn only_make(&self, fields: &[Field], texts: Texts) -> bool {
         fields.iter().all(|field| match field {
-            Field::Item(value) => self.is_pure(value),
+            Field::Item(value) => self.only_makes(value, texts),
             Field::Keyed(key, value) => {
-                is_key(&self.flow.types[key.id]) && self.is_pure(key) && self.is_pure(value)
+                is_key(&self.flow.types[key.id])
+                    && self.only_makes(key, texts)
+                    && self.only_makes(value, texts)
             }
         })
     }
 
-    fn is_pure_call(&self, callee: &Ty, args: &[&Ty]) -> bool {
+    /// `fits` says that a text it gives has a length nobody has to ask for.
+    fn is_pure_call(&self, callee: &Ty, args: &[&Ty], texts: Texts, fits: bool) -> bool {
         let Some(function) = callee.single().filter(|_| callee.only(FUNC)) else {
             return false;
         };
         if function < BUILTIN {
-            return self.pure.contains(&((function - FUNCTION) as FuncId));
+            return self.pure[texts as usize].contains(&((function - FUNCTION) as FuncId));
         }
         let all = |tags| args.iter().all(|a| is_only(a, tags));
         let first = |tags| args.first().is_some_and(|a| is_only(a, tags));
@@ -114,9 +143,13 @@ impl Emit<'_, '_> {
                 let two = matches!(name, "arshift" | "lshift" | "rol" | "ror" | "rshift");
                 args.len() > usize::from(two) && all(NUM)
             }
-            Some(("string", "len" | "lower" | "upper" | "reverse")) => first(STR | NUM),
+            Some(("string", "len")) => first(STR | NUM),
+            Some(("string", "lower" | "upper" | "reverse")) => fits && first(STR | NUM),
             Some(("string", name @ ("sub" | "byte"))) => {
-                let few = name == "sub" || args.get(1..).is_some_and(is_short_slice);
+                let few = match name {
+                    "sub" => fits,
+                    _ => args.get(1..).is_some_and(is_short_slice),
+                };
                 first(STR | NUM)
                     && args.len() > 1
                     && args[1..].iter().all(|a| is_only(a, NUM))
@@ -133,15 +166,20 @@ impl Emit<'_, '_> {
 
     /// Finds the functions whose calls only make a value.
     pub(super) fn find_pure(&mut self) {
+        self.find_pure_with(Texts::Known);
+        self.find_pure_with(Texts::Any);
+    }
+
+    fn find_pure_with(&mut self, texts: Texts) {
         let mut changed = true;
         while changed {
             changed = false;
             for (f, func) in self.flow.hir.funcs.iter().enumerate() {
-                let known = self.pure.contains(&f)
+                let known = self.pure[texts as usize].contains(&f)
                     || self.plan.funcs[f].recursive
                     || !self.flow.infos[f].reached;
-                if !known && self.is_pure_block(&func.body, &mut Vec::new()) {
-                    self.pure.insert(f);
+                if !known && self.is_pure_block(&func.body, &mut Vec::new(), texts) {
+                    self.pure[texts as usize].insert(f);
                     changed = true;
                 }
             }
@@ -149,44 +187,48 @@ impl Emit<'_, '_> {
     }
 
     /// `fresh` are the variables that hold a table made in the function itself: nobody else sees it change.
-    fn is_pure_block(&self, block: &Block, fresh: &mut Vec<VarId>) -> bool {
+    fn is_pure_block(&self, block: &Block, fresh: &mut Vec<VarId>, texts: Texts) -> bool {
         block.statements.iter().all(|statement| match statement {
             Stat::Local { vars, values } => {
                 if let ([var], [value]) = (&vars[..], &values[..])
-                    && self.is_fresh(value, fresh)
+                    && self.is_fresh(value, fresh, texts)
                     && self.flow.hir.vars[*var].writes == 0
                 {
                     fresh.push(*var);
-                    return self.is_pure(value) || matches!(value.kind, Kind::Call(..));
+                    return self.only_makes(value, texts) || matches!(value.kind, Kind::Call(..));
                 }
-                values.iter().all(|value| self.is_pure(value))
+                values.iter().all(|value| self.only_makes(value, texts))
             }
             Stat::Assign {
                 targets, values, ..
             } => {
-                values.iter().all(|value| self.is_pure(value))
-                    && targets.iter().all(|target| self.is_own(target, fresh))
+                values.iter().all(|value| self.only_makes(value, texts))
+                    && targets
+                        .iter()
+                        .all(|target| self.is_own(target, fresh, texts))
             }
-            Stat::Call(e) => self.is_pure(e) || self.is_fresh(e, fresh),
+            Stat::Call(e) => self.only_makes(e, texts) || self.is_fresh(e, fresh, texts),
             Stat::Return(values, _) => values
                 .iter()
-                .all(|value| self.is_pure(value) || self.is_fresh(value, fresh)),
-            Stat::Do(body) => self.is_pure_block(body, fresh),
+                .all(|value| self.only_makes(value, texts) || self.is_fresh(value, fresh, texts)),
+            Stat::Do(body) => self.is_pure_block(body, fresh, texts),
             Stat::If { arms, otherwise } => {
                 let mut all = arms.iter().map(|(condition, body)| {
-                    self.is_pure(condition) && self.is_pure_block(body, fresh)
+                    self.only_makes(condition, texts) && self.is_pure_block(body, fresh, texts)
                 });
                 all.all(|pure| pure)
                     && otherwise
                         .as_ref()
-                        .is_none_or(|body| self.is_pure_block(body, fresh))
+                        .is_none_or(|body| self.is_pure_block(body, fresh, texts))
             }
             Stat::NumericFor { range, body, .. } => {
                 let pure = range
                     .iter()
-                    .all(|e| self.flow.types[e.id].only(NUM) && self.is_pure(e));
+                    .all(|e| self.flow.types[e.id].only(NUM) && self.only_makes(e, texts));
                 // Its rounds cost fuel, if that is counted, whoever needs them.
-                pure && !self.options.fuel && self.ends(range) && self.is_pure_block(body, fresh)
+                pure && !self.options.fuel
+                    && self.ends(range)
+                    && self.is_pure_block(body, fresh, texts)
             }
             _ => false,
         })
@@ -204,9 +246,9 @@ impl Emit<'_, '_> {
     }
 
     /// Whether an expression makes a table, or sets the metatable of one just made.
-    fn is_fresh(&self, e: &Expr, fresh: &[VarId]) -> bool {
+    fn is_fresh(&self, e: &Expr, fresh: &[VarId], texts: Texts) -> bool {
         match &e.kind {
-            Kind::Table(_) => self.is_pure(e),
+            Kind::Table(_) => self.only_makes(e, texts),
             Kind::Var(var) => fresh.contains(var),
             Kind::Call(callee, args) => {
                 let function = self.flow.types[callee.id]
@@ -214,7 +256,7 @@ impl Emit<'_, '_> {
                     .filter(|f| *f >= BUILTIN);
                 let named = function.and_then(|f| lib::describe(Value::func(f - BUILTIN)));
                 named == Some(("_G", "setmetatable"))
-                    && matches!(&args[..], [t, meta] if self.is_fresh(t, fresh) && self.is_pure(meta)
+                    && matches!(&args[..], [t, meta] if self.is_fresh(t, fresh, texts) && self.only_makes(meta, texts)
                         && is_only(&self.flow.types[meta.id], TABLE) && !self.is_protected(&self.flow.types[t.id]))
             }
             _ => false,
@@ -222,7 +264,7 @@ impl Emit<'_, '_> {
     }
 
     /// Whether an assignment stays inside the function.
-    fn is_own(&self, target: &Expr, fresh: &[VarId]) -> bool {
+    fn is_own(&self, target: &Expr, fresh: &[VarId], texts: Texts) -> bool {
         match &target.kind {
             Kind::Var(var) => self.plan.vars[*var].store == Store::Local,
             Kind::Index(o, k) => {
@@ -230,7 +272,7 @@ impl Emit<'_, '_> {
                 let named = is_only(key, !(NIL | NUM)) || (key.only(NUM) && key.num.is_int());
                 matches!(o.kind, Kind::Var(var) if fresh.contains(&var))
                     && named
-                    && self.is_pure(k)
+                    && self.only_makes(k, texts)
                     && !self.may_handle(&self.flow.types[o.id], b"__newindex")
             }
             _ => false,

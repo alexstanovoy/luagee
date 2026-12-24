@@ -168,8 +168,8 @@ pub struct Emit<'a, 'f> {
     protecting: Option<String>,
     /// Functions called through their value: they need entries that take any arguments.
     by_value: HashSet<FuncId>,
-    /// Functions whose calls can be left out when nobody uses their results.
-    pure: HashSet<FuncId>,
+    /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
+    pure: [HashSet<FuncId>; 2],
 }
 
 /// A read whose place among the hash entries of a table the same statement writes to.
@@ -237,7 +237,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         in_tail: false,
         protecting: None,
         by_value: std::iter::once(flow.main).collect(),
-        pure: HashSet::default(),
+        pure: Default::default(),
     };
     emit.find_pure();
     for (f, info) in flow.infos.iter().enumerate() {

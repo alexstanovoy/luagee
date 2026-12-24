@@ -147,7 +147,7 @@ impl Emit<'_, '_> {
     /// Whether evaluating an expression may run code that changes tables or variables.
     fn runs_code(&self, e: &Expr) -> bool {
         let calls = matches!(e.kind, Kind::Call(..) | Kind::Method(..));
-        let mut runs = (calls || self.plan.calls.contains_key(&e.id)) && !self.is_pure(e);
+        let mut runs = (calls || self.plan.calls.contains_key(&e.id)) && !self.is_quiet(e);
         e.children(&mut |child| runs |= self.runs_code(child));
         runs
     }

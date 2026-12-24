@@ -103,7 +103,7 @@ Making an object costs nothing more for all that: the collector counted bytes be
 
 ## Where it differs from the interpreter
 
-- **Work without an effect is left out**: a pure call whose result nobody uses is not made.
+- **Work without an effect is left out**: a pure call whose result nobody uses is not made. One that makes a text is, as the text may be too long.
 - **Calls in tail position take native stack.** A function that calls itself so is a loop, however often; others nest about 640,000 deep, or as deep as a host's `Limits` say, then raise `stack overflow`. A call that was compiled away takes no part in that.
 - **`tostring` of tables and functions, `%p` and `collectgarbage("count")`** give other (deterministic) values, and the collector runs at other moments. Weak tables and finalizers work, but a value that a chunk's variable always holds and functions use outlives the variable's block.
 - **The callbacks of `table.sort` and `string.gsub` cannot yield.**
