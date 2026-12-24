@@ -20,7 +20,10 @@ local function kind(x)
 end
 -- Compiled code says which method gave an operand that is none, and the interpreter does not.
 local gsub = string.gsub
+-- A change can have functions call each other for ever: how deep that goes is each side's own matter.
+local calls = 0
 local function show(name, f, ...)
+  calls = 0
   local results = { pcall(f, ...) }
   if type(results[2]) == 'string' then
     results[2] = gsub(results[2], \"(attempt to [%a ]+) method '%w+' %((a %a+ value)%)\", '%1 %2')
@@ -177,6 +180,7 @@ const CHANGES: &[&str] = &[
     "getmetatable('').__add = function(a, b) return V end",
     "unpack = V",
     "error(V)",
+    // In a callback of `table.sort` or `string.gsub`, which few seeds lead to, compiled code raises an error for this.
     "coroutine.yield(V)",
     "x = 1",
 ];
@@ -263,7 +267,7 @@ impl Writer {
             _ => body,
         };
         format!(
-            "function f{f}(i)\n  local seen, total = {{}}, 0\n{looped}  for k = 1, #seen do seen[k] = kind(seen[k]) end\n  return table.concat(seen, ' '), total\nend\n"
+            "function f{f}(i)\n  calls = calls + 1\n  if calls > 200 then error('too many calls') end\n  local seen, total = {{}}, 0\n{looped}  for k = 1, #seen do seen[k] = kind(seen[k]) end\n  return table.concat(seen, ' '), total\nend\n"
         )
     }
 

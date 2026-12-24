@@ -185,3 +185,11 @@ local f = setfenv(loadstring("limit = '5' extra = { print = 1 } print(next_limit
 print(env.next_limit(1))
 f()
 print(env.next_limit(1), names(), limit)
+
+--- a module the program set to false is asked for by loaded code
+local function is_false() return package.loaded.again == false end
+package.preload.again = function() return { while_it_runs = is_false() } end
+package.loaded.again = false
+print(is_false())
+run("made = require('again')")
+print(made.while_it_runs, is_false())
