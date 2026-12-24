@@ -54,6 +54,9 @@ struct Clock<'a, 'b> {
     calls: HashMap<usize, Vec<(FuncId, bool)>>,
     now: usize,
     order: Order,
+    /// When code that runs once makes each function, and when it lets strangers run.
+    made: Vec<usize>,
+    strange: Vec<usize>,
 }
 
 impl Order {
@@ -72,6 +75,8 @@ impl Order {
             flow,
             calls,
             now: 0,
+            made: vec![NEVER; count],
+            strange: Vec::new(),
             order: Order {
                 times: HashMap::default(),
                 first: vec![NEVER; count],
@@ -81,8 +86,9 @@ impl Order {
             },
         };
         clock.run(flow.main, Runs::Surely);
+        let strangers = Strangers::new(flow, clock.made, clock.strange, &clock.order);
         let mut order = clock.order;
-        order.spread(flow);
+        order.spread(flow, strangers);
         for (loc, place) in flow.locs.iter().enumerate() {
             if let (1, Some((time, runs))) = (place.writes, order.times.get(&place.write)) {
                 order.written[loc] = *time;
@@ -95,7 +101,7 @@ impl Order {
     }
 
     /// A function called from another can run as soon as that one does.
-    fn spread(&mut self, flow: &Flow<'_>) {
+    fn spread(&mut self, flow: &Flow<'_>, mut strangers: Strangers) {
         let mut callees: Vec<Vec<FuncId>> = vec![Vec::new(); self.first.len()];
         for (f, info) in flow.infos.iter().enumerate() {
             for caller in &info.callers {
@@ -113,6 +119,9 @@ impl Order {
             .enumerate()
             .filter(|(_, time)| **time != NEVER);
         let mut next: BinaryHeap<_> = known.map(|(f, time)| Reverse((*time, f))).collect();
+        for f in 0..self.first.len() {
+            strangers.make(f, strangers.made[f], &mut self.first, &mut next);
+        }
         while let Some(Reverse((time, f))) = next.pop() {
             for &callee in &callees[f] {
                 if time < self.first[callee] {
@@ -120,6 +129,7 @@ impl Order {
                     next.push(Reverse((time, callee)));
                 }
             }
+            strangers.run(f, time, &mut self.first, &mut next);
         }
     }
 
@@ -144,6 +154,86 @@ impl Order {
             .filter(|(_, runs)| self.in_order.get(f) == Some(&true) && *runs != Runs::AnyTimes);
         let written = self.written.get(loc).copied().unwrap_or(NEVER);
         written != NEVER && read.is_some_and(|(time, _)| *time < written)
+    }
+}
+
+/// What strangers may call, and from when on: a function they can get at, from the first time they run after it is made.
+struct Strangers {
+    /// When each such function is made; not known yet, or none of theirs, if never.
+    made: Vec<usize>,
+    /// When code that runs once lets them run, in order.
+    times: Vec<usize>,
+    /// The functions of theirs that each function makes, where that is not done once.
+    makes: Vec<Vec<FuncId>>,
+    /// The functions besides in which they may run, and when the first of those can be called.
+    hosts: Vec<bool>,
+    anywhere: usize,
+}
+
+type Next = BinaryHeap<Reverse<(usize, FuncId)>>;
+
+impl Strangers {
+    fn new(flow: &Flow<'_>, mut made: Vec<usize>, times: Vec<usize>, order: &Order) -> Strangers {
+        let count = flow.infos.len();
+        let mut strangers = Strangers {
+            made: Vec::new(),
+            times,
+            makes: vec![Vec::new(); count],
+            hosts: vec![false; count],
+            anywhere: NEVER,
+        };
+        let Some(known) = &flow.strangers else {
+            strangers.made = vec![NEVER; count];
+            return strangers;
+        };
+        if known.hosted {
+            // The program may end early, with an error, and its host goes on.
+            strangers.anywhere = 0;
+        }
+        for (f, func) in flow.hir.funcs.iter().enumerate() {
+            if !flow.is_function_known(f) {
+                made[f] = NEVER;
+            } else if made[f] == NEVER {
+                match func.parent {
+                    Some(parent) => strangers.makes[parent].push(f),
+                    // A chunk is there from the start.
+                    None => made[f] = 0,
+                }
+            }
+            if flow.infos[f].reached && !order.in_order[f] {
+                strangers.hosts[f] = func.body.has_any(&known.sites);
+            }
+        }
+        strangers.made = made;
+        strangers
+    }
+
+    /// A function of theirs is made.
+    fn make(&self, f: FuncId, at: usize, first: &mut [usize], next: &mut Next) {
+        if at == NEVER {
+            return;
+        }
+        let after = self.times.partition_point(|time| *time <= at);
+        let after = self.times.get(after).copied().unwrap_or(NEVER);
+        let time = after.min(self.anywhere.max(at));
+        if time < first[f] {
+            first[f] = time;
+            next.push(Reverse((time, f)));
+        }
+    }
+
+    /// A function can run from some time on, the earliest that is left.
+    fn run(&mut self, f: FuncId, time: usize, first: &mut [usize], next: &mut Next) {
+        for made in std::mem::take(&mut self.makes[f]) {
+            self.made[made] = time;
+            self.make(made, time, first, next);
+        }
+        if self.hosts[f] && time < self.anywhere {
+            self.anywhere = time;
+            for f in 0..self.made.len() {
+                self.make(f, self.made[f], first, next);
+            }
+        }
     }
 }
 
@@ -221,6 +311,13 @@ impl Clock<'_, '_> {
             e.children(&mut |child| self.expr(child, runs));
         }
         self.now += 1;
+        if let Kind::Func(f) = e.kind {
+            self.made[f] = self.made[f].min(self.now);
+        }
+        let strangers = self.flow.strangers.as_ref();
+        if strangers.is_some_and(|strangers| strangers.sites.contains(&e.id)) {
+            self.strange.push(self.now);
+        }
         for (f, direct) in self.calls.get(&e.id).cloned().unwrap_or_default() {
             if self.flow.infos[f].once && !self.order.in_order[f] {
                 self.run(f, runs.when(direct));

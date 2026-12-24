@@ -926,6 +926,10 @@ impl Emit<'_, '_> {
             ("_G", "getfenv"),
             ("debug", "getinfo"),
         ];
+        if self.flow.is_untold(e.id) {
+            // Only the run can tell what it asks for.
+            return None;
+        }
         let first = args.first().map(|a| self.ty(a).clone()).unwrap_or(Ty::NIL);
         let known = SPECIAL.contains(&(library, name))
             && match name {

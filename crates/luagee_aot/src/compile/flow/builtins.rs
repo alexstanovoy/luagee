@@ -122,6 +122,12 @@ impl Flow<'_> {
             self.find_known_file(e, &given);
             return self.call(f, &given, e.id, false);
         }
+        let told = given.clone();
+        let result = self.telling(&told, e.id, |flow| Some(flow.known_call(e, f, args, given)));
+        result.unwrap_or_default()
+    }
+
+    fn known_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
         if f.functions().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
             self.unreached.insert(e.id);
             return Many::one(Ty::BOTTOM);
@@ -163,9 +169,19 @@ impl Flow<'_> {
             return Many::none();
         };
         match (library, name) {
+            ("_G", "require") if self.may_find_otherwise() => {
+                self.fail(e.id, "require with searchers of the program's own");
+                Many::none()
+            }
             ("_G", "require") => self.require(e, args, &given),
             ("_G", "load" | "loadstring") => self.load(e, args, &given),
             ("_G", "dofile" | "loadfile") => self.load_file(e, name, args, &given),
+            ("_G", "module") if self.leave_to_the_run() => {
+                // From here on the function's globals are in a table the run finds.
+                let any = self.anything().unwrap_or_default().keep(TABLE);
+                self.join(self.infos[self.cur].env, &any);
+                Many::none()
+            }
             ("_G", "module") => self.module(e, &given),
             ("_G", "setfenv") if !given.get(0).has(FUNC) => {
                 let env = given.get(1).keep(TABLE);
@@ -253,6 +269,9 @@ impl Flow<'_> {
             what: what.to_owned(),
             certain,
         };
+        if self.leave_to_the_run() {
+            return;
+        }
         // What reaches `anyone` is reported where it comes from. In an open world there is an answer to everything.
         if !self.open && self.cur != self.anyone && !self.failures.contains(&failure) {
             self.failures.push(failure);
@@ -293,6 +312,11 @@ impl Flow<'_> {
         let level = level.num.constant().filter(|_| level.only(NUM));
         if level == Some(1.0) {
             return vec![self.cur];
+        }
+        if self.leave_to_the_run() {
+            // Whoever calls it may be a stranger; the run knows by its record of the calls.
+            self.traced = true;
+            return Vec::new();
         }
         if level != Some(2.0) {
             self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
@@ -348,6 +372,18 @@ impl Flow<'_> {
             self.fail(site, &format!("{what} whose name is not a constant"));
         }
         names
+    }
+
+    /// Whether `package.loaders` may find a module elsewhere than where the compiler looks: only strangers' programs
+    /// may change it.
+    fn may_find_otherwise(&mut self) -> bool {
+        if self.strangers.is_none() {
+            return false;
+        }
+        let package = lib::library("package").map_or(0, Value::at);
+        let loaders = self.read_field(package, &Name::from(&b"loaders"[..]));
+        let searchers = self.read(self.classes[lib::LOADERS.at()].elem);
+        !searchers.is_bottom() || loaders != Ty::obj(lib::LOADERS.at() as Obj)
     }
 
     fn require(&mut self, e: &Expr, args: &[Expr], given: &Many) -> Many {
@@ -413,6 +449,8 @@ impl Flow<'_> {
                     }
                     None => return Ty::BOTTOM,
                 },
+                // Whoever runs the program may find it.
+                None if self.leave_to_the_run() => return loaded,
                 None if loaded.is_bottom() => {
                     // A program may try a module it can do without: that is an error at run time.
                     self.modules.remove(name);
@@ -423,7 +461,7 @@ impl Flow<'_> {
         };
         self.infos[f].once = !self.infos[f].repeats;
         // A host may give it the name in a form of its own.
-        let hosted = self.outside.is_some();
+        let hosted = self.is_hosted();
         let own = if hosted { Ty::STR } else { Ty::string(name) };
         let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
         self.module_value(name, &given.unwrap_or_default(), site)
@@ -568,7 +606,7 @@ impl Flow<'_> {
                     f,
                     &Many::none(),
                     site,
-                    self.outside.is_some() || path.one_string().is_none(),
+                    self.is_hosted() || path.one_string().is_none(),
                 ),
             };
             match (&mut result, given) {
@@ -648,6 +686,16 @@ impl Flow<'_> {
         let (library, name) = lib::describe(Value::func(index))?;
         if let ("_G", "collectgarbage") | ("coroutine", "resume") | ("", "wrap") = (library, name) {
             self.collects.insert(site);
+            // The finalizers of strangers, and what they do while a coroutine of theirs runs.
+            self.touch(site);
+        }
+        if self.may_be_strange(&args.get(0)) && writes_unseen(library, name) {
+            args.vals
+                .iter()
+                .skip(1)
+                .chain(&args.rest)
+                .for_each(|arg| self.hand_over(arg));
+            self.touch(site);
         }
         if !(library == "_G" && BLIND.contains(&name)) {
             args.vals
@@ -667,7 +715,11 @@ impl Flow<'_> {
                 let mut func = args.get(0).keep(FUNC);
                 if !args.get(0).only(FUNC) {
                     self.traced = true;
-                    func.join(&self.running());
+                    let running = match self.anything() {
+                        Some(any) => any.keep(FUNC),
+                        None => self.running(),
+                    };
+                    func.join(&running);
                 }
                 let c = self.fresh(site);
                 for field in ["source", "short_src", "what"] {
@@ -705,6 +757,15 @@ impl Flow<'_> {
                 "offset" => Many::one(Ty::int(0.0, SIZE).or(&Ty::NIL)),
                 _ => Many::any(Ty::int(0.0, 1_114_111.0)),
             },
+            "package" if self.strangers.is_some() => {
+                // The metatable is one the library makes.
+                let any = self.anything().unwrap_or_default().keep(TABLE);
+                for c in self.classes_of(&args.get(0)) {
+                    self.classes[c].bare = true;
+                    self.join(self.classes[c].meta, &any);
+                }
+                Many::none()
+            }
             "package" => {
                 let meta = self.fresh(site);
                 self.set_own(
@@ -729,7 +790,7 @@ impl Flow<'_> {
         Some(match name {
             "assert" => {
                 let error = args.get(1);
-                self.join(self.thrown, &error.without(NIL));
+                self.throw(&error.without(NIL));
                 let mut given = args.clone();
                 if let Some(ty) = given.vals.first_mut() {
                     *ty = ty.when(true);
@@ -737,7 +798,7 @@ impl Flow<'_> {
                 given
             }
             "error" => {
-                self.join(self.thrown, &first);
+                self.throw(&first);
                 if first.has(STR) {
                     self.join(self.thrown, &Ty::STR);
                 }
@@ -746,6 +807,7 @@ impl Flow<'_> {
             "collectgarbage" => Many::one(Ty::num(Num::ANY).or(&Ty::BOOL)),
             "gcinfo" => Many::one(Ty::int(0.0, SIZE)),
             "getfenv" | "setfenv" if is_level_of_a_call(name, &first) => {
+                self.traced |= self.strangers.is_some();
                 self.doubt(
                     site,
                     &format!("{name} of a level, called by another function"),
@@ -762,6 +824,9 @@ impl Flow<'_> {
                     );
                 }
                 let mut env = Ty::BOTTOM;
+                if self.may_be_strange(&first) {
+                    env = self.anything().unwrap_or_default().keep(TABLE);
+                }
                 for f in first.functions() {
                     if *f < BUILTIN {
                         env.join(&self.read(self.infos[(*f - FUNCTION) as usize].env));
@@ -777,6 +842,9 @@ impl Flow<'_> {
                     }
                 }
                 Many::one(first.keep(FUNC))
+            }
+            "getmetatable" if self.may_be_strange(&first) => {
+                Many::one(self.anything().unwrap_or_default())
             }
             "getmetatable" => {
                 let mut shown = Ty::NIL;
@@ -798,6 +866,9 @@ impl Flow<'_> {
                 let meta = args.get(1).keep(TABLE | NIL);
                 let born = self.births.contains(&site);
                 for c in self.classes_of(&first) {
+                    if self.is_strange(c) {
+                        continue;
+                    }
                     let direct = born || self.is_made_here(c, site);
                     self.classes[c].bare |= !direct || meta.has(NIL);
                     let place = self.classes[c].meta;
@@ -899,7 +970,8 @@ impl Flow<'_> {
                 Many::any(ty)
             }
             "pcall" => {
-                let mut given = self.call(&first, &args.skip(1), site, false);
+                let (mut given, theirs) =
+                    self.raising(|flow| flow.call(&first, &args.skip(1), site, false));
                 if first.only(FUNC)
                     && first.single() == Some(builtin("_G", "require"))
                     && args
@@ -911,9 +983,13 @@ impl Flow<'_> {
                     given.min += 1;
                     return Some(given);
                 }
-                self.protected(given, true)
+                self.protected(given, true, theirs)
             }
             // Through `pcall`, or a value: a module that is missing is an error of the run.
+            "require" if self.may_find_otherwise() => {
+                self.fail(site, "require with searchers of the program's own");
+                Many::none()
+            }
             "require" => {
                 let mut result = Ty::BOTTOM;
                 if first.has(STR) {
@@ -939,9 +1015,14 @@ impl Flow<'_> {
             }
             "xpcall" => {
                 let error = self.read(self.thrown);
-                let handled = self.call(&args.get(1), &Many::one(error), site, true);
-                let given = self.call(&first, &args.skip(2), site, false);
-                let mut given = self.protected(given, false);
+                let mut handled = self.call(&args.get(1), &Many::one(error), site, true);
+                let (given, theirs) =
+                    self.raising(|flow| flow.call(&first, &args.skip(2), site, false));
+                if theirs {
+                    let error = self.caught(theirs);
+                    handled.join(&self.call(&args.get(1), &Many::one(error), site, true));
+                }
+                let mut given = self.protected(given, false, theirs);
                 // The handler's first value, or the words for an error in it.
                 let failed = handled.get(0).or(&Ty::STR);
                 given.vals[1].join(&failed);
@@ -972,8 +1053,8 @@ impl Flow<'_> {
     }
 
     /// `pcall`'s results: true and the call's, or false and the error.
-    fn protected(&mut self, given: Many, raised: bool) -> Many {
-        let error = self.read(self.thrown);
+    fn protected(&mut self, given: Many, raised: bool, theirs: bool) -> Many {
+        let error = self.caught(theirs);
         self.outcome = Some((given.clone(), error.clone()));
         // What never returns only ever fails.
         let mut vals = vec![if given.diverges() {
@@ -1294,6 +1375,9 @@ impl Flow<'_> {
             }
             "clear" => {
                 for c in classes {
+                    if self.is_strange(c) {
+                        continue;
+                    }
                     self.classes[c].listed = true;
                     self.classes[c].born.clear();
                     // A field made later must bring this function back: reading `all` does.
@@ -1374,7 +1458,9 @@ impl Flow<'_> {
             "create" | "wrap" => {
                 let into = self.read(self.into);
                 let mut bodies = first.keep(FUNC);
-                let given = self.call(&bodies, &Many::any(into.clone()), site, true);
+                let (given, theirs) =
+                    self.raising(|flow| flow.call(&bodies, &Many::any(into.clone()), site, true));
+                self.note_bodies(theirs);
                 self.give(self.out, &given);
                 if bodies.functions().iter().any(|f| *f >= BUILTIN) {
                     // `coroutine.wrap(pcall)`: what is passed in is called there.
@@ -1394,7 +1480,8 @@ impl Flow<'_> {
             }
             "resume" => {
                 self.give(self.into, &args.skip(1));
-                let (given, error) = (self.read(self.out), self.read(self.thrown));
+                let ((), theirs) = self.raising(Self::raise_as_bodies);
+                let (given, error) = (self.read(self.out), self.caught(theirs));
                 let out = given.clone().or(&error);
                 self.outcome = Some((Many::any(given), error.or(&Ty::STR)));
                 Many {
@@ -1405,6 +1492,7 @@ impl Flow<'_> {
             }
             "yield" => {
                 self.yields.insert(site);
+                self.touch(site);
                 self.give(self.out, args);
                 let into = self.read(self.into);
                 Many::any(into)
@@ -1512,6 +1600,7 @@ impl Flow<'_> {
             },
             // A wrapped coroutine.
             _ => {
+                self.raise_as_bodies();
                 self.give(self.into, args);
                 let out = self.read(self.out);
                 Many::any(out)
@@ -1538,6 +1627,14 @@ pub fn source_texts(source: &Ty) -> Option<Vec<Name>> {
             .filter(|_| !source.has(FUNC | NUM))
             .map(<[Name]>::to_vec),
     }
+}
+
+/// Whether a library function changes its first argument, which may be one of the program's own, past metamethods.
+fn writes_unseen(library: &str, name: &str) -> bool {
+    matches!(
+        (library, name),
+        ("_G", "setmetatable" | "setfenv") | ("table.*", "clear")
+    )
 }
 
 pub(super) fn is_loader(f: Obj) -> bool {

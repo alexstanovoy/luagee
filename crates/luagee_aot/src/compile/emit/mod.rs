@@ -58,6 +58,11 @@ pub struct Options {
     pub closed: bool,
     /// Compile a program as one of those though it is none: it does the same, more slowly.
     pub open: bool,
+    /// Analyse such a program as a closed one, and let the runtime watch what the code nobody knows changes.
+    #[doc(hidden)]
+    pub strangers: bool,
+    /// The globals and fields that code nobody knows is likely to change, by their paths (`OnTick`, `Config.debug`).
+    pub varies: Vec<String>,
     /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
     pub longest: Option<usize>,
 }
@@ -1844,13 +1849,13 @@ impl Emit<'_, '_> {
         let files: String = files
             .map(|(name, f)| chunk(*f, &String::from_utf8_lossy(name)))
             .collect();
-        let loading = if flow.open {
+        let loading = if flow.loads_more() {
             "Some(&dynamic::LOADING)"
         } else {
             "None"
         };
         let limits = &self.options.limits;
-        let loads = match flow.open {
+        let loads = match flow.loads_more() {
             true => format!(
                 ".with_module_size({}).with_scripts_size({}).with_module_count({})",
                 limits.module_size, limits.scripts_size, limits.module_count

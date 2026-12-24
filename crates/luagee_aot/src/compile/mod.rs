@@ -242,9 +242,7 @@ pub fn compile_hosted(
             .map(|(entry, f)| (*f, &entry.source, entry.own_globals))
             .collect();
         flow.open_host(host, &chunks);
-        if open {
-            flow.open_world();
-        }
+        meet(&mut flow, open, options);
         finish(flow, options)
     })
 }
@@ -270,11 +268,18 @@ pub fn compile(
     in_world(world, resolver, |resolver, open| {
         let (hir, functions) = read(&[main], luagee::Limits::default())?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
-        if open {
-            flow.open_world();
-        }
+        meet(&mut flow, open, options);
         finish(flow, options)
     })
+}
+
+/// Tells the analysis whether the program may load code nobody knows.
+fn meet(flow: &mut flow::Flow<'_>, open: bool, options: &emit::Options) {
+    if open && options.strangers {
+        flow.meet_strangers(&options.varies);
+    } else if open {
+        flow.open_world();
+    }
 }
 
 /// Reads the sources a program begins with: the function of each.

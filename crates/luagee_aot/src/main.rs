@@ -89,6 +89,7 @@ fn parse() -> Option<Args> {
             Some("--trace") => args.options.trace = true,
             Some("--closed") => args.options.closed = true,
             Some("--open") => args.options.open = true,
+            Some("--strangers") => args.options.strangers = true,
             Some("--unreached") => {
                 let place = given.next()?.into_string().ok()?;
                 let (file, line) = place.rsplit_once(':')?;

@@ -6,6 +6,7 @@
 
 use std::rc::Rc;
 
+use super::map::HashSet;
 use luagee::aot::{self as ast, ExprKind, FunctionBody, Statement};
 pub use luagee::aot::{BinOp, UnOp};
 
@@ -204,6 +205,27 @@ impl Block {
                 .then_some(id),
             _ => None,
         }
+    }
+
+    /// Whether an expression of the block has one of some numbers, or a loop's iterator does.
+    pub fn has_any(&self, ids: &HashSet<usize>) -> bool {
+        fn expr(e: &Expr, ids: &HashSet<usize>) -> bool {
+            let mut found = ids.contains(&e.id);
+            e.children(&mut |child| found = found || expr(child, ids));
+            found
+        }
+        self.statements.iter().any(|statement| {
+            let mut found =
+                matches!(statement, Stat::GenericFor { step, .. } if ids.contains(step));
+            statement.parts(&mut |part| {
+                found = found
+                    || match part {
+                        Part::Expr(e) => expr(e, ids),
+                        Part::Block(block) => block.has_any(ids),
+                    };
+            });
+            found
+        })
     }
 
     /// The expression of the block with a number.

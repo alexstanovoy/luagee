@@ -156,6 +156,14 @@ impl Flow<'_> {
         self.open && held == Some(loc)
     }
 
+    /// Whether another program runs this one.
+    pub(super) fn is_hosted(&self) -> bool {
+        match &self.strangers {
+            Some(strangers) => strangers.hosted,
+            None => self.outside.is_some(),
+        }
+    }
+
     /// Whether a class stands for the host's tables.
     pub fn is_outside(&self, c: ClassId) -> bool {
         self.outside
@@ -227,7 +235,8 @@ impl Flow<'_> {
             return;
         };
         let tables = Ty::obj(outside.class as Obj);
-        let threads = if self.open { ty::THREAD } else { 0 };
+        let anybody = self.open || self.strangers.is_some();
+        let threads = if anybody { ty::THREAD } else { 0 };
         let any = Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER | threads)
             .or(&tables)
             .or(&Ty::obj(HOST));
@@ -239,7 +248,13 @@ impl Flow<'_> {
             self.classes[outside.class].meta,
             &tables.clone().or(&Ty::NIL),
         );
-        self.join(self.classes[0].meta, &tables);
+        if self
+            .strangers
+            .as_ref()
+            .is_none_or(|strangers| strangers.hosted)
+        {
+            self.join(self.classes[0].meta, &tables);
+        }
         if self.open {
             // It may have changed whatever was there.
             self.outside = Some(outside);
@@ -299,6 +314,9 @@ impl Flow<'_> {
             Some(Given::DoFile) => return self.load_files((site, site), "dofile", &args.get(0)),
             _ => {}
         }
+        if self.strangers.is_some() {
+            return self.call_stranger(args, site);
+        }
         let Some((held, given)) = self
             .outside
             .as_ref()
@@ -331,6 +349,9 @@ impl Flow<'_> {
         };
         let (held, given, class) = (outside.held, outside.given, outside.class);
         let (chunks, takes) = (outside.chunks.clone(), outside.host.takes.clone());
+        if self.strangers.is_some() {
+            return self.let_strangers_call(&chunks, &takes);
+        }
         self.loops += 1;
         if self.open {
             // Every function there is, whoever made it; a coroutine may begin with it, too.

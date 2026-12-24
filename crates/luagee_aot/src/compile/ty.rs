@@ -54,6 +54,8 @@ const RESTS: [f64; 6] = [
     1_099_511_627_776.0,
     EXACT,
 ];
+/// Where the bounds of whole numbers of a kind rest: what fits 32 bits, and what leaves room to multiply by.
+const KINDS: [f64; 3] = [2_147_483_647.0, 1_099_511_627_776.0, EXACT];
 /// The most constant strings or objects followed one by one.
 const STRINGS: usize = 64;
 
@@ -365,6 +367,30 @@ impl Num {
     pub fn up_to(self, rounds: Num) -> Num {
         let sum = |bound: f64| if bound == 0.0 { 0.0 } else { bound * rounds.hi };
         Num::int(sum(self.lo.min(0.0)), sum(self.hi.max(0.0)))
+    }
+
+    /// The numbers of the same kind: whole ones, not negative if none is, or any.
+    pub fn kind(self) -> Num {
+        if self.frac || self.nan {
+            return Num::ANY;
+        }
+        if !self.is_exact() {
+            // One that was counted, or is too large to be more than a number without a fraction.
+            return self;
+        }
+        let bound = |reached: f64| {
+            let mut bounds = KINDS.into_iter();
+            bounds.find(|bound| *bound >= reached).unwrap_or(EXACT)
+        };
+        Num {
+            lo: if self.lo >= 0.0 {
+                0.0
+            } else {
+                -bound(-self.lo)
+            },
+            hi: bound(self.hi.max(0.0)),
+            ..self
+        }
     }
 
     /// What is in both of two ranges.

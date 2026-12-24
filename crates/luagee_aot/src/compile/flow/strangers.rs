@@ -1,0 +1,686 @@
+//! Code nobody knows, in a program that is analysed as if there were none.
+//!
+//! Such code (strangers, for short: what a loaded chunk or an unknown host brings) runs only where the program lets it:
+//! at a call of a function nobody knows, in a metamethod, while a coroutine waits. Between those sites nothing changes
+//! that the program does not change itself. So what the analysis finds of the program alone holds until a stranger
+//! stores something else, and the runtime sees each of their stores: what a place may hold is a *fact* it is given.
+//!
+//! What strangers can get at is not united with anything. A value of theirs is of the one class that stands for all
+//! their tables, or the one function that stands for theirs; either may be one of the program's own in disguise, which
+//! is why nothing but the most general code may use it.
+//!
+//! A fact that is as narrow as the analysis can make it would be broken by the most harmless store: a program that only
+//! ever sets a speed to 5 and 6 would mind a 7. So once all is known, the places strangers can get at are given what
+//! their values have in common instead, unless one value is stored there once and for all.
+
+use std::collections::BTreeSet;
+
+use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, VarId};
+use super::super::map::{HashMap, HashSet};
+use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
+use super::host::Given;
+use super::order::Order;
+use super::{ClassId, Flow, GLOBALS, LocId, Many};
+use crate::rt::lib;
+
+pub struct Strangers {
+    /// All tables whose maker nobody knows.
+    pub class: ClassId,
+    /// Where strangers may run, by the expression's number.
+    pub sites: HashSet<usize>,
+    /// The calls of library functions that ask for something only a run can tell.
+    pub untold: HashSet<usize>,
+    /// The tables and functions the program hands them, by itself.
+    handed: BTreeSet<Obj>,
+    /// All they can get at.
+    pub known: BTreeSet<Obj>,
+    /// The places whose types are what their values have in common.
+    wide: HashSet<LocId>,
+    /// The places the program's author says anybody may change, and those they are likely to.
+    varies: Vec<Name>,
+    pub varying: BTreeSet<LocId>,
+    /// The call being walked asks for something only a run can tell.
+    asks: bool,
+    /// The call being walked may raise an error of theirs.
+    raises: bool,
+    /// The functions that may, and whether a coroutine's may.
+    raising: HashMap<FuncId, LocId>,
+    bodies_raise: LocId,
+    /// They are a host's, which may give userdata of its own from the start.
+    pub hosted: bool,
+}
+
+/// Any value whatever.
+fn anything(class: ClassId) -> Ty {
+    Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER | ty::THREAD)
+        .or(&Ty::obj(class as Obj))
+        .or(&Ty::obj(HOST))
+}
+
+impl Flow<'_> {
+    /// From here on the program may run code nobody knows. `varies`: the places its author says such code changes.
+    pub fn meet_strangers(&mut self, varies: &[String]) {
+        let hosted = self.outside.is_some();
+        if !hosted {
+            self.open_host(&super::host::Host::default(), &[]);
+        }
+        let class = self.outside.as_ref().map_or(0, |outside| outside.class);
+        let bodies_raise = self.new_loc();
+        let varies = varies.iter().map(|path| Name::from(path.as_bytes()));
+        self.strangers = Some(Strangers {
+            class,
+            sites: HashSet::default(),
+            untold: HashSet::default(),
+            handed: BTreeSet::new(),
+            known: BTreeSet::new(),
+            wide: HashSet::default(),
+            varies: varies.collect(),
+            varying: BTreeSet::new(),
+            asks: false,
+            raises: false,
+            raising: HashMap::default(),
+            bodies_raise,
+            hosted,
+        });
+        self.seed_host();
+        self.seed_strangers();
+    }
+
+    /// Whether code nobody knows may run besides the program's.
+    pub fn loads_more(&self) -> bool {
+        self.open || self.strangers.is_some()
+    }
+
+    /// What is there of them before any walk.
+    pub(super) fn seed_strangers(&mut self) {
+        let Some(any) = self.anything() else {
+            return;
+        };
+        if let Some(strangers) = &mut self.strangers {
+            strangers.sites.clear();
+            strangers.untold.clear();
+            strangers.handed.clear();
+        }
+        let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
+        for loc in varying.collect::<Vec<_>>() {
+            self.join(loc, &any);
+        }
+    }
+
+    /// The type of what a stranger gives.
+    pub(super) fn anything(&self) -> Option<Ty> {
+        self.strangers.as_ref().map(|s| anything(s.class))
+    }
+
+    /// Whether a class stands for the strangers' tables.
+    pub fn is_strange(&self, c: ClassId) -> bool {
+        self.strangers.as_ref().is_some_and(|s| s.class == c)
+    }
+
+    /// Whether the call of a library function asks for something only a run can tell.
+    pub fn is_untold(&self, site: usize) -> bool {
+        self.strangers
+            .as_ref()
+            .is_some_and(|s| s.untold.contains(&site))
+    }
+
+    /// Whether a value may be a table or a function whose maker nobody knows.
+    pub fn may_be_strange(&self, ty: &Ty) -> bool {
+        self.strangers.is_some() && ty.objects().iter().any(|o| self.is_strangers(*o))
+    }
+
+    /// Whether an object stands for those of strangers. What some functions of a host do is known.
+    fn is_strangers(&self, o: Obj) -> bool {
+        match o {
+            HOST.. => !matches!(
+                self.host_function(o),
+                Some(Given::Text(_) | Given::Require | Given::DoFile)
+            ),
+            FUNCTION.. => false,
+            _ => self.is_strange(self.class(o as ClassId)),
+        }
+    }
+
+    /// Whether strangers can get at a class's tables.
+    pub fn is_known_to_strangers(&self, c: ClassId) -> bool {
+        self.strangers
+            .as_ref()
+            .is_some_and(|s| s.known.contains(&(c as Obj)))
+    }
+
+    pub fn is_function_known(&self, f: FuncId) -> bool {
+        self.strangers
+            .as_ref()
+            .is_some_and(|s| s.known.contains(&(FUNCTION + f as Obj)))
+    }
+
+    /// Notes that strangers may run at an expression.
+    pub(super) fn touch(&mut self, site: usize) {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.sites.insert(site);
+            // They may wait there for another coroutine, and leave garbage.
+            self.yields.insert(site);
+            self.collects.insert(site);
+            self.host_calls.insert(site);
+        }
+    }
+
+    /// Notes that strangers have some values from here on.
+    pub(super) fn hand_over(&mut self, ty: &Ty) {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.handed.extend(ty.objects());
+        }
+    }
+
+    /// Calls what may be any function with some arguments.
+    pub(super) fn call_stranger(&mut self, args: &Many, site: usize) -> Many {
+        for ty in args.vals.iter().chain(&args.rest) {
+            self.hand_over(ty);
+        }
+        self.touch(site);
+        self.raise();
+        Many::any(self.anything().unwrap_or_default())
+    }
+
+    // --- errors of theirs -----------------------------------------------------------------------------------
+
+    /// Notes that an error nobody knows may come up here.
+    pub(super) fn raise(&mut self) {
+        if self.strangers.is_none() {
+            return;
+        }
+        let loc = self.raised_by(self.cur);
+        self.join(loc, &Ty::bool(true));
+        if let Some(strangers) = &mut self.strangers {
+            strangers.raises = true;
+        }
+    }
+
+    /// Notes an error the program raises.
+    pub(super) fn throw(&mut self, error: &Ty) {
+        if self.may_be_strange(error) {
+            self.raise();
+        } else {
+            self.join(self.thrown, error);
+        }
+    }
+
+    fn raised_by(&mut self, f: FuncId) -> LocId {
+        let known = self.strangers.as_ref().and_then(|s| s.raising.get(&f));
+        if let Some(loc) = known {
+            return *loc;
+        }
+        let loc = self.new_loc();
+        if let Some(strangers) = &mut self.strangers {
+            strangers.raising.insert(f, loc);
+        }
+        loc
+    }
+
+    /// The same for a call of the program's own function.
+    pub(super) fn raise_as(&mut self, f: FuncId) {
+        if self.strangers.is_some() {
+            let loc = self.raised_by(f);
+            if !self.read(loc).is_bottom() {
+                self.raise();
+            }
+        }
+    }
+
+    /// The same for a coroutine that is resumed.
+    pub(super) fn raise_as_bodies(&mut self) {
+        if let Some(loc) = self.strangers.as_ref().map(|s| s.bodies_raise)
+            && !self.read(loc).is_bottom()
+        {
+            self.raise();
+        }
+    }
+
+    pub(super) fn note_bodies(&mut self, raise: bool) {
+        if let (Some(strangers), true) = (&self.strangers, raise) {
+            self.join(strangers.bodies_raise, &Ty::bool(true));
+        }
+    }
+
+    /// Walks a call, and tells whether it may raise an error of theirs.
+    pub(super) fn raising<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let around = self.strangers.as_mut();
+        let around = around.is_some_and(|s| std::mem::take(&mut s.raises));
+        let given = walk(self);
+        let Some(strangers) = &mut self.strangers else {
+            return (given, false);
+        };
+        let raises = strangers.raises;
+        strangers.raises |= around;
+        (given, raises)
+    }
+
+    /// What a protected call may catch: errors of the program and the library, or any.
+    pub(super) fn caught(&mut self, theirs: bool) -> Ty {
+        match self.anything().filter(|_| theirs) {
+            Some(any) => any,
+            None => self.read(self.thrown),
+        }
+    }
+
+    /// Calls what may be a stranger's function, and what else a value may be. None if it can be none of theirs.
+    pub(super) fn call_strange(
+        &mut self,
+        callee: &Ty,
+        args: &Many,
+        site: usize,
+        escapes: bool,
+    ) -> Option<Many> {
+        if !self.may_be_strange(callee) {
+            return None;
+        }
+        let known = self.familiar(callee);
+        let mut given = self.call_stranger(args, site);
+        if !known.is_bottom() {
+            given.join(&self.call(&known, args, site, escapes));
+        }
+        Some(given)
+    }
+
+    /// The tables and functions of the program itself among some values.
+    fn familiar(&self, ty: &Ty) -> Ty {
+        let mut left = Ty::BOTTOM;
+        for o in ty.objects().iter().filter(|o| !self.is_strangers(**o)) {
+            left.join(&Ty::obj(*o));
+        }
+        left
+    }
+
+    /// Notes that the call being walked asks for what only a run can tell. False in a program without strangers, where
+    /// that is an error.
+    pub(super) fn leave_to_the_run(&mut self) -> bool {
+        match &mut self.strangers {
+            Some(strangers) => {
+                strangers.asks = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Walks a call that may ask for something only a run can tell: then it gives anything besides.
+    pub(super) fn telling(
+        &mut self,
+        args: &Many,
+        site: usize,
+        walk: impl FnOnce(&mut Self) -> Option<Many>,
+    ) -> Option<Many> {
+        let Some(strangers) = &mut self.strangers else {
+            return walk(self);
+        };
+        let around = std::mem::take(&mut strangers.asks);
+        let given = walk(self);
+        let asks = match &mut self.strangers {
+            Some(strangers) => std::mem::replace(&mut strangers.asks, around),
+            None => false,
+        };
+        if !asks {
+            return given;
+        }
+        let mut any = self.call_stranger(args, site);
+        if let Some(strangers) = &mut self.strangers {
+            strangers.untold.insert(site);
+        }
+        any.join(&given.unwrap_or_default());
+        Some(any)
+    }
+
+    // --- what they can get at -------------------------------------------------------------------------------
+
+    /// Follows everything strangers can get at from what they have: the globals and all the library, what the program
+    /// hands them, what it raises, and what leads from there to more. True if that is more than before.
+    fn find_known(&mut self) -> bool {
+        let Some(strangers) = &self.strangers else {
+            return false;
+        };
+        let mut known = strangers.known.clone();
+        let mut next: Vec<Obj> = strangers.handed.iter().copied().collect();
+        next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
+        next.extend(self.locs[self.thrown].ty.objects());
+        next.extend(known.iter());
+        let mut met: BTreeSet<Obj> = BTreeSet::new();
+        while let Some(o) = next.pop() {
+            let o = match o {
+                BUILTIN.. => continue,
+                FUNCTION.. => o,
+                _ => self.class(o as ClassId) as Obj,
+            };
+            if met.insert(o) {
+                for loc in self.leading_from(o) {
+                    next.extend(self.locs[loc].ty.objects());
+                }
+            }
+        }
+        met.retain(|o| *o >= FUNCTION || !self.is_strange(*o as ClassId));
+        known.append(&mut met);
+        let Some(strangers) = &mut self.strangers else {
+            return false;
+        };
+        let more = known.len() > strangers.known.len();
+        strangers.known = known;
+        more
+    }
+
+    /// The places whose values a table or a function leads to.
+    fn leading_from(&self, o: Obj) -> Vec<LocId> {
+        if o < FUNCTION {
+            return self.places_of(o as ClassId);
+        }
+        let f = (o - FUNCTION) as FuncId;
+        let info = &self.infos[f];
+        let mut places = info.results.clone();
+        places.extend([info.rest, info.env]);
+        if !info.reached {
+            // The program never calls it: what it does with its variables nobody followed.
+            let mut vars = Vec::new();
+            self.mentioned(&self.hir.funcs[f].body, &mut vars);
+            places.extend(vars.into_iter().map(|var| self.vars[var]));
+        }
+        places
+    }
+
+    /// All places of a class.
+    pub fn places_of(&self, c: ClassId) -> Vec<LocId> {
+        let class = &self.classes[c];
+        let own = [
+            class.elem,
+            class.named,
+            class.other,
+            class.all,
+            class.keys,
+            class.meta,
+        ];
+        let fields = class.fields.iter().map(|(_, loc)| *loc);
+        own.into_iter().chain(fields).collect()
+    }
+
+    /// The variables a block names, in the functions inside it, too.
+    pub fn mentioned(&self, block: &Block, vars: &mut Vec<VarId>) {
+        fn expr(flow: &Flow<'_>, e: &Expr, vars: &mut Vec<VarId>) {
+            match &e.kind {
+                Kind::Var(var) => vars.push(*var),
+                Kind::Func(f) => flow.mentioned(&flow.hir.funcs[*f].body, vars),
+                _ => {}
+            }
+            e.children(&mut |child| expr(flow, child, vars));
+        }
+        for statement in &block.statements {
+            statement.parts(&mut |part| match part {
+                Part::Expr(e) => expr(self, e, vars),
+                Part::Block(b) => self.mentioned(b, vars),
+            });
+        }
+    }
+
+    // --- facts that bear a store ----------------------------------------------------------------------------
+
+    /// Once the program by itself is known: gives the places strangers can get at types that bear what such code is
+    /// likely to store, and follows what comes of that.
+    pub(super) fn face_strangers(&mut self) {
+        if self.strangers.is_none() {
+            return;
+        }
+        for loc in &mut self.locs {
+            loc.growths = 0;
+        }
+        // What runs once, and when, is found again: wider types may lead to more calls.
+        self.order = Order::default();
+        self.calls.clear();
+        for (f, info) in self.infos.iter_mut().enumerate() {
+            info.callers.clear();
+            info.once = f == self.main;
+        }
+        loop {
+            for f in 0..self.infos.len() {
+                if self.infos[f].reached {
+                    self.enqueue(f);
+                }
+            }
+            self.drain();
+            if !(self.find_known() | self.widen_known()) {
+                break;
+            }
+        }
+        self.name_callers();
+    }
+
+    /// True if some place has a wider type than before.
+    fn widen_known(&mut self) -> bool {
+        let Some(strangers) = &self.strangers else {
+            return false;
+        };
+        let known: Vec<Obj> = strangers.known.iter().copied().collect();
+        let before = self.grown;
+        for o in &known {
+            let places = match *o {
+                FUNCTION.. => {
+                    let f = (o - FUNCTION) as FuncId;
+                    let params = &self.hir.funcs[f].params;
+                    let params = params.iter().map(|param| self.vars[*param]);
+                    params.chain([self.infos[f].extra]).collect()
+                }
+                c => {
+                    // The keys are those of the program: a new one is another matter.
+                    let keys = self.classes[c as ClassId].keys;
+                    let mut places = self.places_of(c as ClassId);
+                    places.retain(|loc| *loc != keys);
+                    places
+                }
+            };
+            for loc in places {
+                self.widen_place(loc);
+            }
+        }
+        self.join_fields(&known);
+        self.find_varying();
+        self.grown > before
+    }
+
+    fn widen_place(&mut self, loc: LocId) {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.wide.insert(loc);
+        }
+        let ty = self.locs[loc].ty.clone();
+        self.join(loc, &ty);
+    }
+
+    /// What is under every name of a class includes what became of its fields.
+    pub(super) fn join_fields(&mut self, known: &[Obj]) {
+        for c in known.iter().filter(|o| **o < FUNCTION) {
+            let class = &self.classes[*c as ClassId];
+            let all = class.all;
+            for (_, loc) in class.fields.clone() {
+                let ty = self.locs[loc].ty.clone();
+                self.join(all, &ty);
+            }
+        }
+    }
+
+    /// The same at the end of a pass that found every place anew.
+    pub(super) fn widen_again(&mut self) {
+        let Some(strangers) = &self.strangers else {
+            return;
+        };
+        let known: Vec<Obj> = strangers.known.iter().copied().collect();
+        let mut wide: Vec<LocId> = strangers.wide.iter().copied().collect();
+        wide.sort_unstable();
+        for loc in wide {
+            let ty = self.locs[loc].ty.clone();
+            self.join(loc, &ty);
+        }
+        self.join_fields(&known);
+    }
+
+    /// What a place holds when it is one strangers can get at.
+    pub(super) fn widened(&self, loc: LocId, ty: &Ty) -> Option<Ty> {
+        let strangers = self.strangers.as_ref()?;
+        if !strangers.wide.contains(&loc) {
+            return None;
+        }
+        let place = &self.locs[loc];
+        Some(in_common(&place.ty.clone().or(ty), place.writes))
+    }
+
+    // --- places that vary -----------------------------------------------------------------------------------
+
+    /// Finds the places strangers are likely to change: those the program's author names, and globals that the program
+    /// calls and never sets.
+    fn find_varying(&mut self) {
+        let Some(any) = self.anything() else {
+            return;
+        };
+        let mut found = BTreeSet::new();
+        let names = self.strangers.iter().flat_map(|s| s.varies.clone());
+        for path in names.collect::<Vec<_>>() {
+            let mut classes = vec![GLOBALS];
+            let mut parts = path.split(|b| *b == b'.').peekable();
+            while let Some(part) = parts.next() {
+                let mut held = Ty::BOTTOM;
+                for c in std::mem::take(&mut classes) {
+                    let loc = self.field(c, &Name::from(part));
+                    held.join(&self.locs[loc].ty);
+                    if parts.peek().is_none() {
+                        found.insert(loc);
+                    }
+                }
+                classes = self.classes_of(&self.familiar(&held));
+            }
+        }
+        let mut called = BTreeSet::new();
+        for (f, func) in self.hir.funcs.iter().enumerate() {
+            if self.infos[f].reached {
+                called_globals(&func.body, &mut called);
+            }
+        }
+        for name in called {
+            let loc = self.field(GLOBALS, &name);
+            if self.locs[loc].ty.is_bottom() {
+                found.insert(loc);
+            }
+        }
+        let Some(strangers) = &mut self.strangers else {
+            return;
+        };
+        found.retain(|loc| !strangers.varying.contains(loc));
+        strangers.varying.extend(&found);
+        for loc in found {
+            self.join(loc, &any);
+        }
+    }
+
+    /// Calls what they are known to call, with anything: a host's chunks and hooks, and the functions in places that
+    /// vary.
+    pub(super) fn let_strangers_call(
+        &mut self,
+        chunks: &[(FuncId, Option<ClassId>)],
+        takes: &[String],
+    ) {
+        let Some(any) = self.anything() else {
+            return;
+        };
+        for (f, globals) in chunks {
+            let globals = globals.unwrap_or(GLOBALS);
+            self.join(self.infos[*f].env, &Ty::obj(globals as Obj));
+            self.call_from_outside(*f, &any);
+        }
+        let globals = chunks.iter().filter_map(|(_, globals)| *globals);
+        let globals: Vec<ClassId> = globals.chain([GLOBALS]).collect();
+        for name in takes {
+            for table in &globals {
+                let loc = self.field(*table, &Name::from(name.as_bytes()));
+                for f in self.read(loc).functions().to_vec() {
+                    if f < BUILTIN {
+                        self.call_from_outside((f - FUNCTION) as FuncId, &any);
+                    }
+                }
+            }
+        }
+        let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
+        for loc in varying.collect::<Vec<_>>() {
+            for f in self.read(loc).functions().to_vec() {
+                if f < BUILTIN {
+                    self.call_from_outside((f - FUNCTION) as FuncId, &any);
+                }
+            }
+        }
+    }
+
+    /// Calls a function as anybody may, any number of times.
+    pub(super) fn call_from_outside(&mut self, f: FuncId, any: &Ty) {
+        self.loops += 1;
+        self.call_function(f, &Many::any(any.clone()), usize::MAX, true);
+        self.loops -= 1;
+    }
+}
+
+/// The names of globals a block calls.
+fn called_globals(block: &Block, out: &mut BTreeSet<Name>) {
+    fn expr(e: &Expr, out: &mut BTreeSet<Name>) {
+        if let Kind::Call(callee, _) = &e.kind
+            && let Kind::Global(name) = &callee.kind
+        {
+            out.insert(name.clone());
+        }
+        e.children(&mut |child| expr(child, out));
+    }
+    for statement in &block.statements {
+        statement.parts(&mut |part| match part {
+            Part::Expr(e) => expr(e, out),
+            Part::Block(b) => called_globals(b, out),
+        });
+    }
+}
+
+/// What the values of a place that is written at so many places have in common: one value, if that is all there ever is;
+/// else their kinds, and of whole numbers that they are whole, and not negative if none is.
+fn in_common(ty: &Ty, writes: u8) -> Ty {
+    let once = writes <= 1;
+    let mut wide = ty.clone();
+    if ty.has(ty::BOOL) && !(once && (ty.only(ty::TRUE) || ty.only(ty::FALSE))) {
+        wide.tags |= ty::BOOL;
+    }
+    if ty.has(STR) && !(once && ty.one_string().is_some()) {
+        (wide.strs, wide.stems) = (None, None);
+    }
+    if ty.has(NUM) && !(once && ty.only(NUM) && ty.num.constant().is_some()) {
+        wide.num = ty.num.kind();
+    }
+    wide
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::ty::Num;
+    use super::*;
+
+    const WHOLE: f64 = 2_147_483_647.0;
+
+    #[test]
+    fn a_place_written_once_keeps_its_value_and_others_what_their_values_have_in_common() {
+        let five = Ty::num(Num::of(5.0));
+        assert_eq!(in_common(&five, 1), five);
+        assert_eq!(in_common(&five, 2), Ty::int(0.0, WHOLE));
+        let below = Ty::int(-3.0, 70_000.0);
+        assert_eq!(in_common(&below, 1), Ty::int(-WHOLE, WHOLE));
+        let half = Ty::num(Num::of(0.5)).or(&five);
+        assert_eq!(in_common(&half, 2), Ty::num(Num::ANY));
+        let word = Ty::string(&Name::from(&b"fast"[..]));
+        assert_eq!(in_common(&word, 1), word);
+        assert_eq!(in_common(&word, 2), Ty::STR);
+        assert_eq!(in_common(&Ty::bool(true), 2), Ty::BOOL);
+        assert_eq!(in_common(&Ty::bool(true), 1), Ty::bool(true));
+    }
+
+    #[test]
+    fn a_number_that_was_counted_stays_one() {
+        let mut counter = Ty::int(0.0, 6.0);
+        counter.widen(Num::int(0.0, 5.0));
+        assert!(counter.num.far);
+        assert_eq!(in_common(&counter, 2), counter);
+    }
+}

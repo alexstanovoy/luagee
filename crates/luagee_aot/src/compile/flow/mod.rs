@@ -13,6 +13,7 @@ pub use builtins::source_texts;
 pub mod host;
 mod order;
 mod rounds;
+mod strangers;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
@@ -349,6 +350,8 @@ pub struct Flow<'a> {
     pub outside: Option<host::Outside>,
     /// Code that nobody knows may run, too.
     pub open: bool,
+    /// The same, for a program that is analysed as if there were none: what is found holds until such code changes it.
+    pub strangers: Option<strangers::Strangers>,
     /// The files the program may load, by the names it will ask for them, once it does not all by itself.
     pub known_files: BTreeMap<Name, FuncId>,
     /// The types places had when this pass began: what a descending pass reads.
@@ -435,6 +438,7 @@ impl<'a> Flow<'a> {
             unreached: HashSet::default(),
             outside: None,
             open: false,
+            strangers: None,
             known_files: BTreeMap::new(),
             old: Vec::new(),
             descending: false,
@@ -498,6 +502,17 @@ impl<'a> Flow<'a> {
             self.drain();
         }
         self.name_callers();
+        self.refine();
+        if self.strangers.is_some() {
+            self.face_strangers();
+            self.refine();
+        }
+        self.order = order::Order::find(self);
+        self.infos[self.anyone].reached = false;
+    }
+
+    /// Passes over the program that take back what widening gave away.
+    fn refine(&mut self) {
         // What is refused gives nothing, so the code after it seems not to run, which may be what makes the next pass
         // refuse nothing. Such a program is only taken in a state that another pass leaves as it is.
         let mut refused = std::mem::take(&mut self.failures);
@@ -525,8 +540,6 @@ impl<'a> Flow<'a> {
         if !settled && self.failures.is_empty() {
             self.failures = refused;
         }
-        self.order = order::Order::find(self);
-        self.infos[self.anyone].reached = false;
     }
 
     /// How much is known by now: it only grows.
@@ -552,7 +565,12 @@ impl<'a> Flow<'a> {
                 ..caller
             })
             .collect();
-        for effect in [&mut self.yields, &mut self.collects] {
+        let sites = self
+            .strangers
+            .as_mut()
+            .map(|strangers| &mut strangers.sites);
+        let effects = [&mut self.yields, &mut self.collects];
+        for effect in effects.into_iter().chain(sites) {
             if effect.contains(&self.anything) {
                 effect.extend(callers.iter().map(|caller| caller.site));
             }
@@ -626,6 +644,7 @@ impl<'a> Flow<'a> {
         }
         self.join(self.thrown, &Ty::STR);
         self.seed_library();
+        self.seed_strangers();
         self.pass_extra(self.main, &Many::any(Ty::STR));
         self.failures.clear();
         self.seen.fill(Ty::BOTTOM);
@@ -645,6 +664,7 @@ impl<'a> Flow<'a> {
                 }
             }
         }
+        self.widen_again();
         self.descending = false;
         self.find_reached();
     }
@@ -731,6 +751,9 @@ impl<'a> Flow<'a> {
         let mut ty = self.current(ty);
         if self.is_held(loc) {
             ty = self.let_out(&ty);
+        }
+        if let Some(wide) = self.widened(loc, &ty) {
+            ty = wide;
         }
         let ty = &ty;
         let place = &mut self.locs[loc];
@@ -975,7 +998,7 @@ impl<'a> Flow<'a> {
         if let Some(loc) = self.classes[c].index.get(name) {
             return *loc;
         }
-        if self.open && self.is_outside(c) {
+        if self.open && self.is_outside(c) || self.is_strange(c) {
             return self.classes[c].all;
         }
         let loc = self.new_loc();
@@ -994,6 +1017,8 @@ impl<'a> Flow<'a> {
         let class = &self.classes[c];
         let set = class.once && self.order.is_set(self.cur, site, loc);
         let mut ty = match class.given.get(name) {
+            // Strangers may put back what was there first, or store early what comes later.
+            _ if self.strangers.is_some() => self.read(loc),
             Some(given) if set => self.read(given.stored),
             Some(given) if self.order.is_untouched(self.cur, site, loc) => given.first.clone(),
             _ => self.read(loc),
@@ -1016,7 +1041,8 @@ impl<'a> Flow<'a> {
     /// Whether neither the length of a class's tables shows nor the order of their keys.
     pub fn is_loose(&self, c: ClassId) -> bool {
         let class = &self.classes[c];
-        !class.listed && !class.measured && !class.foreign
+        let shows = class.listed || class.measured || self.is_known_to_strangers(c);
+        !shows && !class.foreign
     }
 
     /// Whether the collector may take values out of a class's tables, as far as is known now.
@@ -1040,6 +1066,10 @@ impl<'a> Flow<'a> {
     }
 
     fn lets_go(&self, c: ClassId, of: &[u8]) -> bool {
+        if self.is_strange(c) {
+            // What they hold is theirs to lose.
+            return false;
+        }
         let metas = self.classes_of(&self.locs[self.classes[c].meta].ty);
         metas.into_iter().any(|m| {
             let mode = self.find_field(m, b"__mode");
@@ -1112,6 +1142,14 @@ impl<'a> Flow<'a> {
         let Owner::Class(c) = owner else {
             return Some(self.metas_of(owner));
         };
+        if self.is_strange(c) {
+            // Whatever it is, and whatever its metamethods do.
+            self.hand_over(key);
+            self.touch(site);
+            self.raise();
+            result.join(&self.anything().unwrap_or_default());
+            return None;
+        }
         let own = match key.one_string() {
             Some(name) => self.own_field(c, &name.clone(), site),
             None => self.own_key(c, key),
@@ -1168,7 +1206,17 @@ impl<'a> Flow<'a> {
 
     /// Stores into a class without metamethods.
     pub fn set_own(&mut self, c: ClassId, key: &Ty, value: &Ty, site: usize) {
-        if c == self.class(lib::LOADERS.at()) {
+        if self.is_strange(c) {
+            // It may be one of the program's own, where the value may not belong.
+            self.hand_over(key);
+            self.hand_over(value);
+            self.touch(site);
+            self.raise();
+            return;
+        }
+        if self.strangers.is_some() {
+            // A `require` asks what became of the searchers.
+        } else if c == self.class(lib::LOADERS.at()) {
             // Nobody would ask it.
             self.doubt(site, "a searcher added to package.loaders, though modules are found when the program is compiled");
         }
@@ -1176,6 +1224,7 @@ impl<'a> Flow<'a> {
         if lib::library("package").is_some_and(|package| c == self.class(package.at()))
             && key.has(STR)
             && key.strings().is_none_or(may_be_loaders)
+            && self.strangers.is_none()
         {
             self.doubt(
                 site,
@@ -1241,6 +1290,12 @@ impl<'a> Flow<'a> {
             let mut handled: Vec<(Ty, Ty)> = Vec::new();
             for owner in owners[at..].iter().copied() {
                 at += 1;
+                if let Owner::Class(c) = owner
+                    && self.is_strange(c)
+                {
+                    self.set_own(c, key, value, site);
+                    continue;
+                }
                 let metas = self.metas_of(owner);
                 if let Owner::Class(c) = owner {
                     self.set_own(c, key, value, site);
@@ -1387,6 +1442,9 @@ impl<'a> Flow<'a> {
 
     /// Calls every function a value can be. `escapes`: the call goes through the function's value.
     pub fn call(&mut self, callee: &Ty, args: &Many, site: usize, escapes: bool) -> Many {
+        if let Some(given) = self.call_strange(callee, args, site, escapes) {
+            return given;
+        }
         if callee.functions().iter().any(|f| *f >= HOST) {
             self.host_calls.insert(site);
             if self.open {
@@ -1431,7 +1489,7 @@ impl<'a> Flow<'a> {
                 Some(self.call_host(function, args, site))
             } else if function >= BUILTIN {
                 self.within += 1;
-                let given = self.builtin(function - BUILTIN, args, site);
+                let given = self.telling(args, site, |f| f.builtin(function - BUILTIN, args, site));
                 self.within -= 1;
                 given
             } else {
@@ -1492,6 +1550,7 @@ impl<'a> Flow<'a> {
         if self.hir.funcs[f].vararg {
             self.pass_extra(f, &args.skip(params.len()));
         }
+        self.raise_as(f);
         self.results(f)
     }
 
@@ -2003,6 +2062,9 @@ impl<'a> Flow<'a> {
     /// for the value.
     fn copy_fields(&mut self, to: &Ty, from: &Ty, key: &Ty, value: &Ty, site: usize) {
         let owners = self.owners(to);
+        if self.may_be_strange(to) || self.may_be_strange(from) {
+            return self.set_key(to, key, value, site);
+        }
         for owner in &owners {
             let metas = self.metas_of(*owner);
             if !self

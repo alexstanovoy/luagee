@@ -765,7 +765,8 @@ fn watches_collection(flow: &Flow<'_>) -> bool {
     let computed = |m: ClassId| {
         flow.classes[m].dynamic && ty(flow.classes[m].named).has(ty::FUNC | ty::TABLE | ty::USER)
     };
-    let finalizers = flow.classes_of(ty(flow.classes[0].meta));
+    let mut finalizers = flow.classes_of(ty(flow.classes[0].meta));
+    finalizers.retain(|m| !flow.is_strange(*m));
     let mut live = (0..flow.classes.len()).filter(|c| flow.class(*c) == *c);
     flow.classes.iter().any(named)
         || finalizers.into_iter().any(computed)
