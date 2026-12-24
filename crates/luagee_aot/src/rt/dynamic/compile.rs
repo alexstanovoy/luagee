@@ -12,15 +12,14 @@ use super::unit::{Capture, Function, Op, Place, Target, Unit, Want};
 /// Items of a constructor are stored so many at a time, as the interpreter does.
 const ITEMS: u32 = 50;
 
-/// A block under way: its variables, and its labels.
-#[derive(Default)]
+/// A block under way: its variables' names, and its labels.
 struct Scope {
-    names: Vec<(Box<[u8]>, Place)>,
-    labels: Vec<Label>,
+    names: Vec<Box<[u8]>>,
+    labels: HashMap<Box<[u8]>, Label>,
 }
 
+#[derive(Default)]
 struct Label {
-    name: Box<[u8]>,
     /// Where it is, once that is known, and how much lies on the stack there.
     at: Option<(Target, Place)>,
     /// The jumps to it: a [`Op::Cut`] and a [`Op::Jump`] each.
@@ -44,7 +43,8 @@ struct Under {
     captures: Vec<Capture>,
     scopes: Vec<Scope>,
     loops: Vec<Loop>,
-    captured: Vec<Box<[u8]>>,
+    /// The names of what it captures.
+    captured: HashMap<Box<[u8]>, u32>,
     /// How much lies on the stack.
     height: Place,
 }
@@ -58,6 +58,9 @@ pub(super) struct Compiler<'a> {
     constant_numbers: HashMap<Box<[u8]>, u32>,
     functions: Vec<Function>,
     under: Vec<Under>,
+    /// Every variable there is, by its name, the innermost last: how many functions its own is in, and its place there.
+    /// A source is paid for by its length, so nothing here may take longer the more variables or labels there are.
+    variables: HashMap<Box<[u8]>, Vec<(usize, Place)>>,
 }
 
 /// Compiles a chunk with a name.
@@ -71,6 +74,7 @@ pub(super) fn compile(vm: &mut Vm, slot: u32, source: Value, shown: String, tree
         constant_numbers: HashMap::new(),
         functions: Vec::new(),
         under: Vec::new(),
+        variables: HashMap::new(),
     };
     compiler.function(&[], true, &tree.block, (0, tree.end_line));
     Unit {
@@ -201,26 +205,24 @@ impl Compiler<'_> {
 
     /// Where the function under way finds a variable; what it does not have yet it captures.
     fn find(&mut self, name: &[u8]) -> Option<Capture> {
-        self.find_from(self.under.len() - 1, name)
-    }
-
-    fn find_from(&mut self, level: usize, name: &[u8]) -> Option<Capture> {
+        let level = self.under.len() - 1;
+        let &(owner, place) = self.variables.get(name)?.last()?;
+        if owner == level {
+            return Some(Capture::Local(place));
+        }
         // From the innermost function that has it, each one further in captures it.
-        let has = |under: &Under| {
-            let mut names = under.scopes.iter().rev().flat_map(|s| s.names.iter().rev());
-            let place = names.find(|(known, _)| **known == *name);
-            place.map(|(_, place)| Capture::Local(*place)).or_else(|| {
-                let known = under.captured.iter().position(|known| **known == *name)?;
-                Some(Capture::Captured(known as u32))
-            })
-        };
-        let (owner, mut found) = (0..=level)
+        let known = (owner + 1..=level)
             .rev()
-            .find_map(|i| Some((i, has(&self.under[i])?)))?;
-        for under in &mut self.under[owner + 1..=level] {
-            under.captured.push(name.into());
+            .find_map(|i| Some((i, *self.under[i].captured.get(name)?)));
+        let (from, mut found) = match known {
+            Some((i, number)) => (i, Capture::Captured(number)),
+            None => (owner, Capture::Local(place)),
+        };
+        for under in &mut self.under[from + 1..=level] {
+            let number = under.captures.len() as u32;
+            under.captured.insert(name.into(), number);
             under.captures.push(found);
-            found = Capture::Captured(under.captured.len() as u32 - 1);
+            found = Capture::Captured(number);
         }
         Some(found)
     }
@@ -228,7 +230,10 @@ impl Compiler<'_> {
     /// Makes a variable of what lies at a place.
     fn declare(&mut self, name: &[u8], place: Place) {
         let scope = self.f().scopes.last_mut().expect("a block is open");
-        scope.names.push((name.into(), place));
+        scope.names.push(name.into());
+        let level = self.under.len() - 1;
+        let same = self.variables.entry(name.into()).or_default();
+        same.push((level, place));
     }
 
     // --- functions and blocks -------------------------------------------------------------------------------
@@ -259,6 +264,7 @@ impl Compiler<'_> {
         self.statements(body, false);
         let height = self.height();
         self.emit(Op::Return(height), end_line, 0);
+        self.leave();
         let under = self.under.pop().expect("pushed above");
         self.functions[number as usize] = Function {
             ops: under.ops.into(),
@@ -277,17 +283,18 @@ impl Compiler<'_> {
             let Statement::Label { name, .. } = statement else {
                 return None;
             };
-            Some(Label {
-                name: name.clone(),
-                at: None,
-                jumps: Vec::new(),
-            })
+            Some((name.clone(), Label::default()))
         });
-        let labels = labels.collect();
-        self.f().scopes.push(Scope {
-            labels,
-            ..Scope::default()
-        });
+        let (names, labels) = (Vec::new(), labels.collect());
+        self.f().scopes.push(Scope { names, labels });
+    }
+
+    /// The end of the innermost block: its names mean again what they did before.
+    fn leave(&mut self) {
+        let scope = self.f().scopes.pop().expect("a block is open");
+        for name in scope.names {
+            self.variables.get_mut(&name).and_then(Vec::pop);
+        }
     }
 
     fn block(&mut self, block: &Block, line: u32) {
@@ -299,7 +306,7 @@ impl Compiler<'_> {
 
     /// The end of the innermost block: its variables go.
     fn close(&mut self, height: Place, line: u32) {
-        self.f().scopes.pop();
+        self.leave();
         self.cut(height, line);
     }
 
@@ -313,12 +320,13 @@ impl Compiler<'_> {
     /// The statements of the block that is open. `tested`: what comes after them still sees its variables.
     fn statements(&mut self, block: &Block, tested: bool) {
         let base = self.height();
+        let is_label = |statement: &&Statement| matches!(statement, Statement::Label { .. });
+        let labels = block.statements.iter().rev().take_while(is_label).count();
+        let last = block.statements.len() - labels;
         for (i, statement) in block.statements.iter().enumerate() {
             if let Statement::Label { name, line } = statement {
                 // A label at the end of its block is outside of the variables declared before it.
-                let rest = &block.statements[i..];
-                let last = rest.iter().all(|s| matches!(s, Statement::Label { .. }));
-                if last && block.ret.is_none() && !tested {
+                if i >= last && block.ret.is_none() && !tested {
                     self.cut(base, *line);
                 }
                 self.label(name);
@@ -334,7 +342,7 @@ impl Compiler<'_> {
     fn label(&mut self, name: &[u8]) {
         let at = (self.here(), self.height());
         let scope = self.f().scopes.last_mut().expect("a block is open");
-        let label = scope.labels.iter_mut().find(|label| *label.name == *name);
+        let label = scope.labels.get_mut(name);
         let label = label.expect("collected as the block was opened");
         label.at = Some(at);
         for jump in std::mem::take(&mut label.jumps) {
@@ -352,10 +360,7 @@ impl Compiler<'_> {
         let jump = self.emit(Op::Cut(height), line, 0);
         self.emit(Op::Jump(0), line, 0);
         let mut scopes = self.f().scopes.iter_mut().rev();
-        let label = scopes.find_map(|scope| {
-            let mut labels = scope.labels.iter_mut();
-            labels.find(|label| *label.name == *name)
-        });
+        let label = scopes.find_map(|scope| scope.labels.get_mut(name));
         let label = label.expect("the interpreter found the label");
         match label.at {
             Some(at) => self.arrive(jump, at),
