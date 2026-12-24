@@ -517,7 +517,8 @@ impl Plan {
         };
         let (asked, mut asked_at) = self.leading_to(flow, &self.unsure);
         if strangers.in_coroutines || flow.bodies.iter().any(|f| asked[*f]) {
-            return left_at.clone();
+            // The first of a coroutine's calls is recorded if whoever makes it says so.
+            return left_at.union(&strangers.creations).copied().collect();
         }
         let (_, mut waiting) = self.leading_to(flow, &strangers.pauses);
         waiting.retain(|site| !strangers.pauses.contains(site));

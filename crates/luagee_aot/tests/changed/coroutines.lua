@@ -137,3 +137,28 @@ print(last(second))
 local third = made()
 run("coroutine.resume((...), {})", third)
 print(pcall(last, third))
+
+--- which functions are under way in a coroutine that compiled code made
+function step()
+  assert(loadstring("for level = 1, 5 do local i = debug.getinfo(level, 'Sl') print(level, i and i.linedefined, i and i.currentline) end --" .. tostring(1)))()
+end
+local function made(n)
+  local co = coroutine.create(function(n)
+    step()
+    return n + coroutine.yield(5)
+  end)
+  local _, first = coroutine.resume(co, n)
+  return first, select(2, coroutine.resume(co, 2))
+end
+local function wrapped(n)
+  local both = coroutine.wrap(function(n)
+    local kept = n + 1
+    step()
+    coroutine.yield(kept)
+    step()
+    return kept
+  end)
+  return both(n) + both()
+end
+print(made(1))
+print(wrapped(1))
