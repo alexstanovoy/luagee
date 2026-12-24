@@ -230,3 +230,37 @@ print(Config.level)
         ]
     );
 }
+
+/// A module that is not there when a program is built counts as absent, unless the author says that it may come.
+#[test]
+fn a_module_that_varies_may_turn_up_and_breaks_nothing() {
+    let text = "\
+local function fast() local ok, m = pcall(require, 'extra.fast') return ok and m.name or 'without' end
+print(fast())
+assert(loadstring('package.preload[\"extra.fast\"] = function() return { name = 5 } end --' .. tostring(1)))()
+print(fast())
+";
+    let programs = [Program {
+        name: "varying module".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    }];
+    let told = |group: &str, varies: &[&str]| {
+        let options = Options {
+            varies: varies.iter().map(|name| (*name).to_owned()).collect(),
+            ..Options::default()
+        };
+        let batch = Batch::build(group, &programs, &options);
+        let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+        assert_eq!(ended.printed, programs[0].interpret().printed);
+        told.lines().count()
+    };
+    assert_eq!(
+        told("changed_module_absent", &[]),
+        2,
+        "it is there, and is loaded"
+    );
+    let varies = ["package.loaded.extra.fast"];
+    assert_eq!(told("changed_module_varies", &varies), 0);
+}

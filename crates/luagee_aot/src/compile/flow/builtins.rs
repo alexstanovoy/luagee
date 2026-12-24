@@ -118,7 +118,8 @@ impl Flow<'_> {
     /// Calls whose meaning is in their place: the loaders, and what asks for the calling function.
     pub(super) fn special_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
         let told = given.clone();
-        let result = self.telling(&told, e.id, |flow| Some(flow.known_call(e, f, args, given)));
+        let walk = |flow: &mut Self| Some(flow.known_call(e, f, args, given));
+        let result = self.telling(f.single(), &told, e.id, walk);
         result.unwrap_or_default()
     }
 
@@ -358,14 +359,20 @@ impl Flow<'_> {
             self.by_value |= several;
             for name in self.chunk_names(args.first().unwrap_or(e).id, &path, "require of a module")
             {
-                result.join(&self.required(&name, e.id, several));
+                result.join(&self.required(&name, e.id, (several, false)));
             }
         }
         Many::one(result)
     }
 
-    /// The value of a module, whose code is found and compiled. `by_value`: `require` itself was not in sight.
-    pub(super) fn required(&mut self, name: &Name, site: usize, by_value: bool) -> Ty {
+    /// The value of a module, whose code is found and compiled. `by_value`: `require` itself was not in sight. `tried`:
+    /// the program goes on without it.
+    pub(super) fn required(
+        &mut self,
+        name: &Name,
+        site: usize,
+        (by_value, tried): (bool, bool),
+    ) -> Ty {
         // What the program itself puts into `package.loaded` comes before all.
         let loaded = self.own_field(lib::LOADED.at(), name, site).when(true);
         if let Some((library, _)) = lib::LIBRARIES[..lib::GLOBAL_LIBRARIES]
@@ -415,6 +422,10 @@ impl Flow<'_> {
                     }
                     None => return Ty::BOTTOM,
                 },
+                None if tried => {
+                    self.miss_module(site);
+                    return loaded;
+                }
                 // Whoever runs the program may find it.
                 None if self.leave_to_the_run() => return loaded,
                 None if loaded.is_bottom() => {
@@ -664,9 +675,11 @@ impl Flow<'_> {
         match (library, name) {
             ("_G", "collectgarbage") => {
                 self.collects.insert(site);
-                // The finalizers of strangers.
-                self.touch(site);
-                self.raise();
+                if may_collect(&args.get(0)) {
+                    // The finalizers of strangers.
+                    self.touch(site);
+                    self.raise();
+                }
             }
             ("coroutine", "resume") | ("", "wrap") => {
                 self.collects.insert(site);
@@ -963,8 +976,9 @@ impl Flow<'_> {
                 Many::any(ty)
             }
             "pcall" => {
-                let (mut given, theirs) =
-                    self.raising(|flow| flow.call(&first, &args.skip(1), site, false));
+                let (mut given, theirs) = self.raising(|flow| {
+                    flow.trying(&first, |flow| flow.call(&first, &args.skip(1), site, false))
+                });
                 if first.only(FUNC)
                     && first.single() == Some(builtin("_G", "require"))
                     && args
@@ -984,10 +998,11 @@ impl Flow<'_> {
                 Many::none()
             }
             "require" => {
+                let tried = self.is_tried();
                 let mut result = Ty::BOTTOM;
                 if first.has(STR) {
                     for name in self.chunk_names(site, &first.keep(STR), "require of a module") {
-                        result.join(&self.required(&name, site, true));
+                        result.join(&self.required(&name, site, (true, tried)));
                     }
                 }
                 self.by_value = true;
@@ -1009,8 +1024,9 @@ impl Flow<'_> {
             "xpcall" => {
                 let error = self.read(self.thrown);
                 let mut handled = self.call(&args.get(1), &Many::one(error), site, true);
-                let (given, theirs) =
-                    self.raising(|flow| flow.call(&first, &args.skip(2), site, false));
+                let (given, theirs) = self.raising(|flow| {
+                    flow.trying(&first, |flow| flow.call(&first, &args.skip(2), site, false))
+                });
                 if theirs {
                     let error = self.caught(theirs);
                     handled.join(&self.call(&args.get(1), &Many::one(error), site, true));
@@ -1622,6 +1638,19 @@ pub fn source_texts(source: &Ty) -> Option<Vec<Name>> {
     }
 }
 
+/// Whether `collectgarbage` may collect for this option, and does not only tell or set something.
+fn may_collect(option: &Ty) -> bool {
+    let others = [
+        &b"stop"[..],
+        b"restart",
+        b"count",
+        b"setpause",
+        b"setstepmul",
+    ];
+    let harmless = |options: &[Name]| options.iter().all(|option| others.contains(&&option[..]));
+    !(option.only(STR) && option.strings().is_some_and(harmless))
+}
+
 /// Whether a library function changes its first argument, which may be one of the program's own, past metamethods.
 fn writes_unseen(library: &str, name: &str) -> bool {
     matches!(
@@ -1634,6 +1663,13 @@ pub(super) fn is_loader(f: Obj) -> bool {
     static FUNCTIONS: LazyLock<[Obj; LOADERS.len()]> =
         LazyLock::new(|| LOADERS.map(|name| builtin("_G", name)));
     f >= BUILTIN && FUNCTIONS.contains(&f)
+}
+
+/// Loaders that give the function they make, or nil and why there is none.
+pub(super) fn gives_code(f: Obj) -> bool {
+    ["load", "loadstring", "loadfile"]
+        .iter()
+        .any(|name| builtin("_G", name) == f)
 }
 
 /// Functions that say first whether the call they make failed.

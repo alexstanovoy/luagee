@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, VarId};
 use super::super::map::{HashMap, HashSet};
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
+use super::builtins::gives_code;
 use super::host::Given;
 use super::order::Order;
 use super::{ClassId, Flow, GLOBALS, LocId, Many};
@@ -52,8 +53,11 @@ pub struct Strangers {
     pub varying: BTreeSet<LocId>,
     /// The call being walked asks for something only a run can tell.
     asks: bool,
-    /// The call being walked may raise an error of theirs.
+    /// The call being walked is one of `require` that a protected call makes itself.
+    tries: bool,
+    /// The call being walked may raise an error of theirs, and is a protected one.
     raises: bool,
+    protects: bool,
     /// The functions that may, and whether a coroutine's may.
     raising: HashMap<FuncId, LocId>,
     bodies_raise: LocId,
@@ -99,7 +103,9 @@ impl Flow<'_> {
             varies: varies.collect(),
             varying: BTreeSet::new(),
             asks: false,
+            tries: false,
             raises: false,
+            protects: false,
             raising: HashMap::default(),
             bodies_raise,
             environment,
@@ -285,16 +291,21 @@ impl Flow<'_> {
         if self.strangers.is_none() {
             return;
         }
-        let loc = self.raised_by(self.cur);
-        self.join(loc, &Ty::bool(true));
         if let Some(strangers) = &mut self.strangers {
             strangers.raises = true;
+            if strangers.protects {
+                // It is caught there, and no caller of this function sees it.
+                return;
+            }
         }
+        let loc = self.raised_by(self.cur);
+        self.join(loc, &Ty::bool(true));
     }
 
     /// Notes an error the program raises.
     pub(super) fn throw(&mut self, error: &Ty) {
-        if self.may_be_strange(error) {
+        // What may be a table of theirs may be anything; one of their functions is no more than that.
+        if error.classes().any(|class| self.is_strange(class)) {
             self.raise();
         } else {
             self.join(self.thrown, error);
@@ -338,17 +349,18 @@ impl Flow<'_> {
         }
     }
 
-    /// Walks a call, and tells whether it may raise an error of theirs.
+    /// Walks a call whose errors are caught, and tells whether it may raise one of theirs.
     pub(super) fn raising<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> (T, bool) {
-        let around = self.strangers.as_mut();
-        let around = around.is_some_and(|s| std::mem::take(&mut s.raises));
+        let around = self.strangers.as_mut().map(|strangers| {
+            let raises = std::mem::take(&mut strangers.raises);
+            (raises, std::mem::replace(&mut strangers.protects, true))
+        });
         let given = walk(self);
-        let Some(strangers) = &mut self.strangers else {
+        let (Some(strangers), Some((raised, protected))) = (&mut self.strangers, around) else {
             return (given, false);
         };
-        let raises = strangers.raises;
-        strangers.raises |= around;
-        (given, raises)
+        strangers.protects = protected;
+        (given, std::mem::replace(&mut strangers.raises, raised))
     }
 
     /// What a protected call may catch: errors of the program and the library, or any.
@@ -399,6 +411,29 @@ impl Flow<'_> {
         }
     }
 
+    /// Walks the call that a protected one makes of `function`.
+    pub(super) fn trying(&mut self, function: &Ty, walk: impl FnOnce(&mut Self) -> Many) -> Many {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.tries = function.single() == Some(super::builtins::builtin("_G", "require"));
+        }
+        let given = walk(self);
+        self.is_tried();
+        given
+    }
+
+    /// Whether the call of `require` being walked is one that a protected call makes: asked once.
+    pub(super) fn is_tried(&mut self) -> bool {
+        let strangers = self.strangers.as_mut();
+        strangers.is_some_and(|strangers| std::mem::take(&mut strangers.tries))
+    }
+
+    /// The program tries a module that is not there, and can do without. Whoever runs it may have that module after all:
+    /// the library then stores it in `package.loaded`, so the code that found nothing there is not compiled for that.
+    pub(super) fn miss_module(&mut self, site: usize) {
+        self.touch(site);
+        self.raise();
+    }
+
     /// Notes a function that a loader makes of a source in sight.
     pub(super) fn note_known_source(&mut self, site: usize, f: FuncId) {
         if let Some(strangers) = &mut self.strangers {
@@ -417,9 +452,11 @@ impl Flow<'_> {
         Many::one(known)
     }
 
-    /// Walks a call that may ask for something only a run can tell: then it gives anything besides.
+    /// Walks a call that may ask for something only a run can tell: then it gives anything besides, or code nobody knows
+    /// if that is all `function` ever gives.
     pub(super) fn telling(
         &mut self,
+        function: Option<Obj>,
         args: &Many,
         site: usize,
         walk: impl FnOnce(&mut Self) -> Option<Many>,
@@ -436,10 +473,23 @@ impl Flow<'_> {
         if !asks {
             return given;
         }
-        let mut any = self.call_stranger(args, site);
         if let Some(strangers) = &mut self.strangers {
             strangers.untold.insert(site);
         }
+        // To have a text made a function runs none of it. A function that reads one may be anybody's.
+        let loads = function.is_some_and(gives_code) && !args.get(0).has(ty::FUNC);
+        let mut any = match loads {
+            true => {
+                self.collects.insert(site);
+                self.host_calls.insert(site);
+                Many {
+                    vals: vec![Ty::obj(HOST).or(&Ty::NIL), Ty::STR],
+                    min: 1,
+                    rest: None,
+                }
+            }
+            false => self.call_stranger(args, site),
+        };
         any.join(&given.unwrap_or_default());
         Some(any)
     }
@@ -662,6 +712,15 @@ impl Flow<'_> {
             let mut parts = path.split(|b| *b == b'.').peekable();
             while let Some(part) = parts.next() {
                 let mut held = Ty::BOTTOM;
+                if classes == [lib::LOADED.at()] {
+                    // The name of a module may have dots of its own. One that turns up may be loaded or preloaded.
+                    let rest: Vec<&[u8]> = [part].into_iter().chain(parts.by_ref()).collect();
+                    let name = Name::from(rest.join(&b'.'));
+                    for table in [lib::LOADED, lib::PRELOAD] {
+                        found.insert(self.field(table.at(), &name));
+                    }
+                    break;
+                }
                 for c in std::mem::take(&mut classes) {
                     let loc = self.field(c, &Name::from(part));
                     held.join(&self.locs[loc].ty);

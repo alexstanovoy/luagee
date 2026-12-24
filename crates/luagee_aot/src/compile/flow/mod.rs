@@ -52,6 +52,8 @@ const WALKS: usize = 1000;
 /// Library functions one call can reach that are followed one by one, and how deep they may call one another.
 const FOLLOWED: usize = 8;
 const FEW: usize = 4;
+/// How many strings a concatenation of known ones may give before they count as unknown.
+const JOINED: usize = 8;
 const NESTED: u32 = 8;
 
 /// A place values are stored.
@@ -1509,7 +1511,8 @@ impl<'a> Flow<'a> {
                 Some(self.call_host(function, args, site))
             } else if function >= BUILTIN {
                 self.within += 1;
-                let given = self.telling(args, site, |f| f.builtin(function - BUILTIN, args, site));
+                let walk = |flow: &mut Self| flow.builtin(function - BUILTIN, args, site);
+                let given = self.telling(Some(function), args, site, walk);
                 self.within -= 1;
                 given
             } else {
@@ -2504,7 +2507,13 @@ impl<'a> Flow<'a> {
         // Anything else is an error, or has a metamethod.
         if !parts.iter().any(|part| part.has(TABLE | ty::USER)) {
             let fails = parts.iter().any(|part| !part.has(STR | NUM));
-            return if fails { Ty::BOTTOM } else { beginning(parts) };
+            // Which of its modules a program loads so matters to one that may load others.
+            let known = self.strangers.as_ref().and_then(|_| all_joined(parts));
+            return match known {
+                _ if fails => Ty::BOTTOM,
+                Some(texts) => texts,
+                None => beginning(parts),
+            };
         }
         let mut result = Ty::STR;
         let mut right = parts[parts.len() - 1].clone();
@@ -2670,6 +2679,30 @@ fn joined(parts: &[Ty]) -> Option<Vec<u8>> {
         }
     }
     (text.len() <= 1 << 12).then_some(text)
+}
+
+/// The strings a concatenation gives, when those of its parts are few and known.
+fn all_joined(parts: &[Ty]) -> Option<Ty> {
+    let mut texts = vec![Ty::string(&Name::from(&b""[..]))];
+    for part in parts {
+        let ends: Vec<Ty> = match part.strings() {
+            Some(names) if part.only(STR) => names.iter().map(Ty::string).collect(),
+            _ => vec![part.clone()],
+        };
+        if texts.len() * ends.len() > JOINED {
+            return None;
+        }
+        texts = texts
+            .iter()
+            .flat_map(|text| ends.iter().map(move |end| [text.clone(), end.clone()]))
+            .map(|pair| Some(Ty::string(&joined(&pair)?.into())))
+            .collect::<Option<_>>()?;
+    }
+    let mut all = Ty::BOTTOM;
+    texts.iter().for_each(|text| {
+        all.join(text);
+    });
+    Some(all)
 }
 
 /// The strings a concatenation of several parts gives, by what they begin with.

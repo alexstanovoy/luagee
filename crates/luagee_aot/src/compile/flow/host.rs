@@ -259,7 +259,7 @@ impl Flow<'_> {
             Some(Given::Require) => {
                 let mut result = Ty::BOTTOM;
                 for name in self.chunk_names(site, &args.get(0), "require of a module") {
-                    result.join(&self.required(&name, site, true));
+                    result.join(&self.required(&name, site, (true, false)));
                 }
                 return Many::one(result);
             }
