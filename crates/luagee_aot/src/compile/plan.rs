@@ -842,30 +842,18 @@ fn writes_at(flow: &Flow<'_>, e: &Expr) -> bool {
 }
 
 fn calls_builtin(callee: &Ty) -> bool {
-    // Numbers in, numbers out.
-    callee
-        .functions()
-        .iter()
-        .filter(|f| **f >= BUILTIN)
-        .any(|f| {
-            let named = lib::describe(Value::func(f - BUILTIN));
-            !matches!(named, Some(("math" | "bit", _)))
-                && !matches!(
-                    named,
-                    Some((
-                        _,
-                        "type"
-                            | "rawequal"
-                            | "rawget"
-                            | "ipairs"
-                            | "pairs"
-                            | "next"
-                            | "select"
-                            | "byte"
-                            | "len"
-                    ))
-                )
-        })
+    let mut builtins = callee.functions().iter().filter(|f| **f >= BUILTIN);
+    builtins.any(|f| match lib::describe(Value::func(f - BUILTIN)) {
+        // Numbers in, numbers out, but for one that writes digits.
+        Some(("bit", name)) => name == "tohex",
+        Some(("math", _)) => false,
+        Some((
+            _,
+            "type" | "rawequal" | "rawget" | "ipairs" | "pairs" | "next" | "select" | "byte"
+            | "len",
+        )) => false,
+        _ => true,
+    })
 }
 
 /// Whether an expression itself runs the collector, or code the analysis does not follow call by call.

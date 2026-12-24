@@ -670,7 +670,7 @@ fn a_program_fits_into_about_as_much_memory_as_on_the_interpreter() {
 }
 
 /// Programs that make far more than they keep, each in a place of its own.
-const WASTERS: [(&str, &str); 14] = [
+const WASTERS: [(&str, &str); 15] = [
     (
         "in a loop",
         "local n = 0; for i = 1, 3e5 do local t = { i, i }; n = n + #t end; print(n)",
@@ -682,6 +682,11 @@ const WASTERS: [(&str, &str); 14] = [
     (
         "long text in a loop",
         "local n = 0; for i = 1, 2e3 do local s = ('x'):rep(1e5 + i); n = n + #s end; print(n)",
+    ),
+    (
+        "hexadecimal digits in a loop",
+        // Kilobytes: a loop that never looks for garbage has 60,000 of them by then, and ends well for all that.
+        "local n = 0; for i = 1, 2e5 do n = n + #bit.tohex(i, 254) end; print(n, collectgarbage('count') < 5120)",
     ),
     (
         "arrays that grow in a loop",
@@ -829,6 +834,35 @@ fn texts_whose_lengths_add_up_to_more_than_32_bits_are_too_long_together() {
         ..Options::default()
     };
     let batch = Batch::build("past_32_bits", &programs, &options);
+    let expected = |program: &Program| program.interpret_within(options.limits).0;
+    batch.check(&programs, expected, &[&[]]);
+}
+
+/// Whoever uses it: a text that is too long is an error where it is made, and one that is not is none.
+#[test]
+fn hexadecimal_digits_nobody_uses_are_an_error_where_they_are_too_many() {
+    let programs = [
+        ("in the call itself", "bit.tohex(x, COUNT)"),
+        ("in a variable", "local unused = bit.tohex(x, COUNT)"),
+        ("in a table", "local unused = { bit.tohex(x, COUNT) }"),
+        (
+            "in a function",
+            "local function digits(x) return bit.tohex(x, COUNT) end; digits(x)",
+        ),
+        ("in a condition", "if bit.tohex(x, COUNT) then end"),
+    ]
+    .map(|(name, body)| {
+        let tried = [200, 101, 100, 8].map(|count| {
+            let body = body.replace("COUNT", &count.to_string());
+            format!("print(pcall(function(x) {body}; return 'no error' end, #arg))\n")
+        });
+        named(name, format!("local arg = {{ ... }}\n{}", tried.concat()))
+    });
+    let options = Options {
+        limits: Limits::DEFAULT.with_string_length(100),
+        ..Options::default()
+    };
+    let batch = Batch::build("digits", &programs, &options);
     let expected = |program: &Program| program.interpret_within(options.limits).0;
     batch.check(&programs, expected, &[&[]]);
 }

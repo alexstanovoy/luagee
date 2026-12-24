@@ -139,6 +139,7 @@ impl Emit<'_, '_> {
                 let two = matches!(name, "atan2" | "fmod" | "ldexp" | "pow");
                 args.len() > usize::from(two) && all(NUM) && !name.starts_with("random")
             }
+            Some(("bit", "tohex")) => fits && !args.is_empty() && all(NUM),
             Some(("bit", name)) => {
                 let two = matches!(name, "arshift" | "lshift" | "rol" | "ror" | "rshift");
                 args.len() > usize::from(two) && all(NUM)
