@@ -97,6 +97,8 @@ pub(crate) enum Op {
     Share(Place),
     /// The value on top becomes that of a captured variable, by its number.
     Check(u32, Whose),
+    /// All code takes the variable on top to have this value: functions made here that use it are others if it has not.
+    Expect(Value),
     /// Makes one of the program's functions, by its number among those that are made here.
     Function(u32),
     /// Makes a table of the values from a place on, by the number of its form.
@@ -118,8 +120,6 @@ pub(crate) enum Op {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Whose {
     Own,
-    /// One all code knows the value of.
-    Known,
     Captured,
 }
 
@@ -141,9 +141,17 @@ pub(crate) struct Made {
     pub index: Option<u32>,
     /// What compiled code captures, in its order.
     pub held: Box<[Capture]>,
-    /// What else it uses, for one that runs with variables of its own: where that is, and what it is if it is nowhere:
-    /// its value, or nil for a static value.
-    pub others: Box<[(Capture, Value)]>,
+    /// What else it uses, for one that runs with variables of its own.
+    pub others: Box<[Other]>,
+}
+
+/// A variable that compiled code finds without looking at the function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Other {
+    /// There is one of it, in a static place.
+    Static(Capture),
+    /// All code knows its value.
+    Known(Capture, Value),
 }
 
 /// How one of the program's tables is made of the values on the stack: they lie there in the order they are written.
@@ -236,8 +244,7 @@ impl Unit {
     /// The same of what says how functions and tables are made.
     fn making(&self) -> usize {
         let made = self.made.iter().map(|made| {
-            MADE + made.held.len() * size_of::<Capture>()
-                + made.others.len() * size_of::<(Capture, Value)>()
+            MADE + made.held.len() * size_of::<Capture>() + made.others.len() * size_of::<Other>()
         });
         let forms = self.forms.iter();
         let forms = forms.map(|form| MADE + form.parts.len() * size_of::<Part>());

@@ -11,7 +11,7 @@ use super::super::ty::{BUILTIN, NIL, Ty};
 use super::exits::{Exit, Exits, Slot, Step};
 use super::{Emit, fuel};
 use crate::rt::dynamic::own::Code;
-use crate::rt::dynamic::unit::{Capture, Form, Made, Op, Part, Place, Target, Want, Whose};
+use crate::rt::dynamic::unit::{Capture, Form, Made, Op, Other, Part, Place, Target, Want, Whose};
 use crate::rt::{self, Site, Value, lib};
 
 /// What compiled code does instead of calling a loader.
@@ -232,8 +232,10 @@ impl Lower<'_, '_, '_> {
         );
         self.op(Op::Local(place));
         if !own.starts_nil {
-            let whose = if known { Whose::Known } else { Whose::Own };
-            self.op(Op::Check(var as u32, whose));
+            self.op(Op::Check(var as u32, Whose::Own));
+            if known {
+                self.op(Op::Expect(self.constant(var)));
+            }
         }
         if let Store::Static(k) = store {
             self.op(Op::SetStatic(k as u32, Capture::Local(place)));
@@ -272,14 +274,11 @@ impl Lower<'_, '_, '_> {
         let held = plan.funcs[g].ups.len();
         let other = |lower: &Self, var: VarId| {
             let own = &plan.vars[var];
-            let at = lower.find(var);
-            let value = match (at, own.store) {
-                (Capture::Local(_), Store::Static(_)) => rt::TRUE,
-                (_, Store::Static(_)) => rt::NIL,
-                _ if own.known => lower.constant(var),
-                _ => rt::NIL,
-            };
-            (at, value)
+            match own.store {
+                Store::Static(_) => Other::Static(lower.find(var)),
+                _ if own.known => Other::Known(lower.find(var), lower.constant(var)),
+                store => unreachable!("compiled code captures a variable in a {store:?} place"),
+            }
         };
         let made = Made {
             function: g as u32,

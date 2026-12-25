@@ -10,8 +10,8 @@ use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
 use super::super::lib::LOADED as MODULES;
 use super::super::share::Shared;
-use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, TRUE, Value, Vm, num};
-use super::unit::{Capture, Function, Op, Place, Unit, Want, Whose};
+use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, Value, Vm, num};
+use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
 use super::{LOADED, Rest, unit_of};
 
 /// What an activation asks for.
@@ -311,11 +311,11 @@ impl Activation {
     }
 
     /// Where one of the program's own functions keeps a variable there is one of, if it is not the one compiled code
-    /// uses: a place on the stack, or a cell.
+    /// uses: a place on the stack, or what it captured: a cell, or a function that is found by its own name.
     fn other(&self, vm: &Vm, at: Capture) -> Option<Capture> {
         let is_other = match at {
             Capture::Local(_) => self.fresh,
-            Capture::Captured(i) => self.is_afresh(vm) && self.captured(vm, i).is_cell(),
+            Capture::Captured(i) => self.is_afresh(vm) && self.captured(vm, i) != NIL,
             Capture::Me => false,
         };
         is_other.then_some(at)
@@ -411,10 +411,11 @@ impl Activation {
             Op::Check(var, whose) => {
                 // Compiled code does not know the variables of a function that runs again.
                 if !self.fresh || whose == Whose::Captured {
-                    let fits = vm.stray_variable(var as usize, vm.stack[vm.top - 1])?;
-                    self.odd |= whose == Whose::Known && !fits;
+                    let value = vm.stack[vm.top - 1];
+                    vm.stray_variable(var as usize, value)?;
                 }
             }
+            Op::Expect(known) => self.odd |= !vm.is_same(vm.stack[vm.top - 1], known),
             Op::Burn(units) => vm.burn(i64::from(units))?,
             Op::Poll => vm.poll(&[])?,
             Op::Function(number) => self.make(vm, number)?,
@@ -748,14 +749,16 @@ impl Activation {
             });
         }
         if afresh {
-            for (capture, value) in &made.others {
-                held.push(match *capture {
-                    // One there is one of is where compiled code has it.
-                    Capture::Local(_) if *value == TRUE && !self.fresh => NIL,
-                    Capture::Local(place) => self.shared(vm, self.place(place)),
-                    Capture::Captured(i) if self.is_afresh(vm) => self.captured(vm, i),
-                    Capture::Captured(_) => *value,
-                    Capture::Me => me,
+            for other in &made.others {
+                let (Other::Static(capture) | Other::Known(capture, _)) = *other;
+                held.push(match (capture, *other) {
+                    // A static value is where compiled code has it.
+                    (Capture::Local(_), Other::Static(_)) if !self.fresh => NIL,
+                    (Capture::Local(place), _) => self.shared(vm, self.place(place)),
+                    (Capture::Captured(i), _) if self.is_afresh(vm) => self.captured(vm, i),
+                    (Capture::Captured(_), Other::Static(_)) => NIL,
+                    (Capture::Captured(_), Other::Known(_, value)) => value,
+                    (Capture::Me, _) => me,
                 });
             }
         }

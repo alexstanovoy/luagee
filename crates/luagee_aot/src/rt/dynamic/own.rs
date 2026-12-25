@@ -11,7 +11,7 @@ use super::super::error::{R, Site};
 use super::super::share::Shared;
 use super::super::value::{NIL, Value};
 use super::super::{SLOTS, Vm, num};
-use super::unit::{Capture, Form, Function, Made, Op, Part, Unit, Want, Whose};
+use super::unit::{Capture, Form, Function, Made, Op, Other, Part, Unit, Want, Whose};
 
 /// A function as the compiler hands it over.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -394,9 +394,13 @@ fn write_made(out: &mut Writer, made: &Made) {
         .iter()
         .for_each(|capture| write_capture(out, *capture));
     out.number(made.others.len());
-    for (capture, value) in &made.others {
+    for other in &made.others {
+        let (Other::Static(capture) | Other::Known(capture, _)) = other;
+        out.number(usize::from(matches!(other, Other::Known(..))));
         write_capture(out, *capture);
-        write_value(out, *value);
+        if let Other::Known(_, value) = other {
+            write_value(out, *value);
+        }
     }
 }
 
@@ -406,7 +410,10 @@ fn read_made(from: &mut Reader) -> Made {
         index: read_option(from),
         held: (0..from.number()).map(|_| read_capture(from)).collect(),
         others: (0..from.number())
-            .map(|_| (read_capture(from), read_value(from)))
+            .map(|_| match from.number() {
+                0 => Other::Static(read_capture(from)),
+                _ => Other::Known(read_capture(from), read_value(from)),
+            })
             .collect(),
     }
 }
@@ -556,7 +563,7 @@ fn numbered(op: Op) -> (usize, Vec<u32>) {
         Op::Once(function) => (54, vec![function]),
         Op::Key => (55, vec![]),
         Op::Check(var, Whose::Own) => (56, vec![var]),
-        Op::Check(var, Whose::Known) => (57, vec![var]),
+        Op::Expect(_) => (57, vec![]),
         Op::Check(var, Whose::Captured) => (58, vec![var]),
         Op::Sound(to) => (59, vec![to]),
         Op::Module(name, function) => (60, vec![name, function]),
@@ -568,7 +575,7 @@ fn write_op(out: &mut Writer, op: Op) {
     out.number(number);
     takes.iter().for_each(|n| out.number(*n as usize));
     match op {
-        Op::Constant(value) | Op::Fixed(value, _) => write_value(out, value),
+        Op::Constant(value) | Op::Fixed(value, _) | Op::Expect(value) => write_value(out, value),
         Op::Call(_, want) | Op::Rest(want) => write_want(out, want),
         Op::Static(_, place) | Op::SetStatic(_, place) => write_capture(out, place),
         _ => {}
@@ -633,7 +640,7 @@ fn read_op(from: &mut Reader) -> Op {
         54 => Op::Once(n()),
         55 => Op::Key,
         56 => Op::Check(n(), Whose::Own),
-        57 => Op::Check(n(), Whose::Known),
+        57 => Op::Expect(read_value(from)),
         58 => Op::Check(n(), Whose::Captured),
         59 => Op::Sound(n()),
         60 => Op::Module(n(), n()),
@@ -701,7 +708,7 @@ mod tests {
             Op::Me,
             Op::Share(2),
             Op::Check(40, Whose::Own),
-            Op::Check(41, Whose::Known),
+            Op::Expect(TRUE),
             Op::Check(42, Whose::Captured),
             Op::Sound(43),
             Op::Module(44, 45),
@@ -741,7 +748,10 @@ mod tests {
                 function: 7,
                 index: Some(0),
                 held: Box::new([Capture::Local(2), Capture::Captured(3), Capture::Me]),
-                others: Box::new([(Capture::Local(0), NIL), (Capture::Captured(1), TRUE)]),
+                others: Box::new([
+                    Other::Static(Capture::Local(0)),
+                    Other::Known(Capture::Captured(1), TRUE),
+                ]),
             }],
             forms: vec![Form {
                 number: 9 | 1 << 31,

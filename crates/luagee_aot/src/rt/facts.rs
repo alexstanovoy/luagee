@@ -724,14 +724,17 @@ impl Vm {
         })
     }
 
-    /// Code of the program that the evaluator runs is about to set a captured variable. Whether it is what compiled code
-    /// takes it to be.
-    pub fn stray_variable(&mut self, var: usize, value: Value) -> R<bool> {
+    /// Code of the program that the evaluator runs is about to set a captured variable.
+    pub fn stray_variable(&mut self, var: usize, value: Value) -> R<()> {
         self.watching(|vm, watch| {
             let place = watch.variables.get(var).map_or(0, |own| own.0);
             vm.hold_against(watch, place, value);
-            place == 0 || !watch.places[place as usize].broken
         })
+    }
+
+    /// Whether a value is one the compiler knows, to the sign of a zero.
+    pub(super) fn is_same(&self, value: Value, known: Value) -> bool {
+        value == known || value.is_str() && known.is_str() && self.raw_eq(value, known)
     }
 
     /// A value is about to come to one of the places that are no table's.
