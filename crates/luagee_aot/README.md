@@ -108,7 +108,7 @@ A program compiled with `--fuel` pays about one unit for each operation the inte
 
 The limit is the interpreter's `Limits::memory`, with its meaning: a collection that finds more alive ends the program, and between collections it may hold a quarter more. Tables, strings, closures, captured variables, coroutines with their code and stacks, buffers and what a host's objects say they retain all count, as does the room the runtime keeps for later. So does a text that is not done yet, whatever code of the program runs in the middle of it: the `__tostring` a format calls, the function of a `gsub`, the one that gives `load` its source. Whatever can be large is checked before it is allocated, so a program ends by its own limit and not by the system's. No `pcall` catches that; a host gets `Error::Limit(Limit::Memory)` and can go on with the interpreter, whose next call collects what the last one left.
 
-In a program that loads code, that code and what checks it count as well, and so does, while a source is read, its syntax tree: about as much as the interpreter counts for one.
+In a program that loads code, that code and what checks it count as well, as do the facts compiled code goes by and the instructions of functions that were left, and so does, while a source is read, its syntax tree: about as much as the interpreter counts for one.
 
 Making an object costs nothing more for all that: the collector counted bytes before there was a limit. What grows seldom (arenas, tables, stacks) looks at the limit when it grows, and text only from 64 KiB on. Programs need about as much memory as on the interpreter, and most need less.
 

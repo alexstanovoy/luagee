@@ -123,11 +123,13 @@ pub(crate) struct Loads {
 
 /// What an environment takes in its map, about.
 const ENVIRONMENT: usize = 16;
+/// What the place of a unit in a list counts as, the same on every system.
+const PLACE: usize = 8;
 
 impl Loads {
     pub(super) fn size(&self) -> usize {
         self.own.size()
-            + self.units.capacity() * size_of::<Option<Shared<Unit>>>()
+            + self.units.capacity() * PLACE
             + self.free.capacity() * size_of::<u32>()
             + self.interpreter_size
             + self.environments.len() * ENVIRONMENT

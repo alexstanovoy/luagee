@@ -290,7 +290,8 @@ impl Vm {
         let traces = x.traces.iter().chain([&x.trace]).map(trace::Trace::size);
         let buffers = x.scratch.capacity() + x.out.capacity() + x.cell_marks.capacity();
         let values = x.pins.capacity() + x.roots.capacity();
-        let hosted = x.hosted.size() + x.loads.size();
+        let watch = x.watch.as_ref().map_or(0, |watch| watch.size());
+        let hosted = x.hosted.size() + x.loads.size() + watch;
         bytes_of(&self.stack)
             + bytes_of(&self.s)
             + bytes_of(&self.n)

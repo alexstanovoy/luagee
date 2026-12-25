@@ -838,6 +838,23 @@ fn garbage_of_loaded_code_takes_no_memory_wherever_it_is_made() {
     check_wasters(&wasters(), &Batch::launcher(false));
 }
 
+/// The compiler plans no collection in a branch the program never takes, nor in a second run of what runs once.
+#[test]
+fn garbage_that_only_loaded_code_asks_for_takes_no_memory_wherever_it_is_made() {
+    let mut programs = Vec::new();
+    for (what, calls) in [("a branch", "waste() waste()"), ("a second run", "waste()")] {
+        for (name, body) in WASTERS {
+            let text = format!(
+                "function waste(all) if all then {body} end end {calls}\n\
+                 loadstring('waste(true) --' .. tostring(1))()"
+            );
+            programs.push(named(&format!("{name} in {what}"), text));
+        }
+    }
+    let batch = Batch::build("wasters_asked", &programs, &Options::default());
+    check_wasters(&programs, &batch);
+}
+
 /// Texts longer than a string may be, each made in another way; `s` and `t` have half of that.
 const LONG: [&str; 19] = [
     "s .. t .. 'x'",
@@ -935,4 +952,112 @@ fn hexadecimal_digits_nobody_uses_are_an_error_where_they_are_too_many() {
     let batch = Batch::build("digits", &programs, &options);
     let expected = |program: &Program| program.interpret_within(options.limits).0;
     batch.check(&programs, expected, &[&[]]);
+}
+
+// --- what a program that loads code needs besides -----------------------------------------------------------
+
+/// A program of many functions and globals that then does something, collects garbage a few times, and keeps texts of a
+/// thousand bytes until it has no more memory. Each ten are printed.
+fn filling(name: &str, does: &str) -> Program {
+    const FUNCTIONS: usize = 400;
+    let functions: String = (0..FUNCTIONS)
+        .map(|i| {
+            let body = "s = s .. n .. common if s == n then s = common end ".repeat(4);
+            format!("own{i} = {i} function f{i}(n) local s = own{i} {body} return s end f{i}(1) f{i}(2)\n")
+        })
+        .collect();
+    let text = format!(
+        "common = 1
+{functions}
+{does}
+for _ = 1, 4 do collectgarbage() end
+local texts = {{}}
+for i = 1, 1e5 do
+  texts[i] = ('x'):rep(990) .. i
+  if i % 10 == 0 then collectgarbage() print(i) end
+end
+"
+    );
+    named(name, text)
+}
+
+/// The runtime reads what the compiler took for granted once something is stored that may not fit, and the code of
+/// functions that are left. Both stay, and count for as long as they do, however often the collector has been by.
+#[test]
+fn what_is_read_for_loaded_code_counts_after_every_collection() {
+    let run = "local function run(text) assert(loadstring(text .. ' --' .. tostring(1)))() end";
+    let programs = [
+        // Nothing comes to any place there: a coroutine is given no value, and gives none.
+        (
+            "waits",
+            "run('local wait = coroutine.wrap(coroutine.yield) wait() wait()')",
+        ),
+        ("stores", "run('common = 1')"),
+        (
+            "leaves",
+            "run('common = {} for i = 0, 399 do pcall(_G[\"f\" .. i], i) end common = 1')",
+        ),
+    ];
+    let programs = programs.map(|(name, does)| filling(name, &format!("{run} {does}")));
+    let batch = Batch::build("facts", &programs, &Options::default());
+    let texts = support::each(&programs, |program| {
+        let ended = batch.run(program, &[("LUAGEE_AOT_MEMORY", "4194304")]);
+        let error = ended.error.as_deref();
+        assert_eq!(error, Some("out of memory"), "{}", told(program, &ended));
+        ended.printed.iter().filter(|b| **b == b'\n').count() * 10
+    });
+    let [waits, stores, leaves] = texts[..] else {
+        unreachable!("all were run");
+    };
+    assert!(
+        stores + 80 < waits,
+        "{stores} texts fit in beside the facts, {waits} without"
+    );
+    assert!(
+        leaves + 500 < stores,
+        "{leaves} texts fit in beside the code, {stores} without"
+    );
+}
+
+/// Userdata whose finalizers the program itself has, which make way for what comes after them.
+const FINALIZED: &str = "\
+local freed = 0
+local function make_proxies()
+  local tmp = {}
+  for i = 1, 60 do
+    local p = newproxy(true)
+    local m = getmetatable(p)
+    m.blob = string.rep('z', 16384) .. tostring(i)
+    m.__gc = function() freed = freed + 1 end
+    tmp[i] = p
+  end
+end
+make_proxies()
+local keep = {}
+for i = 1, 55 do keep[i] = string.rep('a', 16384) .. tostring(i) end
+print('done', #keep, freed)
+";
+
+/// A program needs no more memory for its own garbage because it may load code: the finalizers it has itself run
+/// whenever the collector finds something for them.
+#[test]
+fn finalizers_of_the_program_make_way_in_one_that_loads_code_as_in_any_other() {
+    let loads = format!("loadstring('return 1 --' .. tostring(1))()\n{FINALIZED}");
+    let programs = [
+        named("knows all", FINALIZED.to_owned()),
+        named("loads", loads),
+    ];
+    let batch = Batch::build("finalized", &programs, &Options::default());
+    for program in &programs {
+        for memory in ["1400000", "1600000", "2400000", "16000000"] {
+            let ended = batch.run(program, &[("LUAGEE_AOT_MEMORY", memory)]);
+            let expected = match memory {
+                // Nothing has to go.
+                "16000000" => ended.printed.clone(),
+                _ => b"done\t55\t60\n".to_vec(),
+            };
+            assert_eq!(ended.error, None, "{memory}: {}", told(program, &ended));
+            assert_eq!(ended.printed, expected, "{memory}: {}", program.name);
+        }
+    }
 }

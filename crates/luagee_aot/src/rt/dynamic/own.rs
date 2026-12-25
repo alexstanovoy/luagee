@@ -11,6 +11,7 @@ use super::super::error::{R, Site};
 use super::super::share::Shared;
 use super::super::value::{NIL, Value};
 use super::super::{SLOTS, Vm, num};
+use super::PLACE;
 use super::unit::{Capture, Form, Function, Made, Op, Other, Part, Unit, Want, Whose};
 
 /// A function as the compiler hands it over.
@@ -31,12 +32,13 @@ pub(super) struct Own {
     /// Where each function begins.
     starts: Vec<u32>,
     units: Vec<Option<Shared<Unit>>>,
+    /// The bytes those take that were needed.
+    read: usize,
 }
 
 impl Own {
     pub fn size(&self) -> usize {
-        self.starts.capacity() * size_of::<u32>()
-            + self.units.capacity() * size_of::<Option<Shared<Unit>>>()
+        self.starts.capacity() * size_of::<u32>() + self.units.capacity() * PLACE + self.read
     }
 }
 
@@ -61,10 +63,11 @@ impl Vm {
         };
         if self.x.loads.own.starts.is_empty() {
             let count = program.protos.len();
-            self.admit(count * size_of::<(u32, Option<Shared<Unit>>)>())?;
+            self.admit(count * (size_of::<u32>() + PLACE))?;
             let own = Own {
                 starts: starts(watched.code),
                 units: vec![None; count],
+                read: 0,
             };
             self.count_aside(own.size() as isize);
             self.x.loads.own = own;
@@ -77,6 +80,7 @@ impl Vm {
         self.admit(LEAST + code.len() * READ)?;
         let proto = &program.protos[f];
         let unit = unit(read(code), watched.texts, (proto.line, proto.end_line));
+        self.x.loads.own.read += unit.size();
         self.count_aside(unit.size() as isize);
         let unit = Shared::new(unit);
         self.x.loads.own.units[f] = Some(Shared::clone(&unit));

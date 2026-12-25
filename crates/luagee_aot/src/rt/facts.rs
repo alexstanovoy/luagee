@@ -252,7 +252,7 @@ impl Watch {
     }
 
     /// The bytes it takes, counted the same on every system.
-    fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         let kinds = self.kinds.iter();
         let kinds = kinds.map(|k| 12 + 2 * k.texts.len() + k.tables.len() + k.functions.len());
         let classes = self.classes.iter();
