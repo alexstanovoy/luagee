@@ -1,9 +1,10 @@
 //! Rust-hosted callback probe verifying `vm.fuel_left()` observations mid-segment across `luagee` and `luagee_aot`
-//! (both closed and open modes, across two hash seeds).
+//! (closed and open modes, two hash seeds, and incremental GC stress).
 //!
-//! Compiles a small self-contained Rust runner binary under `CARGO_TARGET_TMPDIR/aot` that links both `luagee` and
+//! Compiles the standalone runner in `hosted_runner.rs` under `CARGO_TARGET_TMPDIR/aot`, linking both `luagee` and
 //! `luagee_aot` with the `fuel` feature enabled, so this probe runs even when the outer test crate is compiled without
-//! `--all-features`.
+//! `--all-features`. Under `tools/wasm.sh aot` this hosted probe still runs natively because `cargo run` executes on
+//! the host.
 
 use std::path::Path;
 use std::process::Command;
@@ -11,10 +12,13 @@ use std::process::Command;
 use luagee_aot::compile::emit::Options;
 use luagee_aot::compile::{Entry, Folders, Given, Host, Source, compile_hosted};
 
-use super::report::{CheckpointObservation, ContractClass, ProgramMeasurement};
+use crate::support::{INTERP_SEEDS, SCRUBBED_AOT_ENV};
+
+use super::report::{CheckpointObservation, ContractClass, ModeOmission, ProgramMeasurement};
 
 const PROBE_NAME: &str = "probe/host_callback_fuel_left";
 const CHUNK_NAME: &str = "host_callback_fuel_left";
+const HOST_RUNNER_MAIN: &str = include_str!("hosted_runner.rs");
 
 const HOST_CALLBACK_SCRIPT: &str = r#"
 local function work(n)
@@ -58,237 +62,11 @@ print(a, b, branch_sum, ok, type(err), loop_sum)
 ObserveFuel("done")
 "#;
 
-const HOST_RUNNER_MAIN: &str = r#"#![forbid(unsafe_code)]
-
-mod closed_prog;
-mod open_prog;
-
-use std::sync::{Arc, Mutex};
-
-const CHUNK_NAME: &str = "host_callback_fuel_left";
-const BUDGET: u64 = 1 << 40;
-const SEEDS: [[u64; 2]; 2] = [
-    [0, 0],
-    [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210],
-];
-
-const SCRIPT: &str = include_str!("script.lua");
-
-#[derive(Debug, PartialEq, Eq)]
-struct RunOutcome {
-    printed: Vec<u8>,
-    total_spent: u64,
-    checkpoints: Vec<(String, u64)>,
+/// Exposes the hosted probe's Lua source so contract-tag unit tests can audit it alongside the process corpus.
+#[must_use]
+pub fn script_source() -> &'static str {
+    HOST_CALLBACK_SCRIPT
 }
-
-fn run_interp(hash: [u64; 2]) -> RunOutcome {
-    let limits = luagee::Limits::DEFAULT
-        .with_call_depth(200)
-        .with_fuel_per_call(BUDGET)
-        .with_fuel_per_tick(BUDGET);
-    let mut lua = luagee::Lua::new(limits, luagee::Keys { hash, random: 0 })
-        .expect("interpreter");
-    let printed = Arc::new(Mutex::new(Vec::new()));
-    let sink = printed.clone();
-    lua.set_print(Box::new(move |bytes| {
-        sink.lock().expect("sink").extend_from_slice(bytes);
-    }));
-    let checkpoints = Arc::new(Mutex::new(Vec::new()));
-    let log = checkpoints.clone();
-    let observe: luagee::HostFunction = Arc::new(move |vm, args| {
-        let tag_id = vm.check_string(args, 0)?;
-        let tag = String::from_utf8_lossy(
-            vm.bytes(luagee::Value::String(tag_id)).unwrap_or_default(),
-        )
-        .into_owned();
-        let spent = BUDGET.saturating_sub(vm.fuel_left());
-        log.lock().expect("log").push((tag, spent));
-        Ok(0)
-    });
-    let observe = lua.function("ObserveFuel", observe).expect("host function");
-    lua.set_global("ObserveFuel", observe).expect("set global");
-    let chunk = lua.load(CHUNK_NAME, SCRIPT.as_bytes()).expect("load chunk");
-    let (res, total_spent) =
-        lua.call_with_budget(chunk, &[], BUDGET, luagee::Limit::FuelPerCall, false);
-    res.expect("interp execution succeeded");
-    drop(lua);
-    let printed = Arc::into_inner(printed)
-        .expect("unique print")
-        .into_inner()
-        .expect("lock");
-    let checkpoints = Arc::into_inner(checkpoints)
-        .expect("unique log")
-        .into_inner()
-        .expect("lock");
-    RunOutcome {
-        printed,
-        total_spent,
-        checkpoints,
-    }
-}
-
-fn run_aot(program: &'static luagee_aot::rt::Program, hash: [u64; 2]) -> RunOutcome {
-    let limits = luagee_aot::host::Limits::DEFAULT
-        .with_call_depth(200)
-        .with_fuel_per_call(BUDGET)
-        .with_fuel_per_tick(BUDGET);
-    let stack = luagee_aot::host::stack_size(&limits);
-    std::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(move || {
-            let mut lua = luagee_aot::host::Lua::open(
-                program,
-                limits,
-                luagee_aot::host::Keys { hash, random: 0 },
-            );
-            let printed = Arc::new(Mutex::new(Vec::new()));
-            let sink = printed.clone();
-            lua.set_print(Box::new(move |bytes| {
-                sink.lock().expect("sink").extend_from_slice(bytes);
-            }));
-            let checkpoints = Arc::new(Mutex::new(Vec::new()));
-            let log = checkpoints.clone();
-            let observe: luagee_aot::host::HostFunction = Arc::new(move |vm, args| {
-                let tag_id = vm.check_string(args, 0)?;
-                let tag = String::from_utf8_lossy(
-                    vm.bytes(luagee_aot::host::Value::String(tag_id))
-                        .unwrap_or_default(),
-                )
-                .into_owned();
-                let spent = BUDGET.saturating_sub(vm.fuel_left());
-                log.lock().expect("log").push((tag, spent));
-                Ok(0)
-            });
-            let observe = lua.function("ObserveFuel", observe).expect("host function");
-            lua.set_global("ObserveFuel", observe).expect("set global");
-            let chunk = lua.load(CHUNK_NAME, SCRIPT.as_bytes()).expect("load chunk");
-            let (res, total_spent) = lua.call_with_budget(
-                chunk,
-                &[],
-                BUDGET,
-                luagee_aot::host::Limit::FuelPerCall,
-                false,
-            );
-            res.expect("aot execution succeeded");
-            drop(lua);
-            let printed = Arc::into_inner(printed)
-                .expect("unique print")
-                .into_inner()
-                .expect("lock");
-            let checkpoints = Arc::into_inner(checkpoints)
-                .expect("unique log")
-                .into_inner()
-                .expect("lock");
-            RunOutcome {
-                printed,
-                total_spent,
-                checkpoints,
-            }
-        })
-        .expect("spawn thread")
-        .join()
-        .expect("join thread")
-}
-
-fn check_monotonic(label: &str, outcome: &RunOutcome) {
-    assert!(outcome.total_spent > 0, "{label}: total_spent must be > 0");
-    assert!(
-        !outcome.checkpoints.is_empty(),
-        "{label}: expected non-empty checkpoints"
-    );
-    let mut prev = 0u64;
-    for (tag, spent) in &outcome.checkpoints {
-        assert!(*spent > 0, "{label}: checkpoint `{tag}` observed 0 spent");
-        assert!(
-            *spent >= prev,
-            "{label}: checkpoint `{tag}` regressed ({spent} < {prev})"
-        );
-        assert!(
-            *spent <= outcome.total_spent,
-            "{label}: checkpoint `{tag}` exceeded total ({spent} > {})",
-            outcome.total_spent
-        );
-        prev = *spent;
-    }
-    let first = outcome.checkpoints.first().expect("first").1;
-    let last = outcome.checkpoints.last().expect("last").1;
-    assert!(
-        last > first,
-        "{label}: fuel_left did not advance across script ({first} -> {last})"
-    );
-}
-
-fn main() {
-    let interp_a = run_interp(SEEDS[0]);
-    let interp_b = run_interp(SEEDS[1]);
-    let closed_a = run_aot(&closed_prog::PROGRAM, SEEDS[0]);
-    let closed_b = run_aot(&closed_prog::PROGRAM, SEEDS[1]);
-    let open_a = run_aot(&open_prog::PROGRAM, SEEDS[0]);
-    let open_b = run_aot(&open_prog::PROGRAM, SEEDS[1]);
-
-    // Repeatability check on both engines.
-    assert_eq!(interp_a, run_interp(SEEDS[0]), "interp host run not deterministic");
-    assert_eq!(
-        closed_a,
-        run_aot(&closed_prog::PROGRAM, SEEDS[0]),
-        "aot closed host run not deterministic"
-    );
-    assert_eq!(
-        open_a,
-        run_aot(&open_prog::PROGRAM, SEEDS[0]),
-        "aot open host run not deterministic"
-    );
-
-    let all = [
-        ("interp_a", &interp_a),
-        ("interp_b", &interp_b),
-        ("closed_a", &closed_a),
-        ("closed_b", &closed_b),
-        ("open_a", &open_a),
-        ("open_b", &open_b),
-    ];
-    let expected_tags: Vec<&str> = interp_a
-        .checkpoints
-        .iter()
-        .map(|(tag, _)| tag.as_str())
-        .collect();
-    for (label, outcome) in all {
-        check_monotonic(label, outcome);
-        assert_eq!(
-            outcome.printed, interp_a.printed,
-            "{label}: stdout mismatch vs interp_a"
-        );
-        let tags: Vec<&str> = outcome
-            .checkpoints
-            .iter()
-            .map(|(tag, _)| tag.as_str())
-            .collect();
-        assert_eq!(tags, expected_tags, "{label}: checkpoint tag order mismatch");
-    }
-
-    println!(
-        "TOTAL\t{}\t{}\t{}\t{}\t{}\t{}",
-        interp_a.total_spent,
-        interp_b.total_spent,
-        closed_a.total_spent,
-        closed_b.total_spent,
-        open_a.total_spent,
-        open_b.total_spent,
-    );
-    for (idx, tag) in expected_tags.iter().enumerate() {
-        println!(
-            "CP\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            tag,
-            interp_a.checkpoints[idx].1,
-            interp_b.checkpoints[idx].1,
-            closed_a.checkpoints[idx].1,
-            closed_b.checkpoints[idx].1,
-            open_a.checkpoints[idx].1,
-            open_b.checkpoints[idx].1,
-        );
-    }
-}
-"#;
 
 fn translate_hosted(loads_more: bool) -> String {
     let host = Host {
@@ -337,8 +115,10 @@ pub fn measure_host_callback_probe() -> ProgramMeasurement {
 
     let closed_rs = translate_hosted(false);
     let open_rs = translate_hosted(true);
+    let seeds_rs = format!("pub const SEEDS: [[u64; 2]; 2] = {INTERP_SEEDS:?};\n");
     write_if_changed(&folder.join("src/closed_prog.rs"), &closed_rs);
     write_if_changed(&folder.join("src/open_prog.rs"), &open_rs);
+    write_if_changed(&folder.join("src/seeds.rs"), &seeds_rs);
     write_if_changed(&folder.join("src/script.lua"), HOST_CALLBACK_SCRIPT);
     write_if_changed(&folder.join("src/main.rs"), HOST_RUNNER_MAIN);
 
@@ -354,7 +134,11 @@ pub fn measure_host_callback_probe() -> ProgramMeasurement {
     write_if_changed(&folder.join("Cargo.toml"), &manifest);
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
+    let mut cmd = Command::new(cargo);
+    for var in SCRUBBED_AOT_ENV {
+        cmd.env_remove(var);
+    }
+    let output = cmd
         .args(["run", "--offline", "--quiet", "--manifest-path"])
         .arg(folder.join("Cargo.toml"))
         .arg("--target-dir")
@@ -372,21 +156,22 @@ pub fn measure_host_callback_probe() -> ProgramMeasurement {
 }
 
 fn parse_host_probe_output(stdout: &str) -> ProgramMeasurement {
-    let mut totals: Option<[u64; 6]> = None;
+    let mut totals: Option<[u64; 8]> = None;
     let mut checkpoints = Vec::new();
     for line in stdout.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.first().copied() {
-            Some("TOTAL") if fields.len() == 7 => {
+            Some("TOTAL") if fields.len() == 9 => {
                 let parsed: Vec<u64> = fields[1..]
                     .iter()
                     .map(|field| field.parse().expect("u64 total"))
                     .collect();
                 totals = Some([
-                    parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5],
+                    parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5], parsed[6],
+                    parsed[7],
                 ]);
             }
-            Some("CP") if fields.len() == 8 => {
+            Some("CP") if fields.len() == 10 => {
                 let parsed: Vec<u64> = fields[2..]
                     .iter()
                     .map(|field| field.parse().expect("u64 checkpoint"))
@@ -395,17 +180,27 @@ fn parse_host_probe_output(stdout: &str) -> ProgramMeasurement {
                     tag: fields[1].to_owned(),
                     interp_seed_a: parsed[0],
                     interp_seed_b: parsed[1],
-                    aot_closed_seed_a: parsed[2],
-                    aot_closed_seed_b: parsed[3],
-                    aot_open_seed_a: parsed[4],
-                    aot_open_seed_b: parsed[5],
+                    interp_gc_stress: parsed[2],
+                    aot_closed_seed_a: parsed[3],
+                    aot_closed_seed_b: parsed[4],
+                    aot_open_seed_a: parsed[5],
+                    aot_open_seed_b: parsed[6],
+                    aot_open_gc_stress: parsed[7],
                 });
             }
             _ => panic!("unexpected host probe output line: {line:?}"),
         }
     }
-    let [interp_a, interp_b, closed_a, closed_b, open_a, open_b] =
-        totals.expect("missing TOTAL line from host callback probe");
+    let [
+        interp_a,
+        interp_b,
+        interp_stress,
+        closed_a,
+        closed_b,
+        open_a,
+        open_b,
+        open_stress,
+    ] = totals.expect("missing TOTAL line from host callback probe");
     assert!(
         !checkpoints.is_empty(),
         "host callback probe returned zero checkpoints"
@@ -415,12 +210,19 @@ fn parse_host_probe_output(stdout: &str) -> ProgramMeasurement {
         contract: ContractClass::InContract,
         interp_seed_a: interp_a,
         interp_seed_b: interp_b,
+        interp_gc_stress: Some(interp_stress),
         aot_closed_seed_a: Some(closed_a),
         aot_closed_seed_b: Some(closed_b),
         aot_open_seed_a: open_a,
         aot_open_seed_b: open_b,
-        // `luagee_aot::host::Lua` does not expose `LUAGEE_AOT_LEAVE` deopt injection.
-        aot_left: None,
+        aot_open_gc_stress: Some(open_stress),
+        // Known gap: `luagee_aot::host::Lua` does not yet expose `leave_every` deopt injection, so hosted mid-segment
+        // leaving cannot be measured without touching production `host::Lua` APIs. Tracked via `HostedNoLeaveControl`.
+        aot_left_unmasked: None,
+        aot_left_never: None,
+        aot_left_seed_a: None,
+        aot_left_seed_b: None,
+        allowed_omissions: vec![ModeOmission::HostedNoLeaveControl],
         checkpoints,
     }
 }

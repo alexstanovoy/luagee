@@ -26,7 +26,7 @@ set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$here" || exit 2
 logs=${GATE_LOGS:-$here/temp/gate}
-mkdir -p "$logs"
+mkdir -p "$logs" && logs=$(cd -- "$logs" && pwd -P) || exit 2
 
 step() { # name command...
     local name=$1
@@ -47,27 +47,160 @@ step() { # name command...
 fuel_drift_summary() {
     local report=$1
     if [ ! -s "$report" ]; then
-        echo "GATE-FAIL fuel-drift (missing report: $report)"
-        exit 1
+        echo "fuel-drift: missing or empty report: $report" >&2
+        return 1
     fi
     python3 -I - "$report" <<'PY'
-import csv
 import sys
 
-with open(sys.argv[1], newline="") as handle:
-    rows = list(csv.DictReader(handle, delimiter="\t"))
-for cls in ("in_contract", "observes_gc"):
-    subset = [row for row in rows if row["contract"] == cls]
-    if not subset:
+EXPECTED_HEADER = (
+    "program\trow_kind\tcontract\t"
+    "interp_seed_a\tinterp_seed_b\tinterp_seed_delta\t"
+    "interp_gc_stress\tinterp_gc_stress_delta\t"
+    "aot_closed\taot_closed_seed_b\taot_closed_delta\taot_closed_ratio\t"
+    "aot_open\taot_open_seed_b\taot_open_delta\taot_open_ratio\t"
+    "aot_open_gc_stress\taot_open_gc_stress_delta\t"
+    "aot_left_unmasked\taot_left_unmasked_delta\t"
+    "aot_left_never\taot_left_never_delta\t"
+    "aot_left\taot_left_seed_b\taot_left_delta\taot_left_ratio\t"
+    "max_checkpoint_delta\tmax_abs_delta\tmax_rel_drift_pct\texact_match"
+)
+EXPECTED_COLS = len(EXPECTED_HEADER.split("\t"))
+
+
+def fail(msg: str) -> None:
+    print(f"fuel-drift: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_kv(fields: list[str], line_no: int) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for field in fields:
+        if "=" not in field:
+            fail(f"line {line_no}: malformed key=value token {field!r}")
+        k, v = field.split("=", 1)
+        if not k or not v or k in out:
+            fail(f"line {line_no}: invalid or duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    raw_lines = handle.read().splitlines()
+
+if not raw_lines:
+    fail("empty report")
+if raw_lines[0] != EXPECTED_HEADER:
+    fail(f"unexpected TSV header: {raw_lines[0]!r}")
+
+prog_counts = {"in_contract": 0, "observes_gc": 0}
+cp_counts = {"in_contract": 0, "observes_gc": 0}
+exact_prog_counts = {"in_contract": 0, "observes_gc": 0}
+exact_cp_counts = {"in_contract": 0, "observes_gc": 0}
+summaries: dict[str, dict[str, str]] = {}
+footer: dict[str, str] | None = None
+in_footer = False
+
+for line_no, line in enumerate(raw_lines[1:], start=2):
+    if not line:
+        fail(f"line {line_no}: unexpected blank line")
+    if line.startswith("# "):
+        in_footer = True
+        if footer is not None:
+            fail(f"line {line_no}: unexpected content after # footer")
+        parts = line.split("\t")
+        if parts[0] == "# summary":
+            if len(parts) < 3:
+                fail(f"line {line_no}: truncated # summary line")
+            cls = parts[1]
+            if cls not in prog_counts or cls in summaries:
+                fail(f"line {line_no}: invalid or duplicate summary class {cls!r}")
+            summaries[cls] = parse_kv(parts[2:], line_no)
+        elif parts[0] == "# footer":
+            footer = parse_kv(parts[1:], line_no)
+        else:
+            fail(f"line {line_no}: unknown comment directive {parts[0]!r}")
         continue
-    exact = sum(1 for row in subset if row["exact_match"] == "true")
-    drifts = sorted(float(row["max_rel_drift_pct"]) for row in subset)
-    mid = len(drifts) // 2
-    median = drifts[mid] if len(drifts) % 2 else (drifts[mid - 1] + drifts[mid]) / 2.0
-    worst = max(subset, key=lambda row: (float(row["max_rel_drift_pct"]), int(row["max_abs_delta"])))
+
+    if in_footer:
+        fail(f"line {line_no}: data row appeared after footer comments")
+    fields = line.split("\t")
+    if len(fields) != EXPECTED_COLS:
+        fail(f"line {line_no}: expected {EXPECTED_COLS} columns, got {len(fields)}")
+    program, row_kind, contract = fields[0], fields[1], fields[2]
+    exact_match = fields[-1]
+    if not program:
+        fail(f"line {line_no}: empty program name")
+    if contract not in prog_counts:
+        fail(f"line {line_no}: unknown contract class {contract!r}")
+    if exact_match not in ("true", "false"):
+        fail(f"line {line_no}: invalid exact_match value {exact_match!r}")
+    if row_kind == "program":
+        prog_counts[contract] += 1
+        if exact_match == "true":
+            exact_prog_counts[contract] += 1
+    elif row_kind == "checkpoint":
+        cp_counts[contract] += 1
+        if exact_match == "true":
+            exact_cp_counts[contract] += 1
+    else:
+        fail(f"line {line_no}: unknown row_kind {row_kind!r}")
+
+if footer is None:
+    fail("missing # footer line (report may be truncated)")
+for cls in ("in_contract", "observes_gc"):
+    if cls not in summaries:
+        fail(f"missing # summary line for {cls}")
+    if prog_counts[cls] == 0:
+        fail(f"no program rows for contract class {cls}")
+    s = summaries[cls]
+    for req in (
+        "programs",
+        "exact",
+        "median_max_drift_pct",
+        "max_drift_pct",
+        "worst",
+        "checkpoints",
+        "checkpoints_exact",
+        "max_checkpoint_delta",
+    ):
+        if req not in s:
+            fail(f"summary[{cls}] missing required field {req!r}")
+    if int(s["programs"]) != prog_counts[cls]:
+        fail(f"summary[{cls}] programs={s['programs']} != counted {prog_counts[cls]}")
+    if int(s["exact"]) != exact_prog_counts[cls]:
+        fail(f"summary[{cls}] exact={s['exact']} != counted {exact_prog_counts[cls]}")
+    if int(s["checkpoints"]) != cp_counts[cls]:
+        fail(f"summary[{cls}] checkpoints={s['checkpoints']} != counted {cp_counts[cls]}")
+    if int(s["checkpoints_exact"]) != exact_cp_counts[cls]:
+        fail(
+            f"summary[{cls}] checkpoints_exact={s['checkpoints_exact']} != counted {exact_cp_counts[cls]}"
+        )
+
+total_progs = sum(prog_counts.values())
+total_cps = sum(cp_counts.values())
+if total_cps == 0:
+    fail("no checkpoint rows recorded in report")
+if int(footer.get("program_rows", -1)) != total_progs:
+    fail(f"footer program_rows={footer.get('program_rows')} != counted {total_progs}")
+if int(footer.get("checkpoint_rows", -1)) != total_cps:
+    fail(f"footer checkpoint_rows={footer.get('checkpoint_rows')} != counted {total_cps}")
+if int(footer.get("total_data_rows", -1)) != total_progs + total_cps:
+    fail(
+        f"footer total_data_rows={footer.get('total_data_rows')} != counted {total_progs + total_cps}"
+    )
+
+for cls in ("in_contract", "observes_gc"):
+    s = summaries[cls]
+    cp_note = ""
+    if int(s["checkpoints"]) > 0:
+        cp_note = (
+            f" checkpoints={s['checkpoints']} "
+            f"(exact={s['checkpoints_exact']}, max_delta={s['max_checkpoint_delta']})"
+        )
     print(
-        f"   fuel-drift[{cls}]: n={len(subset)} exact={exact} "
-        f"median={median:.2f}% max={float(worst['max_rel_drift_pct']):.2f}% ({worst['program']})"
+        f"   fuel-drift[{cls}]: n={s['programs']} exact={s['exact']} "
+        f"median={s['median_max_drift_pct']}% max={s['max_drift_pct']}% ({s['worst']}){cp_note}"
     )
 PY
 }
@@ -79,7 +212,10 @@ step fuzz-check fuzz/fuzz.sh check
 step clippy cargo clippy --workspace --all-targets --all-features -- -D warnings
 rm -f "$logs/fuel-drift.tsv"
 step test env LUAGEE_FUEL_DRIFT_REPORT="$logs/fuel-drift.tsv" cargo test --workspace --profile test-release --all-features
-fuel_drift_summary "$logs/fuel-drift.tsv"
+fuel_drift_summary "$logs/fuel-drift.tsv" || {
+    echo "GATE-FAIL fuel-drift (invalid or missing report: $logs/fuel-drift.tsv)"
+    exit 1
+}
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
 step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua -p luagee_aot --no-default-features --target wasm32-unknown-unknown
 step capi-test tools/capi_test.sh

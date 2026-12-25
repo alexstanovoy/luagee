@@ -1,22 +1,32 @@
 //! Cross-engine fuel-parity and drift-measurement harness.
 //!
 //! Compares exact `u64` fuel consumption and result parity (`stdout` + ok/error status) across:
-//! 1. `luagee` interpreter (default hash seed + second hash seed);
+//! 1. `luagee` interpreter (default hash seed, second hash seed, and `GcStress::Incremental` on non-benchmarks);
 //! 2. `luagee_aot` closed mode (`--fuel --closed`, default + second hash seed, unmasked);
-//! 3. `luagee_aot` open mode (`--fuel --open`, default + second hash seed, unmasked);
-//! 4. `luagee_aot` left-everywhere mode (`--fuel`, `Batch::build_left`, `LUAGEE_AOT_LEAVE=1`).
+//! 3. `luagee_aot` open mode (`--fuel --open`, default + second hash seed, unmasked, plus `LUAGEE_AOT_STRESS=1` on
+//!    non-benchmarks);
+//! 4. `luagee_aot` left-everywhere build (`--fuel --open`, `exits_everywhere: true`) run across three controls on the
+//!    same compiled executable to separate the three effects:
+//!    - `aot_left_unmasked`: `LUAGEE_AOT_LEAVE` unset (`is_compared() == false`, zero leaving — isolates build changes);
+//!    - `aot_left_never`: `LUAGEE_AOT_LEAVE=4294967295` (`u32::MAX`, `is_compared() == true`, zero leaving — isolates
+//!      runtime comparison masks);
+//!    - `aot_left` / `aot_left_seed_b`: `LUAGEE_AOT_LEAVE=1` across both hash seeds (`is_compared() == true` + actual
+//!      deopt exits into the evaluator — isolates leaving).
+//! 5. A Rust-hosted callback probe (`probe/host_callback_fuel_left`) recording mid-segment `vm.fuel_left()` checkpoints
+//!    across closed/open modes, two hash seeds, and `GcStress::Incremental`.
 //!
 //! Note on runtime comparison masks (`is_compared()` / `priced()` in `src/rt/facts.rs`):
 //! `is_compared()` is enabled only when `FUEL && self.x.leave_every != 0`, i.e., when `LUAGEE_AOT_LEAVE` is set.
-//! Both `aot_closed` and `aot_open` leave `LUAGEE_AOT_LEAVE` unset (`leave_every == 0`), so they record genuine,
-//! unmasked production `--fuel` consumption. `aot_left` runs with `LUAGEE_AOT_LEAVE=1` to exercise deopt exits into
-//! the evaluator; comparing `aot_left` against unmasked `aot_open` directly exposes any runtime differences masked by
-//! `is_compared()` (such as flat-cost `collectgarbage`, intern-hit charging, and `priced()` wrappers).
+//! Child runs scrub ambient `LUAGEE_AOT_*` variables before applying explicit per-run settings, so `aot_closed`,
+//! `aot_open`, and `aot_left_unmasked` always record genuine unmasked `--fuel` consumption. Comparing `aot_open` vs
+//! `aot_left_unmasked` isolates `exits_everywhere` codegen effects (such as compiled patterns), `aot_left_unmasked` vs
+//! `aot_left_never` isolates `is_compared()` masks, and `aot_left_never` vs `aot_left` isolates actual leaving.
 //!
 //! Environment variables:
-//! - `LUAGEE_FUEL_DRIFT_REPORT=/path/to/report.tsv`: writes the deterministic TSV drift table to the given path.
-//! - `LUAGEE_FUEL_PARITY_STRICT=1`: fails if any `in_contract` program has non-zero fuel drift across seeds, modes,
-//!   or host-callback `fuel_left` checkpoints (default `0`: reports drift without failing).
+//! - `LUAGEE_FUEL_DRIFT_REPORT=PATH`: writes the deterministic TSV drift table (including checkpoint rows and summary
+//!   footer) to `PATH`. Relative paths are resolved against the workspace root (not `crates/luagee_aot/`).
+//! - `LUAGEE_FUEL_PARITY_STRICT=1`: fails if any `in_contract` program has an unallowlisted missing mode or non-zero
+//!   fuel drift across seeds, modes, left controls, GC stress, or host-callback checkpoints (default `0`).
 #![forbid(unsafe_code)]
 
 #[allow(dead_code, reason = "each test uses a subset of shared helpers")]
@@ -29,16 +39,22 @@ mod hosted;
 #[path = "fuel_parity/report.rs"]
 mod report;
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use luagee_aot::compile::emit::Options;
 
-use corpus::{ClosedSupport, Entry};
+use corpus::{ClosedSupport, Entry, GcStressSupport, source_observes_gc, workspace_root};
 use report::{
-    CheckpointObservation, ContractClass, DriftReport, ModeDelta, ProgramMeasurement,
-    parse_strict_toggle,
+    CheckpointObservation, ContractClass, DriftReport, ModeDelta, ModeOmission, ProgramMeasurement,
+    TSV_HEADER, parse_strict_toggle,
 };
-use support::{Batch, INTERP_SEEDS, PLAIN, Program, SEEDS};
+use support::{Batch, INTERP_SEEDS, PLAIN, Program, SEEDS, STRESS};
+
+/// `u32::MAX` (`4294967295`): enables `is_compared()` (`leave_every != 0`) without triggering deopt exits.
+const NEVER_LEAVE: &str = "4294967295";
+const ENV_SCRUB_CHILD_VAR: &str = "LUAGEE_FUEL_PARITY_ENV_SCRUB_CHILD";
 
 fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
     let closed_programs: Vec<Program> = entries
@@ -62,13 +78,20 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
     };
     let left_opts = Options {
         fuel: true,
+        closed: false,
+        open: true,
+        exits_everywhere: true,
         ..Options::default()
     };
 
-    // Compile one batched binary per mode so CI compilation stays fast.
+    // Compile one batched binary per mode; `left_batch` is reused across unmasked, never-left, and leave=1 runs.
     let closed_batch = Batch::build("fuel_parity_closed", &closed_programs, &closed_opts);
     let open_batch = Batch::build("fuel_parity_open", &all_programs, &open_opts);
-    let left_batch = Batch::build_left("fuel_parity_left", &all_programs, &left_opts);
+    let left_batch = Batch::build("fuel_parity_left", &all_programs, &left_opts);
+
+    let leave_never = [("LUAGEE_AOT_LEAVE", NEVER_LEAVE)];
+    let leave_one_a = [("LUAGEE_AOT_LEAVE", "1")];
+    let leave_one_b = [("LUAGEE_AOT_LEAVE", "1"), SEEDS[1][0]];
 
     support::each(entries, |entry| {
         let program = &entry.program;
@@ -80,6 +103,33 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
             "{}: interpreter output differed across hash seeds",
             program.name
         );
+
+        let mut allowed_omissions = Vec::new();
+
+        let (interp_gc_stress, aot_open_gc_stress) = match entry.gc_stress {
+            GcStressSupport::Measured => {
+                let (interp_gc_end, interp_gc_fuel) = program
+                    .interpret_counting_with_stress(INTERP_SEEDS[0], luagee::GcStress::Incremental);
+                assert_eq!(
+                    interp_a_end.difference(&interp_gc_end),
+                    None,
+                    "{}: interpreter output differed under GcStress::Incremental",
+                    program.name
+                );
+                let (open_gc_end, open_gc_fuel) = open_batch.run_counting(program, STRESS);
+                assert_eq!(
+                    interp_a_end.difference(&open_gc_end),
+                    None,
+                    "{}: aot_open output differed under LUAGEE_AOT_STRESS=1",
+                    program.name
+                );
+                (Some(interp_gc_fuel), Some(open_gc_fuel))
+            }
+            GcStressSupport::SkippedBenchmark => {
+                allowed_omissions.push(ModeOmission::BenchmarkGcStress);
+                (None, None)
+            }
+        };
 
         let (aot_closed_seed_a, aot_closed_seed_b) = match entry.closed {
             ClosedSupport::ClosedCapable => {
@@ -99,7 +149,10 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
                 );
                 (Some(closed_a_fuel), Some(closed_b_fuel))
             }
-            ClosedSupport::OpenOnly => (None, None),
+            ClosedSupport::OpenOnly => {
+                allowed_omissions.push(ModeOmission::OpenOnly);
+                (None, None)
+            }
         };
 
         let (open_a_end, open_a_fuel) = open_batch.run_counting(program, PLAIN);
@@ -117,11 +170,32 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
             program.name
         );
 
-        let (left_end, left_fuel) = left_batch.run_counting(program, PLAIN);
+        let (left_unmasked_end, left_unmasked_fuel) = left_batch.run_counting(program, PLAIN);
+        let (left_never_end, left_never_fuel) = left_batch.run_counting(program, &leave_never);
+        let (left_a_end, left_a_fuel) = left_batch.run_counting(program, &leave_one_a);
+        let (left_b_end, left_b_fuel) = left_batch.run_counting(program, &leave_one_b);
         assert_eq!(
-            interp_a_end.difference(&left_end),
+            interp_a_end.difference(&left_unmasked_end),
             None,
-            "{}: aot_left output differed from interpreter",
+            "{}: aot_left_unmasked output differed from interpreter",
+            program.name
+        );
+        assert_eq!(
+            interp_a_end.difference(&left_never_end),
+            None,
+            "{}: aot_left_never output differed from interpreter",
+            program.name
+        );
+        assert_eq!(
+            interp_a_end.difference(&left_a_end),
+            None,
+            "{}: aot_left (seed A) output differed from interpreter",
+            program.name
+        );
+        assert_eq!(
+            interp_a_end.difference(&left_b_end),
+            None,
+            "{}: aot_left (seed B) output differed from interpreter",
             program.name
         );
 
@@ -152,15 +226,16 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
                 "{}: aot_open fuel was not repeatable",
                 program.name
             );
-            let (left_repeat_end, left_repeat_fuel) = left_batch.run_counting(program, PLAIN);
+            let (left_repeat_end, left_repeat_fuel) =
+                left_batch.run_counting(program, &leave_one_a);
             assert_eq!(
-                left_end.difference(&left_repeat_end),
+                left_a_end.difference(&left_repeat_end),
                 None,
                 "{}: aot_left output was not repeatable",
                 program.name
             );
             assert_eq!(
-                left_repeat_fuel, left_fuel,
+                left_repeat_fuel, left_a_fuel,
                 "{}: aot_left fuel was not repeatable",
                 program.name
             );
@@ -171,24 +246,43 @@ fn measure_process_corpus(entries: &[Entry]) -> Vec<ProgramMeasurement> {
             contract: entry.contract,
             interp_seed_a: interp_a_fuel,
             interp_seed_b: interp_b_fuel,
+            interp_gc_stress,
             aot_closed_seed_a,
             aot_closed_seed_b,
             aot_open_seed_a: open_a_fuel,
             aot_open_seed_b: open_b_fuel,
-            aot_left: Some(left_fuel),
+            aot_open_gc_stress,
+            aot_left_unmasked: Some(left_unmasked_fuel),
+            aot_left_never: Some(left_never_fuel),
+            aot_left_seed_a: Some(left_a_fuel),
+            aot_left_seed_b: Some(left_b_fuel),
+            allowed_omissions,
             checkpoints: Vec::new(),
         }
     })
+}
+
+/// Resolves `LUAGEE_FUEL_DRIFT_REPORT`, anchoring relative paths at `workspace_root` rather than `crates/luagee_aot/`.
+fn resolve_report_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(workspace_root.join(path))
+    }
 }
 
 fn write_tsv_if_requested(report: &DriftReport) {
     let Ok(path_str) = std::env::var("LUAGEE_FUEL_DRIFT_REPORT") else {
         return;
     };
-    if path_str.trim().is_empty() {
+    let Some(path) = resolve_report_path(&path_str, &workspace_root()) else {
         return;
-    }
-    let path = Path::new(&path_str);
+    };
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -197,7 +291,7 @@ fn write_tsv_if_requested(report: &DriftReport) {
             .unwrap_or_else(|e| panic!("failed to create directory {}: {e}", parent.display()));
     }
     let tsv = report.to_tsv();
-    std::fs::write(path, tsv)
+    std::fs::write(&path, tsv)
         .unwrap_or_else(|e| panic!("failed to write drift report {}: {e}", path.display()));
 }
 
@@ -248,27 +342,188 @@ fn cross_engine_fuel_parity_and_drift_harness() {
     }
 }
 
-// --- Unit tests for drift reporting, summary math, TSV formatting, contract tagging, and strict mode --------
+/// Regression test proving exported `LUAGEE_AOT_*` variables in the caller's environment cannot corrupt child runs.
+#[test]
+fn child_runs_ignore_ambient_aot_env_vars() {
+    let probe = Program {
+        name: "env_scrub_probe".to_owned(),
+        folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"),
+        chunk: "env_scrub_probe.lua".to_owned(),
+        text: br#"
+local acc = 0
+for i = 1, 5 do
+    local t = { i, "s_" .. i }
+    acc = acc + t[1] + #t[2]
+    collectgarbage("collect")
+end
+print(acc)
+"#
+        .to_vec(),
+    };
+    let opts = Options {
+        fuel: true,
+        closed: false,
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("fuel_parity_env_scrub", std::slice::from_ref(&probe), &opts);
 
-fn sample_row(
-    name: &str,
-    contract: ContractClass,
-    interp_a: u64,
-    interp_b: u64,
-    closed: Option<u64>,
-    open: u64,
-    left: Option<u64>,
-) -> ProgramMeasurement {
+    if std::env::var_os(ENV_SCRUB_CHILD_VAR).is_some() {
+        assert_eq!(
+            std::env::var("LUAGEE_AOT_LEAVE").as_deref(),
+            Ok(NEVER_LEAVE),
+            "child test expected poisoned LUAGEE_AOT_LEAVE in its own environment"
+        );
+        let (ended, fuel) = batch.run_counting(&probe, PLAIN);
+        assert_eq!(ended.error, None, "scrubbed child run should not fail");
+        println!("SCRUB_FUEL={fuel}");
+        return;
+    }
+
+    let (clean_end, clean_fuel) = batch.run_counting(&probe, PLAIN);
+    assert_eq!(clean_end.error, None);
+    let (masked_end, masked_fuel) =
+        batch.run_counting(&probe, &[("LUAGEE_AOT_LEAVE", NEVER_LEAVE)]);
+    assert_eq!(masked_end.error, None);
+    assert_ne!(
+        clean_fuel, masked_fuel,
+        "probe must observe LUAGEE_AOT_LEAVE when explicitly requested"
+    );
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "child_runs_ignore_ambient_aot_env_vars",
+            "--nocapture",
+        ])
+        .env(ENV_SCRUB_CHILD_VAR, "1")
+        .env("LUAGEE_AOT_LEAVE", NEVER_LEAVE)
+        .env("LUAGEE_AOT_STRESS", "1")
+        .env("LUAGEE_AOT_SEED", "999999")
+        .env("LUAGEE_AOT_FUEL", "10")
+        .env("LUAGEE_AOT_MEMORY", "65536")
+        .output()
+        .expect("spawn poisoned-env child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child test failed under poisoned ambient env:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let child_fuel: u64 = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("SCRUB_FUEL=")?.parse().ok())
+        .unwrap_or_else(|| panic!("missing SCRUB_FUEL line in child output:\n{stdout}"));
+    assert_eq!(
+        child_fuel, clean_fuel,
+        "ambient LUAGEE_AOT_* leaked into child run (clean={clean_fuel}, poisoned={child_fuel}, masked={masked_fuel})"
+    );
+}
+
+// --- Unit tests for contract tags, path resolution, drift math, TSV formatting, and strict mode -------------
+
+#[test]
+fn corpus_contract_and_open_only_tags_match_source_and_compiler() {
+    let entries = corpus::entries();
+    let mut seen_names = BTreeSet::new();
+    let closed_opts = Options {
+        closed: true,
+        ..Options::default()
+    };
+
+    for entry in &entries {
+        assert!(
+            seen_names.insert(entry.program.name.clone()),
+            "duplicate corpus entry name: {}",
+            entry.program.name
+        );
+
+        let observes_gc = source_observes_gc(&entry.program.text);
+        assert_eq!(
+            entry.contract == ContractClass::ObservesGc,
+            observes_gc,
+            "{}: ContractClass::{:?} disagrees with GC-observation tokens in source",
+            entry.program.name,
+            entry.contract
+        );
+
+        let requires_open = entry.program.translate(&closed_opts).is_err();
+        assert_eq!(
+            entry.closed == ClosedSupport::OpenOnly,
+            requires_open,
+            "{}: ClosedSupport::{:?} disagrees with closed-mode compilation",
+            entry.program.name,
+            entry.closed
+        );
+        if !support::opens_all() {
+            assert_eq!(
+                entry.closed == ClosedSupport::OpenOnly,
+                entry.program.loads_more(),
+                "{}: ClosedSupport::{:?} disagrees with Program::loads_more()",
+                entry.program.name,
+                entry.closed
+            );
+        }
+
+        assert_eq!(
+            entry.gc_stress == GcStressSupport::SkippedBenchmark,
+            entry.program.name.starts_with("corpus/bench/"),
+            "{}: GcStressSupport::{:?} disagrees with benchmark prefix",
+            entry.program.name,
+            entry.gc_stress
+        );
+    }
+
+    assert!(
+        !source_observes_gc(hosted::script_source().as_bytes()),
+        "hosted callback probe is tagged InContract and must not contain GC-observation tokens"
+    );
+}
+
+#[test]
+fn report_path_resolves_relative_against_workspace_root() {
+    let root = Path::new("/repo/root");
+    assert_eq!(resolve_report_path("", root), None);
+    assert_eq!(resolve_report_path("   ", root), None);
+    assert_eq!(
+        resolve_report_path("temp/fuel-drift.tsv", root),
+        Some(PathBuf::from("/repo/root/temp/fuel-drift.tsv"))
+    );
+    assert_eq!(
+        resolve_report_path("/abs/out/fuel-drift.tsv", root),
+        Some(PathBuf::from("/abs/out/fuel-drift.tsv"))
+    );
+
+    // Real workspace root must contain root Cargo.toml and crates/luagee_aot (not crates/luagee_aot itself).
+    let real_root = workspace_root();
+    assert!(
+        real_root.join("crates/luagee_aot/Cargo.toml").is_file(),
+        "workspace_root() did not resolve to repository root: {}",
+        real_root.display()
+    );
+    let resolved =
+        resolve_report_path("temp/fuel-drift.tsv", &real_root).expect("relative path resolves");
+    assert_eq!(resolved, real_root.join("temp/fuel-drift.tsv"));
+}
+
+fn exact_sample_row(name: &str, contract: ContractClass, fuel: u64) -> ProgramMeasurement {
     ProgramMeasurement {
         name: name.to_owned(),
         contract,
-        interp_seed_a: interp_a,
-        interp_seed_b: interp_b,
-        aot_closed_seed_a: closed,
-        aot_closed_seed_b: closed,
-        aot_open_seed_a: open,
-        aot_open_seed_b: open,
-        aot_left: left,
+        interp_seed_a: fuel,
+        interp_seed_b: fuel,
+        interp_gc_stress: Some(fuel),
+        aot_closed_seed_a: Some(fuel),
+        aot_closed_seed_b: Some(fuel),
+        aot_open_seed_a: fuel,
+        aot_open_seed_b: fuel,
+        aot_open_gc_stress: Some(fuel),
+        aot_left_unmasked: Some(fuel),
+        aot_left_never: Some(fuel),
+        aot_left_seed_a: Some(fuel),
+        aot_left_seed_b: Some(fuel),
+        allowed_omissions: Vec::new(),
         checkpoints: Vec::new(),
     }
 }
@@ -300,39 +555,39 @@ fn mode_delta_and_ratio_math_is_exact_and_deterministic() {
 }
 
 #[test]
-fn strict_mode_passes_when_in_contract_matches_even_if_observes_gc_drifts() {
-    let report = DriftReport::build(vec![
-        sample_row(
-            "p_exact",
-            ContractClass::InContract,
-            500,
-            500,
-            Some(500),
-            500,
-            Some(500),
-        ),
-        sample_row(
-            "p_open_only",
-            ContractClass::InContract,
-            800,
-            800,
-            None,
-            800,
-            Some(800),
-        ),
-        sample_row(
-            "p_gc",
-            ContractClass::ObservesGc,
-            1000,
-            1000,
-            Some(2500),
-            2500,
-            Some(1500),
-        ),
-    ]);
+fn strict_mode_passes_when_in_contract_matches_with_allowlisted_omissions() {
+    let p_exact = exact_sample_row("p_exact", ContractClass::InContract, 500);
+
+    let mut p_open_only = exact_sample_row("p_open_only", ContractClass::InContract, 800);
+    p_open_only.aot_closed_seed_a = None;
+    p_open_only.aot_closed_seed_b = None;
+    p_open_only.allowed_omissions.push(ModeOmission::OpenOnly);
+
+    let mut p_bench = exact_sample_row("p_bench", ContractClass::InContract, 900);
+    p_bench.interp_gc_stress = None;
+    p_bench.aot_open_gc_stress = None;
+    p_bench
+        .allowed_omissions
+        .push(ModeOmission::BenchmarkGcStress);
+
+    let mut p_hosted = exact_sample_row("p_hosted", ContractClass::InContract, 700);
+    p_hosted.aot_left_unmasked = None;
+    p_hosted.aot_left_never = None;
+    p_hosted.aot_left_seed_a = None;
+    p_hosted.aot_left_seed_b = None;
+    p_hosted
+        .allowed_omissions
+        .push(ModeOmission::HostedNoLeaveControl);
+
+    let mut p_gc = exact_sample_row("p_gc", ContractClass::ObservesGc, 1000);
+    p_gc.aot_closed_seed_a = Some(2500);
+    p_gc.aot_open_seed_a = 2500;
+    p_gc.aot_left_seed_a = Some(1500);
+
+    let report = DriftReport::build(vec![p_exact, p_open_only, p_bench, p_hosted, p_gc]);
     assert_eq!(report.check_strict(), Ok(()));
-    assert_eq!(report.in_contract.total, 2);
-    assert_eq!(report.in_contract.exact_matches, 2);
+    assert_eq!(report.in_contract.total, 4);
+    assert_eq!(report.in_contract.exact_matches, 4);
     assert_eq!(report.in_contract.median_rel_drift_ppm, 0);
     assert_eq!(report.in_contract.max_rel_drift_ppm, 0);
     assert_eq!(report.observes_gc.total, 1);
@@ -341,159 +596,239 @@ fn strict_mode_passes_when_in_contract_matches_even_if_observes_gc_drifts() {
 }
 
 #[test]
-fn strict_mode_catches_injected_mode_seed_and_checkpoint_drift() {
+fn strict_mode_rejects_unexpected_missing_modes() {
+    // 1. Missing closed and left without any allowlist reason must fail strict mode.
+    let mut missing = exact_sample_row("unallowlisted_missing", ContractClass::InContract, 1000);
+    missing.aot_closed_seed_a = None;
+    missing.aot_closed_seed_b = None;
+    missing.aot_left_seed_a = None;
+    let report = DriftReport::build(vec![missing]);
+    assert_eq!(report.in_contract.exact_matches, 0);
+    let err = report
+        .check_strict()
+        .expect_err("must reject unallowlisted None columns");
+    assert!(
+        err.contains("missing aot_closed (not allowlisted)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("missing aot_closed_seed_b (not allowlisted)"),
+        "{err}"
+    );
+    assert!(err.contains("missing aot_left (not allowlisted)"), "{err}");
+
+    // 2. Wrong omission reason (OpenOnly does not allow omitting GC stress or left).
+    let mut wrong_reason = exact_sample_row("wrong_omission", ContractClass::InContract, 1000);
+    wrong_reason.interp_gc_stress = None;
+    wrong_reason.aot_left_never = None;
+    wrong_reason.allowed_omissions.push(ModeOmission::OpenOnly);
+    let err = DriftReport::build(vec![wrong_reason])
+        .check_strict()
+        .expect_err("OpenOnly must not excuse missing GC stress or left columns");
+    assert!(
+        err.contains("missing interp_gc_stress (not allowlisted)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("missing aot_left_never (not allowlisted)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn strict_mode_catches_injected_mode_seed_gc_and_checkpoint_drift() {
     // 1. Cross-mode drift (even 1 unit out of 10 million must fail strict mode).
-    let mode_drift = DriftReport::build(vec![sample_row(
-        "tiny_mode_drift",
-        ContractClass::InContract,
-        10_000_000,
-        10_000_000,
-        Some(10_000_001),
-        10_000_000,
-        Some(10_000_000),
-    )]);
-    let err = mode_drift
+    let mut mode_drift = exact_sample_row("tiny_mode_drift", ContractClass::InContract, 10_000_000);
+    mode_drift.aot_closed_seed_a = Some(10_000_001);
+    let err = DriftReport::build(vec![mode_drift])
         .check_strict()
         .expect_err("must reject 1-unit drift");
     assert!(err.contains("tiny_mode_drift"), "{err}");
     assert!(err.contains("aot_closed=10000001"), "{err}");
 
     // 2. Interpreter hash-seed drift.
-    let seed_drift = DriftReport::build(vec![sample_row(
-        "interp_seed_drift",
-        ContractClass::InContract,
-        1000,
-        1005,
-        Some(1000),
-        1000,
-        Some(1000),
-    )]);
-    let err = seed_drift
+    let mut seed_drift = exact_sample_row("interp_seed_drift", ContractClass::InContract, 1000);
+    seed_drift.interp_seed_b = 1005;
+    let seed_report = DriftReport::build(vec![seed_drift]);
+    let err = seed_report
         .check_strict()
         .expect_err("must reject interpreter seed drift");
     assert!(err.contains("interp_seed_b=1005"), "{err}");
-    assert_eq!(seed_drift.in_contract.interp_seed_drifts, 1);
+    assert_eq!(seed_report.in_contract.interp_seed_drifts, 1);
 
-    // 3. AOT closed seed-B drift.
-    let mut aot_seed = sample_row(
-        "aot_seed_drift",
-        ContractClass::InContract,
-        1000,
-        1000,
-        Some(1000),
-        1000,
-        Some(1000),
-    );
-    aot_seed.aot_closed_seed_b = Some(1002);
-    let aot_report = DriftReport::build(vec![aot_seed]);
-    let err = aot_report
+    // 3. AOT left seed-B drift.
+    let mut left_seed = exact_sample_row("aot_left_seed_drift", ContractClass::InContract, 1000);
+    left_seed.aot_left_seed_b = Some(1002);
+    let left_report = DriftReport::build(vec![left_seed]);
+    let err = left_report
         .check_strict()
-        .expect_err("must reject AOT seed drift");
-    assert!(err.contains("aot_closed_seed_b=1002"), "{err}");
-    assert_eq!(aot_report.in_contract.aot_seed_drifts, 1);
+        .expect_err("must reject AOT left seed drift");
+    assert!(err.contains("aot_left_seed_b=1002"), "{err}");
+    assert_eq!(left_report.in_contract.aot_seed_drifts, 1);
 
-    // 4. Mid-segment host checkpoint drift (even when totals agree!).
-    let mut cp_drift = sample_row(
-        "host_cp_drift",
-        ContractClass::InContract,
-        1000,
-        1000,
-        Some(1000),
-        1000,
-        None,
-    );
+    // 4. GC-timing drift on either interpreter or AOT.
+    let mut gc_drift = exact_sample_row("gc_timing_drift", ContractClass::InContract, 1000);
+    gc_drift.interp_gc_stress = Some(1050);
+    gc_drift.aot_open_gc_stress = Some(1009);
+    let err = DriftReport::build(vec![gc_drift])
+        .check_strict()
+        .expect_err("must reject GC-timing drift");
+    assert!(err.contains("interp_gc_stress=1050"), "{err}");
+    assert!(err.contains("aot_open_gc_stress=1009"), "{err}");
+
+    // 5. Left control columns (`aot_left_unmasked` / `aot_left_never`).
+    let mut ctrl_drift = exact_sample_row("left_ctrl_drift", ContractClass::InContract, 1000);
+    ctrl_drift.aot_left_unmasked = Some(1200);
+    ctrl_drift.aot_left_never = Some(1300);
+    let err = DriftReport::build(vec![ctrl_drift])
+        .check_strict()
+        .expect_err("must reject left control drift");
+    assert!(err.contains("aot_left_unmasked=1200"), "{err}");
+    assert!(err.contains("aot_left_never=1300"), "{err}");
+
+    // 6. Mid-segment host checkpoint drift (even when totals agree!).
+    let mut cp_drift = exact_sample_row("host_cp_drift", ContractClass::InContract, 1000);
+    cp_drift.aot_left_unmasked = None;
+    cp_drift.aot_left_never = None;
+    cp_drift.aot_left_seed_a = None;
+    cp_drift.aot_left_seed_b = None;
+    cp_drift
+        .allowed_omissions
+        .push(ModeOmission::HostedNoLeaveControl);
     cp_drift.checkpoints.push(CheckpointObservation {
         tag: "mid".to_owned(),
         interp_seed_a: 400,
         interp_seed_b: 400,
+        interp_gc_stress: 400,
         aot_closed_seed_a: 412,
         aot_closed_seed_b: 412,
         aot_open_seed_a: 400,
         aot_open_seed_b: 400,
+        aot_open_gc_stress: 400,
     });
-    let cp_report = DriftReport::build(vec![cp_drift]);
-    let err = cp_report
+    let err = DriftReport::build(vec![cp_drift])
         .check_strict()
         .expect_err("must reject host checkpoint drift");
     assert!(err.contains("checkpoints=[mid(max_delta=12)]"), "{err}");
 }
 
 #[test]
-fn tsv_and_summary_formatting_are_stable_and_handle_missing_modes() {
-    let report = DriftReport::build(vec![
-        sample_row(
-            "b_open_only",
-            ContractClass::InContract,
-            1000,
-            1000,
-            None,
-            1250,
-            Some(1500),
-        ),
-        sample_row(
-            "a_closed",
-            ContractClass::InContract,
-            1000,
-            1000,
-            Some(900),
-            900,
-            Some(900),
-        ),
-        sample_row(
-            "c_exact",
-            ContractClass::InContract,
-            1000,
-            1000,
-            Some(1000),
-            1000,
-            Some(1000),
-        ),
-        sample_row(
-            "z_gc",
-            ContractClass::ObservesGc,
-            2000,
-            2000,
-            Some(1000),
-            1000,
-            Some(1500),
-        ),
+fn tsv_and_summary_formatting_include_checkpoints_and_footer() {
+    let mut a_closed = exact_sample_row("a_closed", ContractClass::InContract, 1000);
+    a_closed.aot_closed_seed_a = Some(900);
+    a_closed.aot_closed_seed_b = Some(900);
+    a_closed.aot_open_seed_a = 900;
+    a_closed.aot_open_seed_b = 900;
+    a_closed.aot_open_gc_stress = Some(900);
+    a_closed.aot_left_unmasked = Some(900);
+    a_closed.aot_left_never = Some(900);
+    a_closed.aot_left_seed_a = Some(900);
+    a_closed.aot_left_seed_b = Some(900);
+
+    let mut b_open = exact_sample_row("b_open_only", ContractClass::InContract, 1000);
+    b_open.aot_closed_seed_a = None;
+    b_open.aot_closed_seed_b = None;
+    b_open.aot_open_seed_a = 1250;
+    b_open.aot_open_seed_b = 1250;
+    b_open.aot_open_gc_stress = Some(1250);
+    b_open.aot_left_unmasked = Some(1300);
+    b_open.aot_left_never = Some(1400);
+    b_open.aot_left_seed_a = Some(1500);
+    b_open.aot_left_seed_b = Some(1500);
+    b_open.allowed_omissions.push(ModeOmission::OpenOnly);
+
+    let mut c_hosted = exact_sample_row("c_hosted", ContractClass::InContract, 1000);
+    c_hosted.aot_left_unmasked = None;
+    c_hosted.aot_left_never = None;
+    c_hosted.aot_left_seed_a = None;
+    c_hosted.aot_left_seed_b = None;
+    c_hosted
+        .allowed_omissions
+        .push(ModeOmission::HostedNoLeaveControl);
+    c_hosted.checkpoints.push(CheckpointObservation {
+        tag: "mid".to_owned(),
+        interp_seed_a: 500,
+        interp_seed_b: 500,
+        interp_gc_stress: 500,
+        aot_closed_seed_a: 500,
+        aot_closed_seed_b: 500,
+        aot_open_seed_a: 500,
+        aot_open_seed_b: 500,
+        aot_open_gc_stress: 500,
+    });
+
+    let mut z_gc = exact_sample_row("z_gc", ContractClass::ObservesGc, 2000);
+    z_gc.aot_closed_seed_a = Some(1000);
+    z_gc.aot_closed_seed_b = Some(1000);
+    z_gc.aot_open_seed_a = 1000;
+    z_gc.aot_open_seed_b = 1000;
+    z_gc.aot_open_gc_stress = Some(1000);
+    z_gc.aot_left_unmasked = Some(1000);
+    z_gc.aot_left_never = Some(1200);
+    z_gc.aot_left_seed_a = Some(1500);
+    z_gc.aot_left_seed_b = Some(1500);
+
+    let report_clean_cp = DriftReport::build(vec![
+        b_open.clone(),
+        a_closed.clone(),
+        c_hosted.clone(),
+        z_gc.clone(),
     ]);
 
-    // Sorted: in_contract (a_closed, b_open_only, c_exact), then observes_gc (z_gc).
-    let tsv = report.to_tsv();
-    let lines: Vec<&str> = tsv.lines().collect();
-    assert_eq!(lines.len(), 5, "header + 4 rows");
-    assert!(lines[0].starts_with("program\tcontract\tinterp_seed_a\t"));
-    assert_eq!(
-        lines[1],
-        "a_closed\tin_contract\t1000\t1000\t0\t900\t900\t-100\t0.9000\t900\t900\t-100\t0.9000\t900\t-100\t0.9000\t100\t10.00\tfalse"
-    );
-    assert_eq!(
-        lines[2],
-        "b_open_only\tin_contract\t1000\t1000\t0\t-\t-\t-\t-\t1250\t1250\t250\t1.2500\t1500\t500\t1.5000\t500\t50.00\tfalse"
-    );
-    assert_eq!(
-        lines[3],
-        "c_exact\tin_contract\t1000\t1000\t0\t1000\t1000\t0\t1.0000\t1000\t1000\t0\t1.0000\t1000\t0\t1.0000\t0\t0.00\ttrue"
-    );
-    assert_eq!(
-        lines[4],
-        "z_gc\tobserves_gc\t2000\t2000\t0\t1000\t1000\t-1000\t0.5000\t1000\t1000\t-1000\t0.5000\t1500\t-500\t0.7500\t1000\t50.00\tfalse"
+    let mut c_hosted_drifted_cp = c_hosted;
+    c_hosted_drifted_cp.checkpoints[0].aot_open_seed_a = 560;
+    let report_drifted_cp = DriftReport::build(vec![b_open, a_closed, c_hosted_drifted_cp, z_gc]);
+
+    // Equal totals but different checkpoint deltas must yield distinct TSV outputs.
+    let tsv_clean = report_clean_cp.to_tsv();
+    let tsv_drifted = report_drifted_cp.to_tsv();
+    assert_ne!(
+        tsv_clean, tsv_drifted,
+        "checkpoint drift must change the recorded TSV even when totals agree"
     );
 
-    // Median of in_contract max drifts [0, 100_000, 500_000] = 100_000 (10.00%); max = 500_000 (50.00%).
-    assert_eq!(report.in_contract.median_rel_drift_ppm, 100_000);
-    assert_eq!(report.in_contract.max_rel_drift_ppm, 500_000);
-    assert_eq!(
-        report.in_contract.max_drift_program.as_deref(),
-        Some("b_open_only")
-    );
-    // Closed mode median of [0, 100_000] = 50_000 (5.00%).
-    assert_eq!(report.in_contract.median_closed_ppm, Some(50_000));
-
-    let human = report.to_human_summary();
+    let lines: Vec<&str> = tsv_drifted.lines().collect();
+    assert_eq!(lines[0], TSV_HEADER);
+    // 1 header + 4 program rows + 1 checkpoint row + 2 # summary + 1 # footer = 9 lines.
+    assert_eq!(lines.len(), 9, "unexpected TSV lines:\n{tsv_drifted}");
+    assert!(lines[5].starts_with("c_hosted#mid\tcheckpoint\tin_contract\t"));
     assert!(
-        human.contains("summary[in_contract]: count=3 exact=1"),
+        lines[6].starts_with("# summary\tin_contract\tprograms=3\texact=0\t"),
+        "{}",
+        lines[6]
+    );
+    assert!(
+        lines[6].contains("checkpoints=1\tcheckpoints_exact=0\tmax_checkpoint_delta=60"),
+        "{}",
+        lines[6]
+    );
+    assert!(
+        lines[7].starts_with("# summary\tobserves_gc\tprograms=1\texact=0\t"),
+        "{}",
+        lines[7]
+    );
+    assert_eq!(
+        lines[8],
+        "# footer\tprogram_rows=4\tcheckpoint_rows=1\ttotal_data_rows=5"
+    );
+
+    // Every data row must match the header column count.
+    let expected_cols = TSV_HEADER.split('\t').count();
+    for data_line in &lines[1..6] {
+        assert_eq!(
+            data_line.split('\t').count(),
+            expected_cols,
+            "column count mismatch on {data_line:?}"
+        );
+    }
+
+    assert_eq!(report_clean_cp.in_contract.exact_matches, 1);
+    assert_eq!(report_drifted_cp.in_contract.exact_matches, 0);
+    assert_eq!(report_drifted_cp.in_contract.max_checkpoint_delta, 60);
+
+    let human = report_drifted_cp.to_human_summary();
+    assert!(
+        human.contains("summary[in_contract]: count=3 exact=0"),
         "{human}"
     );
     assert!(

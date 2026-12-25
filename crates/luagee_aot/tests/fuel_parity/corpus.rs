@@ -16,15 +16,39 @@ pub enum ClosedSupport {
     OpenOnly,
 }
 
+/// Whether a program runs under GC stress (`GcStress::Incremental` and `LUAGEE_AOT_STRESS=1`).
+/// Multi-million-fuel benchmarks are skipped to keep harness runtime fast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcStressSupport {
+    Measured,
+    SkippedBenchmark,
+}
+
+/// Source tokens that indicate a script observes garbage collection behavior.
+pub const GC_OBSERVATION_TOKENS: [&str; 5] =
+    ["collectgarbage", "gcinfo", "newproxy", "__gc", "__mode"];
+
+/// Returns true iff `source` contains any token indicating GC observation.
+#[must_use]
+pub fn source_observes_gc(source: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(source);
+    GC_OBSERVATION_TOKENS
+        .iter()
+        .any(|token| text.contains(token))
+}
+
 /// One corpus entry or diagnostic probe to measure across engines and modes.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub program: Program,
     pub contract: ContractClass,
     pub closed: ClosedSupport,
+    pub gc_stress: GcStressSupport,
 }
 
-fn workspace_root() -> PathBuf {
+/// Returns the repository workspace root (`crates/luagee_aot/../..`).
+#[must_use]
+pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
@@ -33,6 +57,7 @@ fn repo_program(
     relative_path: &str,
     contract: ContractClass,
     closed: ClosedSupport,
+    gc_stress: GcStressSupport,
 ) -> Entry {
     let path = workspace_root().join(relative_path);
     let mut program = Program::read(&path);
@@ -41,6 +66,7 @@ fn repo_program(
         program,
         contract,
         closed,
+        gc_stress,
     }
 }
 
@@ -60,6 +86,7 @@ fn inline_probe(
         },
         contract,
         closed,
+        gc_stress: GcStressSupport::Measured,
     }
 }
 
@@ -74,6 +101,7 @@ pub fn entries() -> Vec<Entry> {
 fn real_corpus_entries() -> Vec<Entry> {
     use ClosedSupport::{ClosedCapable, OpenOnly};
     use ContractClass::{InContract, ObservesGc};
+    use GcStressSupport::{Measured, SkippedBenchmark};
 
     vec![
         // Representative conformance scripts spanning algorithms, OOP/metatables, text/patterns, coroutines,
@@ -83,139 +111,162 @@ fn real_corpus_entries() -> Vec<Entry> {
             "crates/luagee/tests/conformance/prog_algorithms.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/prog_classes",
             "crates/luagee/tests/conformance/prog_classes.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/prog_text",
             "crates/luagee/tests/conformance/prog_text.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/expr_arithmetic",
             "crates/luagee/tests/conformance/expr_arithmetic.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/stmt_loops",
             "crates/luagee/tests/conformance/stmt_loops.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/func_closures",
             "crates/luagee/tests/conformance/func_closures.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/coroutine_basics",
             "crates/luagee/tests/conformance/coroutine_basics.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/string_patterns",
             "crates/luagee/tests/conformance/string_patterns.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/string_format",
             "crates/luagee/tests/conformance/string_format.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/table_semantics",
             "crates/luagee/tests/conformance/table_semantics.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/table_sort",
             "crates/luagee/tests/conformance/table_sort.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/meta_operators",
             "crates/luagee/tests/conformance/meta_operators.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/errors_basic",
             "crates/luagee/tests/conformance/errors_basic.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/bit_library",
             "crates/luagee/tests/conformance/bit_library.lua",
             InContract,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/base_load_reader",
             "crates/luagee/tests/conformance/base_load_reader.lua",
             InContract,
             OpenOnly,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/base_gc_calls",
             "crates/luagee/tests/conformance/base_gc_calls.lua",
             ObservesGc,
             ClosedCapable,
+            Measured,
         ),
         repo_program(
             "corpus/conformance/gc_finalizers",
             "crates/luagee/tests/conformance/gc_finalizers.lua",
             ObservesGc,
             ClosedCapable,
+            Measured,
         ),
-        // Fast representative benchmark kernels already tracked in `tools/bench`.
+        // Fast representative benchmark kernels already tracked in `tools/bench` (GC stress skipped to keep runtime bounded).
         repo_program(
             "corpus/bench/awfy_sieve",
             "tools/bench/awfy/run_sieve.lua",
             InContract,
             ClosedCapable,
+            SkippedBenchmark,
         ),
         repo_program(
             "corpus/bench/awfy_queens",
             "tools/bench/awfy/run_queens.lua",
             InContract,
             ClosedCapable,
+            SkippedBenchmark,
         ),
         repo_program(
             "corpus/bench/awfy_towers",
             "tools/bench/awfy/run_towers.lua",
             InContract,
             ClosedCapable,
+            SkippedBenchmark,
         ),
         repo_program(
             "corpus/bench/dellingr_queue",
             "tools/bench/dellingr/queue.lua",
             InContract,
             ClosedCapable,
+            SkippedBenchmark,
         ),
         repo_program(
             "corpus/bench/dellingr_closure",
             "tools/bench/dellingr/closure.lua",
             InContract,
             ClosedCapable,
+            SkippedBenchmark,
         ),
         repo_program(
             "corpus/bench/gc_churn",
             "tools/bench/gc_churn.lua",
             ObservesGc,
             ClosedCapable,
+            SkippedBenchmark,
         ),
     ]
 }

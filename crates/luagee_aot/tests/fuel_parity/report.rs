@@ -10,6 +10,20 @@ const PPM_SCALE: u128 = 1_000_000;
 /// Fixed-point ratio scale (`10_000` == `1.0000`).
 const RATIO_SCALE: u128 = 10_000;
 
+/// Exact TSV header emitted by `DriftReport::to_tsv` and verified by `tools/gate.sh`.
+pub const TSV_HEADER: &str = concat!(
+    "program\trow_kind\tcontract\t",
+    "interp_seed_a\tinterp_seed_b\tinterp_seed_delta\t",
+    "interp_gc_stress\tinterp_gc_stress_delta\t",
+    "aot_closed\taot_closed_seed_b\taot_closed_delta\taot_closed_ratio\t",
+    "aot_open\taot_open_seed_b\taot_open_delta\taot_open_ratio\t",
+    "aot_open_gc_stress\taot_open_gc_stress_delta\t",
+    "aot_left_unmasked\taot_left_unmasked_delta\t",
+    "aot_left_never\taot_left_never_delta\t",
+    "aot_left\taot_left_seed_b\taot_left_delta\taot_left_ratio\t",
+    "max_checkpoint_delta\tmax_abs_delta\tmax_rel_drift_pct\texact_match",
+);
+
 /// Parity contract classification for a program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContractClass {
@@ -30,61 +44,170 @@ impl ContractClass {
     }
 }
 
+/// Optional measurement columns that may be omitted only when explicitly allowlisted via `ModeOmission`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionalMode {
+    InterpGcStress,
+    AotClosedSeedA,
+    AotClosedSeedB,
+    AotOpenGcStress,
+    AotLeftUnmasked,
+    AotLeftNever,
+    AotLeftSeedA,
+    AotLeftSeedB,
+}
+
+impl OptionalMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            OptionalMode::InterpGcStress => "interp_gc_stress",
+            OptionalMode::AotClosedSeedA => "aot_closed",
+            OptionalMode::AotClosedSeedB => "aot_closed_seed_b",
+            OptionalMode::AotOpenGcStress => "aot_open_gc_stress",
+            OptionalMode::AotLeftUnmasked => "aot_left_unmasked",
+            OptionalMode::AotLeftNever => "aot_left_never",
+            OptionalMode::AotLeftSeedA => "aot_left",
+            OptionalMode::AotLeftSeedB => "aot_left_seed_b",
+        }
+    }
+}
+
+/// Explicit, auditable reason why a program omits a specific subset of optional columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeOmission {
+    /// Program uses dynamic `load`/`loadstring` and cannot compile with `--closed`.
+    OpenOnly,
+    /// Multi-million-fuel benchmark skipped under GC stress to keep harness runtime bounded.
+    BenchmarkGcStress,
+    /// Rust-hosted probe: `luagee_aot::host::Lua` does not yet expose `leave_every` deopt injection.
+    /// Known gap to close before strict parity mode becomes mandatory.
+    HostedNoLeaveControl,
+}
+
+impl ModeOmission {
+    #[must_use]
+    pub const fn covers(self, mode: OptionalMode) -> bool {
+        match self {
+            ModeOmission::OpenOnly => {
+                matches!(
+                    mode,
+                    OptionalMode::AotClosedSeedA | OptionalMode::AotClosedSeedB
+                )
+            }
+            ModeOmission::BenchmarkGcStress => {
+                matches!(
+                    mode,
+                    OptionalMode::InterpGcStress | OptionalMode::AotOpenGcStress
+                )
+            }
+            ModeOmission::HostedNoLeaveControl => matches!(
+                mode,
+                OptionalMode::AotLeftUnmasked
+                    | OptionalMode::AotLeftNever
+                    | OptionalMode::AotLeftSeedA
+                    | OptionalMode::AotLeftSeedB
+            ),
+        }
+    }
+}
+
+/// A single named fuel reading on a program row, iterated uniformly by telemetry checks, delta math, and strict mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub label: &'static str,
+    pub value: Option<u64>,
+    pub optional: Option<OptionalMode>,
+}
+
 /// Fuel consumed up to a mid-execution host callback (`budget - vm.fuel_left()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointObservation {
     pub tag: String,
     pub interp_seed_a: u64,
     pub interp_seed_b: u64,
+    pub interp_gc_stress: u64,
     pub aot_closed_seed_a: u64,
     pub aot_closed_seed_b: u64,
     pub aot_open_seed_a: u64,
     pub aot_open_seed_b: u64,
+    pub aot_open_gc_stress: u64,
 }
 
 impl CheckpointObservation {
+    /// Single source of truth for every reading recorded at this checkpoint (baseline first).
+    #[must_use]
+    pub const fn readings(&self) -> [(&'static str, u64); 8] {
+        [
+            ("interp_seed_a", self.interp_seed_a),
+            ("interp_seed_b", self.interp_seed_b),
+            ("interp_gc_stress", self.interp_gc_stress),
+            ("aot_closed", self.aot_closed_seed_a),
+            ("aot_closed_seed_b", self.aot_closed_seed_b),
+            ("aot_open", self.aot_open_seed_a),
+            ("aot_open_seed_b", self.aot_open_seed_b),
+            ("aot_open_gc_stress", self.aot_open_gc_stress),
+        ]
+    }
+
+    #[must_use]
+    pub fn comparison_readings(&self) -> [(&'static str, u64); 7] {
+        let [_, r1, r2, r3, r4, r5, r6, r7] = self.readings();
+        [r1, r2, r3, r4, r5, r6, r7]
+    }
+
     #[must_use]
     pub fn is_exact_match(&self) -> bool {
-        let base = self.interp_seed_a;
-        self.interp_seed_b == base
-            && self.aot_closed_seed_a == base
-            && self.aot_closed_seed_b == base
-            && self.aot_open_seed_a == base
-            && self.aot_open_seed_b == base
+        self.max_abs_delta() == 0
     }
 
     #[must_use]
     pub fn max_abs_delta(&self) -> u64 {
         let base = self.interp_seed_a;
-        [
-            self.interp_seed_b,
-            self.aot_closed_seed_a,
-            self.aot_closed_seed_b,
-            self.aot_open_seed_a,
-            self.aot_open_seed_b,
-        ]
-        .into_iter()
-        .map(|value| value.abs_diff(base))
-        .max()
-        .unwrap_or(0)
+        self.comparison_readings()
+            .into_iter()
+            .map(|(_, value)| value.abs_diff(base))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn max_rel_drift_ppm(&self) -> u64 {
+        let base = self.interp_seed_a;
+        self.comparison_readings()
+            .into_iter()
+            .map(|(_, value)| ModeDelta::compute(base, value).rel_drift_ppm)
+            .max()
+            .unwrap_or(0)
     }
 }
 
-/// Measured fuel consumption of a single program across engines, compilation modes, and hash seeds.
+/// Measured fuel consumption of a single program across engines, compilation modes, hash seeds, and GC stress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramMeasurement {
     pub name: String,
     pub contract: ContractClass,
     pub interp_seed_a: u64,
     pub interp_seed_b: u64,
-    /// Closed AOT (`--fuel --closed`) with default and second hash seeds; `None` for open-only dynamic-load programs.
+    /// Interpreter with `GcStress::Incremental`; `None` only when `ModeOmission::BenchmarkGcStress` is declared.
+    pub interp_gc_stress: Option<u64>,
+    /// Closed AOT (`--fuel --closed`) with default and second hash seeds; `None` only for `ModeOmission::OpenOnly`.
     pub aot_closed_seed_a: Option<u64>,
     pub aot_closed_seed_b: Option<u64>,
     /// Open AOT (`--fuel --open`) with default and second hash seeds (unmasked: `LUAGEE_AOT_LEAVE` unset).
     pub aot_open_seed_a: u64,
     pub aot_open_seed_b: u64,
-    /// Left-everywhere AOT (`--fuel`, `exits_everywhere`, `LUAGEE_AOT_LEAVE=1`); `None` when not applicable (hosted).
-    pub aot_left: Option<u64>,
+    /// Open AOT under `LUAGEE_AOT_STRESS=1` (or host `GcStress::Incremental`); `None` only for benchmarks.
+    pub aot_open_gc_stress: Option<u64>,
+    /// `exits_everywhere: true` build with `LUAGEE_AOT_LEAVE` unset (isolates build change without masks or leaving).
+    pub aot_left_unmasked: Option<u64>,
+    /// Same `exits_everywhere` build with `LUAGEE_AOT_LEAVE=u32::MAX` (isolates `is_compared()` masks, zero leaving).
+    pub aot_left_never: Option<u64>,
+    /// Same `exits_everywhere` build with `LUAGEE_AOT_LEAVE=1`, default and second hash seeds (isolates deopt leaving).
+    pub aot_left_seed_a: Option<u64>,
+    pub aot_left_seed_b: Option<u64>,
+    /// Typed allowlist explaining any legitimately omitted optional columns; strict mode rejects any other `None`.
+    pub allowed_omissions: Vec<ModeOmission>,
     /// Mid-segment `vm.fuel_left()` observations for host-callback probes.
     pub checkpoints: Vec<CheckpointObservation>,
 }
@@ -125,50 +248,121 @@ impl ModeDelta {
 }
 
 impl ProgramMeasurement {
+    /// Single source of truth for every fuel column recorded on this row (baseline `interp_seed_a` first).
+    #[must_use]
+    pub const fn readings(&self) -> [Reading; 12] {
+        [
+            Reading {
+                label: "interp_seed_a",
+                value: Some(self.interp_seed_a),
+                optional: None,
+            },
+            Reading {
+                label: "interp_seed_b",
+                value: Some(self.interp_seed_b),
+                optional: None,
+            },
+            Reading {
+                label: "interp_gc_stress",
+                value: self.interp_gc_stress,
+                optional: Some(OptionalMode::InterpGcStress),
+            },
+            Reading {
+                label: "aot_closed",
+                value: self.aot_closed_seed_a,
+                optional: Some(OptionalMode::AotClosedSeedA),
+            },
+            Reading {
+                label: "aot_closed_seed_b",
+                value: self.aot_closed_seed_b,
+                optional: Some(OptionalMode::AotClosedSeedB),
+            },
+            Reading {
+                label: "aot_open",
+                value: Some(self.aot_open_seed_a),
+                optional: None,
+            },
+            Reading {
+                label: "aot_open_seed_b",
+                value: Some(self.aot_open_seed_b),
+                optional: None,
+            },
+            Reading {
+                label: "aot_open_gc_stress",
+                value: self.aot_open_gc_stress,
+                optional: Some(OptionalMode::AotOpenGcStress),
+            },
+            Reading {
+                label: "aot_left_unmasked",
+                value: self.aot_left_unmasked,
+                optional: Some(OptionalMode::AotLeftUnmasked),
+            },
+            Reading {
+                label: "aot_left_never",
+                value: self.aot_left_never,
+                optional: Some(OptionalMode::AotLeftNever),
+            },
+            Reading {
+                label: "aot_left",
+                value: self.aot_left_seed_a,
+                optional: Some(OptionalMode::AotLeftSeedA),
+            },
+            Reading {
+                label: "aot_left_seed_b",
+                value: self.aot_left_seed_b,
+                optional: Some(OptionalMode::AotLeftSeedB),
+            },
+        ]
+    }
+
+    /// Every comparison reading checked against `interp_seed_a`.
+    #[must_use]
+    pub const fn comparison_readings(&self) -> [Reading; 11] {
+        let [_, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11] = self.readings();
+        [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11]
+    }
+
     /// Checks baseline telemetry invariants: every recorded engine/mode spent finite positive fuel.
     pub fn assert_positive_telemetry(&self) {
-        assert!(
-            self.interp_seed_a > 0,
-            "{}: interp_seed_a reported 0 fuel",
-            self.name
-        );
-        assert!(
-            self.interp_seed_b > 0,
-            "{}: interp_seed_b reported 0 fuel",
-            self.name
-        );
-        if let Some(v) = self.aot_closed_seed_a {
-            assert!(v > 0, "{}: aot_closed_seed_a reported 0 fuel", self.name);
-        }
-        if let Some(v) = self.aot_closed_seed_b {
-            assert!(v > 0, "{}: aot_closed_seed_b reported 0 fuel", self.name);
-        }
-        assert!(
-            self.aot_open_seed_a > 0,
-            "{}: aot_open_seed_a reported 0 fuel",
-            self.name
-        );
-        assert!(
-            self.aot_open_seed_b > 0,
-            "{}: aot_open_seed_b reported 0 fuel",
-            self.name
-        );
-        if let Some(v) = self.aot_left {
-            assert!(v > 0, "{}: aot_left reported 0 fuel", self.name);
+        for reading in self.readings() {
+            if let Some(value) = reading.value {
+                assert!(
+                    value > 0,
+                    "{}: {} reported 0 fuel",
+                    self.name,
+                    reading.label
+                );
+            }
         }
         for checkpoint in &self.checkpoints {
-            assert!(
-                checkpoint.interp_seed_a > 0
-                    && checkpoint.interp_seed_b > 0
-                    && checkpoint.aot_closed_seed_a > 0
-                    && checkpoint.aot_closed_seed_b > 0
-                    && checkpoint.aot_open_seed_a > 0
-                    && checkpoint.aot_open_seed_b > 0,
-                "{}: checkpoint `{}` reported 0 fuel: {checkpoint:?}",
-                self.name,
-                checkpoint.tag
-            );
+            for (label, value) in checkpoint.readings() {
+                assert!(
+                    value > 0,
+                    "{}: checkpoint `{}` ({label}) reported 0 fuel",
+                    self.name,
+                    checkpoint.tag
+                );
+            }
         }
+    }
+
+    #[must_use]
+    pub fn is_omission_allowed(&self, mode: OptionalMode) -> bool {
+        self.allowed_omissions
+            .iter()
+            .any(|omission| omission.covers(mode))
+    }
+
+    /// Returns any `None` optional mode columns not covered by `self.allowed_omissions`.
+    #[must_use]
+    pub fn missing_unallowed_modes(&self) -> Vec<OptionalMode> {
+        self.comparison_readings()
+            .into_iter()
+            .filter_map(|reading| match (reading.value, reading.optional) {
+                (None, Some(mode)) if !self.is_omission_allowed(mode) => Some(mode),
+                _ => None,
+            })
+            .collect()
     }
 
     #[must_use]
@@ -177,9 +371,13 @@ impl ProgramMeasurement {
     }
 
     #[must_use]
+    pub fn opt_delta(&self, value: Option<u64>) -> Option<ModeDelta> {
+        value.map(|v| ModeDelta::compute(self.interp_seed_a, v))
+    }
+
+    #[must_use]
     pub fn aot_closed_delta(&self) -> Option<ModeDelta> {
-        self.aot_closed_seed_a
-            .map(|value| ModeDelta::compute(self.interp_seed_a, value))
+        self.opt_delta(self.aot_closed_seed_a)
     }
 
     #[must_use]
@@ -188,28 +386,48 @@ impl ProgramMeasurement {
     }
 
     #[must_use]
+    pub fn aot_left_unmasked_delta(&self) -> Option<ModeDelta> {
+        self.opt_delta(self.aot_left_unmasked)
+    }
+
+    #[must_use]
+    pub fn aot_left_never_delta(&self) -> Option<ModeDelta> {
+        self.opt_delta(self.aot_left_never)
+    }
+
+    #[must_use]
     pub fn aot_left_delta(&self) -> Option<ModeDelta> {
-        self.aot_left
-            .map(|value| ModeDelta::compute(self.interp_seed_a, value))
+        self.opt_delta(self.aot_left_seed_a)
+    }
+
+    #[must_use]
+    pub fn interp_gc_stress_delta(&self) -> Option<ModeDelta> {
+        self.opt_delta(self.interp_gc_stress)
+    }
+
+    #[must_use]
+    pub fn aot_open_gc_stress_delta(&self) -> Option<ModeDelta> {
+        self.opt_delta(self.aot_open_gc_stress)
     }
 
     /// Every measured total-fuel reading compared against `interp_seed_a`.
     fn all_deltas(&self) -> Vec<ModeDelta> {
         let base = self.interp_seed_a;
-        let mut out = Vec::with_capacity(6);
-        out.push(ModeDelta::compute(base, self.interp_seed_b));
-        if let Some(v) = self.aot_closed_seed_a {
-            out.push(ModeDelta::compute(base, v));
-        }
-        if let Some(v) = self.aot_closed_seed_b {
-            out.push(ModeDelta::compute(base, v));
-        }
-        out.push(ModeDelta::compute(base, self.aot_open_seed_a));
-        out.push(ModeDelta::compute(base, self.aot_open_seed_b));
-        if let Some(v) = self.aot_left {
-            out.push(ModeDelta::compute(base, v));
-        }
-        out
+        self.comparison_readings()
+            .into_iter()
+            .filter_map(|reading| reading.value.map(|value| ModeDelta::compute(base, value)))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn max_checkpoint_delta(&self) -> Option<u64> {
+        (!self.checkpoints.is_empty()).then(|| {
+            self.checkpoints
+                .iter()
+                .map(CheckpointObservation::max_abs_delta)
+                .max()
+                .unwrap_or(0)
+        })
     }
 
     #[must_use]
@@ -243,16 +461,18 @@ impl ProgramMeasurement {
     pub fn has_aot_seed_drift(&self) -> bool {
         self.aot_closed_seed_a != self.aot_closed_seed_b
             || self.aot_open_seed_a != self.aot_open_seed_b
+            || self.aot_left_seed_a != self.aot_left_seed_b
             || self.checkpoints.iter().any(|cp| {
                 cp.aot_closed_seed_a != cp.aot_closed_seed_b
                     || cp.aot_open_seed_a != cp.aot_open_seed_b
             })
     }
 
-    /// True only when every total-fuel reading and every host checkpoint equals `interp_seed_a` with zero delta.
+    /// True only when no required/unallowlisted modes are missing and every reading and checkpoint equals `interp_seed_a`.
     #[must_use]
     pub fn is_exact_match(&self) -> bool {
-        self.max_abs_delta() == 0
+        self.missing_unallowed_modes().is_empty()
+            && self.max_abs_delta() == 0
             && self
                 .checkpoints
                 .iter()
@@ -271,12 +491,23 @@ pub struct ClassSummary {
     pub median_rel_drift_ppm: u64,
     pub max_rel_drift_ppm: u64,
     pub max_drift_program: Option<String>,
+    pub checkpoints_total: usize,
+    pub checkpoints_exact: usize,
+    pub max_checkpoint_delta: u64,
     pub median_closed_ppm: Option<u64>,
     pub max_closed_ppm: Option<u64>,
     pub median_open_ppm: Option<u64>,
     pub max_open_ppm: Option<u64>,
+    pub median_left_unmasked_ppm: Option<u64>,
+    pub max_left_unmasked_ppm: Option<u64>,
+    pub median_left_never_ppm: Option<u64>,
+    pub max_left_never_ppm: Option<u64>,
     pub median_left_ppm: Option<u64>,
     pub max_left_ppm: Option<u64>,
+    pub median_interp_gc_stress_ppm: Option<u64>,
+    pub max_interp_gc_stress_ppm: Option<u64>,
+    pub median_aot_open_gc_stress_ppm: Option<u64>,
+    pub max_aot_open_gc_stress_ppm: Option<u64>,
 }
 
 /// Complete, deterministically ordered drift report.
@@ -307,31 +538,43 @@ impl DriftReport {
         }
     }
 
-    /// Deterministic TSV representation suitable for cross-commit diffing and spreadsheet import.
+    /// Deterministic TSV representation suitable for cross-commit diffing and fail-closed gate validation.
+    ///
+    /// Includes one `program` row per measured program, one `checkpoint` row (`<program>#<tag>`) per host-callback
+    /// checkpoint, exact Rust-computed `# summary` lines for both contract classes, and a `# footer` row-count line.
     #[must_use]
     pub fn to_tsv(&self) -> String {
-        let mut out = String::from(
-            "program\tcontract\tinterp_seed_a\tinterp_seed_b\tinterp_seed_delta\t\
-             aot_closed\taot_closed_seed_b\taot_closed_delta\taot_closed_ratio\t\
-             aot_open\taot_open_seed_b\taot_open_delta\taot_open_ratio\t\
-             aot_left\taot_left_delta\taot_left_ratio\t\
-             max_abs_delta\tmax_rel_drift_pct\texact_match\n",
-        );
+        let mut out = String::new();
+        writeln!(out, "{TSV_HEADER}").expect("in-memory write");
+        let mut checkpoint_rows = 0usize;
+
         for row in &self.rows {
+            let interp_gc = opt_u64(row.interp_gc_stress);
+            let interp_gc_delta = opt_signed_delta(row.interp_gc_stress_delta());
             let closed_a = opt_u64(row.aot_closed_seed_a);
             let closed_b = opt_u64(row.aot_closed_seed_b);
             let (closed_delta, closed_ratio) = opt_mode_delta(row.aot_closed_delta());
             let open_delta = row.aot_open_delta();
-            let left_val = opt_u64(row.aot_left);
+            let open_gc = opt_u64(row.aot_open_gc_stress);
+            let open_gc_delta = opt_signed_delta(row.aot_open_gc_stress_delta());
+            let left_unmasked = opt_u64(row.aot_left_unmasked);
+            let left_unmasked_delta = opt_signed_delta(row.aot_left_unmasked_delta());
+            let left_never = opt_u64(row.aot_left_never);
+            let left_never_delta = opt_signed_delta(row.aot_left_never_delta());
+            let left_a = opt_u64(row.aot_left_seed_a);
+            let left_b = opt_u64(row.aot_left_seed_b);
             let (left_delta, left_ratio) = opt_mode_delta(row.aot_left_delta());
+            let max_cp = opt_u64(row.max_checkpoint_delta());
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\tprogram\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 row.name,
                 row.contract.as_str(),
                 row.interp_seed_a,
                 row.interp_seed_b,
                 row.interp_seed_delta(),
+                interp_gc,
+                interp_gc_delta,
                 closed_a,
                 closed_b,
                 closed_delta,
@@ -340,15 +583,71 @@ impl DriftReport {
                 row.aot_open_seed_b,
                 open_delta.signed_delta,
                 open_delta.ratio_string(),
-                left_val,
+                open_gc,
+                open_gc_delta,
+                left_unmasked,
+                left_unmasked_delta,
+                left_never,
+                left_never_delta,
+                left_a,
+                left_b,
                 left_delta,
                 left_ratio,
+                max_cp,
                 row.max_abs_delta(),
                 format_pct_plain(row.max_rel_drift_ppm()),
                 row.is_exact_match(),
             )
             .expect("in-memory write");
         }
+
+        for row in &self.rows {
+            for cp in &row.checkpoints {
+                checkpoint_rows += 1;
+                let base = cp.interp_seed_a;
+                let interp_seed_delta = i128::from(cp.interp_seed_b) - i128::from(base);
+                let interp_gc_delta = i128::from(cp.interp_gc_stress) - i128::from(base);
+                let closed_delta = ModeDelta::compute(base, cp.aot_closed_seed_a);
+                let open_delta = ModeDelta::compute(base, cp.aot_open_seed_a);
+                let open_gc_delta = i128::from(cp.aot_open_gc_stress) - i128::from(base);
+                writeln!(
+                    out,
+                    "{}#{}\tcheckpoint\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}\t{}\t{}",
+                    row.name,
+                    cp.tag,
+                    row.contract.as_str(),
+                    cp.interp_seed_a,
+                    cp.interp_seed_b,
+                    interp_seed_delta,
+                    cp.interp_gc_stress,
+                    interp_gc_delta,
+                    cp.aot_closed_seed_a,
+                    cp.aot_closed_seed_b,
+                    closed_delta.signed_delta,
+                    closed_delta.ratio_string(),
+                    cp.aot_open_seed_a,
+                    cp.aot_open_seed_b,
+                    open_delta.signed_delta,
+                    open_delta.ratio_string(),
+                    cp.aot_open_gc_stress,
+                    open_gc_delta,
+                    cp.max_abs_delta(),
+                    format_pct_plain(cp.max_rel_drift_ppm()),
+                    cp.is_exact_match(),
+                )
+                .expect("in-memory write");
+            }
+        }
+
+        write_tsv_summary_line(&mut out, &self.in_contract);
+        write_tsv_summary_line(&mut out, &self.observes_gc);
+        let program_rows = self.rows.len();
+        writeln!(
+            out,
+            "# footer\tprogram_rows={program_rows}\tcheckpoint_rows={checkpoint_rows}\ttotal_data_rows={}",
+            program_rows + checkpoint_rows,
+        )
+        .expect("in-memory write");
         out
     }
 
@@ -359,43 +658,34 @@ impl DriftReport {
         writeln!(out, "=== Cross-Engine Fuel Parity & Drift Report ===").expect("in-memory write");
         writeln!(
             out,
-            "{:<38} {:<11} {:>12} {:>12} {:>12} {:>9} {:>12} {:>9} {:>12} {:>9} {:>9}",
+            "{:<38} {:<11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>9}",
             "program",
             "contract",
             "interp_a",
-            "interp_b",
+            "interp_gc",
             "aot_closed",
-            "c/i",
             "aot_open",
-            "o/i",
+            "open_gc",
+            "l_unmask",
+            "l_never",
             "aot_left",
-            "l/i",
             "max_drift"
         )
         .expect("in-memory write");
         for row in &self.rows {
-            let closed_val = opt_u64(row.aot_closed_seed_a);
-            let closed_ratio = row
-                .aot_closed_delta()
-                .map_or_else(|| "-".to_owned(), |d| format!("{}x", d.ratio_string()));
-            let open_ratio = format!("{}x", row.aot_open_delta().ratio_string());
-            let left_val = opt_u64(row.aot_left);
-            let left_ratio = row
-                .aot_left_delta()
-                .map_or_else(|| "-".to_owned(), |d| format!("{}x", d.ratio_string()));
             writeln!(
                 out,
-                "{:<38} {:<11} {:>12} {:>12} {:>12} {:>9} {:>12} {:>9} {:>12} {:>9} {:>9}",
+                "{:<38} {:<11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>9}",
                 row.name,
                 row.contract.as_str(),
                 row.interp_seed_a,
-                row.interp_seed_b,
-                closed_val,
-                closed_ratio,
+                opt_u64(row.interp_gc_stress),
+                opt_u64(row.aot_closed_seed_a),
                 row.aot_open_seed_a,
-                open_ratio,
-                left_val,
-                left_ratio,
+                opt_u64(row.aot_open_gc_stress),
+                opt_u64(row.aot_left_unmasked),
+                opt_u64(row.aot_left_never),
+                opt_u64(row.aot_left_seed_a),
                 format_pct(row.max_rel_drift_ppm()),
             )
             .expect("in-memory write");
@@ -410,19 +700,28 @@ impl DriftReport {
                 .expect("in-memory write");
                 writeln!(
                     out,
-                    "  {:<18} {:>10} {:>10} {:>10} {:>10} {:>10}",
-                    "checkpoint", "interp_a", "interp_b", "closed_a", "open_a", "max_delta"
+                    "  {:<18} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                    "checkpoint",
+                    "interp_a",
+                    "interp_b",
+                    "interp_gc",
+                    "closed_a",
+                    "open_a",
+                    "open_gc",
+                    "max_delta"
                 )
                 .expect("in-memory write");
                 for cp in &row.checkpoints {
                     writeln!(
                         out,
-                        "  {:<18} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                        "  {:<18} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
                         cp.tag,
                         cp.interp_seed_a,
                         cp.interp_seed_b,
+                        cp.interp_gc_stress,
                         cp.aot_closed_seed_a,
                         cp.aot_open_seed_a,
+                        cp.aot_open_gc_stress,
                         cp.max_abs_delta(),
                     )
                     .expect("in-memory write");
@@ -435,8 +734,9 @@ impl DriftReport {
         out
     }
 
-    /// Strict parity assertion: fails if any `in_contract` program has non-zero fuel drift across seeds, modes, or
-    /// host-callback checkpoints. `observes_gc` programs are reported but excluded from the strict contract.
+    /// Strict parity assertion: fails if any `in_contract` program has an unallowlisted missing measurement or
+    /// non-zero fuel drift across seeds, modes, left-everywhere controls, GC stress, or host-callback checkpoints.
+    /// `observes_gc` programs are reported but excluded from the strict contract.
     pub fn check_strict(&self) -> Result<(), String> {
         let mut violations = Vec::new();
         for row in &self.rows {
@@ -447,47 +747,20 @@ impl DriftReport {
                 continue;
             }
             let mut details = Vec::new();
-            if row.interp_seed_b != row.interp_seed_a {
-                details.push(format!(
-                    "interp_seed_b={} (delta={:+})",
-                    row.interp_seed_b,
-                    row.interp_seed_delta()
-                ));
-            }
-            if let Some(v) = row.aot_closed_seed_a.filter(|&v| v != row.interp_seed_a) {
-                details.push(format!(
-                    "aot_closed={} (delta={:+})",
-                    v,
-                    i128::from(v) - i128::from(row.interp_seed_a)
-                ));
-            }
-            if let Some(v) = row.aot_closed_seed_b.filter(|&v| v != row.interp_seed_a) {
-                details.push(format!(
-                    "aot_closed_seed_b={} (delta={:+})",
-                    v,
-                    i128::from(v) - i128::from(row.interp_seed_a)
-                ));
-            }
-            if row.aot_open_seed_a != row.interp_seed_a {
-                details.push(format!(
-                    "aot_open={} (delta={:+})",
-                    row.aot_open_seed_a,
-                    row.aot_open_delta().signed_delta
-                ));
-            }
-            if row.aot_open_seed_b != row.interp_seed_a {
-                details.push(format!(
-                    "aot_open_seed_b={} (delta={:+})",
-                    row.aot_open_seed_b,
-                    i128::from(row.aot_open_seed_b) - i128::from(row.interp_seed_a)
-                ));
-            }
-            if let Some(v) = row.aot_left.filter(|&v| v != row.interp_seed_a) {
-                details.push(format!(
-                    "aot_left={} (delta={:+})",
-                    v,
-                    i128::from(v) - i128::from(row.interp_seed_a)
-                ));
+            for reading in row.comparison_readings() {
+                match (reading.value, reading.optional) {
+                    (None, Some(mode)) if !row.is_omission_allowed(mode) => {
+                        details.push(format!("missing {} (not allowlisted)", mode.label()));
+                    }
+                    (Some(value), _) if value != row.interp_seed_a => {
+                        details.push(format!(
+                            "{}={value} (delta={:+})",
+                            reading.label,
+                            i128::from(value) - i128::from(row.interp_seed_a),
+                        ));
+                    }
+                    _ => {}
+                }
             }
             let bad_checkpoints: Vec<String> = row
                 .checkpoints
@@ -509,7 +782,7 @@ impl DriftReport {
             Ok(())
         } else {
             Err(format!(
-                "strict fuel parity failed: {}/{} in_contract programs have non-zero fuel drift:\n{}",
+                "strict fuel parity failed: {}/{} in_contract programs failed strict parity:\n{}",
                 violations.len(),
                 self.in_contract.total,
                 violations.join("\n")
@@ -527,6 +800,19 @@ pub fn parse_strict_toggle(value: Option<&str>) -> Result<bool, String> {
             "invalid LUAGEE_FUEL_PARITY_STRICT value {other:?} (expected 0/1/false/true/off/on)"
         )),
     }
+}
+
+fn mode_stats<'a>(
+    subset: &[&'a ProgramMeasurement],
+    extract: impl Fn(&'a ProgramMeasurement) -> Option<ModeDelta>,
+) -> (Option<u64>, Option<u64>) {
+    let mut ppms: Vec<u64> = subset
+        .iter()
+        .filter_map(|row| extract(row).map(|delta| delta.rel_drift_ppm))
+        .collect();
+    let max = ppms.iter().copied().max();
+    let median = median_u64(&mut ppms);
+    (median, max)
 }
 
 fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSummary {
@@ -551,18 +837,29 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
     let max_rel_drift_ppm = worst.map_or(0, |row| row.max_rel_drift_ppm());
     let max_drift_program = worst.map(|row| row.name.clone());
 
-    let mut closed_ppms: Vec<u64> = subset
+    let checkpoints_total: usize = subset.iter().map(|row| row.checkpoints.len()).sum();
+    let checkpoints_exact: usize = subset
         .iter()
-        .filter_map(|row| row.aot_closed_delta().map(|d| d.rel_drift_ppm))
-        .collect();
-    let mut open_ppms: Vec<u64> = subset
+        .flat_map(|row| row.checkpoints.iter())
+        .filter(|cp| cp.is_exact_match())
+        .count();
+    let max_checkpoint_delta = subset
         .iter()
-        .map(|row| row.aot_open_delta().rel_drift_ppm)
-        .collect();
-    let mut left_ppms: Vec<u64> = subset
-        .iter()
-        .filter_map(|row| row.aot_left_delta().map(|d| d.rel_drift_ppm))
-        .collect();
+        .filter_map(|row| row.max_checkpoint_delta())
+        .max()
+        .unwrap_or(0);
+
+    let (median_closed_ppm, max_closed_ppm) = mode_stats(&subset, |r| r.aot_closed_delta());
+    let (median_open_ppm, max_open_ppm) = mode_stats(&subset, |r| Some(r.aot_open_delta()));
+    let (median_left_unmasked_ppm, max_left_unmasked_ppm) =
+        mode_stats(&subset, |r| r.aot_left_unmasked_delta());
+    let (median_left_never_ppm, max_left_never_ppm) =
+        mode_stats(&subset, |r| r.aot_left_never_delta());
+    let (median_left_ppm, max_left_ppm) = mode_stats(&subset, |r| r.aot_left_delta());
+    let (median_interp_gc_stress_ppm, max_interp_gc_stress_ppm) =
+        mode_stats(&subset, |r| r.interp_gc_stress_delta());
+    let (median_aot_open_gc_stress_ppm, max_aot_open_gc_stress_ppm) =
+        mode_stats(&subset, |r| r.aot_open_gc_stress_delta());
 
     ClassSummary {
         contract,
@@ -573,13 +870,46 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
         median_rel_drift_ppm,
         max_rel_drift_ppm,
         max_drift_program,
-        median_closed_ppm: median_u64(&mut closed_ppms),
-        max_closed_ppm: closed_ppms.iter().copied().max(),
-        median_open_ppm: median_u64(&mut open_ppms),
-        max_open_ppm: open_ppms.iter().copied().max(),
-        median_left_ppm: median_u64(&mut left_ppms),
-        max_left_ppm: left_ppms.iter().copied().max(),
+        checkpoints_total,
+        checkpoints_exact,
+        max_checkpoint_delta,
+        median_closed_ppm,
+        max_closed_ppm,
+        median_open_ppm,
+        max_open_ppm,
+        median_left_unmasked_ppm,
+        max_left_unmasked_ppm,
+        median_left_never_ppm,
+        max_left_never_ppm,
+        median_left_ppm,
+        max_left_ppm,
+        median_interp_gc_stress_ppm,
+        max_interp_gc_stress_ppm,
+        median_aot_open_gc_stress_ppm,
+        max_aot_open_gc_stress_ppm,
     }
+}
+
+fn write_tsv_summary_line(out: &mut String, summary: &ClassSummary) {
+    let worst = summary.max_drift_program.as_deref().unwrap_or("-");
+    writeln!(
+        out,
+        "# summary\t{}\tprograms={}\texact={}\tinterp_seed_drift={}\taot_seed_drift={}\t\
+         median_max_drift_pct={}\tmax_drift_pct={}\tworst={}\t\
+         checkpoints={}\tcheckpoints_exact={}\tmax_checkpoint_delta={}",
+        summary.contract.as_str(),
+        summary.total,
+        summary.exact_matches,
+        summary.interp_seed_drifts,
+        summary.aot_seed_drifts,
+        format_pct_plain(summary.median_rel_drift_ppm),
+        format_pct_plain(summary.max_rel_drift_ppm),
+        worst,
+        summary.checkpoints_total,
+        summary.checkpoints_exact,
+        summary.max_checkpoint_delta,
+    )
+    .expect("in-memory write");
 }
 
 fn write_class_summary(out: &mut String, summary: &ClassSummary) {
@@ -587,7 +917,7 @@ fn write_class_summary(out: &mut String, summary: &ClassSummary) {
     writeln!(
         out,
         "summary[{}]: count={} exact={} interp_seed_drift={} aot_seed_drift={} \
-         median_max_drift={} max_drift={} (worst={})",
+         median_max_drift={} max_drift={} (worst={}) checkpoints={} (exact={}, max_delta={})",
         summary.contract.as_str(),
         summary.total,
         summary.exact_matches,
@@ -596,17 +926,30 @@ fn write_class_summary(out: &mut String, summary: &ClassSummary) {
         format_pct(summary.median_rel_drift_ppm),
         format_pct(summary.max_rel_drift_ppm),
         worst,
+        summary.checkpoints_total,
+        summary.checkpoints_exact,
+        summary.max_checkpoint_delta,
     )
     .expect("in-memory write");
     writeln!(
         out,
-        "  per-mode drift: closed(med={}, max={}) open(med={}, max={}) left(med={}, max={})",
+        "  per-mode drift: closed(med={}, max={}) open(med={}, max={}) \
+         left_build(med={}, max={}) left_never(med={}, max={}) left(med={}, max={}) \
+         interp_gc(med={}, max={}) aot_gc(med={}, max={})",
         opt_pct(summary.median_closed_ppm),
         opt_pct(summary.max_closed_ppm),
         opt_pct(summary.median_open_ppm),
         opt_pct(summary.max_open_ppm),
+        opt_pct(summary.median_left_unmasked_ppm),
+        opt_pct(summary.max_left_unmasked_ppm),
+        opt_pct(summary.median_left_never_ppm),
+        opt_pct(summary.max_left_never_ppm),
         opt_pct(summary.median_left_ppm),
         opt_pct(summary.max_left_ppm),
+        opt_pct(summary.median_interp_gc_stress_ppm),
+        opt_pct(summary.max_interp_gc_stress_ppm),
+        opt_pct(summary.median_aot_open_gc_stress_ppm),
+        opt_pct(summary.max_aot_open_gc_stress_ppm),
     )
     .expect("in-memory write");
 }
@@ -627,6 +970,10 @@ fn median_u64(values: &mut [u64]) -> Option<u64> {
 
 fn opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
+}
+
+fn opt_signed_delta(delta: Option<ModeDelta>) -> String {
+    delta.map_or_else(|| "-".to_owned(), |d| d.signed_delta.to_string())
 }
 
 fn opt_mode_delta(delta: Option<ModeDelta>) -> (String, String) {

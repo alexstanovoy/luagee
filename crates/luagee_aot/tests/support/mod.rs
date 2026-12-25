@@ -25,6 +25,18 @@ pub const SEEDS: [&[(&str, &str)]; 2] = [
 pub const INTERP_SEEDS: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 /// Everything dead is collected at every chance.
 pub const STRESS: &[(&str, &str)] = &[("LUAGEE_AOT_STRESS", "1")];
+/// Runtime environment knobs read by compiled AOT binaries; cleared before applying per-run settings so ambient
+/// shell variables cannot silently alter test or measurement results.
+pub const SCRUBBED_AOT_ENV: &[&str] = &[
+    "LUAGEE_AOT_LEAVE",
+    "LUAGEE_AOT_STRESS",
+    "LUAGEE_AOT_SEED",
+    "LUAGEE_AOT_MEMORY",
+    "LUAGEE_AOT_MATH",
+    "LUAGEE_AOT_FUEL",
+    "LUAGEE_AOT_EXPLAIN",
+    "LUAGEE_BENCH_STATS",
+];
 
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -110,7 +122,20 @@ impl Program {
 
     /// Runs it on the interpreter with an explicit SipHash key; the fuel it spent is returned too.
     pub fn interpret_counting_with_hash(&self, hash: [u64; 2]) -> (Ended, u64) {
-        self.interpret_with_keys(luagee::Limits::DEFAULT, luagee::Keys { hash, random: 0 })
+        self.interpret_counting_with_stress(hash, luagee::GcStress::Off)
+    }
+
+    /// Runs it on the interpreter with an explicit SipHash key and GC stress mode; the fuel it spent is returned too.
+    pub fn interpret_counting_with_stress(
+        &self,
+        hash: [u64; 2],
+        stress: luagee::GcStress,
+    ) -> (Ended, u64) {
+        self.interpret_with_keys_and_stress(
+            luagee::Limits::DEFAULT,
+            luagee::Keys { hash, random: 0 },
+            stress,
+        )
     }
 
     /// The same under some limits, but for the fuel's.
@@ -126,10 +151,23 @@ impl Program {
 
     /// Runs it on the interpreter under explicit limits and hash/random keys.
     pub fn interpret_with_keys(&self, limits: luagee::Limits, keys: luagee::Keys) -> (Ended, u64) {
+        self.interpret_with_keys_and_stress(limits, keys, luagee::GcStress::Off)
+    }
+
+    /// Runs it on the interpreter under explicit limits, hash/random keys, and GC stress mode.
+    pub fn interpret_with_keys_and_stress(
+        &self,
+        limits: luagee::Limits,
+        keys: luagee::Keys,
+        stress: luagee::GcStress,
+    ) -> (Ended, u64) {
         let limits = limits
             .with_fuel_per_call(1 << 40)
             .with_fuel_per_tick(1 << 40);
         let mut lua = luagee::Lua::new(limits, keys).expect("an interpreter");
+        if stress != luagee::GcStress::Off {
+            lua.set_gc_stress(stress);
+        }
         let printed = Arc::new(Mutex::new(Vec::new()));
         let sink = printed.clone();
         lua.set_print(Box::new(move |text| {
@@ -451,6 +489,9 @@ impl Batch {
             Some(names) if names.len() > 1 => vec![program.name.clone()],
             _ => Vec::new(),
         };
+        for var in SCRUBBED_AOT_ENV {
+            command.env_remove(var);
+        }
         command
             .args(args)
             .env("LUAGEE_AOT_PATH", &program.folder)
