@@ -8,7 +8,7 @@ use super::super::error::{R, Thrown};
 use super::super::fuel::BYTES;
 use super::super::lib::{self, LOADED as MODULES, LOADERS};
 use super::super::share::Shared;
-use super::super::{Func, NIL, Site, Text, UserData, Value, Vm};
+use super::super::{Func, GLOBALS, NIL, Site, Text, UserData, Value, Vm};
 use super::compile::compile;
 use super::{Fault, Loaded, Loader, run};
 
@@ -168,7 +168,15 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
         let mut modules = program.modules.iter();
         let own = modules.find(|(module, _)| module.iter().map(slashed).eq(name.iter().copied()));
         if let Some((_, f)) = own {
-            return Ok(Found::Compiled(Value::func(*f)));
+            let (function, globals) = (Value::func(*f), vm.environment());
+            if globals == GLOBALS {
+                return Ok(Found::Compiled(function));
+            }
+            // Its compiled code is for the program's own globals.
+            let own = &vm.funcs[function.at()];
+            let mut other = Func::new(own.entry, own.quick, own.proto);
+            (other.env, other.fresh) = (globals.at() as u32, true);
+            return Ok(Found::Compiled(vm.new_func(other)));
         }
     }
     let compiled = program.files.iter().find(|f| f.name.as_bytes() == name);
