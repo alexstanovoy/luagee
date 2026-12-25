@@ -133,8 +133,11 @@ pub struct Plan {
     /// The operations and calls after which a function may have to be left: strangers may run in them, or functions that
     /// let them.
     left_at: HashSet<usize>,
-    /// Those of them during which strangers may ask for all calls under way.
+    /// The operations and calls during which strangers may ask for all calls under way. A function may end in one: its
+    /// own call has to be recorded then, so whatever leads to one of these is one of them.
     asked_at: HashSet<usize>,
+    /// The calls that make a coroutine with a record of its own, for the calls in it that are recorded.
+    recorded: HashSet<usize>,
     /// The operations that may call what this compiler does not know, or run a module's code once more.
     unsure: HashSet<usize>,
     /// The program can see what the collector took (weak tables, finalizers): a variable holds its value until its
@@ -167,6 +170,7 @@ impl Plan {
             polls: HashSet::default(),
             left_at: HashSet::default(),
             asked_at: HashSet::default(),
+            recorded: HashSet::default(),
             unsure: HashSet::default(),
             lexical: watches_collection(flow),
         };
@@ -505,30 +509,32 @@ impl Plan {
         for (func, exits) in self.funcs.iter_mut().zip(exits) {
             func.exits = exits;
         }
-        self.asked_at = self.find_asked(flow, &left_at);
+        self.find_asked(flow, &left_at);
         self.left_at = left_at;
     }
 
-    /// Where strangers may ask for the calls under way, now or once the coroutine they are in goes on: whoever holds one
-    /// may ask for its calls, and a branch the program never takes may give them any.
-    fn find_asked(&self, flow: &Flow<'_>, left_at: &HashSet<usize>) -> HashSet<usize> {
+    /// Finds where strangers may ask for the calls under way, now or once the coroutine they are in goes on: whoever holds
+    /// one may ask for its calls, and a branch the program never takes may give them any.
+    fn find_asked(&mut self, flow: &Flow<'_>, left_at: &HashSet<usize>) {
         let Some(strangers) = &flow.strangers else {
-            return HashSet::default();
+            return;
         };
-        let (asked, mut asked_at) = self.leading_to(flow, &self.unsure);
+        let (asked, asked_at) = self.leading_to(flow, &self.unsure);
         if flow.bodies.iter().any(|f| asked[*f]) {
             // The first of a coroutine's calls is recorded if whoever makes it says so.
-            return left_at.union(&strangers.creations).copied().collect();
+            (self.asked_at, self.recorded) = (left_at.clone(), strangers.creations.clone());
+            return;
         }
         let (_, waiting) = self.leading_to(flow, &strangers.pauses);
+        self.asked_at = &asked_at | &waiting;
         // One that only waits in its own function needs no record of calls: the runtime keeps where that is.
-        let calls: HashSet<usize> = waiting.difference(&strangers.pauses).copied().collect();
+        let calls = &waiting - &strangers.pauses;
         let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&calls);
-        let creations = strangers.creations.iter();
-        let kept = creations.filter(|site| self.calls.get(site).into_iter().flatten().any(keeps));
-        asked_at.extend(kept);
-        asked_at.extend(&waiting);
-        asked_at
+        let creations = strangers.creations.iter().copied();
+        self.recorded = creations
+            .filter(|site| self.calls.get(site).into_iter().flatten().any(keeps))
+            .collect();
+        debug_assert_eq!(self.leading_to(flow, &self.asked_at).1, self.asked_at);
     }
 
     /// The functions with one of some operations, or that call such a function, and where they call it, together with
@@ -571,6 +577,11 @@ impl Plan {
     pub fn asks(&self, flow: &Flow<'_>, site: usize) -> bool {
         let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
         site != usize::MAX && (everywhere || self.asked_at.contains(&site))
+    }
+
+    /// Whether a call makes a coroutine that keeps a record of its calls.
+    pub fn begins_record(&self, site: usize) -> bool {
+        self.recorded.contains(&site)
     }
 
     /// Whether it may after some operation of a block.

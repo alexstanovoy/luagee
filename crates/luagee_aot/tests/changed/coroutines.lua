@@ -182,3 +182,38 @@ coroutine.resume(co)
 run("print(debug.traceback(co))")
 coroutine.resume(co)
 run("print(debug.traceback(co))")
+
+--- the caller of a function that ended in making a coroutine
+X = "global"
+local function pause() coroutine.yield("paused") end
+local function body() pause() return "over" end
+local function made() return coroutine.create(body) end
+local function wrapped() return coroutine.wrap(body) end
+local function first()
+  local co = made()
+  run("setfenv(2, setmetatable({ X = 'other' }, { __index = _G }))")
+  return X, co
+end
+local function second()
+  local go = wrapped()
+  local caller = run("local i = debug.getinfo(2, 'S') return i.what .. i.linedefined")
+  return caller, run("return debug.traceback('here')"), go
+end
+local x, co = first()
+print(x, X, coroutine.resume(co))
+print(coroutine.resume(co))
+local caller, calls, go = second()
+print(caller, go(), go())
+print(calls)
+
+--- who asked a function of the program that ends in making a coroutine
+local function pause() coroutine.yield("paused") end
+local function body(...) if select("#", ...) == 0 then pause() end coroutine.yield("given") end
+function made() return coroutine.create(body) end
+print(coroutine.resume(made(), 1))
+print(run([[
+  local co = made()
+  print(coroutine.resume(co))
+  local function asker() local i = debug.getinfo(2, "S") return i.what, i.linedefined end
+  return asker()
+]]))

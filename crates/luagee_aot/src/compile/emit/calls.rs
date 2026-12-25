@@ -736,9 +736,10 @@ impl Emit<'_, '_> {
         self.traced() || self.flow.strangers.is_some() && self.plan.asks(self.flow, id)
     }
 
-    /// Tells the runtime that compiled code knows whom an operation calls, and whether that lets strangers run.
+    /// Tells the runtime that compiled code knows whom an operation calls, and whether the calls it leads to are recorded:
+    /// from there, or in the coroutine it makes.
     pub(super) fn vouching(&self, id: usize) -> &'static str {
-        if self.records(id) {
+        if self.records(id) || self.plan.begins_record(id) {
             "vm.vouch();"
         } else {
             "vm.hush();"
