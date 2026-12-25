@@ -122,7 +122,8 @@ aot)
     export LUAGEE_AOT_COMPILER="$runtime compile $settings"
     export LUAGEE_AOT_RUNNER="$runtime run --allow-precompiled $settings"
     # Groups that take about as long as each other run side by side.
-    groups=("corpora patterns values" "objects order loops loaded changed" "numbers calls states memory left" "programs branches suites tables fuel mutated")
+    # `fuel_parity` runs its process corpus under wasmtime (its hosted callback probe runs natively).
+    groups=("corpora patterns values" "objects order loops loaded changed" "numbers calls states memory left" "programs branches suites tables fuel mutated fuel_parity")
     group_tests() { printf -- '--test %s ' $1; }
     tests=(cargo test --locked --profile test-release -p luagee_aot)
     "${tests[@]}" --no-run $(group_tests "${groups[*]}")
