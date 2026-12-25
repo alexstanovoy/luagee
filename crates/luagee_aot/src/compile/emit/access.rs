@@ -185,8 +185,19 @@ impl Emit<'_, '_> {
         };
         let set = class.once && self.flow.order.is_set(self.cur, id, loc);
         let ty = self.place(loc);
-        let kept = !class.dynamic && !self.flow.forgets(c);
+        let kept = !class.dynamic && !self.forgets(c);
         (set || class.born.contains(name)) && !ty.has(NIL) && !ty.is_bottom() && kept
+    }
+
+    /// Whether the collector may take values out of a class's tables: what their metatables say.
+    fn forgets(&self, c: ClassId) -> bool {
+        for m in self.flow.classes_of(self.place(self.flow.classes[c].meta)) {
+            if let Some(mode) = self.find_field(m, b"__mode") {
+                self.place(mode);
+            }
+            self.place(self.flow.classes[m].named);
+        }
+        self.flow.forgets(c)
     }
 
     /// What some metatables hold under an event's name, and whether each surely has it.

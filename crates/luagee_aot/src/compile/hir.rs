@@ -209,23 +209,7 @@ impl Block {
 
     /// Whether an expression of the block has one of some numbers, or a loop's iterator does.
     pub fn has_any(&self, ids: &HashSet<usize>) -> bool {
-        fn expr(e: &Expr, ids: &HashSet<usize>) -> bool {
-            let mut found = ids.contains(&e.id);
-            e.children(&mut |child| found = found || expr(child, ids));
-            found
-        }
-        self.statements.iter().any(|statement| {
-            let mut found =
-                matches!(statement, Stat::GenericFor { step, .. } if ids.contains(step));
-            statement.parts(&mut |part| {
-                found = found
-                    || match part {
-                        Part::Expr(e) => expr(e, ids),
-                        Part::Block(block) => block.has_any(ids),
-                    };
-            });
-            found
-        })
+        self.statements.iter().any(|s| s.has_any(ids))
     }
 
     /// The expression of the block with a number.
@@ -250,6 +234,34 @@ pub enum Part<'a> {
 }
 
 impl Stat {
+    pub fn is_loop(&self) -> bool {
+        matches!(
+            self,
+            Stat::While { .. }
+                | Stat::Repeat { .. }
+                | Stat::NumericFor { .. }
+                | Stat::GenericFor { .. }
+        )
+    }
+
+    /// Whether an expression of the statement has one of some numbers, or a loop's iterator does.
+    pub fn has_any(&self, ids: &HashSet<usize>) -> bool {
+        fn expr(e: &Expr, ids: &HashSet<usize>) -> bool {
+            let mut found = ids.contains(&e.id);
+            e.children(&mut |child| found = found || expr(child, ids));
+            found
+        }
+        let mut found = matches!(self, Stat::GenericFor { step, .. } if ids.contains(step));
+        self.parts(&mut |part| {
+            found = found
+                || match part {
+                    Part::Expr(e) => expr(e, ids),
+                    Part::Block(block) => block.has_any(ids),
+                };
+        });
+        found
+    }
+
     pub fn jumps_to(&self, label: usize) -> bool {
         let mut found = matches!(self, Stat::Goto(l) if *l == label);
         self.blocks(&mut |block| found |= block.statements.iter().any(|s| s.jumps_to(label)));

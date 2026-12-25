@@ -174,6 +174,8 @@ pub struct Emit<'a, 'f> {
     jumps: HashMap<usize, (String, Option<usize>)>,
     /// The next block printed is a function's own.
     outermost: bool,
+    /// Somebody may see what the collector took before the innermost loop is over, or the function.
+    shown: bool,
     /// What the next call printed is for.
     wanted: Wanted,
     /// The call being printed is in tail position: its errors are its caller's caller's.
@@ -261,6 +263,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         loops: Vec::new(),
         jumps: HashMap::default(),
         outermost: false,
+        shown: false,
         wanted: Wanted::default(),
         in_tail: false,
         protecting: None,
@@ -436,6 +439,7 @@ impl Emit<'_, '_> {
         self.burn(fuel::block(&func.body));
         self.text.body.push(CUT);
         self.outermost = true;
+        self.shown = self.plan.lexical || self.exits();
         // Rust wants a value at the end even where control cannot get.
         self.block(&func.body);
         self.give(Values::List(Vec::new()));
@@ -878,8 +882,14 @@ impl Emit<'_, '_> {
     fn statement(&mut self, statement: &Stat) -> bool {
         let slots = self.slots;
         let outer = std::mem::replace(&mut self.peak, slots);
+        let shown = self.shown;
+        if statement.is_loop() {
+            // What is left over after a round is of interest within the loop only if somebody can look there.
+            self.shown &= self.plan.shows(self.flow, statement);
+        }
         let falls = self.print(statement);
-        if falls && self.plan.lexical {
+        self.shown = shown;
+        if falls && shown {
             self.forget(statement, slots..self.peak);
         }
         self.peak = self.peak.max(outer);
@@ -1024,7 +1034,7 @@ impl Emit<'_, '_> {
     fn declare(&mut self, var: VarId, val: Val) {
         let plan = &self.plan.vars[var];
         self.scope.push(var);
-        if self.plan.lexical || val.ty.only(NIL) {
+        if self.shown || val.ty.only(NIL) {
             self.let_go(var);
         }
         if self.is_placeless(var) {

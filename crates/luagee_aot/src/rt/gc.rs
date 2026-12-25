@@ -442,6 +442,8 @@ impl Vm {
             let dead = |v: Value| !self.is_marked(v, m.epoch) && v != Value::table(table as u32);
             // As a weak value, a userdata is gone once its finalizer ran, even if that kept it alive.
             let gone = |v: Value| dead(v) || (v.is_user() && !self.x.users[v.at()].finalize);
+            // Whether a field is without a value now: most tables only hold items, or lose nothing.
+            let mut lost = false;
             let mut globals = Vec::new();
             if weak.values {
                 t.arr
@@ -449,17 +451,21 @@ impl Vm {
                     .filter(|v| gone(**v))
                     .for_each(|v| *v = NIL);
                 let fields = t.slots.iter_mut().chain(&mut t.more);
-                fields.filter(|v| gone(**v)).for_each(|v| *v = NIL);
+                for value in fields.filter(|v| gone(**v)) {
+                    (*value, lost) = (NIL, true);
+                }
                 if table == GLOBALS.at() && t.has_slots() {
                     let first = self.x.program.first_global;
                     let end = first + self.x.program.layouts[t.layout as usize].len();
                     globals.extend((first..end).filter(|i| gone(self.s[*i])));
+                    lost |= !globals.is_empty();
                 }
             }
             let len = t.hash_len as usize;
             for entry in &mut t.hash[..len] {
                 let key_died = weak.keys && dead(entry.key);
                 if (weak.values && gone(entry.value)) || (key_died && !before_finalizers) {
+                    lost |= entry.key.is_str();
                     entry.value = NIL;
                     if key_died {
                         entry.key = NIL;
@@ -468,7 +474,11 @@ impl Vm {
                 }
             }
             globals.into_iter().for_each(|i| self.s[i] = NIL);
+            lost &= t.layout != 0;
             self.tables[table] = t;
+            if lost {
+                self.lose_fields(table);
+            }
         }
     }
 

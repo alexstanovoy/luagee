@@ -710,6 +710,25 @@ impl Vm {
         })
     }
 
+    /// The collector took values out of a weak table. Where the program itself makes none weak, its fields have one for
+    /// good: from here on they do not. Compiled code that goes by that is not under way: it goes by the metatable too,
+    /// and left when that made the table weak.
+    pub(super) fn lose_fields(&mut self, t: usize) {
+        let Some(mut watch) = self.x.watch.take() else {
+            return;
+        };
+        let class = class_of(self.tables[t].layout) as usize;
+        for i in 0..watch.classes[class].fields.len() {
+            let field = watch.classes[class].fields[i];
+            let own = &watch.places[field.place as usize];
+            let lost = !own.broken && self.field_at(t, &field) == NIL;
+            if lost && !self.fits(&watch, own.kind, NIL) && watch.break_place(field.place) {
+                self.note_break(&mut watch);
+            }
+        }
+        self.x.watch = Some(watch);
+    }
+
     /// Somebody is about to clear a table: every key loses its value.
     pub fn stray_clear(&mut self, t: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;

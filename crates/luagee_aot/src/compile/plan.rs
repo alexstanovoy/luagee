@@ -779,15 +779,29 @@ impl Plan {
 
     // --- shadow stack ---------------------------------------------------------------------------------------
 
+    /// Whether somebody may see, while a statement of a function that can be left runs, what the collector took: the
+    /// program, or strangers, which may have weak tables and finalizers of their own.
+    pub fn shows(&self, flow: &Flow<'_>, statement: &Stat) -> bool {
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        self.lexical || everywhere || statement.has_any(&self.left_at)
+    }
+
     /// Gives a slot to every variable whose object must survive a collection between a store and a later read.
     fn find_roots(&mut self, flow: &Flow<'_>) {
+        let everywhere = flow.strangers.as_ref().is_some_and(|s| s.everywhere);
+        let mut looks: Vec<usize> = self.left_at.iter().copied().collect();
+        looks.sort_unstable();
+        let looks = (!self.lexical && !everywhere).then_some(&looks[..]);
+        let vars = flow.hir.vars.iter();
+        let replaced: HashSet<VarId> = vars.filter_map(|var| var.replaces).collect();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             if !self.funcs[f].collects || !flow.infos[f].reached {
                 continue;
             }
             let mut lives = Lives {
                 funcs: &flow.hir.funcs,
-                lexical: self.lexical.then_some(&flow.hir.vars[..]),
+                lexical: (self.lexical || self.funcs[f].exits).then_some(&flow.hir.vars[..]),
+                looks,
                 vars: HashMap::default(),
                 now: 0,
             };
@@ -795,6 +809,12 @@ impl Plan {
                 lives.vars.insert(*var, (0, 0));
             }
             lives.block(&func.body);
+            if self.funcs[f].exits {
+                let given = func.params.iter().chain(&self.funcs[f].ups);
+                for var in given.filter(|var| !replaced.contains(var)) {
+                    lives.hold(*var, lives.now + 1);
+                }
+            }
             let mut events = Vec::new();
             let mut sites = Vec::new();
             sites_of(&func.body, &mut sites, &mut Vec::new());
@@ -1034,6 +1054,8 @@ struct Lives<'a> {
     now: usize,
     /// The program's variables, when each is needed until its block ends or an assignment replaces it.
     lexical: Option<&'a [Var]>,
+    /// The operations in which somebody may see what the collector took, in ascending order; any if not given.
+    looks: Option<&'a [usize]>,
 }
 
 impl Lives<'_> {
@@ -1069,20 +1091,35 @@ impl Lives<'_> {
         let Some(all) = self.lexical else {
             return;
         };
-        for statement in &block.statements {
+        // Where a value goes with an assignment, a new variable begins.
+        let mut ends: HashMap<VarId, usize> = HashMap::default();
+        for statement in block.statements.iter().rev() {
             if let Stat::Local { vars, .. } = statement {
-                for var in vars {
-                    let replaced = all[*var].replaces;
+                for var in vars.iter().rev() {
+                    let end = ends.remove(var).unwrap_or(self.now + 1);
+                    self.hold(*var, end);
                     let start = self.vars[var].0;
-                    self.vars
-                        .entry(*var)
-                        .and_modify(|(_, end)| *end = self.now + 1);
-                    // The value it had before went with the assignment.
-                    if let Some((_, end)) = replaced.and_then(|old| self.vars.get_mut(&old)) {
-                        *end = start;
-                    }
+                    ends.extend(all[*var].replaces.map(|old| (old, start)));
                 }
             }
+        }
+        // Those the block itself did not declare: parameters, and what a loop counts.
+        for (var, end) in ends {
+            self.hold(var, end);
+        }
+    }
+
+    /// Has a variable's value stay until some time, if somebody may look between its last use and that.
+    fn hold(&mut self, var: VarId, until: usize) {
+        let Some((_, end)) = self.vars.get_mut(&var) else {
+            return;
+        };
+        let looked_at = self.looks.is_none_or(|looks| {
+            let next = looks.partition_point(|look| look < end);
+            looks.get(next).is_some_and(|look| *look < until)
+        });
+        if looked_at {
+            *end = until;
         }
     }
 
