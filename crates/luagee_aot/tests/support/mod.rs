@@ -567,6 +567,36 @@ pub fn check_left_everywhere(name: &str, programs: &[Program]) {
     );
 }
 
+/// The variables of a function that runs once are the only ones there are to compiled code, and a branch the program
+/// never takes is nothing to it. Loaded code runs the one again, with variables of its own, and has the other taken:
+/// programs must do as such functions and branches what they do on the interpreter.
+pub fn check_where_loaded_code_asks(name: &str, programs: &[Program]) {
+    let ways = [
+        ("again", "function all(yes, ...) ", " end all()"),
+        (
+            "in a branch",
+            "function all(yes, ...) if yes then ",
+            " end end all() all()",
+        ),
+    ];
+    let asked = |program: &Program| {
+        ways.map(|(what, begins, ends)| Program {
+            name: format!("{} {what}", program.name),
+            text: [
+                begins.as_bytes(),
+                &program.text,
+                ends.as_bytes(),
+                b"\nassert(loadstring('all(true) --' .. tostring(1)))()\n",
+            ]
+            .concat(),
+            ..program.clone()
+        })
+    };
+    let programs: Vec<Program> = programs.iter().flat_map(asked).collect();
+    let batch = Batch::build(&format!("{name}_asked"), &programs, &Options::default());
+    batch.check(&programs, Program::interpret, &[PLAIN, STRESS]);
+}
+
 /// Numbers that are the same on every run (xorshift64*).
 pub struct Dice(u64);
 

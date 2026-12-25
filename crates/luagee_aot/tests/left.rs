@@ -78,3 +78,9 @@ fn every_operation_ends_the_same_wherever_compiled_code_is_left() {
     assert_eq!(ended, Vec::<String>::new());
     support::check_left_everywhere("left", &programs);
 }
+
+#[test]
+fn every_operation_does_the_same_where_only_loaded_code_has_it_done() {
+    let programs = [expressions(), statements()].concat();
+    support::check_where_loaded_code_asks("left", &programs);
+}

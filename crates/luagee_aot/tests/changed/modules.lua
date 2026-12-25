@@ -193,3 +193,13 @@ package.loaded.again = false
 print(is_false())
 run("made = require('again')")
 print(made.while_it_runs, is_false())
+
+--- a module the program set to false is asked for by loaded code after another change
+other = 1
+local function is_false() return package.loaded.again == false end
+package.preload.again = function() return { while_it_runs = is_false() } end
+package.loaded.again = false
+print(is_false(), other)
+run("other = 'x'")
+run("made = require('again')")
+print(made.while_it_runs, is_false(), other)

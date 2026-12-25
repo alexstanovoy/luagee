@@ -278,6 +278,13 @@ fn the_luajit_cases_end_the_same_when_everything_dead_is_collected_at_every_chan
     );
 }
 
+#[test]
+fn the_luajit_cases_do_the_same_where_only_loaded_code_has_them_run() {
+    let mut programs = Vec::new();
+    luajit_cases("", &Lists::of(LUAJIT), &mut programs);
+    support::check_where_loaded_code_asks("suites", &programs);
+}
+
 /// Each listed range, put back alone, makes the compiler refuse a file that must know all its code: without it the other
 /// tests compile it so.
 #[test]
