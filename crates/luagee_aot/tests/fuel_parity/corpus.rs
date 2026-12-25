@@ -1,0 +1,656 @@
+//! Corpus selection and targeted diagnostic probes for cross-engine fuel parity measurement.
+//!
+//! Covers both representative real corpus programs (conformance scripts + fast micro-benchmarks) and focused diagnostic
+//! probes for each drift source, explicitly classified into `in_contract` vs `observes_gc`.
+
+use std::path::{Path, PathBuf};
+
+use crate::support::Program;
+
+use super::report::ContractClass;
+
+/// Whether a program can be compiled with `--closed` or requires `--open` (dynamic `load`/`loadstring`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedSupport {
+    ClosedCapable,
+    OpenOnly,
+}
+
+/// One corpus entry or diagnostic probe to measure across engines and modes.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub program: Program,
+    pub contract: ContractClass,
+    pub closed: ClosedSupport,
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn repo_program(
+    display_name: &str,
+    relative_path: &str,
+    contract: ContractClass,
+    closed: ClosedSupport,
+) -> Entry {
+    let path = workspace_root().join(relative_path);
+    let mut program = Program::read(&path);
+    program.name = display_name.to_owned();
+    Entry {
+        program,
+        contract,
+        closed,
+    }
+}
+
+fn inline_probe(
+    name: &str,
+    chunk: &str,
+    source: &str,
+    contract: ContractClass,
+    closed: ClosedSupport,
+) -> Entry {
+    Entry {
+        program: Program {
+            name: name.to_owned(),
+            folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"),
+            chunk: chunk.to_owned(),
+            text: source.as_bytes().to_vec(),
+        },
+        contract,
+        closed,
+    }
+}
+
+/// Returns the complete deterministic list of process-level corpus entries and diagnostic probes.
+pub fn entries() -> Vec<Entry> {
+    let mut all = Vec::new();
+    all.extend(real_corpus_entries());
+    all.extend(diagnostic_probes());
+    all
+}
+
+fn real_corpus_entries() -> Vec<Entry> {
+    use ClosedSupport::{ClosedCapable, OpenOnly};
+    use ContractClass::{InContract, ObservesGc};
+
+    vec![
+        // Representative conformance scripts spanning algorithms, OOP/metatables, text/patterns, coroutines,
+        // tables, errors, bit ops, dynamic loading, and GC observation.
+        repo_program(
+            "corpus/conformance/prog_algorithms",
+            "crates/luagee/tests/conformance/prog_algorithms.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/prog_classes",
+            "crates/luagee/tests/conformance/prog_classes.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/prog_text",
+            "crates/luagee/tests/conformance/prog_text.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/expr_arithmetic",
+            "crates/luagee/tests/conformance/expr_arithmetic.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/stmt_loops",
+            "crates/luagee/tests/conformance/stmt_loops.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/func_closures",
+            "crates/luagee/tests/conformance/func_closures.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/coroutine_basics",
+            "crates/luagee/tests/conformance/coroutine_basics.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/string_patterns",
+            "crates/luagee/tests/conformance/string_patterns.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/string_format",
+            "crates/luagee/tests/conformance/string_format.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/table_semantics",
+            "crates/luagee/tests/conformance/table_semantics.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/table_sort",
+            "crates/luagee/tests/conformance/table_sort.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/meta_operators",
+            "crates/luagee/tests/conformance/meta_operators.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/errors_basic",
+            "crates/luagee/tests/conformance/errors_basic.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/bit_library",
+            "crates/luagee/tests/conformance/bit_library.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/base_load_reader",
+            "crates/luagee/tests/conformance/base_load_reader.lua",
+            InContract,
+            OpenOnly,
+        ),
+        repo_program(
+            "corpus/conformance/base_gc_calls",
+            "crates/luagee/tests/conformance/base_gc_calls.lua",
+            ObservesGc,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/conformance/gc_finalizers",
+            "crates/luagee/tests/conformance/gc_finalizers.lua",
+            ObservesGc,
+            ClosedCapable,
+        ),
+        // Fast representative benchmark kernels already tracked in `tools/bench`.
+        repo_program(
+            "corpus/bench/awfy_sieve",
+            "tools/bench/awfy/run_sieve.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/bench/awfy_queens",
+            "tools/bench/awfy/run_queens.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/bench/awfy_towers",
+            "tools/bench/awfy/run_towers.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/bench/dellingr_queue",
+            "tools/bench/dellingr/queue.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/bench/dellingr_closure",
+            "tools/bench/dellingr/closure.lua",
+            InContract,
+            ClosedCapable,
+        ),
+        repo_program(
+            "corpus/bench/gc_churn",
+            "tools/bench/gc_churn.lua",
+            ObservesGc,
+            ClosedCapable,
+        ),
+    ]
+}
+
+fn diagnostic_probes() -> Vec<Entry> {
+    use ClosedSupport::{ClosedCapable, OpenOnly};
+    use ContractClass::{InContract, ObservesGc};
+
+    vec![
+        inline_probe(
+            "probe/counted_loops",
+            "counted_loops.lua",
+            r#"
+local s = 0
+for i = 1, 4000 do
+    s = (s + i * 3 - (i % 7)) % 1000003
+end
+for i = 1, 2000, 3 do
+    s = (s + i) % 1000003
+end
+for i = 1000, 1, -2 do
+    s = (s + i) % 1000003
+end
+for i = 1, 80 do
+    for j = 1, 80 do
+        s = (s + i * j) % 1000003
+    end
+end
+print(s)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/unbalanced_branches",
+            "unbalanced_branches.lua",
+            r#"
+local acc = 0
+for i = 1, 5000 do
+    local m = i % 100
+    if m ~= 0 then
+        acc = acc + 1
+    elseif m == 50 then
+        local a, b, c = i * 2, i * 3, i * 5
+        acc = acc + a + b + c
+    else
+        local t = { i, i + 1, i + 2, i + 3, i + 4, i + 5 }
+        local sum = 0
+        for k = 1, #t do
+            sum = sum + t[k] * k
+        end
+        acc = acc + sum + (i * 7) % 19 + (i * 11) % 23
+    end
+end
+print(acc)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/short_circuit_and_or",
+            "short_circuit_and_or.lua",
+            r#"
+local function expensive(n)
+    local r = n
+    r = r * 3 + 1
+    r = r % 97
+    return r + 1
+end
+local tbl = {}
+local sum = 0
+for i = 1, 3000 do
+    local cond_a = (i % 4 == 0)
+    local cond_b = (i % 5 == 0)
+    local key = (cond_a and expensive(i)) or (cond_b and expensive(i + 1)) or ((i % 16) + 1)
+    local val = (i % 3 ~= 0) and (i * 2) or expensive(i + 2)
+    tbl[key] = val
+    sum = (sum + tbl[key]) % 1000003
+end
+print(sum, #tbl)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/table_rehash_churn",
+            "table_rehash_churn.lua",
+            r#"
+local t = {}
+for i = 1, 255 do
+    t["k" .. i] = i
+end
+for i = 1, 200 do
+    t["k" .. i] = nil
+    t["n" .. i] = i * 2
+end
+local arr = {}
+for i = 1, 300 do
+    arr[i] = i
+end
+for i = 1, 250 do
+    arr[i] = nil
+end
+local h_sum, h_cnt = 0, 0
+for _, v in pairs(t) do
+    h_sum = h_sum + v
+    h_cnt = h_cnt + 1
+end
+local a_sum, a_cnt = 0, 0
+for _, v in pairs(arr) do
+    a_sum = a_sum + v
+    a_cnt = a_cnt + 1
+end
+print(h_cnt, h_sum, a_cnt, a_sum)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/table_slotted_pairs_next",
+            "table_slotted_pairs_next.lua",
+            r#"
+local function make_record(n)
+    local r = {}
+    r.first = n
+    r.second = n + 1
+    r.third = n + 2
+    r.fourth = n + 3
+    return r
+end
+local rec = make_record(10)
+for i = 1, 200 do
+    rec[i] = i
+end
+for i = 1, 200 do
+    rec[i] = nil
+end
+rec.second = nil
+local order = {}
+for k, v in pairs(rec) do
+    order[#order + 1] = tostring(k) .. "=" .. tostring(v)
+end
+local skips = 0
+for _ = 1, 100 do
+    local k, v = next(rec)
+    skips = skips + v
+    assert(k == "first")
+end
+print(table.concat(order, ","), skips)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/string_concat_and_long_eq",
+            "string_concat_and_long_eq.lua",
+            r#"
+local base = ("abcdefghij"):rep(30)
+local a = base .. "1"
+local b = base .. "1"
+local c = base .. "2"
+local same_eq, diff_eq, self_eq = 0, 0, 0
+for _ = 1, 400 do
+    if a == b then same_eq = same_eq + 1 end
+    if a == c then diff_eq = diff_eq + 1 end
+    if a == a then self_eq = self_eq + 1 end
+end
+local long_keys = {}
+for i = 1, 40 do
+    local k = base .. string.format("%04d", i)
+    long_keys[k] = i
+end
+local hit_sum = 0
+for i = 1, 40 do
+    local k = base .. string.format("%04d", i)
+    hit_sum = hit_sum + long_keys[k]
+end
+local parts = {}
+local joined_len = 0
+for i = 1, 80 do
+    local piece = "seg_" .. i .. "_" .. base:sub(1, 20)
+    parts[i] = piece
+    joined_len = joined_len + #piece
+end
+local joined = table.concat(parts, ":")
+print(same_eq, diff_eq, self_eq, hit_sum, joined_len, #joined)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/tostring_tables_and_funcs",
+            "tostring_tables_and_funcs.lua",
+            r#"
+-- Do not print raw pointer hex or `#tostring(obj)` because formatting width may differ across engines;
+-- verify pattern shape while exercising `tostring` and downstream string operations on the result.
+local ok_tbl, ok_fn, ok_concat = 0, 0, 0
+local tbls, fns = {}, {}
+for i = 1, 100 do
+    tbls[i] = { i }
+    fns[i] = function() return i end
+end
+for i = 1, 100 do
+    local ts = tostring(tbls[i])
+    local fs = tostring(fns[i])
+    if ts:match("^table: 0x%x+$") then ok_tbl = ok_tbl + 1 end
+    if fs:match("^function: 0x%x+$") then ok_fn = ok_fn + 1 end
+    local combined = ts .. "|" .. fs
+    if combined:find("|function: 0x", 1, true) then ok_concat = ok_concat + 1 end
+end
+print(ok_tbl, ok_fn, ok_concat)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/pattern_constant",
+            "pattern_constant.lua",
+            r#"
+local hay = ("aaaaaaaaaa "):rep(25) .. "abc123 " .. ("bbbbbb "):rep(15) .. "  trim_me  "
+local hits = 0
+for _ = 1, 120 do
+    local s1, e1 = string.find(hay, "%a+%d")
+    local s2, e2 = string.find(hay, "%f[%w]abc")
+    local s3, e3 = string.find(hay, "abc")
+    local trimmed = string.match("   hello world   ", "^%s*(.-)%s*$")
+    local replaced, count = string.gsub(hay, "%a+%d+", "X")
+    hits = hits + (s1 or 0) + (e1 or 0) + (s2 or 0) + (e2 or 0) + (s3 or 0) + (e3 or 0) + #trimmed + #replaced + count
+end
+print(hits)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/pattern_runtime",
+            "pattern_runtime.lua",
+            r#"
+-- Prefix patterns with a runtime value (`...` is empty at run time) so AOT cannot constant-fold them into `Pattern<N>`.
+local arg = { ... }
+local empty = arg[1] or ""
+local hay = ("aaaaaaaaaa "):rep(25) .. "abc123 " .. ("bbbbbb "):rep(15) .. "  trim_me  "
+local p_ad = empty .. "%a+%d"
+local p_front = empty .. "%f[%w]abc"
+local p_lit = empty .. "abc"
+local p_trim = empty .. "^%s*(.-)%s*$"
+local p_sub = empty .. "%a+%d+"
+local hits = 0
+for _ = 1, 120 do
+    local s1, e1 = string.find(hay, p_ad)
+    local s2, e2 = string.find(hay, p_front)
+    local s3, e3 = string.find(hay, p_lit)
+    local trimmed = string.match("   hello world   ", p_trim)
+    local replaced, count = string.gsub(hay, p_sub, "X")
+    hits = hits + (s1 or 0) + (e1 or 0) + (s2 or 0) + (e2 or 0) + (s3 or 0) + (e3 or 0) + #trimmed + #replaced + count
+end
+print(hits)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/pcall_xpcall_errors",
+            "pcall_xpcall_errors.lua",
+            r#"
+local ok_count, err_count, xp_count = 0, 0, 0
+local function trap_mid_segment(flag)
+    local a = 10
+    local b = flag and (a + nil) or (a + 5)
+    local c = b * 2 + 3
+    local d = c * 4 + 5
+    return d
+end
+local function handler(msg)
+    return "handled:" .. tostring(msg):gsub("^[^:]*:%d+: ", "")
+end
+for i = 1, 300 do
+    local ok1, v1 = pcall(trap_mid_segment, i % 2 == 0)
+    if ok1 then ok_count = ok_count + v1 else err_count = err_count + 1 end
+    local ok2, v2 = pcall(function()
+        if i % 3 == 0 then error("explicit_fail") end
+        return i
+    end)
+    if ok2 then ok_count = ok_count + v2 else err_count = err_count + 1 end
+    local ok3, v3 = xpcall(function()
+        if i % 4 == 0 then local t = nil; return t.missing end
+        return 7
+    end, handler)
+    if ok3 then xp_count = xp_count + v3 elseif v3:find("^handled:") then xp_count = xp_count + 1 end
+end
+print(ok_count, err_count, xp_count)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/uncaught_error_trap",
+            "uncaught_error_trap.lua",
+            r#"
+local sum = 0
+for i = 1, 200 do
+    sum = sum + i
+end
+print("before_trap", sum)
+error("intentional_uncaught_trap", 0)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/dynamic_load_chunks",
+            "dynamic_load_chunks.lua",
+            r#"
+local total = 0
+for i = 1, 40 do
+    local src = "local x = ... local s = 0 for j = 1, 25 do s = s + x + j end return s"
+    local fn = assert(loadstring(src, "=dyn_" .. i))
+    total = total + fn(i)
+end
+local parts = { "local a, b = ... ", "local c = a * 2 + b ", "return c + 1" }
+local idx = 0
+local loaded = assert(load(function()
+    idx = idx + 1
+    return parts[idx]
+end, "=reader_chunk"))
+local bad_fn, bad_err = loadstring("local x = = 1", "=bad")
+print(total, loaded(10, 5), bad_fn == nil, type(bad_err))
+"#,
+            InContract,
+            OpenOnly,
+        ),
+        inline_probe(
+            "probe/coroutines_resume_yield",
+            "coroutines_resume_yield.lua",
+            r#"
+local function worker(seed)
+    local x = seed
+    for i = 1, 150 do
+        local inc = coroutine.yield(x, i)
+        x = (x * 5 + inc + i) % 65521
+    end
+    return x
+end
+local co_a = coroutine.create(worker)
+local co_b = coroutine.create(worker)
+local acc = 0
+local ok, v1, _ = coroutine.resume(co_a, 7)
+assert(ok)
+local ok2, v2, _ = coroutine.resume(co_b, 13)
+assert(ok2)
+for step = 1, 150 do
+    local a_ok, a_val = coroutine.resume(co_a, v2 % 17)
+    assert(a_ok)
+    local b_ok, b_val = coroutine.resume(co_b, a_val % 19)
+    assert(b_ok)
+    v1, v2 = a_val, b_val
+    acc = (acc + v1 + v2) % 1000003
+end
+local fail_co = coroutine.create(function() error("co_boom", 0) end)
+local fok, ferr = coroutine.resume(fail_co)
+print(acc, v1, v2, coroutine.status(co_a), coroutine.status(co_b), fok, ferr)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/gc_finalizers_weak",
+            "gc_finalizers_weak.lua",
+            r#"
+local finalized = 0
+local weak_k = setmetatable({}, { __mode = "k" })
+local weak_v = setmetatable({}, { __mode = "v" })
+local function batch(n)
+    local proto = newproxy(true)
+    getmetatable(proto).__gc = function()
+        finalized = finalized + 1
+    end
+    for i = 1, n do
+        local p = newproxy(proto)
+        local k = { i }
+        weak_k[k] = { val = i }
+        weak_v[i] = { val = i }
+        if i == 1 then weak_k[p] = "proxy" end
+    end
+end
+batch(60)
+collectgarbage("collect")
+collectgarbage("collect")
+local remain_k, remain_v = 0, 0
+for _ in pairs(weak_k) do remain_k = remain_k + 1 end
+for _ in pairs(weak_v) do remain_v = remain_v + 1 end
+print(finalized, remain_k, remain_v)
+"#,
+            ObservesGc,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/gc_collect_explicit",
+            "gc_collect_explicit.lua",
+            r#"
+local keep = {}
+for i = 1, 400 do
+    keep[i] = { i, "item_" .. i }
+end
+for round = 1, 6 do
+    local trash = {}
+    for i = 1, 200 do
+        trash[i] = { round, i }
+    end
+    trash = nil
+    collectgarbage("collect")
+end
+print(#keep, keep[400][1])
+"#,
+            ObservesGc,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/gc_auto_churn",
+            "gc_auto_churn.lua",
+            r#"
+local weak = setmetatable({}, { __mode = "v" })
+local checksum = 0
+for i = 1, 4000 do
+    local t = { i, i + 1, "payload_" .. i }
+    weak[i % 128 + 1] = t
+    checksum = (checksum + t[1] + #t[3]) % 1000003
+end
+collectgarbage("collect")
+local alive = 0
+for _ in pairs(weak) do alive = alive + 1 end
+print(checksum, alive)
+"#,
+            ObservesGc,
+            ClosedCapable,
+        ),
+    ]
+}

@@ -21,6 +21,8 @@ pub const SEEDS: [&[(&str, &str)]; 2] = [
     &[("LUAGEE_AOT_SEED", "1")],
     &[("LUAGEE_AOT_SEED", "18446744073709551557")],
 ];
+/// Distinct SipHash keys for checking interpreter hash-seed independence.
+pub const INTERP_SEEDS: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 /// Everything dead is collected at every chance.
 pub const STRESS: &[(&str, &str)] = &[("LUAGEE_AOT_STRESS", "1")];
 
@@ -106,19 +108,28 @@ impl Program {
         self.interpret_within(luagee::Limits::DEFAULT)
     }
 
+    /// Runs it on the interpreter with an explicit SipHash key; the fuel it spent is returned too.
+    pub fn interpret_counting_with_hash(&self, hash: [u64; 2]) -> (Ended, u64) {
+        self.interpret_with_keys(luagee::Limits::DEFAULT, luagee::Keys { hash, random: 0 })
+    }
+
     /// The same under some limits, but for the fuel's.
     pub fn interpret_within(&self, limits: luagee::Limits) -> (Ended, u64) {
-        let limits = limits
-            .with_fuel_per_call(1 << 40)
-            .with_fuel_per_tick(1 << 40);
-        let mut lua = luagee::Lua::new(
+        self.interpret_with_keys(
             limits,
             luagee::Keys {
                 hash: [0; 2],
                 random: 0,
             },
         )
-        .expect("an interpreter");
+    }
+
+    /// Runs it on the interpreter under explicit limits and hash/random keys.
+    pub fn interpret_with_keys(&self, limits: luagee::Limits, keys: luagee::Keys) -> (Ended, u64) {
+        let limits = limits
+            .with_fuel_per_call(1 << 40)
+            .with_fuel_per_tick(1 << 40);
+        let mut lua = luagee::Lua::new(limits, keys).expect("an interpreter");
         let printed = Arc::new(Mutex::new(Vec::new()));
         let sink = printed.clone();
         lua.set_print(Box::new(move |text| {

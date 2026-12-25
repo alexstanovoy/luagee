@@ -54,6 +54,10 @@ name = "fuel"
 required-features = ["compiler"]
 
 [[test]]
+name = "fuel_parity"
+required-features = ["compiler"]
+
+[[test]]
 name = "host"
 required-features = ["compiler"]
 
