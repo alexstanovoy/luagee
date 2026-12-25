@@ -867,32 +867,25 @@ impl Flow<'_> {
                 "offset" => Many::one(Ty::int(0.0, SIZE).or(&Ty::NIL)),
                 _ => Many::any(Ty::int(0.0, 1_114_111.0)),
             },
-            "package" if self.strangers.is_some() => {
+            "package" => {
                 // The metatable is one the library makes, or the one there is.
-                let any = self.anything().unwrap_or_default().keep(TABLE);
+                let index = Ty::string(&Name::from(&b"__index"[..]));
                 let globals = self.environment_of_chunks();
+                let created = match self.strangers.is_some() {
+                    true => self.anything().unwrap_or_default().keep(TABLE),
+                    false => {
+                        let meta = self.fresh(site);
+                        self.set_own(meta, &index, &globals, site);
+                        Ty::obj(meta as Obj)
+                    }
+                };
                 for c in self.classes_of(&args.get(0)) {
                     self.classes[c].bare = true;
                     let metas = self.read(self.classes[c].meta);
                     for meta in self.classes_of(&metas) {
-                        let index = Ty::string(&Name::from(&b"__index"[..]));
                         self.set_own(meta, &index, &globals, site);
                     }
-                    self.join(self.classes[c].meta, &any);
-                }
-                Many::none()
-            }
-            "package" => {
-                let meta = self.fresh(site);
-                self.set_own(
-                    meta,
-                    &Ty::string(&Name::from(&b"__index"[..])),
-                    &Ty::obj(GLOBALS as Obj),
-                    site,
-                );
-                for c in self.classes_of(&args.get(0)) {
-                    self.classes[c].bare = true;
-                    self.join(self.classes[c].meta, &Ty::obj(meta as Obj));
+                    self.join(self.classes[c].meta, &created);
                 }
                 Many::none()
             }

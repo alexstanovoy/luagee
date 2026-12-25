@@ -99,6 +99,9 @@ impl Emit<'_, '_> {
         }
         if let Some(name) = key.ty.one_string() {
             match self.static_field(&o.ty, name) {
+                Ok(Some(slot)) if o.ty.has(NIL) => {
+                    return format!("if {t}.at() != 0 {{ vm.s[{slot}] }} else {{ NIL }}");
+                }
                 Ok(Some(slot)) => return format!("vm.s[{slot}]"),
                 Err(()) => return format!("vm.get({t}, {})", key.code),
                 Ok(None) => {}
@@ -333,6 +336,11 @@ impl Emit<'_, '_> {
     }
 
     /// What `__index` gives for a key the table lacks, as code; None: only the general lookup can tell.
+    /// `sure`: `t` is known to be a real table (not table 0 / nil from an absent metatable or `__index`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lookup state threaded along a short `__index` chain"
+    )]
     fn look_beyond(
         &mut self,
         t: &str,
@@ -341,6 +349,7 @@ impl Emit<'_, '_> {
         site: &str,
         id: usize,
         depth: usize,
+        sure: bool,
     ) -> Option<String> {
         if !self.leads_anywhere(classes, &key.ty) && !self.index_circles(classes) {
             return Some("NIL".to_owned());
@@ -359,14 +368,20 @@ impl Emit<'_, '_> {
         }
         let handler = beyond.handler.keep(TABLE);
         let next = self.flow.classes_of(&handler);
-        let known = self.plan.constant(&handler).filter(|_| beyond.sure);
+        let all_meta = sure && classes.iter().all(|c| self.has_meta(*c, id));
+        let next_sure = sure && beyond.sure;
+        let known = self.plan.constant(&handler).filter(|_| next_sure);
         let table = match known {
             Some(table) => format!("Value({:#x})", table.0),
             None => {
                 let meta = Val {
                     code: format!("Value::table(vm.tables[{t}.at()].meta)"),
                     repr: Repr::Value,
-                    ty: beyond.metas.clone(),
+                    ty: if all_meta {
+                        beyond.metas.clone()
+                    } else {
+                        beyond.metas.clone().or(&Ty::NIL)
+                    },
                 };
                 let index = self.string(b"__index");
                 let code = self.get_own(&meta, &index);
@@ -376,7 +391,11 @@ impl Emit<'_, '_> {
         let holder = Val {
             code: table.clone(),
             repr: Repr::Value,
-            ty: handler,
+            ty: if next_sure {
+                handler
+            } else {
+                handler.or(&Ty::NIL)
+            },
         };
         let own = if self.may_have(&next, &key.ty) {
             self.get_own(&holder, key)
@@ -391,7 +410,7 @@ impl Emit<'_, '_> {
             return Some(own);
         }
         let (more, printed) =
-            self.aside(|p| p.look_beyond(&table, &next, key, site, id, depth + 1));
+            self.aside(|p| p.look_beyond(&table, &next, key, site, id, depth + 1, next_sure));
         let more = more?;
         Some(match (&own[..], &more[..]) {
             (_, "NIL") => own,
@@ -454,7 +473,7 @@ impl Emit<'_, '_> {
         let o = &Val {
             code: object.clone(),
             repr: Repr::Value,
-            ty: o.ty.clone(),
+            ty: o.ty.keep(TABLE),
         };
         let own = match &self.again {
             Some(again) if again.read == id => format!(
@@ -472,7 +491,8 @@ impl Emit<'_, '_> {
         if sure && (found || !self.has_metas(&o.ty)) {
             return self.bind_value(&own, ty);
         }
-        let (beyond, printed) = self.aside(|p| p.look_beyond(&object, &classes, key, site, id, 0));
+        let (beyond, printed) =
+            self.aside(|p| p.look_beyond(&object, &classes, key, site, id, 0, true));
         let beyond = if sure { beyond } else { None };
         match beyond {
             Some(beyond) if beyond == "NIL" => return self.bind_value(&own, ty),
