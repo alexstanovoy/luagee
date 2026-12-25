@@ -1382,12 +1382,15 @@ impl Flow<'_> {
 
     /// Where `table.insert` stores something: behind the last item, or at any integer it is given.
     fn position_of_item(&self, args: &Many) -> Ty {
-        let given = args.get(1);
-        if self.strangers.is_none()
-            || args.exact() == Some(2)
-            || given.only(NUM) && given.num.is_exact()
-        {
+        if args.exact() == Some(2) {
             return Ty::int(1.0, SIZE);
+        }
+        let given = args.get(1);
+        if given.only(NUM) && !given.num.nan && given.num.most() <= ty::EXACT {
+            return Ty::int(
+                given.num.lo.trunc().min(1.0),
+                given.num.hi.trunc().max(SIZE),
+            );
         }
         Ty::int(f64::NEG_INFINITY, f64::INFINITY)
     }
