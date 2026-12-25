@@ -217,3 +217,36 @@ print(run([[
   local function asker() local i = debug.getinfo(2, "S") return i.what, i.linedefined end
   return asker()
 ]]))
+
+--- the caller of a coroutine whose function ends in a wait
+local function body(n) if n == 0 then return n end return coroutine.yield(n) end
+local function first()
+  local _, n = coroutine.resume(coroutine.create(body), 1)
+  local caller = run("local i = debug.getinfo(2, 'S') return i.what .. i.linedefined")
+  return n, caller, run("return debug.traceback('here')")
+end
+print(first())
+co = coroutine.create(body)
+coroutine.resume(co, 2)
+print(run("return debug.traceback(co)"))
+print(coroutine.resume(co, 3))
+
+--- a function that ends in a wait is under way until that is over
+local function made(n)
+  if n == 0 then return n end
+  return coroutine.yield(n)
+end
+co = coroutine.create(function(n) local v = made(n) return v end)
+print(coroutine.resume(co, 2))
+run("print(debug.traceback(co))")
+print(debug.traceback(co))
+print(coroutine.resume(co, 3))
+co = coroutine.create(run([[
+  return function(n)
+    if n == 0 then return n end
+    return coroutine.yield(n)
+  end
+]]))
+coroutine.resume(co, 2)
+print(debug.traceback(co))
+print(coroutine.resume(co, 3))

@@ -17,6 +17,11 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("yield", yield_),
 ];
 
+/// Whether a function is the one that has the running coroutine wait.
+pub fn waits(f: Value) -> bool {
+    f.is_func() && super::describe(f) == Some(("coroutine", "yield"))
+}
+
 /// The library functions that a coroutine may be suspended in.
 pub fn resumable(f: Value) -> Option<async_rt::Entry> {
     match super::describe(f)? {

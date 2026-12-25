@@ -8,7 +8,7 @@ use super::super::async_rt::{self, Body, Cx};
 use super::super::call::{Args, spill};
 use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
-use super::super::lib::LOADED as MODULES;
+use super::super::lib::{LOADED as MODULES, coroutine};
 use super::super::share::Shared;
 use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, Value, Vm, num};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
@@ -665,7 +665,11 @@ impl Activation {
         let (f, a) = (vm.stack[at], arguments(vm, at));
         self.tell(vm, f);
         if vm.x.program.traced {
-            vm.trace_tail(f);
+            // A function that ends in a wait is under way until that is over.
+            match coroutine::waits(f) {
+                true => vm.trace_here(&self.site()),
+                false => vm.trace_tail(f),
+            }
         }
         self.after = After::Return(at);
         if !f.is_func() {

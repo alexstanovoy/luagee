@@ -227,7 +227,9 @@ impl Emit<'_, '_> {
                 return self.dispatch_in_place(&sure, args, id, site, wanted);
             }
             if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
-                self.stop_at(f, site, self.records(id));
+                // A function that ends in a wait is under way until that is over.
+                let waits = named == Some(("coroutine", "yield")) && self.flow.loads_more();
+                self.stop_at(f, site, self.records(id), waits);
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
                     let done = match name {
                         "pcall" | "xpcall" => {
@@ -774,8 +776,8 @@ impl Emit<'_, '_> {
     }
 
     /// Before a call of the library, which may call back or ask where it was called.
-    fn stop_at(&mut self, f: &Val, site: &str, recorded: bool) {
-        if recorded && self.in_tail {
+    fn stop_at(&mut self, f: &Val, site: &str, recorded: bool, waits: bool) {
+        if recorded && self.in_tail && !waits {
             self.enter(f, site, recorded);
         } else if recorded {
             self.text.vm = true;
