@@ -83,6 +83,26 @@ const NESTED_LOCALS_THEN_READS: &str = "local src = '' for level = 1, 40 do loca
 /// A block of `n` labels.
 const LABELS: &str = "local labels = {} for i = 1, n do labels[i] = '::l'..i..'::' end local src = table.concat(labels, '\\n')";
 
+/// A reverse-ordered ephemeron chain of `n` weak-key entries kept alive from `head`.
+const REVERSE_EPHEMERON: &str = "local e = setmetatable({}, {__mode = 'k'})
+    local keys = {} for i = 1, n + 1 do keys[i] = {} end
+    for i = n, 1, -1 do e[keys[i]] = keys[i + 1] end
+    local head = keys[1] keys = nil
+    local function chain_intact() local c = head for i = 1, n do c = e[c] if c == nil then return false end end return true end";
+
+/// Power-of-two waiting keys followed by alternating wake + insert pairs, kept alive for repeated collections.
+const POW2_EPHEMERON_WAITLIST: &str = "local e = setmetatable({}, {__mode = 'k'})
+    local live, last = {}, {}
+    do
+      local w, drop, u, x = {}, {}, {}, {}
+      for i = 1, n do local k = {} w[i] = k e[k] = u end
+      for i = 1, math.floor(n / 4) do
+        local l, k = {}, {} live[i] = l drop[i] = k
+        e[l] = w[i] e[k] = x
+      end
+      e[last] = { w, drop, u, x }
+    end";
+
 /// 56 upvalues (a closure of 56 pays 7 fuel for its cells) and `n` closures that each capture all of them.
 const CLOSURES_OF_56_UPVALUES: &str = "local u1,u2,u3,u4,u5,u6,u7,u8,u9,u10,u11,u12,u13,u14,u15,u16,u17,u18,u19,u20,u21,u22,u23,u24,u25,u26,u27,u28,u29,u30,u31,u32,u33,u34,u35,u36,u37,u38,u39,u40,u41,u42,u43,u44,u45,u46,u47,u48,u49,u50,u51,u52,u53,u54,u55,u56
     local function make() for i = 1, n do local f = function() u1=2 u2=2 u3=2 u4=2 u5=2 u6=2 u7=2 u8=2 u9=2 u10=2 u11=2 u12=2 u13=2 u14=2 u15=2 u16=2 u17=2 u18=2 u19=2 u20=2 u21=2 u22=2 u23=2 u24=2 u25=2 u26=2 u27=2 u28=2 u29=2 u30=2 u31=2 u32=2 u33=2 u34=2 u35=2 u36=2 u37=2 u38=2 u39=2 u40=2 u41=2 u42=2 u43=2 u44=2 u45=2 u46=2 u47=2 u48=2 u49=2 u50=2 u51=2 u52=2 u53=2 u54=2 u55=2 u56=2 end end end";
@@ -115,6 +135,9 @@ const ROWS: &[Row] = &[
     ("collectgarbage, live tables", "local t={} for i=1,n do t[i]={} end", "local _ = t collectgarbage()", "#t == n"),
     ("collectgarbage, one large table", ARRAY, "local _ = t collectgarbage()", "#t == n"),
     ("collectgarbage, one large hash", HASH, "local _ = t collectgarbage()", "t[-n] == n"),
+    ("collectgarbage, reverse ephemeron chain", REVERSE_EPHEMERON, "local _ = head local _ = e collectgarbage()", "chain_intact()"),
+    ("collectgarbage, power-of-two ephemeron waitlist", POW2_EPHEMERON_WAITLIST, "local _ = live local _ = last local _ = e collectgarbage()", "e[last] ~= nil and #live == math.floor(n / 4)"),
+    ("table rehash, power-of-two delete+insert", "local t={} for i=1,n do t[-i]=i end t[-1]=nil", "t[-(n+1)]=1", "t[-(n+1)] == nil and t[-n] == n"),
     ("tonumber, long numeric string", "local s=string.rep(' ',n)..'1'", "return tonumber(s)", "#s == n+1"),
     ("arithmetic, long numeric string", "local s=string.rep(' ',n)..'1'", "return s + 1", "#s == n+1"),
     ("error naming, long field name", "local k=string.rep('k',n) local f=loadstring('local t={} return t.'..k..'.x')", "return pcall(f)", "#k == n"),
@@ -488,5 +511,81 @@ fn a_compile_whose_fuel_ends_stops_reading_tokens_where_it_ends() {
             );
             assert!(short.kept, "n={n}: a refused compile changed the state");
         }
+    }
+}
+
+/// Allocation churn against a nearly-full heap triggers repeated collections and cap-pressure storage trims; every
+/// collector step and trim stays paid in proportion to fuel and before it is done.
+#[test]
+fn nearly_full_heap_allocation_churn_stays_paid_in_proportion() {
+    let run_near_cap = |n: usize, budget: u64| -> Run {
+        let mut lua = interpreter();
+        let source = format!(
+            "local live = {{}} for i = 1, {n} do live[i] = {{}} end \
+             return function() for i = 1, {n} do live[1] = {{}} end return #live end, \
+             function() return #live == {n} end"
+        );
+        let functions = lua
+            .exec("near_cap_churn", source.as_bytes())
+            .expect("prepares");
+        for &function in &functions {
+            lua.pin(function).expect("root fits");
+        }
+        lua.collect().expect("collects");
+        let base = lua.memory();
+        let cap = base + (base / 4).max(64 << 10);
+        lua.vm().heap.cap = cap;
+        lua.vm().gc_threshold = lua.vm().next_threshold(base);
+        take();
+        lua.vm().limits.fuel_per_call = budget;
+        lua.begin_tick();
+        let outcome = lua.call(functions[0], &[]).map(drop);
+        let (work, units) = take();
+        let fuel = AMPLE - lua.tick_fuel_left();
+        lua.vm().limits.fuel_per_call = AMPLE;
+        lua.begin_tick();
+        let check = lua.call(functions[1], &[]).expect("the state check runs");
+        let kept = check == [Value::Boolean(true)];
+        Run {
+            outcome,
+            work,
+            units,
+            fuel,
+            kept,
+        }
+    };
+
+    for n in [1024usize, 4096, 16384] {
+        let full = run_near_cap(n, AMPLE);
+        assert!(full.outcome.is_ok(), "n={n}: {:?}", full.outcome);
+        assert!(
+            full.units >= n as u64,
+            "n={n}: the counter sees the collection work, {} units",
+            full.units
+        );
+        assert!(
+            full.work <= full.fuel + SLACK,
+            "n={n}: {} fuel of work for {} fuel",
+            full.work,
+            full.fuel
+        );
+        let half = run_near_cap(n, full.fuel / 2);
+        assert!(refused(&half), "n={n}: {:?}", half.outcome);
+        assert!(
+            half.work <= full.fuel / 2 + SLACK,
+            "n={n}: {} fuel of work before refusing at {} fuel",
+            half.work,
+            full.fuel / 2
+        );
+        assert!(
+            run_near_cap(n, full.fuel).outcome.is_ok(),
+            "n={n}: exact fuel {} suffices",
+            full.fuel
+        );
+        assert!(
+            refused(&run_near_cap(n, full.fuel - 1)),
+            "n={n}: one fuel less than {} is refused",
+            full.fuel
+        );
     }
 }

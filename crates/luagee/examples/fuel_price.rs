@@ -16,6 +16,7 @@ struct Case<'a> {
     setup: &'a str,
     body: &'a str,
     extended: bool,
+    memory: Option<usize>,
 }
 
 const fn call(name: &'static str, body: &'static str) -> Case<'static> {
@@ -28,12 +29,26 @@ const fn prepared<'a>(name: &'static str, setup: &'a str, body: &'a str) -> Case
         setup,
         body,
         extended: false,
+        memory: None,
     }
 }
 
 const fn extended<'a>(name: &'static str, setup: &'a str, body: &'a str) -> Case<'a> {
     Case {
         extended: true,
+        ..prepared(name, setup, body)
+    }
+}
+
+const fn extended_capped<'a>(
+    name: &'static str,
+    setup: &'a str,
+    body: &'a str,
+    memory: usize,
+) -> Case<'a> {
+    Case {
+        extended: true,
+        memory: Some(memory),
         ..prepared(name, setup, body)
     }
 }
@@ -61,6 +76,38 @@ const BASE: &[Case<'static>] = &[
         "collectgarbage.step",
         ARRAY,
         "collectgarbage(); return items[1]",
+    ),
+    extended(
+        "collectgarbage.ephemeron.reverse",
+        "local e = setmetatable({}, {__mode = 'k'})\n\
+         local keys = {}\n\
+         for i = 1, 4097 do keys[i] = {} end\n\
+         for i = 4096, 1, -1 do e[keys[i]] = keys[i + 1] end\n\
+         local head = keys[1]\n\
+         keys = nil",
+        "local _ = head; local _ = e; collectgarbage(); return e[head]",
+    ),
+    extended(
+        "collectgarbage.ephemeron.pow2_waitlist",
+        "local e = setmetatable({}, {__mode = 'k'})\n\
+         local live, last = {}, {}\n\
+         do\n\
+           local w, drop, u, x = {}, {}, {}, {}\n\
+           for i = 1, 4096 do local k = {}; w[i] = k; e[k] = u end\n\
+           for i = 1, 2048 do\n\
+             local l, k = {}, {}; live[i] = l; drop[i] = k\n\
+             e[l] = w[i]; e[k] = x\n\
+           end\n\
+           e[last] = { w, drop, u, x }\n\
+         end",
+        "local _ = live; local _ = last; local _ = e; collectgarbage(); return e[last]",
+    ),
+    extended_capped(
+        "collectgarbage.churn.near_cap",
+        "local live = {}\n\
+         for i = 1, 16000 do live[i] = {} end",
+        "for i = 1, 2048 do live[1] = {} end; return #live",
+        2_350_000,
     ),
     call("gcinfo", "return gcinfo()"),
     call("getfenv", "return getfenv(1)"),
@@ -292,6 +339,13 @@ const TABLES: &[Case<'static>] = &[
         COMPARE,
         "return table.sort({9,1,8,2,7,3,6,4,5}, cmp)",
     ),
+    extended(
+        "table.thrash.pow2",
+        "local t = {}\n\
+         for i = 1, 4096 do t[-i] = i end\n\
+         local del, ins = 1, 4097",
+        "t[-del] = nil; t[-ins] = ins; del = del + 1; ins = ins + 1; return t[-ins + 1]",
+    ),
 ];
 
 const NUMERIC: &[Case<'static>] = &[
@@ -474,10 +528,14 @@ impl luagee::Loader for SampleLoader {
 }
 
 fn execute(case: &Case<'_>) -> (u128, u64) {
+    let mut limits = Limits::DEFAULT
+        .with_fuel_per_call(BUDGET)
+        .with_fuel_per_tick(BUDGET * CALLS);
+    if let Some(memory) = case.memory {
+        limits = limits.with_memory(memory);
+    }
     let mut lua = Lua::new(
-        Limits::DEFAULT
-            .with_fuel_per_call(BUDGET)
-            .with_fuel_per_tick(BUDGET * CALLS),
+        limits,
         Keys {
             hash: [1, 2],
             random: 3,

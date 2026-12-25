@@ -689,6 +689,7 @@ impl Table {
     fn rehash(&mut self, budget: &mut WriteBudget<'_>) -> Result<(), LuaError> {
         let old_len = self.hash_len as usize;
         budget(1 + old_len as u64 / 8, 0)?;
+        crate::work::visit(crate::work::Work::Slots, old_len);
         let live = self.entries[..old_len]
             .iter()
             .filter(|e| !e.value.is_nil())
@@ -707,6 +708,7 @@ impl Table {
             .saturating_add(new_len)
             .saturating_add(live.saturating_mul(2));
         budget(1 + work as u64 / 8, bytes)?;
+        crate::work::visit(crate::work::Work::Slots, work);
         if growth > 0 {
             self.entries.reserve_exact(new_len - self.entries.len());
         }
