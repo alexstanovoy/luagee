@@ -1127,3 +1127,93 @@ note(tostring(run('return \"other\"')))";
     ];
     batch.check(&programs, within, &settings);
 }
+
+#[test]
+fn reverse_ephemeron_chain_marks_in_linear_time() {
+    let make = |n: usize| {
+        format!(
+            "\
+local n = {n}
+local e = setmetatable({{}}, {{ __mode = 'k' }})
+local keys = {{}}
+for i = 1, n do keys[i] = {{ i }} end
+for i = n - 1, 1, -1 do e[keys[i]] = keys[i + 1] end
+e[keys[n]] = 'tail_' .. n
+local head = keys[1]
+keys = nil
+for _ = 1, 3 do collectgarbage('collect') end
+local cur = head
+for i = 1, n - 1 do
+  assert(cur and cur[1] == i)
+  cur = e[cur]
+end
+assert(cur and cur[1] == n and e[cur] == 'tail_' .. n)
+head, cur = nil, nil
+collectgarbage('collect')
+assert(next(e) == nil)
+print('ok')
+"
+        )
+    };
+    let programs = [
+        named("reverse_ephemeron_4k", make(4_000)),
+        named("reverse_ephemeron_16k", make(16_000)),
+        named("reverse_ephemeron_32k", make(32_000)),
+    ];
+    let batch = Batch::build("ephemeron_linear", &programs, &counting_fuel());
+    let mut fuels = [0u64; 3];
+    for (i, program) in programs.iter().enumerate() {
+        let (ended, spent) = batch.run_counting(program, &[ENOUGH]);
+        assert_eq!(ended.error, None, "{}", told(program, &ended));
+        assert_eq!(ended.printed, b"ok\n");
+        fuels[i] = spent;
+    }
+    // 4x chain size must scale linearly in fuel (<= 5x), never quadratically (~16x).
+    assert!(
+        fuels[1] <= fuels[0] * 5,
+        "16k fuel ({}) exceeded 5x of 4k fuel ({})",
+        fuels[1],
+        fuels[0]
+    );
+    assert!(
+        fuels[2] <= fuels[1] * 3,
+        "32k fuel ({}) exceeded 3x of 16k fuel ({})",
+        fuels[2],
+        fuels[1]
+    );
+}
+
+#[test]
+fn power_of_two_ephemeron_waitlist_wake_insert_completes_cleanly() {
+    let text = "\
+local FULL, CHAIN = 65536, 8000
+local mode = { __mode = 'k' }
+local function new(i) return { i } end
+local function weak() return setmetatable({}, mode) end
+local function build(e, live)
+  local x, w, t = new(0), {}, {}
+  for i = 1, CHAIN + 1 do t[i] = weak() end
+  for i = 1, FULL do local k = new(i); w[i] = k; e[k] = t[i + 1] or x end
+  for i = 1, CHAIN do
+    t[i][live] = w[i]
+    if i > 1 then t[i][new(i)] = x end
+  end
+  return t[1]
+end
+local e, live = weak(), new(1)
+local head = build(e, live)
+collectgarbage('collect')
+local n = 0
+for _ in pairs(e) do n = n + 1 end
+print(n, head ~= nil, live ~= nil)
+";
+    let program = named("ephemeron_pow2_waitlist", text.to_owned());
+    let batch = Batch::build(
+        "ephemeron_pow2_waitlist",
+        std::slice::from_ref(&program),
+        &Options::default(),
+    );
+    let ended = batch.run(&program, &[]);
+    assert_eq!(ended.error, None, "{}", told(&program, &ended));
+    assert_eq!(ended.printed, b"8000\ttrue\ttrue\n");
+}

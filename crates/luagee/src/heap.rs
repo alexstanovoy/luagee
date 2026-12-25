@@ -836,6 +836,8 @@ pub(crate) struct Heap {
     pub(crate) staged_finalizers: StagedFinalizers,
     /// Temporary list staging dead weak-table edits during `AtomicStage::ClearWeak` before atomic commit.
     pub(crate) staged_weak_clears: StagedWeakClears,
+    /// Waitlist indexing unmarked weak-key entries by key object during `converge_ephemerons`.
+    pub(crate) ephemerons: EphemeronWaitlist,
     /// The running call's fuel, which the heap's own work spends too.
     pub(crate) fuel: Fuel,
     /// The object marking is tracing a piece at a time, if any.
@@ -1159,6 +1161,559 @@ impl StagedWeakClears {
     }
 }
 
+const NO_WAIT: u32 = u32::MAX;
+const MAX_WAIT_EPOCH: u32 = (1 << 29) - 1;
+const WAIT_KEY_MASK: u64 = (1 << 35) - 1;
+
+const WAIT_CHUNK_SHIFT: u32 = 12;
+const WAIT_CHUNK_LEN: usize = 1 << WAIT_CHUNK_SHIFT;
+const WAIT_CHUNK_MASK: usize = WAIT_CHUNK_LEN - 1;
+
+const WAIT_TAG_TABLE: u8 = 1;
+const WAIT_TAG_FUNCTION: u8 = 2;
+const WAIT_TAG_USERDATA: u8 = 3;
+const WAIT_TAG_THREAD: u8 = 4;
+const WAIT_TAG_CELL: u8 = 5;
+const WAIT_TAG_STRING: u8 = 6;
+
+#[derive(Clone, Copy, Debug)]
+struct WaitBucket {
+    /// Low 35 bits: `(tag << 32) | arena_index`; top 29 bits: `epoch` (0 = empty).
+    key: u64,
+    head: u32,
+    tail: u32,
+}
+
+impl WaitBucket {
+    const EMPTY: Self = Self {
+        key: 0,
+        head: NO_WAIT,
+        tail: NO_WAIT,
+    };
+}
+
+/// Fixed-step chunked storage for waiting ephemeron value links (9 bytes per node).
+///
+/// The first chunk grows exponentially up to `WAIT_CHUNK_LEN` so tiny waitlists stay small; subsequent
+/// chunks allocate fixed 4096-entry slabs (36 KiB each), preventing large doubling spikes past `Limits::memory`.
+#[derive(Debug, Default)]
+struct WaitChunk {
+    idx: Vec<u32>,
+    next: Vec<u32>,
+    tag: Vec<u8>,
+}
+
+impl WaitChunk {
+    fn new(first: bool) -> Self {
+        if first {
+            Self::default()
+        } else {
+            Self {
+                idx: Vec::with_capacity(WAIT_CHUNK_LEN),
+                next: Vec::with_capacity(WAIT_CHUNK_LEN),
+                tag: Vec::with_capacity(WAIT_CHUNK_LEN),
+            }
+        }
+    }
+
+    fn push(&mut self, tag: u8, idx: u32, first: bool) {
+        if self.idx.len() == self.idx.capacity() {
+            let cap = if first {
+                (self.idx.capacity().saturating_mul(2)).clamp(16, WAIT_CHUNK_LEN)
+            } else {
+                WAIT_CHUNK_LEN
+            };
+            let add = cap.saturating_sub(self.idx.len());
+            self.idx.reserve_exact(add);
+            self.next.reserve_exact(add);
+            self.tag.reserve_exact(add);
+        }
+        self.idx.push(idx);
+        self.next.push(NO_WAIT);
+        self.tag.push(tag);
+    }
+
+    fn clear(&mut self) {
+        self.idx.clear();
+        self.next.clear();
+        self.tag.clear();
+    }
+
+    fn bytes(&self) -> usize {
+        self.idx.capacity() * 4 + self.next.capacity() * 4 + self.tag.capacity()
+    }
+}
+
+#[derive(Debug, Default)]
+struct WaitNodes {
+    chunks: Vec<WaitChunk>,
+    len: usize,
+}
+
+impl WaitNodes {
+    fn push(&mut self, tag: u8, idx: u32) -> u32 {
+        let node_idx = u32::try_from(self.len).expect("waitlist node count fits in u32");
+        let chunk_idx = self.len >> WAIT_CHUNK_SHIFT;
+        if chunk_idx == self.chunks.len() {
+            self.chunks.push(WaitChunk::new(chunk_idx == 0));
+        }
+        self.chunks[chunk_idx].push(tag, idx, chunk_idx == 0);
+        self.len += 1;
+        node_idx
+    }
+
+    #[inline]
+    fn get(&self, node_idx: u32) -> (u8, u32, u32) {
+        let chunk = &self.chunks[(node_idx >> WAIT_CHUNK_SHIFT) as usize];
+        let slot = (node_idx as usize) & WAIT_CHUNK_MASK;
+        (chunk.tag[slot], chunk.idx[slot], chunk.next[slot])
+    }
+
+    #[inline]
+    fn set_next(&mut self, node_idx: u32, next: u32) {
+        let chunk = &mut self.chunks[(node_idx >> WAIT_CHUNK_SHIFT) as usize];
+        let slot = (node_idx as usize) & WAIT_CHUNK_MASK;
+        chunk.next[slot] = next;
+    }
+
+    fn clear(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.clear();
+        }
+        self.len = 0;
+    }
+
+    fn release(&mut self) {
+        self.chunks = Vec::new();
+        self.len = 0;
+    }
+
+    fn bytes(&self) -> usize {
+        self.chunks.capacity() * WAIT_CHUNK_HEADER_BYTES
+            + self.chunks.iter().map(WaitChunk::bytes).sum::<usize>()
+    }
+}
+
+#[derive(Debug)]
+struct WaitRehash {
+    target_len: usize,
+    fresh: Vec<WaitBucket>,
+    old_idx: usize,
+    placed: usize,
+}
+
+const WAIT_BUCKET_BYTES: usize = 16;
+const WAIT_CHUNK_HEADER_BYTES: usize = 72;
+const _: () = {
+    assert!(std::mem::size_of::<WaitBucket>() <= WAIT_BUCKET_BYTES);
+    assert!(std::mem::size_of::<WaitChunk>() <= WAIT_CHUNK_HEADER_BYTES);
+};
+
+/// Linear-time ephemeron waitlist indexed by unmarked collectable key object.
+///
+/// Waiting `(key, value)` entries are registered once during the linear scan of weak-key tables; when `key`
+/// transitions `White -> Gray`, its waiting values are spliced onto `ready` in O(1) time so
+/// `converge_ephemerons` drains and traces woken values in fuel-bounded slices.
+///
+/// Rehashes grow with slack (`3 * (waiting_keys + 1)` rounded up to a power of two) so waking and inserting at
+/// exact power-of-two counts never triggers repeated rebuilds, and run in prepaid incremental steps.
+#[derive(Debug)]
+pub(crate) struct EphemeronWaitlist {
+    buckets: Vec<WaitBucket>,
+    rehash: Option<WaitRehash>,
+    nodes: WaitNodes,
+    /// Current valid bucket epoch (`1..=MAX_WAIT_EPOCH`). Bumping it clears `buckets` in O(1).
+    epoch: u32,
+    /// Slots in `buckets` belonging to `self.epoch` (active + woken tombstones).
+    occupied: usize,
+    /// Distinct keys with active waiting lists (`head != NO_WAIT`).
+    waiting_keys: usize,
+    ready_head: u32,
+    ready_tail: u32,
+    counted_bytes: usize,
+    pub(crate) grown: usize,
+}
+
+impl Default for EphemeronWaitlist {
+    fn default() -> Self {
+        Self {
+            buckets: Vec::new(),
+            rehash: None,
+            nodes: WaitNodes::default(),
+            epoch: 1,
+            occupied: 0,
+            waiting_keys: 0,
+            ready_head: NO_WAIT,
+            ready_tail: NO_WAIT,
+            counted_bytes: 0,
+            grown: 0,
+        }
+    }
+}
+
+impl EphemeronWaitlist {
+    #[inline]
+    fn raw_key(value: SlotVal) -> Option<u64> {
+        let (tag, idx) = match value {
+            SlotVal::Table(h) => (u64::from(WAIT_TAG_TABLE), h.index()),
+            SlotVal::Function(h) => (u64::from(WAIT_TAG_FUNCTION), h.index()),
+            SlotVal::Userdata(h) => (u64::from(WAIT_TAG_USERDATA), h.index()),
+            SlotVal::Thread(h) => (u64::from(WAIT_TAG_THREAD), h.index()),
+            SlotVal::Cell(h) => (u64::from(WAIT_TAG_CELL), h.index()),
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::String(_) => {
+                return None;
+            }
+        };
+        Some((tag << 32) | u64::from(idx))
+    }
+
+    #[inline]
+    fn pack_value(value: SlotVal) -> Option<(u8, u32)> {
+        match value {
+            SlotVal::Table(h) => Some((WAIT_TAG_TABLE, h.index())),
+            SlotVal::Function(h) => Some((WAIT_TAG_FUNCTION, h.index())),
+            SlotVal::Userdata(h) => Some((WAIT_TAG_USERDATA, h.index())),
+            SlotVal::Thread(h) => Some((WAIT_TAG_THREAD, h.index())),
+            SlotVal::Cell(h) => Some((WAIT_TAG_CELL, h.index())),
+            SlotVal::String(h) => Some((WAIT_TAG_STRING, h.index())),
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => None,
+        }
+    }
+
+    #[inline]
+    fn stamped(&self, raw: u64) -> u64 {
+        (u64::from(self.epoch) << 35) | raw
+    }
+
+    #[inline]
+    fn is_current_epoch(key: u64, epoch: u32) -> bool {
+        (key >> 35) as u32 == epoch
+    }
+
+    #[inline]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiting_keys != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_ready(&self) -> bool {
+        self.ready_head != NO_WAIT
+    }
+
+    #[inline]
+    pub(crate) fn is_rehashing(&self) -> bool {
+        self.rehash.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn needs_rehash(&self) -> bool {
+        self.rehash.is_some() || (self.occupied + 1) * 2 > self.buckets.len()
+    }
+
+    fn raw_bytes(&self) -> usize {
+        let rehash_cap = self.rehash.as_ref().map_or(0, |rh| rh.fresh.capacity());
+        self.buckets.capacity().max(rehash_cap) * WAIT_BUCKET_BYTES + self.nodes.bytes()
+    }
+
+    fn sync_growth(&mut self) {
+        let now = self.raw_bytes();
+        if now > self.counted_bytes {
+            self.grown = self.grown.saturating_add(now - self.counted_bytes);
+            self.counted_bytes = now;
+        }
+    }
+
+    /// Starts an incremental index rebuild with guaranteed post-rebuild slack (`>= new_len / 6` inserts).
+    pub(crate) fn begin_rehash(&mut self) {
+        if self.rehash.is_some() {
+            return;
+        }
+        let needed = (self.waiting_keys.saturating_add(1).saturating_mul(3))
+            .next_power_of_two()
+            .max(16);
+        let target_len = needed.max(self.buckets.len());
+        self.rehash = Some(WaitRehash {
+            target_len,
+            fresh: Vec::with_capacity(target_len),
+            old_idx: 0,
+            placed: 0,
+        });
+        self.sync_growth();
+    }
+
+    /// Remaining prepaid collector work units for the active incremental rehash phase.
+    pub(crate) fn rehash_step_remaining(&self) -> usize {
+        let Some(rh) = &self.rehash else {
+            return 0;
+        };
+        if rh.fresh.len() < rh.target_len {
+            rh.target_len - rh.fresh.len()
+        } else {
+            self.buckets.len().saturating_sub(rh.old_idx)
+        }
+    }
+
+    /// Advances the active incremental rehash by up to `budget` prepaid bucket units.
+    pub(crate) fn step_rehash(&mut self, budget: usize, hasher: &KeyHasher) {
+        let Some(mut rh) = self.rehash.take() else {
+            return;
+        };
+        if rh.fresh.len() < rh.target_len {
+            let add = budget.min(rh.target_len - rh.fresh.len());
+            rh.fresh.resize(rh.fresh.len() + add, WaitBucket::EMPTY);
+            if rh.fresh.len() == rh.target_len && self.buckets.is_empty() {
+                self.buckets = rh.fresh;
+                self.occupied = 0;
+                self.sync_growth();
+                return;
+            }
+            self.rehash = Some(rh);
+            return;
+        }
+        let end = rh.old_idx.saturating_add(budget).min(self.buckets.len());
+        let mask = rh.target_len - 1;
+        let epoch = self.epoch;
+        for slot_ref in &mut self.buckets[rh.old_idx..end] {
+            let bucket = *slot_ref;
+            if Self::is_current_epoch(bucket.key, epoch) && bucket.head != NO_WAIT {
+                slot_ref.head = NO_WAIT;
+                slot_ref.tail = NO_WAIT;
+                let raw = bucket.key & WAIT_KEY_MASK;
+                let mut slot = (hasher.word(9, raw) as usize) & mask;
+                while rh.fresh[slot].key != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                rh.fresh[slot] = bucket;
+                rh.placed += 1;
+            }
+        }
+        rh.old_idx = end;
+        if rh.old_idx >= self.buckets.len() {
+            self.buckets = rh.fresh;
+            self.occupied = rh.placed;
+            debug_assert!(self.occupied >= self.waiting_keys);
+            self.sync_growth();
+        } else {
+            self.rehash = Some(rh);
+        }
+    }
+
+    pub(crate) fn wait_on(&mut self, key: SlotVal, value: SlotVal, hasher: &KeyHasher) {
+        debug_assert!(!self.needs_rehash(), "rehash must complete before wait_on");
+        let raw = Self::raw_key(key).expect("ephemeron waitlist keys must be collectable objects");
+        let (val_tag, val_idx) =
+            Self::pack_value(value).expect("ephemeron waitlist values must be collectable objects");
+        let epoch = self.epoch;
+        let stamped = self.stamped(raw);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hasher.word(9, raw) as usize) & mask;
+        loop {
+            let bucket = self.buckets[slot];
+            if !Self::is_current_epoch(bucket.key, epoch) {
+                let node_idx = self.nodes.push(val_tag, val_idx);
+                self.sync_growth();
+                self.buckets[slot] = WaitBucket {
+                    key: stamped,
+                    head: node_idx,
+                    tail: node_idx,
+                };
+                self.occupied += 1;
+                self.waiting_keys += 1;
+                return;
+            }
+            if bucket.key == stamped {
+                if bucket.head == NO_WAIT {
+                    let node_idx = self.nodes.push(val_tag, val_idx);
+                    self.sync_growth();
+                    self.buckets[slot].head = node_idx;
+                    self.buckets[slot].tail = node_idx;
+                    self.waiting_keys += 1;
+                } else {
+                    let (tail_tag, tail_idx, _) = self.nodes.get(bucket.tail);
+                    if tail_tag == val_tag && tail_idx == val_idx {
+                        return;
+                    }
+                    let node_idx = self.nodes.push(val_tag, val_idx);
+                    self.sync_growth();
+                    self.nodes.set_next(bucket.tail, node_idx);
+                    self.buckets[slot].tail = node_idx;
+                }
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn splice_ready(&mut self, head: u32, tail: u32) {
+        if self.ready_tail == NO_WAIT {
+            self.ready_head = head;
+            self.ready_tail = tail;
+        } else {
+            self.nodes.set_next(self.ready_tail, head);
+            self.ready_tail = tail;
+        }
+    }
+
+    fn wake_in_buckets(
+        buckets: &mut [WaitBucket],
+        epoch: u32,
+        stamped: u64,
+        raw: u64,
+        hasher: &KeyHasher,
+    ) -> Option<(u32, u32)> {
+        if buckets.is_empty() {
+            return None;
+        }
+        let mask = buckets.len() - 1;
+        let mut slot = (hasher.word(9, raw) as usize) & mask;
+        loop {
+            let bucket = &mut buckets[slot];
+            if !Self::is_current_epoch(bucket.key, epoch) {
+                return None;
+            }
+            if bucket.key == stamped {
+                if bucket.head != NO_WAIT {
+                    let head = bucket.head;
+                    let tail = bucket.tail;
+                    bucket.head = NO_WAIT;
+                    bucket.tail = NO_WAIT;
+                    return Some((head, tail));
+                }
+                return None;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Splices `key`'s waiting list onto the `ready` queue in O(1) time.
+    pub(crate) fn wake(&mut self, key: SlotVal, hasher: &KeyHasher) {
+        if self.waiting_keys == 0 {
+            return;
+        }
+        let Some(raw) = Self::raw_key(key) else {
+            return;
+        };
+        let epoch = self.epoch;
+        let stamped = self.stamped(raw);
+        if let Some((head, tail)) =
+            Self::wake_in_buckets(&mut self.buckets, epoch, stamped, raw, hasher)
+        {
+            self.waiting_keys -= 1;
+            self.splice_ready(head, tail);
+            return;
+        }
+        if let Some(rh) = &mut self.rehash
+            && rh.fresh.len() == rh.target_len
+            && let Some((head, tail)) =
+                Self::wake_in_buckets(&mut rh.fresh, epoch, stamped, raw, hasher)
+        {
+            self.waiting_keys -= 1;
+            self.splice_ready(head, tail);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_ready(&mut self) -> (u8, u32) {
+        let idx = self.ready_head;
+        debug_assert_ne!(idx, NO_WAIT, "pop_ready called on empty ready queue");
+        let (tag, val_idx, next) = self.nodes.get(idx);
+        self.ready_head = next;
+        if self.ready_head == NO_WAIT {
+            self.ready_tail = NO_WAIT;
+        }
+        (tag, val_idx)
+    }
+
+    /// Rebuilds the waitlist index immediately after a SipHash rekey.
+    pub(crate) fn rehash(&mut self, hasher: &KeyHasher) {
+        if self.waiting_keys == 0 {
+            if self.occupied > 0 {
+                self.bump_epoch();
+            }
+            // Keep any in-progress Phase-1 allocation (`fresh` only holds `EMPTY` buckets so rekeying does
+            // not invalidate it, and dropping it would lose progress under repeated rekeys).
+            if let Some(rh) = &self.rehash
+                && rh.fresh.len() == rh.target_len
+            {
+                self.rehash = None;
+            }
+            return;
+        }
+        // If Phase 1 is still zero-initializing `fresh`, keep it intact and rekey `self.buckets` in place.
+        let phase1 = self.rehash.take_if(|rh| rh.fresh.len() < rh.target_len);
+        let phase2 = self.rehash.take();
+        let target_len = phase2.as_ref().map_or(self.buckets.len(), |rh| {
+            rh.target_len.max(self.buckets.len())
+        });
+        debug_assert!(target_len.is_power_of_two());
+        let mut fresh = Vec::with_capacity(target_len);
+        fresh.resize(target_len, WaitBucket::EMPTY);
+        let old = std::mem::replace(&mut self.buckets, fresh);
+        let mask = target_len - 1;
+        let epoch = self.epoch;
+        let mut placed = 0usize;
+        let mut insert_all = |src: Vec<WaitBucket>| {
+            for bucket in src {
+                if Self::is_current_epoch(bucket.key, epoch) && bucket.head != NO_WAIT {
+                    let raw = bucket.key & WAIT_KEY_MASK;
+                    let mut slot = (hasher.word(9, raw) as usize) & mask;
+                    while self.buckets[slot].key != 0 {
+                        slot = (slot + 1) & mask;
+                    }
+                    self.buckets[slot] = bucket;
+                    placed += 1;
+                }
+            }
+        };
+        insert_all(old);
+        if let Some(rh) = phase2 {
+            insert_all(rh.fresh);
+        }
+        debug_assert_eq!(placed, self.waiting_keys);
+        self.occupied = placed;
+        self.rehash = phase1;
+        self.sync_growth();
+    }
+
+    fn bump_epoch(&mut self) {
+        self.occupied = 0;
+        if self.epoch >= MAX_WAIT_EPOCH {
+            self.epoch = 1;
+            self.buckets.fill(WaitBucket::EMPTY);
+        } else {
+            self.epoch += 1;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rehash = None;
+        self.nodes.clear();
+        self.ready_head = NO_WAIT;
+        self.ready_tail = NO_WAIT;
+        self.waiting_keys = 0;
+        if self.occupied > 0 {
+            self.bump_epoch();
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        debug_assert_eq!(
+            self.grown, 0,
+            "ephemeron waitlist growth must be counted before release"
+        );
+        self.clear();
+        self.buckets = Vec::new();
+        self.nodes.release();
+        self.epoch = 1;
+        self.counted_bytes = 0;
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.counted_bytes
+    }
+}
+
 /// Where the collector is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -1273,6 +1828,7 @@ impl Heap {
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
             staged_weak_clears: StagedWeakClears::default(),
+            ephemerons: EphemeronWaitlist::default(),
             fuel: Fuel {
                 left: u64::MAX,
                 limit: crate::Limit::FuelPerCall,
@@ -1312,6 +1868,7 @@ impl Heap {
             finalizers: FinalizerQueue::default(),
             staged_finalizers: StagedFinalizers::default(),
             staged_weak_clears: StagedWeakClears::default(),
+            ephemerons: EphemeronWaitlist::default(),
             fuel: Fuel {
                 left: 0,
                 limit: crate::Limit::FuelPerCall,
@@ -1428,58 +1985,58 @@ impl Heap {
         }
     }
 
+    /// Whether `value` needs no further marking (either a primitive or an already-marked object/string).
+    #[inline]
+    pub(crate) fn is_value_marked(&self, value: SlotVal) -> bool {
+        match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => true,
+            SlotVal::String(s) => self.strings.is_marked(s),
+            SlotVal::Table(t) => self.tables.is_marked(t),
+            SlotVal::Function(f) => self.functions.is_marked(f),
+            SlotVal::Userdata(u) => self.userdata.is_marked(u),
+            SlotVal::Thread(t) => self.threads.is_marked(t),
+            SlotVal::Cell(c) => self.cells.is_marked(c),
+        }
+    }
+
     /// Marks `value` as reached during `Phase::Marking`: strings transition directly to `Black`
     /// (they have no children); other objects transition `White -> Gray` and are pushed onto `self.gray`
     /// at most once. Returns `true` iff a non-string object was pushed onto `self.gray`.
     /// Callers must follow up with `count_gray()` (or use `barrier`).
     #[inline]
     pub(crate) fn gray_value(&mut self, value: SlotVal) -> bool {
-        match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => false,
+        let marked = match value {
+            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => return false,
             SlotVal::String(s) => {
                 self.strings.mark_black(s);
-                false
+                return false;
             }
-            SlotVal::Table(t) => {
-                if self.tables.mark_gray(t) {
-                    self.gray.push(value);
-                    true
-                } else {
-                    false
-                }
+            SlotVal::Table(t) => self.tables.mark_gray(t),
+            SlotVal::Function(f) => self.functions.mark_gray(f),
+            SlotVal::Cell(c) => self.cells.mark_gray(c),
+            SlotVal::Userdata(u) => self.userdata.mark_gray(u),
+            SlotVal::Thread(t) => self.threads.mark_gray(t),
+        };
+        if marked {
+            self.gray.push(value);
+            if self.ephemerons.has_waiters() {
+                self.ephemerons.wake(value, &self.hasher);
             }
-            SlotVal::Function(f) => {
-                if self.functions.mark_gray(f) {
-                    self.gray.push(value);
-                    true
-                } else {
-                    false
-                }
-            }
-            SlotVal::Cell(c) => {
-                if self.cells.mark_gray(c) {
-                    self.gray.push(value);
-                    true
-                } else {
-                    false
-                }
-            }
-            SlotVal::Userdata(u) => {
-                if self.userdata.mark_gray(u) {
-                    self.gray.push(value);
-                    true
-                } else {
-                    false
-                }
-            }
-            SlotVal::Thread(t) => {
-                if self.threads.mark_gray(t) {
-                    self.gray.push(value);
-                    true
-                } else {
-                    false
-                }
-            }
+        }
+        marked
+    }
+
+    /// Reconstructs a collectable `SlotVal` popped from `Heap::ephemerons` during `Phase::Marking`.
+    #[inline]
+    pub(crate) fn unpack_wait_value(&self, tag: u8, idx: u32) -> SlotVal {
+        match tag {
+            WAIT_TAG_TABLE => SlotVal::Table(self.tables.id_at(idx)),
+            WAIT_TAG_FUNCTION => SlotVal::Function(self.functions.id_at(idx)),
+            WAIT_TAG_USERDATA => SlotVal::Userdata(self.userdata.id_at(idx)),
+            WAIT_TAG_THREAD => SlotVal::Thread(self.threads.id_at(idx)),
+            WAIT_TAG_CELL => SlotVal::Cell(self.cells.id_at(idx)),
+            WAIT_TAG_STRING => SlotVal::String(self.strings.id_at(idx)),
+            other => unreachable!("invalid ephemeron waitlist tag {other}"),
         }
     }
 
@@ -1528,7 +2085,8 @@ impl Heap {
             .saturating_add(std::mem::take(&mut self.weak.grown))
             .saturating_add(std::mem::take(&mut self.finalizers.grown))
             .saturating_add(std::mem::take(&mut self.staged_finalizers.grown))
-            .saturating_add(std::mem::take(&mut self.staged_weak_clears.grown));
+            .saturating_add(std::mem::take(&mut self.staged_weak_clears.grown))
+            .saturating_add(std::mem::take(&mut self.ephemerons.grown));
         self.memory = self.memory.saturating_add(grown);
     }
 
@@ -1962,6 +2520,8 @@ impl Heap {
                 SlotVal::Nil | SlotVal::Cell(_) => 0,
             });
         });
+        self.ephemerons.rehash(&hasher);
+        self.count_gray();
     }
 
     /// Sets a cell's value (behind the barrier).

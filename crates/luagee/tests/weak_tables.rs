@@ -675,3 +675,283 @@ fn table_clone_preserves_weak_metatable_mode() {
         assert_eq!(out, vec![Value::Boolean(true)], "stress={stress:?}");
     }
 }
+
+#[test]
+fn reverse_ephemeron_chain_scales_linearly_in_fuel() {
+    let measure = |n: usize| -> u64 {
+        let mut lua = new_lua(
+            Limits::DEFAULT
+                .with_fuel_per_call(1_000_000_000)
+                .with_fuel_per_tick(1_000_000_000),
+        );
+        let setup = format!(
+            "local e = setmetatable({{}}, {{ __mode = 'k' }})
+             local keys = {{}}
+             for i = 1, {n} do keys[i] = {{ idx = i }} end
+             for i = {n} - 1, 1, -1 do e[keys[i]] = keys[i + 1] end
+             e[keys[{n}]] = 'tail_' .. {n}
+             local head = keys[1]
+             keys = nil
+             return function()
+                 collectgarbage('collect')
+                 return head, e
+             end, function()
+                 local cur = head
+                 for i = 1, {n} - 1 do
+                     assert(cur and cur.idx == i)
+                     cur = e[cur]
+                 end
+                 assert(cur and cur.idx == {n} and e[cur] == 'tail_' .. {n})
+                 head, cur = nil, nil
+                 collectgarbage('collect')
+                 assert(next(e) == nil)
+                 return true
+             end"
+        );
+        let fns = lua.exec("ephe_setup", setup.as_bytes()).expect("setup");
+        lua.pin(fns[0]).expect("pin");
+        lua.pin(fns[1]).expect("pin");
+        lua.collect().expect("pre-collect");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(fns[0], &[]).expect("collect reverse chain");
+        let spent = before - lua.tick_fuel_left();
+        lua.begin_tick();
+        assert_eq!(
+            lua.call(fns[1], &[]).expect("verify chain"),
+            vec![Value::Boolean(true)]
+        );
+        spent
+    };
+
+    let fuel_2k = measure(2_000);
+    let fuel_16k = measure(16_000);
+    // 8x chain length must scale linearly (well below 12x), never quadratically (~64x).
+    assert!(
+        fuel_16k < fuel_2k.saturating_mul(12),
+        "reverse ephemeron chain scaled super-linearly: 2k={fuel_2k} fuel, 16k={fuel_16k} fuel"
+    );
+    assert!(
+        fuel_16k < 250_000,
+        "16k reverse ephemeron chain spent too much fuel: {fuel_16k}"
+    );
+}
+
+#[test]
+fn ephemeron_all_key_types_shared_keys_cycles_and_stress_modes() {
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = new_lua(
+            Limits::DEFAULT
+                .with_fuel_per_call(200_000_000)
+                .with_fuel_per_tick(200_000_000),
+        );
+        let ud_root = lua.vm().userdata(11u32, None, 0).expect("ud root");
+        let ud_mid = lua.vm().userdata(22u32, None, 0).expect("ud mid");
+        let ud_dead = lua.vm().userdata(33u32, None, 0).expect("ud dead");
+        lua.set_global("ud_root", ud_root).expect("set");
+        lua.set_global("ud_mid", ud_mid).expect("set");
+        lua.set_global("ud_dead", ud_dead).expect("set");
+        lua.set_gc_stress(stress);
+
+        let depth = match stress {
+            GcStress::Off => 400,
+            GcStress::Incremental => 120,
+            GcStress::Full => 32,
+        };
+        let script = format!(
+            "local e1 = setmetatable({{}}, {{ __mode = 'k' }})
+             local e2 = setmetatable({{}}, {{ __mode = 'k' }})
+             local e3 = setmetatable({{}}, {{ __mode = 'k' }})
+
+             -- Cross-table reverse chain mixing tables, functions, threads, userdata, and dynamic strings.
+             local fn_key = function() return 'fn_ok' end
+             local co_key = coroutine.create(function() coroutine.yield(1) end)
+             local tail_str = string.rep('z', 48) .. '_unique_tail'
+             local shared_k = {{ tag = 'shared' }}
+             local leaf_k = {{ tag = 'leaf' }}
+
+             -- Insert in strict reverse dependency order across three tables.
+             e3[leaf_k] = tail_str
+             e2[shared_k] = {{ leaf = leaf_k }}
+             e1[shared_k] = {{ shared_side = 'kept' }}
+             e3[co_key] = shared_k
+             e2[fn_key] = co_key
+             e1[ud_mid] = fn_key
+             e1[ud_root] = ud_mid
+
+             -- Unrooted reverse chain and cycle across all key kinds.
+             do
+                 local d_fn = function() end
+                 local d_co = coroutine.create(function() end)
+                 local d_t1, d_t2 = {{ 1 }}, {{ 2 }}
+                 e1[d_t1] = d_t2
+                 e2[d_t2] = d_fn
+                 e3[d_fn] = d_co
+                 e1[d_co] = d_t1
+                 e2[ud_dead] = {{ 'dead_ud_val' }}
+             end
+
+             -- Reverse chain of {depth} nodes.
+             local nodes = {{}}
+             for i = 1, {depth} do nodes[i] = {{ i = i }} end
+             for i = {depth} - 1, 1, -1 do e1[nodes[i]] = nodes[i + 1] end
+             e1[nodes[{depth}]] = string.rep('t', 40) .. {depth}
+             local chain_head = nodes[1]
+             nodes = nil
+
+             -- Primitive & string keys always survive.
+             e1['str_k_' .. {depth}] = {{ from_str = true }}
+             e1[42] = {{ from_num = true }}
+             e1[true] = {{ from_bool = true }}
+
+             -- Drop everything except ud_root and chain_head.
+             ud_mid, ud_dead, fn_key, co_key, shared_k, leaf_k, tail_str = nil, nil, nil, nil, nil, nil, nil
+
+             for _ = 1, 3 do collectgarbage('collect') end
+
+             local mid = e1[ud_root]
+             assert(mid ~= nil)
+             local fn = e1[mid]
+             assert(fn() == 'fn_ok')
+             local co = e2[fn]
+             assert(type(co) == 'thread')
+             local sk = e3[co]
+             assert(sk and sk.tag == 'shared')
+             assert(e1[sk] and e1[sk].shared_side == 'kept')
+             local lk = e2[sk].leaf
+             assert(lk and lk.tag == 'leaf')
+             assert(e3[lk] == string.rep('z', 48) .. '_unique_tail')
+
+             local cur = chain_head
+             for i = 1, {depth} - 1 do
+                 assert(cur and cur.i == i)
+                 cur = e1[cur]
+             end
+             assert(cur and cur.i == {depth} and e1[cur] == string.rep('t', 40) .. {depth})
+             assert(e1['str_k_' .. {depth}].from_str == true)
+             assert(e1[42].from_num == true)
+             assert(e1[true].from_bool == true)
+
+             -- Count surviving entries in e2 and e3 (unrooted cycles & dead userdata must be gone).
+             local c2, c3 = 0, 0
+             for _ in pairs(e2) do c2 = c2 + 1 end
+             for _ in pairs(e3) do c3 = c3 + 1 end
+             assert(c2 == 2, 'e2 expected 2, got ' .. c2)
+             assert(c3 == 2, 'e3 expected 2, got ' .. c3)
+
+             -- Drop roots and verify everything collectable disappears.
+             ud_root, chain_head, mid, fn, co, sk, lk, cur = nil, nil, nil, nil, nil, nil, nil, nil
+             collectgarbage('collect')
+             collectgarbage('collect')
+             assert(next(e2) == nil and next(e3) == nil)
+             local c1 = 0
+             for _ in pairs(e1) do c1 = c1 + 1 end
+             assert(c1 == 3, 'only primitive/string keys remain in e1, got ' .. c1)
+             return true"
+        );
+        let out = lua
+            .exec("ephem_comprehensive", script.as_bytes())
+            .expect("comprehensive ephemeron test");
+        assert_eq!(out, vec![Value::Boolean(true)], "stress={stress:?}");
+    }
+}
+
+#[test]
+fn power_of_two_ephemeron_waitlist_and_shared_key_memory_stay_bounded() {
+    // Power-of-two waiting keys with wake+insert pairs surviving across repeated collections.
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_memory(32 << 20)
+            .with_fuel_per_call(500_000)
+            .with_fuel_per_tick(10_000_000),
+        Keys {
+            hash: [11, 23],
+            random: 37,
+        },
+    )
+    .expect("lua");
+    let fns = lua
+        .exec(
+            "persist",
+            b"local FULL, PAIRS = 16384, 8000
+              local e = setmetatable({}, { __mode = 'k' })
+              local live, last = {}, {}
+              local w, n, u, x = {}, {}, {}, {}
+              local i, stage = 1, 1
+              return function()
+                  while stage == 1 do
+                      local k = {} w[i] = k e[k] = u i = i + 1
+                      if i > FULL then stage, i = 2, 1 return stage end
+                  end
+                  while stage == 2 do
+                      local l, k = {}, {}
+                      live[i] = l n[i] = k
+                      e[l] = w[i] e[k] = x i = i + 1
+                      if i > PAIRS then
+                          stage = 3
+                          e[last] = { w, n, u, x }
+                          w, n, u, x = nil, nil, nil, nil
+                          return stage
+                      end
+                  end
+              end, function() collectgarbage() return e[last] ~= nil and #live == PAIRS end",
+        )
+        .expect("load persist");
+    for &f in &fns {
+        lua.pin(f).expect("pin");
+    }
+    loop {
+        lua.begin_tick();
+        let res = lua.call(fns[0], &[]).expect("build step");
+        if res == vec![Value::Number(3.0)] {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(fns[1], &[]).expect("collect persist");
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(out, vec![Value::Boolean(true)]);
+        assert!(
+            spent < 200_000,
+            "persistent pow2 waitlist collection spent {spent} fuel"
+        );
+    }
+
+    // Shared unmarked keys across many weak tables must keep waitlist storage well inside the cap ceiling.
+    let cap = 34 << 20;
+    let mut mem_lua = Lua::new(
+        Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(20_000_000)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("mem_lua");
+    let out = mem_lua
+        .exec(
+            "waitmem",
+            b"local KEYS, TABLES = 512, 1030
+              local mode = { __mode = 'k' }
+              local hold = {}
+              do
+                  local x = {}
+                  local keys = {}
+                  for i = 1, KEYS do keys[i] = {} end
+                  for j = 1, TABLES do
+                      local t = setmetatable({}, mode)
+                      hold[j] = t
+                      for i = 1, KEYS do t[keys[i]] = x end
+                  end
+              end
+              collectgarbage()
+              return #hold, next(hold[1]) == nil",
+        )
+        .expect("waitmem succeeds inside 34 MiB cap");
+    assert_eq!(out, vec![Value::Number(1030.0), Value::Boolean(true)]);
+    assert!(mem_lua.memory() <= cap);
+}

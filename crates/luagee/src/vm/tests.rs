@@ -2380,7 +2380,7 @@ fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barr
         lua.vm().heap.weak.keys.swap(0, 1);
     }
 
-    // Pause converge_ephemerons inside wk2 (weak_index == 1, progress == false).
+    // Pause converge_ephemerons inside wk2 (weak_index == 1).
     let mut paused_in_wk2 = false;
     for _ in 0..200 {
         let vm = lua.vm();
@@ -2388,17 +2388,14 @@ fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barr
         let _ = vm.gc_advance(usize::MAX);
         if vm.heap.phase == Phase::Marking {
             if let Some(cur) = vm.gc_ephemeron {
-                if cur.weak_index == 1 && !cur.progress {
+                if cur.weak_index == 1 {
                     paused_in_wk2 = true;
                     break;
                 }
             }
         }
     }
-    assert!(
-        paused_in_wk2,
-        "must pause converge_ephemerons in wk2 with progress == false"
-    );
+    assert!(paused_in_wk2, "must pause converge_ephemerons in wk2");
 
     // Revive `k` from `wv[1]` directly into `strong` (as C-API / host callback does between GC steps:
     // triggers write barrier on strong table without setting weak_dirty!).
@@ -2571,7 +2568,7 @@ fn converge_ephemerons_charges_fuel_across_chained_single_entry_tables() {
         .gc_ephemeron
         .expect("must still be in converge_ephemerons");
     assert!(
-        cur.progress && cur.weak_index < 100,
+        cur.weak_index > 0 && cur.weak_index < 100,
         "20 fuel must stop pass 1 well before link 100 (walked=0 bypass ran all 200 links for 0 fuel!): cursor={cur:?}"
     );
 }

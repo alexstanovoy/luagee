@@ -96,7 +96,6 @@ pub(super) enum AtomicStage {
 pub(super) struct EphemeronCursor {
     pub(super) weak_index: usize,
     pub(super) entry_index: usize,
-    pub(super) progress: bool,
 }
 
 /// Resumable cursor for weak-table clearing inside `gc_end_marking`.
@@ -333,7 +332,7 @@ impl Vm {
         self.gc_protos = 0;
         self.gc_threshold = 0;
         self.gc_atomic_stage = AtomicStage::Mark;
-        self.gc_ephemeron = None;
+        self.reset_ephemerons();
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
         self.heap.staged_finalizers.clear();
@@ -394,7 +393,8 @@ impl Vm {
             + self.heap.gray.bytes()
             + self.heap.weak.bytes()
             + self.heap.staged_finalizers.bytes()
-            + self.heap.staged_weak_clears.bytes();
+            + self.heap.staged_weak_clears.bytes()
+            + self.heap.ephemerons.bytes();
         self.heap.gray.clear();
         self.heap.gray.release();
         self.heap.weak.clear();
@@ -403,6 +403,8 @@ impl Vm {
         self.heap.staged_finalizers.release();
         self.heap.staged_weak_clears.clear();
         self.heap.staged_weak_clears.release();
+        self.heap.ephemerons.clear();
+        self.heap.ephemerons.release();
         self.heap.memory = self.heap.memory.saturating_sub(released);
         self.heap.partial = None;
         self.heap.weak_dirty = false;
@@ -410,7 +412,7 @@ impl Vm {
         self.heap.gc_finalizers_dirty = false;
         self.heap.swept_delta = 0;
         self.gc_atomic_stage = AtomicStage::Mark;
-        self.gc_ephemeron = None;
+        self.reset_ephemerons();
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
         self.heap.phase = Phase::Idle;
@@ -663,7 +665,7 @@ impl Vm {
             // A table's `__gc` field or a userdata's metatable was attached after separation started:
             // discard any uncommitted staged list, reset weak/ephemeron cursors, and re-run separation
             // over remaining unfinalized userdata in `udata_head` before clearing weak tables.
-            self.gc_ephemeron = None;
+            self.reset_ephemerons();
             self.gc_weak_clear = None;
             self.heap.staged_weak_clears.clear();
             self.heap.weak_dirty = false;
@@ -676,7 +678,7 @@ impl Vm {
             }
             self.gc_atomic_stage = AtomicStage::Mark;
         } else if marked_roots || self.heap.weak_dirty {
-            self.gc_ephemeron = None;
+            self.reset_ephemerons();
             self.gc_weak_clear = None;
             self.heap.staged_weak_clears.clear();
             self.heap.weak_dirty = false;
@@ -698,36 +700,27 @@ impl Vm {
             }
         } else if pending_gray {
             // An external write barrier (or interrupted ephemeron `trace_gray`) left gray work pending:
-            // never resume `clear_weak_tables` past earlier weak lists, and force at least one more full
-            // ephemeron pass once `trace_gray` finishes draining.
+            // never resume `clear_weak_tables` past earlier weak lists, and drain woken ephemerons once
+            // `trace_gray` finishes.
             match self.gc_atomic_stage {
                 AtomicStage::Mark => {
                     self.gc_weak_clear = None;
                     self.heap.staged_weak_clears.clear();
-                    if let Some(cursor) = &mut self.gc_ephemeron {
-                        cursor.progress = true;
-                    }
                 }
                 AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
                     self.gc_weak_clear = None;
                     self.heap.staged_weak_clears.clear();
                     self.heap.staged_finalizers.clear();
-                    self.gc_ephemeron = None;
+                    self.reset_ephemerons();
                     self.gc_atomic_stage = AtomicStage::Mark;
                 }
                 AtomicStage::RemarkFinalizers { .. } => {
                     self.gc_weak_clear = None;
                     self.heap.staged_weak_clears.clear();
-                    if let Some(cursor) = &mut self.gc_ephemeron {
-                        cursor.progress = true;
-                    }
                 }
                 AtomicStage::ClearWeak => {
                     self.gc_weak_clear = None;
                     self.heap.staged_weak_clears.clear();
-                    if let Some(cursor) = &mut self.gc_ephemeron {
-                        cursor.progress = true;
-                    }
                     self.gc_atomic_stage = AtomicStage::RemarkFinalizers {
                         gray_next: self.heap.finalizers.len(),
                     };
@@ -776,7 +769,7 @@ impl Vm {
                 .gc_commit_base
                 .filter(|&b| b < self.heap.finalizers.len())
             {
-                self.gc_ephemeron = None;
+                self.reset_ephemerons();
                 self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
             } else {
                 self.gc_commit_base = None;
@@ -797,14 +790,16 @@ impl Vm {
         self.heap.apply_staged_weak_clears();
         // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
         self.gc_atomic_stage = AtomicStage::Mark;
-        self.gc_ephemeron = None;
+        self.reset_ephemerons();
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
         self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
         self.heap.gc_finalizers_dirty = false;
+        self.heap.count_gray();
         self.heap.staged_finalizers.release();
         self.heap.staged_weak_clears.release();
+        self.heap.ephemerons.release();
         self.heap.gray.release();
         self.heap.weak.release();
         self.heap.phase = Phase::Sweeping;
@@ -826,7 +821,7 @@ impl Vm {
             if !self.reconcile_weak_modes()? {
                 break;
             }
-            self.gc_ephemeron = None;
+            self.reset_ephemerons();
             self.gc_weak_clear = None;
             self.heap.staged_weak_clears.clear();
         }
@@ -982,32 +977,78 @@ impl Vm {
         Ok(regrayed)
     }
 
-    /// Fixed-point convergence for ephemerons (`__mode = "k"` only): repeats in deterministic table and insertion
-    /// order until a full pass marks zero new collectable values. Chains (`k1 -> k2 -> k3`) survive when `k1` is
-    /// reachable; unrooted cycles (`k1 -> k2 -> k1`) remain unmarked and are cleared next.
+    /// Clears the ephemeron convergence cursor and waitlist together so no stale waiters persist.
+    fn reset_ephemerons(&mut self) {
+        self.gc_ephemeron = None;
+        self.heap.ephemerons.clear();
+    }
+
+    /// Linear-time fixed-point convergence for ephemerons (`__mode = "k"` only): scans each weak-key table once
+    /// in deterministic discovery and insertion order, indexing unmarked collectable keys in `Heap::ephemerons`
+    /// so waking a key splices its dependent values onto the ready queue in O(1) time. Chains (`k1 -> k2 -> k3`)
+    /// survive when `k1` is reachable; unrooted cycles (`k1 -> k2 -> k1`) remain unmarked and are cleared next.
     fn converge_ephemerons(&mut self) -> Result<(), LuaError> {
         if self.heap.weak.keys.is_empty() {
-            self.gc_ephemeron = None;
+            self.reset_ephemerons();
             return Ok(());
         }
         let mut cursor = self.gc_ephemeron.unwrap_or(EphemeronCursor {
             weak_index: 0,
             entry_index: 0,
-            progress: false,
         });
         let mut walked = 0usize;
         loop {
-            if cursor.weak_index >= self.heap.weak.keys.len() {
-                if !cursor.progress {
-                    self.gc_ephemeron = None;
-                    return Ok(());
+            if self.heap.ephemerons.has_ready() {
+                let mut drained = 0usize;
+                let mut newly_grayed = false;
+                while drained < TRACE_PIECE && self.heap.ephemerons.has_ready() {
+                    if self.payable_work(walked) == 0 {
+                        self.heap.count_gray();
+                        self.gc_ephemeron = Some(cursor);
+                        return Err(self.out_of_fuel());
+                    }
+                    self.pay_work(&mut walked, 1);
+                    crate::work::visit(crate::work::Work::Collector, 1);
+                    drained += 1;
+                    let (tag, idx) = self.heap.ephemerons.pop_ready();
+                    let value = self.heap.unpack_wait_value(tag, idx);
+                    if self.heap.gray_value(value) {
+                        newly_grayed = true;
+                    }
                 }
-                cursor = EphemeronCursor {
-                    weak_index: 0,
-                    entry_index: 0,
-                    progress: false,
-                };
+                self.heap.count_gray();
+                if newly_grayed {
+                    self.gc_ephemeron = Some(cursor);
+                    let done = self.trace_gray(usize::MAX)?;
+                    assert!(done, "an unbounded trace ends with no gray value left");
+                    walked %= GC_OBJECTS_PER_FUEL;
+                }
                 continue;
+            }
+            if !self.heap.gray.is_empty() || self.heap.partial.is_some() {
+                self.gc_ephemeron = Some(cursor);
+                let done = self.trace_gray(usize::MAX)?;
+                assert!(done, "an unbounded trace ends with no gray value left");
+                walked %= GC_OBJECTS_PER_FUEL;
+                continue;
+            }
+            if self.heap.ephemerons.is_rehashing() {
+                let remaining = self.heap.ephemerons.rehash_step_remaining();
+                let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
+                if step == 0 {
+                    self.heap.count_gray();
+                    self.gc_ephemeron = Some(cursor);
+                    return Err(self.out_of_fuel());
+                }
+                self.pay_work(&mut walked, step);
+                crate::work::visit(crate::work::Work::Collector, step);
+                self.heap.ephemerons.step_rehash(step, &self.heap.hasher);
+                self.heap.count_gray();
+                continue;
+            }
+            if cursor.weak_index >= self.heap.weak.keys.len() {
+                self.reset_ephemerons();
+                return Ok(());
             }
             let table_id = self.heap.weak.keys[cursor.weak_index];
             let total = self.heap.tables.get(table_id).entry_count();
@@ -1024,18 +1065,33 @@ impl Vm {
                 cursor.entry_index = 0;
                 continue;
             }
-            let remaining = total - cursor.entry_index;
-            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
-            if step == 0 {
-                self.gc_ephemeron = Some(cursor);
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, step);
-            crate::work::visit(crate::work::Work::Collector, step);
-            let end = cursor.entry_index + step;
+            let mut visited = 0usize;
             let mut newly_grayed = false;
-            for idx in cursor.entry_index..end {
-                let (key, value) = self.heap.tables.get(table_id).entry(idx);
+            while visited < TRACE_PIECE && cursor.entry_index < total {
+                let (key, value) = self.heap.tables.get(table_id).entry(cursor.entry_index);
+                if !value.is_nil()
+                    && !self.heap.is_weak_key_alive(key)
+                    && !self.heap.is_value_marked(value)
+                    && self.heap.ephemerons.needs_rehash()
+                {
+                    if self.payable_work(walked) == 0 {
+                        self.heap.count_gray();
+                        self.gc_ephemeron = Some(cursor);
+                        return Err(self.out_of_fuel());
+                    }
+                    self.heap.ephemerons.begin_rehash();
+                    self.heap.count_gray();
+                    break;
+                }
+                if self.payable_work(walked) == 0 {
+                    self.heap.count_gray();
+                    self.gc_ephemeron = Some(cursor);
+                    return Err(self.out_of_fuel());
+                }
+                self.pay_work(&mut walked, 1);
+                crate::work::visit(crate::work::Work::Collector, 1);
+                cursor.entry_index += 1;
+                visited += 1;
                 if value.is_nil() {
                     continue;
                 }
@@ -1046,12 +1102,12 @@ impl Vm {
                     if self.heap.gray_value(value) {
                         newly_grayed = true;
                     }
+                } else if !self.heap.is_value_marked(value) {
+                    self.heap.ephemerons.wait_on(key, value, &self.heap.hasher);
                 }
             }
             self.heap.count_gray();
-            cursor.entry_index = end;
             if newly_grayed {
-                cursor.progress = true;
                 self.gc_ephemeron = Some(cursor);
                 let done = self.trace_gray(usize::MAX)?;
                 assert!(done, "an unbounded trace ends with no gray value left");
@@ -1387,6 +1443,7 @@ impl Vm {
             + self.heap.finalizers.bytes()
             + self.heap.staged_finalizers.bytes()
             + self.heap.staged_weak_clears.bytes()
+            + self.heap.ephemerons.bytes()
             + self.pinned.capacity() * SLOT_BYTES
             + self.temp_roots.capacity() * SLOT_BYTES
             + self.root_slots.bytes()

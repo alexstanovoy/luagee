@@ -156,12 +156,280 @@ struct Weak {
     values: bool,
 }
 
+const NO_WAIT: u32 = u32::MAX;
+const WAIT_CHUNK_SHIFT: u32 = 12;
+const WAIT_CHUNK_LEN: usize = 1 << WAIT_CHUNK_SHIFT;
+const WAIT_CHUNK_MASK: usize = WAIT_CHUNK_LEN - 1;
+
+const WAIT_BUCKET_BYTES: usize = 16;
+const WAIT_CHUNK_HEADER_BYTES: usize = 48;
+const WAIT_VALUE_BYTES: usize = 8;
+const WAIT_NEXT_BYTES: usize = 4;
+
+#[derive(Clone, Copy)]
+struct WaitBucket {
+    key: u64,
+    epoch: u32,
+    head: u32,
+}
+
+impl WaitBucket {
+    const EMPTY: Self = Self {
+        key: 0,
+        epoch: 0,
+        head: NO_WAIT,
+    };
+}
+
+/// Structure-of-arrays chunk for waiting ephemeron links (12 bytes/node, 48 KiB per full 4096-entry chunk).
+#[derive(Default)]
+struct WaitChunk {
+    values: Vec<Value>,
+    next: Vec<u32>,
+}
+
+const _: () = {
+    assert!(size_of::<WaitBucket>() <= WAIT_BUCKET_BYTES);
+    assert!(size_of::<WaitChunk>() <= WAIT_CHUNK_HEADER_BYTES);
+    assert!(size_of::<Value>() <= WAIT_VALUE_BYTES);
+    assert!(size_of::<u32>() <= WAIT_NEXT_BYTES);
+};
+
+impl WaitChunk {
+    fn new(first: bool) -> Self {
+        if first {
+            Self::default()
+        } else {
+            Self {
+                values: Vec::with_capacity(WAIT_CHUNK_LEN),
+                next: Vec::with_capacity(WAIT_CHUNK_LEN),
+            }
+        }
+    }
+
+    fn push(&mut self, value: Value, next: u32, first: bool) {
+        if first && self.values.len() == self.values.capacity() {
+            let cap = (self.values.capacity().saturating_mul(2)).clamp(16, WAIT_CHUNK_LEN);
+            let add = cap - self.values.len();
+            self.values.reserve_exact(add);
+            self.next.reserve_exact(add);
+        }
+        self.values.push(value);
+        self.next.push(next);
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.next.clear();
+    }
+
+    fn bytes(&self) -> usize {
+        self.values.capacity() * WAIT_VALUE_BYTES + self.next.capacity() * WAIT_NEXT_BYTES
+    }
+}
+
+/// Ephemeron waitlist indexed by unmarked collectable key object so each waiting entry is visited O(1) times.
+///
+/// Rehashes grow with slack (`3 * (waiting_keys + 1)` rounded up to a power of two) so waking and inserting at
+/// exact power-of-two counts never triggers repeated rebuilds, nodes are stored in 4096-entry SoA chunks to
+/// avoid large vector doubling spikes, and epoch clearing reuses storage across collections without reallocating.
+pub(super) struct EphemeronWaitlist {
+    buckets: Vec<WaitBucket>,
+    chunks: Vec<WaitChunk>,
+    node_count: usize,
+    epoch: u32,
+    waiting_keys: usize,
+    occupied: usize,
+    #[cfg(test)]
+    rehashes: usize,
+    #[cfg(test)]
+    rehash_buckets: usize,
+}
+
+impl Default for EphemeronWaitlist {
+    fn default() -> Self {
+        Self {
+            buckets: Vec::new(),
+            chunks: Vec::new(),
+            node_count: 0,
+            epoch: 1,
+            waiting_keys: 0,
+            occupied: 0,
+            #[cfg(test)]
+            rehashes: 0,
+            #[cfg(test)]
+            rehash_buckets: 0,
+        }
+    }
+}
+
+impl EphemeronWaitlist {
+    pub(super) fn size(&self) -> usize {
+        self.buckets.capacity() * WAIT_BUCKET_BYTES
+            + self.chunks.capacity() * WAIT_CHUNK_HEADER_BYTES
+            + self.chunks.iter().map(WaitChunk::bytes).sum::<usize>()
+    }
+
+    #[inline]
+    fn slot_of(key: u64, seed: u64, mask: usize) -> usize {
+        let mut x = key ^ seed;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) as usize) & mask
+    }
+
+    #[inline]
+    fn has_waiters(&self) -> bool {
+        self.waiting_keys != 0
+    }
+
+    #[inline]
+    fn node(&self, idx: u32) -> (Value, u32) {
+        let chunk = &self.chunks[(idx >> WAIT_CHUNK_SHIFT) as usize];
+        let at = (idx as usize) & WAIT_CHUNK_MASK;
+        (chunk.values[at], chunk.next[at])
+    }
+
+    fn push_node(&mut self, value: Value, next: u32) -> u32 {
+        let idx = self.node_count as u32;
+        let chunk_idx = self.node_count >> WAIT_CHUNK_SHIFT;
+        if chunk_idx == self.chunks.len() {
+            self.chunks.push(WaitChunk::new(chunk_idx == 0));
+        }
+        self.chunks[chunk_idx].push(value, next, chunk_idx == 0);
+        self.node_count += 1;
+        idx
+    }
+
+    fn wait_on(&mut self, key: Value, value: Value, seed: u64) {
+        debug_assert!(key.0 != 0 && key.is_object() && !key.is_heap_str());
+        if (self.occupied + 1) * 2 > self.buckets.len() {
+            let new_len = ((self.waiting_keys + 1) * 3)
+                .next_power_of_two()
+                .max(16)
+                .max(self.buckets.len());
+            self.rehash(new_len, seed);
+        }
+        let mask = self.buckets.len() - 1;
+        let epoch = self.epoch;
+        let mut slot = Self::slot_of(key.0, seed, mask);
+        loop {
+            let bucket = self.buckets[slot];
+            if bucket.epoch != epoch {
+                let node_idx = self.push_node(value, NO_WAIT);
+                self.buckets[slot] = WaitBucket {
+                    key: key.0,
+                    epoch,
+                    head: node_idx,
+                };
+                self.occupied += 1;
+                self.waiting_keys += 1;
+                return;
+            }
+            if bucket.key == key.0 {
+                if bucket.head != NO_WAIT && self.node(bucket.head).0 == value {
+                    return;
+                }
+                let node_idx = self.push_node(value, bucket.head);
+                self.buckets[slot].head = node_idx;
+                if bucket.head == NO_WAIT {
+                    self.waiting_keys += 1;
+                }
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn wake(&mut self, key: Value, seed: u64, gray: &mut Vec<Value>) {
+        if self.waiting_keys == 0 {
+            return;
+        }
+        let mask = self.buckets.len() - 1;
+        let epoch = self.epoch;
+        let mut slot = Self::slot_of(key.0, seed, mask);
+        loop {
+            let bucket = &mut self.buckets[slot];
+            if bucket.epoch != epoch {
+                return;
+            }
+            if bucket.key == key.0 {
+                if bucket.head != NO_WAIT {
+                    let mut idx = replace(&mut bucket.head, NO_WAIT);
+                    self.waiting_keys -= 1;
+                    while idx != NO_WAIT {
+                        let (value, next) = self.node(idx);
+                        gray.push(value);
+                        idx = next;
+                    }
+                }
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rehash(&mut self, new_len: usize, seed: u64) {
+        #[cfg(test)]
+        {
+            self.rehashes += 1;
+            self.rehash_buckets += self.buckets.len() + new_len;
+        }
+        let old = replace(&mut self.buckets, vec![WaitBucket::EMPTY; new_len]);
+        let mask = new_len - 1;
+        let epoch = self.epoch;
+        let mut placed = 0usize;
+        for bucket in old {
+            if bucket.epoch == epoch && bucket.head != NO_WAIT {
+                let mut slot = Self::slot_of(bucket.key, seed, mask);
+                while self.buckets[slot].epoch == epoch {
+                    slot = (slot + 1) & mask;
+                }
+                self.buckets[slot] = bucket;
+                placed += 1;
+            }
+        }
+        debug_assert_eq!(placed, self.waiting_keys);
+        self.occupied = placed;
+    }
+
+    fn clear(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.clear();
+        }
+        self.node_count = 0;
+        self.waiting_keys = 0;
+        if self.occupied > 0 {
+            self.occupied = 0;
+            if self.epoch == u32::MAX {
+                self.epoch = 1;
+                self.buckets.fill(WaitBucket::EMPTY);
+            } else {
+                self.epoch += 1;
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.buckets = Vec::new();
+        self.chunks = Vec::new();
+        self.node_count = 0;
+        self.waiting_keys = 0;
+        self.occupied = 0;
+        self.epoch = 1;
+    }
+}
+
 #[derive(Default)]
 struct Marker {
     epoch: u8,
     gray: Vec<Value>,
     /// Tables with weak keys or values met so far.
     weak: Vec<(usize, Weak)>,
+    /// How many tables in `weak` have already been indexed into `waitlist`.
+    weak_scanned: usize,
+    /// Waiting ephemeron entries indexed by unmarked collectable key.
+    waitlist: EphemeronWaitlist,
     /// Whether such tables lose nothing and no finalizer runs, and whether there was any of these to leave alone.
     spares: bool,
     spared: bool,
@@ -254,6 +522,7 @@ impl Vm {
         let mut m = Marker {
             epoch: self.x.epoch,
             spares: !openly && self.x.observers != Observers::Expected,
+            waitlist: take(&mut self.x.waitlist),
             ..Marker::default()
         };
         m.gray.extend_from_slice(live);
@@ -261,8 +530,13 @@ impl Vm {
         self.trace(&mut m);
         self.clear_weak(&m, true);
         self.condemn(&mut m);
+        if !m.gray.is_empty() && !m.waitlist.has_waiters() {
+            m.weak_scanned = 0;
+        }
         self.trace(&mut m);
         self.clear_weak(&m, false);
+        m.waitlist.clear();
+        self.x.waitlist = m.waitlist;
         if m.spared {
             self.x.observers = Observers::Found;
         }
@@ -336,24 +610,56 @@ impl Vm {
     }
 
     fn trace(&mut self, m: &mut Marker) {
+        let mut linear_passes = 0u8;
         loop {
             while let Some(value) = m.gray.pop() {
                 self.visit(value, m);
             }
-            // An entry with a weak key keeps its value only while something else keeps the key.
-            for i in 0..m.weak.len() {
-                let (table, weak) = m.weak[i];
-                if weak.keys && !weak.values {
-                    for entry in self.tables[table].entries() {
-                        if entry.value.is_object() && self.is_marked(entry.key, m.epoch) {
-                            m.gray.push(entry.value);
+            if m.weak_scanned >= m.weak.len() {
+                return;
+            }
+            if linear_passes < 2 && !m.waitlist.has_waiters() {
+                // Shallow ephemeron tables converge in 1-2 linear scans without hashing dead weak keys into
+                // the waitlist; deeper chains switch to the O(N) waitlist after two passes.
+                linear_passes += 1;
+                let mut marked = false;
+                for i in m.weak_scanned..m.weak.len() {
+                    let (table, weak) = m.weak[i];
+                    if weak.keys && !weak.values {
+                        for entry in self.tables[table].entries() {
+                            if entry.value.is_object()
+                                && self.is_marked(entry.key, m.epoch)
+                                && !self.is_marked(entry.value, m.epoch)
+                            {
+                                m.gray.push(entry.value);
+                                marked = true;
+                            }
                         }
                     }
                 }
+                if !marked {
+                    m.weak_scanned = m.weak.len();
+                    return;
+                }
+                continue;
             }
-            m.gray.retain(|&v| !self.is_marked(v, m.epoch));
-            if m.gray.is_empty() {
-                return;
+            let scan_from = m.weak_scanned;
+            m.weak_scanned = m.weak.len();
+            // An entry with a weak key keeps its value only while something else keeps the key.
+            for i in scan_from..m.weak_scanned {
+                let (table, weak) = m.weak[i];
+                if weak.keys && !weak.values {
+                    for entry in self.tables[table].entries() {
+                        if !entry.value.is_object() || self.is_marked(entry.value, m.epoch) {
+                            continue;
+                        }
+                        if self.is_marked(entry.key, m.epoch) {
+                            m.gray.push(entry.value);
+                        } else {
+                            m.waitlist.wait_on(entry.key, entry.value, self.seed.0);
+                        }
+                    }
+                }
             }
         }
     }
@@ -445,6 +751,9 @@ impl Vm {
                 trace.children(&mut m.gray);
             }
             m.gray.extend(self.x.loads.environment(i as u32));
+        }
+        if m.waitlist.has_waiters() {
+            m.waitlist.wake(value, self.seed.0, &mut m.gray);
         }
     }
 
@@ -750,9 +1059,11 @@ impl Vm {
             stacks,
             scratch,
             interner,
+            waitlist,
             ..
         } = &mut *self.x;
         (*spare, *stacks, *scratch) = (Spare::default(), Vec::new(), Vec::new());
+        waitlist.release();
         let link = |t: &mut Table, next| t.meta = next;
         free.tables
             .trim(&mut self.tables, *tables, |_, t| t.mark == FREE, link);
@@ -782,5 +1093,56 @@ impl Vm {
             self.stack = stack.into();
         }
         self.x.account.aside += self.measure() - self.held();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeron_waitlist_power_of_two_wake_insert_does_not_thrash() {
+        let mut waitlist = EphemeronWaitlist::default();
+        let mut gray = Vec::new();
+        let seed = 0x9e37_79b9_7f4a_7c15;
+        let full = 65_536u32;
+        let pairs = 8_000u32;
+        let value = Value::table(1);
+        for i in 0..full {
+            waitlist.wait_on(Value::table(10 + i), value, seed);
+        }
+        let rehashes_before = waitlist.rehashes;
+        let buckets_before = waitlist.rehash_buckets;
+        for i in 0..pairs {
+            waitlist.wake(Value::table(10 + i), seed, &mut gray);
+            waitlist.wait_on(Value::table(10 + full + i), value, seed);
+        }
+        assert_eq!(gray.len(), pairs as usize);
+        assert!(
+            waitlist.rehashes - rehashes_before <= 2,
+            "power-of-two wake+insert loop triggered {} rehashes",
+            waitlist.rehashes - rehashes_before
+        );
+        assert!(
+            waitlist.rehash_buckets - buckets_before <= (full as usize) * 8,
+            "power-of-two wake+insert scanned {} rehash buckets",
+            waitlist.rehash_buckets - buckets_before
+        );
+    }
+
+    #[test]
+    fn ephemeron_waitlist_deduplicates_repeated_value_for_same_key() {
+        let mut waitlist = EphemeronWaitlist::default();
+        let seed = 42;
+        let val = Value::table(1);
+        for _ in 0..1030 {
+            for k in 0..512u32 {
+                waitlist.wait_on(Value::table(10 + k), val, seed);
+            }
+        }
+        assert_eq!(waitlist.node_count, 512);
+        assert!(waitlist.size() > 0);
+        waitlist.release();
+        assert_eq!(waitlist.size(), 0);
     }
 }

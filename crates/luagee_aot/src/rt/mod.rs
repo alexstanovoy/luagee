@@ -426,6 +426,8 @@ pub struct Cold {
     account: memory::Account,
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
+    /// Reusable ephemeron waitlist kept across collections and released by `give_back`.
+    waitlist: gc::EphemeronWaitlist,
     broken: bool,
     observers: gc::Observers,
     /// Whether the program did something as it never does by itself, so that nothing is certain about when.
@@ -596,6 +598,7 @@ impl Vm {
             stress: false,
             account: memory::Account::default(),
             watch: None,
+            waitlist: gc::EphemeronWaitlist::default(),
             broken: false,
             observers: gc::Observers::Expected,
             unordered: false,
