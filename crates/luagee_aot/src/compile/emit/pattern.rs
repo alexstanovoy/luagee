@@ -633,6 +633,7 @@ impl Emit<'_, '_> {
             _ => "i64::MAX".to_owned(),
         };
         self.text.vm = true;
+        self.clear_tail(None);
         if self.is_collecting(id) {
             for (code, ty) in [(&s, Ty::STR), (&by, kind.clone())] {
                 self.protect(&Val {

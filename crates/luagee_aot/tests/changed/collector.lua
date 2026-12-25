@@ -336,3 +336,46 @@ all(before)
 run("getmetatable(list).__mode = 'v'")
 all(before)
 all(shapes(2))
+
+--- non-self tail calls release caller variables once a table became weak
+local function check() collectgarbage() return rawget(list, 1) ~= nil end
+local function small() local n = 0 for i = 1, 3 do local s = ("b"):rep(10) .. i n = n + #s end return n end
+local function tail_local(k) local x = { k } small() rawset(list, 1, x) return check() end
+local function tail_direct(k) local x = { k } rawset(list, 1, x) return check() end
+local function tail_param(x) small() rawset(list, 1, x) return check() end
+local function nontail_local(k) local x = { k } small() rawset(list, 1, x) return (check()) end
+local function tail_self(k)
+  local f = function() return check() end
+  rawset(list, 1, f)
+  return f()
+end
+local function run_all(k)
+  print("local", tail_local(k))
+  print("direct", tail_direct(k))
+  print("param", tail_param({ k }))
+  print("nontail", nontail_local(k))
+  print("self", tail_self(k))
+end
+run_all(1)
+run("getmetatable(list).__mode = 'v'")
+run_all(2)
+
+--- tail call into loaded code releases caller variables with a static weak table
+w = setmetatable({}, { __mode = "v" })
+local function run_tail(src)
+  local x = {}
+  w[1] = x
+  return assert(loadstring(src))()
+end
+print("loaded_tail_static", run_tail("collectgarbage() return w[1] ~= nil --" .. tostring(1)))
+
+--- tail call into loaded code releases caller variables once a table became weak
+local function run_tail_dyn(src)
+  local x = {}
+  rawset(list, 1, x)
+  return assert(loadstring(src))()
+end
+local code = "collectgarbage() return rawget(list, 1) ~= nil --" .. tostring(1)
+print("before_weak", run_tail_dyn(code))
+run("getmetatable(list).__mode = 'v'")
+print("after_weak", run_tail_dyn(code))

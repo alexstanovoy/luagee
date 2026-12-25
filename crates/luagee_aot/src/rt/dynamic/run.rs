@@ -39,6 +39,8 @@ enum After {
     Results(usize, Want),
     /// The list is what the activation gives itself.
     Return(usize),
+    /// The same when the callee already placed its results at `self.home`.
+    Tail,
 }
 
 struct Activation {
@@ -604,7 +606,9 @@ impl Activation {
                 vm.stack[first + count - 1] = value;
                 return self.join(vm, first, count);
             }
-            After::Results(..) | After::Return(_) => unreachable!("one value is no list"),
+            After::Results(..) | After::Return(_) | After::Tail => {
+                unreachable!("one value is no list")
+            }
         }
         Ok(None)
     }
@@ -631,6 +635,10 @@ impl Activation {
         if vm.x.program.traced {
             vm.trace_call(f, &self.site());
         }
+        // Release the callee slot when the callee roots itself (or can tail-call away its own frame).
+        if vm.releases_tail(f) {
+            vm.stack[at] = NIL;
+        }
         self.after = After::Results(at, want);
         Next::Call(f, arguments(vm, at))
     }
@@ -655,6 +663,10 @@ impl Activation {
                 vm.top = at + 1 + n;
                 Ok(self.leave(vm, at + 1))
             }
+            After::Tail => {
+                let n = given.map_err(|e| vm.in_tail(e, &self.site()))?;
+                Ok(Next::Returned(n))
+            }
             _ => unreachable!("a call gives a list"),
         }
     }
@@ -669,6 +681,10 @@ impl Activation {
         }
         self.after = After::Return(at);
         if !f.is_func() {
+            let a = match vm.releases_tail(f) {
+                true => self.clear_frame(vm, a),
+                false => a,
+            };
             return Ok(Some(Next::Call(f, a)));
         }
         let own = vm.funcs[f.at()].proto < LOADED;
@@ -678,6 +694,10 @@ impl Activation {
         };
         if way == Way::Compiled || !own && !super::is_loaded(vm.funcs[f.at()].proto) {
             vm.x.maker = std::mem::take(&mut vm.x.told);
+            let a = match vm.releases_tail(f) {
+                true => self.clear_frame(vm, a),
+                false => a,
+            };
             return Ok(Some(Next::Compiled(f, a)));
         }
         vm.stack.copy_within(a.base..a.base + a.n, self.home);
@@ -689,6 +709,17 @@ impl Activation {
         *self = Activation::begin(vm, f, a, self.depth, way)?;
         self.suspends = suspends;
         Ok(None)
+    }
+
+    /// Replaces this activation's stack frame with the tail call's arguments so its dead locals can be collected.
+    fn clear_frame(&mut self, vm: &mut Vm, a: Args) -> Args {
+        vm.stack.copy_within(a.base..a.base + a.n, self.home);
+        vm.top = self.home + a.n;
+        self.after = After::Tail;
+        Args {
+            base: self.home,
+            n: a.n,
+        }
     }
 
     /// Ends with all from a place on as results.

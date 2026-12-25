@@ -47,6 +47,11 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
         if !handler.is_func() {
             return Err(cx.with(|vm| vm.type_error(a, 1, "function")));
         }
+        cx.with(|vm| {
+            if vm.releases_tail(f) {
+                vm.stack[a.base] = NIL;
+            }
+        });
         let inner = Args {
             base: a.base + 2,
             n: a.n - 2,
@@ -180,8 +185,20 @@ fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     let co = vm.funcs[me.at()].up[0];
     vm.stray_list(PASSED_IN, a)?;
-    match vm.resume(co, a)? {
-        Ok(n) => Ok(n),
+    // Keep the wrapper rooted below the resumed coroutine's return base.
+    vm.reserve(1)?;
+    vm.stack.copy_within(a.base..a.base + a.n, a.base + 1);
+    vm.stack[a.base] = me;
+    let resumed = Args {
+        base: a.base + 1,
+        n: a.n,
+    };
+    vm.top = resumed.base + resumed.n;
+    match vm.resume(co, resumed)? {
+        Ok(n) => {
+            vm.stack.copy_within(resumed.base..resumed.base + n, a.base);
+            Ok(n)
+        }
         // Its caller's position goes in front of a string error, as Lua 5.1 does.
         Err(error) => Err(vm.error_value(error, 1)),
     }

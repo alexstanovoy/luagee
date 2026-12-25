@@ -42,12 +42,13 @@ fn programs_end_the_same_wherever_compiled_code_is_left() {
 
 /// Loaded at run time, they cannot be run with a collection at every step: they print what is collected by then, or
 /// have so many objects or steps that it would take minutes.
-const UNSTRESSED: [&str; 12] = [
+const UNSTRESSED: [&str; 13] = [
     "assigned_while_a_metamethod_collects",
     "errors",
     "finalizers_by_a_computed_name",
     "finalizers_that_set_globals",
     "userdata",
+    "weak_liveness_in_calls",
     "weak_tables",
     "finalizers_that_make_garbage",
     "garbage_that_stays_garbage",

@@ -119,6 +119,9 @@ struct Text {
     recursion: Option<String>,
     /// It has slots on the shadow stack to give back.
     framed: bool,
+    /// How many shadow stack slots its frame reserves, and whether it takes varargs.
+    slots: usize,
+    vararg: bool,
     /// It calls itself in tail position: a loop.
     repeats: bool,
     is_async: bool,
@@ -156,8 +159,10 @@ pub struct Emit<'a, 'f> {
     twin: bool,
     text: Text,
     temps: usize,
-    /// Shadow stack slots in use, and the most in this statement and ever.
+    /// Shadow stack slots in use, after function setup (`base_slots`), `me`'s slot if any, and peaks.
     slots: usize,
+    base_slots: usize,
+    self_slot: Option<usize>,
     peak: usize,
     most_slots: usize,
     /// Objects loops hold that no variable names.
@@ -284,6 +289,8 @@ impl<'a, 'f> Emit<'a, 'f> {
             text: Text::default(),
             temps: 0,
             slots: 0,
+            base_slots: 0,
+            self_slot: None,
             peak: 0,
             most_slots: 0,
             hidden: Vec::new(),
@@ -374,6 +381,7 @@ impl Emit<'_, '_> {
         }
         (self.cur, self.twin, self.temps) = (f, twin, 0);
         self.slots = plan.funcs[f].root_of.len();
+        self.self_slot = None;
         (self.peak, self.most_slots) = (self.slots, self.slots);
         self.text = Text {
             is_async: twin,
@@ -441,7 +449,9 @@ impl Emit<'_, '_> {
                 repr: Repr::Value,
                 ty: Ty::BOTTOM,
             });
+            self.self_slot = Some(self.slots - 1);
         }
+        self.base_slots = self.slots;
         for &up in &plan.funcs[f].ups {
             self.scope.push(up);
             self.keep(up);
@@ -457,6 +467,9 @@ impl Emit<'_, '_> {
         self.block(&func.body);
         self.give(Values::List(Vec::new()));
         if self.text.repeats {
+            if self.needs_self(f) && !self.needs_own_identity(f) {
+                params = params.replacen("me: Value, ", "mut me: Value, ", 1);
+            }
             self.text.body.insert_str(0, "'tail: loop {\n");
             self.line("}");
         }
@@ -477,13 +490,15 @@ impl Emit<'_, '_> {
             };
         }
         text.framed = framed;
+        text.slots = self.most_slots;
+        text.vararg = func.vararg;
         text.body.insert_str(0, &head);
         text.head = params;
         text
     }
 
-    /// Whether a function takes its own object: for what it captured, its environment, or its name.
-    fn needs_self(&self, f: FuncId) -> bool {
+    /// Whether a function takes its own object because its body uses its captures, environment, name, or exit state.
+    pub(super) fn needs_own_identity(&self, f: FuncId) -> bool {
         let func = &self.flow.hir.funcs[f];
         let by_name = func.own_name.is_some_and(|own| {
             self.plan.names_itself(self.flow, f, own)
@@ -494,6 +509,19 @@ impl Emit<'_, '_> {
             || self.has_own_globals(f)
             || self.flow.infos[f].names_itself
             || self.plan.funcs[f].exits && self.plan.funcs[f].index.is_none()
+    }
+
+    /// Whether a function takes its own object solely so weak tables see it while it runs.
+    fn weak_self(&self, f: FuncId) -> bool {
+        self.plan.lexical
+            && self.plan.funcs[f].collects
+            && !self.plan.is_pinned(&Ty::obj(ty::FUNCTION + f as ty::Obj))
+            && self.plan.weak_funcs.contains(&f)
+    }
+
+    /// Whether a function takes its own object: for what it captured, its environment, its name, or weak-table liveness.
+    fn needs_self(&self, f: FuncId) -> bool {
+        self.needs_own_identity(f) || self.weak_self(f)
     }
 
     /// Whether a function's globals may be another table than the program's.
@@ -955,6 +983,28 @@ impl Emit<'_, '_> {
         let holds = |var: &VarId| roots.contains_key(var) && self.plan.vars[*var].ty.may_be_lost();
         if self.minds_slots() && vars.iter().any(holds) {
             self.lingering.insert(self.cur);
+        }
+    }
+
+    /// Before a tail call that replaces this frame: clears its shadow-stack slots and varargs, or notes that it does
+    /// not so open programs move the function to the evaluator if weak tables appear.
+    pub(super) fn clear_tail(&mut self, callee: Option<&str>) {
+        if !self.in_tail {
+            return;
+        }
+        if self.plan.lexical {
+            if self.flow.hir.funcs[self.cur].vararg {
+                self.text.vm = true;
+            }
+            let what = callee.unwrap_or("");
+            write!(self.text.body, "{MARK}C{what}{END}").ok();
+        } else if self.minds_slots() {
+            let base = self.plan.funcs[self.cur].root_of.len();
+            if self.slots > base || self.flow.hir.funcs[self.cur].vararg {
+                self.lingering.insert(self.cur);
+            } else {
+                self.linger(&self.scope.clone());
+            }
         }
     }
 
@@ -2271,6 +2321,21 @@ impl Emit<'_, '_> {
                 ("o", _) if own.throws => out.push_str("Ok("),
                 ("k", _) if own.throws => out.push(')'),
                 ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
+                ("C", _) if own.slots > 0 || own.vararg => {
+                    let mut parts = Vec::new();
+                    if own.slots > 0 {
+                        parts.push(format!("vm.stack[fp..fp + {}].fill(NIL);", own.slots));
+                    }
+                    if own.vararg {
+                        parts.push("vm.stack[va.base..va.base + va.n].fill(NIL);".to_owned());
+                    }
+                    let clear = parts.join(" ");
+                    if what.is_empty() {
+                        writeln!(out, "{clear}").ok();
+                    } else {
+                        writeln!(out, "if vm.releases_tail({what}) {{ {clear} }}").ok();
+                    }
+                }
                 _ => {}
             }
         }

@@ -4,7 +4,7 @@
 use super::flow::{Class, ClassId, Flow, GLOBALS, RESULTS};
 use super::hir::{Block, Expr, Func, FuncId, Kind, Name, Part, Stat, Var, VarId};
 use super::map::{HashMap, HashSet};
-use super::ty::{self, BUILTIN, FUNCTION, HEAP, NIL, NUM, Obj, Ty};
+use super::ty::{self, BUILTIN, FUNC, FUNCTION, HEAP, NIL, NUM, Obj, TABLE, Ty};
 use crate::rt::{PLAIN, Value, lib};
 
 /// How a value is held.
@@ -147,6 +147,9 @@ pub struct Plan {
     /// nothing reads any more before its block ends, or themselves. Nobody can tell until strangers make a table weak or
     /// a finalizer.
     pub hasty: Vec<FuncId>,
+    /// In a program with weak tables or finalizers: functions whose objects may appear in a weak table or escape to
+    /// strangers, so they must stay rooted while running.
+    pub weak_funcs: HashSet<FuncId>,
 }
 
 impl Plan {
@@ -160,6 +163,12 @@ impl Plan {
         for site in &flow.host_calls {
             calls.entry(*site).or_default();
         }
+        let lexical = watches_collection(flow);
+        let weak_funcs = if lexical {
+            find_weak_funcs(flow)
+        } else {
+            HashSet::default()
+        };
         let mut plan = Plan {
             vars: Vec::new(),
             funcs: Vec::new(),
@@ -176,8 +185,9 @@ impl Plan {
             asked_at: HashSet::default(),
             recorded: HashSet::default(),
             unsure: HashSet::default(),
-            lexical: watches_collection(flow),
+            lexical,
             hasty: Vec::new(),
+            weak_funcs,
         };
         plan.place_objects(flow);
         plan.find_exits(flow);
@@ -494,7 +504,7 @@ impl Plan {
         let own = &flow.hir.vars[var];
         flow.seen[var].is_bottom()
             && self.vars[var].store == Store::Local
-            && !self.lexical
+            && !(self.lexical && self.vars[var].ty.may_be_lost())
             && !(flow.strangers.is_some() && (own.captured || self.funcs[own.func].exits))
     }
 
@@ -820,8 +830,23 @@ impl Plan {
             // What it is called with, and what it captured: that stays until it ends.
             let given = func.params.iter().chain(&self.funcs[f].ups).copied();
             let given: Vec<VarId> = given.filter(|var| !replaced.contains(var)).collect();
-            let kept = if exits { &given[..] } else { &[] };
-            let lives = self.lives_of(flow, f, (lexical, looks), kept);
+            let kept: Vec<VarId> = if exits {
+                given.clone()
+            } else if self.lexical {
+                func.params
+                    .iter()
+                    .copied()
+                    .filter(|var| !replaced.contains(var) && self.vars[*var].ty.may_be_lost())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hold = Hold {
+                lexical,
+                looks,
+                only_losable: (self.lexical && !exits).then_some(&self.vars[..]),
+            };
+            let lives = self.lives_of(flow, f, hold, &kept);
             let mut polls = Vec::new();
             sites_of(&func.body, &mut polls, &mut Vec::new());
             polls.retain(|poll| self.polls.contains(&poll.site));
@@ -844,7 +869,16 @@ impl Plan {
                 }
             }
             if flow.strangers.is_some() && looks.is_some() {
-                let scopes = self.lives_of(flow, f, (Some(vars), None), &given);
+                let scopes = self.lives_of(
+                    flow,
+                    f,
+                    Hold {
+                        lexical: Some(vars),
+                        looks: None,
+                        only_losable: None,
+                    },
+                    &given,
+                );
                 if self.is_hasty(f, &polls, &roots, (&lives, &scopes)) {
                     self.hasty.push(f);
                 }
@@ -854,21 +888,16 @@ impl Plan {
         }
     }
 
-    /// From where to where a function needs each of its variables, by their numbers. `lexical` and `looks` are those of
-    /// [`Lives`]; what `kept` hold is needed until the function ends.
-    fn lives_of(
-        &self,
-        flow: &Flow<'_>,
-        f: FuncId,
-        (lexical, looks): (Option<&[Var]>, Option<&[usize]>),
-        kept: &[VarId],
-    ) -> Vec<Lived> {
+    /// From where to where a function needs each of its variables, by their numbers. `hold` is that of [`Lives`]; what
+    /// `kept` hold is needed until the function ends.
+    fn lives_of(&self, flow: &Flow<'_>, f: FuncId, hold: Hold<'_>, kept: &[VarId]) -> Vec<Lived> {
         let func = &flow.hir.funcs[f];
         let given = func.params.iter().chain(&self.funcs[f].ups);
         let mut lives = Lives {
             funcs: &flow.hir.funcs,
-            lexical,
-            looks,
+            lexical: hold.lexical,
+            looks: hold.looks,
+            only_losable: hold.only_losable,
             vars: given.map(|var| (*var, (0, 0))).collect(),
             now: 0,
         };
@@ -995,6 +1024,49 @@ fn is_static(flow: &Flow<'_>, v: VarId, lexical: bool) -> bool {
     flow.infos[var.func].once
         && !var.in_loop
         && (!lexical || flow.hir.funcs[var.func].parent.is_none())
+}
+
+/// Functions whose objects may appear in a weak table, or escape to strangers in a program with weak tables.
+fn find_weak_funcs(flow: &Flow<'_>) -> HashSet<FuncId> {
+    if flow.strangers.is_some() {
+        return (0..flow.hir.funcs.len())
+            .filter(|&f| flow.infos[f].reached)
+            .collect();
+    }
+    let mut found = HashSet::default();
+    let mut all_funcs = false;
+    let mut note = |ty: &Ty| {
+        if ty.has(FUNC) && ty.functions().is_empty() {
+            all_funcs = true;
+            return;
+        }
+        for &f in ty.functions() {
+            if f < BUILTIN {
+                found.insert((f - FUNCTION) as FuncId);
+            }
+        }
+    };
+    for (c, class) in flow.classes.iter().enumerate() {
+        if flow.class(c) != c {
+            continue;
+        }
+        let meta = &flow.locs[class.meta].ty;
+        if !(flow.is_weak(c) || meta.has(TABLE) && meta.classes().len() == 0) {
+            continue;
+        }
+        for loc in [class.elem, class.all, class.other, class.keys, class.named] {
+            note(&flow.locs[loc].ty);
+        }
+        for (_, loc) in &class.fields {
+            note(&flow.locs[*loc].ty);
+        }
+    }
+    if all_funcs {
+        return (0..flow.hir.funcs.len())
+            .filter(|&f| flow.infos[f].reached)
+            .collect();
+    }
+    found
 }
 
 /// Whether the program may have finalizers or weak tables: under those names, or in a metatable with computed ones.
@@ -1127,6 +1199,13 @@ fn collects_at(flow: &Flow<'_>, e: &Site<'_>) -> bool {
     flow.yields.contains(&e.site) || flow.collects.contains(&e.site)
 }
 
+/// Options controlling when [`Lives`] extends a variable's live range until the end of its block.
+struct Hold<'a> {
+    lexical: Option<&'a [Var]>,
+    looks: Option<&'a [usize]>,
+    only_losable: Option<&'a [VarPlan]>,
+}
+
 /// From where to where each variable of a function is needed, in expression numbers.
 struct Lives<'a> {
     funcs: &'a [Func],
@@ -1137,6 +1216,8 @@ struct Lives<'a> {
     lexical: Option<&'a [Var]>,
     /// The operations in which somebody may see what the collector took, in ascending order; any if not given.
     looks: Option<&'a [usize]>,
+    /// When set, lexical holding extends only variables that a weak table or finalizer can observe collected.
+    only_losable: Option<&'a [VarPlan]>,
 }
 
 impl Lives<'_> {
@@ -1192,6 +1273,11 @@ impl Lives<'_> {
 
     /// Has a variable's value stay until some time, if somebody may look between its last use and that.
     fn hold(&mut self, var: VarId, until: usize) {
+        if let Some(plans) = self.only_losable
+            && !plans[var].ty.may_be_lost()
+        {
+            return;
+        }
         let Some((_, end)) = self.vars.get_mut(&var) else {
             return;
         };

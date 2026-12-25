@@ -73,6 +73,31 @@ const fn same(a: &str, b: &str) -> bool {
     true
 }
 
+/// Whether each fixed library function (1-indexed) releases the caller's frame when called in tail position.
+const RELEASES_TAIL: [bool; FUNCTIONS] = {
+    let mut flags = [false; FUNCTIONS];
+    let (mut at, mut i) = (0, 0);
+    while i < LIBRARIES.len() {
+        let (lib, functions) = LIBRARIES[i];
+        let mut j = 0;
+        while j < functions.len() {
+            let name = functions[j].0;
+            flags[at] = (same(lib, "_G")
+                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring")))
+                || (same(lib, "table")
+                    && (same(name, "sort")
+                        || same(name, "foreach")
+                        || same(name, "foreachi")
+                        || same(name, "move")))
+                || (same(lib, "string") && same(name, "gsub"));
+            at += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    flags
+};
+
 /// Tables with fixed indexes: none, the globals, the libraries', `package.loaded`, `preload` and `loaders`, the string
 /// metatable, the buffer module and its metatable.
 pub const TABLES: usize = 1 + GLOBAL_LIBRARIES + 6;
@@ -137,6 +162,16 @@ pub fn describe(function: Value) -> Option<(&'static str, &'static str)> {
         }
     }
     None
+}
+
+/// Whether a library function called in tail position releases the caller's frame before running.
+#[inline(always)]
+pub fn releases_tail(function: Value) -> bool {
+    function
+        .at()
+        .checked_sub(1)
+        .and_then(|at| RELEASES_TAIL.get(at).copied())
+        .unwrap_or(false)
 }
 
 /// Fills the reserved functions and tables of the library.

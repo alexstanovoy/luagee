@@ -109,7 +109,9 @@ impl Thread {
     }
 
     pub(super) fn children(&self, gray: &mut Vec<Value>) {
-        gray.push(self.function);
+        if self.status == Status::Suspended && self.body.is_none() {
+            gray.push(self.function);
+        }
         gray.extend_from_slice(&self.stack[..self.top.min(self.stack.len())]);
     }
 
@@ -186,9 +188,23 @@ pub fn resume(cx: &Cx, co: Value, a: Args) -> R<Result<usize, Value>> {
 
 /// Calls the function `coroutine.wrap` made for a coroutine.
 pub fn call_wrapped(cx: &Cx, f: Value, a: Args) -> R<usize> {
-    let co = cx.with(|vm| vm.funcs[f.at()].up[0]);
+    let (co, resumed) = cx.with(|vm| -> R<_> {
+        let co = vm.funcs[f.at()].up[0];
+        vm.top = a.base + a.n;
+        vm.reserve(1)?;
+        vm.stack.copy_within(a.base..a.base + a.n, a.base + 1);
+        vm.stack[a.base] = f;
+        let resumed = Args {
+            base: a.base + 1,
+            n: a.n,
+        };
+        vm.top = resumed.base + resumed.n;
+        Ok((co, resumed))
+    })?;
     // Its caller's position goes in front of a string error, as Lua 5.1 does.
-    resume(cx, co, a)?.map_err(|error| cx.with(|vm| vm.error_value(error, 1)))
+    let n = resume(cx, co, resumed)?.map_err(|error| cx.with(|vm| vm.error_value(error, 1)))?;
+    cx.with(|vm| vm.stack.copy_within(resumed.base..resumed.base + n, a.base));
+    Ok(n)
 }
 
 /// [`Vm::call`] of a function that may yield.
@@ -257,7 +273,13 @@ async fn enter(cx: &Cx, f: Value, a: Args, (deeper, vouched): (u32, bool)) -> R<
 
 /// `pcall` of a function that may yield.
 pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
-    let f = cx.with(|vm| vm.check_any(a, 0))?;
+    let f = cx.with(|vm| -> R<Value> {
+        let f = vm.check_any(a, 0)?;
+        if vm.releases_tail(f) {
+            vm.stack[a.base] = NIL;
+        }
+        Ok(f)
+    })?;
     let inner = Args {
         base: a.base + 1,
         n: a.n - 1,
@@ -501,9 +523,11 @@ impl Vm {
         );
         let (mut body, depth) = (None, self.depth);
         std::mem::swap(&mut body, &mut thread.body);
-        let starts = body.is_none();
-        if starts {
-            body = Some(self.start(co, given, a)?);
+        let mut started = NIL;
+        if body.is_none() {
+            let (f, created) = self.start(co, given, a)?;
+            started = f;
+            body = Some(created);
         }
         let x = &mut *self.x;
         (x.nesting, x.transfer) = (x.nesting + 1, given);
@@ -513,13 +537,13 @@ impl Vm {
         thread.status = Status::Active;
         // Once something is not as compiled code takes it to be, anybody may be called in it.
         let traced = x.program.traced && (thread.trust != Trust::All || x.broken);
-        self.top = std::mem::replace(&mut thread.top, a.base);
+        self.top = std::mem::replace(&mut thread.top, a.base + a.n);
         std::mem::swap(&mut self.stack, &mut thread.stack);
         if traced {
             Vm::exchange_traces(x, co);
         }
-        if starts && x.program.traced {
-            self.trace_start(co, traced);
+        if started != NIL && x.program.traced {
+            self.trace_start(co, started, traced);
         }
         Ok(Ok(Run {
             co,
@@ -576,14 +600,16 @@ impl Vm {
         self.x.threads[thread].code -= code.bytes;
     }
 
-    /// The first resume: the function's value stays at the bottom of the stack, which keeps it alive.
+    /// The first resume: starts the coroutine's function, rooting it at the bottom only if it cannot tail-call away.
     /// Its arguments are at `a` as well, where they came from.
     #[inline(never)]
-    fn start(&mut self, co: Value, given: Args, a: Args) -> R<Body> {
+    fn start(&mut self, co: Value, given: Args, a: Args) -> R<(Value, Body)> {
         let place = self.shared_place();
+        let f = self.x.threads[co.at()].function;
+        let guessed = self.guessed_code_of(f);
+        let root = if self.releases_tail(f) { NIL } else { f };
         let thread = &mut self.x.threads[co.at()];
-        let f = thread.function;
-        thread.stack[0] = f;
+        thread.stack[0] = root;
         thread.top = given.base + given.n;
         // Compiled code made it of a function it knows, and other such code resumes it with what it knows.
         let way = match thread.trust != Trust::None && self.is_vouched() {
@@ -601,11 +627,12 @@ impl Vm {
         self.admit(bytes)?;
         self.depth += CALL;
         let thread = &mut self.x.threads[co.at()];
+        // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
+        thread.function = Value(guessed as u64);
         (thread.code, thread.round) = (bytes as u32, self.x.round);
-        let guessed = self.guessed_code(co);
         self.debt += guessed;
         self.count_aside(bytes as isize - guessed);
-        Ok(body)
+        Ok((f, body))
     }
 
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
@@ -663,8 +690,7 @@ impl Vm {
     }
 
     /// What the compiler takes a coroutine's code to need.
-    fn guessed_code(&self, co: Value) -> isize {
-        let f = self.x.threads[co.at()].function;
+    fn guessed_code_of(&self, f: Value) -> isize {
         let proto = self.funcs[f.at()].proto as usize;
         self.x
             .program
@@ -677,11 +703,11 @@ impl Vm {
     /// have.
     fn empty_thread(&mut self, co: Value) {
         // A collection since it began has counted it as it was.
-        let guessed = match self.x.threads[co.at()].round == self.x.round {
-            true => self.guessed_code(co),
+        let thread = &mut self.x.threads[co.at()];
+        let guessed = match thread.round == self.x.round {
+            true => thread.function.0 as isize,
             false => 0,
         };
-        let thread = &mut self.x.threads[co.at()];
         let stack = std::mem::take(&mut thread.stack);
         let bytes = std::mem::take(&mut thread.code) as isize;
         self.debt -= guessed;
@@ -735,6 +761,7 @@ fn go_back<'t>(
     }
     let thread = &mut x.threads[run.co.at()];
     std::mem::swap(top, &mut thread.top);
+    *top = run.at.base;
     std::mem::swap(stack, &mut thread.stack);
     thread
 }

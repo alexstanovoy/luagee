@@ -165,6 +165,21 @@ impl Vm {
         NIL
     }
 
+    /// Whether a tail call to `called` releases the caller's frame before running.
+    #[inline]
+    pub fn releases_tail(&self, called: Value) -> bool {
+        let f = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if !f.is_func() {
+            return false;
+        }
+        let proto = self.funcs[f.at()].proto;
+        proto < super::NATIVE || super::lib::releases_tail(Value::func(proto - super::NATIVE))
+    }
+
     /// From here on compiled code knows whom the operation under way calls, and with what; not whom those call.
     #[inline(always)]
     pub fn vouch(&mut self) {

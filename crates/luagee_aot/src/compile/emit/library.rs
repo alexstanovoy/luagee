@@ -486,6 +486,7 @@ impl Emit<'_, '_> {
         }
         self.by_value.insert(f);
         let (t, less) = (self.value(t), self.value(less));
+        self.clear_tail(None);
         let fails = self.fails_at(site);
         self.text.depth = true;
         self.line(&format!(

@@ -102,8 +102,8 @@ impl Vm {
         }
         if let Some(call) = self.x.trace.calls.pop() {
             self.trace_call(target, &call.site);
-            if let Some(last) = self.x.trace.calls.last_mut() {
-                last.replaced = call.function;
+            if self.x.trace.calls.len() == 1 && !self.releases_tail(target) {
+                self.x.trace.calls[0].replaced = call.function;
             }
         }
     }
@@ -215,12 +215,12 @@ impl Vm {
     /// Begins the record of a coroutine with the call of its function. `current`: it is the one that is kept now.
     #[cold]
     #[inline(never)]
-    pub(super) fn trace_start(&mut self, co: Value, current: bool) {
+    pub(super) fn trace_start(&mut self, co: Value, f: Value, current: bool) {
         if !current {
             Vm::exchange_traces(&mut self.x, co);
         }
         self.trace_cut(0);
-        self.entered(self.stack[0]);
+        self.entered(f);
         if !current {
             Vm::exchange_traces(&mut self.x, co);
         }

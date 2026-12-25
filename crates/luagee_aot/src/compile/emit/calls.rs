@@ -13,6 +13,13 @@ const CHOICES: usize = 4;
 /// Stands for what a protected call does with an error, until that is printed.
 const PROTECTED: &str = "\u{3}";
 
+/// Whether a dynamic tail call replaces the caller's frame.
+enum TailRelease {
+    Never,
+    Always,
+    Ask,
+}
+
 impl Emit<'_, '_> {
     /// A call statement.
     pub(super) fn call_for_effect(&mut self, e: &Expr) {
@@ -202,10 +209,10 @@ impl Emit<'_, '_> {
                 let g = (*function - FUNCTION) as usize;
                 let itself = g == self.cur
                     && !self.flow.hir.funcs[g].vararg
-                    && (!self.needs_self(g) || f.code == "me");
+                    && (!self.needs_own_identity(g) || f.code == "me");
                 if let (true, true, Values::List(vals)) = (wanted.tail, itself, &args) {
                     self.enter(f, site, self.records(id));
-                    return self.repeat(vals);
+                    return self.repeat(f, vals);
                 }
                 return self.call_function(g, f, args, site, &results, Some(Step::Value(id)));
             }
@@ -594,26 +601,51 @@ impl Emit<'_, '_> {
     }
 
     /// A function's call of itself in tail position: its body again, with other arguments.
-    fn repeat(&mut self, args: &[Val]) -> Values {
+    fn repeat(&mut self, callee: &Val, args: &[Val]) -> Values {
         self.text.repeats = true;
         let params = self.flow.hir.funcs[self.cur].params.clone();
-        // What it is called with and what it captured is set anew; the slots of the others keep what this round has there.
-        let given = params.len() + self.plan.funcs[self.cur].ups.len();
-        let others = self.scope[given..].to_vec();
-        self.linger(&others);
+        // What it captured stays; parameters and locals from this round must not linger into the next.
+        let ups = self.plan.funcs[self.cur].ups.len();
+        let others = self.scope[ups..].to_vec();
         let nil = self.nil();
-        let codes: Vec<String> = params
+        let mut codes: Vec<String> = params
             .iter()
             .enumerate()
             .map(|(i, p)| self.fit(args.get(i).unwrap_or(&nil), self.plan.vars[*p].repr))
             .collect();
-        let places: Vec<String> = params.iter().map(|p| format!("p{p}")).collect();
+        let mut places: Vec<String> = params.iter().map(|p| format!("p{p}")).collect();
+        let update_me = self.needs_self(self.cur) && callee.code != "me";
+        if update_me {
+            places.push("me".to_owned());
+            codes.push(self.value(callee));
+        }
         if !codes.is_empty() {
             self.line(&format!(
                 "({},) = ({},);",
                 places.join(", "),
                 codes.join(", ")
             ));
+        }
+        if update_me && let Some(slot) = self.self_slot {
+            self.text.vm = true;
+            self.line(&format!("vm.stack[fp + {slot}] = me;"));
+        }
+        if self.plan.lexical {
+            let roots = &self.plan.funcs[self.cur].root_of;
+            let slots: Vec<usize> = others
+                .iter()
+                .filter_map(|var| roots.get(var).copied())
+                .chain(self.base_slots..self.slots)
+                .collect();
+            for slot in slots {
+                self.text.vm = true;
+                self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
+            }
+        } else if self.minds_slots() {
+            self.linger(&others);
+            if self.slots > self.base_slots {
+                self.lingering.insert(self.cur);
+            }
         }
         self.line("continue 'tail;");
         let results = self.plan.funcs[self.cur].ret.clone();
@@ -656,6 +688,7 @@ impl Emit<'_, '_> {
             let recorded = self.records(id);
             self.enter_any(f, id, site, recorded);
             self.pass_depth();
+            self.clear_dynamic_tail(f, id, &code);
             let fails = self.fails_at(site);
             let ty = results.get(0);
             let quick = match self.is_strange(id) {
@@ -687,6 +720,7 @@ impl Emit<'_, '_> {
         self.enter_any(f, id, site, recorded);
         self.pass_depth();
         let code = self.value(f);
+        self.clear_dynamic_tail(f, id, &code);
         let count = self.temp();
         let fails = self.fails_at(site);
         let any = if self.is_strange(id) { "_any" } else { "" };
@@ -809,6 +843,45 @@ impl Emit<'_, '_> {
         }
     }
 
+    /// Clears this frame before a dynamic tail call when its target replaces the caller's frame.
+    fn clear_dynamic_tail(&mut self, f: &Val, id: usize, code: &str) {
+        if !self.in_tail {
+            return;
+        }
+        match self.tail_release(&f.ty, id) {
+            TailRelease::Never => {}
+            TailRelease::Always => self.clear_tail(None),
+            TailRelease::Ask => self.clear_tail(Some(code)),
+        }
+    }
+
+    fn tail_release(&self, ty: &Ty, id: usize) -> TailRelease {
+        if ty.has(TABLE | ty::USER) || self.flow.is_untold(id) {
+            return TailRelease::Ask;
+        }
+        if ty.has(FUNC) && ty.functions().is_empty() {
+            return TailRelease::Ask;
+        }
+        let mut releases = false;
+        let mut keeps = false;
+        for &function in ty.functions() {
+            if function >= ty::HOST {
+                return TailRelease::Ask;
+            }
+            let does = match function.checked_sub(BUILTIN) {
+                Some(index) => lib::releases_tail(Value::func(index)),
+                None => true,
+            };
+            releases |= does;
+            keeps |= !does;
+        }
+        match (releases, keeps) {
+            (true, false) => TailRelease::Always,
+            (true, true) => TailRelease::Ask,
+            (false, _) => TailRelease::Never,
+        }
+    }
+
     /// Tells a function called through its value how deep it is: its entry adds a call, too much for a tail call.
     fn pass_depth(&mut self) {
         self.line(&if self.in_tail {
@@ -903,7 +976,12 @@ impl Emit<'_, '_> {
                     extra = Some((base, n));
                 }
             }
-            Values::Stack { base, n } | Values::Varargs { base, n } => {
+            Values::Stack { .. } | Values::Varargs { .. } => {
+                let (base, n) = match args {
+                    Values::Varargs { .. } if self.plan.lexical => self.on_top(args),
+                    Values::Stack { base, n } | Values::Varargs { base, n } => (base, n),
+                    Values::List(_) => unreachable!(),
+                };
                 self.text.vm = true;
                 let a = self.temp();
                 self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
@@ -949,6 +1027,7 @@ impl Emit<'_, '_> {
         let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
         let name = self.temp();
         self.enter(callee, site, recorded);
+        self.clear_tail(None);
         if self.plan.funcs[f].recursive && self.text.recursion.is_none() && !site.is_empty() {
             self.text.recursion = Some(site.to_owned());
         }

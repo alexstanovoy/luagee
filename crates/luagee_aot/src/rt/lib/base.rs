@@ -715,6 +715,9 @@ impl Vm {
 
 fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.check_any(a, 0)?;
+    if vm.releases_tail(f) {
+        vm.stack[a.base] = NIL;
+    }
     let inner = Args {
         base: a.base + 1,
         n: a.n - 1,
@@ -772,6 +775,9 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let handler = vm.arg(a, 1);
     if !handler.is_func() {
         return Err(vm.type_error(a, 1, "function"));
+    }
+    if vm.releases_tail(f) {
+        vm.stack[a.base] = NIL;
     }
     let inner = Args {
         base: a.base + 2,
