@@ -761,10 +761,16 @@ impl Flow<'_> {
                 _ => Many::any(Ty::int(0.0, 1_114_111.0)),
             },
             "package" if self.strangers.is_some() => {
-                // The metatable is one the library makes.
+                // The metatable is one the library makes, or the one there is.
                 let any = self.anything().unwrap_or_default().keep(TABLE);
+                let globals = self.environment_of_chunks();
                 for c in self.classes_of(&args.get(0)) {
                     self.classes[c].bare = true;
+                    let metas = self.read(self.classes[c].meta);
+                    for meta in self.classes_of(&metas) {
+                        let index = Ty::string(&Name::from(&b"__index"[..]));
+                        self.set_own(meta, &index, &globals, site);
+                    }
                     self.join(self.classes[c].meta, &any);
                 }
                 Many::none()
@@ -1274,6 +1280,18 @@ impl Flow<'_> {
         }
     }
 
+    /// Where `table.insert` stores something: behind the last item, or at any integer it is given.
+    fn position_of_item(&self, args: &Many) -> Ty {
+        let given = args.get(1);
+        if self.strangers.is_none()
+            || args.exact() == Some(2)
+            || given.only(NUM) && given.num.is_exact()
+        {
+            return Ty::int(1.0, SIZE);
+        }
+        Ty::int(f64::NEG_INFINITY, f64::INFINITY)
+    }
+
     fn table_function(&mut self, name: &str, args: &Many, site: usize) -> Many {
         let t = args.get(0).keep(TABLE);
         let classes = self.classes_of(&t);
@@ -1296,8 +1314,9 @@ impl Flow<'_> {
                     Some(3) => args.get(2),
                     _ => args.get(1).or(&args.get(2)),
                 };
+                let position = self.position_of_item(args);
                 for c in classes {
-                    self.set_own(c, &Ty::int(1.0, SIZE), &value, site);
+                    self.set_own(c, &position, &value, site);
                 }
                 Many::none()
             }
@@ -1655,7 +1674,7 @@ fn may_collect(option: &Ty) -> bool {
 fn writes_unseen(library: &str, name: &str) -> bool {
     matches!(
         (library, name),
-        ("_G", "setmetatable" | "setfenv") | ("table.*", "clear")
+        ("_G", "setmetatable" | "setfenv") | ("table.*", "clear") | ("package", "seeall")
     )
 }
 

@@ -425,16 +425,15 @@ impl Vm {
 
 fn insert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    // All items are one place to the compiler.
-    let item = Value::int(1);
     match a.n {
         2 => {
-            vm.stray(t, item, vm.arg(a, 1))?;
+            // All items are one place to the compiler, and no list is so long that the next is none.
+            vm.stray(t, Value::int(1), vm.arg(a, 1))?;
             vm.append_to(t, vm.arg(a, 1))?;
         }
         3 => {
             let position = vm.check_int(a, 1)?;
-            vm.stray(t, item, vm.arg(a, 2))?;
+            vm.stray(t, Value::num(position as f64), vm.arg(a, 2))?;
             vm.insert_at(t, position, vm.arg(a, 2))?;
         }
         _ => return Err(vm.error("wrong number of arguments to 'insert'")),

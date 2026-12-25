@@ -8,7 +8,7 @@
 //!
 //! The facts are data the compiler wrote ([`super::codec`]), read when the first such store needs them.
 
-use super::call::{Args, Entry, Quick, Trust};
+use super::call::{Args, Entry, Quick};
 use super::codec::{Functions, Reader};
 use super::error::R;
 use super::fuel::FUEL;
@@ -578,7 +578,7 @@ impl Vm {
     /// there is of its text.
     #[inline]
     pub fn stray(&mut self, t: Value, key: Value, value: Value) -> R<()> {
-        if self.tables[t.at()].layout != 0 && self.x.trust == Trust::None && self.is_watching() {
+        if self.tables[t.at()].layout != 0 && !self.is_vouched() && self.is_watching() {
             return self.stray_far(t, key, value);
         }
         Ok(())
@@ -701,7 +701,7 @@ impl Vm {
     /// Somebody is about to give a table another metatable, or none.
     pub fn stray_meta(&mut self, t: Value, meta: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
-        if class == 0 || self.x.trust != Trust::None || !self.is_watching() {
+        if class == 0 || self.is_vouched() || !self.is_watching() {
             return Ok(());
         }
         self.watching(|vm, watch| {
@@ -713,7 +713,7 @@ impl Vm {
     /// Somebody is about to clear a table: every key loses its value.
     pub fn stray_clear(&mut self, t: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
-        if class == 0 || self.x.trust != Trust::None || !self.is_watching() {
+        if class == 0 || self.is_vouched() || !self.is_watching() {
             return Ok(());
         }
         self.watching(|vm, watch| {
@@ -744,7 +744,7 @@ impl Vm {
 
     /// The same for all values of a list on the stack.
     pub(super) fn stray_list(&mut self, special: usize, a: Args) -> R<()> {
-        if self.x.trust != Trust::None {
+        if a.n == 0 || self.is_vouched() {
             return Ok(());
         }
         self.watching(|vm, watch| {
@@ -756,7 +756,7 @@ impl Vm {
     /// Somebody is about to give a function other globals.
     pub fn stray_globals(&mut self, f: Value, env: Value) -> R<()> {
         let proto = self.funcs[f.at()].proto;
-        if proto >= super::dynamic::LOADED || self.x.trust != Trust::None {
+        if proto >= super::dynamic::LOADED || self.is_vouched() {
             return Ok(());
         }
         self.watching(|vm, watch| {

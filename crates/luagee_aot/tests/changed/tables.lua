@@ -245,3 +245,27 @@ run([[
 function give(flag) if flag then return { one = 1, two = { three = 3 } } end return 0 end
 print(give(false))
 run("for k, v in pairs(give(true)) do print(k, type(v)) if type(v) == 'table' then print(next(v)) end end")
+
+--- items under keys past what an integer holds exactly, by table.insert
+list = { 10, 20 }
+function scan()
+  local keys, sum = {}, 0
+  for k, v in pairs(list) do keys[#keys + 1] = tostring(k) .. "=" .. tostring(v) sum = sum + k * 8 end
+  table.sort(keys)
+  return table.concat(keys, " "), sum
+end
+print(scan())
+run("table.insert(list, 2 ^ 60, 30)")
+print(scan())
+run("table.insert(list, 2 ^ 61, 40)")
+print(scan())
+
+--- a position the program itself computes is past what an integer holds exactly
+local list, at = { 1, 2 }, 2 ^ 58
+local function put(position) table.insert(list, position, 3) end
+put(1)
+put(at)
+local sum = 0
+for k in pairs(list) do sum = sum + k * 2 end
+print(sum)
+run("return 1")

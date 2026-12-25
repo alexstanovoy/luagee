@@ -413,3 +413,68 @@ end
 local function none() return {} end
 print(fill(none, { 3 }))
 print(fill(run("return function() return List end"), { "5", "6", "7" }))
+
+--- the globals behind a known table that compiled code got back
+value = 123
+local own = { x = 1 }
+local function pass(t) return run("return ...", t) end
+local function test() local t = pass(own) package.seeall(t) return own.value end
+print(test())
+
+--- the globals behind a table whose metatable is there already
+value = 456
+local meta = {}
+local own = setmetatable({ x = 1 }, meta)
+local function test() package.seeall(own) return meta.__index == _G, own.value end
+run("return 1")
+print(meta.__index, own.value)
+print(test())
+
+--- the globals behind a table whose metatable loaded code gave it
+value = 789
+local own = { x = 1 }
+local function test() package.seeall(own) return own.value, getmetatable(own).__index == _G end
+run("theirs = {} setmetatable(..., theirs)", own)
+print(own.value)
+print(test())
+
+--- an item loaded code changes while the library moves items between known tables
+local armed = false
+local meta = { __eq = function() if armed then run("first[1] = '100'") end return false end }
+first, second = setmetatable({ 10, 20 }, meta), setmetatable({ 30, 40 }, meta)
+local function move(from, to) table.move(from, 1, 2, 2, to) end
+function read() return second[2] + 1, type(second[2]) end
+move(first, first) move(second, second)
+print(read())
+armed = true
+move(first, second)
+print(read())
+
+--- a metatable loaded code changes while the library moves items between known tables
+local armed = false
+local meta = { __eq = function() if armed then run("first[1] = { 'table' }") end return false end }
+first, second = setmetatable({ 10, 20 }, meta), setmetatable({ 30, 40 }, meta)
+local function move(from, to) table.move(from, 1, 2, 2, to) end
+function kind() local v = second[2] if v then return type(v) end return "nil" end
+move(first, first) move(second, second)
+print(kind())
+armed = true
+move(first, second)
+print(kind())
+
+--- the globals behind a known table that loaded code hands over
+own = setmetatable({}, {})
+word = "found"
+function see(t) package.seeall(t) return own.word end
+print(see(run("return {}")))
+run("print(see(own))")
+print(own.word, see(own))
+
+--- the globals behind a table that only a branch never taken gives
+local own = setmetatable({}, {})
+word = "found"
+function give(yes) if yes then return own end end
+function see(t) package.seeall(t) return own.word end
+print(give(false), see(run("return {}")))
+run("print(see(give(true)))")
+print(own.word)
