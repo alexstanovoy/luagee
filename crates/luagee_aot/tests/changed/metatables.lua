@@ -368,3 +368,33 @@ for i = 1, 10 do proxy() end
 print(work())
 collectgarbage()
 print(work(), type(limit))
+
+--- finalizers of the program wait for a younger one of loaded code
+local order = {}
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() order[#order + 1] = "own" end return p end
+run("function strange(note) local p = newproxy(true) getmetatable(p).__gc = note return p end")
+local function garbage() local n = 0 for i = 1, 200 do n = n + #(("a"):rep(10000) .. i) end return n end
+local function both()
+  local first, second, third = proxy(), strange(function() order[#order + 1] = "loaded" end), proxy()
+  return first ~= second and second ~= third
+end
+print(both(), garbage())
+collectgarbage()
+print(table.concat(order, " "))
+
+--- a finalizer of loaded code takes that of an older userdata away
+local ran = 0
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() ran = ran + 1 end return p end
+local function garbage() local n = 0 for i = 1, 200 do n = n + #(("a"):rep(10000) .. i) end return n end
+local function both()
+  local first = proxy()
+  meta = getmetatable(first)
+  local second = run("local p = newproxy(true) getmetatable(p).__gc = function() meta.__gc = nil end return p")
+  return first ~= second
+end
+proxy()
+collectgarbage()
+print(ran)
+print(both(), garbage())
+collectgarbage()
+print(ran)

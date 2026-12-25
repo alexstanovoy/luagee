@@ -509,7 +509,8 @@ impl Vm {
 
     /// Runs the queued finalizers. One that collects runs those after it before it ends itself; one that fails leaves
     /// them to the next collection, and its error to the code that asked for this one. Unless anybody's code may run
-    /// here (`openly`), only those do that compiled code reckons with; the others wait.
+    /// here (`openly`), only those do that compiled code reckons with. The first of the others waits, and so do all behind
+    /// it: they run in their order.
     #[cold]
     fn run_finalizers(&mut self, live: &[Value], openly: bool) -> R<()> {
         let base = self.top;
@@ -518,34 +519,35 @@ impl Vm {
         self.top += live.len();
         self.x.finalizing += 1;
         let trust = std::mem::take(&mut self.x.trust);
-        let (mut outcome, mut waiting) = (Ok(()), 0);
-        while outcome.is_ok() {
-            let Some(user) = self.x.condemned.get(waiting).copied() else {
-                break;
-            };
-            let finalizer = self.metamethod_of(self.x.users[user.at()].meta, Tm::Gc);
-            // It may be gone since the userdata died.
-            let gone = finalizer == NIL;
-            outcome = match gone || openly {
-                true => Ok(true),
-                false => self.is_expected(finalizer, user),
+        let outcome = loop {
+            match self.x.condemned.front().copied() {
+                None => break Ok(()),
+                Some(user) => match self.finalize(user, openly) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
+                    Err(thrown) => break Err(thrown),
+                },
             }
-            .and_then(|runs| {
-                if !runs {
-                    waiting += 1;
-                    return Ok(());
-                }
-                self.x.condemned.remove(waiting);
-                match gone {
-                    true => Ok(()),
-                    false => self.invoke(finalizer, &[user]).map(|_| ()),
-                }
-            });
-        }
+        };
         self.x.finalizing -= 1;
         self.x.trust = trust;
         self.top = base;
         outcome
+    }
+
+    /// Runs the finalizer of the first in the queue; false if it has to wait.
+    fn finalize(&mut self, user: Value, openly: bool) -> R<bool> {
+        let finalizer = self.metamethod_of(self.x.users[user.at()].meta, Tm::Gc);
+        // It may be gone since the userdata died.
+        let gone = finalizer == NIL;
+        if !gone && !openly && !self.is_expected(finalizer, user)? {
+            return Ok(false);
+        }
+        self.x.condemned.pop_front();
+        if !gone {
+            self.invoke(finalizer, &[user])?;
+        }
+        Ok(true)
     }
 
     /// Frees what is dead. The bytes of the objects that live are returned; what else is held is counted aside.
