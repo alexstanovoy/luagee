@@ -75,6 +75,8 @@ pub const MODULE: usize = 32;
 pub const WAITS: usize = 64;
 /// It uses variables of the functions around it.
 pub const CAPTURES: usize = 128;
+/// The program has the collector call it, whenever that is, and it leads to no code nobody knows.
+pub const FINALIZES: usize = 256;
 
 /// How a call of one of the program's functions is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -861,6 +863,22 @@ impl Vm {
             && (facts.extra_end == 0 || extra < facts.extra_end)
             && (count..count + extra).all(|i| self.fits(watch, facts.extra, self.arg(a, i)));
         facts.flags & VARARG == 0 || known
+    }
+
+    /// Whether a finalizer may run in the middle of compiled code: that reckons with those the program has by itself, as
+    /// long as they do what it knows.
+    pub(super) fn is_expected(&mut self, finalizer: Value, user: Value) -> R<bool> {
+        if !finalizer.is_func() || self.funcs[finalizer.at()].proto >= super::dynamic::LOADED {
+            return Ok(false);
+        }
+        // They stay above the top of the stack: nothing else is put there meanwhile.
+        let a = self.args(&[user])?;
+        self.watching(|vm, watch| {
+            let facts = watch.functions.get(vm.funcs[finalizer.at()].proto as usize);
+            facts.is_some_and(|facts| {
+                facts.flags & (FINALIZES | ONCE) == FINALIZES && vm.runs(watch, facts, finalizer, a)
+            })
+        })
     }
 
     /// The next call of a function that runs once is the one its compiled code is for.

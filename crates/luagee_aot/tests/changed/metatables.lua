@@ -238,3 +238,133 @@ local s = sum(100)
 print(s >= 100 and s <= 300)
 collectgarbage()
 print(flag, sum(1))
+
+--- the values of a known table become weak
+local meta = {}
+local function make(n) return setmetatable({ sub = { v = n } }, meta) end
+held = make(10)
+local other = make(20)
+local function read() return held.sub.v end
+print(read(), other.sub.v)
+run("getmetatable(held).__mode = 'v' collectgarbage() collectgarbage()")
+print(pcall(read))
+print(pcall(function() return other.sub end))
+
+--- the values of a known table with items and functions become weak
+local meta = {}
+local function make(n) return setmetatable({ f = function() return n end, { n } }, meta) end
+held = make(10)
+local other = make(20)
+local function call() return held.f() end
+local function first() return held[1][1] end
+print(call(), first(), other.f(), other[1][1])
+run("getmetatable(held).__mode = 'v' collectgarbage() collectgarbage()")
+print(pcall(call))
+print(pcall(first))
+
+--- a known table gets a metatable of loaded code that makes its values weak
+local function make(n) return { sub = { v = n } } end
+held = make(10)
+local other = make(20)
+local function read() return held.sub.v end
+print(read(), other.sub.v)
+run("setmetatable(held, { __mode = 'v' }) collectgarbage() collectgarbage()")
+print(pcall(read))
+
+--- a weak table of loaded code sees what variables hold until their blocks end
+run([[
+  local weak = setmetatable({}, { __mode = "v" })
+  function keep(o) weak[1] = o end
+  function there() collectgarbage() return weak[1] ~= nil end
+]])
+local function variable(n) local x = { n } keep(x) local a = there() return a end
+print(variable(1), variable(2))
+local function parameter(x) keep(x) local a = there() return a end
+print(parameter({ 1 }), parameter({ 2 }))
+local function captured(n) local x = { n } local function get() return x end keep(x) local a = there() return a, get end
+print((captured(1)), (captured(2)))
+local function replaced(n) local x = { n } keep(x) x = n local a = there() return a end
+print(replaced(1), replaced(2))
+local function given(x) keep(x) local a = there() x = nil return a, there() end
+print(given({ 1 }))
+print(given({ 2 }))
+local function block(n) do local x = { n } keep(x) print(there()) end local a = there() return a end
+print(block(1), block(2))
+local function loop() for i, x in ipairs({ { 1 }, { 2 } }) do keep(x) print(i, there()) end end
+loop()
+local function rounds()
+  for i = 1, 2 do
+    local x = { i }
+    if i == 1 then keep(x) else print(i, there()) end
+  end
+  for i = 1, 2 do do local x = { i } keep(x) end print(i, there()) end
+end
+rounds()
+do local x = { 5 } keep(x) print(there()) end
+print(there())
+
+--- finalizers of the program run while its compiled code makes garbage
+local gone = 0
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() gone = gone + 1 end end
+run("x = 1")
+for i = 1, 50 do proxy() end
+local function wait()
+  local rounds = 0
+  while gone < 49 and rounds < 1e6 do local t = { rounds } rounds = rounds + 1 end
+  return gone >= 49
+end
+print(wait())
+
+--- a finalizer of the program goes by what loaded code changed
+total, step = 0, 1
+local function count() total = total + step end
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = count end
+for i = 1, 10 do proxy() end
+collectgarbage()
+print(total)
+run("step = '2'")
+for i = 1, 10 do proxy() end
+local function garbage() local s = 0 for i = 1, 1e5 do local t = { i } s = s + #t end return s end
+print(garbage())
+collectgarbage()
+print(total, type(total))
+run("total = 'text'")
+proxy()
+print(pcall(function() collectgarbage() return garbage() end))
+
+--- finalizers of the program and of loaded code run while compiled code makes garbage
+local own, order = 0, {}
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() own = own + 1 end end
+flag = 1
+run("function strange() local p = newproxy(true) getmetatable(p).__gc = function() flag = flag + 0.5 end end")
+for i = 1, 10 do proxy() strange() end
+local function garbage() local s = 0 for i = 1, 1e5 do local t = { i } s = s + #t * flag end return s >= 1e5 end
+print(garbage())
+collectgarbage()
+print(own, flag)
+
+--- a finalizer of the program calls what loaded code replaced, while compiled code makes garbage
+limit = 5
+limit = 10
+function hook() end
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() hook() end end
+local function work() local s = 0 for i = 1, 1e5 do local t = { i } s = s + limit * #t end return s end
+proxy()
+print(work())
+run("hook = function() limit = '10' end")
+for i = 1, 10 do proxy() end
+print(work())
+collectgarbage()
+print(work(), type(limit))
+
+--- a finalizer of the program runs loaded code, while compiled code makes garbage
+limit = 5
+limit = 10
+local text = "limit = '10'"
+local function proxy() local p = newproxy(true) getmetatable(p).__gc = function() run(text) end end
+local function work() local s = 0 for i = 1, 1e5 do local t = { i } s = s + limit * #t end return s end
+print(work())
+for i = 1, 10 do proxy() end
+print(work())
+collectgarbage()
+print(work(), type(limit))

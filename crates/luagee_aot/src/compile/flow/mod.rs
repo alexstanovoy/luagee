@@ -1109,6 +1109,26 @@ impl<'a> Flow<'a> {
         })
     }
 
+    /// The program's functions that the collector may call.
+    pub fn finalizers(&self) -> Vec<FuncId> {
+        let mut found = Vec::new();
+        for m in self.classes_of(&self.locs[self.classes[0].meta].ty) {
+            if self.is_strange(m) {
+                continue;
+            }
+            let own = self.find_field(m, b"__gc").into_iter();
+            for loc in own.chain([self.classes[m].named]) {
+                let functions = self.locs[loc].ty.functions().iter();
+                found.extend(
+                    functions
+                        .filter(|f| **f < BUILTIN)
+                        .map(|f| (f - FUNCTION) as FuncId),
+                );
+            }
+        }
+        found
+    }
+
     /// What has a metatable among some values: each class of tables, strings, userdata.
     fn owners(&self, ty: &Ty) -> Vec<Owner> {
         let mut owners: Vec<Owner> = self.classes_of(ty).into_iter().map(Owner::Class).collect();

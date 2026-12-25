@@ -170,7 +170,7 @@ impl Vm {
     #[inline(always)]
     pub fn poll(&mut self, live: &[Value]) -> R<()> {
         if self.debt > 0 {
-            self.collect_unless_hosting(live)
+            self.collect_unless_hosting(live, false)
         } else {
             Ok(())
         }
@@ -178,10 +178,12 @@ impl Vm {
 
     /// [`Vm::poll`] where anybody's code may run: the finalizers that had to wait for that do.
     pub(super) fn poll_openly(&mut self, live: &[Value]) -> R<()> {
-        self.poll(live)?;
+        if self.debt > 0 {
+            self.collect_unless_hosting(live, true)?;
+        }
         let waits = self.is_watching() && !self.x.condemned.is_empty();
         if waits && self.x.hosting == 0 && self.x.finalizing == 0 {
-            self.run_finalizers(live)?;
+            self.run_finalizers(live, true)?;
         }
         Ok(())
     }
@@ -194,17 +196,19 @@ impl Vm {
 
     /// What a host's function holds nobody told the collector: it waits until that function is over. Nor does a finalizer
     /// make way for others, unless it asks for a collection itself. And where code is loaded, one may be of that code:
-    /// then it must not run in the middle of a compiled function, which would not notice what it changes.
+    /// then it must not run in the middle of a compiled function, which would not notice what it changes, but only where
+    /// anybody's code may run (`openly`).
     #[inline(never)]
     #[cold]
-    fn collect_unless_hosting(&mut self, live: &[Value]) -> R<()> {
+    fn collect_unless_hosting(&mut self, live: &[Value], openly: bool) -> R<()> {
         if self.x.hosting > 0 {
-            self.check_ceiling()
-        } else if self.x.finalizing > 0 || self.is_watching() {
-            self.free_dead(live)
-        } else {
-            self.collect(live)
+            return self.check_ceiling();
         }
+        self.free_dead(live)?;
+        if self.x.finalizing > 0 || self.x.condemned.is_empty() {
+            return Ok(());
+        }
+        self.run_finalizers(live, openly || !self.is_watching())
     }
 
     /// Frees what is dead, and runs the finalizers.
@@ -215,7 +219,7 @@ impl Vm {
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
-            self.run_finalizers(live)
+            self.run_finalizers(live, true)
         }
     }
 
@@ -504,25 +508,39 @@ impl Vm {
     }
 
     /// Runs the queued finalizers. One that collects runs those after it before it ends itself; one that fails leaves
-    /// them to the next collection, and its error to the code that asked for this one.
+    /// them to the next collection, and its error to the code that asked for this one. Unless anybody's code may run
+    /// here (`openly`), only those do that compiled code reckons with; the others wait.
     #[cold]
-    fn run_finalizers(&mut self, live: &[Value]) -> R<()> {
+    fn run_finalizers(&mut self, live: &[Value], openly: bool) -> R<()> {
         let base = self.top;
         self.reserve(live.len())?;
         self.stack[base..base + live.len()].copy_from_slice(live);
         self.top += live.len();
         self.x.finalizing += 1;
         let trust = std::mem::take(&mut self.x.trust);
-        let mut outcome = Ok(());
+        let (mut outcome, mut waiting) = (Ok(()), 0);
         while outcome.is_ok() {
-            let Some(user) = self.x.condemned.pop_front() else {
+            let Some(user) = self.x.condemned.get(waiting).copied() else {
                 break;
             };
             let finalizer = self.metamethod_of(self.x.users[user.at()].meta, Tm::Gc);
             // It may be gone since the userdata died.
-            if finalizer != NIL {
-                outcome = self.invoke(finalizer, &[user]).map(|_| ());
+            let gone = finalizer == NIL;
+            outcome = match gone || openly {
+                true => Ok(true),
+                false => self.is_expected(finalizer, user),
             }
+            .and_then(|runs| {
+                if !runs {
+                    waiting += 1;
+                    return Ok(());
+                }
+                self.x.condemned.remove(waiting);
+                match gone {
+                    true => Ok(()),
+                    false => self.invoke(finalizer, &[user]).map(|_| ()),
+                }
+            });
         }
         self.x.finalizing -= 1;
         self.x.trust = trust;

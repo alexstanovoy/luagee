@@ -42,6 +42,8 @@ pub struct Facts<'a, 'f> {
     known: HashMap<Vec<u8>, usize>,
     /// The functions that can be called through their values.
     entered: &'a HashSet<FuncId>,
+    /// Those the collector may call in the middle of compiled code.
+    finalizers: &'a HashSet<FuncId>,
     /// By place: the functions that rely on it.
     needed: BTreeMap<LocId, BTreeSet<FuncId>>,
     absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>>,
@@ -54,7 +56,7 @@ pub fn told(
     flow: &Flow<'_>,
     plan: &Plan,
     looks: &Looks,
-    entered: &HashSet<FuncId>,
+    (entered, finalizers): (&HashSet<FuncId>, &HashSet<FuncId>),
     value_of: &mut dyn FnMut(&Name) -> u64,
 ) -> Vec<u8> {
     let mut needed: BTreeMap<LocId, BTreeSet<FuncId>> = BTreeMap::new();
@@ -78,6 +80,7 @@ pub fn told(
         kinds: Vec::new(),
         known: HashMap::default(),
         entered,
+        finalizers,
         needed,
         absent,
         value_of,
@@ -340,6 +343,7 @@ impl Facts<'_, '_> {
                 (told::MODULE, self.flow.modules.values().any(|m| *m == f)),
                 (told::WAITS, plan.yields && !(plan.twin && entered)),
                 (told::CAPTURES, !func.captures.is_empty()),
+                (told::FINALIZES, self.finalizers.contains(&f)),
             ] {
                 if set {
                     flags |= flag;

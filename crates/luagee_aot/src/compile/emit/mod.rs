@@ -188,6 +188,8 @@ pub struct Emit<'a, 'f> {
     entered: HashSet<FuncId>,
     /// Of these, the ones compiled code has one call of, which is as quick as if it were the only one.
     single: HashSet<FuncId>,
+    /// The finalizers that lead to no strangers: compiled code need not leave after them.
+    finalizers: HashSet<FuncId>,
     /// What it takes for true of places besides what the walks of its functions have read.
     looks: Looks,
     /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
@@ -269,6 +271,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         protecting: None,
         by_value: std::iter::once(flow.main).collect(),
         entered: HashSet::default(),
+        finalizers: HashSet::default(),
         single: HashSet::default(),
         looks: Looks::default(),
         pure: Default::default(),
@@ -330,6 +333,9 @@ impl Emit<'_, '_> {
                 self.entered.insert(f);
             }
         }
+        let quiet = |f: &FuncId| flow.infos[*f].reached && !plan.funcs[*f].exits;
+        self.finalizers = flow.finalizers().into_iter().filter(quiet).collect();
+        self.entered.extend(&self.finalizers);
     }
 
     fn has_entry(&self, f: FuncId) -> bool {
@@ -1965,7 +1971,8 @@ impl Emit<'_, '_> {
         }
         let units = std::mem::take(&mut self.units);
         let entered = self.entered.union(&self.by_value).copied().collect();
-        let facts = facts::told(flow, plan, &looks, &entered, &mut |name| {
+        let finalizers = std::mem::take(&mut self.finalizers);
+        let facts = facts::told(flow, plan, &looks, (&entered, &finalizers), &mut |name| {
             self.key_value(name).0
         });
         let library = facts::library_numbers(plan);
