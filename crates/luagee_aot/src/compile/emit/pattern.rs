@@ -736,7 +736,11 @@ impl Emit<'_, '_> {
         if let Kind::Call(callee, _) = &call.kind {
             self.effect(callee);
         }
-        let site = self.site_of(call.line, &[call_target(call)]);
+        let site = match &call.kind {
+            Kind::Call(f, _) => self.site_of(call.line, &[f]),
+            Kind::Method(_, name, _) => self.site(call.line, &[super::expr::method_name(name)]),
+            _ => self.site(call.line, &[]),
+        };
         let s = self.expr(s);
         let code = self.string_arg(&s, 0, &site);
         self.text.vm = true;
@@ -794,13 +798,6 @@ impl Emit<'_, '_> {
             && self.ty(s).only(STR | NUM);
         let pattern = self.ty(pattern).one_string()?.clone();
         known.then_some((s, pattern))
-    }
-}
-
-fn call_target(call: &Expr) -> &Expr {
-    match &call.kind {
-        Kind::Call(f, _) => f,
-        _ => call,
     }
 }
 

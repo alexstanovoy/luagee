@@ -31,6 +31,7 @@ mod trace;
 mod value;
 
 pub use call::{Args, Entry, Quick, spill};
+pub(crate) use error::named_operand;
 pub use error::{R, Site, Texts, Thrown};
 pub(crate) use explain::Explaining;
 pub(crate) use fuel::ENDLESS;

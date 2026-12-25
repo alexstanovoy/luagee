@@ -18,16 +18,11 @@ local function kind(x)
   local t = type(x)
   return (t == 'table' or t == 'function' or t == 'userdata' or t == 'thread') and t or tostring(x)
 end
--- Compiled code says which method gave an operand that is none, and the interpreter does not.
-local gsub = string.gsub
 -- A change can have functions call each other for ever: how deep that goes is each side's own matter.
 local calls = 0
 local function show(name, f, ...)
   calls = 0
   local results = { pcall(f, ...) }
-  if type(results[2]) == 'string' then
-    results[2] = gsub(results[2], \"(attempt to [%a ]+) method '%w+' %((a %a+ value)%)\", '%1 %2')
-  end
   print(kind(name), kind(results[1]), kind(results[2]), kind(results[3]))
 end
 local at = 0

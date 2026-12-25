@@ -259,7 +259,6 @@ impl Emit<'_, '_> {
                 )
             }
             Kind::Global(name) => ("global", name),
-            Kind::Method(_, name, _) => ("method", name),
             Kind::Index(_, k) => match &k.kind {
                 Kind::Str(name) => ("field", name),
                 _ => return Vec::new(),
@@ -267,9 +266,7 @@ impl Emit<'_, '_> {
             Kind::And(_, b) | Kind::Or(_, b) => return self.describe(b),
             _ => return Vec::new(),
         };
-        // C's strings end at the first NUL.
-        let name = name.split(|b| *b == 0).next().unwrap_or_default();
-        [kind.as_bytes(), b" '", name, b"'"].concat()
+        crate::rt::named_operand(kind, name)
     }
 
     // --- variables ------------------------------------------------------------------------------------------
@@ -1208,4 +1205,9 @@ fn op_name(op: BinOp) -> &'static str {
         BinOp::Mod => "Mod",
         _ => "Pow",
     }
+}
+
+/// Formats a method call's callee description (`method 'name'`).
+pub(super) fn method_name(name: &[u8]) -> Vec<u8> {
+    crate::rt::named_operand("method", name)
 }

@@ -114,7 +114,11 @@ impl Lower<'_, '_, '_> {
     /// One that can fail, whose operands are written so.
     fn op_at(&mut self, op: Op, line: u32, operands: &[&Expr]) -> usize {
         let names: Vec<Vec<u8>> = operands.iter().map(|e| self.emit.describe(e)).collect();
-        let (chunk, line, first, count) = self.emit.whereabouts(line, &names);
+        self.op_at_names(op, line, &names)
+    }
+
+    fn op_at_names(&mut self, op: Op, line: u32, names: &[Vec<u8>]) -> usize {
+        let (chunk, line, first, count) = self.emit.whereabouts(line, names);
         let site = Site {
             chunk: chunk as u32,
             line,
@@ -736,16 +740,19 @@ impl Lower<'_, '_, '_> {
             Kind::Call(callee, args) => {
                 self.expr(callee);
                 self.all(args);
-                (self.emit.ty(callee).clone(), &**callee)
+                (self.emit.ty(callee).clone(), self.emit.describe(callee))
             }
             Kind::Method(object, name, args) => {
                 self.expr(object);
-                let name = self.text(name);
-                self.op_at(Op::Method(name), e.line, &[object]);
+                let text = self.text(name);
+                self.op_at(Op::Method(text), e.line, &[object]);
                 self.step(Step::Lookup(e.id));
                 self.slots.insert(at as usize, Slot::Method(e.id));
                 self.all(args);
-                (flow.callees.get(&e.id).cloned().unwrap_or_default(), e)
+                (
+                    flow.callees.get(&e.id).cloned().unwrap_or_default(),
+                    super::expr::method_name(name),
+                )
             }
             _ => unreachable!("only calls are called"),
         };
@@ -761,7 +768,7 @@ impl Lower<'_, '_, '_> {
         } else {
             Op::Call(at, want)
         };
-        self.op_at(call, e.line, &[named]);
+        self.op_at_names(call, e.line, &[named]);
         self.slots.truncate(at as usize);
         self.step(Step::Value(e.id));
         if let (Some(known), Some(sound)) = (known, sound) {

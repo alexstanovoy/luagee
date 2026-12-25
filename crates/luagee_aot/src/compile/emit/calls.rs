@@ -63,7 +63,7 @@ impl Emit<'_, '_> {
                 self.dispatch(&f, given, e.id, &site, wanted)
             }
             Kind::Method(object, name, args) => {
-                let site = self.site_of(e.line, &[e]);
+                let site = self.site(e.line, &[super::expr::method_name(name)]);
                 let o = self.expr(object);
                 if self.is_collecting(e.id) && self.index_calls(&o.ty) {
                     self.protect(&o);

@@ -178,7 +178,6 @@ impl Compiler<'_> {
                     Some(_) => ("upvalue", name),
                     None => ("global", name),
                 },
-                ExprKind::Method(_, name, _) => ("method", name),
                 ExprKind::Index(_, key) => match &key.kind {
                     ExprKind::String(name) => ("field", name),
                     _ => return Vec::new(),
@@ -186,9 +185,7 @@ impl Compiler<'_> {
                 _ => return Vec::new(),
             };
         };
-        // C's strings end at the first NUL.
-        let name = name.split(|b| *b == 0).next().unwrap_or_default();
-        [kind.as_bytes(), b" '", name, b"'"].concat()
+        crate::rt::named_operand(kind, name)
     }
 
     /// The number of a constant string.
@@ -760,10 +757,11 @@ impl Compiler<'_> {
                 self.f().height = at + 1;
             }
             ExprKind::Method(object, name, args) => {
-                let (at, name) = (self.height() - 1, self.text(name));
-                self.emit_named(Op::Method(name), line, 1, &[object]);
+                let (at, text) = (self.height() - 1, self.text(name));
+                self.emit_named(Op::Method(text), line, 1, &[object]);
                 self.all(args);
-                self.emit_named(Op::Call(at, Want::Exactly(1)), line, 0, &[e]);
+                let called = crate::rt::named_operand("method", name);
+                self.emit_at(Op::Call(at, Want::Exactly(1)), line, 0, &[called]);
                 self.f().height = at + 1;
             }
             ExprKind::Binary(BinOp::And, _, b) => self.decide(false, b, line),
