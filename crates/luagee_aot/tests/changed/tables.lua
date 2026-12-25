@@ -269,3 +269,107 @@ local sum = 0
 for k in pairs(list) do sum = sum + k * 2 end
 print(sum)
 run("return 1")
+
+--- tables filled in branch-dependent field orders preserve exact pairs order
+local function make(flip)
+  local t = {}
+  if false then t.b = 0 end
+  if flip then
+    t.c = 3; t.b = 2; t.a = 1
+  else
+    t.a = 1; t.b = 2; t.c = 3
+  end
+  return t
+end
+local t1, t2 = make(false), make(true)
+print(t1.a, t1.b, t1.c, t2.a, t2.b, t2.c)
+run([[
+  local function show(t)
+    local out = {}
+    for k, v in pairs(t) do out[#out + 1] = k .. "=" .. v end
+    return table.concat(out, " ")
+  end
+  local a, b = ...
+  print(show(a))
+  print(show(b))
+  local clone = require("table.clone")
+  print(show(clone(a)))
+  print(show(clone(b)))
+  local buf = require("string.buffer")
+  print(show(buf.decode(buf.encode(a))))
+  print(show(buf.decode(buf.encode(b))))
+]], t1, t2)
+
+--- deleted and re-inserted slotted keys match tombstone reuse and rehash eviction
+local t1 = { a = 1, b = 2, c = 3 }
+t1.a = nil
+t1.d = 4
+t1.a = 5
+local t2 = { a = 1, b = 2 }
+print(t1.a, t1.b, t1.c, t1.d, t2.a, t2.b)
+run([[
+  local function show(t)
+    local out = {}
+    for k, v in pairs(t) do out[#out + 1] = tostring(k) .. "=" .. tostring(v) end
+    return table.concat(out, " ")
+  end
+  local a, b = ...
+  print(show(a))
+  b.a = nil
+  b.c = 3; b.d = 4; b.e = 5
+  b.a = 9
+  print(show(b))
+]], t1, t2)
+
+--- never-set layout fields are rejected by next while deleted keys remain valid
+local function make(set_gone)
+  local t = { a = 1 }
+  if false then t.ghost = 99 end
+  if set_gone then t.gone = 2; t.gone = nil end
+  t.b = 3
+  return t
+end
+local t = make(true)
+print(t.a, t.b, t.ghost, t.gone)
+run([[
+  local t = ...
+  local ok_ghost = pcall(next, t, "ghost")
+  local ok_gone, k, v = pcall(next, t, "gone")
+  print(ok_ghost, ok_gone, k, v)
+]], t)
+
+--- mixed slotted fields and non-slotted hash keys keep exact interleaved order
+local t = { 10, 20, a = 1 }
+t[1.5] = 2
+t.b = 3
+t[true] = 4
+t.c = 5
+print(t[1], t[2], t.a, t[1.5], t.b, t[true], t.c)
+run([[
+  local t, out = ..., {}
+  for k, v in pairs(t) do out[#out + 1] = tostring(k) .. "=" .. tostring(v) end
+  print(table.concat(out, " "))
+]], t)
+
+--- globals assigned in branch-dependent order preserve exact pairs order
+local function init_globals(flip)
+  if false then GlobalBeta = 0 end
+  if flip then
+    GlobalBeta = 2
+    GlobalAlpha = 1
+  else
+    GlobalAlpha = 1
+    GlobalBeta = 2
+  end
+end
+init_globals(false)
+print(GlobalAlpha, GlobalBeta)
+run([[
+  local out = {}
+  for k, v in pairs(_G) do
+    if k == "GlobalAlpha" or k == "GlobalBeta" or k == "print" then
+      out[#out + 1] = k
+    end
+  end
+  print(table.concat(out, " "))
+]])

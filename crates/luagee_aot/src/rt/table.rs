@@ -19,6 +19,10 @@ pub const PROXY: u8 = 1;
 const NUMBERED: u8 = 2;
 /// The flag of a table whose length and order show nowhere: its array part may have gaps where the interpreter's ends.
 pub const LOOSE: u8 = 4;
+/// Shift for the 5-bit insertion-order state packed into `Table::flags` (`0..=30` canonical slot prefix, `31` custom).
+pub const ORDER_SHIFT: u8 = 3;
+/// Sentinel value in `Table::flags >> ORDER_SHIFT` indicating per-table order tracking in `Cold::orders`.
+pub const CUSTOM_ORDER: u8 = 31;
 
 /// The longest gap such a table fills with nils, and the first place it can begin at.
 const GAP: usize = 3;
@@ -219,6 +223,39 @@ impl Table {
         self.layout as i32 > 0
     }
 
+    /// Length of the canonical slot insertion-order prefix (`0..=30`), or `CUSTOM_ORDER` (`31`) if tracked in `Cold::orders`.
+    #[inline(always)]
+    pub fn order_prefix(&self) -> usize {
+        (self.flags >> ORDER_SHIFT) as usize
+    }
+
+    /// Whether this slotted table's exact key order lives in `Cold::orders`.
+    #[inline(always)]
+    pub fn has_custom_order(&self) -> bool {
+        (self.flags >> ORDER_SHIFT) == CUSTOM_ORDER
+    }
+
+    /// Records that slots `0..prefix` were inserted in canonical order with no hash keys interleaved.
+    #[inline(always)]
+    pub fn set_prefix(&mut self, prefix: usize) {
+        debug_assert!(prefix < CUSTOM_ORDER as usize);
+        self.flags = (self.flags & 7) | ((prefix as u8) << ORDER_SHIFT);
+    }
+
+    /// Marks that this slotted table's exact key order is tracked in `Cold::orders`.
+    #[inline(always)]
+    pub fn set_custom_order(&mut self) {
+        self.flags = (self.flags & 7) | (CUSTOM_ORDER << ORDER_SHIFT);
+    }
+
+    /// Whether any slot in the canonical prefix `order[0..prefix]` currently holds `NIL` (a tombstone).
+    #[inline]
+    pub fn has_nil_prefix(&self, order: &[u16], prefix: usize) -> bool {
+        order[..prefix]
+            .iter()
+            .any(|&s| self.slot(s as usize) == NIL)
+    }
+
     /// How many places iteration goes through.
     pub fn slots(&self) -> usize {
         self.arr.len() + self.hash_len as usize
@@ -325,6 +362,24 @@ impl Table {
             self.arr.push(value);
         }
         adds
+    }
+
+    /// Updates an already-live hash entry or writes `NIL` without changing insertion order.
+    /// Returns `false` only when `value != NIL` and `key` was absent or a `NIL` tombstone in `hash`.
+    #[inline(always)]
+    pub(super) fn update_live_or_nil(&mut self, key: Value, value: Value, hash: u32) -> bool {
+        self.absent.set(0);
+        let bucket = hash as usize & self.hash.len().wrapping_sub(1);
+        let mut at = self.hash.get(bucket).map_or(0, |first| first.head) as usize;
+        while let Some(entry) = self.hash.get_mut(at.wrapping_sub(1)) {
+            if entry.key == key {
+                let was_live = entry.value != NIL;
+                entry.value = value;
+                return was_live || value == NIL;
+            }
+            at = entry.next as usize;
+        }
+        value == NIL
     }
 
     /// Writes a hash entry; false when there is no room for one more.

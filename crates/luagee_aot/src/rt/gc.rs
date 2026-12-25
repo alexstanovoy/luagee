@@ -724,6 +724,11 @@ impl Vm {
                     .chain(t.entries().iter().flat_map(|e| [e.key, e.value]));
                 m.gray.extend(strings.filter(|v| v.is_heap_str()));
             }
+            if t.has_custom_order()
+                && let Some(order) = self.x.orders.get(i)
+            {
+                order.mark_hash_keys(weak.keys, &mut m.gray);
+            }
         } else if value.is_heap_str() {
             self.strs[i].mark = m.epoch;
         } else if value.is_func() {
@@ -811,16 +816,25 @@ impl Vm {
                 }
             }
             let len = t.hash_len as usize;
+            let custom_order = t.has_custom_order();
+            let mut dead_order_keys = Vec::new();
             for entry in &mut t.hash[..len] {
                 let key_died = weak.keys && dead(entry.key);
                 if (weak.values && gone(entry.value)) || (key_died && !before_finalizers) {
                     lost |= entry.key.is_str();
                     entry.value = NIL;
                     if key_died {
+                        if custom_order && entry.key != NIL {
+                            dead_order_keys.push(entry.key);
+                        }
                         entry.key = NIL;
                     }
                     t.absent.set(0);
                 }
+            }
+            if !dead_order_keys.is_empty() {
+                let delta = self.x.orders.scrub_dead_keys(table, &dead_order_keys);
+                self.count_aside(delta);
             }
             globals.into_iter().for_each(|i| self.s[i] = NIL);
             lost &= t.layout != 0;
@@ -917,13 +931,17 @@ impl Vm {
             texts,
             loads,
             traces,
+            orders,
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
         // A table made once keeps its index; what it held is gone with it.
         let mut lasting = lasting;
-        for t in &mut self.tables[..*tables] {
+        for (i, t) in self.tables[..*tables].iter_mut().enumerate() {
             if t.mark != epoch {
+                if t.has_custom_order() {
+                    let _ = orders.remove(i);
+                }
                 *t = Table::new(0);
             }
             lasting += t.storage();
@@ -934,9 +952,12 @@ impl Vm {
         *spare = Spare::default();
         let link = |t: &mut Table, next| t.meta = next;
         let kept = if compared { 0 } else { 8 };
-        let tables = free.tables.sweep(&mut self.tables, *tables, link, |_, t| {
+        let tables = free.tables.sweep(&mut self.tables, *tables, link, |i, t| {
             if t.mark == epoch {
                 return Found::Alive(super::TABLE_SIZE + t.storage());
+            }
+            if t.has_custom_order() {
+                let _ = orders.remove(i);
             }
             // A small array's storage serves the next table made here, for nothing.
             if t.arr.capacity() > kept {
@@ -1059,10 +1080,12 @@ impl Vm {
             stacks,
             scratch,
             interner,
+            orders,
             waitlist,
             ..
         } = &mut *self.x;
         (*spare, *stacks, *scratch) = (Spare::default(), Vec::new(), Vec::new());
+        orders.shrink();
         waitlist.release();
         let link = |t: &mut Table, next| t.meta = next;
         free.tables

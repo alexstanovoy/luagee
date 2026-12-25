@@ -87,7 +87,12 @@ impl Vm {
         items: &[Value],
         keys: usize,
     ) {
+        if self.tables[index].has_custom_order() {
+            let freed = self.x.orders.remove(index);
+            self.count_aside(freed);
+        }
         let table = &mut self.tables[index];
+        table.flags = 0;
         table.layout = layout;
         table.more = vec![NIL; more].into();
         table.hash = self.x.spare.hash(keys);

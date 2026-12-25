@@ -117,6 +117,10 @@ pub struct Plan {
     pub classes: Vec<ClassPlan>,
     /// The slots' names of each layout.
     pub layouts: Vec<Vec<Option<Name>>>,
+    /// Canonical slot insertion order for each layout (born non-nil fields first, then optional fields).
+    pub orders: Vec<Vec<u16>>,
+    /// Uniform initial hash capacity for each layout (`0` when default or varying across constructors).
+    pub order_caps: Vec<u16>,
     /// Globals no code looks up by a computed name, as static values.
     pub globals: HashMap<Name, usize>,
     pub statics: usize,
@@ -174,6 +178,8 @@ impl Plan {
             funcs: Vec::new(),
             classes: flow.classes.iter().map(|_| ClassPlan::default()).collect(),
             layouts: vec![Vec::new()],
+            orders: vec![Vec::new()],
+            order_caps: vec![0],
             globals: HashMap::default(),
             statics: 0,
             ints: 0,
@@ -343,6 +349,8 @@ impl Plan {
                 self.statics += 1;
             }
             self.classes[GLOBALS].layout = self.layouts.len();
+            self.orders.push((0..names.len() as u16).collect());
+            self.order_caps.push(0);
             self.layouts.push(names.into_iter().map(Some).collect());
         }
         if flow.strangers.is_some() {
@@ -356,6 +364,8 @@ impl Plan {
             if flow.class(c) == c && !flow.is_strange(c) && self.classes[c].layout == 0 && c > 0 {
                 self.classes[c].layout = self.layouts.len();
                 self.classes[c].plain = true;
+                self.orders.push(Vec::new());
+                self.order_caps.push(0);
                 self.layouts.push(Vec::new());
             }
         }
@@ -429,6 +439,31 @@ impl Plan {
             self.classes[c].slots.get_or_insert_default();
             if !slots.is_empty() {
                 self.classes[c].layout = self.layouts.len();
+                let born = &flow.classes[c].born;
+                let mut order: Vec<u16> = Vec::new();
+                let mut push_name = |name: &Name| {
+                    if let Some(s) = slots.iter().position(|own| own.as_ref() == Some(name)) {
+                        let s = s as u16;
+                        if !order.contains(&s) {
+                            order.push(s);
+                        }
+                    }
+                };
+                for name in &flow.classes[c].write_order {
+                    if born.contains(name) {
+                        push_name(name);
+                    }
+                }
+                for name in &flow.classes[c].write_order {
+                    if !born.contains(name) {
+                        push_name(name);
+                    }
+                }
+                for (name, _) in &flow.classes[c].fields {
+                    push_name(name);
+                }
+                self.orders.push(order);
+                self.order_caps.push(flow.classes[c].init_cap);
                 self.layouts.push(slots);
             }
         }

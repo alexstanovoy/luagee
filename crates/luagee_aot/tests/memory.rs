@@ -1217,3 +1217,60 @@ print(n, head ~= nil, live ~= nil)
     assert_eq!(ended.error, None, "{}", told(&program, &ended));
     assert_eq!(ended.printed, b"8000\ttrue\ttrue\n");
 }
+
+#[test]
+fn open_mode_order_storage_stays_within_memory_limit() {
+    let programs = [
+        named(
+            "orders_large_many_tables",
+            "\
+local keep, n = {}, 0
+local function make(i) return { a = i, b = i } end
+local f = assert(loadstring('local t = ... t[true] = 1 --' .. tostring(1)))
+while true do n = n + 1 local t = make(n) f(t) keep[n] = t end
+"
+            .to_owned(),
+        ),
+        named(
+            "orders_large_many_keys",
+            "\
+local t = { a = 1, b = 2 }
+local f = assert(loadstring([[ local t = ... for i = 1, 1e9 do local o = {} t[o] = 1 end --]] .. tostring(1)))
+f(t)
+"
+            .to_owned(),
+        ),
+        named(
+            "orders_compact_many_tables",
+            "\
+local keep, n = {}, 0
+local function make(i, flip)
+  local t = {}
+  if not flip then t.a = i t.b = i else t.b = i t.a = i end
+  return t
+end
+keep[1] = make(1, false)
+local f = assert(loadstring('return ... --' .. tostring(1)))
+f(keep[1])
+while true do n = n + 1 keep[n + 1] = make(n, true) end
+"
+            .to_owned(),
+        ),
+    ];
+    let options = Options {
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("orders_memory", &programs, &options);
+    let limit = 64 << 20;
+    let memory = limit.to_string();
+    for program in &programs {
+        let ended = batch.run_within(room(limit), program, &[("LUAGEE_AOT_MEMORY", &memory)]);
+        assert_eq!(
+            ended.error.as_deref(),
+            Some("out of memory"),
+            "{}",
+            told(program, &ended)
+        );
+    }
+}

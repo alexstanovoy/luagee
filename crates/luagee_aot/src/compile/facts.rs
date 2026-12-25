@@ -230,7 +230,6 @@ impl Facts<'_, '_> {
             }
             let mut own = Writer::default();
             self.class(&mut own, c);
-            self.order(&mut own, c);
             let own = own.done();
             if !own.is_empty() {
                 out.number(self.plan.classes[c].layout);
@@ -299,18 +298,6 @@ impl Facts<'_, '_> {
     fn slot(&self, c: ClassId, name: &Name) -> Option<usize> {
         let names = &self.plan.layouts[self.plan.classes[c].layout];
         names.iter().position(|own| own.as_ref() == Some(name))
-    }
-
-    /// The slots of a class, in the order the program first names their fields. Strangers may list any table: a branch the
-    /// program never takes may give them one, or a function they find among those under way.
-    fn order(&mut self, out: &mut Writer, c: ClassId) {
-        let fields = self.flow.classes[c].fields.iter();
-        let slots: Vec<usize> = fields.filter_map(|(name, _)| self.slot(c, name)).collect();
-        if !slots.is_empty() {
-            out.number(told::ORDER * 2);
-            out.number(slots.len());
-            slots.into_iter().for_each(|slot| out.number(slot));
-        }
     }
 
     /// Captured variables: where each is, and what it may hold.

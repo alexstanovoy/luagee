@@ -119,6 +119,18 @@ impl Cold {
         *debt = (*debt).max(1);
         self.base = used - *debt;
     }
+
+    /// Counts side-table bytes and marks collection due if adding them crosses the ceiling.
+    #[inline]
+    pub(super) fn count_aside_and_check(&mut self, bytes: isize, debt: &mut isize) {
+        self.account.aside += bytes;
+        if bytes > 0 {
+            self.part_with_spare(*debt);
+            if self.held(*debt) > self.account.ceiling() {
+                self.fall_due(debt);
+            }
+        }
+    }
 }
 
 impl Vm {
@@ -291,7 +303,7 @@ impl Vm {
         let buffers = x.scratch.capacity() + x.out.capacity() + x.cell_marks.capacity();
         let values = x.pins.capacity() + x.roots.capacity();
         let watch = x.watch.as_ref().map_or(0, |watch| watch.size());
-        let hosted = x.hosted.size() + x.loads.size() + watch + x.waitlist.size();
+        let hosted = x.hosted.size() + x.loads.size() + watch + x.orders.size() + x.waitlist.size();
         bytes_of(&self.stack)
             + bytes_of(&self.s)
             + bytes_of(&self.n)

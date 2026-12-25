@@ -106,6 +106,7 @@ impl Vm {
         while let Some(key) = data.next().filter(|key| kind(*key).0 != END) {
             let value = self.read_part(data, holes)?;
             match kind(key) {
+                (SLOT, k) if self.is_watching() => self.set_slot(t, k as usize, value),
                 (SLOT, k) => *self.tables[t.at()].slot_mut(k as usize) = value,
                 _ => self.put(t, key, value)?,
             }

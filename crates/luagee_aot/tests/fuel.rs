@@ -347,3 +347,103 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
 }
+
+#[test]
+fn next_on_open_mode_tables_charges_for_skipped_dead_slots() {
+    let text = "\
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1)))(...) end
+local t = { a = 1, b = 2 }
+for i = 1, 2000 do t[i] = i end
+for i = 1, 2000 do t[i] = nil end
+t.a = nil
+local keep = t.b
+run([[
+  local t = ...
+  local last_k, last_v
+  for _ = 1, 400 do
+    last_k, last_v = next(t)
+  end
+  print(last_k, last_v)
+]], t)
+print(keep)
+";
+    let program = Program {
+        name: "next_skip_open".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "next_skip_open.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("next_skip_open", std::slice::from_ref(&program), &options);
+    let (ended, spent) = batch.run_counting(&program, &[]);
+    assert_eq!(ended.error, None, "{:?}", ended.error);
+    assert_eq!(ended.printed, program.interpret().printed);
+    // 400 calls of next(t) skipping 2000 nil array slots + 1 dead field must spend >= 800,000 fuel.
+    assert!(
+        spent >= 800_000,
+        "next(t) over 2000 nil slots in open mode spent only {spent} fuel (expected >= 800,000)"
+    );
+}
+
+#[test]
+fn open_mode_order_tracking_handles_negative_large_and_fractional_number_keys() {
+    let make = |n: usize| {
+        format!(
+            "\
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1)))(...) end
+local t = {{ a = 1, b = 2 }}
+for i = 1, {n} do
+  t[-i] = i
+  t[1000000 + i * 7] = i + 1
+  t[i + 0.25] = i + 2
+end
+run([[
+  local g, n = ...
+  for i = 1, n do
+    g[-i] = i
+    g[1000000 + i * 7] = i + 1
+    g[i + 0.25] = i + 2
+  end
+]], _G, {n})
+print(t.a + t.b, t[-{n}], t[1000000 + {n} * 7], t[{n} + 0.25], _G[-{n}], _G[1000000 + {n} * 7], _G[{n} + 0.25])
+"
+        )
+    };
+    let programs = [
+        Program {
+            name: "order_number_keys_5k".to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: "order_number_keys.lua".to_owned(),
+            text: make(5_000).into_bytes(),
+        },
+        Program {
+            name: "order_number_keys_20k".to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: "order_number_keys.lua".to_owned(),
+            text: make(20_000).into_bytes(),
+        },
+    ];
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("order_number_keys", &programs, &options);
+    let mut fuels = [0u64; 2];
+    for (i, program) in programs.iter().enumerate() {
+        let (ended, spent) = batch.run_counting(program, &[]);
+        assert_eq!(ended.error, None, "{}: {:?}", program.name, ended.error);
+        assert_eq!(ended.printed, program.interpret().printed);
+        fuels[i] = spent;
+    }
+    assert!(
+        fuels[1] <= fuels[0] * 5,
+        "4x number keys spent {} fuel vs {} (> 5x)",
+        fuels[1],
+        fuels[0]
+    );
+}

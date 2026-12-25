@@ -47,7 +47,7 @@ fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    vm.spend(vm.t(t).slots() / VALUES);
+    vm.spend(vm.table_slots(t) / VALUES);
     vm.clear_all(t)?;
     Ok(0)
 }
@@ -61,7 +61,7 @@ fn nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let first = vm.t(t).at(0).map(|(_, _, after)| after);
-    vm.spend(first.unwrap_or(vm.t(t).slots()) / VALUES);
+    vm.spend(first.unwrap_or(vm.table_slots(t)) / VALUES);
     let empty = first.is_none() && vm.count_slotted(t) == 0;
     vm.ret(a, &[Value::bool(empty)])
 }
@@ -80,15 +80,18 @@ fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if let Ok([from, to]) = vm.tables.get_disjoint_mut([t.at(), copy.at()]) {
         to.arr.extend_from_slice(&from.arr[..end]);
     }
-    for (key, value) in vm.slotted(t)? {
-        if value != NIL {
-            vm.put(copy, key, value)?;
+    if vm.t(t).has_slots() {
+        for (key, value) in vm.ordered_entries(t) {
+            if value != NIL {
+                vm.put(copy, key, value)?;
+            }
         }
-    }
-    for i in 0..vm.t(t).entries().len() {
-        let entry = vm.t(t).entries()[i];
-        if entry.value != NIL {
-            vm.put_hashed(copy, entry.key, entry.value)?;
+    } else {
+        for i in 0..vm.t(t).entries().len() {
+            let entry = vm.t(t).entries()[i];
+            if entry.value != NIL {
+                vm.put_hashed(copy, entry.key, entry.value)?;
+            }
         }
     }
     vm.ret(a, &[copy])
@@ -121,7 +124,7 @@ fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
     pub(super) fn shape(&self, t: Value) -> (usize, usize) {
-        self.spend(self.t(t).slots() / VALUES);
+        self.spend(self.table_slots(t) / VALUES);
         let (end, keys) = self.t(t).shape();
         (end, keys + self.count_slotted(t))
     }
@@ -157,8 +160,12 @@ impl Vm {
         let spare = &mut self.x.spare;
         let done = table.bridge(at, spare) && table.append(value, self.seed, spare);
         let grown = table.storage() - before;
+        let moved_queue = done && len >= 16 && table.arr.is_empty() && table.has_slots();
         self.grown(grown);
         if done {
+            if moved_queue && self.is_watching() {
+                self.note_array_moved_to_hash(t, Value::int(len as i64 + 1));
+            }
             Ok(())
         } else {
             Err(self.out_of_memory())

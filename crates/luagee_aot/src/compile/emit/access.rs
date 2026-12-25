@@ -66,7 +66,7 @@ impl Emit<'_, '_> {
         let live = self.flow.classes[c]
             .fields
             .iter()
-            .filter(|(_, loc)| !self.place(*loc).is_bottom());
+            .filter(|(_, loc)| !self.flow.locs[*loc].ty.is_bottom());
         live.map(|(n, _)| n)
             .position(|n| &n[..] == name)
             .unwrap_or(0)
@@ -550,10 +550,33 @@ impl Emit<'_, '_> {
     /// A global in its own place gets a value. Where the globals are a metatable, too, what is known to be missing in
     /// it is not any more.
     pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str) {
-        self.line(&format!("vm.s[{slot}] = {value};"));
+        if self.flow.strangers.is_some() {
+            self.line(&format!("vm.set_global({slot}, {value});"));
+        } else {
+            self.line(&format!("vm.s[{slot}] = {value};"));
+        }
         if name.starts_with(b"__") {
             self.line("vm.tables[GLOBALS.at()].absent.set(0);");
         }
+    }
+
+    /// Whether every table of `ty` already holds `name` as a born non-nil field that this function already
+    /// depends on (via `readers_of`, adding no extra `Looks` entries), so overwriting it can never insert a new key.
+    fn slot_born_live(&self, ty: &Ty, name: &[u8]) -> bool {
+        let classes = self.flow.classes_of(ty);
+        !classes.is_empty()
+            && classes.iter().all(|&c| {
+                let class = &self.flow.classes[c];
+                let Some(loc) = self.flow.find_field(c, name) else {
+                    return false;
+                };
+                let place = &self.flow.locs[loc];
+                class.born.contains(name)
+                    && !place.ty.has(NIL)
+                    && !place.ty.is_bottom()
+                    && !self.flow.forgets(c)
+                    && self.flow.readers_of(place).contains(&self.cur)
+            })
     }
 
     /// `o[key] = val`.
@@ -592,8 +615,15 @@ impl Emit<'_, '_> {
             }
             match self.slot(&o.ty, &name) {
                 Some(Some(slot)) => {
-                    let place = self.slot_place(&o.ty, slot);
-                    self.line(&format!("vm.tables[{t}.at()].{place} = {v};"))
+                    if self.flow.strangers.is_some()
+                        && !val.ty.only(NIL)
+                        && !self.slot_born_live(&o.ty, &name)
+                    {
+                        self.line(&format!("vm.set_slot({t}, {slot}, {v});"));
+                    } else {
+                        let place = self.slot_place(&o.ty, slot);
+                        self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
+                    }
                 }
                 Some(None) => {}
                 None => {
@@ -712,6 +742,78 @@ impl Emit<'_, '_> {
         if items.is_empty() && self.is_loose(&ty) {
             self.line(&format!("vm.loosen({});", made.code));
         }
+        let (open_slotted, class_layout) = if self.flow.strangers.is_some() {
+            let c = self.flow.classes_of(&ty).first().copied().unwrap_or(0);
+            (
+                self.plan.classes[c].slots.is_some(),
+                self.plan.classes[c].layout,
+            )
+        } else {
+            (false, 0)
+        };
+        let order = &self.plan.orders[class_layout];
+        // Non-absent keyed fields: statically-nil fields with no prior key match are skipped as in `Table::from_record`.
+        let active_keyed: Vec<_> = keyed
+            .iter()
+            .enumerate()
+            .filter(|(i, (key, val, ..))| {
+                !matches!(key.ty.one_string(), Some(name) if val.ty.only(NIL) && !keyed[..*i].iter().any(|(k, ..)| k.ty.may_be(name)))
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        let canonical = open_slotted
+            && rest.is_empty()
+            && tail.is_none()
+            && active_keyed.len() < crate::rt::CUSTOM_ORDER as usize
+            && active_keyed.len() <= order.len()
+            && active_keyed.iter().enumerate().all(|(i, (key, val, ..))| {
+                !val.ty.has(NIL)
+                    && !val.ty.is_bottom()
+                    && key
+                        .ty
+                        .one_string()
+                        .is_some_and(|name| self.slot(&ty, name) == Some(Some(order[i] as usize)))
+            });
+        let init_cap = if keyed.is_empty() {
+            0
+        } else {
+            keyed.len().next_power_of_two().max(4)
+        };
+        let needs_reserve = open_slotted
+            && keyed.len() > 4
+            && init_cap != self.plan.order_caps[class_layout] as usize
+            && keyed
+                .iter()
+                .any(|(_, val, ..)| val.ty.has(NIL) || val.ty.is_bottom());
+        if canonical && !needs_reserve {
+            if !active_keyed.is_empty() {
+                let t = &made.code;
+                self.line(&format!(
+                    "vm.tables[{t}.at()].set_prefix({});",
+                    active_keyed.len()
+                ));
+                for (i, (key, val, ..)) in active_keyed.iter().enumerate() {
+                    let place = self.slot_place(&ty, order[i] as usize);
+                    let v = self.value(val);
+                    self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
+                    if key
+                        .ty
+                        .one_string()
+                        .is_some_and(|name| name.starts_with(b"__"))
+                    {
+                        self.line(&format!("vm.tables[{t}.at()].absent.set(0);"));
+                    }
+                }
+            }
+            return made;
+        }
+        if needs_reserve {
+            self.line(&format!(
+                "vm.reserve_order({}, {});",
+                made.code,
+                keyed.len()
+            ));
+        }
         for (i, item) in rest.iter().enumerate() {
             let (v, fails) = (self.value(item), self.fails());
             self.line(&format!(
@@ -760,7 +862,17 @@ impl Emit<'_, '_> {
     /// Whether a constructor is large enough for that. One in which the function may be left is made step by step, as the
     /// evaluator does it.
     pub(super) fn is_built(&self, e: &Expr, fields: &[Field]) -> bool {
-        data_size(fields) >= DATA
+        let open_nil_slots = self.flow.strangers.is_some()
+            && self
+                .flow
+                .classes_of(self.ty(e))
+                .first()
+                .is_some_and(|&c| self.plan.classes[c].slots.is_some())
+            && fields.iter().any(|field| {
+                matches!(field, Field::Keyed(_, v) if self.ty(v).has(NIL) || self.ty(v).is_bottom())
+            });
+        !open_nil_slots
+            && data_size(fields) >= DATA
             && self.plan.layouts.len() < build::LAYOUTS
             && !self.plan.leaves_in(self.flow, e)
     }

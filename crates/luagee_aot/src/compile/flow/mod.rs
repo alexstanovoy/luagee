@@ -116,6 +116,10 @@ pub struct Class {
     pub computed: bool,
     /// Fields its constructor sets.
     pub born: HashSet<Name>,
+    /// Fields in first-write order (used to seed canonical open-mode slot insertion order).
+    pub write_order: Vec<Name>,
+    /// Initial hash capacity (`0` if empty or differing across constructors) matching `Table::with_capacity(0, nrec)`.
+    pub init_cap: u16,
     /// The library's own fields.
     given: HashMap<Name, Given>,
     /// At most one such table exists.
@@ -984,6 +988,14 @@ impl<'a> Flow<'a> {
             born.retain(|name| class.born.contains(name));
             let kept = &mut self.classes[into];
             kept.born = born;
+            for name in class.write_order {
+                if !kept.write_order.contains(&name) {
+                    kept.write_order.push(name);
+                }
+            }
+            if kept.init_cap != class.init_cap {
+                kept.init_cap = 0;
+            }
             (kept.once, kept.shared) = (false, true);
             kept.listed |= class.listed;
             kept.measured |= class.measured;
@@ -1300,6 +1312,9 @@ impl<'a> Flow<'a> {
                     self.classes[c].computed |= !sure;
                     for name in names {
                         let loc = self.field(c, &name);
+                        if !value.only(NIL) && !self.classes[c].write_order.contains(&name) {
+                            self.classes[c].write_order.push(name.clone());
+                        }
                         self.write(loc, value, site);
                         if !sure {
                             self.locs[loc].writes = 2;
@@ -2583,10 +2598,30 @@ impl<'a> Flow<'a> {
             }
         }
         let c = self.class(c);
+        let keyed_count = fields
+            .iter()
+            .filter(|f| matches!(f, Field::Keyed(_, _)))
+            .count();
+        let init_cap = if keyed_count == 0 {
+            0
+        } else {
+            keyed_count
+                .next_power_of_two()
+                .max(4)
+                .min(u16::MAX as usize) as u16
+        };
         match self.classes[c].shared {
             // Only what every constructor sets.
-            true => self.classes[c].born.retain(|name| born.contains(name)),
-            false => self.classes[c].born = born,
+            true => {
+                self.classes[c].born.retain(|name| born.contains(name));
+                if self.classes[c].init_cap != init_cap {
+                    self.classes[c].init_cap = 0;
+                }
+            }
+            false => {
+                self.classes[c].born = born;
+                self.classes[c].init_cap = init_cap;
+            }
         }
         Ty::obj(c as Obj)
     }

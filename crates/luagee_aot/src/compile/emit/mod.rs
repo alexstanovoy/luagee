@@ -2145,6 +2145,13 @@ impl Emit<'_, '_> {
                 .collect();
             write!(layouts, "&[{}], ", keys.join(", ")).ok();
         }
+        let mut orders = String::new();
+        for order in &plan.orders {
+            let slots: Vec<String> = order.iter().map(u16::to_string).collect();
+            write!(orders, "&[{}], ", slots.join(", ")).ok();
+        }
+        let order_caps: Vec<String> = plan.order_caps.iter().map(u16::to_string).collect();
+        let order_caps = order_caps.join(", ");
         // Texts are numbered after the strings, of which the facts name more.
         let watched = flow.loads_more().then(|| self.watched());
         let strings = self.strings.len();
@@ -2190,7 +2197,7 @@ impl Emit<'_, '_> {
             .collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced() || flow.strangers.is_some(),

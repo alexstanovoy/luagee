@@ -41,7 +41,7 @@ pub use lib::EMPTY;
 pub use luagee::{Limits, MathMode};
 pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
-pub use table::{Entry as TableEntry, SLOTS, Seed, Table};
+pub use table::{CUSTOM_ORDER, Entry as TableEntry, SLOTS, Seed, Table};
 pub use text::Text;
 pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 
@@ -226,6 +226,10 @@ pub struct Program {
     pub protos: &'static [Proto],
     /// The keys of each layout's slots; layout 0 is empty.
     pub layouts: &'static [&'static [Value]],
+    /// Canonical slot insertion order for each layout.
+    pub orders: &'static [&'static [u16]],
+    /// Uniform initial hash capacity per layout (`0` if empty or varying across constructors).
+    pub order_caps: &'static [u16],
     /// The layout of the globals' table, whose slots are static values, and the first of those.
     pub global_layout: u32,
     pub first_global: usize,
@@ -426,6 +430,8 @@ pub struct Cold {
     account: memory::Account,
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
+    /// Per-table exact insertion order for open-mode slotted tables whose order diverged from a canonical prefix.
+    orders: facts::Orders,
     /// Reusable ephemeron waitlist kept across collections and released by `give_back`.
     waitlist: gc::EphemeronWaitlist,
     broken: bool,
@@ -466,6 +472,8 @@ static HOLLOW: Program = Program {
     strings: 0,
     protos: &[],
     layouts: &[],
+    orders: &[],
+    order_caps: &[],
     global_layout: 0,
     first_global: 0,
     gives_globals: false,
@@ -487,6 +495,7 @@ impl Vm {
     pub fn new(program: &'static Program, seed: u64) -> Vm {
         let mut vm = Vm::hollow();
         vm.seed = Seed(seed);
+        vm.x.orders = facts::Orders::new(seed);
         vm.x.program = program;
         vm.x.users.push(User::default());
         vm.x.threads.push(async_rt::Thread::main());
@@ -534,6 +543,9 @@ impl Vm {
             library.for_each(|(table, number)| table.layout = *number);
             if loading.watched.minding {
                 vm.x.observers = gc::Observers::None;
+            }
+            if vm.tables[GLOBALS.at()].has_slots() {
+                vm.init_globals_order();
             }
         }
         vm.x.account.aside += vm.measure() - vm.held();
@@ -598,6 +610,7 @@ impl Vm {
             stress: false,
             account: memory::Account::default(),
             watch: None,
+            orders: facts::Orders::default(),
             waitlist: gc::EphemeronWaitlist::default(),
             broken: false,
             observers: gc::Observers::Expected,

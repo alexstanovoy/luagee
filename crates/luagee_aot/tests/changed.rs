@@ -392,3 +392,135 @@ print(fast())
     let varies = ["package.loaded.extra.fast"];
     assert_eq!(told("changed_module_varies", &varies), 0);
 }
+
+/// Open-mode tables and globals keep direct slots while preserving exact interpreter `pairs`/`next`,
+/// `table.clone`, and `string.buffer.encode` order, tombstone semantics, and invalid-key errors when
+/// inspected by loaded code.
+#[test]
+fn open_mode_slotted_tables_and_globals_preserve_exact_iteration_order() {
+    let text = "\
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1)))(...) end
+local inspect = [[
+  local tag, t = ...
+  local function dump(x)
+    local out = {}
+    for k, v in pairs(x) do
+      out[#out + 1] = tostring(k) .. '=' .. tostring(v)
+    end
+    return table.concat(out, ' ')
+  end
+  local buf = require('string.buffer')
+  local clone = require('table.clone')
+  local cloned = clone(t)
+  local decoded = buf.decode(buf.encode(t))
+  print(tag, dump(t), '|', dump(cloned), '|', dump(decoded))
+]]
+
+-- 1. Canonical constructor order (never listed by compiled code -> slotted!).
+local canon = { a = 1, b = 2, c = 3 }
+canon.b = 20
+run(inspect, 'canon', canon)
+
+-- 2. Branch-dependent slot write order.
+local function build(flip)
+  local t = {}
+  if false then t.b = 0 end
+  if flip then
+    t.c = 3; t.b = 2; t.a = 1
+  else
+    t.a = 1; t.b = 2; t.c = 3
+  end
+  return t
+end
+run(inspect, 'branch_f', build(false))
+run(inspect, 'branch_t', build(true))
+
+-- 3. Tombstone reuse before rehash vs move-to-end after rehash.
+local d1 = { a = 1, b = 2, c = 3 }
+d1.a = nil
+d1.d = 4
+d1.a = 5
+run(inspect, 'reuse', d1)
+
+local d2 = { a = 1, b = 2 }
+d2.a = nil
+d2.c = 3; d2.d = 4; d2.e = 5
+d2.a = 9
+run(inspect, 'rehash', d2)
+
+-- 4. Interleaved array, slotted string, and non-string hash keys.
+local m = { 10, 20, a = 1 }
+m[1.5] = 2
+m.b = 3
+m[true] = 4
+m.c = 5
+run(inspect, 'mixed', m)
+
+-- 5. Never-inserted field vs deleted tombstone in next().
+local g = { a = 1 }
+if false then g.ghost = 1 end
+g.gone = 2
+g.gone = nil
+g.b = 3
+run([[
+  local g = ...
+  local ok_ghost = pcall(next, g, 'ghost')
+  local ok_gone, nk, nv = pcall(next, g, 'gone')
+  print('next_check', ok_ghost, ok_gone, nk, nv)
+]], g)
+
+-- 6. Static globals in _G: stdlib order, new globals, delete + re-assign, no duplicates.
+g_first = 100
+g_second = 200
+g_first = nil
+g_third = 300
+g_first = 101
+run([[
+  local out, seen = {}, {}
+  for k, v in pairs(_G) do
+    assert(not seen[k], 'duplicate global key: ' .. tostring(k))
+    seen[k] = true
+    if type(k) == 'string' and k:sub(1, 2) == 'g_' then
+      out[#out + 1] = k .. '=' .. tostring(v)
+    end
+  end
+  print('globals', table.concat(out, ' '))
+]])
+";
+    let program = Program {
+        name: "slotted_open_order".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "slotted_open_order.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let options = Options {
+        open: true,
+        ..Options::default()
+    };
+    let compiled = luagee_aot::compile::compile(
+        &luagee_aot::compile::Source {
+            name: format!("@{}", program.chunk).into_bytes(),
+            text: program.text.clone(),
+        },
+        &mut luagee_aot::compile::Folders::default(),
+        &options,
+    )
+    .expect("compiles open-mode slotted program");
+    assert!(
+        compiled.text.contains(".set_prefix(") && compiled.text.contains("vm.set_slot("),
+        "open-mode slotted program must emit direct slot accesses"
+    );
+    assert!(
+        compiled.text.contains("vm.set_global("),
+        "open-mode globals must keep static slots"
+    );
+    let batch = Batch::build(
+        "changed_slotted_open",
+        std::slice::from_ref(&program),
+        &options,
+    );
+    let (ended, told) = batch.run_saying(&program, &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(ended.error, None, "{:?}", ended.error);
+    assert_eq!(ended.printed, program.interpret().printed);
+    assert_eq!(told, "", "open-mode slotted inspection broke an assumption");
+}

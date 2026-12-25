@@ -555,7 +555,7 @@ impl Codec {
                 write_size(vm, out, index.i() as u32)?;
             }
         }
-        vm.pay(vm.t(t).slots())?;
+        vm.pay(vm.table_slots(t))?;
         let (end, keys) = vm.shape(t);
         let tag = TAG_TABLE as u8 + u8::from(keys > 0) + if end > 0 { 4 } else { 0 };
         vm.add(out, &[tag])?;
@@ -568,12 +568,15 @@ impl Codec {
         for i in 0..end {
             self.write(vm, out, vm.t(t).arr[i], depth - 1)?;
         }
-        for (key, value) in vm.slotted(t)? {
-            self.write_entry(vm, out, (key, value), depth)?;
-        }
-        for i in 0..vm.t(t).entries().len() {
-            let entry = vm.t(t).entries()[i];
-            self.write_entry(vm, out, (entry.key, entry.value), depth)?;
+        if vm.t(t).has_slots() {
+            for (key, value) in vm.ordered_entries(t) {
+                self.write_entry(vm, out, (key, value), depth)?;
+            }
+        } else {
+            for i in 0..vm.t(t).entries().len() {
+                let entry = vm.t(t).entries()[i];
+                self.write_entry(vm, out, (entry.key, entry.value), depth)?;
+            }
         }
         Ok(())
     }

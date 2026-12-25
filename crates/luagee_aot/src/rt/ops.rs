@@ -59,7 +59,7 @@ impl Vm {
 
     /// The slot a layout gives a key.
     #[inline]
-    fn slot_of(&self, layout: u32, key: Value) -> Option<usize> {
+    pub(super) fn slot_of(&self, layout: u32, key: Value) -> Option<usize> {
         self.x.program.layouts[layout as usize]
             .iter()
             .position(|k| *k == key)
@@ -124,11 +124,27 @@ impl Vm {
     #[inline(always)]
     pub(super) fn put_hashed(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         let hash = self.seed.hash(key);
+        if self.is_watching() && self.tables[t.at()].has_slots() {
+            if self.tables[t.at()].update_live_or_nil(key, value, hash) {
+                return Ok(());
+            }
+            return self.put_hashed_slotted(t, key, value, hash);
+        }
         if self.tables[t.at()].insert(key, value, hash) {
             Ok(())
         } else {
             self.put_in_new_room(t, key, value)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_hashed_slotted(&mut self, t: Value, key: Value, value: Value, hash: u32) -> R<()> {
+        if !self.tables[t.at()].insert(key, value, hash) {
+            self.put_in_new_room(t, key, value)?;
+        }
+        self.note_hash_key(t, key);
+        Ok(())
     }
 
     #[cold]
@@ -158,7 +174,14 @@ impl Vm {
             // It may be a metatable, the globals too.
             self.tm(t).absent.set(0);
             if t == GLOBALS {
-                self.s[self.x.program.first_global + slot] = value;
+                let g = self.x.program.first_global + slot;
+                if self.is_watching() {
+                    self.set_global(g, value);
+                } else {
+                    self.s[g] = value;
+                }
+            } else if self.is_watching() {
+                self.set_slot(t, slot, value);
             } else {
                 *self.tm(t).slot_mut(slot) = value;
             }
