@@ -47,6 +47,9 @@ pub(super) fn unset(_: &mut Vm, _: Value, _: Args) -> R<usize> {
     unreachable!("a function called before it was made or after it was collected")
 }
 
+/// How many handlers a call may lead through, each called by way of the next one's `__call`.
+const HANDLERS: usize = 100;
+
 impl Vm {
     /// Puts values on the stack for a call.
     #[inline(always)]
@@ -132,7 +135,7 @@ impl Vm {
 
     /// The function a call of any value goes to, and its arguments: `__call` gets the value before the others.
     pub(super) fn callable(&mut self, mut f: Value, mut a: Args) -> R<(Value, Args)> {
-        for _ in 0..100 {
+        for _ in 0..HANDLERS {
             if f.is_func() {
                 return Ok((f, a));
             }
@@ -148,6 +151,18 @@ impl Vm {
             f = handler;
         }
         Err(self.thrown(Kind::CallsLoop))
+    }
+
+    /// The same function for who only asks; nil where the call fails.
+    #[cold]
+    pub(super) fn function_of(&self, mut f: Value) -> Value {
+        for _ in 0..HANDLERS {
+            if f.is_func() || f == NIL {
+                return f;
+            }
+            f = self.metamethod(f, Tm::Call);
+        }
+        NIL
     }
 
     /// From here on compiled code knows whom the operation under way calls, and with what; not whom those call.

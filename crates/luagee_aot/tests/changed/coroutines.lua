@@ -347,3 +347,40 @@ print(adds())
 print(joins())
 print(compares())
 print(negates())
+
+--- a function that ends in a call that several handlers lead to a wait is under way until that is over
+local function last(n, f) if n == 0 then return n end return f(n) end
+local function body(n, f) local v = last(n, f) return v end
+local loaded = run("return function(n, f) if n == 0 then return n end return f(n) end")
+local function behind(count, f) for i = 1, count do f = setmetatable({}, { __call = f }) end return f end
+for _, count in ipairs({ 1, 2, 3, 99, 100 }) do
+  local f = behind(count, coroutine.yield)
+  for _, ends in ipairs({ last, body, loaded }) do
+    co = coroutine.create(ends)
+    local ok, first = coroutine.resume(co, 1, f)
+    print(count, ok, type(first), run("return debug.traceback(co)"))
+    print(coroutine.resume(co, 2))
+  end
+end
+
+--- the calls of a function that several handlers lead to
+X = "global"
+run([[
+  function who() local i = debug.getinfo(3, "Sl") return i.what .. i.linedefined, i.currentline end
+  function give() setfenv(3, setmetatable({ X = "other" }, { __index = _G })) end
+]])
+local function inner(...)
+  local at, line = who()
+  print(select("#", ...), at, line, debug.traceback("here"))
+  give()
+  return 1
+end
+local function behind(count, f) for i = 1, count do f = setmetatable({}, { __call = f }) end return f end
+local function first(f) local n = f(1) return X, n end
+local function second(f) local n = f(1) return X, n end
+local function third(f) local n = f(1) return X, n end
+print(first(inner))
+print(second(behind(1, inner)))
+print(third(behind(3, inner)))
+print(run("local f = ... local n = f(1) return X, n", behind(2, inner)))
+print(X)
