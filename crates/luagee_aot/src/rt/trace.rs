@@ -91,8 +91,17 @@ impl Vm {
 
     /// A call in tail position takes the place of the one that makes it, and its name.
     pub fn trace_tail(&mut self, called: Value) {
+        let target = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if target == NIL {
+            // The call itself fails (`NotCallable` / `CallsLoop`): keep the caller's frame.
+            return;
+        }
         if let Some(call) = self.x.trace.calls.pop() {
-            self.trace_call(called, &call.site);
+            self.trace_call(target, &call.site);
             if let Some(last) = self.x.trace.calls.last_mut() {
                 last.replaced = call.function;
             }
@@ -101,9 +110,14 @@ impl Vm {
 
     /// The same for a function that nobody knew before. One that ends in a wait is under way until that is over.
     pub fn trace_last(&mut self, called: Value, site: &Site) {
-        match coroutine::waits(self.function_of(called)) {
+        let target = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        match target == NIL || coroutine::waits(target) {
             true => self.trace_here(site),
-            false => self.trace_tail(called),
+            false => self.trace_tail(target),
         }
     }
 

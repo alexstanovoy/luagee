@@ -228,7 +228,7 @@ impl Emit<'_, '_> {
             }
             if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
                 // A function that ends in a wait is under way until that is over.
-                let waits = named == Some(("coroutine", "yield")) && self.flow.loads_more();
+                let waits = named == Some(("coroutine", "yield"));
                 self.stop_at(f, site, self.records(id), waits);
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
                     let done = match name {
@@ -776,7 +776,7 @@ impl Emit<'_, '_> {
     /// The same for a value of which only the runtime may know what it calls. Where a function ends in that call, it
     /// matters whether it is one of `coroutine.yield`.
     fn enter_any(&mut self, f: &Val, id: usize, site: &str, recorded: bool) {
-        let ends = self.in_tail && self.flow.loads_more() && self.flow.yields.contains(&id);
+        let ends = self.in_tail && self.flow.yields.contains(&id);
         let known = f.ty.single().is_some_and(|function| function >= FUNCTION);
         if recorded && ends && !known {
             let f = self.value(f);
