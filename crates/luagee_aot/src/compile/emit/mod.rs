@@ -973,9 +973,8 @@ impl Emit<'_, '_> {
                 if vars.iter().all(|v| self.plan.is_unread(self.flow, *v))
                     && values.iter().all(|v| self.is_pure(v)) =>
             {
-                if values.iter().all(|value| matches!(value.kind, Kind::Nil)) {
-                    vars.iter().for_each(|var| self.let_go(*var));
-                }
+                let cleared = values.iter().all(|value| matches!(value.kind, Kind::Nil));
+                vars.iter().for_each(|var| self.replace(*var, cleared));
                 self.scope.extend(vars);
             }
             Stat::Local { vars, values } if self.is_replaced_later(vars, values) => {
@@ -1067,10 +1066,14 @@ impl Emit<'_, '_> {
         self.plan.vars[var].known || self.plan.is_unread(self.flow, var)
     }
 
-    /// Clears the slot of the variable another stands for from here on.
-    fn let_go(&mut self, var: VarId) {
-        let old = self.flow.hir.vars[var].replaces;
-        if let Some(slot) = old.and_then(|old| self.plan.funcs[self.cur].root_of.get(&old)) {
+    /// Another variable stands for one from here on: its slot is cleared, or it is noted that it is not.
+    fn replace(&mut self, var: VarId, cleared: bool) {
+        let Some(old) = self.flow.hir.vars[var].replaces else {
+            return;
+        };
+        if !cleared {
+            self.linger(&[old]);
+        } else if let Some(slot) = self.plan.funcs[self.cur].root_of.get(&old) {
             self.text.vm = true;
             self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
         }
@@ -1080,11 +1083,7 @@ impl Emit<'_, '_> {
     fn declare(&mut self, var: VarId, val: Val) {
         let plan = &self.plan.vars[var];
         self.scope.push(var);
-        if self.shown || val.ty.only(NIL) {
-            self.let_go(var);
-        } else if let Some(old) = self.flow.hir.vars[var].replaces {
-            self.linger(&[old]);
-        }
+        self.replace(var, self.shown || val.ty.only(NIL));
         if self.is_placeless(var) {
             return;
         }

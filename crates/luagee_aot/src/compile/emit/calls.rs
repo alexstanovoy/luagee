@@ -597,6 +597,10 @@ impl Emit<'_, '_> {
     fn repeat(&mut self, args: &[Val]) -> Values {
         self.text.repeats = true;
         let params = self.flow.hir.funcs[self.cur].params.clone();
+        // What it is called with and what it captured is set anew; the slots of the others keep what this round has there.
+        let given = params.len() + self.plan.funcs[self.cur].ups.len();
+        let others = self.scope[given..].to_vec();
+        self.linger(&others);
         let nil = self.nil();
         let codes: Vec<String> = params
             .iter()

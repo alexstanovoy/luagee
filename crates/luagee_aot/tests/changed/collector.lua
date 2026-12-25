@@ -298,3 +298,41 @@ note(tostring(run("return 'other'")))
 note(tostring(run("setmetatable(list, notes) return '__mode'")))
 local n, found = filled(4000)
 print(n < 3000, found)
+
+--- what an assignment replaces that nobody reads goes with it once a table became weak
+run("function nothing() end")
+local function lots() for i = 1, 200 do local s = ("a"):rep(8000) .. i end return 1 end
+local function small() local n = 0 for i = 1, 3 do local s = ("b"):rep(10) .. i n = n + #s end return n end
+local function there() return rawget(list, 1) ~= nil end
+local function shapes(k)
+  return {
+    { "number", function(n) local x = { k } small() rawset(list, 1, x) x = 5 lots() return there() end },
+    { "false", function(n) local x = { k } small() rawset(list, 1, x) x = false lots() return there() end },
+    { "text", function(n) local x = { k } small() rawset(list, 1, x) x = "done" lots() return there() end },
+    { "sum", function(n) local x = { k } small() rawset(list, 1, x) x = n + 1 lots() return there() end },
+    { "variable", function(n) local x = { k } small() rawset(list, 1, x) x = n lots() return there() end },
+    { "library", function(n) local x = { k } small() rawset(list, 1, x) x = math.floor lots() return there() end },
+    { "twice", function(n) local x = { k } small() rawset(list, 1, x) x = 5 small() x = 6 lots() return there() end },
+    { "later", function(n) local x small() x = { k } small() rawset(list, 1, x) x = 5 lots() return there() end },
+    { "block", function(n) do local x = { k } small() rawset(list, 1, x) x = 5 lots() return there() end end },
+    { "parameter", function(n) n = { k } small() rawset(list, 1, n) n = 5 lots() return there() end },
+    { "round", function(n)
+      nothing()
+      local function round(n)
+        if n == 0 then lots() return there() end
+        local x = { k }
+        small()
+        rawset(list, 1, x)
+        return round(n - 1)
+      end
+      local found = round(2)
+      return found
+    end },
+  }
+end
+local before = shapes(1)
+local function all(shapes) for i = 1, #shapes do print(shapes[i][1], shapes[i][2](i)) end end
+all(before)
+run("getmetatable(list).__mode = 'v'")
+all(before)
+all(shapes(2))
