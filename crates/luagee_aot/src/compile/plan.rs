@@ -532,8 +532,9 @@ impl Plan {
         }
         let (_, waiting) = self.leading_to(flow, &strangers.pauses);
         self.asked_at = &asked_at | &waiting;
-        // One that only waits in its own function needs no record of calls: the runtime keeps where that is.
-        let calls = &waiting - &strangers.pauses;
+        // One that only waits in its own function needs no record of calls: the runtime keeps where that is. Where the
+        // function that waits is called like any other, by its value, a handler's name or the library, it does.
+        let calls = &waiting - &waits_in_sight(flow);
         let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&calls);
         let creations = strangers.creations.iter().copied();
         self.recorded = creations
@@ -1101,6 +1102,25 @@ fn calls_builtin(callee: &Ty) -> bool {
         )) => false,
         _ => true,
     })
+}
+
+/// The calls of `coroutine.yield` that can be of nothing else.
+fn waits_in_sight(flow: &Flow<'_>) -> HashSet<usize> {
+    let mut sites = Vec::new();
+    for func in &flow.hir.funcs {
+        sites_of(&func.body, &mut sites, &mut Vec::new());
+    }
+    let calls = sites.iter().filter_map(|site| {
+        let callee = match &site.expr?.kind {
+            Kind::Call(callee, _) => &flow.types[callee.id],
+            Kind::Method(..) => flow.callees.get(&site.site)?,
+            _ => return None,
+        };
+        let function = callee.without(NIL).single()?.checked_sub(BUILTIN)?;
+        let waits = lib::coroutine::waits(Value::func(function));
+        (waits && !flow.is_untold(site.site)).then_some(site.site)
+    });
+    calls.collect()
 }
 
 /// Whether an expression itself runs the collector, or code the analysis does not follow call by call.

@@ -650,7 +650,7 @@ impl Emit<'_, '_> {
             codes.resize(3, "NIL".to_owned());
             let code = self.value(f);
             let recorded = self.records(id);
-            self.enter(f, site, recorded);
+            self.enter_any(f, id, site, recorded);
             self.pass_depth();
             let fails = self.fails_at(site);
             let ty = results.get(0);
@@ -680,7 +680,7 @@ impl Emit<'_, '_> {
         // What asks for a level of the calls under way counts from its own.
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
         let recorded = self.records(id) && (named.is_none() || self.flow.is_untold(id));
-        self.enter(f, site, recorded);
+        self.enter_any(f, id, site, recorded);
         self.pass_depth();
         let code = self.value(f);
         let count = self.temp();
@@ -767,6 +767,19 @@ impl Emit<'_, '_> {
             None if self.in_tail => format!("vm.trace_tail({f});"),
             None => format!("vm.trace_call({f}, {site});"),
         });
+    }
+
+    /// The same for a value of which only the runtime may know what it calls. Where a function ends in that call, it
+    /// matters whether it is one of `coroutine.yield`.
+    fn enter_any(&mut self, f: &Val, id: usize, site: &str, recorded: bool) {
+        let ends = self.in_tail && self.flow.loads_more() && self.flow.yields.contains(&id);
+        let known = f.ty.single().is_some_and(|function| function >= FUNCTION);
+        if recorded && ends && !known {
+            let f = self.value(f);
+            self.line(&format!("vm.trace_last({f}, {site});"));
+        } else {
+            self.enter(f, site, recorded);
+        }
     }
 
     fn leave(&mut self, recorded: bool) {

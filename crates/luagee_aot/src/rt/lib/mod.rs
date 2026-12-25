@@ -106,7 +106,7 @@ pub fn is_module(name: &[u8]) -> bool {
 
 /// The library and name of a library function.
 pub fn describe(function: Value) -> Option<(&'static str, &'static str)> {
-    let mut at = function.at().checked_sub(1)?;
+    let mut at = function.at().checked_sub(1).filter(|at| *at < FUNCTIONS)?;
     for (library, functions) in LIBRARIES {
         match functions.get(at) {
             Some((name, _)) => return Some((library, name)),

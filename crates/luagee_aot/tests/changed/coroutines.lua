@@ -266,3 +266,84 @@ print(coroutine.resume(co))
 local fresh = coroutine.create(body)
 print(coroutine.resume(fresh, one))
 print(coroutine.resume(fresh))
+
+--- the caller of a coroutine whose function ends in a call of what it is given
+X = "global"
+local function id(n) return n end
+local function body(n, f) if n == 0 then return n end return f(n) end
+local function first(f)
+  local co = coroutine.create(body)
+  print(coroutine.resume(co, 1, f))
+  local caller = run("local i = debug.getinfo(2, 'S') return i.what .. i.linedefined")
+  print(caller, run("return debug.traceback('here')"))
+  run("setfenv(2, setmetatable({ X = 'other' }, { __index = _G }))")
+  print(coroutine.resume(co, 2))
+  return X
+end
+print(first(id), X)
+print(first(coroutine.yield), X)
+
+--- the same with the function that `wrap` gives
+X = "global"
+local function id(n) return n end
+local function body(n, f) if n == 0 then return n end return f(n) end
+local function first(f)
+  local go = coroutine.wrap(body)
+  local given = go(1, f)
+  local caller = run("local i = debug.getinfo(2, 'S') return i.what .. i.linedefined")
+  print(given, caller, run("return debug.traceback('here')"))
+  run("setfenv(2, setmetatable({ X = 'other' }, { __index = _G }))")
+  print(pcall(go, 2))
+  return X
+end
+print(first(id), X)
+print(first(coroutine.yield), X)
+
+--- a function that ends in a call of what waits is under way until that is over
+local function id(n) return n end
+local function last(n, f) if n == 0 then return n end return f(n) end
+local function body(n, f) local v = last(n, f) return v end
+local waiter = setmetatable({}, { __call = coroutine.yield })
+for _, f in ipairs({ id, coroutine.yield, waiter, run("return coroutine.yield") }) do
+  co = coroutine.create(last)
+  print(select("#", coroutine.resume(co, 1, f)), run("return debug.traceback(co)"))
+  print(coroutine.resume(co, 2))
+  co = coroutine.create(body)
+  print(select("#", coroutine.resume(co, 1, f)), run("return debug.traceback(co)"))
+  print(coroutine.resume(co, 2))
+end
+
+--- the caller of a coroutine that waits by way of the library or of a handler
+run([[
+  function who()
+    local i, n = debug.getinfo(2, "S"), 2
+    while debug.getinfo(n + 1, "l") do n = n + 1 end
+    return i.what .. i.linedefined, n
+  end
+]])
+local wait = coroutine.yield
+local model = { __index = wait, __newindex = wait, __call = wait, __add = wait, __concat = wait, __lt = wait, __unm = wait }
+local object, other = setmetatable({}, model), setmetatable({}, model)
+local function message(text) return text end
+local function calls() coroutine.resume(coroutine.create(function(n) return pcall(wait, n) end), 1) local at, n = who() return at, n end
+local function minds() coroutine.resume(coroutine.create(function(n) return xpcall(wait, message, n) end), 1) local at, n = who() return at, n end
+local function walks() coroutine.resume(coroutine.create(function() return table.foreach({ 5 }, wait) end), 1) local at, n = who() return at, n end
+local function each() coroutine.resume(coroutine.create(function(n) for x in wait, n do return x end end), 1) local at, n = who() return at, n end
+local function reads() coroutine.resume(coroutine.create(function() return object.x end), 1) local at, n = who() return at, n end
+local function writes() coroutine.resume(coroutine.create(function(n) object.x = n return n end), 1) local at, n = who() return at, n end
+local function called() coroutine.resume(coroutine.create(function(n) return object(n) end), 1) local at, n = who() return at, n end
+local function adds() coroutine.resume(coroutine.create(function(n) return object + n end), 1) local at, n = who() return at, n end
+local function joins() coroutine.resume(coroutine.create(function(n) return object .. n end), 1) local at, n = who() return at, n end
+local function compares() coroutine.resume(coroutine.create(function() return object < other end), 1) local at, n = who() return at, n end
+local function negates() coroutine.resume(coroutine.create(function() return -object end), 1) local at, n = who() return at, n end
+print(calls())
+print(minds())
+print(walks())
+print(each())
+print(reads())
+print(writes())
+print(called())
+print(adds())
+print(joins())
+print(compares())
+print(negates())

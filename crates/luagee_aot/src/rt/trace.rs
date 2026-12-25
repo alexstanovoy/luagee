@@ -7,6 +7,7 @@ use std::mem::swap;
 
 use super::call::Args;
 use super::error::{R, Site};
+use super::lib::coroutine;
 use super::value::{NIL, Value};
 use super::{NATIVE, Tm, Vm};
 
@@ -95,6 +96,18 @@ impl Vm {
             if let Some(last) = self.x.trace.calls.last_mut() {
                 last.replaced = call.function;
             }
+        }
+    }
+
+    /// The same for a function that nobody knew before. One that ends in a wait is under way until that is over.
+    pub fn trace_last(&mut self, called: Value, site: &Site) {
+        let function = match called.is_func() {
+            true => called,
+            false => self.metamethod(called, Tm::Call),
+        };
+        match coroutine::waits(function) {
+            true => self.trace_here(site),
+            false => self.trace_tail(called),
         }
     }
 
