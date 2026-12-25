@@ -50,6 +50,29 @@ pub const FUNCTIONS: usize = {
     n
 };
 
+/// Sentinel kept in `package.loaded[name]` while `require(name)` runs its loader.
+pub const LOADING: Value = Value::func(FUNCTIONS as u32);
+
+const _: () = {
+    let last = LIBRARIES[LIBRARIES.len() - 1].1;
+    assert!(same(last[last.len() - 1].0, "loading"));
+};
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Tables with fixed indexes: none, the globals, the libraries', `package.loaded`, `preload` and `loaders`, the string
 /// metatable, the buffer module and its metatable.
 pub const TABLES: usize = 1 + GLOBAL_LIBRARIES + 6;

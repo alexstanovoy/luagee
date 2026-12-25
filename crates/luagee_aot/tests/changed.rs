@@ -281,23 +281,38 @@ local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))
 word = 'found'
 local own, list, slots = setmetatable({}, {}), { 1, 2 }, { first = 1 }
 package.seeall(own)
+package.preload.cfg = function() return { count = 7 } end
+local cfg = require('cfg')
 table.insert(list, 3) table.insert(list, 1, 0) table.insert(slots, #slots + 3, 'far')
 table.move(list, 1, 2, 3)
 rawset(own, 'name', 'own')
-print(own.word, own.name, #list, list[4], slots[3], slots.first)
+print(own.word, own.name, cfg.count, #list, list[4], slots[3], slots.first)
 run('return 1')
-print(own.word, own.name, #list, list[4], slots[3], slots.first)
+print(own.word, own.name, require('cfg').count, #list, list[4], slots[3], slots.first)
 ";
-    let programs = [Program {
-        name: "library".to_owned(),
-        folder: env!("CARGO_MANIFEST_DIR").into(),
-        chunk: "main.lua".to_owned(),
-        text: text.as_bytes().to_vec(),
-    }];
-    let batch = Batch::build("changed_library", &programs, &Options::default());
-    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
-    assert_eq!(ended.printed, programs[0].interpret().printed);
-    assert_eq!(told, "");
+    let mut modules = Program::read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/modules/main.lua"),
+    );
+    modules.name = "modules_open".to_owned();
+    let programs = [
+        Program {
+            name: "library".to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: "main.lua".to_owned(),
+            text: text.as_bytes().to_vec(),
+        },
+        modules,
+    ];
+    let options = Options {
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("changed_library", &programs, &options);
+    for program in &programs {
+        let (ended, told) = batch.run_saying(program, &[("LUAGEE_AOT_EXPLAIN", "1")]);
+        assert_eq!(ended.printed, program.interpret().printed);
+        assert_eq!(told, "", "{} broke an assumption", program.name);
+    }
 }
 
 /// What the program's author says varies is a change nobody needs to be told of.

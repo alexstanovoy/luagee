@@ -372,7 +372,7 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     let text = file_name(vm, a)?;
     let name = vm.arg(a, 0);
     let loaded = vm.get(MODULES, name);
-    if loaded.truthy() {
+    if loaded.truthy() && loaded != lib::LOADING {
         return vm.ret(a, &[loaded]);
     }
     let package = lib::library("package").unwrap_or(NIL);

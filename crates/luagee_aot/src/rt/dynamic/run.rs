@@ -8,7 +8,7 @@ use super::super::async_rt::{self, Body, Cx};
 use super::super::call::{Args, spill};
 use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
-use super::super::lib::LOADED as MODULES;
+use super::super::lib::{LOADED as MODULES, LOADING};
 use super::super::share::Shared;
 use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, Value, Vm, num};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
@@ -511,7 +511,7 @@ impl Activation {
             Op::Module(name, function) => {
                 let (name, function) = (self.text(name), Value::func(function));
                 let loaded = vm.get(MODULES, name);
-                let module = match loaded.truthy() {
+                let module = match loaded.truthy() && loaded != LOADING {
                     true => loaded,
                     false => {
                         vm.depth = self.depth;

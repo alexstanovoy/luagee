@@ -738,6 +738,27 @@ impl Ty {
         self.keep(!tags)
     }
 
+    /// It without one specific table or function object.
+    pub fn without_obj(&self, obj: Obj) -> Ty {
+        let Some(objs) = &self.objs else {
+            return self.clone();
+        };
+        if !objs.items().contains(&obj) {
+            return self.clone();
+        }
+        let mut kept = self.clone();
+        let items: Vec<Obj> = objs.items().iter().copied().filter(|&o| o != obj).collect();
+        kept.objs = Set::of(items);
+        if obj < FUNCTION {
+            if kept.objs.as_ref().is_none_or(|s| s.tables().is_empty()) {
+                kept.tags &= !TABLE;
+            }
+        } else if kept.objs.as_ref().is_none_or(|s| s.functions().is_empty()) {
+            kept.tags &= !FUNC;
+        }
+        kept
+    }
+
     /// It with only some kinds left.
     pub fn keep(&self, tags: u16) -> Ty {
         let mut kept = self.clone();

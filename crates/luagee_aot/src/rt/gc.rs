@@ -305,7 +305,6 @@ impl Vm {
         let x = &self.x;
         m.gray.extend_from_slice(&x.roots);
         m.gray.extend_from_slice(&x.pins);
-        m.gray.extend_from_slice(&x.loading);
         m.gray.extend(&x.condemned);
         m.gray.extend([x.err, x.string_meta]);
         x.trace.children(&mut m.gray);

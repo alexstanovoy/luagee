@@ -12,7 +12,7 @@ use support::{Batch, PLAIN, Program, SEEDS, STRESS};
 fn programs() -> Vec<Program> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
     let mut programs = Program::all(&folder);
-    for of_several_files in ["modules", "circles"] {
+    for of_several_files in ["modules", "circles", "module_order"] {
         let mut program = Program::read(&folder.join(of_several_files).join("main.lua"));
         program.name = of_several_files.to_owned();
         programs.push(program);

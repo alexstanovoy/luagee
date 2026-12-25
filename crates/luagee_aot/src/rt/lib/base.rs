@@ -55,6 +55,7 @@ pub const HIDDEN: &[(&str, Entry)] = &[
     ("gmatch_aux", super::string::gmatch_step),
     ("codes_aux", super::utf8::codes_step),
     ("wrap", super::coroutine::wrap_step),
+    ("loading", |_, _, _| Ok(0)),
 ];
 
 /// `load`: a program that knows all its code only gets here with what is neither text nor a function, as the compiler
@@ -105,7 +106,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let name = vm.check_str(a, 0)?;
     let loaded = vm.get(LOADED, name);
-    if loaded.truthy() {
+    if loaded.truthy() && loaded != super::LOADING {
         return vm.ret(a, &[loaded]);
     }
     let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
@@ -114,6 +115,11 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let mut loader = vm.get(preload, name);
     if loader == NIL {
+        let module = vm.library_module(name)?;
+        if module != NIL {
+            vm.put_any(LOADED, name, module)?;
+            return vm.ret(a, &[module]);
+        }
         let text = vm.text(name)?;
         let own =
             vm.x.program
@@ -123,11 +129,6 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         loader = own.map_or(NIL, |(_, f)| Value::func(*f));
     }
     if loader == NIL {
-        let module = vm.library_module(name)?;
-        if module != NIL {
-            vm.put(LOADED, name, module)?;
-            return vm.ret(a, &[module]);
-        }
         let text = vm.text(name)?;
         let too_long = text.len() > luagee::ModuleName::MAX_LENGTH;
         let dot = if too_long { b'.' } else { b'/' };
@@ -172,29 +173,32 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn load_module(&mut self, name: Value, loader: Value) -> R<Value> {
-        let asked = |vm: &Vm, other: Value| vm.str_eq(name, other);
-        if self.x.loading.iter().any(|other| asked(self, *other)) {
+        if self.get(LOADED, name) == super::LOADING {
             let text = shown(self.bytes(name, &mut [0; 8]));
             let message = format!("loop or previous error loading module '{text}'");
             return Err(self.error(message));
         }
-        if self.get(LOADED, name) != NIL {
-            // `false` is there, which counts as not loaded: it is not what this run leaves.
-            self.put_any(LOADED, name, NIL)?;
-        }
-        self.x.loading.push(name);
-        let result = self.invoke(loader, &[name]);
-        let mut loading = std::mem::take(&mut self.x.loading);
-        loading.retain(|other| !asked(self, *other));
-        self.x.loading = loading;
-        let result = result?;
-        if result != NIL {
-            self.put_any(LOADED, name, result)?;
-        }
-        let mut value = self.get(LOADED, name);
-        if value == NIL {
-            value = TRUE;
-            self.put_any(LOADED, name, value)?;
+        self.put_any(LOADED, name, super::LOADING)?;
+        let result = match self.invoke(loader, &[name]) {
+            Ok(result) => result,
+            Err(thrown) => {
+                let _ = self.put_any(LOADED, name, NIL);
+                return Err(thrown);
+            }
+        };
+        let current = self.get(LOADED, name);
+        let value = if result != NIL {
+            result
+        } else if current != super::LOADING {
+            current
+        } else {
+            TRUE
+        };
+        if value != current
+            && let Err(thrown) = self.put_any(LOADED, name, value)
+        {
+            let _ = self.put_any(LOADED, name, NIL);
+            return Err(thrown);
         }
         Ok(value)
     }

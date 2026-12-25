@@ -316,26 +316,63 @@ impl Flow<'_> {
         }
         let mut names = Vec::new();
         for stem in &stems {
-            let stem = String::from_utf8_lossy(stem);
+            let text = String::from_utf8_lossy(stem);
             let found = if what.starts_with("require") {
-                self.resolver.modules(&stem)
+                self.resolver.modules(&text)
             } else {
-                self.resolver.files(&stem)
+                self.resolver.files(&text)
             };
             match found {
                 // As with a single name: a program may try a module it can do without.
                 Some(found) if found.is_empty() && what.starts_with("require") => {}
                 Some(found) if found.is_empty() => {
-                    self.fail(site, &format!("{what}, none of which begins with '{stem}'"))
+                    self.fail(site, &format!("{what}, none of which begins with '{text}'"))
                 }
                 Some(found) => names.extend(found.iter().map(|name| Name::from(name.as_bytes()))),
                 None => self.fail(site, &format!("{what} whose name is not a constant")),
             }
+            if what.starts_with("require") {
+                self.known_modules_starting_with(stem, &mut names);
+            }
         }
+        names.sort_unstable();
+        names.dedup();
         if stems.is_empty() {
             self.fail(site, &format!("{what} whose name is not a constant"));
         }
         names
+    }
+
+    /// Known module names in `package.loaded`, `package.preload`, and the built-in libraries that begin with `stem`.
+    fn known_modules_starting_with(&mut self, stem: &[u8], out: &mut Vec<Name>) {
+        let mut collect_table = |flow: &mut Self, c: usize| {
+            flow.read(flow.classes[c].all);
+            for (name, loc) in &flow.classes[c].fields {
+                if !flow.locs[*loc].ty.is_bottom() && name.starts_with(stem) {
+                    out.push(name.clone());
+                }
+            }
+        };
+        collect_table(self, lib::LOADED.at());
+        let package = lib::library("package").map_or(0, Value::at);
+        let preload = self.read_field(package, &Name::from(&b"preload"[..]));
+        for c in self.classes_of(&preload) {
+            collect_table(self, c);
+        }
+        for (library, _) in &lib::LIBRARIES[..lib::GLOBAL_LIBRARIES] {
+            if library.as_bytes().starts_with(stem) {
+                out.push(Name::from(library.as_bytes()));
+            }
+        }
+        if b"string.buffer".starts_with(stem) {
+            out.push(Name::from(&b"string.buffer"[..]));
+        }
+        for (ext, _) in lib::table::EXTENSIONS {
+            let full = format!("table.{ext}");
+            if full.as_bytes().starts_with(stem) {
+                out.push(Name::from(full.as_bytes()));
+            }
+        }
     }
 
     /// Whether `package.loaders` may find a module elsewhere than where the compiler looks: only strangers' programs
@@ -365,6 +402,24 @@ impl Flow<'_> {
         Many::one(result)
     }
 
+    /// Whether `package.preload` may hold an entry for `name`.
+    pub fn has_preload(&self, name: &Name) -> bool {
+        let package = lib::library("package").map_or(0, Value::at);
+        let Some(preload_loc) = self.find_field(package, b"preload") else {
+            return false;
+        };
+        let preload = &self.locs[preload_loc].ty;
+        if preload.has(!TABLE) {
+            return true;
+        }
+        self.classes_of(preload).into_iter().any(|c| {
+            self.find_field(c, name)
+                .is_some_and(|loc| !self.locs[loc].ty.is_bottom())
+                || !self.locs[self.classes[c].named].ty.is_bottom()
+                || self.is_strange(c)
+        })
+    }
+
     /// The value of a module, whose code is found and compiled. `by_value`: `require` itself was not in sight. `tried`:
     /// the program goes on without it.
     pub(super) fn required(
@@ -374,74 +429,111 @@ impl Flow<'_> {
         (by_value, tried): (bool, bool),
     ) -> Ty {
         // What the program itself puts into `package.loaded` comes before all.
-        let loaded = self.own_field(lib::LOADED.at(), name, site).when(true);
-        if let Some((library, _)) = lib::LIBRARIES[..lib::GLOBAL_LIBRARIES]
-            .iter()
-            .find(|l| l.0.as_bytes() == &name[..])
-        {
-            return loaded.or(&Ty::obj(lib::library(library).map_or(0, Value::at) as Obj));
+        let loading = builtin("", "loading");
+        let loaded_raw = self.own_field(lib::LOADED.at(), name, site);
+        let loaded = loaded_raw.without_obj(loading).when(true);
+        if !loaded_raw.has(NIL | FALSE) && !loaded_raw.functions().contains(&loading) {
+            return loaded;
         }
+        let mut result = loaded.clone();
+        // A loader the program put into `package.preload` comes before any built-in or file module.
+        let package = lib::library("package").map_or(0, Value::at);
+        let preload = self.read_field(package, &Name::from(&b"preload"[..]));
+        let preload_classes = self.classes_of(&preload);
+        let mut preloaded = Ty::BOTTOM;
+        for &c in &preload_classes {
+            preloaded.join(&self.own_field(c, name, site));
+        }
+        if preload_classes.is_empty() || preload_classes.len() > 1 || preload.has(!TABLE) {
+            preloaded.join(&Ty::NIL);
+        }
+        let has_preload = preloaded.has(FUNC | TABLE | ty::USER);
+        if has_preload {
+            self.note_loading(name);
+            let given = self.call(
+                &preloaded.keep(FUNC | TABLE | ty::USER),
+                &Many::one(Ty::string(name)),
+                site,
+                true,
+            );
+            result.join(&self.module_value(name, &given, site));
+        }
+        if !preloaded.has(NIL) {
+            return result;
+        }
+        // Built-in modules sit ahead of files in the interpreter's `package.preload`.
         if &name[..] == b"string.buffer" {
             let module = Ty::obj(lib::BUFFER.at() as Obj);
             self.note_loaded(name, &module);
-            return loaded.or(&module);
+            return result.or(&module);
         }
         if let Some(extension) = name.strip_prefix(b"table.") {
             let extension = String::from_utf8_lossy(extension);
             if lib::function("table.*", &extension).is_some() {
                 let f = Ty::obj(builtin("table.*", &extension));
                 self.note_loaded(name, &f);
-                let table = lib::library("table").map_or(0, Value::at);
-                self.set_own(
-                    table,
-                    &Ty::string(&Name::from(extension.as_bytes())),
-                    &f,
-                    site,
-                );
-                return f.or(&loaded);
+                let table = self.class(lib::library("table").map_or(0, Value::at));
+                let ext = Name::from(extension.as_bytes());
+                let sure = !by_value && !tried && loaded.is_bottom() && !has_preload;
+                if sure {
+                    self.set_own(table, &Ty::string(&ext), &f, site);
+                } else {
+                    let loc = self.field(table, &ext);
+                    if self.locs[loc].writes == 1 && self.locs[loc].write == site {
+                        self.locs[loc].writes = 2;
+                    }
+                    self.join(loc, &f);
+                    self.join(self.classes[table].all, &f);
+                    if let Some(stored) = self.classes[table].given.get(&ext).map(|g| g.stored) {
+                        self.join(stored, &f);
+                    }
+                }
+                return result.or(&f);
             }
         }
-        // A loader the program put into `package.preload` comes before any file.
-        let package = lib::library("package").map_or(0, Value::at);
-        let preload = self.read_field(package, &Name::from(&b"preload"[..]));
-        let mut preloaded = Ty::BOTTOM;
-        for c in self.classes_of(&preload) {
-            preloaded.join(&self.read_field(c, name));
+        if let Some(f) = self.modules.get(name).copied().or_else(|| {
+            let source = self.resolver.module(&String::from_utf8_lossy(name))?;
+            let f = self.chunk(site, &source)?;
+            self.modules.insert(name.clone(), f);
+            Some(f)
+        }) {
+            self.note_loading(name);
+            self.infos[f].once = !self.infos[f].repeats;
+            // A host may give it the name in a form of its own.
+            let hosted = self.is_hosted();
+            let own = if hosted { Ty::STR } else { Ty::string(name) };
+            let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
+            return result.or(&self.module_value(name, &given.unwrap_or_default(), site));
         }
-        if preloaded.has(FUNC) {
-            let given = self.call(&preloaded, &Many::one(Ty::string(name)), site, true);
-            return self.module_value(name, &given, site);
+        if tried {
+            self.miss_module(site);
+            return result;
         }
-        let f = match self.modules.get(name) {
-            Some(f) => *f,
-            None => match self.resolver.module(&String::from_utf8_lossy(name)) {
-                Some(source) => match self.chunk(site, &source) {
-                    Some(f) => {
-                        self.modules.insert(name.clone(), f);
-                        f
-                    }
-                    None => return Ty::BOTTOM,
-                },
-                None if tried => {
-                    self.miss_module(site);
-                    return loaded;
-                }
-                // Whoever runs the program may find it.
-                None if self.leave_to_the_run() => return loaded,
-                None if loaded.is_bottom() => {
-                    // A program may try a module it can do without: that is an error at run time.
-                    self.modules.remove(name);
-                    return Ty::BOTTOM;
-                }
-                None => return loaded,
-            },
-        };
-        self.infos[f].once = !self.infos[f].repeats;
-        // A host may give it the name in a form of its own.
-        let hosted = self.is_hosted();
-        let own = if hosted { Ty::STR } else { Ty::string(name) };
-        let given = self.call_function(f, &Many::one(own), site, by_value || hosted);
-        self.module_value(name, &given.unwrap_or_default(), site)
+        // Whoever runs the program may find it.
+        if self.leave_to_the_run() {
+            return result;
+        }
+        if result.is_bottom() {
+            // A program may try a module it can do without: that is an error at run time.
+            self.modules.remove(name);
+            return Ty::BOTTOM;
+        }
+        result
+    }
+
+    /// Notes that `load_module` stores the private `LOADING` sentinel in `package.loaded[name]` while loading.
+    fn note_loading(&mut self, name: &Name) {
+        let loading = Ty::obj(builtin("", "loading"));
+        let loaded = lib::LOADED.at();
+        let loc = self.field(loaded, name);
+        self.join(loc, &loading);
+        self.join(self.classes[loaded].all, &loading);
+        if let Some(stored) = self.classes[loaded].given.get(name).map(|g| g.stored) {
+            self.join(stored, &loading);
+        }
+        if self.locs[loc].writes == 1 {
+            self.locs[loc].writes = 2;
+        }
     }
 
     /// The library keeps what it brings in `package.loaded`, where strangers look, too.
@@ -460,14 +552,29 @@ impl Flow<'_> {
 
     /// What `require` gives: the module's value, or what it left in `package.loaded`, or true.
     fn module_value(&mut self, name: &Name, given: &Many, site: usize) -> Ty {
-        let loaded = self.own_field(lib::LOADED.at(), name, site);
+        let loading = builtin("", "loading");
+        let loc = self.field(lib::LOADED.at(), name);
+        let stored_nil = self.strangers.is_some()
+            || self.read(loc).has(NIL)
+            || self.read(self.classes[lib::LOADED.at()].named).has(NIL);
+        let loaded = self
+            .own_field(lib::LOADED.at(), name, site)
+            .without_obj(loading);
         let own = given.get(0);
         let mut value = own.without(NIL);
-        if own.has(NIL) && loaded.has(NIL) {
-            value.join(&Ty::tags(TRUE));
+        if own.has(NIL) {
+            if loaded.has(NIL | FALSE) {
+                value.join(&Ty::tags(TRUE));
+            }
+            if loaded.has(FALSE) {
+                value.join(&Ty::tags(FALSE));
+            }
+            if stored_nil {
+                value.join(&Ty::NIL);
+            }
         }
-        let loc = self.field(lib::LOADED.at(), name);
         self.join(loc, &value);
+        self.join(self.classes[lib::LOADED.at()].all, &value);
         value.or(&loaded.when(true))
     }
 

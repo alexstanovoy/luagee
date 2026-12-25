@@ -1241,7 +1241,11 @@ impl Emit<'_, '_> {
 
     /// The function of the only module of the program that `require` may be asked for, and its fixed place.
     fn own_module(&self, names: &Ty) -> Option<(FuncId, u32)> {
-        let f = *self.flow.modules.get(names.one_string()?)?;
+        let name = names.one_string()?;
+        if self.flow.has_preload(name) {
+            return None;
+        }
+        let f = *self.flow.modules.get(name)?;
         Some((f, self.plan.funcs[f].index? as u32))
     }
 
@@ -1265,7 +1269,7 @@ impl Emit<'_, '_> {
         let (function, fails) = (Value::func(index).0, self.fails_at(&site));
         self.in_tail = false;
         let code = format!(
-            "if {loaded}.truthy() {{ {loaded} }} else {{\nvm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\nvm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
