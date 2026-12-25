@@ -9,6 +9,7 @@ mod access;
 mod calls;
 mod early;
 mod effects;
+mod exits;
 mod expr;
 mod fuel;
 mod library;
@@ -29,7 +30,7 @@ use super::plan::{Plan, Repr, Ret, Store};
 use super::ty::{self, FALSE, HEAP, NIL, NUM, Num, STR, Ty};
 use crate::rt::dynamic::own::{self, Code};
 use crate::rt::{SHORT_MAX, Value, lib};
-use unit::{Exits, Step};
+use exits::{Exits, Step};
 
 /// The values of a native frame that takes the stack room of one unit of depth.
 const FRAME: u32 = 100;
