@@ -428,6 +428,8 @@ pub struct Cold {
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
     broken: bool,
+    /// Whether the program did something as it never does by itself, so that nothing is certain about when.
+    unordered: bool,
     /// Whether a compiled function may have to be left at all; and for tests, that one is at every so many places.
     wary: bool,
     leave_every: u32,
@@ -593,6 +595,7 @@ impl Vm {
             account: memory::Account::default(),
             watch: None,
             broken: false,
+            unordered: false,
             wary: false,
             leave_every: 0,
             until_left: 0,

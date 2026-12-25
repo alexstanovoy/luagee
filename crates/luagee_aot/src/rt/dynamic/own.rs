@@ -176,9 +176,6 @@ impl Vm {
                 *items = Vec::with_capacity(whole);
             }
         }
-        if form.loose {
-            self.loosen(t);
-        }
         t
     }
 }
@@ -419,12 +416,7 @@ fn write_form(out: &mut Writer, form: &Form) {
     write_option(out, form.index);
     out.number(form.whole as usize);
     out.number(form.keys as usize);
-    let flags = [form.data, form.loose, form.open];
-    out.number(
-        flags
-            .iter()
-            .fold(0, |all, flag| all * 2 + usize::from(*flag)),
-    );
+    out.number(usize::from(form.data) * 2 + usize::from(form.open));
     out.number(form.parts.len());
     let mut parts = form.parts.iter().peekable();
     while let Some(part) = parts.next() {
@@ -456,8 +448,7 @@ fn read_form(from: &mut Reader) -> Form {
         whole,
         keys,
         open: flags & 1 != 0,
-        loose: flags & 2 != 0,
-        data: flags & 4 != 0,
+        data: flags & 2 != 0,
     }
 }
 
@@ -757,7 +748,6 @@ mod tests {
                 index: None,
                 whole: 2,
                 keys: 1,
-                loose: true,
                 data: true,
                 parts: Box::new([Part::Item, Part::Keyed, Part::Keyed, Part::Item]),
                 open: true,

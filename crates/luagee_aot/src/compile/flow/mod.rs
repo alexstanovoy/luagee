@@ -1069,11 +1069,10 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// Whether neither the length of a class's tables shows nor the order of their keys.
+    /// Whether neither the length of a class's tables shows nor the order of their keys. Strangers can ask for both.
     pub fn is_loose(&self, c: ClassId) -> bool {
         let class = &self.classes[c];
-        let shows = class.listed || class.measured || self.is_known_to_strangers(c);
-        !shows && !class.foreign
+        !class.listed && !class.measured && !class.foreign && self.strangers.is_none()
     }
 
     /// Whether the collector may take values out of a class's tables, as far as is known now.

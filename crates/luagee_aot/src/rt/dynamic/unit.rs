@@ -158,8 +158,6 @@ pub(crate) struct Form {
     pub keys: u32,
     /// Compiled code makes it of data, which shows in what is counted.
     pub data: bool,
-    /// The length and the order of its keys show nowhere.
-    pub loose: bool,
     pub parts: Box<[Part]>,
     /// The last is a list of any length.
     pub open: bool,

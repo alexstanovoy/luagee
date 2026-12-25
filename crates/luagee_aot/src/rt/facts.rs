@@ -653,11 +653,17 @@ impl Vm {
         }
     }
 
-    /// Some function is unsound from here on. The first time, what code expects to be set by now, and is not, may never
-    /// be: the order in which the program does things is not certain any more.
+    /// Some function is unsound from here on.
     fn note_break(&mut self, watch: &mut Watch) {
-        self.x.wary = true;
-        if std::mem::replace(&mut self.x.broken, true) {
+        (self.x.wary, self.x.broken) = (true, true);
+        self.lose_order(watch);
+    }
+
+    /// The order in which the program does things is not certain any more: what is unsound does others, and so does a
+    /// function that is called as the program itself never calls it. The first time, what code expects to be set by now,
+    /// and is not, may never be.
+    fn lose_order(&mut self, watch: &mut Watch) {
+        if std::mem::replace(&mut self.x.unordered, true) {
             return;
         }
         let unset: Vec<u32> = (1..watch.places.len() as u32)
@@ -686,8 +692,8 @@ impl Vm {
             set[*place as usize] |= value.is_some_and(|value| value != NIL);
         }
         for place in unset {
-            if !set[place as usize] {
-                watch.break_place(place);
+            if !set[place as usize] && watch.break_place(place) {
+                (self.x.wary, self.x.broken) = (true, true);
             }
         }
     }
@@ -788,21 +794,33 @@ impl Vm {
     }
 
     /// `vouched`: it is the one call there is of a function that runs once.
-    fn way_of(&self, watch: &mut Watch, f: Value, a: Args, (vouched, waits): (bool, bool)) -> Way {
+    fn way_of(
+        &mut self,
+        watch: &mut Watch,
+        f: Value,
+        a: Args,
+        (vouched, waits): (bool, bool),
+    ) -> Way {
         let func = &self.funcs[f.at()];
-        let Some(facts) = watch.functions.get_mut(func.proto as usize) else {
+        let (fresh, proto) = (func.fresh, func.proto as usize);
+        let Some(facts) = watch.functions.get_mut(proto) else {
             return Way::Evaluated;
         };
         let once = facts.flags & ONCE != 0;
         let first = once && (vouched || facts.flags & MODULE != 0 && !facts.ran);
-        if func.fresh || once && !first {
+        if fresh || once && !first {
+            self.lose_order(watch);
             return Way::Afresh;
         }
         facts.ran |= first;
-        let facts = &watch.functions[func.proto as usize];
-        match self.runs(watch, facts, f, a) && !(waits && facts.flags & WAITS != 0) {
-            true => Way::Compiled,
-            false => Way::Evaluated,
+        let may_wait = facts.flags & WAITS != 0;
+        if !self.runs(watch, &watch.functions[proto], f, a) {
+            self.lose_order(watch);
+            return Way::Evaluated;
+        }
+        match waits && may_wait {
+            true => Way::Evaluated,
+            false => Way::Compiled,
         }
     }
 

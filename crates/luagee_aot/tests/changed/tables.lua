@@ -195,3 +195,53 @@ print(fill(5))
 run("setmetatable(..., { __mode = 'v' })", cache)
 collectgarbage() collectgarbage()
 print(cache[1], cache[5])
+
+--- a table only a branch the program never took gives is listed, copied and written down
+local secret = { a = 1, b = 2 }
+function give(flag) if flag then return secret end return 0 end
+print(give(false))
+run([[
+  local t, names = give(true), {}
+  for k, v in pairs(t) do names[#names + 1] = k .. "=" .. v end
+  print(table.concat(names, " "), next(t), #t)
+  local copy = require("table.clone")(t)
+  print(copy.a, copy.b)
+  local buffer = require("string.buffer")
+  local again = buffer.decode(buffer.encode(t))
+  print(again.a, again.b)
+]])
+
+--- a table of a function that was only found at its level is listed
+local function both(phase)
+  if phase == 1 then
+    assert(loadstring("found = debug.getinfo(2, 'f').func --" .. tostring(1)))()
+  else
+    return { alpha = 10, beta = 20 }
+  end
+end
+both(1)
+local made = both(2)
+print(made.alpha, made.beta)
+run([[
+  local names = {}
+  for k, v in pairs(found(2)) do names[#names + 1] = k .. "=" .. v end
+  print(table.concat(names, " "))
+]])
+
+--- a table with gaps from a branch never taken has the length it always had
+local gaps = {}
+gaps[5] = 100
+function give(flag) if flag then return gaps end return 0 end
+print(give(false), gaps[5])
+run([[
+  local t, names = give(true), {}
+  for k, v in pairs(t) do names[#names + 1] = k .. "=" .. v end
+  print(#t, table.concat(names, " "))
+  t[1] = 1 t[2] = 2
+  print(#t)
+]])
+
+--- a table made in a branch never taken is listed
+function give(flag) if flag then return { one = 1, two = { three = 3 } } end return 0 end
+print(give(false))
+run("for k, v in pairs(give(true)) do print(k, type(v)) if type(v) == 'table' then print(next(v)) end end")

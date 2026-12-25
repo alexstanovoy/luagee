@@ -95,7 +95,7 @@ What makes the difference in speed:
 - **Integers are integers.** A number whose range is known to stay within 2^51 is an `i64`; loops over them vectorise. A counter whose range is not known is one, too: where a double would begin to round, so does the operation that adds to it.
 - **Fields are slots.** Tables that can meet in one place share a layout: a field is at one offset, and reading it takes no lookup.
 - **Loops hold what they use.** A read that no round of a loop can change is made once, before it, and a loop that works on arrays holds them in local variables, so rustc sees that they do not overlap.
-- **Tables are stored as their use allows.** The interpreter's order of keys and its `#t` decide how arrays and maps grow, but a table that is never listed or measured may start its array at any small index and keep short gaps in it. In `t[k] = (t[k] or 0) + 1` the write goes to where the read found the key.
+- **Tables are stored as their use allows.** The interpreter's order of keys and its `#t` decide how arrays and maps grow, but in a program that knows all its code a table that is never listed or measured may start its array at any small index and keep short gaps in it. In `t[k] = (t[k] or 0) + 1` the write goes to where the read found the key.
 - **Constant patterns are code.** `string.find`, `match`, `gmatch` and `gsub` with a constant pattern become a matching function.
 - **Coroutines are `async` functions.** Rust makes the state machine; a resume is a call.
 - **The collector only looks where code asks.** It is polled at the ends of loops, at the start of recursive functions and where one that makes text returns, so everything between keeps its objects in registers.

@@ -1040,7 +1040,6 @@ impl Lower<'_, '_, '_> {
             whole: whole as u32,
             keys: keys as u32,
             data,
-            loose: !data && whole == 0 && emit.is_loose(ty),
             parts: parts.into(),
             open,
         }

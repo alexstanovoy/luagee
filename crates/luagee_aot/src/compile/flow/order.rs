@@ -171,13 +171,14 @@ impl Order {
     }
 }
 
-/// What strangers may call, and from when on: a function they can get at, from the first time they run after it is made.
+/// What strangers may call, and from when on: any function, from the first time they run after it is made. A branch the
+/// program never takes may give them one, or a look at the calls under way.
 struct Strangers {
-    /// When each such function is made; not known yet, or none of theirs, if never.
+    /// When each function is made; not known yet, or not at all, if never.
     made: Vec<usize>,
     /// When code that runs once lets them run, in order.
     times: Vec<usize>,
-    /// The functions of theirs that each function makes, where that is not done once.
+    /// The functions that each function makes, where that is not done once.
     makes: Vec<Vec<FuncId>>,
     /// The functions besides in which they may run, and when the first of those can be called.
     hosts: Vec<bool>,
@@ -205,9 +206,7 @@ impl Strangers {
             strangers.anywhere = 0;
         }
         for (f, func) in flow.hir.funcs.iter().enumerate() {
-            if !flow.is_function_known(f) {
-                made[f] = NEVER;
-            } else if made[f] == NEVER {
+            if made[f] == NEVER {
                 match func.parent {
                     Some(parent) => strangers.makes[parent].push(f),
                     // A chunk is there from the start.
@@ -222,7 +221,7 @@ impl Strangers {
         strangers
     }
 
-    /// A function of theirs is made.
+    /// A function is made that they may call.
     fn make(&self, f: FuncId, at: usize, first: &mut [usize], next: &mut Next) {
         if at == NEVER {
             return;

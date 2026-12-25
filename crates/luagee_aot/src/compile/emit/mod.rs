@@ -1031,6 +1031,11 @@ impl Emit<'_, '_> {
             return;
         }
         match plan.store {
+            Store::Static(k) if plan.open && val.ty.only(NIL) => {
+                // The evaluator looks for it there.
+                self.text.vm = true;
+                self.line(&format!("vm.s[{k}] = NIL;"));
+            }
             Store::Static(_) => self.store(var, val),
             Store::Local => {
                 let code = self.fit(&val, plan.repr);

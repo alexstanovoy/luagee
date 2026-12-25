@@ -328,7 +328,7 @@ impl Activation {
 
     /// Goes on until something is to be called. Everything it holds is on the stack, so each instruction may collect,
     /// and each costs a unit of fuel. The program's own functions cost what their compiled code does, and collect where
-    /// that would, as long as nothing the compiler took for true is known to be false.
+    /// that would, as long as all goes as the compiler reckoned: it plans no collection where the program never gets to.
     fn run(&mut self, vm: &mut Vm) -> R<Next> {
         loop {
             // A call that is the last thing a function does puts another in its place.
@@ -338,7 +338,7 @@ impl Activation {
             if !own {
                 vm.burn(1)?;
             }
-            if !own || vm.x.broken && self.turns(op) {
+            if !own || vm.x.unordered && self.turns(op) {
                 vm.poll_openly(&[])?;
             }
             if let Some(next) = self.step(vm, op)? {

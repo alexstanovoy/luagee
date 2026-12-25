@@ -178,13 +178,8 @@ impl Flow<'_> {
         }
     }
 
-    /// Whether strangers can get at a class's tables.
-    pub fn is_known_to_strangers(&self, c: ClassId) -> bool {
-        self.strangers
-            .as_ref()
-            .is_some_and(|s| s.known.contains(&(c as Obj)))
-    }
-
+    /// Whether the program itself gives strangers a function. They may find others: in a branch it never takes, or among
+    /// those under way.
     pub fn is_function_known(&self, f: FuncId) -> bool {
         self.strangers
             .as_ref()
