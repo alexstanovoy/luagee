@@ -6,6 +6,7 @@
 pub mod async_rt;
 pub mod build;
 mod call;
+pub mod codec;
 pub mod dynamic;
 mod error;
 mod explain;

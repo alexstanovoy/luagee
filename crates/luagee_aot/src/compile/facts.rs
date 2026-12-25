@@ -12,7 +12,8 @@ use super::hir::{FuncId, Name, VarId};
 use super::map::{HashMap, HashSet};
 use super::plan::{Plan, Store};
 use super::ty::{BUILTIN, FUNCTION, HOST, NIL, NUM, STR, Ty};
-use crate::rt::facts::{self as told, Writer};
+use crate::rt::codec::Writer;
+use crate::rt::facts as told;
 use crate::rt::lib;
 
 /// Which functions rely on places, beyond what their walks have read: the emitter notes what it looks at.

@@ -6,8 +6,8 @@
 //! needed.
 
 use super::super::Op as Arithmetic;
+use super::super::codec::{Reader, Writer};
 use super::super::error::{R, Site};
-use super::super::facts::{Reader, Writer};
 use super::super::share::Shared;
 use super::super::value::{NIL, Value};
 use super::super::{SLOTS, Vm, num};
