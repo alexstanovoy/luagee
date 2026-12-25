@@ -109,6 +109,15 @@ pub fn told(
     bytes
 }
 
+/// The numbers of the classes whose tables compiled code may give a mode without knowing the name, in order.
+pub fn moded_numbers(flow: &Flow<'_>, plan: &Plan) -> Vec<usize> {
+    let classes = (0..flow.classes.len()).filter(|c| flow.class(*c) == *c && !flow.is_strange(*c));
+    let moded = classes.filter(|c| flow.may_be_moded(*c));
+    let mut numbers: Vec<usize> = moded.map(|c| plan.classes[c].layout).collect();
+    numbers.sort_unstable();
+    numbers
+}
+
 impl Facts<'_, '_> {
     // --- kinds ----------------------------------------------------------------------------------------------
 

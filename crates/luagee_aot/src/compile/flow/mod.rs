@@ -1095,6 +1095,11 @@ impl<'a> Flow<'a> {
         self.lets_go(c, b"kv")
     }
 
+    /// Whether the program may give such a table a mode under a name that it computes.
+    pub fn may_be_moded(&self, c: ClassId) -> bool {
+        takes(&self.locs[self.classes[c].named].ty, b"kv")
+    }
+
     fn lets_go(&self, c: ClassId, of: &[u8]) -> bool {
         if self.is_strange(c) {
             // What they hold is theirs to lose.

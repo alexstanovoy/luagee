@@ -99,6 +99,8 @@ pub struct Watched {
     /// Whether some compiled functions go by it that nobody sees the collector at work: they leave things to it that are
     /// still in use, or keep some that are not.
     pub minding: bool,
+    /// The numbers of the classes whose tables compiled code may give a mode without knowing the name, in order.
+    pub moded: &'static [u32],
     /// The numbers of the library's tables, by their indexes.
     pub library: &'static [u32],
     /// Its functions, for the evaluator.
@@ -718,22 +720,36 @@ impl Vm {
 
     /// Somebody is about to give a table another metatable, or none.
     pub fn stray_meta(&mut self, t: Value, meta: Value) -> R<()> {
+        if self.is_vouched() || !self.is_watching() {
+            return Ok(());
+        }
         let class = class_of(self.tables[t.at()].layout) as usize;
-        // Compiled code may have given it a mode without knowing the name.
-        let mode = match meta {
-            NIL => NIL,
-            _ => self.metamethod_of(meta.at() as u32, Tm::Mode),
+        let (mode, moded) = match meta {
+            NIL => (NIL, false),
+            _ => (
+                self.metamethod_of(meta.at() as u32, Tm::Mode),
+                self.may_be_moded(meta),
+            ),
         };
-        if class == 0 && mode == NIL || self.is_vouched() || !self.is_watching() {
+        if class == 0 && mode == NIL && !moded {
             return Ok(());
         }
         self.watching(|vm, watch| {
             if mode != NIL {
                 vm.expect_observers(watch, mode);
+            } else if moded {
+                vm.expect_moded(watch, meta);
             }
             let place = watch.classes[class].own[META];
             vm.hold_against(watch, place, meta);
         })
+    }
+
+    /// Whether compiled code may give a table a mode, or did, without knowing the name.
+    fn may_be_moded(&self, t: Value) -> bool {
+        let class = class_of(self.tables[t.at()].layout);
+        let watched = self.watched();
+        watched.is_some_and(|watched| watched.moded.binary_search(&class).is_ok())
     }
 
     /// There are weak tables or finalizers from here on. No compiled function runs any more that leaves things to the
@@ -741,6 +757,25 @@ impl Vm {
     fn expect_observers(&mut self, watch: &mut Watch, value: Value) {
         self.x.observers = Observers::Expected;
         self.hold_against(watch, watch.specials[OBSERVERS], value);
+    }
+
+    /// There may be any time: a table has a metatable that may get a mode while compiled code runs, which could not be
+    /// left there.
+    fn expect_moded(&mut self, watch: &mut Watch, meta: Value) {
+        self.x.observers = Observers::Expected;
+        if !watch.break_place(watch.specials[OBSERVERS]) {
+            return;
+        }
+        self.note_break(watch);
+        if self.x.explaining.is_on() {
+            let what = Broken {
+                place: "the metatable of a table",
+                name: None,
+                was: vec![Known::Kind("table whose names are all known")],
+                value: meta,
+            };
+            self.explain(&what, watch.unsound());
+        }
     }
 
     /// The same once the collector came by one that nobody told of.

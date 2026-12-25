@@ -2019,10 +2019,14 @@ impl Emit<'_, '_> {
         let minding: Vec<FuncId> = minding.into_iter().collect();
         let told = (&entered, &finalizers, &minding[..]);
         let facts = facts::told(flow, plan, &looks, told, &mut |name| self.key_value(name).0);
+        let moded = match minding.is_empty() {
+            true => Vec::new(),
+            false => facts::moded_numbers(flow, plan),
+        };
         let library = facts::library_numbers(plan);
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nminding: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nminding: {},\nmoded: &{moded:?},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
             bytes(&facts),
             !minding.is_empty(),
             bytes(&own::write_all(&units)),

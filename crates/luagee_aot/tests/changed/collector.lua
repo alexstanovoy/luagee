@@ -268,3 +268,33 @@ all(before)
 run("getmetatable(list).__mode = 'v'")
 all(before)
 all(shapes(2))
+
+--- a table that the program makes weak without knowing it loses what nobody holds while it is filled
+notes = {}
+local function note(key) notes[key] = "v" end
+local function filled(size)
+  local n, last = 0
+  for i = 1, size do last = { ("x"):rep(1000) .. i } rawset(list, i, last) end
+  for i = 1, size do if rawget(list, i) then n = n + 1 end end
+  return n, rawget(list, size) == last
+end
+note(tostring(run("return 'other'")))
+print(filled(10))
+run("setmetatable(list, notes)")
+note(tostring(run("return '__mode'")))
+local n, found = filled(4000)
+print(n < 3000, found)
+
+--- the same where the function that fills it is the first to run after that
+notes = {}
+local function note(key) notes[key] = "v" end
+local function filled(size)
+  local n, last = 0
+  for i = 1, size do last = { ("x"):rep(1000) .. i } rawset(list, i, last) end
+  for i = 1, size do if rawget(list, i) then n = n + 1 end end
+  return n, rawget(list, size) == last
+end
+note(tostring(run("return 'other'")))
+note(tostring(run("setmetatable(list, notes) return '__mode'")))
+local n, found = filled(4000)
+print(n < 3000, found)

@@ -11,7 +11,7 @@ use std::path::Path;
 use corpus::{Expectation, Kind};
 use luagee::{Limit, Limits};
 use luagee_aot::compile::emit::Options;
-use support::{Batch, Ended, Program};
+use support::{Batch, Ended, Program, SEEDS};
 
 /// What the system maps for any program: its own code, the C library, the first pages of everything.
 const SYSTEM: usize = 32 << 20;
@@ -1060,4 +1060,70 @@ fn finalizers_of_the_program_make_way_in_one_that_loads_code_as_in_any_other() {
             assert_eq!(ended.printed, expected, "{memory}: {}", program.name);
         }
     }
+}
+
+/// Tables that become weak because the program gives their metatable a mode without knowing the name, while the functions
+/// that fill them are under way or about to run, or others that need the memory.
+const WEAKENED: [(&str, &str); 3] = [
+    (
+        "a list that a function fills",
+        "note(tostring(run('setmetatable(list, notes) return \"__mode\"')))
+        local function fill()
+          local n = 0
+          for i = 1, 4000 do
+            local t = { ('x'):rep(1000) .. i }
+            rawset(list, i, t)
+            n = n + #t[1]
+          end
+          return n
+        end
+        print(fill())",
+    ),
+    (
+        "a list that the program fills itself",
+        "note(tostring(run('setmetatable(list, notes) return \"__mode\"')))
+        local n = 0
+        for i = 1, 4000 do
+          local t = { ('x'):rep(1000) .. i }
+          rawset(list, i, t)
+          n = n + #t[1]
+        end
+        print(n)",
+    ),
+    (
+        "a list that loaded code fills before a function that is not left",
+        "note(tostring(run('setmetatable(list, notes) return \"__mode\"')))
+        run('rawset(list, 1, { (\"x\"):rep(1100000) })')
+        local function make(size)
+          return function() local s = '' for i = 1, size do s = s .. ('y'):rep(1000) end return #s end
+        end
+        local long, short = make(700), make(5)
+        print(short(), long())",
+    ),
+];
+
+/// What nobody but a weak table holds makes way, whoever made the table weak and wherever compiled code is then.
+#[test]
+fn what_only_a_table_holds_that_became_weak_makes_way() {
+    let programs = WEAKENED.map(|(name, does)| {
+        let before = "\
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))() end
+notes, list = {}, {}
+local function note(key) notes[key] = 'v' end
+note(tostring(run('return \"other\"')))";
+        named(name, format!("{before}\n{does}"))
+    });
+    let batch = Batch::build("weakened", &programs, &Options::default());
+    let within = |program: &Program| {
+        let limits = Limits::DEFAULT.with_memory(4 << 20);
+        program.interpret_within(limits).0
+    };
+    let memory = ("LUAGEE_AOT_MEMORY", "2097152");
+    let settings: [&[(&str, &str)]; 4] = [
+        &[memory],
+        &[memory, SEEDS[1][0]],
+        &[memory, ("LUAGEE_AOT_LEAVE", "1")],
+        &[memory, ("LUAGEE_AOT_LEAVE", "3")],
+    ];
+    batch.check(&programs, within, &settings);
 }
