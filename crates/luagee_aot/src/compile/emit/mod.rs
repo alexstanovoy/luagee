@@ -1982,8 +1982,9 @@ impl Emit<'_, '_> {
         let library = facts::library_numbers(plan);
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nhasty: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
             bytes(&facts),
+            !plan.hasty.is_empty(),
             bytes(&own::write_all(&units)),
             1 + self.strings.len(),
             entries.collect::<String>()

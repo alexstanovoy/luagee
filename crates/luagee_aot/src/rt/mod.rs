@@ -428,6 +428,7 @@ pub struct Cold {
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
     broken: bool,
+    observers: gc::Observers,
     /// Whether the program did something as it never does by itself, so that nothing is certain about when.
     unordered: bool,
     /// Whether a compiled function may have to be left at all; and for tests, that one is at every so many places.
@@ -530,6 +531,9 @@ impl Vm {
         if let Some(loading) = program.loading {
             let library = vm.tables.iter_mut().zip(loading.watched.library);
             library.for_each(|(table, number)| table.layout = *number);
+            if loading.watched.hasty {
+                vm.x.observers = gc::Observers::None;
+            }
         }
         vm.x.account.aside += vm.measure() - vm.held();
         vm
@@ -595,6 +599,7 @@ impl Vm {
             account: memory::Account::default(),
             watch: None,
             broken: false,
+            observers: gc::Observers::Expected,
             unordered: false,
             wary: false,
             leave_every: 0,

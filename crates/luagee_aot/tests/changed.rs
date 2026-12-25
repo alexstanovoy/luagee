@@ -221,6 +221,49 @@ print(run('setfenv(add, setmetatable({}, { __index = _G })) return add(1)'))
     );
 }
 
+/// The first weak table and the first finalizer are told of with the line that made them, also where the mode came from
+/// compiled code that did not know what it wrote.
+#[test]
+fn what_lets_the_program_see_the_collector_at_work_is_told_with_its_line() {
+    let before = "\
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+notes = {}
+local function note(key) notes[key] = 'v' end
+local function make(n) local held = { n } notes[1] = held return { n } end
+note(tostring(run('return \"other\"')))
+print(make(1)[1])
+";
+    let cases = [
+        (
+            "run('local meta = {}\\nmeta.__mode = \"k\"')",
+            "\"k\" at mod.lua:2",
+        ),
+        (
+            "note(tostring(run('return \"__mode\"'))) run('setmetatable({}, notes)')",
+            "\"v\" at mod.lua:1",
+        ),
+        (
+            "run('getmetatable(newproxy(true)).__gc = print')",
+            "a function at mod.lua:1",
+        ),
+    ];
+    let programs = cases.map(|(change, _)| Program {
+        name: change.to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: format!("{before}{change}\nprint(make(2)[1])\n").into(),
+    });
+    let batch = Batch::build("changed_observed", &programs, &Options::default());
+    for (program, (_, set)) in programs.iter().zip(cases) {
+        let (ended, told) = batch.run_saying(program, &[("LUAGEE_AOT_EXPLAIN", "1")]);
+        assert_eq!(ended.printed, program.interpret().printed);
+        let place = "`__mode` or `__gc` in a table was nil";
+        let line = format!("luagee: {place}, set to {set}; 2 functions now run in the evaluator");
+        // The first userdata may change something as well, before it has a finalizer.
+        assert_eq!(told.lines().last(), Some(&line[..]));
+    }
+}
+
 /// What the library does for the program itself is part of what the compiler reckoned with.
 #[test]
 fn what_the_program_has_the_library_store_breaks_nothing() {

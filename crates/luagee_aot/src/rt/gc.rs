@@ -150,7 +150,7 @@ impl Places {
 }
 
 /// How a table holds its keys and values, from its metatable's `__mode`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Weak {
     keys: bool,
     values: bool,
@@ -162,6 +162,22 @@ struct Marker {
     gray: Vec<Value>,
     /// Tables with weak keys or values met so far.
     weak: Vec<(usize, Weak)>,
+    /// Whether such tables lose nothing and no finalizer runs, and whether there was any of these to leave alone.
+    spares: bool,
+    spared: bool,
+}
+
+/// Whether there are weak tables or finalizers in a program that has none by itself. Its compiled code may leave things
+/// to the collector that are still in use, as nobody could tell. Where such code is under way, that must not show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Observers {
+    /// There are none, as far as is known.
+    None,
+    /// The collector came by one, and left it alone. Compiled code gave a metatable a field whose name it did not know,
+    /// or the runtime would have been told before.
+    Found,
+    /// There may be any: no code runs that minds.
+    Expected,
 }
 
 impl Vm {
@@ -178,6 +194,9 @@ impl Vm {
 
     /// [`Vm::poll`] where anybody's code may run: the finalizers that had to wait for that do.
     pub(super) fn poll_openly(&mut self, live: &[Value]) -> R<()> {
+        if self.x.observers == Observers::Found {
+            self.notice_observers()?;
+        }
         if self.debt > 0 {
             self.collect_unless_hosting(live, true)?;
         }
@@ -204,7 +223,7 @@ impl Vm {
         if self.x.hosting > 0 {
             return self.check_ceiling();
         }
-        self.free_dead(live)?;
+        self.free_dead(live, openly)?;
         if self.x.finalizing > 0 || self.x.condemned.is_empty() {
             return Ok(());
         }
@@ -215,7 +234,10 @@ impl Vm {
     #[inline(never)]
     #[cold]
     pub fn collect(&mut self, live: &[Value]) -> R<()> {
-        self.free_dead(live)?;
+        if self.x.observers == Observers::Found {
+            self.notice_observers()?;
+        }
+        self.free_dead(live, true)?;
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
@@ -223,7 +245,7 @@ impl Vm {
         }
     }
 
-    fn free_dead(&mut self, live: &[Value]) -> R<()> {
+    fn free_dead(&mut self, live: &[Value], openly: bool) -> R<()> {
         if self.x.stress {
             self.check_facts()?;
         }
@@ -231,6 +253,7 @@ impl Vm {
         self.x.round = self.x.round.wrapping_add(1);
         let mut m = Marker {
             epoch: self.x.epoch,
+            spares: !openly && self.x.observers != Observers::Expected,
             ..Marker::default()
         };
         m.gray.extend_from_slice(live);
@@ -240,6 +263,9 @@ impl Vm {
         self.condemn(&mut m);
         self.trace(&mut m);
         self.clear_weak(&m, false);
+        if m.spared {
+            self.x.observers = Observers::Found;
+        }
         let live_bytes = self.sweep(m.epoch);
         (self.debt, self.x.base) = (0, live_bytes);
         debug_assert_eq!(self.held(), self.measure(), "what is held was counted");
@@ -300,7 +326,7 @@ impl Vm {
     /// The program's variables. Its globals are among them, and may be weak as any table's fields.
     fn mark_statics(&self, m: &mut Marker) {
         let (globals, first) = (&self.tables[GLOBALS.at()], self.x.program.first_global);
-        if globals.meta == 0 || !globals.has_slots() || !self.weakness(globals).values {
+        if globals.meta == 0 || !globals.has_slots() || !self.weakness(globals, m).values {
             m.gray.extend_from_slice(&self.s);
             return;
         }
@@ -353,7 +379,7 @@ impl Vm {
         }
         let i = value.at();
         if value.is_table() {
-            let weak = self.weakness(&self.tables[i]);
+            let weak = self.weakness(&self.tables[i], m);
             let t = &mut self.tables[i];
             t.mark = m.epoch;
             if t.meta != 0 {
@@ -423,20 +449,31 @@ impl Vm {
         }
     }
 
-    fn weakness(&self, t: &Table) -> Weak {
-        let mode = match t.meta {
-            0 => NIL,
-            meta => self.metamethod_of(meta, Tm::Mode),
-        };
+    #[inline]
+    fn weakness(&self, t: &Table, m: &mut Marker) -> Weak {
+        if t.meta == 0 {
+            return Weak::default();
+        }
+        let mode = self.metamethod_of(t.meta, Tm::Mode);
+        match mode.is_str() {
+            true => self.weakness_of(mode, m),
+            false => Weak::default(),
+        }
+    }
+
+    #[inline(never)]
+    fn weakness_of(&self, mode: Value, m: &mut Marker) -> Weak {
         let mut scratch = [0; 8];
-        let mode: &[u8] = match mode.is_str() {
-            true => self.bytes(mode, &mut scratch),
-            false => b"",
-        };
-        Weak {
+        let mode = self.bytes(mode, &mut scratch);
+        let weak = Weak {
             keys: mode.contains(&b'k'),
             values: mode.contains(&b'v'),
+        };
+        if m.spares && (weak.keys || weak.values) {
+            m.spared = true;
+            return Weak::default();
         }
+        weak
     }
 
     /// Drops the entries of weak tables whose object died: values before finalizers run, keys after.
@@ -498,6 +535,11 @@ impl Vm {
             {
                 condemned.push((user.serial, Value::user(i as u32)));
             }
+        }
+        if m.spares {
+            m.spared |= !condemned.is_empty();
+            m.gray.extend(condemned.into_iter().map(|(_, user)| user));
+            return;
         }
         condemned.sort_unstable_by_key(|&(serial, _)| std::cmp::Reverse(serial));
         for (_, user) in condemned {

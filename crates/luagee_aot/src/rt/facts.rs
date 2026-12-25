@@ -12,9 +12,10 @@ use super::call::{Args, Entry, Quick};
 use super::codec::{Functions, Reader};
 use super::error::R;
 use super::fuel::FUEL;
+use super::gc::Observers;
 use super::lib::LOADERS;
 use super::value::{FALSE, NIL, TRUE, Value};
-use super::{GLOBALS, NATIVE, PLAIN, Vm};
+use super::{GLOBALS, NATIVE, PLAIN, Tm, Vm};
 
 // What a kind allows: the lowest bits are the compiler's tags for nil, false, true, numbers, strings, tables,
 // functions, userdata and threads.
@@ -53,14 +54,16 @@ pub const SPECIAL: usize = 8;
 pub const EXACT: f64 = 2_251_799_813_685_248.0;
 
 /// The places that are no table's and no variable's: raised errors, what coroutines are given and give, the metatables
-/// of userdata, those of decoded tables, and the table chunks have their globals in when they are loaded.
-pub const SPECIALS: usize = 6;
+/// of userdata, those of decoded tables, the table chunks have their globals in when they are loaded, and what makes any
+/// table weak or gives any userdata a finalizer.
+pub const SPECIALS: usize = 7;
 pub const RAISED: usize = 0;
 pub const PASSED_IN: usize = 1;
 pub const PASSED_OUT: usize = 2;
 pub const USER_METAS: usize = 3;
 pub const DECODED_METAS: usize = 4;
 pub const ENVIRONMENT: usize = 5;
+pub const OBSERVERS: usize = 6;
 
 // What is known of a function: whether the program ever gets to it by itself, whether that is only once, ...
 pub const REACHED: usize = 1;
@@ -93,6 +96,8 @@ pub enum Way {
 pub struct Watched {
     /// The facts.
     pub facts: &'static [u8],
+    /// Whether some compiled functions leave things to the collector that are still in use.
+    pub hasty: bool,
     /// The numbers of the library's tables, by their indexes.
     pub library: &'static [u32],
     /// Its functions, for the evaluator.
@@ -351,6 +356,7 @@ impl Watch {
             Some(PASSED_OUT) => "a value a coroutine gave",
             Some(ENVIRONMENT) => "the globals of loaded code",
             Some(USER_METAS) => "the metatable of a userdata",
+            Some(OBSERVERS) => "`__mode` or `__gc` in a table",
             Some(_) => "the metatable of a decoded table",
             None => "a variable that functions share",
         };
@@ -463,6 +469,11 @@ impl FunctionFacts {
         facts.callers = from.functions();
         facts
     }
+}
+
+/// Whether a metatable with such a field makes tables weak or gives userdata a finalizer.
+fn observes(key: Value) -> bool {
+    key == Tm::Mode.name() || key == Tm::Gc.name()
 }
 
 /// Whether a number is one the compiler takes the keys of items to be.
@@ -580,7 +591,8 @@ impl Vm {
     /// there is of its text.
     #[inline]
     pub fn stray(&mut self, t: Value, key: Value, value: Value) -> R<()> {
-        if self.tables[t.at()].layout != 0 && !self.is_vouched() && self.is_watching() {
+        let matters = self.tables[t.at()].layout != 0 || observes(key);
+        if matters && !self.is_vouched() && self.is_watching() {
             return self.stray_far(t, key, value);
         }
         Ok(())
@@ -615,6 +627,9 @@ impl Vm {
     fn stray_far(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
         self.watching(|vm, watch| {
+            if observes(key) && value != NIL {
+                vm.expect_observers(watch, value);
+            }
             let facts = &watch.classes[class];
             let (items, others) = (facts.own[ITEMS], facts.own[OTHERS]);
             let (all, keys) = (facts.own[ANY_NAME], facts.own[KEYS]);
@@ -703,13 +718,33 @@ impl Vm {
     /// Somebody is about to give a table another metatable, or none.
     pub fn stray_meta(&mut self, t: Value, meta: Value) -> R<()> {
         let class = class_of(self.tables[t.at()].layout) as usize;
-        if class == 0 || self.is_vouched() || !self.is_watching() {
+        // Compiled code may have given it a mode without knowing the name.
+        let mode = match meta {
+            NIL => NIL,
+            _ => self.metamethod_of(meta.at() as u32, Tm::Mode),
+        };
+        if class == 0 && mode == NIL || self.is_vouched() || !self.is_watching() {
             return Ok(());
         }
         self.watching(|vm, watch| {
+            if mode != NIL {
+                vm.expect_observers(watch, mode);
+            }
             let place = watch.classes[class].own[META];
             vm.hold_against(watch, place, meta);
         })
+    }
+
+    /// There are weak tables or finalizers from here on. No compiled function that leaves things to the collector too
+    /// early runs any more: those under way all wait for code that may be anybody's, and are left after that.
+    fn expect_observers(&mut self, watch: &mut Watch, value: Value) {
+        self.x.observers = Observers::Expected;
+        self.hold_against(watch, watch.specials[OBSERVERS], value);
+    }
+
+    /// The same once the collector came by one that nobody told of.
+    pub(super) fn notice_observers(&mut self) -> R<()> {
+        self.watching(|vm, watch| vm.expect_observers(watch, TRUE))
     }
 
     /// The collector took values out of a weak table. Where the program itself makes none weak, its fields have one for

@@ -4,8 +4,9 @@ use luagee::aot::wire::{TAG_STR, TAG_TABLE, encode_u124};
 use luagee::{Limit, Limits};
 
 use super::async_rt::Status;
+use super::gc::Observers;
 use super::value::NIL;
-use super::{HOLLOW, Site, TableEntry, Thrown, Value, Vm, lib};
+use super::{HOLLOW, Site, TableEntry, Thrown, Tm, UserData, Value, Vm, lib};
 
 /// A state that may hold so many bytes more than it does.
 fn with_room(room: isize) -> Vm {
@@ -264,4 +265,32 @@ fn the_index_of_strings_shrinks_when_most_of_them_are_gone() {
     assert_eq!(vm.str(b"some text that is kept"), kept);
     let new = vm.str(b"another text");
     assert_eq!(vm.str(b"another text"), new);
+}
+
+// --- the collector -------------------------------------------------------------------------------------------
+
+#[test]
+fn a_weak_table_and_a_finalizer_nobody_told_of_wait_for_a_place_where_any_code_may_run() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    vm.x.observers = Observers::None;
+    let (weak, meta, mode) = (vm.new_table(0), vm.new_table(0), vm.str(b"v"));
+    let user = vm.new_user(meta.at() as u32, UserData::None, 0);
+    let user = user.expect("room for a userdata");
+    let finalizer = function("_G", "type");
+    for (t, key, value) in [
+        (meta, Tm::Mode.name(), mode),
+        (meta, Tm::Gc.name(), finalizer),
+        (weak, Value::int(1), user),
+    ] {
+        vm.put(t, key, value).expect("room in a table");
+    }
+    vm.set_meta(weak, meta);
+    vm.fall_due();
+    vm.tidy(&[weak]).expect("nothing fails");
+    assert_eq!(vm.get(weak, Value::int(1)), user);
+    assert!(vm.x.users[user.at()].finalize, "its finalizer has not run");
+    assert_eq!(vm.x.observers, Observers::Found);
+    vm.collect(&[weak]).expect("nothing fails");
+    assert_eq!(vm.get(weak, Value::int(1)), NIL);
+    assert!(!vm.x.users[user.at()].finalize, "its finalizer has run");
 }

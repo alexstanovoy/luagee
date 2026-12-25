@@ -323,13 +323,21 @@ impl Facts<'_, '_> {
         out.number(0);
     }
 
-    /// Places that are no table's: errors, what coroutines pass, the metatables of userdata and of what is decoded.
+    /// Places that are no table's: errors, what coroutines pass, the metatables of userdata and of what is decoded; and
+    /// what makes tables weak or gives userdata a finalizer, as long as nothing does.
     fn specials(&mut self, out: &mut Writer) {
         for (tag, loc) in self.flow.special_places().into_iter().enumerate() {
             if !self.place(out, told::SPECIAL + tag, loc, true) {
                 out.number(0);
             }
         }
+        if self.plan.hasty.is_empty() {
+            return out.number(0);
+        }
+        out.number((told::SPECIAL + told::OBSERVERS) * 2);
+        let nothing = self.kind(&Ty::NIL);
+        out.number(nothing);
+        out.functions(&self.plan.hasty);
     }
 
     // --- functions ------------------------------------------------------------------------------------------

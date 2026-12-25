@@ -143,6 +143,10 @@ pub struct Plan {
     /// The program can see what the collector took (weak tables, finalizers): a variable holds its value until its
     /// block ends, read again or not.
     pub lexical: bool,
+    /// Otherwise: the functions that leave things to the collector which are still in use: what a variable holds that
+    /// nothing reads any more before its block ends, or themselves. Nobody can tell until strangers make a table weak or
+    /// a finalizer.
+    pub hasty: Vec<FuncId>,
 }
 
 impl Plan {
@@ -173,6 +177,7 @@ impl Plan {
             recorded: HashSet::default(),
             unsure: HashSet::default(),
             lexical: watches_collection(flow),
+            hasty: Vec::new(),
         };
         plan.place_objects(flow);
         plan.find_exits(flow);
@@ -803,44 +808,28 @@ impl Plan {
         let mut looks: Vec<usize> = self.left_at.iter().copied().collect();
         looks.sort_unstable();
         let looks = (!self.lexical && !everywhere).then_some(&looks[..]);
-        let vars = flow.hir.vars.iter();
-        let replaced: HashSet<VarId> = vars.filter_map(|var| var.replaces).collect();
+        let vars = &flow.hir.vars[..];
+        let replaced: HashSet<VarId> = vars.iter().filter_map(|var| var.replaces).collect();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             if !self.funcs[f].collects || !flow.infos[f].reached {
                 continue;
             }
-            let mut lives = Lives {
-                funcs: &flow.hir.funcs,
-                lexical: (self.lexical || self.funcs[f].exits).then_some(&flow.hir.vars[..]),
-                looks,
-                vars: HashMap::default(),
-                now: 0,
-            };
-            for var in func.params.iter().chain(&self.funcs[f].ups) {
-                lives.vars.insert(*var, (0, 0));
-            }
-            lives.block(&func.body);
-            if self.funcs[f].exits {
-                let given = func.params.iter().chain(&self.funcs[f].ups);
-                for var in given.filter(|var| !replaced.contains(var)) {
-                    lives.hold(*var, lives.now + 1);
-                }
-            }
-            let mut events = Vec::new();
-            let mut sites = Vec::new();
-            sites_of(&func.body, &mut sites, &mut Vec::new());
+            let exits = self.funcs[f].exits;
+            let lexical = (self.lexical || exits).then_some(vars);
+            // What it is called with, and what it captured: that stays until it ends.
+            let given = func.params.iter().chain(&self.funcs[f].ups).copied();
+            let given: Vec<VarId> = given.filter(|var| !replaced.contains(var)).collect();
+            let kept = if exits { &given[..] } else { &[] };
+            let lives = self.lives_of(flow, f, (lexical, looks), kept);
+            let mut polls = Vec::new();
+            sites_of(&func.body, &mut polls, &mut Vec::new());
+            polls.retain(|poll| self.polls.contains(&poll.site));
             // A loop's own poll is told what is live; only calls need the shadow stack.
-            events.extend(
-                sites
-                    .iter()
-                    .filter(|s| !s.is_loop && self.polls.contains(&s.site))
-                    .map(|s| s.site),
-            );
+            let calls = polls.iter().filter(|poll| !poll.is_loop);
+            let mut events: Vec<usize> = calls.map(|poll| poll.site).collect();
             events.sort_unstable();
-            let mut vars: Vec<_> = lives.vars.into_iter().collect();
-            vars.sort_unstable();
             let mut roots = HashMap::default();
-            for &(v, (start, end)) in &vars {
+            for &(v, (start, end)) in &lives {
                 let plan = &self.vars[v];
                 let holds =
                     plan.ty.has(HEAP) && plan.repr == Repr::Value && !self.is_pinned(&plan.ty);
@@ -853,11 +842,73 @@ impl Plan {
                     roots.insert(v, roots.len());
                 }
             }
+            if flow.strangers.is_some() && looks.is_some() {
+                let scopes = self.lives_of(flow, f, (Some(vars), None), &given);
+                if self.is_hasty(f, &polls, &roots, (&lives, &scopes)) {
+                    self.hasty.push(f);
+                }
+            }
             self.funcs[f].root_of = roots;
-            self.funcs[f].last = vars.into_iter().map(|(v, (_, end))| (v, end)).collect();
+            self.funcs[f].last = lives.into_iter().map(|(v, (_, end))| (v, end)).collect();
         }
     }
+
+    /// From where to where a function needs each of its variables, by their numbers. `lexical` and `looks` are those of
+    /// [`Lives`]; what `kept` hold is needed until the function ends.
+    fn lives_of(
+        &self,
+        flow: &Flow<'_>,
+        f: FuncId,
+        (lexical, looks): (Option<&[Var]>, Option<&[usize]>),
+        kept: &[VarId],
+    ) -> Vec<Lived> {
+        let func = &flow.hir.funcs[f];
+        let given = func.params.iter().chain(&self.funcs[f].ups);
+        let mut lives = Lives {
+            funcs: &flow.hir.funcs,
+            lexical,
+            looks,
+            vars: given.map(|var| (*var, (0, 0))).collect(),
+            now: 0,
+        };
+        lives.block(&func.body);
+        kept.iter().for_each(|var| lives.hold(*var, lives.now + 1));
+        let mut lives: Vec<_> = lives.vars.into_iter().collect();
+        lives.sort_unstable();
+        lives
+    }
+
+    /// Whether a function leaves to the collector what a variable holds before the variable's block ends: it is in no
+    /// slot, and not needed any more (`lives`) at a poll before the end of its scope (`scopes`). Or the function itself,
+    /// which only its caller may hold, who is done with it.
+    fn is_hasty(
+        &self,
+        f: FuncId,
+        polls: &[Site<'_>],
+        roots: &HashMap<VarId, usize>,
+        (lives, scopes): (&[Lived], &[Lived]),
+    ) -> bool {
+        const OBJECTS: u16 = ty::TABLE | ty::FUNC | ty::USER | ty::THREAD;
+        let is_held =
+            !self.funcs[f].ups.is_empty() || self.is_pinned(&Ty::obj(FUNCTION + f as Obj));
+        let mut others = lives.iter().zip(scopes).filter(|((v, _), _)| {
+            let plan = &self.vars[*v];
+            let is_static = matches!(plan.store, Store::Static(_));
+            let is_kept = is_static || self.is_pinned(&plan.ty) || roots.contains_key(v);
+            !is_kept && plan.ty.has(OBJECTS)
+        });
+        !is_held && !polls.is_empty()
+            || others.any(|((_, (start, end)), (_, (_, until)))| {
+                polls.iter().any(|poll| {
+                    let is_needed = poll.site < *end || poll.is_loop && poll.site == *end;
+                    (*start == 0 || poll.site > *start) && !is_needed && poll.site < *until
+                })
+            })
+    }
 }
+
+/// A variable, and from where to where it is needed.
+type Lived = (VarId, (usize, usize));
 
 /// The classes in sets: those one expression can meet are in one set, and so are the metatables of a set's tables, and
 /// what the `__index` of a set's tables name.
