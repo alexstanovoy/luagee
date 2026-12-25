@@ -634,6 +634,11 @@ pub struct Vm {
     pub(crate) gc_epoch: u64,
     pub(crate) gc_requested: bool,
     pub(crate) gc_shrink: bool,
+    /// Consecutive cap-pressure trims performed while `cap - min_with_intern < cap / 8` where remaining headroom
+    /// shrank to at most `9 / 16` of `gc_tight_gap`; caps Zeno halving on monotonic OOM floods while allowing
+    /// flat-live churn workloads (including `intern` oscillations) to reclaim storage monotonically.
+    gc_tight_reclaims: u8,
+    gc_tight_gap: usize,
     /// The arena the sweep is in.
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far (live objects plus empty arena storage).
@@ -1071,6 +1076,8 @@ impl Vm {
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
+            gc_tight_reclaims: 0,
+            gc_tight_gap: usize::MAX,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
@@ -1134,6 +1141,8 @@ impl Vm {
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
+            gc_tight_reclaims: 0,
+            gc_tight_gap: usize::MAX,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,

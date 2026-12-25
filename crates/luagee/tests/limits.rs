@@ -900,3 +900,268 @@ fn chunk_names_enforce_string_length_limit() {
         "expected string length overflow, got {vm_err:?}"
     );
 }
+
+#[test]
+fn memory_cap_is_monotonic_under_live_heap_and_churn() {
+    let run_cap = |script: &[u8], cap: usize| -> Result<(), Error> {
+        let limits = Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(1_000_000_000)
+            .with_fuel_per_tick(1_000_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        lua.exec("cap_monotonic", script).map(|_| ())
+    };
+
+    // Dense monotonicity sweep (min_passing through 2x) across table and string arenas.
+    let sweep_workloads: &[(&str, &str, usize, usize)] = &[
+        (
+            "20k_live_tables_overwrite_first",
+            "local live = {}\n\
+             for i = 1, 20000 do live[i] = {} end\n\
+             for i = 1, 100000 do live[1] = {} end\n\
+             return #live",
+            1 << 20,
+            16 << 20,
+        ),
+        (
+            "20k_live_tables_overwrite_rotating",
+            "local live = {}\n\
+             for i = 1, 20000 do live[i] = {} end\n\
+             for i = 1, 100000 do live[(i % 8) + 1] = {} end\n\
+             return #live",
+            1 << 20,
+            16 << 20,
+        ),
+        (
+            "20k_live_strings_overwrite_first",
+            "local live = {}\n\
+             for i = 1, 20000 do live[i] = 'keep_' .. i end\n\
+             for i = 1, 100000 do live[1] = 'drop_' .. i end\n\
+             return #live",
+            1 << 20,
+            16 << 20,
+        ),
+    ];
+
+    for &(name, script, low_bound, high_bound) in sweep_workloads {
+        assert!(
+            run_cap(script.as_bytes(), high_bound).is_ok(),
+            "{name}: must pass at high bound {high_bound}"
+        );
+        // Sweep linearly from low_bound upward to find the FIRST passing cap (cannot miss an earlier passing window).
+        let step = (high_bound - low_bound) / 64;
+        let first_passing = (0..=64)
+            .map(|i| low_bound + i * step)
+            .find(|&cap| run_cap(script.as_bytes(), cap).is_ok())
+            .expect("must find a passing cap within bounds");
+        let (mut lo, mut hi) = (first_passing.saturating_sub(step), first_passing);
+        while hi - lo > (16 << 10) {
+            let mid = lo + (hi - lo) / 2;
+            if run_cap(script.as_bytes(), mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let min_passing = hi;
+        // Once a cap succeeds, every larger cap must also succeed.
+        let multipliers = [
+            100usize, 102, 105, 110, 115, 120, 125, 130, 140, 150, 175, 200,
+        ];
+        let mut failures = Vec::new();
+        for pct in multipliers {
+            let cap = min_passing * pct / 100;
+            if let Err(err) = run_cap(script.as_bytes(), cap) {
+                failures.push(format!(
+                    "{pct}% ({cap} bytes, {:.2} MiB): {err:?}",
+                    cap as f64 / (1024.0 * 1024.0)
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{name}: non-monotonic memory cap above min_passing={min_passing} ({:.2} MiB):\n{}",
+            min_passing as f64 / (1024.0 * 1024.0),
+            failures.join("\n")
+        );
+    }
+
+    // Large-heap regression covering the exact 200k-table arena doubling band (32.4 MB..44 MB and beyond).
+    let large_script = b"local live = {}\n\
+        for i = 1, 200000 do live[i] = {} end\n\
+        for i = 1, 300000 do live[1] = {} end\n\
+        return #live";
+    let mut passed_once = false;
+    for cap in [
+        28_000_000usize,
+        30_000_000,
+        32_400_000,
+        34_000_000,
+        36_800_000,
+        38_000_000,
+        40_000_000,
+        44_000_000,
+        50_000_000,
+        64_000_000,
+    ] {
+        let outcome = run_cap(large_script, cap);
+        if outcome.is_ok() {
+            passed_once = true;
+        } else if passed_once {
+            panic!(
+                "200k_live_tables_overwrite_first: non-monotonic failure at cap={cap}: {outcome:?}"
+            );
+        }
+    }
+    assert!(
+        passed_once,
+        "200k_live_tables_overwrite_first must pass within the tested cap range"
+    );
+
+    // Dense monotonicity and bounded-fuel sweep across all nine arena/churn shapes (tables, fragmented tables,
+    // tail-pinned tables + strings, closures/cells, strings, mixed multi-arena, string-keyed hash table,
+    // phase-shifting arenas, and suspended coroutines).
+    let run_cap_fuel = |script: &[u8], cap: usize| -> (Result<(), Error>, u64) {
+        let budget = 200_000_000u64;
+        let limits = Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(budget)
+            .with_fuel_per_tick(budget);
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        let before = lua.tick_fuel_left();
+        let res = lua.exec("cap_dense", script).map(|_| ());
+        (res, before - lua.tick_fuel_left())
+    };
+
+    let dense_workloads: &[(&str, &str)] = &[
+        (
+            "tables",
+            "local l={} for i=1,20000 do l[i]={} end for i=1,40000 do l[1]={} end return #l",
+        ),
+        (
+            "frag",
+            "local l={} for i=1,30000 do l[i]={} end \
+             for i=1,30000 do if i%8~=0 then l[i]=false end end \
+             for r=1,3 do for i=1,30000 do if i%8==r then l[i]={i} end end end return #l",
+        ),
+        (
+            "tail",
+            "local l={} for i=1,30000 do l[i]={} end local keep=l[30000] l=nil \
+             local m={} for i=1,8000 do m[i]='s'..i end for i=1,40000 do m[1]='t'..i end return #m",
+        ),
+        (
+            "closures",
+            "local l={} for i=1,12000 do local a,b,c=i,i,i l[i]=function() a=b+c return a end end \
+             for i=1,30000 do local a=i l[1]=function() return a end end return #l",
+        ),
+        (
+            "strings",
+            "local l={} for i=1,20000 do l[i]='keep_'..i end for i=1,60000 do l[1]='drop_'..i end return #l",
+        ),
+        (
+            "mixed",
+            "local l={} for i=1,8000 do l[i]={x=i,s='k'..i,f=function() return i end} end \
+             for i=1,20000 do local s='q'..i l[i%64+1]={x=i,s=s,f=function() return i end} end return #l",
+        ),
+        (
+            "hash",
+            "local h={} for i=1,16000 do h['k'..i]={i} end \
+             for i=1,30000 do h['k'..(i%100+1)]={i} end return 1",
+        ),
+        (
+            "shift",
+            "local l={} for i=1,24000 do l[i]={} end for i=1,24000 do l[i]='s'..i end \
+             for i=1,20000 do l[i%50+1]=function() return i end end return #l",
+        ),
+        (
+            "coroutines",
+            "local l={} for i=1,1500 do local c=coroutine.create(function() coroutine.yield() end) \
+             coroutine.resume(c) l[i]=c end \
+             for i=1,4000 do local c=coroutine.create(function() coroutine.yield() end) \
+             coroutine.resume(c) l[i%8+1]=c end return #l",
+        ),
+    ];
+
+    for &(name, script) in dense_workloads {
+        let bytes = script.as_bytes();
+        let (mut lo, mut hi) = (1usize << 18, 1usize << 26);
+        while hi - lo > hi / 128 {
+            let mid = lo + (hi - lo) / 2;
+            if run_cap_fuel(bytes, mid).0.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let (twice_res, fuel_2x) = run_cap_fuel(bytes, hi * 2);
+        assert!(twice_res.is_ok(), "{name}: 2x cap ({}) must pass", hi * 2);
+
+        let mut first_pass: Option<usize> = None;
+        let mut failures = Vec::new();
+        let mut fuel_spikes = Vec::new();
+        let from = hi * 6 / 10;
+        let end = hi * 21 / 10;
+        let step = (hi / 40).max(1);
+        let mut cap = from;
+        while cap <= end {
+            let (res, fuel) = run_cap_fuel(bytes, cap);
+            match res {
+                Ok(()) => {
+                    let base = *first_pass.get_or_insert(cap);
+                    // Past 15% above the first passing cap, fuel must stay bounded with no mid-range thrash spikes.
+                    if cap >= base * 115 / 100 && fuel > fuel_2x.saturating_mul(5) {
+                        fuel_spikes.push(format!(
+                            "cap={cap}: fuel={fuel} ({:.1}x of 2x-cap {fuel_2x})",
+                            fuel as f64 / fuel_2x as f64
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if let Some(base) = first_pass {
+                        failures.push(format!("cap={cap} (above first={base}): {err:?}"));
+                    }
+                }
+            }
+            cap += step;
+        }
+        assert!(
+            first_pass.is_some(),
+            "{name}: must pass within dense sweep range"
+        );
+        assert!(
+            failures.is_empty(),
+            "{name}: non-monotonic failures:\n{}",
+            failures.join("\n")
+        );
+        assert!(
+            fuel_spikes.is_empty(),
+            "{name}: mid-range fuel thrash spikes:\n{}",
+            fuel_spikes.join("\n")
+        );
+    }
+
+    // Regression: fine-grained zoom across the mixed mid-range headroom cliff (5.64..5.68 MB) must stay flat
+    // with no fuel spike, and fine-grained zoom across hash (3.50..3.70 MB) must transition monotonically.
+    let mixed_bytes = dense_workloads[5].1.as_bytes();
+    let (_, mixed_2x_fuel) = run_cap_fuel(mixed_bytes, 8_000_000);
+    for cap in (5_640_000..=5_680_000).step_by(3_000) {
+        let (res, fuel) = run_cap_fuel(mixed_bytes, cap);
+        assert!(res.is_ok(), "mixed zoom cap={cap} failed: {res:?}");
+        assert!(
+            fuel <= mixed_2x_fuel.saturating_mul(3),
+            "mixed zoom cap={cap}: fuel spike {fuel} vs 2x-cap {mixed_2x_fuel}"
+        );
+    }
+
+    let hash_bytes = dense_workloads[6].1.as_bytes();
+    let mut hash_passed = false;
+    for cap in (3_500_000..=3_700_000).step_by(10_000) {
+        let (res, _) = run_cap_fuel(hash_bytes, cap);
+        if res.is_ok() {
+            hash_passed = true;
+        } else if hash_passed {
+            panic!("hash zoom: non-monotonic failure at cap={cap}: {res:?}");
+        }
+    }
+    assert!(hash_passed, "hash zoom must pass within 3.50..3.70 MB");
+}

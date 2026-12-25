@@ -579,6 +579,63 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Current backing slot capacity of this arena.
+    pub(crate) fn slot_capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    /// Count of live objects currently stored in this arena.
+    pub(crate) fn live_count(&self) -> usize {
+        self.objects
+    }
+
+    /// Count of empty trailing slot capacity past `live_tail()`.
+    pub(crate) fn excess_slot_capacity(&self) -> usize {
+        self.slots.capacity().saturating_sub(self.live_tail())
+    }
+
+    /// Count of unused capacity entries in the free list.
+    pub(crate) fn excess_free_capacity(&self) -> usize {
+        self.free.capacity().saturating_sub(self.free.len())
+    }
+
+    /// Work required to drop unused trailing slots past `target_cap` (clamped at `live_tail()`) and optionally
+    /// trim oversized free-list capacity when enforcing the memory cap.
+    pub(crate) fn trim_work(&self, target_cap: usize, trim_free: bool) -> Option<usize> {
+        let target = target_cap.max(self.live_tail());
+        let trim_slots = self.slots.capacity() > target;
+        let trim_free = trim_free && self.free.capacity() > self.free.len();
+        if trim_slots {
+            Some(self.slots.len().saturating_add(self.free.len()).max(1))
+        } else if trim_free {
+            Some(self.free.len().max(1))
+        } else {
+            None
+        }
+    }
+
+    /// Shrinks trailing slot capacity down to `target_cap.max(self.live_tail())` and optionally trims `free` to
+    /// its exact length, preserving handle generation safety.
+    pub(crate) fn trim_to_capacity(&mut self, target_cap: usize, trim_free: bool) {
+        let tail = self.live_tail();
+        let target = target_cap.max(tail);
+        if self.slots.capacity() > target {
+            for slot in &self.slots[tail..] {
+                self.min_generation = self.min_generation.max(slot.generation);
+            }
+            self.slots.truncate(tail);
+            let mut compact = Vec::with_capacity(target);
+            compact.append(&mut self.slots);
+            self.slots = compact;
+            self.free.retain(|&index| (index as usize) < tail);
+        }
+        if trim_free && self.free.capacity() > self.free.len() {
+            let mut compact = Vec::with_capacity(self.free.len());
+            compact.extend_from_slice(&self.free);
+            self.free = compact;
+        }
+    }
+
     /// Ends the arena's sweep; returns the counted bytes of the arena's own storage: `empty_slot` for each slot that
     /// holds nothing, and the free list.
     ///
@@ -2405,6 +2462,29 @@ impl Heap {
     pub(crate) fn shrink_intern(&mut self) {
         let size = self.shrunk_intern_size();
         rehash_intern_table(&mut self.intern, self.interned, size);
+    }
+
+    /// Shrinks the string index down to the minimum legal power of two (`size > interned * 2`) under cap pressure.
+    pub(crate) fn shrink_intern_for_cap(&mut self) {
+        let size = self.min_intern_size();
+        if size < self.intern.len() {
+            rehash_intern_table(&mut self.intern, self.interned, size);
+        }
+    }
+
+    /// Reclaimable bytes if the string index is shrunk to its minimum legal power of two under cap pressure.
+    pub(crate) fn cap_intern_reclaim_bytes(&self) -> usize {
+        self.intern
+            .len()
+            .saturating_sub(self.min_intern_size())
+            .saturating_mul(INTERN_ENTRY)
+    }
+
+    /// Minimum legal power-of-two size for the string index (at most half full).
+    fn min_intern_size(&self) -> usize {
+        (self.interned.saturating_mul(2).saturating_add(1))
+            .next_power_of_two()
+            .max(1024)
     }
 
     /// Whether the string index is mostly empty enough to shrink.

@@ -170,16 +170,27 @@ impl Vm {
             }
             return self.collect();
         }
-        if self.heap.phase == Phase::Idle {
+        let was_idle = self.heap.phase == Phase::Idle;
+        if was_idle {
             if self.heap.memory < self.gc_threshold {
                 return Ok(());
             }
             self.gc_start()?;
         }
         // Past the cap, finish now rather than let allocation outrun the collection.
+        // If an incremental cycle was already under way, objects allocated during marking survived as floating
+        // garbage; run one fresh full collection before reporting Limit::Memory.
         if self.heap.memory > self.heap.cap {
             self.gc_shrink = true;
-            self.gc_complete()?;
+            match self.gc_complete() {
+                Ok(()) => {}
+                Err(LuaError::Limit(Limit::Memory)) if !was_idle => {
+                    self.gc_shrink = true;
+                    self.gc_start()?;
+                    self.gc_complete()?;
+                }
+                Err(other) => return Err(other),
+            }
         } else {
             self.gc_advance(self.gc_stress.step())?;
         }
@@ -1449,20 +1460,342 @@ impl Vm {
             + self.root_slots.bytes()
     }
 
-    /// The end of the sweep: memory is what was kept, plus only what was charged in already-swept arenas/slots
-    /// (avoiding double-counting objects that the sweep itself visited and counted in `gc_kept`).
-    fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
-        let live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
-        // Recompute empty storage after the last sweep step: allocations can reuse slots in earlier arenas.
+    fn total_storage_bytes(&self) -> usize {
         let heap = &self.heap;
-        let storage = heap.strings.storage_bytes(crate::heap::STRING_OVERHEAD)
+        heap.strings.storage_bytes(crate::heap::STRING_OVERHEAD)
             + heap.intern_size() * crate::heap::INTERN_ENTRY
             + heap.tables.storage_bytes(crate::heap::TABLE_SIZE)
             + heap.functions.storage_bytes(crate::heap::FUNCTION_SIZE)
             + heap.cells.storage_bytes(crate::heap::CELL_SIZE)
             + heap.userdata.storage_bytes(crate::heap::USERDATA_SIZE)
             + heap.threads.storage_bytes(THREAD_BYTES)
-            + self.gc_auxiliary_storage();
+            + self.gc_auxiliary_storage()
+    }
+
+    /// Trailing empty slots in `arena` eligible for cap-pressure trimming, keeping small startup arenas
+    /// (up to 256 slots) intact so baseline VM allocations behave consistently across collections.
+    fn trimmable_slots<T>(arena: &crate::heap::Arena<T>) -> usize {
+        const MIN_TRIM_SLOTS: usize = 256;
+        let floor_drop = arena.slot_capacity().saturating_sub(MIN_TRIM_SLOTS);
+        arena.excess_slot_capacity().min(floor_drop)
+    }
+
+    /// Bytes currently reclaimable from trailing arena capacity, unused free-list capacity, and oversized
+    /// string-intern storage without affecting live objects.
+    fn reclaimable_cap_bytes(&self) -> usize {
+        let slot_reclaim = Self::trimmable_slots(&self.heap.tables)
+            .saturating_mul(crate::heap::TABLE_SIZE)
+            .saturating_add(
+                Self::trimmable_slots(&self.heap.strings)
+                    .saturating_mul(crate::heap::STRING_OVERHEAD),
+            )
+            .saturating_add(
+                Self::trimmable_slots(&self.heap.functions)
+                    .saturating_mul(crate::heap::FUNCTION_SIZE),
+            )
+            .saturating_add(
+                Self::trimmable_slots(&self.heap.cells).saturating_mul(crate::heap::CELL_SIZE),
+            )
+            .saturating_add(
+                Self::trimmable_slots(&self.heap.userdata)
+                    .saturating_mul(crate::heap::USERDATA_SIZE),
+            )
+            .saturating_add(Self::trimmable_slots(&self.heap.threads).saturating_mul(THREAD_BYTES));
+        let free_reclaim = self
+            .heap
+            .tables
+            .excess_free_capacity()
+            .saturating_add(self.heap.strings.excess_free_capacity())
+            .saturating_add(self.heap.functions.excess_free_capacity())
+            .saturating_add(self.heap.cells.excess_free_capacity())
+            .saturating_add(self.heap.userdata.excess_free_capacity())
+            .saturating_add(self.heap.threads.excess_free_capacity())
+            .saturating_mul(4);
+        slot_reclaim
+            .saturating_add(free_reclaim)
+            .saturating_add(self.heap.cap_intern_reclaim_bytes())
+    }
+
+    /// Whether a cap-driven collection finished below `cap` with cramped headroom solely because empty arena or
+    /// intern capacity ate more than three quarters of the potential headroom. Trimming restores half the
+    /// potential headroom so it does not re-trigger on the next collection.
+    fn needs_headroom_reclaim(&self, live: usize) -> bool {
+        let headroom = self.heap.cap.saturating_sub(live);
+        if headroom >= self.heap.cap / 8 {
+            return false;
+        }
+        let reclaimable = self.reclaimable_cap_bytes();
+        if reclaimable == 0 {
+            return false;
+        }
+        let max_headroom = headroom.saturating_add(reclaimable);
+        headroom < max_headroom / 4
+    }
+
+    /// Under cap pressure (`live > cap` or cramped headroom after a cap-driven collection), trims unused trailing
+    /// arena capacity and oversized auxiliary/intern/free storage (paying collector fuel before each trim) down to
+    /// a target that fits under `cap` while retaining half the remaining headroom.
+    ///
+    /// Kept slot headroom is distributed across arenas with excess capacity in proportion to their live object
+    /// weight (`objects * slot_bytes`) via water-filling so multi-arena workloads grow in lockstep. If live usage
+    /// would still exceed `cap` even after reclaiming everything, or after repeated Zeno headroom halvings below
+    /// `cap / 8` where the remaining gap keeps shrinking, trimming stops so monotonic OOM floods fail fast with
+    /// `Limit::Memory` while flat-live churn workloads keep reclaiming cleanly.
+    ///
+    /// Subtracting reclaimed bytes from `self.gc_kept` keeps recount invariants exact if a trim pauses for fuel.
+    fn reclaim_storage_for_cap(&mut self, live: usize) -> Result<usize, LuaError> {
+        let mut total_reclaimed = 0usize;
+        let mut walked = 0usize;
+        let max_call_work = self
+            .limits
+            .fuel_per_call
+            .min(self.limits.fuel_per_tick)
+            .saturating_mul(GC_OBJECTS_PER_FUEL as u64);
+
+        let aux_before = self.total_storage_bytes();
+        self.root_slots.shrink_empty();
+        if self.heap.finalizers.is_empty() && self.heap.finalizers.bytes() > 0 {
+            let _ = self.heap.finalizers.release_bytes();
+        }
+        let aux_reclaimed = aux_before.saturating_sub(self.total_storage_bytes());
+        if aux_reclaimed > 0 {
+            self.gc_kept = self.gc_kept.saturating_sub(aux_reclaimed);
+            total_reclaimed += aux_reclaimed;
+        }
+
+        if self.heap.shrinkable_intern() {
+            let size = self.heap.intern_size();
+            if size <= self.payable_work(walked) {
+                let before = self.total_storage_bytes();
+                self.pay_work(&mut walked, size);
+                crate::work::visit(crate::work::Work::Collector, size);
+                self.heap.shrink_intern();
+                let delta = before.saturating_sub(self.total_storage_bytes());
+                self.gc_kept = self.gc_kept.saturating_sub(delta);
+                total_reclaimed += delta;
+            } else if (size as u64) <= max_call_work {
+                return Err(self.out_of_fuel());
+            }
+        }
+        let mut current_live = live.saturating_sub(total_reclaimed);
+
+        let slot_sizes = [
+            crate::heap::TABLE_SIZE,
+            crate::heap::STRING_OVERHEAD,
+            crate::heap::FUNCTION_SIZE,
+            crate::heap::CELL_SIZE,
+            crate::heap::USERDATA_SIZE,
+            THREAD_BYTES,
+        ];
+        let excess_slots = [
+            Self::trimmable_slots(&self.heap.tables),
+            Self::trimmable_slots(&self.heap.strings),
+            Self::trimmable_slots(&self.heap.functions),
+            Self::trimmable_slots(&self.heap.cells),
+            Self::trimmable_slots(&self.heap.userdata),
+            Self::trimmable_slots(&self.heap.threads),
+        ];
+        let live_counts = [
+            self.heap.tables.live_count(),
+            self.heap.strings.live_count(),
+            self.heap.functions.live_count(),
+            self.heap.cells.live_count(),
+            self.heap.userdata.live_count(),
+            self.heap.threads.live_count(),
+        ];
+        let mut excess_bytes = [0usize; 6];
+        let mut weights = [0usize; 6];
+        let mut slot_reclaim = 0usize;
+        for i in 0..6 {
+            excess_bytes[i] = excess_slots[i].saturating_mul(slot_sizes[i]);
+            slot_reclaim = slot_reclaim.saturating_add(excess_bytes[i]);
+            if excess_slots[i] > 0 {
+                weights[i] = live_counts[i].max(1).saturating_mul(slot_sizes[i]);
+            }
+        }
+        let free_reclaim = self
+            .heap
+            .tables
+            .excess_free_capacity()
+            .saturating_add(self.heap.strings.excess_free_capacity())
+            .saturating_add(self.heap.functions.excess_free_capacity())
+            .saturating_add(self.heap.cells.excess_free_capacity())
+            .saturating_add(self.heap.userdata.excess_free_capacity())
+            .saturating_add(self.heap.threads.excess_free_capacity())
+            .saturating_mul(4);
+        let max_arena_reclaim = slot_reclaim.saturating_add(free_reclaim);
+        let intern_reclaim = self.heap.cap_intern_reclaim_bytes();
+
+        // If even reclaiming every empty slot, free-list buffer, and extra intern bucket still exceeds `cap`,
+        // skip trimming so monotonic OOM floods fail immediately with `Limit::Memory`.
+        if current_live
+            .saturating_sub(max_arena_reclaim)
+            .saturating_sub(intern_reclaim)
+            > self.heap.cap
+        {
+            return Ok(total_reclaimed);
+        }
+
+        // Shrink the string intern index down to its minimum legal power of two (`size > interned * 2`) when
+        // needed to fit under `cap` or restore target headroom.
+        let min_with_intern = current_live
+            .saturating_sub(max_arena_reclaim)
+            .saturating_sub(intern_reclaim);
+        let gap = self.heap.cap.saturating_sub(min_with_intern);
+        let tight = gap < self.heap.cap / 8;
+        if !tight || gap > self.gc_tight_gap {
+            self.gc_tight_reclaims = 0;
+            self.gc_tight_gap = usize::MAX;
+        }
+        let shrinking_gap = tight
+            && (self.gc_tight_reclaims == 0 || gap <= self.gc_tight_gap.saturating_mul(9) / 16);
+        if tight {
+            const MAX_TIGHT_RECLAIMS: u8 = 2;
+            if shrinking_gap && self.gc_tight_reclaims >= MAX_TIGHT_RECLAIMS {
+                return Ok(total_reclaimed);
+            }
+        }
+        let mut tight_reclaimed = false;
+        let desired_target = self.heap.cap - gap / 2;
+        if intern_reclaim > 0 && current_live.saturating_sub(max_arena_reclaim) > desired_target {
+            let size = self.heap.intern_size();
+            if size <= self.payable_work(walked) {
+                let before = self.total_storage_bytes();
+                self.pay_work(&mut walked, size);
+                crate::work::visit(crate::work::Work::Collector, size);
+                self.heap.shrink_intern_for_cap();
+                let delta = before.saturating_sub(self.total_storage_bytes());
+                self.gc_kept = self.gc_kept.saturating_sub(delta);
+                total_reclaimed += delta;
+                current_live = current_live.saturating_sub(delta);
+                if delta > 0 {
+                    tight_reclaimed = true;
+                }
+            } else if (size as u64) <= max_call_work {
+                return Err(self.out_of_fuel());
+            }
+        }
+
+        if max_arena_reclaim == 0 {
+            if shrinking_gap && tight_reclaimed {
+                self.gc_tight_reclaims = self.gc_tight_reclaims.saturating_add(1);
+                self.gc_tight_gap = gap;
+            }
+            return Ok(total_reclaimed);
+        }
+        let live_min = current_live.saturating_sub(max_arena_reclaim);
+        if live_min > self.heap.cap {
+            if shrinking_gap && tight_reclaimed {
+                self.gc_tight_reclaims = self.gc_tight_reclaims.saturating_add(1);
+                self.gc_tight_gap = gap;
+            }
+            return Ok(total_reclaimed);
+        }
+        let target_live = self.heap.cap - (self.heap.cap - live_min) / 2;
+        if current_live <= target_live {
+            if shrinking_gap && tight_reclaimed {
+                self.gc_tight_reclaims = self.gc_tight_reclaims.saturating_add(1);
+                self.gc_tight_gap = gap;
+            }
+            return Ok(total_reclaimed);
+        }
+        let need = current_live.saturating_sub(target_live);
+        let slot_need = need.min(slot_reclaim);
+        let keep_target = slot_reclaim.saturating_sub(slot_need);
+        let trim_free_lists = need > slot_reclaim;
+
+        // Water-fill `keep_target` across arenas with excess slots in proportion to their live slot weight.
+        let mut keep = [0usize; 6];
+        let mut remaining = keep_target;
+        for _ in 0..6 {
+            if remaining == 0 {
+                break;
+            }
+            let total_weight: usize = (0..6)
+                .filter(|&i| keep[i] < excess_bytes[i])
+                .map(|i| weights[i])
+                .sum();
+            if total_weight == 0 {
+                break;
+            }
+            let round_budget = remaining;
+            let mut given = 0usize;
+            for i in 0..6 {
+                let room = excess_bytes[i] - keep[i];
+                if room == 0 {
+                    continue;
+                }
+                let share = ((round_budget as u128).saturating_mul(weights[i] as u128)
+                    / total_weight as u128) as usize;
+                let add = share.min(room).min(remaining - given);
+                keep[i] += add;
+                given += add;
+            }
+            remaining -= given;
+            if given == 0 {
+                break;
+            }
+        }
+
+        macro_rules! trim_arena {
+            ($idx:expr, $arena:expr) => {
+                let cap_now = $arena.slot_capacity();
+                let drop_bytes = excess_bytes[$idx].saturating_sub(keep[$idx]);
+                let drop_slots = drop_bytes
+                    .div_ceil(slot_sizes[$idx])
+                    .min(excess_slots[$idx]);
+                let target_cap = cap_now - drop_slots;
+                let trim_free = trim_free_lists && $arena.excess_free_capacity() > 0;
+                if let Some(work) = $arena.trim_work(target_cap, trim_free) {
+                    if work <= self.payable_work(walked) {
+                        let before = self.total_storage_bytes();
+                        self.pay_work(&mut walked, work);
+                        crate::work::visit(crate::work::Work::Collector, work);
+                        $arena.trim_to_capacity(target_cap, trim_free);
+                        let delta = before.saturating_sub(self.total_storage_bytes());
+                        self.gc_kept = self.gc_kept.saturating_sub(delta);
+                        total_reclaimed += delta;
+                        if delta > 0 {
+                            tight_reclaimed = true;
+                        }
+                    } else if (work as u64) <= max_call_work && live_min <= self.heap.cap {
+                        return Err(self.out_of_fuel());
+                    }
+                }
+            };
+        }
+
+        trim_arena!(0, self.heap.tables);
+        trim_arena!(1, self.heap.strings);
+        trim_arena!(2, self.heap.functions);
+        trim_arena!(3, self.heap.cells);
+        trim_arena!(4, self.heap.userdata);
+        trim_arena!(5, self.heap.threads);
+
+        if shrinking_gap && tight_reclaimed {
+            self.gc_tight_reclaims = self.gc_tight_reclaims.saturating_add(1);
+            self.gc_tight_gap = gap;
+        }
+
+        Ok(total_reclaimed)
+    }
+
+    /// The end of the sweep: memory is what was kept, plus only what was charged in already-swept arenas/slots
+    /// (avoiding double-counting objects that the sweep itself visited and counted in `gc_kept`).
+    fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
+        let mut live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
+        if live > self.heap.cap || (self.gc_shrink && self.needs_headroom_reclaim(live)) {
+            let reclaimed = self.reclaim_storage_for_cap(live)?;
+            live = live.saturating_sub(reclaimed);
+        }
+        let live_gap = self.heap.cap.saturating_sub(live);
+        if live_gap >= self.heap.cap / 8 || live_gap > self.gc_tight_gap {
+            self.gc_tight_reclaims = 0;
+            self.gc_tight_gap = usize::MAX;
+        }
+        // Recompute empty storage after the last sweep step (and any cap-pressure trim): allocations can reuse
+        // slots in earlier arenas.
+        let storage = self.total_storage_bytes();
         let live_objects = live.saturating_sub(storage);
         self.heap.memory = live;
         self.heap.swept_delta = 0;
