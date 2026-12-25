@@ -992,7 +992,7 @@ impl Lua {
             0
         };
         let result = result.map_err(|error| self.taken(error, limit));
-        self.vm.trace_cut(0);
+        self.vm.trace_end();
         self.vm.fuel.fill(rt::ENDLESS);
         (result, spent.unsigned_abs())
     }

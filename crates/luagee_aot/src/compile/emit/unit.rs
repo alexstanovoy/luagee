@@ -51,6 +51,8 @@ struct Lower<'e, 'a, 'f> {
     labels: HashMap<usize, Label>,
     /// The constructor under way is a part of one made of data.
     data: bool,
+    /// Where the variables are that are set now.
+    line: u32,
 }
 
 impl<'a, 'f> Emit<'a, 'f> {
@@ -75,6 +77,7 @@ impl<'a, 'f> Emit<'a, 'f> {
             loops: Vec::new(),
             labels: HashMap::default(),
             data: false,
+            line: func.line,
         };
         lower.function();
         (lower.code, Exits::at(lower.steps))
@@ -232,7 +235,7 @@ impl Lower<'_, '_, '_> {
         );
         self.op(Op::Local(place));
         if !own.starts_nil {
-            self.op(Op::Check(var as u32, Whose::Own));
+            self.op_at(Op::Check(var as u32, Whose::Own), self.line, &[]);
             if known {
                 self.op(Op::Expect(self.constant(var)));
             }
@@ -256,7 +259,7 @@ impl Lower<'_, '_, '_> {
                 Capture::Local(_) => Whose::Own,
                 _ => Whose::Captured,
             };
-            self.op(Op::Check(var as u32, whose));
+            self.op_at(Op::Check(var as u32, whose), self.line, &[]);
         }
         self.op(match (at, store) {
             (_, Store::Static(k)) => Op::SetStatic(k as u32, at),
@@ -442,6 +445,7 @@ impl Lower<'_, '_, '_> {
 
     fn local(&mut self, vars: &[VarId], values: &[Expr]) {
         let (flow, first) = (self.emit.flow, self.height());
+        self.line = values.last().map_or(self.line, |value| value.line);
         if self.captures_itself(vars, values) {
             // The variable is there before the function that captures it.
             self.op(Op::Constant(rt::NIL));
@@ -526,6 +530,7 @@ impl Lower<'_, '_, '_> {
 
     fn numeric_for(&mut self, var: VarId, range: &[Expr], body: &Block, (line, id): (u32, usize)) {
         let first = self.height();
+        self.line = line;
         self.enter_loop();
         range.iter().for_each(|e| self.expr(e));
         if range.len() == 2 {
@@ -555,6 +560,7 @@ impl Lower<'_, '_, '_> {
         (line, step, id): (u32, usize, usize),
     ) {
         let first = self.height();
+        self.line = line;
         self.enter_loop();
         self.values(values, 3);
         self.slots.truncate(first as usize);
@@ -644,7 +650,10 @@ impl Lower<'_, '_, '_> {
 
     fn store_name(&mut self, target: &Expr, (line, id, i): (u32, usize, usize)) {
         match &target.kind {
-            Kind::Var(var) => self.set(*var),
+            Kind::Var(var) => {
+                self.line = line;
+                self.set(*var);
+            }
             Kind::Global(name) => {
                 let name = self.text(name);
                 self.op_at(Op::SetGlobal(name), line, &[]);
@@ -977,7 +986,11 @@ impl Lower<'_, '_, '_> {
         self.data = around;
         let form = self.form(e, fields, parts, (open, data));
         self.code.forms.push(form);
-        self.op(Op::Object(first, self.code.forms.len() as u32 - 1));
+        self.op_at(
+            Op::Object(first, self.code.forms.len() as u32 - 1),
+            e.line,
+            &[],
+        );
         self.slots.truncate(first as usize);
     }
 

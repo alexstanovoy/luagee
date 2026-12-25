@@ -291,3 +291,36 @@ local function jumps()
   return n .. unit
 end
 print(jumps())
+
+--- whose turn it is once a function was left after one that calls nobody the program did not know
+state = 1
+function callback() return 0 end
+function levels() run("local lines = {} for level = 2, 9 do local i = debug.getinfo(level, 'S') if not i then break end lines[#lines + 1] = i.linedefined end print(table.concat(lines, ' '))") end
+local function body() callback() coroutine.yield(1) end
+local function inner() return coroutine.resume(coroutine.create(body)) end
+function outer()
+  local _, v = inner()
+  if state == 1 then return v end
+  levels()
+  return v
+end
+print(outer())
+run([[
+  callback = function() state = 2 return 0 end
+  local function own() local v = outer() return v end
+  print(own())
+]])
+
+--- the calls under way are all there after a function that calls nobody the program does not know was left
+state = 1
+function levels() run("local lines = {} for level = 3, 9 do local i = debug.getinfo(level, 'S') if not i then break end lines[#lines + 1] = i.linedefined end print(table.concat(lines, ' '))") end
+local co = coroutine.create(function() coroutine.yield(1) return 2 end)
+local function inner() local _, v = coroutine.resume(co) return v end
+function outer()
+  local v = inner()
+  if state == 1 then levels() end
+  return v
+end
+local function first() local v = outer() levels() return v end
+print(first())
+print(first())

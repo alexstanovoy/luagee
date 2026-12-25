@@ -139,6 +139,12 @@ impl Vm {
         }
     }
 
+    /// Ends all calls: the host goes on, and what it does is done nowhere in the program.
+    pub(crate) fn trace_end(&mut self) {
+        self.x.trace.calls.clear();
+        self.x.trace.here = *Site::NONE;
+    }
+
     /// The calls an error came through to the host, innermost first, as `chunk:line`. They have ended.
     pub(crate) fn trace_taken(&mut self) -> Vec<String> {
         let calls = self.active(&self.x.trace).take(TAKEN);
@@ -147,7 +153,7 @@ impl Vm {
             Some(format!("{chunk}:{}", call.line))
         });
         let lines = lines.collect();
-        self.trace_cut(0);
+        self.trace_end();
         lines
     }
 
@@ -205,6 +211,15 @@ impl Vm {
             x.traces.resize_with(co.at() + 1, Trace::default);
         }
         swap(&mut x.trace, &mut x.traces[co.at()]);
+    }
+
+    /// Notes where a coroutine stopped whose only call is its function's. Whoever resumed it says where it is itself
+    /// before anybody can ask.
+    #[inline(always)]
+    pub(super) fn keep_place(x: &mut super::Cold, co: Value) {
+        if let Some(own) = x.traces.get_mut(co.at()) {
+            own.here = x.trace.here;
+        }
     }
 
     /// The Lua functions under way, the innermost first.

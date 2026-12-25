@@ -509,21 +509,21 @@ impl Plan {
         self.left_at = left_at;
     }
 
-    /// Where strangers may ask for the calls under way, now or once the coroutine they are in goes on. Whoever runs in a
-    /// coroutine or holds it may ask for its calls, but not for those of the one that resumed it.
+    /// Where strangers may ask for the calls under way, now or once the coroutine they are in goes on: whoever holds one
+    /// may ask for its calls, and a branch the program never takes may give them any.
     fn find_asked(&self, flow: &Flow<'_>, left_at: &HashSet<usize>) -> HashSet<usize> {
         let Some(strangers) = &flow.strangers else {
             return HashSet::default();
         };
         let (asked, mut asked_at) = self.leading_to(flow, &self.unsure);
-        if strangers.in_coroutines || flow.bodies.iter().any(|f| asked[*f]) {
+        if flow.bodies.iter().any(|f| asked[*f]) {
             // The first of a coroutine's calls is recorded if whoever makes it says so.
             return left_at.union(&strangers.creations).copied().collect();
         }
-        let (_, mut waiting) = self.leading_to(flow, &strangers.pauses);
-        waiting.retain(|site| !strangers.pauses.contains(site));
-        // A coroutine that waits in what its function calls keeps a record: so does whoever makes it know.
-        let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&waiting);
+        let (_, waiting) = self.leading_to(flow, &strangers.pauses);
+        // One that only waits in its own function needs no record of calls: the runtime keeps where that is.
+        let calls: HashSet<usize> = waiting.difference(&strangers.pauses).copied().collect();
+        let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&calls);
         let creations = strangers.creations.iter();
         let kept = creations.filter(|site| self.calls.get(site).into_iter().flatten().any(keeps));
         asked_at.extend(kept);

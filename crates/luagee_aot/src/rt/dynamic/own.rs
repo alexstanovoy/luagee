@@ -461,7 +461,7 @@ fn read_form(from: &mut Reader) -> Form {
 
 // --- instructions -------------------------------------------------------------------------------------------
 
-/// Whether an instruction can fail, or call something: then it has a place in the program.
+/// Whether an instruction can fail, call something or store something: then it has a place in the program.
 fn fails(op: Op) -> bool {
     matches!(
         op,
@@ -482,6 +482,10 @@ fn fails(op: Op) -> bool {
             | Op::Step(..)
             | Op::Key
             | Op::Module(..)
+            // These store something that may not be what compiled code expects, which is told with its place.
+            | Op::Check(..)
+            | Op::Object(..)
+            | Op::Field(_)
     )
 }
 

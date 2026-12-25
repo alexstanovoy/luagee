@@ -876,10 +876,13 @@ impl Vm {
         self.is_unsound(f)
     }
 
-    /// From here on every so many places where a function might have to be left, it is, though nothing changed. 0: none.
+    /// From here on every so many places where a function might have to be left, it is, as if something had changed. 0:
+    /// none.
     pub(super) fn leave_every(&mut self, count: u32) {
         (self.x.leave_every, self.x.until_left) = (count, count);
         self.x.wary = count != 0;
+        // Nobody vouches for calls after a change, and some cost more then: not where that is compared.
+        self.x.broken = count != 0 && !FUEL;
     }
 
     /// Whether tests leave functions to compare what the two ways to run them spend. The evaluator does some things more

@@ -36,8 +36,6 @@ pub struct Strangers {
     pub creations: HashSet<usize>,
     /// Where the library stores something in a table it is given, which nobody need look at if the program made that.
     pub stores: HashSet<usize>,
-    /// They may hold a coroutine of the program, or one may begin with their code.
-    pub in_coroutines: bool,
     /// The calls of library functions that ask for something only a run can tell.
     pub untold: HashSet<usize>,
     /// The functions of the sources each call of a loader was ever known to be given.
@@ -94,7 +92,6 @@ impl Flow<'_> {
             pauses: HashSet::default(),
             creations: HashSet::default(),
             stores: HashSet::default(),
-            in_coroutines: false,
             untold: HashSet::default(),
             loaded: BTreeMap::new(),
             handed: BTreeSet::new(),
@@ -215,11 +212,9 @@ impl Flow<'_> {
     }
 
     /// Notes a call that makes a coroutine of some functions.
-    pub(super) fn create(&mut self, site: usize, bodies: &Ty) {
-        let known = bodies.functions().iter().all(|f| *f < BUILTIN);
+    pub(super) fn create(&mut self, site: usize) {
         if let Some(strangers) = &mut self.strangers {
             strangers.creations.insert(site);
-            strangers.in_coroutines |= !known;
         }
     }
 
@@ -227,7 +222,6 @@ impl Flow<'_> {
     pub(super) fn hand_over(&mut self, ty: &Ty) {
         if let Some(strangers) = &mut self.strangers {
             strangers.handed.extend(ty.objects());
-            strangers.in_coroutines |= ty.has(ty::THREAD);
         }
     }
 
@@ -505,7 +499,7 @@ impl Flow<'_> {
             next.extend(self.locs[loc].ty.objects());
         }
         next.extend(known.iter());
-        let (mut met, mut coroutines): (BTreeSet<Obj>, _) = (BTreeSet::new(), false);
+        let mut met: BTreeSet<Obj> = BTreeSet::new();
         while let Some(o) = next.pop() {
             let o = match o {
                 BUILTIN.. => continue,
@@ -515,7 +509,6 @@ impl Flow<'_> {
             if met.insert(o) {
                 for loc in self.leading_from(o) {
                     next.extend(self.locs[loc].ty.objects());
-                    coroutines |= self.locs[loc].ty.has(ty::THREAD);
                 }
             }
         }
@@ -524,7 +517,6 @@ impl Flow<'_> {
         let Some(strangers) = &mut self.strangers else {
             return false;
         };
-        strangers.in_coroutines |= coroutines;
         let more = known.len() > strangers.known.len();
         strangers.known = known;
         more

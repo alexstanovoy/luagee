@@ -1486,7 +1486,7 @@ impl Flow<'_> {
             "create" | "wrap" => {
                 let into = self.read(self.into);
                 let mut bodies = first.keep(FUNC);
-                self.create(site, &bodies);
+                self.create(site);
                 let (given, theirs) =
                     self.raising(|flow| flow.call(&bodies, &Many::any(into.clone()), site, true));
                 self.note_bodies(theirs);

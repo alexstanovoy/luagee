@@ -53,6 +53,9 @@ fn compiled_code_sees_every_change_as_the_interpreter_does() {
     let batch = Batch::build("changed", &cases, &Options::default());
     let settings = [PLAIN, SEEDS[0], SEEDS[1], STRESS];
     batch.check(&cases, Program::interpret, &settings);
+    // Leaving where nothing changed yet must not show either.
+    let left: [&[(&str, &str)]; 2] = [&[("LUAGEE_AOT_LEAVE", "1")], &[("LUAGEE_AOT_LEAVE", "3")]];
+    batch.check(&cases, Program::interpret, &left);
 }
 
 /// The cases as programs that count fuel, for the tests that ask what that does.
@@ -185,6 +188,64 @@ print(step())
     );
     let (_, told) = batch.run_saying(&programs[0], PLAIN);
     assert_eq!(told, "", "nobody asked");
+}
+
+/// A change is told of with the line that made it, whichever engine runs that line and whatever it sets.
+#[test]
+fn a_change_the_program_makes_itself_is_told_with_its_line() {
+    let text = "\
+local count, limit = 0, 10
+function add(n) count = count + n return count end
+function most(n) if n then limit = n end return limit end
+print(add(1), most(20))
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+print(run('return add(\\'2\\')'))
+print(run('return most(\\'3\\')'))
+print(run('setfenv(add, setmetatable({}, { __index = _G })) return add(1)'))
+";
+    let programs = [Program {
+        name: "lines".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    }];
+    let batch = Batch::build("changed_lines", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(ended.printed, programs[0].interpret().printed);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: a variable that functions share was a whole number, set to \"3\" at main.lua:3; 2 functions now run in the evaluator",
+            "luagee: the globals of a function was a table the program knows, set to a table at mod.lua:1; 3 functions now run in the evaluator",
+        ]
+    );
+}
+
+/// What the library does for the program itself is part of what the compiler reckoned with.
+#[test]
+fn what_the_program_has_the_library_store_breaks_nothing() {
+    let text = "\
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))() end
+word = 'found'
+local own, list, slots = setmetatable({}, {}), { 1, 2 }, { first = 1 }
+package.seeall(own)
+table.insert(list, 3) table.insert(list, 1, 0) table.insert(slots, #slots + 3, 'far')
+table.move(list, 1, 2, 3)
+rawset(own, 'name', 'own')
+print(own.word, own.name, #list, list[4], slots[3], slots.first)
+run('return 1')
+print(own.word, own.name, #list, list[4], slots[3], slots.first)
+";
+    let programs = [Program {
+        name: "library".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    }];
+    let batch = Batch::build("changed_library", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(ended.printed, programs[0].interpret().printed);
+    assert_eq!(told, "");
 }
 
 /// What the program's author says varies is a change nobody needs to be told of.

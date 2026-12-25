@@ -1314,6 +1314,24 @@ mod loading {
         assert_eq!(by_a_source, line("a table at new:2"));
     }
 
+    #[cfg(not(feature = "interpreter"))]
+    #[test]
+    fn what_the_host_changes_after_a_call_is_told_without_the_line_the_call_ended_at() {
+        with(|world| {
+            world.lua.explain(true);
+            world.exec(NAMES, &[]).expect("the chunk runs");
+            world.exec(("new", "local none\nDefaults = { size = 2 }\nreturn Greeting()"), &[]).expect("it runs");
+            assert!(world.lua.explained()[0].contains(" at new:2; "), "what the source changes is its own");
+            world.lua.set_global("Name", Value::Number(1.0)).expect("a global");
+            let told = world.lua.explained();
+            assert!(told[0].starts_with("global `Name` was nil or \"program\", set to 1 by the host; "), "{told:?}");
+            assert!(world.exec(("new", "local none\nerror(Name)"), &[]).is_err());
+            world.lua.set_global("Who", Value::Number(2.0)).expect("a global");
+            let told = world.lua.explained();
+            assert!(told[0].contains(", set to 2 by the host; "), "{told:?}");
+        });
+    }
+
     #[test]
     fn what_the_host_loads_counts_against_the_limits_on_sources() {
         on_its_stack(limits(), || {

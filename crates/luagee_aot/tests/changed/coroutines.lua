@@ -162,3 +162,23 @@ local function wrapped(n)
 end
 print(made(1))
 print(wrapped(1))
+
+--- the calls of a coroutine only a branch never taken gives
+local function deep() coroutine.yield(1) return 2 end
+local co = coroutine.create(function() local v = deep() return v end)
+print(coroutine.resume(co))
+function give(flag) if flag then return co end return 0 end
+print(give(false))
+run("local co = give(true) print(debug.traceback(co)) print(coroutine.resume(co))")
+
+--- where a coroutine is that waits in its own function
+co = coroutine.create(function()
+  local n = 1
+  coroutine.yield(n)
+  n = n + 1
+  coroutine.yield(n)
+end)
+coroutine.resume(co)
+run("print(debug.traceback(co))")
+coroutine.resume(co)
+run("print(debug.traceback(co))")

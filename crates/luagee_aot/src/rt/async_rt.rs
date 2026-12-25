@@ -725,8 +725,9 @@ fn go_back<'t>(
     run: &Run,
 ) -> &'t mut Thread {
     (x.current, x.nesting) = (run.from, x.nesting - 1);
-    if run.traced {
-        Vm::exchange_traces(x, run.co);
+    match run.traced {
+        true => Vm::exchange_traces(x, run.co),
+        false => Vm::keep_place(x, run.co),
     }
     let thread = &mut x.threads[run.co.at()];
     std::mem::swap(top, &mut thread.top);

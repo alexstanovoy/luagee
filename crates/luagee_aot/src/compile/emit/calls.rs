@@ -933,6 +933,7 @@ impl Emit<'_, '_> {
             self.text.recursion = Some(site.to_owned());
         }
         if self.twin && self.plan.funcs[f].twin {
+            let step = (step, recorded);
             self.await_function(f, &codes, site, &name, step, base.as_deref());
         } else {
             self.text.calls.push(f);
@@ -941,7 +942,7 @@ impl Emit<'_, '_> {
                 true => self.line(&format!("let {name} = match {MARK}r{f}{END}{MARK}{kind}{f}{END}{args}){MARK}e{f}{END} {{ Ok(r) => r, {PROTECTED} }};")),
                 false if step.is_some() => {
                     self.line(&format!("let r = {MARK}{kind}{f}{END}{args});"));
-                    self.take_or_leave(f, &name, site, step, base.as_deref());
+                    self.take_or_leave(f, &name, site, (step, recorded), base.as_deref());
                 }
                 false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}q{f},{site}{END};")),
             }
@@ -974,13 +975,14 @@ impl Emit<'_, '_> {
     }
 
     /// Takes what a function gave that may have been left: then the one being printed is left, too, and so it is if
-    /// strangers changed what it relies on itself. `base` is where results on the stack are.
+    /// strangers changed what it relies on itself. `recorded`: the call is among those under way. `base` is where results
+    /// on the stack are.
     fn take_or_leave(
         &mut self,
         f: FuncId,
         name: &str,
         site: &str,
-        step: Option<Step>,
+        (step, recorded): (Option<Step>, bool),
         base: Option<&str>,
     ) {
         let Some(step) = step else {
@@ -1002,7 +1004,7 @@ impl Emit<'_, '_> {
         let given = format!(
             "match r {{ Ok(r) => {results}, Err(e) => vm.given(e).map_err(|e| vm.at(e, {site})) }}"
         );
-        let left = self.leave_with(step, &given, true);
+        let left = self.leave_with(step, &given, recorded);
         self.line(&format!(
             "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",
             self.cur
@@ -1015,7 +1017,7 @@ impl Emit<'_, '_> {
         codes: &[String],
         site: &str,
         name: &str,
-        step: Option<Step>,
+        (step, recorded): (Option<Step>, bool),
         base: Option<&str>,
     ) {
         // The arguments are read before the state is given up.
@@ -1045,7 +1047,7 @@ impl Emit<'_, '_> {
             true => self.line(&format!(
                 "let {name} = match {MARK}R{f}{END}r{MARK}E{f}{END} {{ Ok(r) => r, {PROTECTED} }};"
             )),
-            false if step.is_some() => self.take_or_leave(f, name, site, step, base),
+            false if step.is_some() => self.take_or_leave(f, name, site, (step, recorded), base),
             false => self.line(&format!("let {name} = r{MARK}w{f},{site}{END};")),
         }
     }

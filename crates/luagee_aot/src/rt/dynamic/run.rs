@@ -412,6 +412,7 @@ impl Activation {
                 // Compiled code does not know the variables of a function that runs again.
                 if !self.fresh || whose == Whose::Captured {
                     let value = vm.stack[vm.top - 1];
+                    vm.storing_at(&self.site());
                     vm.stray_variable(var as usize, value)?;
                 }
             }
@@ -547,6 +548,7 @@ impl Activation {
             Op::Field(place) => {
                 let (value, key) = (vm.pop(), vm.pop());
                 let table = vm.stack[self.place(place)];
+                vm.storing_at(&self.site());
                 vm.set(table, key, value)
                     .map_err(|e| vm.at(e, &self.site()))?;
             }
@@ -789,6 +791,7 @@ impl Activation {
         } else {
             form.number
         };
+        vm.storing_at(&self.site());
         let table = vm.make_form(form, (class, index), first)?;
         vm.top = first;
         vm.push(table)
