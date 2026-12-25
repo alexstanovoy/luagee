@@ -33,7 +33,7 @@ impl Emit<'_, '_> {
             return None;
         }
         match e.kind {
-            Kind::Num(n) => Some(self.constant(Value::num(n), &ty)),
+            Kind::Num(n) => Some(self.constant(Value::canonical_num(n), &ty)),
             _ => self.only_value(&ty),
         }
     }

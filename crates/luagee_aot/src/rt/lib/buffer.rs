@@ -9,7 +9,7 @@ use super::super::call::{Args, Entry};
 use super::super::error::R;
 use super::super::facts::DECODED_METAS;
 use super::super::fuel::BYTES;
-use super::super::num::{self, NAN};
+use super::super::num;
 use super::super::string::INTERNED;
 use super::super::value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 use super::super::{Text, Tm, UserData, Vm};
@@ -528,7 +528,7 @@ impl Codec {
             _ if value.is_num() => {
                 let n = value.f();
                 let mut form = [TAG_NUM as u8; 9];
-                form[1..].copy_from_slice(&(if n.is_nan() { NAN } else { n }).to_le_bytes());
+                form[1..].copy_from_slice(&num::canonical(n).to_le_bytes());
                 vm.add(out, &form)
             }
             _ if value.is_str() => {
@@ -642,8 +642,7 @@ impl Codec {
                     .iter()
                     .rev()
                     .fold(0, |n, b| n << 8 | u64::from(*b));
-                let n = f64::from_bits(n);
-                Ok(Value::num(if n.is_nan() { NAN } else { n }))
+                Ok(Value::canonical_num(f64::from_bits(n)))
             }
             TAG_DICT_STR => self.known(vm, self.strings, input),
             tag @ TAG_TABLE..=TAG_DICT_META => self.read_table(vm, input, tag, depth),

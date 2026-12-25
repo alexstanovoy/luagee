@@ -154,7 +154,7 @@ fn random(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn randomseed(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let seed = vm.check_num(a, 0)?;
-    let seed = if seed.is_nan() { num::NAN } else { seed };
+    let seed = num::canonical(seed);
     vm.x.random.seed(seed.to_bits());
     Ok(0)
 }

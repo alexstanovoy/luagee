@@ -13,6 +13,12 @@ pub use luagee::number::{
 /// The one NaN whose bits a program can see (seeds and serialized numbers).
 pub const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 
+/// Replaces any NaN payload with [`NAN`], which sits strictly below every value tag.
+#[inline(always)]
+pub const fn canonical(n: f64) -> f64 {
+    if n.is_nan() { NAN } else { n }
+}
+
 /// 3 * 2^51: a double this large has its last bit worth one, so adding an integer of at most 2^51 to it leaves that
 /// integer in the low bits.
 const UNITS: f64 = 6_755_399_441_055_744.0;

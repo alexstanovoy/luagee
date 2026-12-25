@@ -379,7 +379,7 @@ impl Kind {
         }
         if has(HAS_NUMBER) {
             known.push(match self.low == self.high {
-                true => Known::Exactly(Value::num(self.low)),
+                true => Known::Exactly(Value::canonical_num(self.low)),
                 false if has(FRACTIONS) => Known::Kind("number"),
                 false => Known::Kind("whole number"),
             });

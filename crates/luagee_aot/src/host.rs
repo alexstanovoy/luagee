@@ -94,7 +94,7 @@ impl From<Value> for rt::Value {
         match v {
             Value::Nil => rt::NIL,
             Value::Boolean(b) => rt::Value::bool(b),
-            Value::Number(n) => rt::Value::num(n),
+            Value::Number(n) => rt::Value::canonical_num(n),
             Value::String(StrId(v))
             | Value::Table(TableId(v))
             | Value::Function(FuncId(v))
@@ -1177,5 +1177,65 @@ fn runtime(message: &str) -> Error {
     Error::Runtime {
         message: message.to_owned(),
         traceback: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_value_conversion_canonicalizes_all_tagged_range_nans() {
+        let crafted_nans: &[u64] = &[
+            0x7ff0_0000_0000_0001,
+            0x7ff8_0000_0000_0000,
+            0x7ff8_0000_0000_0001,
+            0xfff0_0000_0000_0001,
+            0xfff8_0000_0000_0000,
+            0xfff8_ffff_ffff_ffff,
+            0xfff9_0000_0000_0000,
+            0xfff9_0000_0000_0001,
+            0xfff9_0000_0000_0002,
+            0xfffa_0000_0000_0000,
+            0xfffa_0001_0000_0041,
+            0xfffb_0000_0000_0000,
+            0xfffb_0001_0000_0001,
+            0xfffc_0000_0000_0000,
+            0xfffc_0000_0000_0001,
+            0xfffc_0000_7fff_ffff,
+            0xfffd_0000_0000_0001,
+            0xfffe_0000_0000_0000,
+            0xffff_0000_0000_0000,
+            0xffff_8000_0000_0000,
+            0xffff_ffff_ffff_ffff,
+        ];
+        for &bits in crafted_nans {
+            let rv = rt::Value::from(Value::Number(f64::from_bits(bits)));
+            assert!(rv.is_num(), "bits {bits:#018x} forged non-number {rv:?}");
+            assert_eq!(
+                rv.0,
+                rt::num::NAN.to_bits(),
+                "bits {bits:#018x} not canonical"
+            );
+            assert_eq!(rv.type_name(), "number");
+            assert!(rv.f().is_nan());
+        }
+        // Finite numbers, signed zero, subnormals, and infinities preserve exact bit patterns.
+        for &n in &[
+            0.0_f64,
+            -0.0_f64,
+            1.0,
+            -1.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let rv = rt::Value::from(Value::Number(n));
+            assert!(rv.is_num());
+            assert_eq!(rv.0, n.to_bits());
+        }
     }
 }

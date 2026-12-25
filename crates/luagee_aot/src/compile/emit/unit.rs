@@ -882,7 +882,7 @@ impl Lower<'_, '_, '_> {
         match &e.kind {
             Kind::Nil => _ = self.op(Op::Constant(rt::NIL)),
             Kind::Bool(b) => _ = self.op(Op::Constant(Value::bool(*b))),
-            Kind::Num(n) => _ = self.op(Op::Constant(Value::num(*n))),
+            Kind::Num(n) => _ = self.op(Op::Constant(Value::canonical_num(*n))),
             Kind::Str(text) => {
                 let number = self.text(text);
                 self.op(Op::Text(number));

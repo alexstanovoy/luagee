@@ -39,6 +39,7 @@ scripts!(
     MEMORY "memory",
     MIRROR "mirror",
     MODULES "modules",
+    NAN "nan",
     OBJECTS "objects",
     OUTPUT "output",
     POWERS "powers",
@@ -62,6 +63,7 @@ type Subscribed = Arc<Mutex<HashMap<String, Value>>>;
 struct World {
     lua: Lua,
     subscribed: Subscribed,
+    nan_bits: Arc<Mutex<u64>>,
 }
 
 #[cfg(feature = "interpreter")]
@@ -89,13 +91,14 @@ impl World {
     fn over(program: &str, limits: Limits, hash: [u64; 2]) -> World {
         let mut lua = interpreter(limits, Keys { hash, random: 7 }, program);
         let subscribed = Subscribed::default();
-        for (name, function) in functions(&subscribed) {
+        let nan_bits = Arc::new(Mutex::new(f64::NAN.to_bits()));
+        for (name, function) in functions(&subscribed, &nan_bits) {
             let function = lua.function(name, function).expect("a function");
             lua.set_global(name, function).expect("a global");
         }
         open_points(&mut lua).expect("the points");
         open_mirror(&mut lua, &subscribed).expect("the mirror");
-        World { lua, subscribed }
+        World { lua, subscribed, nan_bits }
     }
 
     fn exec(&mut self, (name, text): Script, args: &[Value]) -> Result<Vec<Value>, Error> {
@@ -156,12 +159,16 @@ fn message(result: Result<Vec<Value>, Error>) -> String {
     }
 }
 
-fn functions(subscribed: &Subscribed) -> [(&'static str, HostFunction); 7] {
-    let (kept, called) = (subscribed.clone(), subscribed.clone());
+fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 8] {
+    let (kept, called, given_nan) = (subscribed.clone(), subscribed.clone(), nan_bits.clone());
     [
         ("Double", Arc::new(|vm, args| {
             let n = vm.check_number(args, 0)?;
             vm.results(&[Value::Number(n * 2.0)])
+        })),
+        ("GiveNan", Arc::new(move |vm, _| {
+            let bits = *given_nan.lock().expect("nan bits");
+            vm.results(&[Value::Number(f64::from_bits(bits))])
         })),
         ("Shout", Arc::new(|vm, args| {
             let text = vm.check_string(args, 0)?;
@@ -1485,5 +1492,111 @@ fn a_program_that_does_not_count_fuel_spends_none_and_never_runs_out() {
         let (given, spent) = world.lua.call_with_budget(chunk, &[Value::Number(500.0)], 10, Limit::FuelPerCall, true);
         assert_eq!((given.expect("the counts")[0], spent), (Value::Number(13.0), 0));
         assert_eq!(world.lua.tick_fuel_left(), limits().fuel_per_tick);
+    });
+}
+
+#[test]
+fn crafted_nan_payloads_cannot_forge_tagged_values_at_host_boundary() {
+    let patterns: &[u64] = &[
+        0x7ff0_0000_0000_0001, // positive sNaN
+        0x7ff8_0000_0000_0000, // canonical positive qNaN
+        0x7ff8_0000_0000_0001, // positive qNaN with payload
+        0xfff0_0000_0000_0001, // negative sNaN
+        0xfff8_0000_0000_0000, // canonical negative qNaN
+        0xfff8_ffff_ffff_ffff, // highest NaN below tagged range
+        0xfff9_0000_0000_0000, // tagged nil bit pattern
+        0xfff9_0000_0000_0001, // tagged false bit pattern
+        0xfff9_0000_0000_0002, // tagged true bit pattern
+        0xfffa_0000_0000_0000, // tagged empty short string
+        0xfffa_0001_0000_0041, // tagged short string "A"
+        0xfffb_0000_0000_0000, // tagged heap string index 0
+        0xfffb_0001_0000_0001, // tagged long string
+        0xfffc_0000_0000_0000, // tagged table index 0 (globals)
+        0xfffc_0000_0000_0001, // tagged table index 1
+        0xfffc_0000_7fff_ffff, // tagged out-of-bounds table index
+        0xfffd_0000_0000_0001, // tagged function index 1
+        0xfffd_0000_7fff_ffff, // tagged out-of-bounds function index
+        0xfffe_0000_0000_0000, // tagged userdata index 0
+        0xfffe_0000_7fff_ffff, // tagged out-of-bounds userdata index
+        0xffff_0000_0000_0000, // tagged thread index 0
+        0xffff_8000_0000_0000, // tagged cell index 0
+        0xffff_ffff_ffff_ffff, // all-ones NaN
+    ];
+
+    with(|world| {
+        for &bits in patterns {
+            let crafted = f64::from_bits(bits);
+            assert!(crafted.is_nan(), "pattern {bits:#018x} must be NaN");
+            let value = Value::Number(crafted);
+
+            world.lua.set_global("Mode", value).expect("set_global accepts NaN");
+            let tbl = {
+                let vm = &mut world.lua.vm();
+                let tbl = vm.new_table().expect("table");
+                vm.raw_set_field(tbl, b"v", value).expect("raw_set_field accepts NaN");
+                vm.raw_set_i(tbl, 1, value).expect("raw_set_i accepts NaN");
+                // Crafted NaN keys must be rejected as NaN, never treated as nil/bool/table/string.
+                assert!(
+                    vm.raw_set(tbl, value, Value::Number(1.0)).is_err(),
+                    "raw_set must reject NaN key {bits:#018x}"
+                );
+                assert_eq!(
+                    vm.raw_get(tbl, value).expect("raw_get with NaN key"),
+                    Value::Nil,
+                    "raw_get with NaN key {bits:#018x} must return nil"
+                );
+                assert!(
+                    vm.raw_next(tbl, value).is_err(),
+                    "raw_next must reject NaN key {bits:#018x}"
+                );
+                assert_eq!(
+                    vm.get_metatable(value),
+                    None,
+                    "get_metatable on NaN {bits:#018x} must return None"
+                );
+                tbl
+            };
+
+            *world.nan_bits.lock().expect("nan bits") = bits;
+
+            let out = world
+                .exec(NAN, &[value, Value::Table(tbl)])
+                .unwrap_or_else(|e| panic!("pattern {bits:#018x} failed: {e:?}"));
+            assert_eq!(out.len(), 20, "pattern {bits:#018x}");
+            for channel in 0..5 {
+                let base = channel * 3;
+                assert_eq!(
+                    world.text(out[base]),
+                    "number",
+                    "channel {channel} type mismatch for {bits:#018x}"
+                );
+                assert_eq!(
+                    out[base + 1],
+                    Value::Boolean(true),
+                    "channel {channel} (x ~= x) mismatch for {bits:#018x}"
+                );
+                assert_eq!(
+                    world.text(out[base + 2]),
+                    "nan",
+                    "channel {channel} tostring mismatch for {bits:#018x}"
+                );
+                match out[15 + channel] {
+                    Value::Number(n) => assert!(n.is_nan(), "channel {channel} return not NaN for {bits:#018x}"),
+                    other => panic!("channel {channel} returned {other:?} for {bits:#018x}"),
+                }
+            }
+
+            // Calling a crafted NaN must fail as attempting to call a number, never dispatch a function.
+            let called = world.lua.call(value, &[]);
+            assert!(
+                called.is_err(),
+                "calling NaN {bits:#018x} must fail, got {called:?}"
+            );
+
+            // Pinning, collecting, and unpinning must never treat NaN payload as a collectable handle.
+            world.lua.pin(value).expect("pin NaN");
+            world.lua.collect().expect("collect with pinned NaN");
+            assert_eq!(world.lua.unpin(value), Ok(true), "unpin NaN {bits:#018x}");
+        }
     });
 }

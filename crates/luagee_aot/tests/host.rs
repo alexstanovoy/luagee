@@ -9,10 +9,11 @@ use luagee_aot::compile::emit::Options;
 use luagee_aot::compile::{Entry, Folders, Given, Host, Source, compile_hosted};
 
 /// What the host sets before the program runs, and what it takes from it by name.
-const FUNCTIONS: [&str; 8] = [
+const FUNCTIONS: [&str; 9] = [
     "Call",
     "Charge",
     "Double",
+    "GiveNan",
     "List",
     "Point",
     "Refuse",

@@ -304,7 +304,7 @@ impl Plan {
             return Some(Value::bool(ty.has(ty::TRUE)));
         }
         if ty.only(NUM) {
-            return ty.num.constant().map(Value::num);
+            return ty.num.constant().map(Value::canonical_num);
         }
         let obj = ty.single()?;
         if obj >= BUILTIN {

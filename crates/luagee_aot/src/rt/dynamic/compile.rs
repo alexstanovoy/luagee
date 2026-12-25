@@ -690,7 +690,7 @@ impl Compiler<'_> {
             ExprKind::Nil => _ = self.emit(Op::Constant(NIL), line, 1),
             ExprKind::True => _ = self.emit(Op::Constant(Value::bool(true)), line, 1),
             ExprKind::False => _ = self.emit(Op::Constant(Value::bool(false)), line, 1),
-            ExprKind::Number(n) => _ = self.emit(Op::Constant(Value::num(*n)), line, 1),
+            ExprKind::Number(n) => _ = self.emit(Op::Constant(Value::canonical_num(*n)), line, 1),
             ExprKind::String(text) => {
                 let number = self.text(text);
                 self.emit(Op::Text(number), line, 1);

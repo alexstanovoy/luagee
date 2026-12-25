@@ -31,7 +31,18 @@ pub const SHORT_MAX: usize = 5;
 impl Value {
     #[inline(always)]
     pub const fn num(n: f64) -> Value {
-        Value(n.to_bits())
+        let bits = n.to_bits();
+        debug_assert!(
+            bits < TAGGED,
+            "non-canonical NaN bits collide with value tags"
+        );
+        Value(bits)
+    }
+
+    /// Wraps an arbitrary `f64`, canonicalizing any NaN so no payload can collide with a value tag.
+    #[inline(always)]
+    pub const fn canonical_num(n: f64) -> Value {
+        Value(super::num::canonical(n).to_bits())
     }
 
     #[inline(always)]

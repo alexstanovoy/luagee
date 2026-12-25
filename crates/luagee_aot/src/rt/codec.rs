@@ -40,7 +40,7 @@ impl Writer {
             self.wide(whole.unsigned_abs() << 2 | u64::from(whole < 0) << 1);
         } else {
             self.number(1);
-            self.wide(n.to_bits());
+            self.wide(num::canonical(n).to_bits());
         }
     }
 
@@ -106,7 +106,7 @@ impl Reader {
 
     pub fn float(&mut self) -> f64 {
         match self.wide() {
-            1 => f64::from_bits(self.wide()),
+            1 => num::canonical(f64::from_bits(self.wide())),
             n if n & 2 != 0 => num::neg((n >> 2) as f64),
             n => (n >> 2) as f64,
         }
