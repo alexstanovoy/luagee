@@ -889,14 +889,13 @@ impl Plan {
         roots: &HashMap<VarId, usize>,
         (lives, scopes): (&[Lived], &[Lived]),
     ) -> bool {
-        const OBJECTS: u16 = ty::TABLE | ty::FUNC | ty::USER | ty::THREAD;
         let is_held =
             !self.funcs[f].ups.is_empty() || self.is_pinned(&Ty::obj(FUNCTION + f as Obj));
         let mut others = lives.iter().zip(scopes).filter(|((v, _), _)| {
             let plan = &self.vars[*v];
             let is_static = matches!(plan.store, Store::Static(_));
             let is_kept = is_static || self.is_pinned(&plan.ty) || roots.contains_key(v);
-            !is_kept && plan.ty.has(OBJECTS)
+            !is_kept && plan.ty.may_be_lost()
         });
         !is_held && !polls.is_empty()
             || others.any(|((_, (start, end)), (_, (_, until)))| {

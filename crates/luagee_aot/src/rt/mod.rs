@@ -531,7 +531,7 @@ impl Vm {
         if let Some(loading) = program.loading {
             let library = vm.tables.iter_mut().zip(loading.watched.library);
             library.for_each(|(table, number)| table.layout = *number);
-            if loading.watched.hasty {
+            if loading.watched.minding {
                 vm.x.observers = gc::Observers::None;
             }
         }

@@ -228,3 +228,43 @@ run("getmetatable(model).__gc = function() gone = gone + 1 end")
 print(parameter(newproxy(model)), gone)
 collectgarbage()
 print(gone)
+
+--- what a variable or an expression held goes with it once a table became weak
+run("function nothing() end")
+local function lots() for i = 1, 200 do local s = ("a"):rep(8000) .. i end return 1 end
+local function small() local n = 0 for i = 1, 3 do local s = ("b"):rep(10) .. i n = n + #s end return n end
+local function there() return rawget(list, 1) ~= nil end
+local function put(x, n) rawset(list, 1, x) return n end
+local function use(x) rawset(list, 1, x) x = nil lots() return there() end
+local function third(a, b, c) return c end
+local function shapes(k)
+  return {
+    { "block", function(n) do local x = { k } small() rawset(list, 1, x) end lots() return there() end },
+    { "branch", function(n) if n then local x = { k } small() rawset(list, 1, x) end lots() return there() end },
+    { "counting", function(n) for i = 1, 2 do local x = { k } small() rawset(list, 1, x) end lots() return there() end },
+    { "leaving", function(n) while true do local x = { k } small() rawset(list, 1, x) if n then break end end lots() return there() end },
+    { "jumping", function(n) if n then local x = { k } small() rawset(list, 1, x) goto done end ::done:: lots() return there() end },
+    { "round", function(n)
+      local found
+      for i = 1, 3 do lots() found = there() local x = { k } small() rawset(list, 1, x) end
+      return found
+    end },
+    { "round with loaded code", function(n)
+      local found
+      for i = 1, 3 do nothing() lots() found = there() local x = { k } small() rawset(list, 1, x) end
+      return found
+    end },
+    { "replacing", function(n) local x = { k } small() rawset(list, 1, x) x = n lots() return there(), x end },
+    { "closure", function(n) do local x = function() return k end small() rawset(list, 1, x) end lots() return there() end },
+    { "statement", function(n) put({ k }, small()) lots() return there() end },
+    { "argument", function(n) local found = third(put({ k }, small()), lots(), there()) return found end },
+    { "condition", function(n) if not put({ k }, small()) then return 1 elseif lots() then return there() end end },
+    { "callee", function(n) local found = use({ k }, small()) return found end },
+  }
+end
+local before = shapes(1)
+local function all(shapes) for i = 1, #shapes do print(shapes[i][1], shapes[i][2](i)) end end
+all(before)
+run("getmetatable(list).__mode = 'v'")
+all(before)
+all(shapes(2))

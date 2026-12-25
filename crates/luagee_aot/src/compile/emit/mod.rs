@@ -176,6 +176,8 @@ pub struct Emit<'a, 'f> {
     outermost: bool,
     /// Somebody may see what the collector took before the innermost loop is over, or the function.
     shown: bool,
+    /// The functions in which a slot holds something for longer than its variable, as nobody could see that.
+    lingering: BTreeSet<FuncId>,
     /// What the next call printed is for.
     wanted: Wanted,
     /// The call being printed is in tail position: its errors are its caller's caller's.
@@ -293,6 +295,7 @@ impl<'a, 'f> Emit<'a, 'f> {
             jumps: HashMap::default(),
             outermost: false,
             shown: false,
+            lingering: BTreeSet::new(),
             wanted: Wanted::default(),
             in_tail: false,
             protecting: None,
@@ -433,7 +436,7 @@ impl Emit<'_, '_> {
         }
         if plan.funcs[f].collects && self.needs_self(f) {
             // Whoever called it may hold it no longer.
-            self.protect(&Val {
+            self.put_in_slot(&Val {
                 code: "me".to_owned(),
                 repr: Repr::Value,
                 ty: Ty::BOTTOM,
@@ -716,13 +719,21 @@ impl Emit<'_, '_> {
     /// Keeps a value no variable holds while the code after it runs; the slots are free again after the statement.
     fn protect(&mut self, val: &Val) {
         if self.holds_object(val) {
-            let slot = self.slots;
-            self.slots += 1;
-            self.peak = self.peak.max(self.slots);
-            self.most_slots = self.most_slots.max(self.slots);
-            self.text.vm = true;
-            self.line(&format!("vm.stack[fp + {slot}] = {};", val.code));
+            self.put_in_slot(val);
+            if self.minds_slots() && (val.ty.is_bottom() || val.ty.may_be_lost()) {
+                // It stays for as long as the statement runs, also when whoever took it has let go of it.
+                self.lingering.insert(self.cur);
+            }
         }
+    }
+
+    fn put_in_slot(&mut self, val: &Val) {
+        let slot = self.slots;
+        self.slots += 1;
+        self.peak = self.peak.max(self.slots);
+        self.most_slots = self.most_slots.max(self.slots);
+        self.text.vm = true;
+        self.line(&format!("vm.stack[fp + {slot}] = {};", val.code));
     }
 
     fn poll(&mut self, live: Vec<String>) {
@@ -902,6 +913,14 @@ impl Emit<'_, '_> {
         if falls && shown {
             self.forget(statement, slots..self.peak);
         }
+        // A round begins with what the last one left there.
+        if falls && !shown || statement.is_loop() {
+            let mut vars = Vec::new();
+            if self.minds_slots() {
+                statement.declared(&mut vars);
+            }
+            self.linger(&vars);
+        }
         self.peak = self.peak.max(outer);
         self.slots = slots;
         falls
@@ -921,6 +940,21 @@ impl Emit<'_, '_> {
         for slot in slots {
             self.text.vm = true;
             self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
+        }
+    }
+
+    /// Whether it matters which functions leave something in a slot: strangers may make a table weak, in a program that
+    /// has none itself.
+    fn minds_slots(&self) -> bool {
+        self.flow.loads_more() && !self.plan.lexical
+    }
+
+    /// Notes that some variables are gone, and their slots are not cleared.
+    fn linger(&mut self, vars: &[VarId]) {
+        let roots = &self.plan.funcs[self.cur].root_of;
+        let holds = |var: &VarId| roots.contains_key(var) && self.plan.vars[*var].ty.may_be_lost();
+        if self.minds_slots() && vars.iter().any(holds) {
+            self.lingering.insert(self.cur);
         }
     }
 
@@ -1005,6 +1039,8 @@ impl Emit<'_, '_> {
                 return false;
             }
             Stat::Goto(label) => {
+                // It leaves blocks before their slots are cleared.
+                self.linger(&self.scope.clone());
                 let (jump, back) = self.jumps[label].clone();
                 if let Some(id) = back {
                     self.round(id, 1);
@@ -1046,6 +1082,8 @@ impl Emit<'_, '_> {
         self.scope.push(var);
         if self.shown || val.ty.only(NIL) {
             self.let_go(var);
+        } else if let Some(old) = self.flow.hir.vars[var].replaces {
+            self.linger(&[old]);
         }
         if self.is_placeless(var) {
             return;
@@ -1976,15 +2014,17 @@ impl Emit<'_, '_> {
         let units = std::mem::take(&mut self.units);
         let entered = self.entered.union(&self.by_value).copied().collect();
         let finalizers = std::mem::take(&mut self.finalizers);
-        let facts = facts::told(flow, plan, &looks, (&entered, &finalizers), &mut |name| {
-            self.key_value(name).0
-        });
+        let mut minding = std::mem::take(&mut self.lingering);
+        minding.extend(&plan.hasty);
+        let minding: Vec<FuncId> = minding.into_iter().collect();
+        let told = (&entered, &finalizers, &minding[..]);
+        let facts = facts::told(flow, plan, &looks, told, &mut |name| self.key_value(name).0);
         let library = facts::library_numbers(plan);
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nhasty: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nminding: {},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
             bytes(&facts),
-            !plan.hasty.is_empty(),
+            !minding.is_empty(),
             bytes(&own::write_all(&units)),
             1 + self.strings.len(),
             entries.collect::<String>()

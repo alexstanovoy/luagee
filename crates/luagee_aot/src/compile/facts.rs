@@ -52,6 +52,8 @@ pub struct Facts<'a, 'f> {
     entered: &'a HashSet<FuncId>,
     /// Those the collector may call in the middle of compiled code.
     finalizers: &'a HashSet<FuncId>,
+    /// Those that go by it that nobody sees the collector at work.
+    minding: &'a [FuncId],
     /// By place: the functions that rely on it.
     needed: BTreeMap<LocId, BTreeSet<FuncId>>,
     absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>>,
@@ -64,7 +66,7 @@ pub fn told(
     flow: &Flow<'_>,
     plan: &Plan,
     looks: &Looks,
-    (entered, finalizers): (&HashSet<FuncId>, &HashSet<FuncId>),
+    (entered, finalizers, minding): (&HashSet<FuncId>, &HashSet<FuncId>, &[FuncId]),
     value_of: &mut dyn FnMut(&Name) -> u64,
 ) -> Vec<u8> {
     let mut needed: BTreeMap<LocId, BTreeSet<FuncId>> = BTreeMap::new();
@@ -89,6 +91,7 @@ pub fn told(
         known: HashMap::default(),
         entered,
         finalizers,
+        minding,
         needed,
         absent,
         value_of,
@@ -331,13 +334,13 @@ impl Facts<'_, '_> {
                 out.number(0);
             }
         }
-        if self.plan.hasty.is_empty() {
+        if self.minding.is_empty() {
             return out.number(0);
         }
         out.number((told::SPECIAL + told::OBSERVERS) * 2);
         let nothing = self.kind(&Ty::NIL);
         out.number(nothing);
-        out.functions(&self.plan.hasty);
+        out.functions(self.minding);
     }
 
     // --- functions ------------------------------------------------------------------------------------------

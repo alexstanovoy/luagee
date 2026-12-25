@@ -96,8 +96,9 @@ pub enum Way {
 pub struct Watched {
     /// The facts.
     pub facts: &'static [u8],
-    /// Whether some compiled functions leave things to the collector that are still in use.
-    pub hasty: bool,
+    /// Whether some compiled functions go by it that nobody sees the collector at work: they leave things to it that are
+    /// still in use, or keep some that are not.
+    pub minding: bool,
     /// The numbers of the library's tables, by their indexes.
     pub library: &'static [u32],
     /// Its functions, for the evaluator.
@@ -735,8 +736,8 @@ impl Vm {
         })
     }
 
-    /// There are weak tables or finalizers from here on. No compiled function that leaves things to the collector too
-    /// early runs any more: those under way all wait for code that may be anybody's, and are left after that.
+    /// There are weak tables or finalizers from here on. No compiled function runs any more that leaves things to the
+    /// collector too early or too late: those under way all wait for code that may be anybody's, and are left after that.
     fn expect_observers(&mut self, watch: &mut Watch, value: Value) {
         self.x.observers = Observers::Expected;
         self.hold_against(watch, watch.specials[OBSERVERS], value);

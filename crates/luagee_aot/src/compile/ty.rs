@@ -653,6 +653,11 @@ impl Ty {
         }
     }
 
+    /// Whether it may be what a weak table loses. Strings are values, and stay.
+    pub fn may_be_lost(&self) -> bool {
+        self.has(TABLE | FUNC | USER | THREAD)
+    }
+
     /// The strings it can be, when all are known.
     pub fn strings(&self) -> Option<&[Name]> {
         if self.has(STR) {
