@@ -7,7 +7,8 @@
 # wasm-audit (the library uses no host clock, environment, threads, randomness or files outside the `fs` loader),
 # fuzz-check (the fuzz targets compile), clippy (all targets and features, -D warnings), test (profile test-release:
 # unit tests, the conformance and hostile corpora, the borrowed suites, the sandbox's bounds; the conformance corpus,
-# the suites and the benchmarks compiled ahead of time by luagee_aot), wasm (luagee, luagee_mlua and the runtime
+# the suites, the benchmarks, and the cross-engine fuel-parity drift harness compiled ahead of time by luagee_aot,
+# recording $GATE_LOGS/fuel-drift.tsv), wasm (luagee, luagee_mlua and the runtime
 # of compiled programs build for wasm32-unknown-unknown without features, warning-free), capi-test (builds luagee_capi
 # cdylib+staticlib, checks exported symbols, compiles and runs c_smoke.c dynamically and statically under
 # -fno-exceptions and -fexceptions), fuzz-smoke (every fuzz target at once, GATE_FUZZ_SECONDS each, seeded from the
@@ -43,12 +44,42 @@ step() { # name command...
     grep -E '^test result' "$logs/$name.log" | awk '{p += $4; f += $6; i += $8} END {if (NR) print "   " p " passed, " f " failed, " i " ignored"}'
 }
 
+fuel_drift_summary() {
+    local report=$1
+    if [ ! -s "$report" ]; then
+        echo "GATE-FAIL fuel-drift (missing report: $report)"
+        exit 1
+    fi
+    python3 -I - "$report" <<'PY'
+import csv
+import sys
+
+with open(sys.argv[1], newline="") as handle:
+    rows = list(csv.DictReader(handle, delimiter="\t"))
+for cls in ("in_contract", "observes_gc"):
+    subset = [row for row in rows if row["contract"] == cls]
+    if not subset:
+        continue
+    exact = sum(1 for row in subset if row["exact_match"] == "true")
+    drifts = sorted(float(row["max_rel_drift_pct"]) for row in subset)
+    mid = len(drifts) // 2
+    median = drifts[mid] if len(drifts) % 2 else (drifts[mid - 1] + drifts[mid]) / 2.0
+    worst = max(subset, key=lambda row: (float(row["max_rel_drift_pct"]), int(row["max_abs_delta"])))
+    print(
+        f"   fuel-drift[{cls}]: n={len(subset)} exact={exact} "
+        f"median={median:.2f}% max={float(worst['max_rel_drift_pct']):.2f}% ({worst['program']})"
+    )
+PY
+}
+
 step ignored-audit tools/ignored_audit.sh
 step bench-tooling python3 -I -m unittest discover -s tools/bench -p 'test_*.py'
 step wasm-audit tools/wasm_audit.sh
 step fuzz-check fuzz/fuzz.sh check
 step clippy cargo clippy --workspace --all-targets --all-features -- -D warnings
-step test cargo test --workspace --profile test-release --all-features
+rm -f "$logs/fuel-drift.tsv"
+step test env LUAGEE_FUEL_DRIFT_REPORT="$logs/fuel-drift.tsv" cargo test --workspace --profile test-release --all-features
+fuel_drift_summary "$logs/fuel-drift.tsv"
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
 step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua -p luagee_aot --no-default-features --target wasm32-unknown-unknown
 step capi-test tools/capi_test.sh
