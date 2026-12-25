@@ -590,6 +590,10 @@ impl Vm {
             true => Way::Compiled,
             false => self.way(f, a, true)?,
         };
+        if way != Way::Compiled {
+            // It is not what that code knows any more: from here on it is anybody's.
+            self.x.threads[co.at()].trust = Trust::None;
+        }
         let body = self.body_of(&place, f, given, way);
         let body =
             body.unwrap_or_else(|| Box::pin(async move { place.with(|vm| vm.call(f, given)) }));

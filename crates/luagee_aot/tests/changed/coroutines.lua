@@ -250,3 +250,19 @@ co = coroutine.create(run([[
 coroutine.resume(co, 2)
 print(debug.traceback(co))
 print(coroutine.resume(co, 3))
+
+--- a coroutine that loaded code starts with what its function is not compiled for
+local function body(f) local n = f() coroutine.yield(n) return n end
+local function one() return 1 end
+co = coroutine.create(body)
+print(run([[
+  local function start() return coroutine.resume(co, function() return "text" end) end
+  local ok, n = start()
+  local i = debug.getinfo(1, "S")
+  print(debug.traceback(co))
+  return ok, n, i.what
+]]))
+print(coroutine.resume(co))
+local fresh = coroutine.create(body)
+print(coroutine.resume(fresh, one))
+print(coroutine.resume(fresh))
