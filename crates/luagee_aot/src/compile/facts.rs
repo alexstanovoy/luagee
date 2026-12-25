@@ -32,6 +32,14 @@ impl Looks {
     pub fn note_absent(&self, c: ClassId, name: &[u8], f: FuncId) {
         self.absent.borrow_mut().insert((c, name.into(), f));
     }
+
+    /// The functions that have looked at anything.
+    #[cfg(test)]
+    pub fn functions(&self) -> BTreeSet<FuncId> {
+        let (places, absent) = (self.places.borrow(), self.absent.borrow());
+        let absent = absent.iter().map(|(.., f)| *f);
+        places.iter().map(|(_, f)| *f).chain(absent).collect()
+    }
 }
 
 /// The facts of a program, by number.

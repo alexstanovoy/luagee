@@ -238,48 +238,7 @@ type Site = (usize, u32, usize, usize);
 
 /// Prints a program.
 pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
-    let mut emit = Emit {
-        flow,
-        plan,
-        options,
-        strings: Vec::new(),
-        keys: HashMap::default(),
-        texts: Vec::new(),
-        text_of: HashMap::default(),
-        sites: Vec::new(),
-        site_of: HashMap::default(),
-        datas: Vec::new(),
-        patterns: Vec::new(),
-        cur: 0,
-        twin: false,
-        text: Text::default(),
-        temps: 0,
-        slots: 0,
-        peak: 0,
-        most_slots: 0,
-        hidden: Vec::new(),
-        early: Vec::new(),
-        again: None,
-        scope: Vec::new(),
-        hoisted: HashSet::default(),
-        loops: Vec::new(),
-        jumps: HashMap::default(),
-        outermost: false,
-        shown: false,
-        wanted: Wanted::default(),
-        in_tail: false,
-        protecting: None,
-        by_value: std::iter::once(flow.main).collect(),
-        entered: HashSet::default(),
-        finalizers: HashSet::default(),
-        single: HashSet::default(),
-        looks: Looks::default(),
-        pure: Default::default(),
-        leaving: Exits::default(),
-        step: None,
-        asked: None,
-        units: vec![Code::default(); flow.hir.funcs.len()],
-    };
+    let mut emit = Emit::new(flow, plan, options);
     emit.find_pure();
     for (f, info) in flow.infos.iter().enumerate() {
         if info.callers.iter().any(|caller| !caller.direct) {
@@ -304,7 +263,52 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
     emit.finish(&reached, texts)
 }
 
-impl<'a> Emit<'a, '_> {
+impl<'a, 'f> Emit<'a, 'f> {
+    fn new(flow: &'a Flow<'f>, plan: &'a Plan, options: &'a Options) -> Self {
+        Emit {
+            flow,
+            plan,
+            options,
+            strings: Vec::new(),
+            keys: HashMap::default(),
+            texts: Vec::new(),
+            text_of: HashMap::default(),
+            sites: Vec::new(),
+            site_of: HashMap::default(),
+            datas: Vec::new(),
+            patterns: Vec::new(),
+            cur: 0,
+            twin: false,
+            text: Text::default(),
+            temps: 0,
+            slots: 0,
+            peak: 0,
+            most_slots: 0,
+            hidden: Vec::new(),
+            early: Vec::new(),
+            again: None,
+            scope: Vec::new(),
+            hoisted: HashSet::default(),
+            loops: Vec::new(),
+            jumps: HashMap::default(),
+            outermost: false,
+            shown: false,
+            wanted: Wanted::default(),
+            in_tail: false,
+            protecting: None,
+            by_value: std::iter::once(flow.main).collect(),
+            entered: HashSet::default(),
+            finalizers: HashSet::default(),
+            single: HashSet::default(),
+            looks: Looks::default(),
+            pure: Default::default(),
+            leaving: Exits::default(),
+            step: None,
+            asked: None,
+            units: vec![Code::default(); flow.hir.funcs.len()],
+        }
+    }
+
     /// What a place holds. The function being printed goes by that.
     fn place(&self, loc: LocId) -> &'a Ty {
         self.looks.note(loc, self.cur);

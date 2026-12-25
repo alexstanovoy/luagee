@@ -176,6 +176,10 @@ impl Emit<'_, '_> {
         while changed {
             changed = false;
             for (f, func) in self.flow.hir.funcs.iter().enumerate() {
+                if self.flow.strangers.is_some() {
+                    // What a function goes by here is its own, and through it that of those that call it.
+                    self.cur = f;
+                }
                 let known = self.pure[texts as usize].contains(&f)
                     || self.plan.funcs[f].recursive
                     || !self.flow.infos[f].reached;
@@ -297,4 +301,35 @@ pub(super) fn is_only(ty: &Ty, tags: u16) -> bool {
 /// Whether a table can have every key of a type.
 pub(super) fn is_key(ty: &Ty) -> bool {
     !ty.is_bottom() && !ty.has(NIL) && !(ty.has(NUM) && ty.num.nan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Folders, Source, flow::Flow, meet, plan::Plan, read};
+    use super::super::{Emit, Options};
+
+    #[test]
+    fn what_makes_calls_of_a_function_do_nothing_is_noted_for_that_function() {
+        let text = "\
+Point = {}
+local function new(x) local point = setmetatable({}, Point) point.x = x return point end
+print(new(1).x, new(2).x, loadstring(tostring(1)))
+";
+        let source = Source {
+            name: b"@main.lua".to_vec(),
+            text: text.as_bytes().to_vec(),
+        };
+        let options = Options::default();
+        let (hir, functions) = read(&[&source], luagee::Limits::default()).expect("it is Lua");
+        let mut folders = Folders(Vec::new());
+        let mut flow = Flow::new(hir, functions[0], &mut folders);
+        meet(&mut flow, true, &options);
+        flow.run();
+        let plan = Plan::new(&flow);
+        let mut emit = Emit::new(&flow, &plan, &options);
+        emit.find_pure();
+        let new = functions[0] + 1;
+        assert!(emit.pure.iter().all(|pure| pure.contains(&new)));
+        assert_eq!(emit.looks.functions(), [new].into());
+    }
 }
