@@ -99,7 +99,7 @@ fn load_clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let array = clamp_new_hint(vm.check_integer(args, 0)?);
     let hash = clamp_new_hint(vm.check_integer(args, 1)?);
-    let table = vm.allocate_table(array, hash)?;
+    let table = vm.allocate_table_retry(array, hash)?;
     vm.results_slots(&[SlotVal::Table(table)])
 }
 
@@ -159,7 +159,7 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let copy_work = array_end.saturating_add(live_hash);
     vm.charge_fuel(crate::vm::ALLOCATION_FUEL + fuel::table_slots_scan(copy_work))?;
     crate::work::visit(crate::work::Work::Slots, copy_work);
-    let cloned = vm.heap.clone_table(t, array_end, live_hash)?;
+    let cloned = vm.retry_oom(|vm| vm.heap.clone_table(t, array_end, live_hash))?;
     vm.results_slots(&[SlotVal::Table(cloned)])
 }
 
@@ -228,7 +228,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     vm.heap.weak_dirty = true;
                 }
             } else {
-                set(vm, t, n + 1, value)?;
+                vm.raw_set_checked_retry(t, SlotVal::Number((n + 1) as f64), value)?;
             }
         }
         3 => {
@@ -374,7 +374,7 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 out.extend(vm, separator)?;
             }
         }
-        vm.push_string(out.as_slice())
+        vm.push_string_retry(out.as_slice())
     })
 }
 

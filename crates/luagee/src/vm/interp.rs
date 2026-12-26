@@ -2305,7 +2305,7 @@ impl Vm {
             .is_none_or(|mt| self.heap.table(mt).lacks_tm(crate::table::TM_NEWINDEX));
         if no_newindex {
             let written = self
-                .raw_set_checked(t, key, value)
+                .raw_set_checked_retry(t, key, value)
                 .map_err(|e| self.locate(e, Some(pc)))?;
             if let (Some(slot), Some((proto, site_idx))) = (written, site) {
                 pic_record(&proto.sites[site_idx].pic, slot);
@@ -2398,22 +2398,21 @@ impl Vm {
     fn check_gc_point(&mut self, code: &[Op], pc: usize) -> Result<bool, LuaError> {
         let defer = !self.gc_requested
             && self.gc_stress == super::GcStress::Off
-            && self.heap.memory <= self.heap.cap
+            && self.heap.total_memory() <= self.heap.cap
             && code[pc].clears_condition_temp();
         if defer {
             return Ok(true);
         }
         self.frames.last_mut().expect("a running frame").pc = pc;
         self.gc_point().map_err(|e| self.locate(e, Some(pc)))?;
-        Ok(self.heap.memory >= self.gc_threshold)
+        Ok(self.heap.gc_alloc >= self.gc_threshold)
     }
 
     #[inline(never)]
     fn exec_new_cell(&mut self, base: usize, pc: usize, a: u8) -> Result<(), LuaError> {
         let value = self.stack[base + usize::from(a)];
         let cell = self
-            .heap
-            .new_cell(value)
+            .retry_oom(|vm| vm.heap.new_cell(value))
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[base + usize::from(a)] = SlotVal::Cell(cell);
         Ok(())
@@ -2428,10 +2427,11 @@ impl Vm {
         array: u16,
         hash: u16,
     ) -> Result<(), LuaError> {
-        self.charge_fuel(ALLOCATION_FUEL)
+        let (array, hash) = (usize::from(array), usize::from(hash));
+        self.charge_fuel(ALLOCATION_FUEL + (hash / VALUES_PER_FUEL) as u64)
             .map_err(|e| self.locate(e, Some(pc)))?;
         let t = self
-            .allocate_table(usize::from(array), usize::from(hash))
+            .retry_oom(|vm| vm.heap.new_table(array, hash))
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[base + usize::from(a)] = SlotVal::Table(t);
         Ok(())
@@ -2451,10 +2451,12 @@ impl Vm {
         self.charge_fuel(ALLOCATION_FUEL + k as u64)
             .map_err(|e| self.locate(e, Some(pc)))?;
         let a = base + usize::from(a);
-        let values = &self.stack[a + 1..=a + k];
+        let index_name = self.names.index;
         let t = self
-            .heap
-            .new_record_table(keys, values, self.names.index)
+            .retry_oom(|vm| {
+                let values = &vm.stack[a + 1..=a + k];
+                vm.heap.new_record_table(keys, values, index_name)
+            })
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[a] = SlotVal::Table(t);
         self.stack[a + 1..=a + k].fill(SlotVal::Nil);
@@ -2470,9 +2472,8 @@ impl Vm {
         a: u8,
         index: u32,
     ) -> Result<(), LuaError> {
-        let child = proto.protos[index as usize].clone();
         let f = self
-            .create_closure(base, child)
+            .create_closure(base, &proto.protos[index as usize])
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[base + usize::from(a)] = SlotVal::Function(f);
         Ok(())
@@ -2501,7 +2502,8 @@ impl Vm {
         for i in 0..count {
             let key = SlotVal::Number((start as usize + i) as f64);
             let value = self.stack[t + 1 + i];
-            self.raw_set_checked(id, key, value)
+            self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
+            self.retry_oom(|vm| vm.heap.raw_set_budgeted(id, key, value))
                 .map_err(|e| self.locate(e, Some(pc)))?;
         }
         self.restore_frame_top()
@@ -2576,7 +2578,19 @@ impl Vm {
     ) -> Result<CallStep, LuaError> {
         match object {
             SlotVal::Table(t) if self.heap.table(t).metatable.is_none() => {
-                self.raw_set_checked(t, key, value)
+                match key {
+                    SlotVal::Nil => {
+                        let err = self.error("table index is nil");
+                        return Err(self.locate(err, Some(pc)));
+                    }
+                    SlotVal::Number(n) if n.is_nan() => {
+                        let err = self.error("table index is NaN");
+                        return Err(self.locate(err, Some(pc)));
+                    }
+                    _ => {}
+                }
+                self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
+                self.retry_oom(|vm| vm.heap.raw_set_budgeted(t, key, value))
                     .map_err(|e| self.locate(e, Some(pc)))?;
                 Ok(CallStep::Done)
             }
@@ -2760,13 +2774,13 @@ impl Vm {
             uv_inline: [SlotVal::Nil; 4],
         };
         let mut fuel = self.heap.fuel.left;
-        let mut need_gc = self.heap.memory >= self.gc_threshold;
+        let mut need_gc = self.heap.gc_alloc >= self.gc_threshold;
         macro_rules! synced {
             ($expr:expr) => {{
                 self.heap.fuel.left = fuel;
                 let _r = $expr;
                 fuel = self.heap.fuel.left;
-                need_gc = self.heap.memory >= self.gc_threshold;
+                need_gc = self.heap.gc_alloc >= self.gc_threshold;
                 _r
             }};
         }
@@ -2776,7 +2790,7 @@ impl Vm {
                 match $expr {
                     Ok(value) => {
                         fuel = self.heap.fuel.left;
-                        need_gc = self.heap.memory >= self.gc_threshold;
+                        need_gc = self.heap.gc_alloc >= self.gc_threshold;
                         value
                     }
                     Err(error) => return Err(self.locate(error, Some($pc))),
@@ -3862,37 +3876,45 @@ impl Vm {
         }
     }
 
-    // Closure construction does not reenter execution; keep its temporaries off recursive execution frames.
-    #[inline(never)]
-    fn create_closure(&mut self, base: usize, child: Arc<Proto>) -> Result<LocalHandle, LuaError> {
+    // Closure construction does not reenter execution; its only caller `exec_closure` is `#[inline(never)]`.
+    #[inline]
+    fn create_closure(&mut self, base: usize, child: &Arc<Proto>) -> Result<LocalHandle, LuaError> {
         self.charge_fuel(ALLOCATION_FUEL + (child.captures.len() / VALUES_PER_FUEL) as u64)?;
         let env = self.running_env();
         let function = self.frames.last().expect("a running frame").function;
-        let stack = &self.stack;
         let captures = child.captures.len();
-        self.heap.new_lua_function(captures, |functions| {
-            crate::work::visit(crate::work::Work::Cells, captures);
-            let resolve = |capture: Capture| match capture {
-                Capture::CellReg(r) | Capture::ValueReg(r) => match stack[base + usize::from(r)] {
-                    v @ SlotVal::Cell(_) => v,
-                    other => unreachable!("a captured local lives in a cell, found {other:?}"),
-                },
-                Capture::CellUpval(u) | Capture::ValueUpval(u) => match functions.get(function) {
-                    Function::Lua { upvalues, .. } => upvalues.as_slice()[usize::from(u)],
-                    Function::Native { .. } => unreachable!("a Lua frame"),
-                },
-            };
-            let upvalues = match &*child.captures {
-                [] => LuaUpvalues::Empty,
-                [c0] => LuaUpvalues::One(resolve(*c0)),
-                [c0, c1] => LuaUpvalues::Two([resolve(*c0), resolve(*c1)]),
-                cs => LuaUpvalues::Heap(cs.iter().map(|&c| resolve(c)).collect()),
-            };
-            Function::Lua {
-                proto: child,
-                upvalues,
-                env,
-            }
+        self.retry_oom(|vm| {
+            let stack = &vm.stack;
+            vm.heap.new_lua_function(captures, |functions| {
+                crate::work::visit(crate::work::Work::Cells, captures);
+                let resolve = |capture: Capture| match capture {
+                    Capture::CellReg(r) | Capture::ValueReg(r) => {
+                        match stack[base + usize::from(r)] {
+                            v @ SlotVal::Cell(_) => v,
+                            other => {
+                                unreachable!("a captured local lives in a cell, found {other:?}")
+                            }
+                        }
+                    }
+                    Capture::CellUpval(u) | Capture::ValueUpval(u) => {
+                        match functions.get(function) {
+                            Function::Lua { upvalues, .. } => upvalues.as_slice()[usize::from(u)],
+                            Function::Native { .. } => unreachable!("a Lua frame"),
+                        }
+                    }
+                };
+                let upvalues = match &*child.captures {
+                    [] => LuaUpvalues::Empty,
+                    [c0] => LuaUpvalues::One(resolve(*c0)),
+                    [c0, c1] => LuaUpvalues::Two([resolve(*c0), resolve(*c1)]),
+                    cs => LuaUpvalues::Heap(cs.iter().map(|&c| resolve(c)).collect()),
+                };
+                Function::Lua {
+                    proto: Arc::clone(child),
+                    upvalues,
+                    env,
+                }
+            })
         })
     }
 

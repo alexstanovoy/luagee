@@ -421,10 +421,13 @@ impl Table {
     #[must_use]
     pub(super) fn rehash(&mut self, front: usize, seed: Seed, spare: &mut Spare) -> bool {
         let live = self.entries().iter().filter(|e| e.value != NIL).count();
-        let capacity = (live + front + 1)
-            .next_power_of_two()
-            .max(4)
-            .max(self.hash.len());
+        let Some(needed) = live.checked_add(front).and_then(|n| n.checked_add(1)) else {
+            return false;
+        };
+        let Some(capacity) = luagee_core::table::rehash_hash_capacity(needed, self.hash.len())
+        else {
+            return false;
+        };
         if !spare.allows::<Entry>(capacity - self.hash.len()) {
             return false;
         }

@@ -2113,7 +2113,7 @@ mod tests {
                 t.k = { tag = 42 }
                 do
                     local junk = {}
-                    for i = 1, 200 do junk[i] = string.rep('x', 128) end
+                    for i = 1, 200 do junk[i] = string.rep('x', 128) .. i end
                 end
                 return t
             ";

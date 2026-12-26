@@ -70,6 +70,14 @@ pub const fn gcinfo_kb(memory_bytes: i64) -> i64 {
     memory_bytes / 1024
 }
 
+/// Formats an opaque object pointer identity (`0x` + 1-hex-digit type tag + 16 lowercase hex digits, 19 bytes)
+/// shared by `tostring` and `string.format("%p", ...)` so object widths match across engines.
+#[inline]
+#[must_use]
+pub fn format_object_identity(tag: u8, payload: u64) -> String {
+    format!("0x{tag:x}{payload:016x}")
+}
+
 /// Resolves a numeric `select(n, ...)` index into how many leading values of `rest` to skip.
 #[inline]
 pub fn select_skip(n: i64, rest: usize) -> Result<usize, &'static str> {

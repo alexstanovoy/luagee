@@ -198,18 +198,21 @@ fn hash_churn_pays_for_rebuilding_without_storage_growth() {
         "churn",
         Arc::new(|vm, _| {
             let table = vm.new_table()?;
-            for index in 0..1024 {
+            // 768 live keys sit at exact 75% of a 1024-slot hash table: rehashes stay at 1024 slots
+            // (zero storage growth), yet 9000 delete+insert pairs trigger ~35 same-size rebuilds whose
+            // rebuild fuel tips the call past its 20_000 fuel limit (18_768 raw_set ops alone fit).
+            for index in 0..768 {
                 vm.raw_set(
                     table,
                     Value::Number(f64::from(100_000 + index)),
                     Value::Boolean(true),
                 )?;
             }
-            for index in 0..512 {
+            for index in 0..9000 {
                 vm.raw_set(table, Value::Number(f64::from(100_000 + index)), Value::Nil)?;
                 vm.raw_set(
                     table,
-                    Value::Number(f64::from(200_000 + index)),
+                    Value::Number(f64::from(100_768 + index)),
                     Value::Boolean(true),
                 )?;
             }

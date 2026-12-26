@@ -27,7 +27,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
                         "substitution has charged continuation storage"
                     );
                     let memory = vm.memory();
-                    let reservation = vm.heap.ceiling() - memory;
+                    let reservation = vm.heap.room_to_ceiling();
                     vm.heap.add_transient(reservation)?;
                     *capture.lock().unwrap() = Some((reservation, memory, vm.stack_charged));
                     Ok(produced)
@@ -99,7 +99,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
                 "yield_at_ceiling",
                 Arc::new(move |vm, _| {
                     let produced = vm.yield_results(&[Value::Number(1.0)])?;
-                    let reservation = vm.heap.ceiling() - vm.memory();
+                    let reservation = vm.heap.room_to_ceiling();
                     vm.heap.add_transient(reservation)?;
                     *capture.lock().unwrap() = Some(reservation);
                     Ok(produced)
@@ -345,8 +345,7 @@ fn resumed_gsub_buffers_charge_capacity_and_use_exact_room_when_growth_would_not
                     assert_eq!(state.out_charged, capacity, "append {position}");
                     let produced = vm.results(&[replacements[index]])?;
                     if let Some(room) = room {
-                        vm.heap
-                            .add_transient(vm.heap.ceiling() - vm.memory() - room)?;
+                        vm.heap.add_transient(vm.heap.room_to_ceiling() - room)?;
                     }
                     Ok(produced)
                 }),
@@ -417,7 +416,7 @@ fn gsub_plain_table_replacements_fit_with_room_for_only_synchronous_scratch() {
     let vm = lua.vm();
     vm.reserve_stack(32).unwrap();
     vm.root_guard().push_root(SlotVal::Nil).unwrap();
-    let reserved = vm.heap.ceiling() - vm.memory() - 48;
+    let reserved = vm.heap.room_to_ceiling() - 48;
     vm.heap.add_transient(reserved).unwrap();
     let result = lua.call(inputs[0], &inputs[1..4]);
     lua.vm().heap.release_transient(reserved);
@@ -643,7 +642,7 @@ fn a_new_lua_frame_requires_memory_even_when_value_slots_are_already_reserved() 
     let function = lua.load("frame_memory", b"return 47").unwrap();
     let vm = lua.vm();
     vm.reserve_stack(32).unwrap();
-    let available = vm.heap.ceiling() - vm.memory();
+    let available = vm.heap.room_to_ceiling();
     vm.heap.add_transient(available).unwrap();
     let failure = lua.call(function, &[]);
     lua.vm().heap.release_transient(available);
@@ -2727,30 +2726,33 @@ fn gc_point_respects_threshold_and_cap_boundaries() {
 
     let vm = lua.vm();
     vm.heap.fuel.left = 1 << 30;
-    let base_memory = vm.heap.memory;
+    let slack = vm.heap.arena_slack();
     let cap = vm.heap.cap;
-    assert!(base_memory + 1024 < cap);
+    assert!(vm.heap.total_memory() + 1024 < cap);
 
     // Below gc_threshold: stays Idle.
     vm.gc_requested = false;
-    vm.gc_threshold = base_memory + 1;
+    vm.heap.gc_alloc = 1024;
+    vm.gc_threshold = 1025;
     vm.gc_point().expect("below threshold");
     assert_eq!(vm.heap.phase, Phase::Idle);
 
-    // Exactly at gc_threshold (still below cap): starts Marking and advances incrementally.
-    vm.gc_threshold = base_memory;
+    // Exactly at gc_threshold (total still below cap): starts Marking and advances incrementally.
+    vm.gc_threshold = 1024;
     vm.gc_point().expect("at threshold");
     assert_eq!(vm.heap.phase, Phase::Marking);
 
-    // Exactly at heap.cap: must stay incremental (not trigger gc_complete / gc_shrink).
+    // Total physical memory exactly at heap.cap: must stay incremental (not trigger gc_complete / gc_shrink).
     vm.gc_shrink = false;
-    vm.heap.memory = cap;
+    vm.heap.memory = cap - slack;
+    assert_eq!(vm.heap.total_memory(), cap);
     vm.gc_point().expect("at exact cap");
     assert_eq!(vm.heap.phase, Phase::Marking);
     assert!(!vm.gc_shrink);
 
-    // Strictly past heap.cap: must complete the collection immediately.
-    vm.heap.memory = cap + 1;
+    // Total physical memory strictly past heap.cap: must complete the collection immediately.
+    vm.heap.memory = cap - slack + 1;
+    assert_eq!(vm.heap.total_memory(), cap + 1);
     vm.gc_point().expect("above cap");
     assert_eq!(vm.heap.phase, Phase::Idle);
 }
@@ -3331,13 +3333,11 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     assert_eq!(exact_lua.vm().heap.intern_size(), 2048);
     let mem_after_rehash = exact_lua.memory();
     let rehash_delta = mem_after_rehash - mem_before_rehash;
-    // The 1-string rehash changes memory by trigger_name.len() + 1024 * INTERN_ENTRY (8192), plus
-    // at most a power-of-two strings-arena slot doubling (512 * STRING_OVERHEAD = 16384).
+    // The 1-string rehash changes live memory by exactly STRING_OVERHEAD + trigger_name.len() + 1024 * INTERN_ENTRY.
     assert_eq!(
-        (rehash_delta - trigger_name.len()) % (512 * crate::heap::STRING_OVERHEAD),
-        1024 * crate::heap::INTERN_ENTRY,
-        "rehash delta {rehash_delta} must include 1024 * INTERN_ENTRY = {} bytes",
-        1024 * crate::heap::INTERN_ENTRY
+        rehash_delta,
+        crate::heap::STRING_OVERHEAD + trigger_name.len() + 1024 * crate::heap::INTERN_ENTRY,
+        "rehash delta {rehash_delta} must equal STRING_OVERHEAD + len + 1024 * INTERN_ENTRY"
     );
 }
 
@@ -3416,21 +3416,27 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
 
     let cap = lua.vm().heap.cap;
     let quarter = cap / 4;
-    assert!(quarter > 4);
+    let slack = lua.vm().heap.arena_slack();
+    assert!(quarter > slack + 4);
+    let max_transient = quarter - slack;
 
     // 1) live == cap, transient == 0 -> Ok (kills > -> >= on live > cap).
     assert!(run_end_sweep(&mut lua, cap, 0).is_ok());
-
-    // 2) live <= cap, live + transient == cap + cap / 4 -> Ok (kills > -> >= and / -> % on transient check).
-    assert!(run_end_sweep(&mut lua, cap, quarter).is_ok());
-
-    // 3) live <= cap, live + transient == cap + cap / 4 + 1 -> Err(Memory) (kills > -> == and / -> *).
     assert!(matches!(
-        run_end_sweep(&mut lua, cap, quarter + 1),
+        run_end_sweep(&mut lua, cap + 1, 0),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+
+    // 2) live <= cap, live + arena_slack + transient == cap + cap / 4 -> Ok.
+    assert!(run_end_sweep(&mut lua, cap, max_transient).is_ok());
+
+    // 3) live <= cap, live + arena_slack + transient == cap + cap / 4 + 1 -> Err(Memory).
+    assert!(matches!(
+        run_end_sweep(&mut lua, cap, max_transient + 1),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
     assert!(matches!(
-        run_end_sweep(&mut lua, cap, quarter + 100),
+        run_end_sweep(&mut lua, cap, max_transient + 100),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
 }
@@ -4650,9 +4656,9 @@ fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_satur
     )
     .expect("usize::MAX limits");
     let vm = max_lua.vm();
-    assert_eq!(vm.next_threshold(usize::MAX), usize::MAX);
-    assert_eq!(vm.next_threshold(usize::MAX - 10), usize::MAX);
-    assert_eq!(vm.next_threshold((usize::MAX / 2) + 100), usize::MAX);
+    assert_eq!(vm.next_threshold(usize::MAX), usize::MAX / 4);
+    assert_eq!(vm.next_threshold(usize::MAX - 10), usize::MAX / 4);
+    assert_eq!(vm.next_threshold((usize::MAX / 2) + 100), usize::MAX / 4);
 }
 
 #[test]
@@ -5000,7 +5006,7 @@ fn shrinking_swept_userdata_reduces_the_next_live_allocation_budget() {
     lua.pin(ud).expect("root userdata");
     lua.collect().expect("baseline collect");
     let vm = lua.vm();
-    let before = vm.gc_threshold - vm.heap.memory;
+    let before = vm.gc_threshold;
     assert!(before >= size);
 
     enter_sweeping(&mut lua);
@@ -5014,7 +5020,7 @@ fn shrinking_swept_userdata_reduces_the_next_live_allocation_budget() {
     vm.resize_userdata_bytes(id, retained - 8192)
         .expect("shrink userdata");
     vm.gc_complete().expect("finish sweeping");
-    assert_eq!(vm.gc_threshold - vm.heap.memory, before - 8192);
+    assert_eq!(vm.gc_threshold, before - 8192);
 }
 
 #[test]

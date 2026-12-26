@@ -280,7 +280,7 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
 
     // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` so writes near the
     // memory cap still succeed when the exact size fits.
-    let room = vm.heap.ceiling().saturating_sub(vm.heap.memory);
+    let room = vm.heap.room_to_ceiling();
     let want_delta = new_cap.saturating_sub(cur_cap);
     if want_delta > room {
         let min_delta = required_live.saturating_sub(cur_cap);

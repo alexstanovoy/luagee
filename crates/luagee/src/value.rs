@@ -150,7 +150,7 @@ impl SlotVal {
                 return "NULL".to_owned();
             }
         };
-        format!("0x{tag:x}{:016x}", handle.raw())
+        luagee_core::base::format_object_identity(tag, handle.raw())
     }
 
     #[inline(always)]

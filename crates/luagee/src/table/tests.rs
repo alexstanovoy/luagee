@@ -430,3 +430,68 @@ fn tmcache_and_index_slot_invalidate_on_dynamic_metatable_mutation() {
         .unwrap();
     assert_eq!(out, vec![Value::Boolean(true)]);
 }
+
+#[test]
+fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
+    let mut table = Table::default();
+    let hasher = KeyHasher::new([193, 271]);
+    for i in 1..=65_535i64 {
+        let key = -(i as f64);
+        table
+            .set(
+                SlotVal::Number(key),
+                || hasher.number(key),
+                SlotVal::Number(i as f64),
+                &hasher,
+                &mut |_, _| Ok(()),
+            )
+            .expect("initial fill");
+    }
+    let mut rehashes = 0usize;
+    let mut total_rehash_work = 0u64;
+    for step in 0..16_384i64 {
+        let del = -((step + 1) as f64);
+        let ins = -((65_536 + step) as f64);
+        table
+            .set(
+                SlotVal::Number(del),
+                || hasher.number(del),
+                SlotVal::Nil,
+                &hasher,
+                &mut |_, _| Ok(()),
+            )
+            .expect("delete");
+        let mut step_rehashed = false;
+        table
+            .set(
+                SlotVal::Number(ins),
+                || hasher.number(ins),
+                SlotVal::Number(ins),
+                &hasher,
+                &mut |work, _| {
+                    if work > 0 {
+                        step_rehashed = true;
+                        total_rehash_work += work;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("insert");
+        if step_rehashed {
+            rehashes += 1;
+        }
+    }
+    assert!(
+        rehashes <= 1,
+        "25% growth slack must prevent per-insert rehash thrashing at 2^16-1: got {rehashes} rehashes"
+    );
+    assert!(
+        table.entries.len() >= 131_072,
+        "table must grow to 131,072 slots with >= 25% slack, got {}",
+        table.entries.len()
+    );
+    assert!(
+        total_rehash_work <= 262_144,
+        "total rehash work must stay O(N), got {total_rehash_work}"
+    );
+}

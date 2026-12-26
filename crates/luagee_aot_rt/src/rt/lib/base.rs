@@ -481,7 +481,7 @@ pub fn identity(v: Value) -> String {
         _ if v.is_thread() => 5,
         _ => return "NULL".to_owned(),
     };
-    format!("0x{tag}{:012x}", v.0 & 0xffff_ffff_ffff)
+    luagee_core::base::format_object_identity(tag, v.0 & 0xffff_ffff_ffff)
 }
 
 fn ipairs_step(vm: &mut Vm, _: Value, a: Args) -> R<usize> {

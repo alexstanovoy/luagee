@@ -72,3 +72,10 @@ path = "fuzz_targets/host_api.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pattern_fuel"
+path = "fuzz_targets/pattern_fuel.rs"
+test = false
+doc = false
+bench = false

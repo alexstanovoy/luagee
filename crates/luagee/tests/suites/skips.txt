@@ -191,4 +191,3 @@ omit valkey-scripting/scripting.tcl#allow-stale shebang flag -- repl: tests repl
 omit valkey-scripting/scripting.tcl#LUA test trim string as expected -- server: tests C jemalloc argv buffer trimming via MEMORY USAGE
 skip valkey-scripting/scripting.tcl#lua bit.tohex bug -- luajit: LuaJIT 2.1 bit.tohex clamps width to 254 zero-extended digits whereas Valkey's Lua BitOp 1.0.2 clamps to 8
 skip valkey-scripting/scripting.tcl#Binary code loading failed -- dump: luagee omits string.dump, so string.dump(...) errors with "attempt to call field 'dump' (a nil value)" before loadstring rejects bytecode
-skip valkey-scripting/scripting.tcl#EVAL does not leak in the Lua stack -- gc: luagee's Lua::memory() counts retained arena storage kept for reuse (stays strictly flat at ~119 KiB for eval and ~142 KiB for fcall across 10k calls with zero leak, above Valkey's 100 KiB C-allocator threshold)

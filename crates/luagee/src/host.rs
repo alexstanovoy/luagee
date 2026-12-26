@@ -446,8 +446,9 @@ impl Vm {
         }
         self.limits = limits;
         self.heap.cap = limits.memory;
+        self.heap.ceiling_dirty = self.heap.total_memory() > self.heap.ceiling();
         if self.heap.phase == Phase::Idle && !self.gc_requested {
-            self.gc_threshold = self.next_threshold(self.heap.memory);
+            self.gc_threshold = self.next_runway(self.heap.total_memory(), self.heap.memory);
         }
         self.tick_fuel = limits.fuel_per_tick;
         let call_cap = limits.fuel_per_call.min(limits.fuel_per_tick);
@@ -1168,7 +1169,7 @@ impl Vm {
                         return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                     }
                     if vm.gc_requested || vm.heap.memory > vm.heap.cap {
-                        vm.gc_point()?;
+                        vm.tidy_between_calls()?;
                     }
                     let owner = vm.owner;
                     let results: Vec<Value> = vm.stack[slot..slot + count]

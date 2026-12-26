@@ -107,7 +107,7 @@ const BASE: &[Case<'static>] = &[
         "local live = {}\n\
          for i = 1, 16000 do live[i] = {} end",
         "for i = 1, 2048 do live[1] = {} end; return #live",
-        2_350_000,
+        2_050_000,
     ),
     call("gcinfo", "return gcinfo()"),
     call("getfenv", "return getfenv(1)"),
@@ -346,6 +346,13 @@ const TABLES: &[Case<'static>] = &[
          local del, ins = 1, 4097",
         "t[-del] = nil; t[-ins] = ins; del = del + 1; ins = ins + 1; return t[-ins + 1]",
     ),
+    extended(
+        "table.thrash.pow2_65535",
+        "local t = {}\n\
+         for i = 1, 65535 do t[-i] = i end\n\
+         local del, ins = 1, 65536",
+        "t[-del] = nil; t[-ins] = ins; del = del + 1; ins = ins + 1; return t[-ins + 1]",
+    ),
 ];
 
 const NUMERIC: &[Case<'static>] = &[
@@ -528,14 +535,14 @@ impl luagee::Loader for SampleLoader {
 }
 
 fn execute(case: &Case<'_>) -> (u128, u64) {
-    let mut limits = Limits::DEFAULT
-        .with_fuel_per_call(BUDGET)
-        .with_fuel_per_tick(BUDGET * CALLS);
+    let mut setup_limits = Limits::DEFAULT
+        .with_fuel_per_call(BUDGET * 16)
+        .with_fuel_per_tick(BUDGET * 16);
     if let Some(memory) = case.memory {
-        limits = limits.with_memory(memory);
+        setup_limits = setup_limits.with_memory(memory);
     }
     let mut lua = Lua::new(
-        limits,
+        setup_limits,
         Keys {
             hash: [1, 2],
             random: 3,
@@ -549,6 +556,13 @@ fn execute(case: &Case<'_>) -> (u128, u64) {
         .exec("sample", source.as_bytes())
         .unwrap_or_else(|err| panic!("{} setup: {err}", case.name))[0];
     lua.pin(function).expect("root the prepared callback");
+    let mut call_limits = Limits::DEFAULT
+        .with_fuel_per_call(BUDGET)
+        .with_fuel_per_tick(BUDGET * CALLS);
+    if let Some(memory) = case.memory {
+        call_limits = call_limits.with_memory(memory);
+    }
+    lua.set_limits(call_limits).expect("call limits");
     let compile = case.name.starts_with("compiler.") || case.name.starts_with("load");
     if compile {
         let values = lua.call(function, &[]).expect("compile fixture runs");

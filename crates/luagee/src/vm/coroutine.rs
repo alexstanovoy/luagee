@@ -24,11 +24,14 @@ impl ThreadState {
 
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
+        let total_memory = self.heap.total_memory();
         let ceiling = self.heap.ceiling();
         let bytes = THREAD_BYTES + INITIAL_STACK_BYTES;
         let id = alloc_in_arena(
             &mut self.heap.threads,
             &mut self.heap.memory,
+            &mut self.heap.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.heap.fuel,
             (self.heap.phase, &mut self.heap.swept_delta),
@@ -45,10 +48,13 @@ impl Vm {
 
     /// Creates a fresh coroutine with an empty stack (for C-API `lua_newthread` where the function is supplied at first resume).
     pub(crate) fn new_empty_thread_local(&mut self) -> Result<LocalHandle, LuaError> {
+        let total_memory = self.heap.total_memory();
         let ceiling = self.heap.ceiling();
         alloc_in_arena(
             &mut self.heap.threads,
             &mut self.heap.memory,
+            &mut self.heap.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.heap.fuel,
             (self.heap.phase, &mut self.heap.swept_delta),

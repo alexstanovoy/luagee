@@ -633,12 +633,14 @@ impl Vm {
                 }
                 let start_slot = base + usize::from(start);
                 let end_slot = base + usize::from(current);
-                accumulated = self.with_buf(|vm, buf| {
-                    for j in start_slot..end_slot {
-                        buf.extend_value(vm, vm.stack[j])?;
-                    }
-                    buf.extend_value(vm, accumulated)?;
-                    vm.new_string_slot(buf.as_slice())
+                accumulated = self.retry_oom_rooted(accumulated, |vm| {
+                    vm.with_buf(|vm, buf| {
+                        for j in start_slot..end_slot {
+                            buf.extend_value(vm, vm.stack[j])?;
+                        }
+                        buf.extend_value(vm, accumulated)?;
+                        vm.new_string_slot(buf.as_slice())
+                    })
                 })?;
                 current = start;
             } else {
@@ -1812,7 +1814,7 @@ impl Vm {
                 }
             }
             new_cap = new_cap.min(self.limits.string_length).max(total);
-            let room = self.heap.ceiling().saturating_sub(self.heap.memory);
+            let room = self.heap.room_to_ceiling();
             let want_delta = new_cap.saturating_sub(cur_charged);
             if want_delta > room {
                 let min_delta = total.saturating_sub(cur_charged);
@@ -2211,7 +2213,7 @@ impl Vm {
                         _ => SlotVal::Nil,
                     };
                     if handler.is_nil() {
-                        let written = self.raw_set_checked(t, key, value)?;
+                        let written = self.raw_set_checked_retry(t, key, value)?;
                         return Ok(SetIndexStep::Written(written));
                     }
                     handler

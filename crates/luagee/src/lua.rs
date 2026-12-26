@@ -58,7 +58,7 @@ pub(crate) fn compile_chunk(
     name: LocalHandle,
     chunk: &str,
 ) -> Result<Result<SlotVal, (u32, String)>, LuaError> {
-    let budget = vm.heap.cap.saturating_sub(vm.heap.memory);
+    let budget = vm.heap.room_to_ceiling();
     let parsed = match luagee_syntax::parse_with_work(
         source,
         vm.limits.syntax_depth,
@@ -111,6 +111,8 @@ impl Lua {
         let mut vm = Vm::new(limits, keys, owner).map_err(|e| to_error(None, e))?;
         vm.unmetered(crate::stdlib::open)
             .map_err(|e| to_error(None, e))?;
+        vm.heap.gc_alloc = 0;
+        vm.gc_threshold = vm.next_runway(vm.heap.total_memory(), vm.heap.memory);
         Ok(Lua { vm })
     }
 
@@ -365,7 +367,7 @@ impl Lua {
             let slot = vm.stack.len();
             let count = vm.invoke_host_args(slot, function, args)?;
             if vm.gc_requested || vm.heap.memory > vm.heap.cap {
-                vm.gc_point()?;
+                vm.tidy_between_calls()?;
             }
             let owner = vm.owner;
             Ok(vm.stack[slot..slot + count]
@@ -389,7 +391,7 @@ impl Lua {
                         return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                     }
                     if vm.gc_requested || vm.heap.memory > vm.heap.cap {
-                        vm.gc_point()?;
+                        vm.tidy_between_calls()?;
                     }
                     vm.charge_fuel(1 + count as u64 / 8)?;
                     let owner = vm.owner;
@@ -787,7 +789,9 @@ impl Lua {
     #[doc(hidden)]
     pub fn set_gc_stress(&mut self, stress: crate::vm::GcStress) {
         self.vm.gc_stress = stress;
-        self.vm.gc_threshold = self.vm.next_threshold(self.vm.heap.memory);
+        self.vm.gc_threshold = self
+            .vm
+            .next_runway(self.vm.heap.total_memory(), self.vm.heap.memory);
     }
 
     fn ensure_active(&self) -> Result<(), Error> {

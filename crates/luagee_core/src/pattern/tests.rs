@@ -593,11 +593,14 @@ fn pattern_fuel_budget_sweep_never_panics_and_exhausts_below_full_cost() {
     }
 
     // Direct `Matcher` sweep covering `set_bytes_since_pay` carryover through every residue 0..=15
-    // in `Matcher::item_end` (including `%f[...]` and malformed trailing sets).
+    // in `Matcher::item_end` (including `%f[...]`, greedy/lazy quantifiers, and malformed trailing sets).
     let matcher_cases: &[(&[u8], &[u8])] = &[
         (b"aaaaaaaaaaaa", b"[a][a][a][a][a][a][a][a][a][a][a][a]"),
         (b"abcabcabcabc", b"[abc][abc][abc][abc][abc][abc][abc][abc]"),
         (b"ab", b"[abcdefghijklm][ab]"),
+        (b"ab", b"[abcdefghijklm]*b"),
+        (b"ab", b"^[abcdefghijklm]-[ab]"),
+        (b"b", b"%f[abc][ab]"),
         (b"aab", b"[abcdefghijklm][abcdefghijklm][ab]"),
         (b"aaab", b"[abcde][abcde][abcde][ab]"),
         (b"b", b"%f[abcdefghijklm]%f[ab]"),

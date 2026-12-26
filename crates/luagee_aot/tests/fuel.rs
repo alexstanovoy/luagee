@@ -657,3 +657,149 @@ print("after")
     .collect();
     assert_eq!(wrong, Vec::<String>::new());
 }
+
+#[test]
+fn pow2_minus_one_table_delete_insert_stays_amortized_in_aot() {
+    let program = Program {
+        name: "aot_pow2_table_thrash_65535".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_pow2_table_thrash_65535.lua".to_owned(),
+        text: br#"
+local t = {}
+for i = 1, 65535 do t[-i] = i end
+for i = 1, 16384 do
+    t[-i] = nil
+    t[-(65535 + i)] = i
+end
+print(t[-1], t[-16384], t[-16385], t[-(65535 + 16384)])
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let expected = program.interpret();
+    assert_eq!(expected.error, None);
+    for batch in [
+        Batch::build(
+            "pow2_table_thrash_65535",
+            std::slice::from_ref(&program),
+            &options,
+        ),
+        Batch::launcher(true),
+    ] {
+        let (ended, spent) = batch.run_counting(&program, PLAIN);
+        assert_eq!(ended.error, None, "{:?}", ended.error);
+        assert_eq!(ended.printed, expected.printed);
+        // Without 25% growth slack, 16,384 delete+inserts at 2^16-1 rehash 16,384 times (> 67M fuel).
+        // With 25% slack, the table doubles once to 131,072 slots and total fuel stays < 2.5M.
+        assert!(
+            spent < 2_500_000,
+            "65,535 delete+insert thrash spent {spent} fuel (expected < 2,500,000)"
+        );
+    }
+}
+
+#[test]
+fn tight_cap_heap_churn_stays_bounded_in_aot() {
+    let program = Program {
+        name: "aot_tight_cap_churn".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_tight_cap_churn.lua".to_owned(),
+        text: br#"
+local live = {}
+for i = 1, 20000 do live[i] = {} end
+for i = 1, 80000 do live[1] = {} end
+print(#live)
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("tight_cap_churn", std::slice::from_ref(&program), &options);
+    // Find minimum passing AOT memory cap via binary search, then verify 1.05x, 1.10x, 1.20x, 2.00x
+    // all pass monotonically with tightly bounded fuel.
+    let fits = |cap: usize| -> Option<u64> {
+        let cap_str = cap.to_string();
+        let (ended, spent) = batch.run_counting(
+            &program,
+            &[
+                PLAIN,
+                &[
+                    ("LUAGEE_AOT_MEMORY", cap_str.as_str()),
+                    ("LUAGEE_AOT_FUEL", "100000000"),
+                ],
+            ]
+            .concat(),
+        );
+        (ended.error.is_none() && ended.printed == b"20000\n").then_some(spent)
+    };
+    let (mut lo, mut hi) = (1usize << 20, 8usize << 20);
+    assert!(fits(hi).is_some(), "8 MiB must fit 20k tables");
+    while hi - lo > (16 << 10) {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let min_cap = hi;
+    let fuel_2x = fits(min_cap * 2).expect("2x cap must pass");
+    for pct in [100usize, 105, 110, 120, 150, 200] {
+        let cap = min_cap * pct / 100;
+        let spent = fits(cap).unwrap_or_else(|| {
+            panic!("non-monotonic AOT failure at {pct}% (cap={cap}, min_cap={min_cap})")
+        });
+        assert!(
+            spent <= fuel_2x.saturating_mul(3),
+            "tight-cap AOT fuel spike at {pct}% (cap={cap}): {spent} vs 2x-cap {fuel_2x}"
+        );
+    }
+}
+
+#[test]
+fn reverse_ephemeron_chain_scales_linearly_in_aot() {
+    let make = |n: usize| Program {
+        name: format!("aot_ephemeron_reverse_{n}"),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: format!("aot_ephemeron_reverse_{n}.lua"),
+        text: format!(
+            "\
+local e = setmetatable({{}}, {{ __mode = 'k' }})
+local keys = {{}}
+for i = 1, {n} + 1 do keys[i] = {{ i }} end
+for i = {n}, 1, -1 do e[keys[i]] = keys[i + 1] end
+local head = keys[1]
+keys = nil
+collectgarbage('collect')
+local cur, hops = head, 0
+while e[cur] do cur = e[cur]; hops = hops + 1 end
+print(hops, cur[1])
+"
+        )
+        .into_bytes(),
+    };
+    let programs = [make(4096), make(16384)];
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("ephemeron_reverse_linear", &programs, &options);
+    let mut fuels = [0u64; 2];
+    for (i, program) in programs.iter().enumerate() {
+        let (ended, spent) = batch.run_counting(program, PLAIN);
+        assert_eq!(ended.error, None, "{}: {:?}", program.name, ended.error);
+        assert_eq!(ended.printed, program.interpret().printed);
+        fuels[i] = spent;
+    }
+    assert!(
+        fuels[1] <= fuels[0] * 5,
+        "4x reverse ephemeron chain spent {} fuel vs {} (> 5x, expected linear)",
+        fuels[1],
+        fuels[0]
+    );
+}

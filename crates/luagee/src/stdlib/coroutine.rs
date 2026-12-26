@@ -29,7 +29,7 @@ fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     if !matches!(function, SlotVal::Function(_)) {
         return Err(vm.arg_type_error(args, 0, "function"));
     }
-    let thread = vm.new_thread(function)?;
+    let thread = vm.retry_oom(|vm| vm.new_thread(function))?;
     let env = vm.thread_env(vm.current);
     vm.set_thread_env(thread, env);
     Ok(thread)

@@ -23,8 +23,11 @@ fn four_slot_heap(cap: usize) -> Heap {
 fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
     let price =
         1 + (4 * TABLE_SIZE / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64;
+    // Cap = 500 -> ceiling = 625. Four live tables take 4 * 96 = 384 bytes, leaving room = 241 bytes:
+    // capped growth shares half the remaining room with sibling arenas, fitting (241 / 2) / 100 = 1 slot (4 -> 5).
+    let cap = 500;
     for initial in [price - 1, price] {
-        let mut heap = four_slot_heap(9 * TABLE_SIZE);
+        let mut heap = four_slot_heap(cap);
         let before = heap.memory;
         heap.fuel.left = initial;
         let result = heap.new_table(0, 0);
@@ -34,8 +37,9 @@ fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
         );
         if initial == price {
             result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.tables.slots.capacity(), 6);
-            assert_eq!(heap.memory, before + 3 * TABLE_SIZE);
+            assert_eq!(heap.tables.slots.capacity(), 5);
+            assert_eq!(heap.memory, before + TABLE_SIZE);
+            assert_eq!(heap.total_memory(), before + TABLE_SIZE);
         } else {
             assert!(matches!(
                 result,
@@ -68,8 +72,9 @@ fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
             heap.fuel.left, 1_000,
             "geometric growth has no fallback charge"
         );
-        // Room under the ceiling for the next string and two more slots, not the four a doubling wants.
-        let target = heap.memory + super::STRING_OVERHEAD + 1 + 2 * super::STRING_OVERHEAD + 16;
+        // Room under the ceiling for the next string's byte and one shared capped slot (capacity 4 -> 5),
+        // not the four a doubling wants.
+        let target = heap.total_memory() + 1 + 2 * (super::STRING_OVERHEAD + 4) + 8;
         heap.cap = (0..target)
             .find(|cap| cap + cap / 4 >= target)
             .expect("a cap");
@@ -82,7 +87,7 @@ fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
         );
         if initial == price {
             result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.strings.slots.capacity(), 6);
+            assert_eq!(heap.strings.slots.capacity(), 5);
         } else {
             assert!(matches!(
                 result,
@@ -126,7 +131,8 @@ fn string_index_growth_requires_fuel_before_mutation() {
 
 #[test]
 fn table_arena_refuses_before_work_when_no_new_slot_fits() {
-    let mut heap = four_slot_heap(TABLE_SIZE * 38 / 5);
+    // Cap = 364 -> ceiling = 455: four live tables (384 bytes) fit with 71 bytes left (< TABLE_SIZE = 96).
+    let mut heap = four_slot_heap(TABLE_SIZE * 19 / 5);
     let before = heap.memory;
     heap.fuel.left = 1_000;
     let result = heap.new_table(0, 0);
@@ -545,6 +551,7 @@ fn arena_unswept_and_is_sweep_done_track_sweep_progress() {
 fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     let mut arena: Arena<usize> = Arena::new(1);
     let mut memory = 0usize;
+    let mut gc_alloc = 0usize;
     let ceiling = 1 << 20;
     let mut fuel = luagee_core::Fuel {
         left: 10_000,
@@ -556,9 +563,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 
     // 1) During Phase::Idle and Phase::Marking, alloc_in_arena must not touch swept_delta.
     for phase in [Phase::Idle, Phase::Marking] {
+        let total = memory + arena.storage_bytes(slot_bytes);
         super::alloc_in_arena(
             &mut arena,
             &mut memory,
+            &mut gc_alloc,
+            total,
             ceiling,
             &mut fuel,
             (phase, &mut swept_delta),
@@ -571,9 +581,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 
     // Add two more slots (total 4 slots: indices 0, 1, 2, 3), start collection, sweep slots 0 and 1.
     for _ in 0..2 {
+        let total = memory + arena.storage_bytes(slot_bytes);
         super::alloc_in_arena(
             &mut arena,
             &mut memory,
+            &mut gc_alloc,
+            total,
             ceiling,
             &mut fuel,
             (Phase::Idle, &mut swept_delta),
@@ -588,9 +601,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 
     // 2) Sweeping with recycled slot index < swept_cursor (free list has 0, 1): adds object_bytes.
     swept_delta = 0;
+    let total = memory + arena.storage_bytes(slot_bytes);
     let recycled = super::alloc_in_arena(
         &mut arena,
         &mut memory,
+        &mut gc_alloc,
+        total,
         ceiling,
         &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
@@ -602,9 +618,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     assert_eq!(swept_delta, object_bytes);
 
     // Drain the other free slot (0), then allocate at index 4 (> swept_cursor=2) and check index == swept_cursor.
+    let total = memory + arena.storage_bytes(slot_bytes);
     let _ = super::alloc_in_arena(
         &mut arena,
         &mut memory,
+        &mut gc_alloc,
+        total,
         ceiling,
         &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
@@ -615,9 +634,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 
     // 3) Sweeping at index > swept_cursor: sweep will visit it, so swept_delta stays unchanged.
     let before = swept_delta;
+    let total = memory + arena.storage_bytes(slot_bytes);
     let pushed = super::alloc_in_arena(
         &mut arena,
         &mut memory,
+        &mut gc_alloc,
+        total,
         ceiling,
         &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
@@ -633,9 +655,12 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     fresh.begin_collection();
     assert_eq!(fresh.swept_cursor(), 0);
     swept_delta = 0;
+    let total = memory + fresh.storage_bytes(slot_bytes);
     let at_cursor = super::alloc_in_arena(
         &mut fresh,
         &mut memory,
+        &mut gc_alloc,
+        total,
         ceiling,
         &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
@@ -646,15 +671,18 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     assert_eq!(at_cursor.index() as usize, fresh.swept_cursor());
     assert_eq!(swept_delta, 0);
 
-    // 4) Sweeping after arena.end_sweep() (is_sweep_done() == true): adds charged - slot_bytes.
+    // 4) Sweeping after arena.end_sweep() (is_sweep_done() == true): adds reserve_bytes (exact, no double-count).
     arena.sweep(usize::MAX, |_| object_bytes, |_, _| {});
     arena.end_sweep(slot_bytes);
     assert!(arena.is_sweep_done());
     swept_delta = 0;
     let mem_before = memory;
+    let total = memory + arena.storage_bytes(slot_bytes);
     super::alloc_in_arena(
         &mut arena,
         &mut memory,
+        &mut gc_alloc,
+        total,
         ceiling,
         &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
@@ -663,7 +691,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     )
     .expect("alloc after sweep done");
     let charged = memory - mem_before;
-    assert_eq!(swept_delta, charged.saturating_sub(slot_bytes));
+    assert_eq!(swept_delta, charged);
 
     // 5) Heap::record_swept_delta records only during Phase::Sweeping.
     let mut heap = super::Heap::new(1 << 20, [1, 2], 1);
@@ -707,13 +735,18 @@ fn alloc_in_arena_and_record_swept_delta_for_table_clones() {
     heap.tables.sweep(1, |table| table.bytes(), |_, _| {});
     assert!(heap.tables.is_swept());
     heap.tables.end_sweep(TABLE_SIZE);
+    let cap_before = heap.tables.slots.capacity();
     let memory_before = heap.memory;
     let delta_before = heap.swept_delta;
     heap.clone_table(source, 0, 0)
         .expect("clone after table sweep completes");
+    assert!(
+        heap.tables.slots.capacity() > cap_before,
+        "this clone grows the arena"
+    );
     let charged = heap.memory - memory_before;
-    assert!(charged > TABLE_SIZE, "this clone grows the arena");
-    assert_eq!(heap.swept_delta - delta_before, charged - TABLE_SIZE);
+    assert_eq!(charged, TABLE_SIZE);
+    assert_eq!(heap.swept_delta - delta_before, charged);
 }
 
 #[test]
@@ -800,14 +833,14 @@ fn userdata_sweep_reuses_the_penultimate_generation_and_retires_the_last() {
     let first = heap.new_userdata(Box::new(()), None).expect("userdata");
     assert_eq!(first.generation(), u32::MAX - 1);
     heap.userdata.begin_collection();
-    assert_eq!(heap.sweep_userdata(1), (0, 1));
+    assert_eq!(heap.sweep_userdata(1), (0, 1, 1));
     heap.userdata.end_sweep(super::USERDATA_SIZE);
 
     let last = heap.new_userdata(Box::new(()), None).expect("slot reuse");
     assert_eq!(last.index(), first.index());
     assert_eq!(last.generation(), u32::MAX);
     heap.userdata.begin_collection();
-    assert_eq!(heap.sweep_userdata(1), (0, 1));
+    assert_eq!(heap.sweep_userdata(1), (0, 1, 1));
     heap.userdata.end_sweep(super::USERDATA_SIZE);
 
     let next = heap

@@ -187,20 +187,26 @@ impl<T> Arena<T> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_empty_slot(&mut self) -> u32 {
+        self.slots.push(Slot {
+            object: None,
+            color: Color::White,
+            generation: self.min_generation,
+        });
+        u32::try_from(self.slots.len() - 1).expect("an arena holds fewer than 2^32 objects")
+    }
+
     /// Stores an object.
+    #[inline(always)]
     pub(crate) fn insert(&mut self, object: T) -> LocalHandle {
         self.objects += 1;
-        let i = match self.free.pop() {
-            Some(i) => i as usize,
-            None => {
-                self.slots.push(Slot {
-                    object: None,
-                    color: Color::White,
-                    generation: self.min_generation,
-                });
-                self.slots.len() - 1
-            }
+        let idx = match self.free.pop() {
+            Some(i) => i,
+            None => self.push_empty_slot(),
         };
+        let i = idx as usize;
         let generation = self.slots[i].generation + 1;
         self.slots[i] = Slot {
             object: Some(object),
@@ -211,8 +217,7 @@ impl<T> Arena<T> {
             },
             generation,
         };
-        let index = u32::try_from(i).expect("an arena holds fewer than 2^32 objects");
-        LocalHandle::new(generation, index)
+        LocalHandle::new(generation, idx)
     }
 
     /// The slots the next `insert` adds to the arena's storage when nothing caps it (it doubles when full).
@@ -224,28 +229,57 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Whether the next `insert` can reuse a free slot or occupy an already-allocated slot without growing `slots`.
+    #[inline(always)]
+    pub(crate) fn has_free_slot(&self) -> bool {
+        !self.free.is_empty() || self.slots.len() < self.slots.capacity()
+    }
+
     /// Makes room for the next `insert` before anything is allocated, for every arena alike: counts the new object's
-    /// `object` bytes (with what it owns) and, when the arena is full, its growth at `slot` counted bytes a slot.
+    /// `reserve_bytes` in `memory` and `gc_alloc`, and checks only the true physical increase (`extra + growth * slot`)
+    /// against `ceiling - total_memory` so already-counted empty arena slots are never double-counted.
     ///
-    /// Growth doubles the arena, but at most up to the `ceiling` on `memory`: an arena full of garbage near the cap
-    /// then still takes objects until the next collection point reclaims it, rather than failing for want of a
-    /// doubling. A capped growth gives up geometric amortisation (the next one may come soon), so the relocation it
-    /// may cause is paid first: `1 + slots * slot / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not
-    /// fit, or the fuel does not pay, nothing is allocated, counted or spent beyond the fuel.
+    /// Growth doubles the arena, but at most up to the `ceiling` on `total_memory` (leaving 4 bytes per grown slot for
+    /// its future `free` index when capped near `ceiling`): an arena full of garbage near the cap then still takes
+    /// objects until the next collection point reclaims it, rather than failing for want of a doubling. A capped growth
+    /// gives up geometric amortisation (the next one may come soon), so the relocation it may cause is paid first:
+    /// `1 + slots * slot / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not fit, or the fuel does not pay,
+    /// nothing is allocated, counted or spent beyond the fuel.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve(
         &mut self,
         memory: &mut usize,
+        gc_alloc: &mut usize,
+        total_memory: usize,
         ceiling: usize,
-        object: usize,
+        reserve_bytes: usize,
         slot: usize,
         fuel: &mut Fuel,
     ) -> Result<(), LuaError> {
+        let extra = reserve_bytes.saturating_sub(slot);
         let room = ceiling
-            .checked_sub(*memory)
-            .and_then(|room| room.checked_sub(object))
+            .checked_sub(total_memory)
+            .and_then(|room| room.checked_sub(extra))
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let wanted = self.growth();
-        let growth = wanted.min(room / slot);
+        let growth = if wanted == 0 {
+            0
+        } else {
+            let max_fit = room / slot;
+            if max_fit >= wanted {
+                wanted
+            } else {
+                // Leave half the remaining headroom for sibling arenas so multi-arena workloads
+                // do not starve another arena into OOM/trim ping-pong near the ceiling.
+                let shared = (room / 2) / (slot + 4);
+                if shared > 0 {
+                    shared
+                } else {
+                    let with_free = room / (slot + 4);
+                    if with_free > 0 { with_free } else { max_fit }
+                }
+            }
+        };
         if wanted != 0 && growth == 0 {
             return Err(LuaError::Limit(crate::Limit::Memory));
         }
@@ -258,21 +292,25 @@ impl<T> Arena<T> {
             fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
                 .map_err(LuaError::Limit)?;
         }
-        // `room` covers both: the sum stays within the ceiling.
-        *memory += object + growth * slot;
-        if growth == 0 {
-            return Ok(());
-        }
-        let previous = self.slots.capacity();
-        self.slots.reserve_exact(growth);
-        let granted = self.slots.capacity() - previous;
-        if granted > growth {
-            // An allocator's over-grant is held too: counted even when counting it crosses the ceiling.
-            *memory = memory.saturating_add((granted - growth).saturating_mul(slot));
-            if *memory > ceiling {
-                return Err(LuaError::Limit(crate::Limit::Memory));
+        if growth > 0 {
+            let previous = self.slots.capacity();
+            self.slots.reserve_exact(growth);
+            let granted = self.slots.capacity() - previous;
+            if granted > growth {
+                // An allocator's over-grant is held too: counted in `arena_slack()` even when crossing `ceiling`.
+                let over = (granted - growth).saturating_mul(slot);
+                if total_memory
+                    .saturating_add(extra)
+                    .saturating_add(growth.saturating_mul(slot))
+                    .saturating_add(over)
+                    > ceiling
+                {
+                    return Err(LuaError::Limit(crate::Limit::Memory));
+                }
             }
         }
+        *memory = memory.saturating_add(reserve_bytes);
+        *gc_alloc = gc_alloc.saturating_add(reserve_bytes);
         Ok(())
     }
 
@@ -439,13 +477,14 @@ impl<T> Arena<T> {
     }
 
     /// Sweeps up to `budget` slots on from where the sweep got: frees each unmarked object (handing it to `freed`)
-    /// and unmarks the rest. Returns the counted bytes (by `size`) of the objects kept, and the slots walked.
+    /// and unmarks the rest. Returns the counted bytes (by `size`) of the objects kept, the slots walked, and the
+    /// number of objects freed.
     pub(crate) fn sweep(
         &mut self,
         budget: usize,
         size: impl Fn(&T) -> usize,
         freed: impl FnMut(u32, T),
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         self.sweep_indexed(budget, |_, object| size(object), freed)
     }
 
@@ -455,7 +494,7 @@ impl<T> Arena<T> {
         budget: usize,
         size: impl Fn(usize, &T) -> usize,
         mut freed: impl FnMut(u32, T),
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let start = self.swept;
         assert!(
             start <= self.slots.len(),
@@ -463,6 +502,7 @@ impl<T> Arena<T> {
         );
         let end = start.saturating_add(budget).min(self.slots.len());
         let mut kept = 0;
+        let mut freed_count = 0;
         for i in start..end {
             let slot = &mut self.slots[i];
             debug_assert_ne!(
@@ -474,6 +514,7 @@ impl<T> Arena<T> {
                 kept += slot.object.as_ref().map_or(0, |object| size(i, object));
             } else if let Some(object) = slot.object.take() {
                 self.objects -= 1;
+                freed_count += 1;
                 // Retire exhausted generations; a stale handle must never become valid again.
                 if slot.generation < u32::MAX {
                     self.free.push(i as u32);
@@ -482,7 +523,7 @@ impl<T> Arena<T> {
             }
         }
         self.swept = end;
-        (kept, end - start)
+        (kept, end - start, freed_count)
     }
 
     /// The objects held.
@@ -585,11 +626,6 @@ impl<T> Arena<T> {
         self.slots.capacity()
     }
 
-    /// Count of live objects currently stored in this arena.
-    pub(crate) fn live_count(&self) -> usize {
-        self.objects
-    }
-
     /// Count of empty trailing slot capacity past `live_tail()`.
     pub(crate) fn excess_slot_capacity(&self) -> usize {
         self.slots.capacity().saturating_sub(self.live_tail())
@@ -637,10 +673,16 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Ends the arena's sweep without adding reusable empty slots to live memory.
+    pub(crate) fn finish_sweep(&mut self) {
+        self.swept = usize::MAX;
+    }
+
     /// Ends the arena's sweep; returns the counted bytes of the arena's own storage: `empty_slot` for each slot that
     /// holds nothing, and the free list.
     ///
     /// The slot size is a counted constant rather than `size_of`, so that the count is the same on every platform.
+    #[cfg(test)]
     pub(crate) fn end_sweep(&mut self, empty_slot: usize) -> usize {
         self.swept = usize::MAX;
         self.storage_bytes(empty_slot)
@@ -854,12 +896,18 @@ pub(crate) struct Heap {
     pub(crate) cells: Arena<SlotVal>,
     pub(crate) threads: Arena<crate::vm::ThreadState>,
     pub(crate) hasher: KeyHasher,
-    /// The bytes held, as counted.
+    /// Live/allocated object bytes plus intern, stacks, protos, and auxiliary buffers (excluding reusable empty arena slots).
     pub(crate) memory: usize,
+    /// Bytes allocated since the end of the last completed collection (paces automatic GC, including free-slot reuse).
+    pub(crate) gc_alloc: usize,
+    /// Slot bytes freed by `Arena::sweep` during an active `Phase::Sweeping` before `gc_end_sweep` recounts `memory`.
+    pub(crate) swept_freed_slots: usize,
     /// Transient scratch bytes reserved by active native operations, deducted from `ceiling()`.
     pub(crate) transient: usize,
     /// The cap on `memory`.
     pub(crate) cap: usize,
+    /// Set when `set_limits` lowers `cap` so fixed-slot reuse fast paths re-verify `total_memory() <= ceiling()`.
+    pub(crate) ceiling_dirty: bool,
     /// Where the collector is.
     pub(crate) phase: Phase,
     /// The collector's worklist: values reached but not traced yet.
@@ -1811,22 +1859,31 @@ const _: () = {
 /// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has
 /// already passed the slot. `reserve_bytes` is charged upfront (including any side-index growth); `object_bytes` is
 /// the slot's own size.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn alloc_in_arena<T>(
     arena: &mut Arena<T>,
     memory: &mut usize,
+    gc_alloc: &mut usize,
+    total_memory: usize,
     ceiling: usize,
     fuel: &mut Fuel,
     (phase, swept_delta): (Phase, &mut usize),
     (reserve_bytes, object_bytes, slot_bytes): (usize, usize, usize),
     build: impl FnOnce() -> T,
 ) -> Result<LocalHandle, LuaError> {
-    let before = *memory;
-    arena.reserve(memory, ceiling, reserve_bytes, slot_bytes, fuel)?;
-    let charged = *memory - before;
+    arena.reserve(
+        memory,
+        gc_alloc,
+        total_memory,
+        ceiling,
+        reserve_bytes,
+        slot_bytes,
+        fuel,
+    )?;
     let id = arena.insert(build());
     if phase == Phase::Sweeping {
         if arena.is_sweep_done() {
-            *swept_delta = swept_delta.saturating_add(charged.saturating_sub(slot_bytes));
+            *swept_delta = swept_delta.saturating_add(reserve_bytes);
         } else if (id.index() as usize) < arena.swept_cursor() {
             *swept_delta = swept_delta.saturating_add(object_bytes);
         }
@@ -1869,8 +1926,11 @@ impl Heap {
             threads: Arena::new(owner),
             hasher: KeyHasher::new(hash_key),
             memory: 0,
+            gc_alloc: 0,
+            swept_freed_slots: 0,
             transient: 0,
             cap,
+            ceiling_dirty: false,
             phase: Phase::Idle,
             gray: Gray::default(),
             weak: WeakLists::default(),
@@ -1909,8 +1969,11 @@ impl Heap {
             threads: Arena::new(0),
             hasher: KeyHasher::new([0, 0]),
             memory: 0,
+            gc_alloc: 0,
+            swept_freed_slots: 0,
             transient: 0,
             cap: 0,
+            ceiling_dirty: false,
             phase: Phase::Idle,
             gray: Gray::default(),
             weak: WeakLists::default(),
@@ -1936,6 +1999,30 @@ impl Heap {
         }
     }
 
+    /// Reusable empty arena slots and free-list storage across all arenas (computed O(1) directly from capacities).
+    #[inline]
+    pub(crate) fn arena_slack(&self) -> usize {
+        self.strings.storage_bytes(STRING_OVERHEAD)
+            + self.tables.storage_bytes(TABLE_SIZE)
+            + self.functions.storage_bytes(FUNCTION_SIZE)
+            + self.cells.storage_bytes(CELL_SIZE)
+            + self.userdata.storage_bytes(USERDATA_SIZE)
+            + self.threads.storage_bytes(crate::vm::THREAD_BYTES)
+    }
+
+    /// Exact physical tracked memory (live/unswept objects + intern + aux + stacks + reusable empty arena slots).
+    #[inline]
+    pub(crate) fn total_memory(&self) -> usize {
+        self.memory
+            .saturating_add(self.arena_slack().saturating_sub(self.swept_freed_slots))
+    }
+
+    /// Remaining physical memory headroom before `ceiling()`.
+    #[inline]
+    pub(crate) fn room_to_ceiling(&self) -> usize {
+        self.ceiling().saturating_sub(self.total_memory())
+    }
+
     /// The hard ceiling: past the cap by a quarter, minus any active transient scratch reservations,
     /// so native scratch and nested allocations share one memory ceiling.
     pub(crate) fn ceiling(&self) -> usize {
@@ -1947,7 +2034,7 @@ impl Heap {
     /// Reserves `bytes` of transient scratch against the VM memory ceiling before allocation.
     #[inline]
     pub(crate) fn add_transient(&mut self, bytes: usize) -> Result<(), LuaError> {
-        let room = self.ceiling().checked_sub(self.memory);
+        let room = self.ceiling().checked_sub(self.total_memory());
         if room.is_none_or(|room| bytes > room) {
             return Err(LuaError::Limit(crate::Limit::Memory));
         }
@@ -2148,17 +2235,18 @@ impl Heap {
         self.memory = self.memory.saturating_add(grown);
     }
 
-    /// Counts `bytes` more, failing when that crosses the ceiling.
+    /// Counts `bytes` more, failing when total physical memory crosses the ceiling.
     #[inline]
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), LuaError> {
         let total = self
-            .memory
+            .total_memory()
             .checked_add(bytes)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         if total > self.ceiling() {
             return Err(LuaError::Limit(crate::Limit::Memory));
         }
-        self.memory = total;
+        self.memory = self.memory.saturating_add(bytes);
+        self.gc_alloc = self.gc_alloc.saturating_add(bytes);
         Ok(())
     }
 
@@ -2219,11 +2307,14 @@ impl Heap {
         let object = (STRING_OVERHEAD + index_growth)
             .checked_add(bytes.len())
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let interned = self.interned;
         let id = alloc_in_arena(
             &mut self.strings,
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.fuel,
             (self.phase, &mut self.swept_delta),
@@ -2280,7 +2371,7 @@ impl Heap {
 
     /// Sweeps up to `budget` userdata slots, unlinking any freed unfinalized userdata from the intrusive
     /// creation-order list in O(1); as `Arena::sweep`.
-    pub(crate) fn sweep_userdata(&mut self, budget: usize) -> (usize, usize) {
+    pub(crate) fn sweep_userdata(&mut self, budget: usize) -> (usize, usize, usize) {
         let start = self.userdata.swept;
         assert!(
             start <= self.userdata.slots.len(),
@@ -2288,6 +2379,7 @@ impl Heap {
         );
         let end = start.saturating_add(budget).min(self.userdata.slots.len());
         let mut kept = 0usize;
+        let mut freed_count = 0usize;
         for i in start..end {
             let freed = {
                 let slot = &mut self.userdata.slots[i];
@@ -2304,6 +2396,7 @@ impl Heap {
                     None
                 } else if let Some(ud) = slot.object.take() {
                     self.userdata.objects -= 1;
+                    freed_count += 1;
                     if slot.generation < u32::MAX {
                         self.userdata.free.push(i as u32);
                     }
@@ -2320,7 +2413,7 @@ impl Heap {
             }
         }
         self.userdata.swept = end;
-        (kept, end - start)
+        (kept, end - start, freed_count)
     }
 
     /// Patches neighbor links after a freed unfinalized userdata slot `idx` was already removed from `self.userdata`.
@@ -2440,7 +2533,7 @@ impl Heap {
     }
 
     /// Sweeps up to `budget` string slots, taking the freed strings out of the index; as `Arena::sweep`.
-    pub(crate) fn sweep_strings(&mut self, budget: usize) -> (usize, usize) {
+    pub(crate) fn sweep_strings(&mut self, budget: usize) -> (usize, usize, usize) {
         let Heap {
             strings,
             intern,
@@ -2613,13 +2706,35 @@ impl Heap {
     }
 
     /// A new table with room for `array` array items and `hash` other keys, counted before its storage exists.
+    #[inline]
     pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
+        if array == 0
+            && hash == 0
+            && self.phase == Phase::Idle
+            && !self.ceiling_dirty
+            && self.transient == 0
+            && self.memory <= self.cap
+            && self.tables.has_free_slot()
+        {
+            self.memory = self.memory.saturating_add(TABLE_SIZE);
+            self.gc_alloc = self.gc_alloc.saturating_add(TABLE_SIZE);
+            return Ok(self.tables.insert(Table::default()));
+        }
+        self.new_table_slow(array, hash)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_table_slow(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
         let bytes =
             Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         alloc_in_arena(
             &mut self.tables,
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.fuel,
             (self.phase, &mut self.swept_delta),
@@ -2645,11 +2760,14 @@ impl Heap {
     ) -> Result<LocalHandle, LuaError> {
         let bytes =
             Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let strings = &self.strings;
         let id = alloc_in_arena(
             &mut self.tables,
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.fuel,
             (self.phase, &mut self.swept_delta),
@@ -2687,11 +2805,17 @@ impl Heap {
     ) -> Result<LocalHandle, LuaError> {
         let bytes = Table::planned_bytes(array_end, live_hash)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
-        let before = self.memory;
-        self.tables
-            .reserve(&mut self.memory, ceiling, bytes, TABLE_SIZE, &mut self.fuel)?;
-        let charged = self.memory - before;
+        self.tables.reserve(
+            &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
+            ceiling,
+            bytes,
+            TABLE_SIZE,
+            &mut self.fuel,
+        )?;
         let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
         debug_assert_eq!(
             cloned.bytes(),
@@ -2699,14 +2823,10 @@ impl Heap {
             "a cloned table holds the storage planned for it"
         );
         let id = self.tables.insert(cloned);
-        if self.phase == Phase::Sweeping {
-            if self.tables.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(TABLE_SIZE));
-            } else if (id.index() as usize) < self.tables.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(bytes);
-            }
+        if self.phase == Phase::Sweeping
+            && (self.tables.is_sweep_done() || (id.index() as usize) < self.tables.swept_cursor())
+        {
+            self.swept_delta = self.swept_delta.saturating_add(bytes);
         }
         if self.phase == Phase::Marking {
             if self.tables.force_gray(id) {
@@ -2725,6 +2845,7 @@ impl Heap {
 
     /// A Lua function of `upvalue_count` upvalues, which `build` makes only once the memory for it is counted and the
     /// arena has room: a refused function allocates nothing.
+    #[inline]
     pub(crate) fn new_lua_function(
         &mut self,
         upvalue_count: usize,
@@ -2741,50 +2862,93 @@ impl Heap {
         })
     }
 
+    #[inline(always)]
     fn alloc_function(
         &mut self,
         size: usize,
         build: impl FnOnce(&Arena<Function>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
+        let fast = size == FUNCTION_SIZE
+            && self.phase == Phase::Idle
+            && !self.ceiling_dirty
+            && self.transient == 0
+            && self.memory <= self.cap
+            && self.functions.has_free_slot();
+        if fast {
+            self.memory = self.memory.saturating_add(FUNCTION_SIZE);
+            self.gc_alloc = self.gc_alloc.saturating_add(FUNCTION_SIZE);
+        } else {
+            self.reserve_function_slow(size)?;
+        }
+        let value = build(&self.functions);
+        let id = self.functions.insert(value);
+        if !fast {
+            self.finish_alloc_function_slow(id, size);
+        }
+        Ok(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_function_slow(&mut self, size: usize) -> Result<(), LuaError> {
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
-        let phase = self.phase;
-        let before = self.memory;
         self.functions.reserve(
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             size,
             FUNCTION_SIZE,
             &mut self.fuel,
-        )?;
-        let charged = self.memory - before;
-        let value = build(&self.functions);
-        let id = self.functions.insert(value);
-        if phase == Phase::Sweeping {
-            if self.functions.is_sweep_done() {
-                self.swept_delta = self
-                    .swept_delta
-                    .saturating_add(charged.saturating_sub(FUNCTION_SIZE));
-            } else if (id.index() as usize) < self.functions.swept_cursor() {
-                self.swept_delta = self.swept_delta.saturating_add(size);
-            }
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_alloc_function_slow(&mut self, id: LocalHandle, size: usize) {
+        if self.phase == Phase::Sweeping
+            && (self.functions.is_sweep_done()
+                || (id.index() as usize) < self.functions.swept_cursor())
+        {
+            self.swept_delta = self.swept_delta.saturating_add(size);
         }
         // During marking, queue the new function itself as Gray so `Vm::trace` traces all of its references
         // (upvalues, env, and for Lua closures its `proto` constants/source/nested protos and `gc_protos`).
-        if phase == Phase::Marking {
+        if self.phase == Phase::Marking {
             if self.functions.force_gray(id) {
                 self.gray.push(SlotVal::Function(id));
                 self.weak_dirty = true;
             }
             self.count_gray();
         }
-        Ok(id)
     }
 
+    #[inline(always)]
     pub(crate) fn new_cell(&mut self, value: SlotVal) -> Result<LocalHandle, LuaError> {
+        if self.phase == Phase::Idle
+            && !self.ceiling_dirty
+            && self.transient == 0
+            && self.memory <= self.cap
+            && self.cells.has_free_slot()
+        {
+            self.memory = self.memory.saturating_add(CELL_SIZE);
+            self.gc_alloc = self.gc_alloc.saturating_add(CELL_SIZE);
+            return Ok(self.cells.insert(value));
+        }
+        self.new_cell_slow(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_cell_slow(&mut self, value: SlotVal) -> Result<LocalHandle, LuaError> {
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let id = alloc_in_arena(
             &mut self.cells,
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.fuel,
             (self.phase, &mut self.swept_delta),
@@ -2816,11 +2980,14 @@ impl Heap {
         if self.udata_seq == u32::MAX {
             self.compact_userdata_ranks()?;
         }
+        let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let seq = self.udata_seq + 1;
         let id = alloc_in_arena(
             &mut self.userdata,
             &mut self.memory,
+            &mut self.gc_alloc,
+            total_memory,
             ceiling,
             &mut self.fuel,
             (self.phase, &mut self.swept_delta),
@@ -3004,23 +3171,41 @@ impl Heap {
             && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
         self.barrier(key);
         self.barrier(value);
-        let ceiling = self.ceiling();
+        let tables_slack = self.tables.storage_bytes(TABLE_SIZE);
+        let cap_ceiling = self.ceiling();
+        let swept_freed_slots = self.swept_freed_slots;
         let count_swept =
             self.phase == Phase::Sweeping && (t.index() as usize) < self.tables.swept_cursor();
+        let strings = &self.strings;
+        let functions = &self.functions;
+        let cells = &self.cells;
+        let userdata = &self.userdata;
+        let threads = &self.threads;
         let memory = &mut self.memory;
+        let gc_alloc = &mut self.gc_alloc;
         let swept_delta = &mut self.swept_delta;
         let fuel = &mut self.fuel;
         let mut budget = |work, bytes| {
             fuel.spend(work).map_err(LuaError::Limit)?;
-            let total = memory
-                .checked_add(bytes)
-                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            if total > ceiling {
-                return Err(LuaError::Limit(crate::Limit::Memory));
-            }
-            *memory = total;
-            if count_swept {
-                *swept_delta = swept_delta.saturating_add(bytes);
+            if bytes > 0 {
+                let slack = tables_slack
+                    + strings.storage_bytes(STRING_OVERHEAD)
+                    + functions.storage_bytes(FUNCTION_SIZE)
+                    + cells.storage_bytes(CELL_SIZE)
+                    + userdata.storage_bytes(USERDATA_SIZE)
+                    + threads.storage_bytes(crate::vm::THREAD_BYTES);
+                let ceiling = cap_ceiling.saturating_sub(slack.saturating_sub(swept_freed_slots));
+                let total = memory
+                    .checked_add(bytes)
+                    .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                if total > ceiling {
+                    return Err(LuaError::Limit(crate::Limit::Memory));
+                }
+                *memory = total;
+                *gc_alloc = gc_alloc.saturating_add(bytes);
+                if count_swept {
+                    *swept_delta = swept_delta.saturating_add(bytes);
+                }
             }
             Ok(())
         };

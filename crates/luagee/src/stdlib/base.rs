@@ -175,7 +175,7 @@ fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let metatable = match vm.arg_slot(args, 0) {
         SlotVal::Nil | SlotVal::Boolean(false) => None,
         SlotVal::Boolean(true) => {
-            let mt = vm.allocate_table(0, 0)?;
+            let mt = vm.allocate_table_retry(0, 0)?;
             vm.heap.tables.get_mut(mt).proxy_meta = true;
             Some(mt)
         }
@@ -189,9 +189,10 @@ fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
     };
-    let ud = vm
-        .heap
-        .new_userdata_charged(Box::new(Proxy), metatable, 0)?;
+    let root = metatable.map_or(SlotVal::Nil, SlotVal::Table);
+    let ud = vm.retry_oom_rooted(root, |vm| {
+        vm.heap.new_userdata_charged(Box::new(Proxy), metatable, 0)
+    })?;
     vm.results_slots(&[SlotVal::Userdata(ud)])
 }
 
@@ -390,7 +391,7 @@ fn rawset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 0)?;
     let key = vm.check_any_slot(args, 1)?;
     let value = vm.check_any_slot(args, 2)?;
-    vm.raw_set_checked(table, key, value)?;
+    vm.raw_set_checked_retry(table, key, value)?;
     vm.results_slots(&[SlotVal::Table(table)])
 }
 

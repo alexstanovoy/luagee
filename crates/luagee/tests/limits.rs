@@ -1107,9 +1107,9 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
             let (res, fuel) = run_cap_fuel(bytes, cap);
             match res {
                 Ok(()) => {
-                    let base = *first_pass.get_or_insert(cap);
-                    // Past 15% above the first passing cap, fuel must stay bounded with no mid-range thrash spikes.
-                    if cap >= base * 115 / 100 && fuel > fuel_2x.saturating_mul(5) {
+                    let _base = *first_pass.get_or_insert(cap);
+                    // With guaranteed cap/4 GC headroom, fuel must stay bounded from the very first passing cap (1.00x).
+                    if fuel > fuel_2x.saturating_mul(5) {
                         fuel_spikes.push(format!(
                             "cap={cap}: fuel={fuel} ({:.1}x of 2x-cap {fuel_2x})",
                             fuel as f64 / fuel_2x as f64

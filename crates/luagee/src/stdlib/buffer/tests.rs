@@ -59,7 +59,7 @@ fn grows_to_the_exact_size_when_doubling_exceeds_the_memory_ceiling() {
     vm.heap.fuel.left = 10;
     buf_prepare_write(vm, id, 32).expect("initial capacity");
     let memory = vm.heap.memory;
-    let spare = vm.heap.ceiling() - memory - 1;
+    let spare = vm.heap.room_to_ceiling() - 1;
     vm.heap
         .add_transient(spare)
         .expect("leave one byte of heap room");

@@ -634,11 +634,18 @@ pub struct Vm {
     pub(crate) gc_epoch: u64,
     pub(crate) gc_requested: bool,
     pub(crate) gc_shrink: bool,
-    /// Consecutive cap-pressure trims performed while `cap - min_with_intern < cap / 8` where remaining headroom
-    /// shrank to at most `9 / 16` of `gc_tight_gap`; caps Zeno halving on monotonic OOM floods while allowing
-    /// flat-live churn workloads (including `intern` oscillations) to reclaim storage monotonically.
-    gc_tight_reclaims: u8,
-    gc_tight_gap: usize,
+    /// Set during explicit `collect()` or emergency pre-OOM recovery so `gc_end_sweep` trims reclaimable
+    /// trailing arena slack when `total_memory > cap`, while leaving reusable `cap / 4` slots intact during
+    /// steady-state automatic churn.
+    gc_reclaim_slack: bool,
+    /// Prevents repeated emergency pre-OOM collections within `< cap / 8` of allocation traffic when
+    /// trapped non-trailing arena holes keep `total_memory > cap`.
+    gc_oom_recovered: bool,
+    /// Single zero-allocation GC root slot used when `collect_for_oom_rooted` protects an in-flight value.
+    oom_root: SlotVal,
+    /// Test-only switch simulating zero-fuel automatic GC to verify tight-cap churn bounds.
+    #[cfg(test)]
+    pub(crate) gc_zero_fuel: bool,
     /// The arena the sweep is in.
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far (live objects plus empty arena storage).
@@ -803,7 +810,7 @@ impl VmBuf {
         }
         if total > self.reserved {
             let preferred = self.reserved.saturating_mul(2).max(8);
-            let room = vm.heap.ceiling().saturating_sub(vm.heap.memory);
+            let room = vm.heap.room_to_ceiling();
             let capacity = preferred
                 .min(vm.limits.string_length)
                 .min(isize::MAX as usize)
@@ -896,6 +903,27 @@ impl Vm {
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
         self.heap.add_transient(bytes)?;
+        struct TransientScope<'a> {
+            vm: &'a mut Vm,
+            bytes: usize,
+        }
+        impl Drop for TransientScope<'_> {
+            fn drop(&mut self) {
+                self.vm.heap.release_transient(self.bytes);
+            }
+        }
+        let scope = TransientScope { vm: self, bytes };
+        f(scope.vm)
+    }
+
+    /// As [`with_transient`](Self::with_transient), retrying the initial reservation after an emergency GC when
+    /// called from a GC-safe Lua stdlib boundary.
+    pub(crate) fn with_transient_retry<T>(
+        &mut self,
+        bytes: usize,
+        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.retry_oom(|vm| vm.heap.add_transient(bytes))?;
         struct TransientScope<'a> {
             vm: &'a mut Vm,
             bytes: usize,
@@ -1039,6 +1067,18 @@ impl Vm {
         self.heap.new_table(array, hash)
     }
 
+    /// As [`allocate_table`](Self::allocate_table), retrying once after an emergency GC at GC-safe Lua boundaries.
+    pub(crate) fn allocate_table_retry(
+        &mut self,
+        array: usize,
+        hash: usize,
+    ) -> Result<LocalHandle, LuaError> {
+        if hash >= VALUES_PER_FUEL {
+            self.charge_fuel((hash / VALUES_PER_FUEL) as u64)?;
+        }
+        self.retry_oom(|vm| vm.heap.new_table(array, hash))
+    }
+
     pub(crate) fn new(limits: Limits, keys: crate::Keys, owner: u64) -> Result<Vm, LuaError> {
         assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
         let mut heap = Heap::new(limits.memory, keys.hash, owner);
@@ -1084,8 +1124,11 @@ impl Vm {
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
-            gc_tight_reclaims: 0,
-            gc_tight_gap: usize::MAX,
+            gc_reclaim_slack: false,
+            gc_oom_recovered: false,
+            oom_root: SlotVal::Nil,
+            #[cfg(test)]
+            gc_zero_fuel: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
@@ -1150,8 +1193,11 @@ impl Vm {
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
-            gc_tight_reclaims: 0,
-            gc_tight_gap: usize::MAX,
+            gc_reclaim_slack: false,
+            gc_oom_recovered: false,
+            oom_root: SlotVal::Nil,
+            #[cfg(test)]
+            gc_zero_fuel: false,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
@@ -2007,6 +2053,22 @@ impl Vm {
         Ok(SlotVal::String(self.heap.intern(bytes)?))
     }
 
+    /// As [`new_string_slot`](Self::new_string_slot), retrying `intern` after an emergency GC without double-charging fuel.
+    pub(crate) fn new_string_slot_retry(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
+        if bytes.len() > self.limits.string_length {
+            return Err(self.string_overflow());
+        }
+        self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
+        crate::work::visit(crate::work::Work::Bytes, bytes.len());
+        Ok(SlotVal::String(self.retry_oom(|vm| vm.heap.intern(bytes))?))
+    }
+
+    /// As [`push_string`](Self::push_string), retrying `intern` after an emergency GC at GC-safe stdlib boundaries.
+    pub(crate) fn push_string_retry(&mut self, bytes: &[u8]) -> Result<usize, LuaError> {
+        let value = self.new_string_slot_retry(bytes)?;
+        self.results_slots(&[value])
+    }
+
     /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
     pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
         let slot = self.new_string_slot(bytes)?;
@@ -2059,6 +2121,24 @@ impl Vm {
             _ => {
                 self.charge_fuel(1)?;
                 self.heap.raw_set_budgeted(t, key, value)
+            }
+        }
+    }
+
+    /// As [`raw_set_checked`](Self::raw_set_checked), retrying `raw_set_budgeted` after an emergency GC without
+    /// double-charging fuel at GC-safe Lua boundaries.
+    pub(crate) fn raw_set_checked_retry(
+        &mut self,
+        t: LocalHandle,
+        key: SlotVal,
+        value: SlotVal,
+    ) -> Result<Option<usize>, LuaError> {
+        match key {
+            SlotVal::Nil => Err(self.error("table index is nil")),
+            SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
+            _ => {
+                self.charge_fuel(1)?;
+                self.retry_oom(|vm| vm.heap.raw_set_budgeted(t, key, value))
             }
         }
     }

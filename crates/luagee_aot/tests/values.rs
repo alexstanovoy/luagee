@@ -231,3 +231,67 @@ fn calls_that_count_fuel_get_and_give_the_same() {
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
 }
+
+/// `tostring` and `%p` for every heap object kind must format with identical character widths and
+/// prefixes across the interpreter and AOT (closed, left, and open/loaded).
+#[test]
+fn tostring_and_pointer_format_widths_match_across_interpreter_and_aot() {
+    let closed_src = r#"
+local function check(label, val, expected_prefix, expected_len)
+    local s = tostring(val)
+    local p = string.format("%p", val)
+    assert(s:sub(1, #expected_prefix) == expected_prefix, label .. " prefix: " .. s)
+    assert(#s == expected_len, label .. " tostring len: " .. #s .. " vs " .. expected_len .. " (" .. s .. ")")
+    assert(s:match("^" .. expected_prefix .. "0x[1-5]%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"), label .. " format: " .. s)
+    assert(#p == 19, label .. " %p len: " .. #p .. " (" .. p .. ")")
+    assert(p:match("^0x[1-5]%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"), label .. " %p format: " .. p)
+    print(label, #s, #p)
+end
+local tbl = { 1, 2, 3 }
+local lua_fn = function(x) return x + 1 end
+local ud = newproxy(true)
+local co = coroutine.create(lua_fn)
+check("table", tbl, "table: ", 26)
+check("lua_fn", lua_fn, "function: ", 29)
+check("builtin_fn", print, "function: builtin: ", 38)
+check("userdata", ud, "userdata: ", 29)
+check("thread", co, "thread: ", 27)
+local str_p = string.format("%p", "hello")
+assert(#str_p == 19 and str_p:match("^0x1%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"), "str %p: " .. str_p)
+assert(string.format("%p", nil) == "NULL")
+assert(string.format("%p", true) == "NULL")
+assert(string.format("%p", 42) == "NULL")
+print("str_p", #str_p)
+"#;
+    let open_src = format!(
+        "{closed_src}\nlocal dyn = assert(loadstring('return 1'))\ncheck('loaded_fn', dyn, 'function: ', 29)\n"
+    );
+    let closed_prog = Program {
+        name: "tostring_widths_closed".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "tostring_widths.lua".to_owned(),
+        text: closed_src.as_bytes().to_vec(),
+    };
+    let open_prog = Program {
+        name: "tostring_widths_open".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "tostring_widths_open.lua".to_owned(),
+        text: open_src.as_bytes().to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let closed_slice = std::slice::from_ref(&closed_prog);
+    Batch::build("tostring_widths", closed_slice, &options).check(
+        closed_slice,
+        Program::interpret,
+        &[PLAIN],
+    );
+    Batch::build_left("tostring_widths_left", closed_slice, &options).check(
+        closed_slice,
+        Program::interpret,
+        &[PLAIN],
+    );
+    Batch::launcher(true).check(&[open_prog], Program::interpret, &[PLAIN]);
+}

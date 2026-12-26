@@ -463,10 +463,11 @@ impl CompactOrder {
                     write += 1;
                 }
             }
-            let new_cap = (write + 1)
-                .next_power_of_two()
-                .max(4)
-                .max(self.cap as usize);
+            let Some(new_cap) =
+                luagee_core::table::rehash_hash_capacity(write + 1, self.cap as usize)
+            else {
+                return false;
+            };
             if new_cap > 255 || write >= COMPACT_MAX_LEN {
                 return false;
             }
@@ -571,7 +572,8 @@ impl TableOrder {
             }
         }
         self.entries.truncate(write);
-        self.cap = (write + 1).next_power_of_two().max(4).max(self.cap);
+        self.cap = luagee_core::table::rehash_hash_capacity(write + 1, self.cap)
+            .expect("table order capacity fits in usize");
     }
 
     fn mark_hash_keys(&self, weak_keys: bool, gray: &mut Vec<Value>) {
@@ -1916,7 +1918,8 @@ impl Vm {
                     kept.push(entry);
                 }
             }
-            order.cap = (kept.len() + 1).next_power_of_two().max(4).max(order.cap);
+            order.cap = luagee_core::table::rehash_hash_capacity(kept.len() + 1, order.cap)
+                .expect("table order capacity fits in usize");
             kept.push(OrderKey::Hash(new_key));
             order.slots.clear();
             order.hashes.clear();

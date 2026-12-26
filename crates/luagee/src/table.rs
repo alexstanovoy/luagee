@@ -575,11 +575,8 @@ impl Table {
             .checked_add(live_hash)
             .and_then(|n| n.checked_add(1))
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        let target_cap = total_live
-            .checked_next_power_of_two()
-            .ok_or(LuaError::Limit(Limit::Memory))?
-            .max(4);
-        let new_len = target_cap.max(self.entries.len());
+        let new_len = luagee_core::table::rehash_hash_capacity(total_live, self.entries.len())
+            .ok_or(LuaError::Limit(Limit::Memory))?;
         let growth = new_len.saturating_sub(self.entries.capacity());
         let bytes = growth
             .checked_mul(ENTRY_BYTES)
@@ -694,12 +691,9 @@ impl Table {
             .iter()
             .filter(|e| !e.value.is_nil())
             .count();
-        let target_cap = live
-            .checked_add(1)
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or(LuaError::Limit(Limit::Memory))?
-            .max(4);
-        let new_len = target_cap.max(self.entries.len());
+        let needed = live.checked_add(1).ok_or(LuaError::Limit(Limit::Memory))?;
+        let new_len = luagee_core::table::rehash_hash_capacity(needed, self.entries.len())
+            .ok_or(LuaError::Limit(Limit::Memory))?;
         let growth = new_len.saturating_sub(self.entries.capacity());
         let bytes = growth
             .checked_mul(ENTRY_BYTES)

@@ -553,6 +553,7 @@ impl Vm {
         let vararg = proto.vararg;
         let given = count.min(params);
         let first = slot + 1;
+        let fn_root = SlotVal::Function(function);
         let (base, varargs) = if !vararg {
             let needed = first + usize::from(registers);
             let filled = first + given;
@@ -563,24 +564,24 @@ impl Vm {
                 self.stack.truncate(needed);
             } else {
                 self.stack.truncate(filled);
-                self.set_stack(needed)?;
+                self.retry_oom_rooted(fn_root, |vm| vm.set_stack(needed))?;
             }
             (first, (0, 0))
         } else {
             let base = first + count;
-            self.set_stack(base + given)?;
+            self.retry_oom_rooted(fn_root, |vm| vm.set_stack(base + given))?;
             for i in 0..given {
                 self.stack[base + i] = self.stack[first + i];
             }
             self.stack.truncate(base + given);
-            self.set_stack(base + usize::from(registers))?;
+            self.retry_oom_rooted(fn_root, |vm| vm.set_stack(base + usize::from(registers)))?;
             (
                 base,
                 (first + params.min(count), count.saturating_sub(params)),
             )
         };
         if self.frames.len() == self.frames.capacity() {
-            self.reserve_frame()?;
+            self.retry_oom_rooted(fn_root, Vm::reserve_frame)?;
         }
         self.frames.push(Frame {
             function,
