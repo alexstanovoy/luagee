@@ -6,23 +6,10 @@ use crate::heap::{Function, LuaUpvalues};
 use crate::parser::ParseError;
 use crate::value::{LocalHandle, SlotVal, TableId, ThreadId, Value};
 use crate::vm::{LuaError, PcallOutcome, PrintSink, ResumeOutcome, Thrown, Vm};
-use crate::{Error, Limit, Limits};
+use crate::{Error, Keys, Limit, Limits};
 
 /// A host function: it reads its arguments with [`Vm`]'s accessors and pushes its results, returning their count.
 pub type HostFunction = Arc<crate::heap::HostFn>;
-
-/// What an interpreter's randomness comes from: both chosen by the host, as the library takes nothing from the
-/// operating system (it runs the same everywhere, wasm included).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Keys {
-    /// The key of the table hash. It must be secret to the scripts and different for every interpreter (draw it from
-    /// the host's entropy): a script that learned it could choose keys that collide. No result depends on it:
-    /// output, iteration order, fuel spent and memory counted are the same under every key (see
-    /// [docs/determinism.md](https://github.com/alexstanovoy/luagee/blob/main/docs/determinism.md)).
-    pub hash: [u64; 2],
-    /// The seed of `math.random`'s stream: the same seed and calls give the same numbers.
-    pub random: u64,
-}
 
 /// A sandboxed interpreter with the standard library open. Interpreters share no script state; an opaque
 /// process-local identity counter distinguishes their host handles, even with identical keys.
@@ -326,7 +313,7 @@ impl Lua {
         let result = f(vm);
         let result = if vm.retired {
             Err(Error::Runtime {
-                message: crate::error::RETIRED_MESSAGE.to_owned(),
+                message: luagee_core::RETIRED_MESSAGE.to_owned(),
                 traceback: Vec::new(),
             })
         } else {
@@ -804,7 +791,7 @@ impl Lua {
     fn ensure_active(&self) -> Result<(), Error> {
         if self.vm.retired {
             Err(Error::Runtime {
-                message: crate::error::RETIRED_MESSAGE.to_owned(),
+                message: luagee_core::RETIRED_MESSAGE.to_owned(),
                 traceback: Vec::new(),
             })
         } else {
@@ -832,7 +819,7 @@ impl Lua {
 fn to_error(vm: Option<&Vm>, error: LuaError) -> Error {
     if vm.is_some_and(|vm| vm.retired) {
         return Error::Runtime {
-            message: crate::error::RETIRED_MESSAGE.to_owned(),
+            message: luagee_core::RETIRED_MESSAGE.to_owned(),
             traceback: Vec::new(),
         };
     }

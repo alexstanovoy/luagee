@@ -24,7 +24,10 @@ all-features = true
 [features]
 default = ["fs"]
 # `FolderLoader`: modules read from a folder on disk, confined to it.
-fs = []
+fs = ["luagee_core/fs"]
+
+[dependencies]
+luagee_core = { version = "1.0.1", path = "../luagee_core", default-features = false }
 
 [lints]
 workspace = true

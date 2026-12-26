@@ -159,7 +159,7 @@ impl Vm {
         outcome: Result<Exec, LuaError>,
     ) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
         if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
+            return Err(self.error(luagee_core::RETIRED_MESSAGE));
         }
         let copy_values = |vm: &mut Self, range: std::ops::Range<usize>, release: bool| {
             let bytes = range

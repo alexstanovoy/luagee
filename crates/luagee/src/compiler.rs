@@ -617,7 +617,7 @@ impl Compiler<'_> {
 
     /// Spends fuel on work about to be done: the compile ends there when the call cannot pay for it.
     fn pay(&mut self, fuel: u64) -> Compile<()> {
-        self.heap.fuel.spend(fuel).map_err(ParseError::from_limit)
+        self.heap.fuel.spend(fuel).map_err(ParseError::Limit)
     }
 
     /// The index and cell-ness of `function`'s upvalue for `name`, a local of the function `owner` above it, made

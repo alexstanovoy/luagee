@@ -964,7 +964,7 @@ fn serialize_put(
             let affordable = vm.heap.fuel.affordable(per_fuel);
             let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable)
             else {
-                return Err(vm.heap.fuel.exhaust());
+                return Err(vm.heap.fuel.exhaust().into());
             };
             vm.charge_fuel((visited / per_fuel) as u64)?;
 

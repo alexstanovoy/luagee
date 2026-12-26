@@ -12,6 +12,16 @@ pub enum ModuleSource<'a> {
     Source(Cow<'a, [u8]>),
 }
 
+impl<'a> ModuleSource<'a> {
+    /// Extracts the underlying Lua source bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Cow<'a, [u8]> {
+        match self {
+            ModuleSource::Source(bytes) => bytes,
+        }
+    }
+}
+
 /// The host's source of modules for `require`, `loadfile`, and `dofile`. The interpreter hands it a [`ModuleName`] (checked to
 /// name nothing outside a folder) and runs the bytes it returns; `None` is "module not found". A closure taking a
 /// `&ModuleName` is a loader.

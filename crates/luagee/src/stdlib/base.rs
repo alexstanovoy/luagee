@@ -6,6 +6,8 @@ use crate::heap::{Function, ResumableBuiltin};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, EnvTarget, LuaError, Vm};
 use crate::{Limit, ModuleName};
+use luagee_core::number::parse_in_base;
+use luagee_core::{chunk_id, module_name};
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
 pub(crate) const MAX_RESULTS: usize = 8000;
@@ -437,44 +439,6 @@ fn tonumber(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.results_slots(&[result])
 }
 
-/// `tonumber(s, base)`: an optional sign and `0x` (base 16), digits in the base, surrounding whitespace.
-pub fn parse_in_base(text: &[u8], base: u32) -> Option<f64> {
-    let text = std::str::from_utf8(text)
-        .ok()?
-        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-    let (negative, digits) = if let Some(rest) = text.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = text.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, text)
-    };
-    let digits = if base == 16 {
-        digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-            .unwrap_or(digits)
-    } else {
-        digits
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    for c in digits.chars() {
-        let digit = c.to_digit(base)?;
-        value = value
-            .saturating_mul(u64::from(base))
-            .saturating_add(u64::from(digit));
-    }
-    let magnitude = value as f64;
-    Some(if negative {
-        crate::number::neg(magnitude)
-    } else {
-        magnitude
-    })
-}
-
 fn type_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let value = vm.check_any_slot(args, 0)?;
     vm.push_string(value.type_name().as_bytes())
@@ -535,39 +499,6 @@ pub(crate) fn compile(
     vm.modules_loaded += 1;
     vm.charge_fuel((source.len() as u64 / 4).saturating_sub(prepaid))?;
     crate::lua::compile_chunk(vm, source, name, chunk)
-}
-
-/// Lua's chunk names as LuaJIT shortens them (`lj_debug_shortname`, with LuaJIT's LUA_IDSIZE of 60): `=name` as is,
-/// `@file` as the file (its last part when long), anything else as `[string "first line..."]`.
-pub fn chunk_id(name: &[u8]) -> String {
-    const ID_SIZE: usize = 60;
-    // C's strings end at the first NUL.
-    fn c_string(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(crate::c_string_prefix(bytes))
-    }
-    match name.first() {
-        Some(b'=') => c_string(&name[1..name.len().min(ID_SIZE)]).into_owned(),
-        Some(b'@') if name.len() > ID_SIZE => {
-            format!("...{}", c_string(&name[name.len() - (ID_SIZE - 4)..]))
-        }
-        Some(b'@') => c_string(&name[1..]).into_owned(),
-        _ => {
-            // Up to the first control character, and shorter still when that is not the end.
-            let len = name
-                .iter()
-                .take(ID_SIZE - 12)
-                .take_while(|&&c| c >= b' ')
-                .count();
-            if name.get(len).is_none_or(|&c| c == 0) {
-                format!("[string \"{}\"]", c_string(&name[..len]))
-            } else {
-                format!(
-                    "[string \"{}...\"]",
-                    c_string(&name[..len.min(ID_SIZE - 15)])
-                )
-            }
-        }
-    }
 }
 
 fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, (u32, String)>) -> Result<usize, LuaError> {
@@ -706,22 +637,6 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     load_result
 }
 
-/// The name a script gives a file as the host's loader takes it, or what a script is told is wrong with it.
-pub fn module_name(name: &[u8]) -> Result<ModuleName, String> {
-    let refused = |why: &dyn std::fmt::Display| {
-        let shown = crate::shown(name);
-        Err(format!("bad module name '{shown}': {why}"))
-    };
-    if name.len() > ModuleName::MAX_LENGTH {
-        return refused(&crate::ModuleNameError::TooLong);
-    }
-    match std::str::from_utf8(name).map(str::parse) {
-        Ok(Ok(module)) => Ok(module),
-        Ok(Err(why)) => refused(&why),
-        Err(_) => refused(&"module name must be valid UTF-8"),
-    }
-}
-
 /// Validates `name` as a [`ModuleName`] and reads its source through the host's loader.
 /// Returns `Err(reason)` on invalid name or missing module without raising a Lua error.
 fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, String> {
@@ -731,7 +646,7 @@ fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, St
         .as_mut()
         .and_then(|loader| loader.load_source(&module))
     {
-        Some(crate::ModuleSource::Source(bytes)) => Ok(bytes),
+        Some(source) => Ok(source.into_bytes()),
         None => Err(format!("module '{}' not found", crate::shown(name))),
     }
 }

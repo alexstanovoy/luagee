@@ -6,10 +6,10 @@
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::compiler::ScopeIndex;
-use crate::fuel::Fuel;
 use crate::lexer::{Lexer, SyntaxError, Token};
 use crate::work::{self, Work};
 use crate::{Limit, LuaError};
+use luagee_core::Fuel;
 
 pub(crate) enum ParseError {
     Syntax(SyntaxError),
@@ -227,7 +227,7 @@ pub(crate) fn parse(
 /// The next token, its price paid before the lexer reads it: a source that the call cannot pay for stops being read
 /// at the token that cannot be paid.
 fn read_token(lexer: &mut Lexer<'_>, fuel: &mut Fuel) -> Parse<Token> {
-    fuel.spend(TOKEN_FUEL).map_err(ParseError::from_limit)?;
+    fuel.spend(TOKEN_FUEL).map_err(ParseError::Limit)?;
     Ok(lexer.next_token()?)
 }
 

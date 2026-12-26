@@ -26,7 +26,7 @@ pub enum MathMode {
 /// constant) or by assigning the fields.
 ///
 /// ```
-/// use luagee::Limits;
+/// use luagee_core::Limits;
 ///
 /// const SMALL: Limits = Limits::DEFAULT.with_memory(8 << 20).with_function_upvalues(120);
 /// let mut limits = SMALL;
@@ -34,7 +34,7 @@ pub enum MathMode {
 /// assert_eq!(limits.memory, 8 << 20);
 /// ```
 ///
-/// [`Lua::new`](crate::Lua::new) refuses limits that cannot hold an interpreter at all
+/// Interpreter construction refuses limits that cannot hold an interpreter at all
 /// ([`Error::InvalidLimits`](crate::Error::InvalidLimits)): a `memory` below [`Limits::MIN_MEMORY`] and a
 /// `string_length` below [`Limits::MIN_STRING_LENGTH`]. Every other value is accepted, and a script meets it as its
 /// own bound: `fuel_per_call` of 0 runs out of fuel at once, a `call_depth` of 0 overflows on the first call, a

@@ -1,0 +1,20 @@
+[package]
+name = "luagee_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Foundational types, limits, errors, deterministic IEEE-754 numbers, module names, loaders, and shared kernels for luagee."
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+# `FolderLoader`: modules read from a folder on disk, confined to it.
+fs = []
+
+[lints]
+workspace = true

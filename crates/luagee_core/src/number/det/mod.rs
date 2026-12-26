@@ -16,7 +16,7 @@ pub use pow::pow;
 pub use trig::{cos, sin, sin_cos, tan};
 
 /// Canonical quiet NaN returned by all deterministic operations on NaN or out-of-domain inputs.
-pub(crate) const CANON_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+pub const CANON_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 
 pub(super) const TWO_53: f64 = f64::from_bits(0x4340_0000_0000_0000); // 2^53
 pub(super) const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);

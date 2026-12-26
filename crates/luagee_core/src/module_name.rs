@@ -179,12 +179,63 @@ impl fmt::Display for ModuleNameError {
 impl std::error::Error for ModuleNameError {}
 
 /// A script's bytes as an error message shows them: at most 60 of them, so that no message copies a huge string.
+#[must_use]
 pub fn shown(bytes: &[u8]) -> String {
     const SHOWN: usize = 60;
     if bytes.len() <= SHOWN {
         return String::from_utf8_lossy(bytes).into_owned();
     }
     format!("{}...", String::from_utf8_lossy(&bytes[..SHOWN]))
+}
+
+/// Lua's chunk names as LuaJIT shortens them (`lj_debug_shortname`, with LuaJIT's LUA_IDSIZE of 60): `=name` as is,
+/// `@file` as the file (its last part when long), anything else as `[string "first line..."]`.
+#[must_use]
+pub fn chunk_id(name: &[u8]) -> String {
+    const ID_SIZE: usize = 60;
+    // C's strings end at the first NUL.
+    fn c_string(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(crate::c_string_prefix(bytes))
+    }
+    match name.first() {
+        Some(b'=') => c_string(&name[1..name.len().min(ID_SIZE)]).into_owned(),
+        Some(b'@') if name.len() > ID_SIZE => {
+            format!("...{}", c_string(&name[name.len() - (ID_SIZE - 4)..]))
+        }
+        Some(b'@') => c_string(&name[1..]).into_owned(),
+        _ => {
+            // Up to the first control character, and shorter still when that is not the end.
+            let len = name
+                .iter()
+                .take(ID_SIZE - 12)
+                .take_while(|&&c| c >= b' ')
+                .count();
+            if name.get(len).is_none_or(|&c| c == 0) {
+                format!("[string \"{}\"]", c_string(&name[..len]))
+            } else {
+                format!(
+                    "[string \"{}...\"]",
+                    c_string(&name[..len.min(ID_SIZE - 15)])
+                )
+            }
+        }
+    }
+}
+
+/// The name a script gives a file as the host's loader takes it, or what a script is told is wrong with it.
+pub fn module_name(name: &[u8]) -> Result<ModuleName, String> {
+    let refused = |why: &dyn std::fmt::Display| {
+        let shown = shown(name);
+        Err(format!("bad module name '{shown}': {why}"))
+    };
+    if name.len() > ModuleName::MAX_LENGTH {
+        return refused(&ModuleNameError::TooLong);
+    }
+    match std::str::from_utf8(name).map(str::parse) {
+        Ok(Ok(module)) => Ok(module),
+        Ok(Err(why)) => refused(&why),
+        Err(_) => refused(&"module name must be valid UTF-8"),
+    }
 }
 
 #[cfg(test)]

@@ -8,11 +8,11 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::fuel::Fuel;
 use crate::proto::Proto;
 use crate::table::{Table, WeakMode};
 use crate::value::{Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
+use luagee_core::Fuel;
 
 #[cfg(test)]
 mod tests;

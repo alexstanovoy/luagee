@@ -88,6 +88,12 @@ pub struct Thrown {
     pub located: bool,
 }
 
+impl From<Limit> for LuaError {
+    fn from(limit: Limit) -> Self {
+        LuaError::Limit(limit)
+    }
+}
+
 impl LuaError {
     /// A Lua error with this value.
     pub fn runtime(value: Value, traceback: Traceback, located: bool) -> LuaError {
@@ -662,7 +668,7 @@ pub struct Vm {
     pub(crate) stack_charged: usize,
     pub(crate) scripts_loaded: usize,
     pub(crate) modules_loaded: u32,
-    pub(crate) random: crate::stdlib::Random,
+    pub(crate) random: luagee_core::Random,
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
     pub(crate) run_cache: Option<Box<RunCache>>,
@@ -1092,7 +1098,7 @@ impl Vm {
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
-            random: crate::stdlib::Random::new(keys.random),
+            random: luagee_core::Random::new(keys.random),
             print: None,
             loader: None,
             run_cache: None,
@@ -1157,7 +1163,7 @@ impl Vm {
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
-            random: crate::stdlib::Random::new(0),
+            random: luagee_core::Random::new(0),
             print: None,
             loader: None,
             run_cache: None,
@@ -1298,7 +1304,7 @@ impl Vm {
     #[inline]
     pub(crate) fn check_active(&mut self) -> Result<(), LuaError> {
         if self.retired {
-            Err(self.error(crate::error::RETIRED_MESSAGE))
+            Err(self.error(luagee_core::RETIRED_MESSAGE))
         } else {
             Ok(())
         }
@@ -1308,7 +1314,7 @@ impl Vm {
     #[inline]
     pub fn charge_fuel(&mut self, amount: u64) -> Result<(), LuaError> {
         self.check_active()?;
-        self.heap.fuel.spend(amount)
+        self.heap.fuel.spend(amount).map_err(LuaError::Limit)
     }
 
     pub(crate) fn unwind_scope<T>(
@@ -2105,7 +2111,7 @@ impl Vm {
                 }
                 Ok(found)
             }
-            Err(crate::table::NextError::Unaffordable) => Err(self.heap.fuel.exhaust()),
+            Err(crate::table::NextError::Unaffordable) => Err(self.heap.fuel.exhaust().into()),
             Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
                 Err(self.error("invalid key to 'next'"))
             }

@@ -659,7 +659,7 @@ impl Vm {
     }
 
     fn out_of_fuel(&mut self) -> LuaError {
-        self.heap.fuel.exhaust()
+        self.heap.fuel.exhaust().into()
     }
 
     /// The end of marking: re-scans roots, drains gray objects, reconciles weak tables whose `__mode` changed

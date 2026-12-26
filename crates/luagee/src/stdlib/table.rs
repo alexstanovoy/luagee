@@ -119,7 +119,7 @@ fn nkeys(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let per_fuel = crate::vm::VALUES_PER_FUEL;
     let affordable = vm.heap.fuel.affordable(per_fuel);
     let Some((count, visited)) = vm.heap.table(t).nkeys(affordable) else {
-        return Err(vm.heap.fuel.exhaust());
+        return Err(vm.heap.fuel.exhaust().into());
     };
     vm.charge_fuel((visited / per_fuel) as u64)?;
     vm.results_slots(&[SlotVal::Number(count as f64)])
@@ -131,7 +131,7 @@ fn isempty(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let per_fuel = crate::vm::VALUES_PER_FUEL;
     let affordable = vm.heap.fuel.affordable(per_fuel);
     let Some((empty, visited)) = vm.heap.table(t).is_empty_bounded(affordable) else {
-        return Err(vm.heap.fuel.exhaust());
+        return Err(vm.heap.fuel.exhaust().into());
     };
     vm.charge_fuel((visited / per_fuel) as u64)?;
     vm.results_slots(&[SlotVal::Boolean(empty)])
@@ -143,7 +143,7 @@ fn isarray(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let per_fuel = crate::vm::VALUES_PER_FUEL;
     let affordable = vm.heap.fuel.affordable(per_fuel);
     let Some((array, visited)) = vm.heap.table(t).is_array_bounded(affordable) else {
-        return Err(vm.heap.fuel.exhaust());
+        return Err(vm.heap.fuel.exhaust().into());
     };
     vm.charge_fuel((visited / per_fuel) as u64)?;
     vm.results_slots(&[SlotVal::Boolean(array)])
@@ -155,7 +155,7 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let per_fuel = crate::vm::VALUES_PER_FUEL;
     let affordable = vm.heap.fuel.affordable(per_fuel);
     let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable) else {
-        return Err(vm.heap.fuel.exhaust());
+        return Err(vm.heap.fuel.exhaust().into());
     };
     vm.charge_fuel((visited / per_fuel) as u64)?;
     let copy_work = array_end.saturating_add(live_hash);
@@ -198,7 +198,7 @@ fn maxn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let per_fuel = crate::vm::VALUES_PER_FUEL;
     let affordable = vm.heap.fuel.affordable(per_fuel);
     let Some((most, visited)) = vm.heap.table(t).max_integer_key(affordable) else {
-        return Err(vm.heap.fuel.exhaust());
+        return Err(vm.heap.fuel.exhaust().into());
     };
     vm.charge_fuel((visited / per_fuel) as u64)?;
     vm.results_slots(&[SlotVal::Number(most)])

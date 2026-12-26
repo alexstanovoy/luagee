@@ -152,11 +152,9 @@ const ROWS: &[Row] = &[
 
 fn interpreter() -> Lua {
     Lua::new(
-        Limits {
-            fuel_per_call: AMPLE,
-            fuel_per_tick: AMPLE,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_fuel_per_call(AMPLE)
+            .with_fuel_per_tick(AMPLE),
         Keys {
             hash: [193, 271],
             random: 0,

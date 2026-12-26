@@ -723,11 +723,9 @@ fn comparator_sort_reserves_partition_storage_once_per_capacity_growth() {
 /// table's hash entries are half traced. Returns the interpreter, stopped there.
 fn half_traced(count: usize) -> Lua {
     let mut lua = Lua::new(
-        Limits {
-            fuel_per_call: 1 << 40,
-            fuel_per_tick: 1 << 40,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_fuel_per_call(1 << 40)
+            .with_fuel_per_tick(1 << 40),
         Keys {
             hash: [193, 271],
             random: 0,
@@ -788,11 +786,9 @@ fn a_hash_rebuild_while_the_hash_is_half_traced_keeps_the_moved_entries() {
 #[test]
 fn a_coroutine_traced_before_it_runs_is_traced_again_when_it_stops() {
     let mut lua = Lua::new(
-        Limits {
-            fuel_per_call: 1 << 40,
-            fuel_per_tick: 1 << 40,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_fuel_per_call(1 << 40)
+            .with_fuel_per_tick(1 << 40),
         Keys {
             hash: [193, 271],
             random: 0,
@@ -857,11 +853,9 @@ const CHECK: &str = "
 /// A new interpreter in `stress` with the script and its check loaded, a userdata kept and one left as garbage.
 fn collected(stress: GcStress, script: &str) -> (Lua, Value, Value) {
     let mut lua = Lua::new(
-        Limits {
-            fuel_per_call: AMPLE,
-            fuel_per_tick: AMPLE,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_fuel_per_call(AMPLE)
+            .with_fuel_per_tick(AMPLE),
         Keys {
             hash: [193, 271],
             random: 0,
@@ -951,11 +945,9 @@ fn a_full_collection_stopped_by_fuel_anywhere_resumes_on_the_next_call() {
 /// items stay untraced for some hundreds of instructions), collected, then started marking.
 fn marking(prepare: &str) -> Lua {
     let mut lua = Lua::new(
-        Limits {
-            fuel_per_call: AMPLE,
-            fuel_per_tick: AMPLE,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_fuel_per_call(AMPLE)
+            .with_fuel_per_tick(AMPLE),
         Keys {
             hash: [193, 271],
             random: 0,
@@ -1123,11 +1115,9 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
 fn a_chain_of_resumed_coroutines_survives_collections_at_its_innermost_level() {
     for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
         let mut lua = Lua::new(
-            Limits {
-                fuel_per_call: AMPLE,
-                fuel_per_tick: AMPLE,
-                ..Limits::DEFAULT
-            },
+            Limits::DEFAULT
+                .with_fuel_per_call(AMPLE)
+                .with_fuel_per_tick(AMPLE),
             Keys {
                 hash: [193, 271],
                 random: 0,

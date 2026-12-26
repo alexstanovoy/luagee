@@ -2,11 +2,16 @@
 //! and bounded by the longest string a script may build. No `string.dump`.
 
 use super::base::MAX_RESULTS;
-use super::pattern::{Capture, CaptureBuf, FirstItem, Matcher, is_plain};
 use crate::heap::{FastBuiltin, Function, ResumableBuiltin};
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
+use crate::work::WorkRecorder;
+use luagee_core::format::{Spec, parse_spec, quoted_byte, render_number};
+use luagee_core::pattern::{
+    Capture, CaptureBuf, FirstItem, Matcher, PatternError, is_plain_with_work, knuth_morris_pratt,
+    run_find,
+};
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let string = vm.library_with_fast(
@@ -274,33 +279,6 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
     Ok(knuth_morris_pratt(haystack, needle, failure))
 }
 
-/// [`search`]'s scan: `failure` has the needle's length and starts zeroed.
-pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize]) -> Option<usize> {
-    let mut k = 0;
-    for i in 1..needle.len() {
-        while k > 0 && needle[i] != needle[k] {
-            k = failure[k - 1];
-        }
-        if needle[i] == needle[k] {
-            k += 1;
-        }
-        failure[i] = k;
-    }
-    let mut matched = 0;
-    for (i, &c) in haystack.iter().enumerate() {
-        while matched > 0 && c != needle[matched] {
-            matched = failure[matched - 1];
-        }
-        if c == needle[matched] {
-            matched += 1;
-            if matched == needle.len() {
-                return Some(i + 1 - needle.len());
-            }
-        }
-    }
-    None
-}
-
 // --- patterns ------------------------------------------------------------------------------------------------
 
 /// Interns a slice of an existing heap string without cloning its `Arc` when short.
@@ -366,77 +344,26 @@ fn push_captures_from_id(
     Ok(count)
 }
 
-pub(crate) fn matcher<'a>(vm: &Vm, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
-    Matcher::new(
+pub(crate) fn pattern_error_to_lua(vm: &mut Vm, error: PatternError) -> LuaError {
+    match error {
+        PatternError::Message(m) => vm.error(m),
+        PatternError::Limit(l) => LuaError::Limit(l),
+    }
+}
+
+pub(crate) fn matcher<'a>(
+    vm: &Vm,
+    source: &'a [u8],
+    pattern: &'a [u8],
+) -> Matcher<'a, WorkRecorder> {
+    Matcher::with_work(
         source,
         pattern,
         vm.limits.pattern_depth,
         vm.heap.fuel.left,
         vm.heap.fuel.limit,
+        WorkRecorder,
     )
-}
-
-/// Where a pattern first matches from `init`: its start and end.
-pub fn run_find(
-    m: &mut Matcher<'_>,
-    init: usize,
-    anchored: bool,
-    check_captures: bool,
-) -> Result<Option<(usize, usize)>, super::pattern::PatternError> {
-    if init > m.source.len() {
-        return Ok(None);
-    }
-    if anchored {
-        let Some(end) = m.run(init, 1)? else {
-            return Ok(None);
-        };
-        if check_captures {
-            m.check_captures()?;
-        }
-        return Ok(Some((init, end)));
-    }
-    let outcome = match m.prepare_unanchored()? {
-        FirstItem::ExactSingle(pred) => {
-            m.clear_captures();
-            if let Some(hit) = m.skip_to(init, pred)? {
-                m.spend_step()?;
-                Some((hit, hit + 1))
-            } else {
-                None
-            }
-        }
-        FirstItem::Prefix(pred) => {
-            let mut s = init;
-            loop {
-                let Some(hit) = m.skip_to(s, pred)? else {
-                    break None;
-                };
-                if let Some(end) = m.run(hit, 0)? {
-                    break Some((hit, end));
-                }
-                s = hit + 1;
-            }
-        }
-        FirstItem::None => {
-            let mut s = init;
-            loop {
-                if s > m.source.len() {
-                    break None;
-                }
-                if let Some(end) = m.run(s, 0)? {
-                    break Some((s, end));
-                }
-                s += 1;
-            }
-        }
-    };
-    let Some((start, end)) = outcome else {
-        return Ok(None);
-    };
-    if check_captures {
-        m.check_captures()?;
-    }
-    Ok(Some((start, end)))
 }
 
 fn find_with_ids(
@@ -455,7 +382,7 @@ fn find_with_ids(
         (outcome, fuel_left, captures)
     };
     vm.heap.fuel.left = fuel_left;
-    let Some((start, end)) = outcome.map_err(|e| e.into_lua(vm))? else {
+    let Some((start, end)) = outcome.map_err(|e| pattern_error_to_lua(vm, e))? else {
         return Ok(None);
     };
     Ok(Some((start, end, captures.expect("captures on match"))))
@@ -474,7 +401,7 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
         // Whether the pattern is plain is a scan of it: paid first.
         vm.charge_fuel(pat_len as u64 / 16)?;
     }
-    if find && (plain || is_plain(vm.heap.string(pattern_id))) {
+    if find && (plain || is_plain_with_work(vm.heap.string(pattern_id), &mut WorkRecorder)) {
         vm.charge_fuel((source_len.saturating_sub(init) + pat_len) as u64 / 16)?;
         let found = if pat_len == 0 {
             Some(0)
@@ -596,7 +523,7 @@ pub(crate) fn gsub_sync(
         } else {
             let res = m.prepare_unanchored();
             vm.heap.fuel.left = m.fuel;
-            res.map_err(|e| e.into_lua(vm))?
+            res.map_err(|e| pattern_error_to_lua(vm, e))?
         };
         let mut s = 0usize;
         let mut last_copied = 0usize;
@@ -608,7 +535,7 @@ pub(crate) fn gsub_sync(
                     m.fuel = vm.heap.fuel.left;
                     let hit = m.skip_to(s, pred);
                     vm.heap.fuel.left = m.fuel;
-                    let Some(hit) = hit.map_err(|e| e.into_lua(vm))? else {
+                    let Some(hit) = hit.map_err(|e| pattern_error_to_lua(vm, e))? else {
                         break;
                     };
                     s = hit;
@@ -618,20 +545,20 @@ pub(crate) fn gsub_sync(
                     m.fuel = vm.heap.fuel.left;
                     let hit = m.skip_to(s, pred);
                     vm.heap.fuel.left = m.fuel;
-                    let Some(hit) = hit.map_err(|e| e.into_lua(vm))? else {
+                    let Some(hit) = hit.map_err(|e| pattern_error_to_lua(vm, e))? else {
                         break;
                     };
                     s = hit;
                     m.fuel = vm.heap.fuel.left;
                     let outcome = m.run(s, 0);
                     vm.heap.fuel.left = m.fuel;
-                    outcome.map_err(|e| e.into_lua(vm))?
+                    outcome.map_err(|e| pattern_error_to_lua(vm, e))?
                 }
                 FirstItem::None => {
                     m.fuel = vm.heap.fuel.left;
                     let outcome = m.run(s, p);
                     vm.heap.fuel.left = m.fuel;
-                    outcome.map_err(|e| e.into_lua(vm))?
+                    outcome.map_err(|e| pattern_error_to_lua(vm, e))?
                 }
             };
             if let Some(end) = end {
@@ -768,44 +695,6 @@ fn add_value_sync(
 
 // --- format --------------------------------------------------------------------------------------------------
 
-/// One `%` item's flags, width and precision.
-#[derive(Default)]
-pub struct Spec {
-    pub left: bool,
-    plus: bool,
-    space: bool,
-    alternate: bool,
-    pub zero: bool,
-    pub width: usize,
-    pub precision: Option<usize>,
-}
-
-/// A number's text before padding: a sign or radix prefix (zeros go after it) and the digits.
-pub struct Rendered {
-    prefix: [u8; 3],
-    prefix_len: usize,
-    pub body: String,
-    /// Whether the `0` flag pads with zeros.
-    pub numeric: bool,
-}
-
-impl Rendered {
-    fn new(prefix: &[u8], body: String, numeric: bool) -> Self {
-        let mut stored = [0u8; 3];
-        stored[..prefix.len()].copy_from_slice(prefix);
-        Self {
-            prefix: stored,
-            prefix_len: prefix.len(),
-            body,
-            numeric,
-        }
-    }
-
-    pub fn prefix(&self) -> &[u8] {
-        &self.prefix[..self.prefix_len]
-    }
-}
-
 fn format(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.with_buf(|vm, out| {
         format_into(vm, args, 0, out)?;
@@ -852,40 +741,6 @@ pub(super) fn format_into(
 fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {
     let shown = crate::shown(item);
     vm.error(format!("invalid option '{shown}' to 'format'"))
-}
-
-pub fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
-    let mut spec = Spec::default();
-    while let Some((&flag, tail)) = text.split_first() {
-        match flag {
-            b'-' => spec.left = true,
-            b'+' => spec.plus = true,
-            b' ' => spec.space = true,
-            b'#' => spec.alternate = true,
-            b'0' => spec.zero = true,
-            _ => break,
-        }
-        text = tail;
-    }
-    (spec.width, text) = format_digits(text);
-    if let Some(tail) = text.strip_prefix(b".") {
-        let (precision, tail) = format_digits(tail);
-        spec.precision = Some(precision);
-        text = tail;
-    }
-    (spec, text)
-}
-
-fn format_digits(mut text: &[u8]) -> (usize, &[u8]) {
-    let mut number = 0;
-    for _ in 0..2 {
-        let Some((&digit @ b'0'..=b'9', tail)) = text.split_first() else {
-            break;
-        };
-        number = 10 * number + usize::from(digit - b'0');
-        text = tail;
-    }
-    (number, text)
 }
 
 fn format_item(
@@ -937,16 +792,6 @@ fn format_item(
     )
 }
 
-/// The text of a number under one of the conversions `diuoxXaAeEfFgG`.
-pub fn render_number(n: f64, conversion: u8, spec: &Spec) -> Rendered {
-    match conversion {
-        b'd' | b'i' => format_integer(number::to_int64(n), spec),
-        b'u' | b'o' | b'x' | b'X' => format_unsigned(number::to_uint64(n), conversion, spec),
-        b'a' | b'A' => format_hex_float(n, conversion == b'A', spec),
-        _ => format_float(n, conversion, spec),
-    }
-}
-
 fn format_string(
     vm: &mut Vm,
     out: &mut VmBuf,
@@ -990,142 +835,6 @@ fn write_padded(
     out.extend_parts(vm, &parts)
 }
 
-fn sign_of(negative: bool, spec: &Spec) -> &'static str {
-    if negative {
-        "-"
-    } else if spec.plus {
-        "+"
-    } else if spec.space {
-        " "
-    } else {
-        ""
-    }
-}
-
-fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
-    if let Some(precision) = spec.precision {
-        if precision == 0 && zero {
-            digits.clear();
-        }
-        let padding = precision.saturating_sub(digits.len());
-        if padding != 0 {
-            *digits = "0".repeat(padding) + digits;
-        }
-    }
-}
-
-fn format_integer(n: i64, spec: &Spec) -> Rendered {
-    let mut digits = n.unsigned_abs().to_string();
-    apply_int_precision(&mut digits, n == 0, spec);
-    let sign = sign_of(n < 0, spec).as_bytes();
-    Rendered::new(sign, digits, spec.precision.is_none())
-}
-
-fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> Rendered {
-    let mut digits = match conversion {
-        b'u' => n.to_string(),
-        b'o' => format!("{n:o}"),
-        b'x' => format!("{n:x}"),
-        _ => format!("{n:X}"),
-    };
-    apply_int_precision(&mut digits, n == 0, spec);
-    let prefix: &[u8] = match conversion {
-        b'o' if spec.alternate && !digits.starts_with('0') => b"0",
-        b'x' if spec.alternate && n != 0 => b"0x",
-        b'X' if spec.alternate && n != 0 => b"0X",
-        _ => b"",
-    };
-    Rendered::new(prefix, digits, spec.precision.is_none())
-}
-
-/// C's `%e`, `%f` and `%g` on a double: Rust's correctly rounded digits, laid out as C does.
-fn format_float(n: f64, conversion: u8, spec: &Spec) -> Rendered {
-    let upper = conversion.is_ascii_uppercase();
-    let sign = if n.is_nan() {
-        if spec.space { " " } else { "" }
-    } else {
-        sign_of(n.is_sign_negative(), spec)
-    };
-    if !n.is_finite() {
-        let text = match (n.is_nan(), upper) {
-            (true, true) => "NAN",
-            (true, false) => "nan",
-            (false, true) => "INF",
-            (false, false) => "inf",
-        };
-        return Rendered::new(sign.as_bytes(), text.to_owned(), false);
-    }
-    let precision = spec.precision.unwrap_or(6);
-    let mut body = number::format_float_body(
-        n.abs(),
-        conversion.to_ascii_lowercase(),
-        precision,
-        spec.alternate,
-    );
-    if upper {
-        body.make_ascii_uppercase();
-    }
-    Rendered::new(sign.as_bytes(), body, true)
-}
-
-/// `%a`, as LuaJIT writes it, from the bits alone: a subnormal normalized to a leading 1, the 13 hex digits of the
-/// mantissa without trailing zeros (or rounded half up to the precision, a carry making the leading digit 2), and the
-/// binary exponent in decimal.
-fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> Rendered {
-    const FRACTION: u64 = (1 << 52) - 1;
-    if !n.is_finite() {
-        return format_float(n, if upper { b'E' } else { b'e' }, spec);
-    }
-    let bits = n.to_bits();
-    let sign = sign_of(bits >> 63 == 1, spec);
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & FRACTION;
-    let (mut lead, mantissa, exponent) = match (biased, fraction) {
-        (0, 0) => (0, 0, 0),
-        (0, _) => {
-            let top = 63 - fraction.leading_zeros() as i32;
-            (1, (fraction << (52 - top)) & FRACTION, top - 1074)
-        }
-        _ => (1, fraction, biased - 1023),
-    };
-    let digits = match spec.precision {
-        None => format!("{mantissa:013x}").trim_end_matches('0').to_owned(),
-        Some(precision) if precision >= 13 => {
-            format!("{mantissa:013x}{}", "0".repeat(precision - 13))
-        }
-        Some(precision) => {
-            let shift = 4 * (13 - precision as u32);
-            let mut rounded = (mantissa + (1 << (shift - 1))) >> shift;
-            if rounded >> (4 * precision) != 0 {
-                lead += 1;
-                rounded &= (1 << (4 * precision)) - 1;
-            }
-            match precision {
-                0 => String::new(),
-                _ => format!("{rounded:0precision$x}"),
-            }
-        }
-    };
-    let point = if digits.is_empty() && !spec.alternate {
-        ""
-    } else {
-        "."
-    };
-    let exponent_sign = if exponent < 0 { '-' } else { '+' };
-    let mut body = format!(
-        "{lead}{point}{digits}p{exponent_sign}{}",
-        exponent.unsigned_abs()
-    );
-    let mut prefix = [0u8; 3];
-    let n_sign = sign.len();
-    prefix[..n_sign].copy_from_slice(sign.as_bytes());
-    prefix[n_sign..n_sign + 2].copy_from_slice(if upper { b"0X" } else { b"0x" });
-    if upper {
-        body.make_ascii_uppercase();
-    }
-    Rendered::new(&prefix[..n_sign + 2], body, true)
-}
-
 /// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.
 fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     let shown = format_value(vm, value)?;
@@ -1142,26 +851,42 @@ fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     out.push(vm, b'"')
 }
 
-/// `%q`'s escape of one byte and its length, which depends on whether a digit follows.
-pub fn quoted_byte(byte: u8, next: Option<&u8>) -> ([u8; 4], usize) {
-    match byte {
-        b'"' | b'\\' | b'\n' => ([b'\\', byte, 0, 0], 2),
-        0 if !next.is_some_and(u8::is_ascii_digit) => ([b'\\', b'0', 0, 0], 2),
-        mut c if c < 0x20 || c == 0x7f => {
-            let digits = if next.is_some_and(u8::is_ascii_digit) || c >= 100 {
-                3
-            } else if c >= 10 {
-                2
-            } else {
-                1
-            };
-            let mut escaped = [b'\\', 0, 0, 0];
-            for index in (1..=digits).rev() {
-                escaped[index] = b'0' + c % 10;
-                c /= 10;
-            }
-            (escaped, digits + 1)
-        }
-        c => ([c, 0, 0, 0], 1),
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prefilter_capture_overflow_and_trailing_percent_gsub_match_lua_5_1() {
+        let mut lua = crate::Lua::new(
+            crate::Limits::DEFAULT,
+            crate::Keys {
+                hash: [1, 2],
+                random: 3,
+            },
+        )
+        .expect("lua");
+        lua.exec(
+            "pattern_edge_cases",
+            br#"
+                -- Position capture at pattern start must not be treated as literal '(' by prefilter.
+                local p1, cap, p2 = string.match("hello world", "()(%w+)()")
+                assert(p1 == 1 and cap == "hello" and p2 == 6)
+
+                -- Trailing '%' in gsub replacement stands for NUL byte without out-of-bounds slice.
+                local out, n = string.gsub("ab", "a", "%")
+                assert(out == "\0b" and n == 1)
+
+                -- >8 captures spill cleanly out of the inline capture buffer.
+                local c1,c2,c3,c4,c5,c6,c7,c8,c9,c10 = string.match(
+                    "abcdefghij",
+                    "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)"
+                )
+                assert(c1=="a" and c8=="h" and c9=="i" and c10=="j")
+
+                -- Character set ranges spanning 64-bit word boundaries and negated classes.
+                assert(string.match("123?@AZ[`az{\255", "[?-\255]+") == "?@AZ[`az{\255")
+                assert(string.match("  \t\nabc", "[^%s]+") == "abc")
+                assert(string.gsub("abc", "[x]", "y") == "abc")
+            "#,
+        )
+        .expect("pattern edge cases pass");
     }
 }

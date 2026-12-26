@@ -1,20 +1,19 @@
-//! The fuel a call has left. The heap holds it, so that the heap's own work (growing an arena, scanning a table) is
-//! paid before it is done, wherever the heap is called from.
+//! The fuel a call has left and which limit ends it.
 
-use crate::{Limit, LuaError};
+use crate::Limit;
 
 /// The fuel left and which limit runs out with it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Fuel {
-    pub(crate) left: u64,
+pub struct Fuel {
+    pub left: u64,
     /// Which limit runs out when `left` does.
-    pub(crate) limit: Limit,
+    pub limit: Limit,
 }
 
 impl Fuel {
     /// Spends `amount`, or spends everything and fails when less is left.
     #[inline]
-    pub(crate) fn spend(&mut self, amount: u64) -> Result<(), LuaError> {
+    pub fn spend(&mut self, amount: u64) -> Result<(), Limit> {
         if self.left < amount {
             return Err(self.exhaust());
         }
@@ -25,16 +24,17 @@ impl Fuel {
     /// The units of work, at `per_fuel` units a fuel, that the fuel left pays for, the part of a fuel that a price of
     /// `units / per_fuel` (rounded down) leaves free included.
     #[inline]
-    pub(crate) fn affordable(&self, per_fuel: usize) -> usize {
+    #[must_use]
+    pub fn affordable(&self, per_fuel: usize) -> usize {
         usize::try_from(self.left).map_or(usize::MAX, |left| {
             left.saturating_mul(per_fuel).saturating_add(per_fuel - 1)
         })
     }
 
     /// Ends the call: nothing is left.
-    pub(crate) fn exhaust(&mut self) -> LuaError {
+    pub fn exhaust(&mut self) -> Limit {
         self.left = 0;
-        LuaError::Limit(self.limit)
+        self.limit
     }
 }
 

@@ -1,10 +1,10 @@
 //! Lua 5.1's patterns, as `lstrlib.c` matches them, with every step paid in fuel and the recursion bounded.
 
 use crate::Limit;
-use crate::vm::LuaError;
+use crate::work::{NoWork, Work, WorkSink};
 
 /// The most captures a pattern may have (Lua's `LUA_MAXCAPTURES`).
-pub(crate) const MAX_CAPTURES: usize = 32;
+pub const MAX_CAPTURES: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Capture {
@@ -19,15 +19,6 @@ pub enum Capture {
 pub enum PatternError {
     Message(&'static str),
     Limit(Limit),
-}
-
-impl PatternError {
-    pub(crate) fn into_lua(self, vm: &mut crate::vm::Vm) -> LuaError {
-        match self {
-            PatternError::Message(m) => vm.error(m),
-            PatternError::Limit(l) => LuaError::Limit(l),
-        }
-    }
 }
 
 /// Fixed storage for Lua's bounded number of captures.
@@ -88,14 +79,15 @@ impl CaptureBuf {
     }
 }
 
-pub struct Matcher<'a> {
-    pub(crate) source: &'a [u8],
+pub struct Matcher<'a, W: WorkSink = NoWork> {
+    pub source: &'a [u8],
     pattern: &'a [u8],
     captures: CaptureBuf,
     depth: u32,
     max_depth: u32,
     pub fuel: u64,
     fuel_limit: Limit,
+    work: W,
 }
 
 type Step = Result<Option<usize>, PatternError>;
@@ -175,7 +167,7 @@ impl CharSet {
         (self.0[usize::from(c >> 6)] & (1u64 << (c & 63))) != 0
     }
 
-    fn compile(pattern: &[u8], p: usize, end: usize) -> Self {
+    fn compile(pattern: &[u8], p: usize, end: usize, work: &mut impl WorkSink) -> Self {
         let mut i = p + 1;
         let mut negate = false;
         if pattern[i] == b'^' {
@@ -185,7 +177,7 @@ impl CharSet {
         let last = end - 1;
         let mut bits = [0u64; 4];
         while i < last {
-            crate::work::visit(crate::work::Work::Bytes, 1);
+            work.visit(Work::Bytes, 1);
             if pattern[i] == b'%' {
                 i += 1;
                 let class = pattern[i];
@@ -269,7 +261,11 @@ pub enum FirstItem {
     ExactSingle(ItemPred),
 }
 
-fn class_end(pattern: &[u8], mut p: usize) -> Result<usize, PatternError> {
+fn class_end(
+    pattern: &[u8],
+    mut p: usize,
+    work: &mut impl WorkSink,
+) -> Result<usize, PatternError> {
     let c = pattern[p];
     p += 1;
     if c == b'%' {
@@ -284,7 +280,7 @@ fn class_end(pattern: &[u8], mut p: usize) -> Result<usize, PatternError> {
         }
         // Look for the closing ']'; the first character may be one.
         loop {
-            crate::work::visit(crate::work::Work::Bytes, 1);
+            work.visit(Work::Bytes, 1);
             if p >= pattern.len() {
                 return Err(PatternError::Message("malformed pattern (missing ']')"));
             }
@@ -315,7 +311,7 @@ fn single_class(c: u8, class: u8) -> bool {
 }
 
 /// Whether `c` is in the set `pattern[p..end]` (from its '[' to its ']').
-fn in_set(c: u8, pattern: &[u8], p: usize, end: usize) -> bool {
+fn in_set(c: u8, pattern: &[u8], p: usize, end: usize, work: &mut impl WorkSink) -> bool {
     let mut p = p + 1;
     let mut negate = false;
     if pattern[p] == b'^' {
@@ -324,7 +320,7 @@ fn in_set(c: u8, pattern: &[u8], p: usize, end: usize) -> bool {
     }
     let last = end - 1;
     while p < last {
-        crate::work::visit(crate::work::Work::Bytes, 1);
+        work.visit(Work::Bytes, 1);
         if pattern[p] == b'%' {
             p += 1;
             if single_class(c, pattern[p]) {
@@ -346,24 +342,43 @@ fn in_set(c: u8, pattern: &[u8], p: usize, end: usize) -> bool {
     negate
 }
 
-fn single_match(c: Option<u8>, pattern: &[u8], p: usize, end: usize) -> bool {
+fn single_match(
+    c: Option<u8>,
+    pattern: &[u8],
+    p: usize,
+    end: usize,
+    work: &mut impl WorkSink,
+) -> bool {
     let Some(c) = c else { return false };
     match pattern[p] {
         b'.' => true,
         b'%' => single_class(c, pattern[p + 1]),
-        b'[' => in_set(c, pattern, p, end),
+        b'[' => in_set(c, pattern, p, end, work),
         other => other == c,
     }
 }
 
-impl<'a> Matcher<'a> {
+impl<'a> Matcher<'a, NoWork> {
     pub fn new(
         source: &'a [u8],
         pattern: &'a [u8],
         max_depth: u32,
         fuel: u64,
         fuel_limit: Limit,
-    ) -> Matcher<'a> {
+    ) -> Matcher<'a, NoWork> {
+        Matcher::with_work(source, pattern, max_depth, fuel, fuel_limit, NoWork)
+    }
+}
+
+impl<'a, W: WorkSink> Matcher<'a, W> {
+    pub fn with_work(
+        source: &'a [u8],
+        pattern: &'a [u8],
+        max_depth: u32,
+        fuel: u64,
+        fuel_limit: Limit,
+        work: W,
+    ) -> Matcher<'a, W> {
         Matcher {
             source,
             pattern,
@@ -372,6 +387,7 @@ impl<'a> Matcher<'a> {
             max_depth,
             fuel,
             fuel_limit,
+            work,
         }
     }
 
@@ -404,7 +420,7 @@ impl<'a> Matcher<'a> {
             return Err(PatternError::Limit(self.fuel_limit));
         }
         self.fuel -= 1;
-        crate::work::visit(crate::work::Work::Steps, 1);
+        self.work.visit(Work::Steps, 1);
         Ok(())
     }
 
@@ -421,7 +437,7 @@ impl<'a> Matcher<'a> {
         let window = p
             .saturating_add(self.affordable_bytes())
             .min(self.pattern.len());
-        match class_end(&self.pattern[..window], p) {
+        match class_end(&self.pattern[..window], p, &mut self.work) {
             Ok(end) => {
                 self.spend_many(((end - p) / 16) as u64)?;
                 Ok(end)
@@ -444,7 +460,7 @@ impl<'a> Matcher<'a> {
         if self.pattern[p] == b'[' {
             self.spend_many(((end - p) / 16) as u64)?;
         }
-        Ok(single_match(c, self.pattern, p, end))
+        Ok(single_match(c, self.pattern, p, end, &mut self.work))
     }
 
     /// Compiles `pattern[p..end]` into an [`ItemPred`], paying the set scan fuel once for `[...]`.
@@ -462,7 +478,12 @@ impl<'a> Matcher<'a> {
             }
             b'[' => {
                 self.spend_many(((end - p) / 16) as u64)?;
-                Ok(ItemPred::Set(CharSet::compile(self.pattern, p, end)))
+                Ok(ItemPred::Set(CharSet::compile(
+                    self.pattern,
+                    p,
+                    end,
+                    &mut self.work,
+                )))
             }
             other => Ok(ItemPred::Byte(other)),
         }
@@ -534,14 +555,14 @@ impl<'a> Matcher<'a> {
             Some(offset) => {
                 if offset > 0 {
                     self.fuel -= offset as u64;
-                    crate::work::visit(crate::work::Work::Steps, offset);
+                    self.work.visit(Work::Steps, offset);
                 }
                 Ok(Some(s + offset))
             }
             None => {
                 if scan_len > 0 {
                     self.fuel -= scan_len as u64;
-                    crate::work::visit(crate::work::Work::Steps, scan_len);
+                    self.work.visit(Work::Steps, scan_len);
                 }
                 if scan_len < rest.len() {
                     Err(PatternError::Limit(self.fuel_limit))
@@ -691,7 +712,7 @@ impl<'a> Matcher<'a> {
         }
         if count > 0 {
             self.fuel -= count as u64;
-            crate::work::visit(crate::work::Work::Steps, count);
+            self.work.visit(Work::Steps, count);
         }
         if count == max_steps && count < rest.len() && pred.matches(rest[count]) {
             return Err(PatternError::Limit(self.fuel_limit));
@@ -818,11 +839,107 @@ impl<'a> Matcher<'a> {
 }
 
 /// Whether a pattern has no special characters (then `find` searches plainly).
+#[must_use]
 pub fn is_plain(pattern: &[u8]) -> bool {
+    is_plain_with_work(pattern, &mut NoWork)
+}
+
+/// Whether a pattern has no special characters, reporting each inspected byte to `work`.
+pub fn is_plain_with_work(pattern: &[u8], work: &mut impl WorkSink) -> bool {
     !pattern.iter().any(|c| {
-        crate::work::visit(crate::work::Work::Bytes, 1);
+        work.visit(Work::Bytes, 1);
         b"^$*+?.([%-".contains(c)
     })
+}
+
+/// Linear-time Knuth-Morris-Pratt substring search; `failure` has `needle.len()` and starts zeroed.
+pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize]) -> Option<usize> {
+    let mut k = 0;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = failure[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        failure[i] = k;
+    }
+    let mut matched = 0;
+    for (i, &c) in haystack.iter().enumerate() {
+        while matched > 0 && c != needle[matched] {
+            matched = failure[matched - 1];
+        }
+        if c == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return Some(i + 1 - needle.len());
+            }
+        }
+    }
+    None
+}
+
+/// Where a pattern first matches from `init`: its start and end.
+pub fn run_find<W: WorkSink>(
+    m: &mut Matcher<'_, W>,
+    init: usize,
+    anchored: bool,
+    check_captures: bool,
+) -> Result<Option<(usize, usize)>, PatternError> {
+    if init > m.source.len() {
+        return Ok(None);
+    }
+    if anchored {
+        let Some(end) = m.run(init, 1)? else {
+            return Ok(None);
+        };
+        if check_captures {
+            m.check_captures()?;
+        }
+        return Ok(Some((init, end)));
+    }
+    let outcome = match m.prepare_unanchored()? {
+        FirstItem::ExactSingle(pred) => {
+            m.clear_captures();
+            if let Some(hit) = m.skip_to(init, pred)? {
+                m.spend_step()?;
+                Some((hit, hit + 1))
+            } else {
+                None
+            }
+        }
+        FirstItem::Prefix(pred) => {
+            let mut s = init;
+            loop {
+                let Some(hit) = m.skip_to(s, pred)? else {
+                    break None;
+                };
+                if let Some(end) = m.run(hit, 0)? {
+                    break Some((hit, end));
+                }
+                s = hit + 1;
+            }
+        }
+        FirstItem::None => {
+            let mut s = init;
+            loop {
+                if s > m.source.len() {
+                    break None;
+                }
+                if let Some(end) = m.run(s, 0)? {
+                    break Some((s, end));
+                }
+                s += 1;
+            }
+        }
+    };
+    if let Some((start, end)) = outcome {
+        if check_captures {
+            m.check_captures()?;
+        }
+        return Ok(Some((start, end)));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

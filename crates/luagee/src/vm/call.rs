@@ -74,7 +74,7 @@ impl Vm {
         site: CallSite,
     ) -> Result<usize, LuaError> {
         if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
+            return Err(self.error(luagee_core::RETIRED_MESSAGE));
         }
         self.stack.truncate(slot + 1 + count);
         let (function, count) = self.callable(slot, count)?;
@@ -720,7 +720,7 @@ impl Vm {
         error: SlotVal,
     ) -> Result<(SlotVal, bool), LuaError> {
         if self.retired {
-            return Err(self.error(crate::error::RETIRED_MESSAGE));
+            return Err(self.error(luagee_core::RETIRED_MESSAGE));
         }
         if handler.is_nil() {
             return Ok((error, false));

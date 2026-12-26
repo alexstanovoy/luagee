@@ -99,15 +99,10 @@ pub mod aot;
 #[doc(hidden)]
 mod ast;
 mod compiler;
-mod error;
-mod fuel;
 mod heap;
 mod host;
 mod lexer;
-mod limits;
-mod loader;
 mod lua;
-mod module_name;
 pub mod number;
 mod parser;
 mod proto;
@@ -120,25 +115,15 @@ mod value;
 mod vm;
 mod work;
 
-pub use error::{Error, Limit};
-
-/// LuaJIT interpolates variable and callee names as C strings; other bytes remain unchanged.
-pub(crate) fn c_string_prefix(bytes: &[u8]) -> &[u8] {
-    let end = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    &bytes[..end]
-}
-
 pub use heap::HostFn;
-pub use limits::{Limits, LimitsError, MathMode};
+pub use lua::{HostFunction, Lua};
 #[cfg(feature = "fs")]
-pub use loader::FolderLoader;
-pub use loader::{Loader, ModuleSource};
-pub use lua::{HostFunction, Keys, Lua};
-pub(crate) use module_name::shown;
-pub use module_name::{ModuleName, ModuleNameError};
+pub use luagee_core::FolderLoader;
+pub use luagee_core::{
+    Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError,
+    ModuleSource,
+};
+pub(crate) use luagee_core::{c_string_prefix, shown};
 pub use root::RootId;
 pub use value::{FuncId, StrId, TableId, ThreadId, UserdataId, Value};
 pub use vm::{

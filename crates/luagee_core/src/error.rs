@@ -4,7 +4,8 @@ use std::fmt;
 
 use crate::LimitsError;
 
-pub(crate) const RETIRED_MESSAGE: &str = "interpreter retired after a host callback panic";
+/// Message returned after a host callback unwinds and retires an interpreter.
+pub const RETIRED_MESSAGE: &str = "interpreter retired after a host callback panic";
 
 /// What ended a call into a script: the host gets this, never a panic, and normal script errors or [`Error::Limit`]
 /// leave the interpreter usable (a Rust panic unwinding out of a host callback retires the interpreter, after which
@@ -13,7 +14,7 @@ pub(crate) const RETIRED_MESSAGE: &str = "interpreter retired after a host callb
 /// More kinds may be added, so match it with a wildcard arm that treats an error you do not know as a failed call:
 ///
 /// ```
-/// # use luagee::{Error, Limit};
+/// # use luagee_core::{Error, Limit};
 /// fn describe(error: &Error) -> String {
 ///     match error {
 ///         Error::Limit(Limit::FuelPerCall) => "the call ran out of fuel".to_owned(),
@@ -48,7 +49,7 @@ pub enum Error {
     /// length overflow"`, `"pattern too complex"`, `"chunk has too many syntax levels"`, and `"function at line N has
     /// more than M upvalues"`.)
     Limit(Limit),
-    /// [`Lua::new`](crate::Lua::new) was given limits that cannot hold an interpreter.
+    /// The interpreter was given limits that cannot hold one.
     InvalidLimits(LimitsError),
 }
 

@@ -276,14 +276,8 @@ fn table_new_is_refused_before_allocating(array: f64, room: usize) {
     for (cap, constructions, refused) in
         [(memory, 0, true), (crate::Limits::DEFAULT.memory, 1, false)]
     {
-        let mut lua = crate::Lua::new(
-            crate::Limits {
-                memory: cap,
-                ..crate::Limits::DEFAULT
-            },
-            keys,
-        )
-        .expect("state");
+        let mut lua =
+            crate::Lua::new(crate::Limits::DEFAULT.with_memory(cap), keys).expect("state");
         let new = lua
             .exec("prepare", b"return require('table.new')")
             .expect("loads table.new")[0];

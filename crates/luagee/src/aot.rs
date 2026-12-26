@@ -4,21 +4,19 @@
 //! workspace: no part of the public API, and free to change in any release.
 
 pub use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
-pub use crate::module_name::shown;
-pub use crate::stdlib::Random;
-pub use crate::stdlib::base::{chunk_id, module_name, parse_in_base};
-pub use crate::stdlib::pattern::{
-    Capture, CaptureBuf, FirstItem, ItemPred, Matcher, PatternError, is_plain,
+pub use luagee_core::format::{Rendered, Spec, parse_spec, quoted_byte, render_number};
+pub use luagee_core::number::parse_in_base;
+pub use luagee_core::pattern::{
+    Capture, CaptureBuf, FirstItem, ItemPred, Matcher, PatternError, is_plain, knuth_morris_pratt,
+    run_find,
 };
-pub use crate::stdlib::string::{
-    Rendered, Spec, knuth_morris_pratt, parse_spec, quoted_byte, render_number, run_find,
-};
-pub use crate::stdlib::utf8::{CHAR_PATTERN, is_cont, posrelat, utf8_decode};
-pub use crate::stdlib::wire;
+pub use luagee_core::utf8::{CHAR_PATTERN, is_cont, posrelat, utf8_decode};
+pub use luagee_core::wire;
+pub use luagee_core::{Random, chunk_id, module_name, shown};
 
-use crate::fuel::Fuel;
 use crate::parser::ParseError;
 use crate::{Limit, Limits};
+use luagee_core::Fuel;
 
 /// A chunk's tree.
 pub struct Tree {

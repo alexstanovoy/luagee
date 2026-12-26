@@ -147,12 +147,10 @@ fn arena_caps() -> [usize; 3] {
 
 fn arena_interpreter(memory: usize) -> Lua {
     Lua::new(
-        Limits {
-            memory,
-            fuel_per_call: 5_000_000,
-            fuel_per_tick: 5_000_000,
-            ..Limits::DEFAULT
-        },
+        Limits::DEFAULT
+            .with_memory(memory)
+            .with_fuel_per_call(5_000_000)
+            .with_fuel_per_tick(5_000_000),
         Keys {
             hash: [193, 271],
             random: 0,
@@ -548,7 +546,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     let mut arena: Arena<usize> = Arena::new(1);
     let mut memory = 0usize;
     let ceiling = 1 << 20;
-    let mut fuel = crate::fuel::Fuel {
+    let mut fuel = luagee_core::Fuel {
         left: 10_000,
         limit: crate::Limit::FuelPerCall,
     };

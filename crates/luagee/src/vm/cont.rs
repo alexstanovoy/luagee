@@ -1973,7 +1973,7 @@ impl Vm {
             let outcome = m.run(pos, p);
             self.heap.fuel.left = m.fuel;
             let end = outcome
-                .map_err(|e| e.into_lua(self))
+                .map_err(|e| crate::stdlib::string::pattern_error_to_lua(self, e))
                 .map_err(|e| self.locate_for_site(e, site))?;
             if let Some(end) = end {
                 cur_count += 1;
