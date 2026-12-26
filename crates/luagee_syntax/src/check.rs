@@ -1,5 +1,10 @@
-//! Single-pass static validation of a parsed Lua chunk, enforcing the exact same semantic rules, limits, and
-//! error wording as `luagee`'s bytecode compiler without constructing an interpreter or parsing twice.
+//! Single-pass static validation of a parsed Lua chunk, enforcing the same semantic rules, limits, and error
+//! wording as `luagee`'s bytecode compiler without constructing an interpreter or parsing twice.
+//!
+//! One intentional exception exists for extreme functions with more than `65,280` distinct constants: in the
+//! bytecode compiler, constants past the inline-constant range (`0..65,280`) are materialized into a temporary
+//! register on demand, whereas this validator avoids duplicating the interpreter's constant-table deduplication
+//! and treats constants as register-free.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,7 +112,7 @@ pub fn validate(chunk: &ParsedChunk, max_depth: u32, max_upvalues: u8) -> Result
 struct LocalVar {
     name: Name,
     register: u8,
-    captured: bool,
+    capture: CaptureMode,
 }
 
 struct PendingGoto {
@@ -152,7 +157,7 @@ impl FunctionState {
 #[derive(Clone, Copy)]
 enum Var {
     Local(u8, bool),
-    Upvalue,
+    Upvalue(bool),
     Global,
 }
 
@@ -266,7 +271,7 @@ impl Checker<'_> {
         f.locals.push(LocalVar {
             name: name.clone(),
             register,
-            captured,
+            capture,
         });
         self.scope.declare(name, (function, position), &mut NoWork);
         Ok(captured)
@@ -277,11 +282,15 @@ impl Checker<'_> {
         match self.scope.innermost(name).copied() {
             Some((function, position)) if function == current => {
                 let local = &self.functions[current].locals[position];
-                Ok(Var::Local(local.register, local.captured))
+                Ok(Var::Local(
+                    local.register,
+                    local.capture != CaptureMode::None,
+                ))
             }
-            Some((owner, _)) => {
+            Some((owner, position)) => {
+                let is_cell = self.functions[owner].locals[position].capture == CaptureMode::Cell;
                 self.upvalue(current, owner, name)?;
-                Ok(Var::Upvalue)
+                Ok(Var::Upvalue(is_cell))
             }
             None => Ok(Var::Global),
         }
@@ -853,7 +862,7 @@ impl Checker<'_> {
             }
             ExprKind::Index(table, key) => {
                 if let (ExprKind::Name(obj), ExprKind::String(_)) = (&table.kind, &key.kind) {
-                    if let Var::Upvalue = self.resolve(obj)? {
+                    if let Var::Upvalue(false) = self.resolve(obj)? {
                         self.f().line = e.line;
                         self.set_free(saved);
                         self.leave();
@@ -1198,6 +1207,26 @@ mod tests {
         assert_eq!(
             check_err(&targets, &limits),
             (1, "test:1: function or expression too complex".to_owned())
+        );
+    }
+
+    #[test]
+    fn reassigned_upvalue_field_access_uses_extra_register() {
+        let limits = Limits::DEFAULT;
+        let locals: Vec<String> = (1..=180).map(|i| format!("l{i}")).collect();
+        let concats = "'a'..".repeat(68);
+        let immutable = format!(
+            "local t = {{ x = 'z' }}\n-- immutable\nlocal function f() local {}\nreturn {concats}t.x end\nreturn #f()",
+            locals.join(",")
+        );
+        let reassigned = format!(
+            "local t = {{ x = 'z' }}\nt = {{ x = 'z' }}\nlocal function f() local {}\nreturn {concats}t.x end\nreturn #f()",
+            locals.join(",")
+        );
+        assert!(parse_and_check(immutable.as_bytes(), &limits).is_ok());
+        assert_eq!(
+            check_err(&reassigned, &limits),
+            (4, "test:4: function or expression too complex".to_owned())
         );
     }
 }

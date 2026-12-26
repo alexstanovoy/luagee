@@ -4,6 +4,10 @@
 //! them first), so a closure shares the variable itself, each loop iteration gets a fresh one, and nothing needs
 //! closing when a scope ends. Long left-associative chains (`a + b + c ...`, `x or y or z ...`) compile in loops;
 //! other nesting is bounded by `Limits::syntax_depth`.
+//!
+//! Semantic validation, local/upvalue limits, and register-pressure checks in this module are mirrored by
+//! `crates/luagee_syntax/src/check.rs`; keep both in lockstep when changing compile-time checks or register
+//! allocation.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -2152,5 +2156,523 @@ mod tests {
                 .expect("expected syntax error from parse_and_check");
             assert_eq!((c_line, c_msg), (i_line, i_msg), "mismatch for {src:?}");
         }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 0
+        }
+    }
+
+    fn gen_expr(rng: &mut Rng, depth: usize, n_locals: usize, captured_names: &[&str]) -> String {
+        if depth == 0 {
+            return match rng.range(10) {
+                0 => "nil".to_owned(),
+                1 => "true".to_owned(),
+                2 => "false".to_owned(),
+                3 => format!("{}", rng.range(50)),
+                4 => "'s'".to_owned(),
+                5 => format!("l{}", 1 + rng.range(n_locals.max(1))),
+                6 if !captured_names.is_empty() => {
+                    format!("{}.x", captured_names[rng.range(captured_names.len())])
+                }
+                7 if !captured_names.is_empty() => {
+                    captured_names[rng.range(captured_names.len())].to_owned()
+                }
+                8 => "g".to_owned(),
+                _ => "...".to_owned(),
+            };
+        }
+        match rng.range(14) {
+            0 => {
+                let n = 1 + rng.range(8);
+                let parts: Vec<String> = (0..n)
+                    .map(|_| gen_expr(rng, depth - 1, n_locals, captured_names))
+                    .collect();
+                parts.join(" .. ")
+            }
+            1 => {
+                let op = ["+", "-", "*", "/", "%", "^"][rng.range(6)];
+                format!(
+                    "{} {op} {}",
+                    gen_expr(rng, depth - 1, n_locals, captured_names),
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            2 => {
+                let op = ["and", "or"][rng.range(2)];
+                format!(
+                    "({} {op} {})",
+                    gen_expr(rng, depth - 1, n_locals, captured_names),
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            3 => {
+                let op = ["==", "~=", "<", "<=", ">", ">="][rng.range(6)];
+                format!(
+                    "({} {op} {})",
+                    gen_expr(rng, depth - 1, n_locals, captured_names),
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            4 => {
+                let op = ["-", "not ", "#"][rng.range(3)];
+                format!(
+                    "({op}{})",
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            5 => {
+                let n = rng.range(20);
+                let mut fields = Vec::with_capacity(n);
+                for i in 0..n {
+                    if rng.coin() {
+                        fields.push(format!(
+                            "k{i} = {}",
+                            gen_expr(rng, depth - 1, n_locals, captured_names)
+                        ));
+                    } else {
+                        fields.push(gen_expr(rng, depth - 1, n_locals, captured_names));
+                    }
+                }
+                format!("{{ {} }}", fields.join(", "))
+            }
+            6 => {
+                let n = rng.range(6);
+                let args: Vec<String> = (0..n)
+                    .map(|_| gen_expr(rng, depth - 1, n_locals, captured_names))
+                    .collect();
+                format!("f({})", args.join(", "))
+            }
+            7 => {
+                let base = if !captured_names.is_empty() && rng.coin() {
+                    captured_names[rng.range(captured_names.len())].to_owned()
+                } else {
+                    format!("l{}", 1 + rng.range(n_locals.max(1)))
+                };
+                format!(
+                    "{base}.x[{}]:m({})",
+                    gen_expr(rng, depth - 1, n_locals, captured_names),
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            8 if !captured_names.is_empty() => {
+                let name = captured_names[rng.range(captured_names.len())];
+                format!("{name}.x")
+            }
+            9 => format!("({})", gen_expr(rng, depth - 1, n_locals, captured_names)),
+            10 => format!(
+                "function(a, b) return {} end",
+                gen_expr(rng, depth - 1, n_locals, captured_names)
+            ),
+            11 => format!(
+                "f({}, {})",
+                gen_expr(rng, depth - 1, n_locals, captured_names),
+                if rng.coin() { "g()" } else { "..." }
+            ),
+            12 => {
+                let base = format!("l{}", 1 + rng.range(n_locals.max(1)));
+                format!(
+                    "{base}[{}]",
+                    gen_expr(rng, depth - 1, n_locals, captured_names)
+                )
+            }
+            _ => gen_expr(rng, 0, n_locals, captured_names),
+        }
+    }
+
+    fn check_lockstep(
+        src: &str,
+        limits: crate::Limits,
+        lua: &mut crate::Lua,
+    ) -> Result<(), String> {
+        let interp = match lua.load("gen", src.as_bytes()) {
+            Ok(_) => Ok(()),
+            Err(crate::Error::Syntax { line, message, .. }) => Err((line, message)),
+            Err(other) => panic!("unexpected interpreter error {other:?} for:\n{src}"),
+        };
+        let checker = match luagee_syntax::parse_and_check(src.as_bytes(), &limits) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err
+                .format_for_chunk("gen")
+                .expect("expected syntax error from parse_and_check")),
+        };
+        assert_eq!(
+            checker, interp,
+            "check.rs vs compiler.rs mismatch for:\n{src}"
+        );
+        interp.map_err(|(_, msg)| msg)
+    }
+
+    #[test]
+    fn syntax_check_matches_interpreter_on_generated_programs() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let keys = crate::Keys {
+            hash: [1, 2],
+            random: 3,
+        };
+        let base_limits = crate::Limits::DEFAULT
+            .with_module_count(10_000)
+            .with_scripts_size(64 << 20);
+        let mut lua = crate::Lua::new(base_limits, keys).expect("lua");
+
+        let mut accepted = 0usize;
+        let mut rejected_complex = 0usize;
+        let mut rejected_locals = 0usize;
+        let mut rejected_upvalues = 0usize;
+        let mut rejected_goto = 0usize;
+        let mut rejected_depth = 0usize;
+
+        // 1. Register-pressure boundary programs with immutable & reassigned captured upvalues.
+        for _ in 0..320 {
+            let n_locals = 170 + rng.range(26);
+            let mut out = String::new();
+            out.push_str("local t1, t2 = { x = 'a' }, { x = 'b' }\n");
+            let reassign_t1 = rng.coin();
+            let reassign_t2 = rng.coin();
+            if reassign_t1 {
+                out.push_str("t1 = { x = 'c' }\n");
+            }
+            if reassign_t2 {
+                out.push_str("t2 = { x = 'd' }\n");
+            }
+            let nested = rng.coin();
+            let vararg = rng.coin();
+            if nested {
+                out.push_str("local function outer()\n");
+                if rng.coin() {
+                    out.push_str("local s = t1\n");
+                }
+            }
+            out.push_str(if vararg {
+                "local function f(...)\n"
+            } else {
+                "local function f()\n"
+            });
+            out.push_str("local ");
+            for i in 1..=n_locals {
+                if i > 1 {
+                    out.push(',');
+                }
+                out.push_str(&format!("l{i}"));
+            }
+            out.push('\n');
+
+            let tail_cap = if rng.coin() { "t1" } else { "t2" };
+            match rng.range(7) {
+                0 => {
+                    // Concat chain near MAX_REGISTERS ending in captured field access.
+                    let n_ops = 50 + rng.range(30);
+                    out.push_str("return ");
+                    for _ in 0..n_ops {
+                        out.push_str("'a'..");
+                    }
+                    out.push_str(tail_cap);
+                    out.push_str(".x\n");
+                }
+                1 => {
+                    // Multi-assignment with key-register aliasing and expression list.
+                    let n_lhs = 20 + rng.range(45);
+                    let mut lhs = Vec::with_capacity(n_lhs);
+                    let mut rhs = Vec::with_capacity(n_lhs);
+                    for i in 0..n_lhs {
+                        let k = 1 + (i % n_locals);
+                        match rng.range(4) {
+                            0 => lhs.push(format!("l{k}")),
+                            1 => lhs.push(format!("l1[l{k}]")),
+                            2 => lhs.push(format!("{tail_cap}.x")),
+                            _ => lhs.push(format!("l1[{}]", i + 1)),
+                        }
+                        if i + 1 == n_lhs && rng.coin() {
+                            rhs.push(if rng.coin() {
+                                "g()".to_owned()
+                            } else {
+                                "...".to_owned()
+                            });
+                        } else if rng.range(4) == 0 {
+                            rhs.push(format!("{tail_cap}.x"));
+                        } else {
+                            rhs.push(gen_expr(&mut rng, 1, n_locals, &["t1", "t2"]));
+                        }
+                    }
+                    out.push_str(&lhs.join(", "));
+                    out.push_str(" = ");
+                    out.push_str(&rhs.join(", "));
+                    out.push('\n');
+                }
+                2 => {
+                    // Table constructor exercising dup-table (<=16), positional flush (50), and tail multi.
+                    let n_fields = 1 + rng.range(70);
+                    let mut fields = Vec::with_capacity(n_fields);
+                    for i in 0..n_fields {
+                        if i + 1 == n_fields && rng.coin() {
+                            fields.push("g()".to_owned());
+                        } else if rng.range(3) == 0 {
+                            fields.push(format!("k{i} = {tail_cap}.x"));
+                        } else {
+                            fields.push(gen_expr(&mut rng, 1, n_locals, &["t1", "t2"]));
+                        }
+                    }
+                    out.push_str(&format!("l1 = {{ {} }}\n", fields.join(", ")));
+                }
+                3 => {
+                    // Call or method with many arguments near MAX_REGISTERS.
+                    let n_args = 45 + rng.range(38);
+                    let mut args = Vec::with_capacity(n_args);
+                    for i in 0..n_args {
+                        if i + 1 == n_args {
+                            args.push(format!("{tail_cap}.x"));
+                        } else {
+                            args.push("1".to_owned());
+                        }
+                    }
+                    if rng.coin() {
+                        out.push_str(&format!("return l1:m({})\n", args.join(",")));
+                    } else {
+                        out.push_str(&format!("return g({})\n", args.join(",")));
+                    }
+                }
+                4 => {
+                    // Numeric/generic for loops and local function declarations.
+                    if rng.coin() {
+                        out.push_str(&format!(
+                            "for i = 1, 10 do local function h() return {tail_cap}.x end l1 = h() end\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "for k, v in g() do l1 = {tail_cap}.x + {} end\n",
+                            gen_expr(&mut rng, 2, n_locals, &["t1", "t2"])
+                        ));
+                    }
+                }
+                5 => {
+                    // Suffix chain and arithmetic / logical expressions.
+                    let e = gen_expr(&mut rng, 2, n_locals, &["t1", "t2"]);
+                    out.push_str(&format!("if {e} then return {tail_cap}.x, l1 end\n"));
+                }
+                _ => {
+                    // Multiple return values near MAX_REGISTERS.
+                    let n_ret = 50 + rng.range(32);
+                    let mut vals = Vec::with_capacity(n_ret);
+                    for i in 0..n_ret {
+                        if i + 1 == n_ret {
+                            vals.push(format!("{tail_cap}.x"));
+                        } else {
+                            vals.push("l1".to_owned());
+                        }
+                    }
+                    out.push_str(&format!("return {}\n", vals.join(",")));
+                }
+            }
+            out.push_str("end\n");
+            if nested {
+                out.push_str("return f\nend\n");
+            }
+
+            match check_lockstep(&out, base_limits, &mut lua) {
+                Ok(()) => accepted += 1,
+                Err(msg) => {
+                    if msg.contains("too complex") {
+                        rejected_complex += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Local and upvalue limit boundaries (both default and tight upvalue limit).
+        let tight_up_limits = base_limits.with_function_upvalues(12);
+        let mut tight_lua = crate::Lua::new(tight_up_limits, keys).expect("lua");
+        for _ in 0..160 {
+            if rng.coin() {
+                let n = 195 + rng.range(12);
+                let names: Vec<String> = (1..=n).map(|i| format!("v{i}")).collect();
+                let src = if rng.coin() {
+                    format!("local {} = 1\nreturn v1", names.join(","))
+                } else {
+                    format!("return function({}) return v1 end", names.join(","))
+                };
+                match check_lockstep(&src, base_limits, &mut lua) {
+                    Ok(()) => accepted += 1,
+                    Err(msg) if msg.contains("local variables") => rejected_locals += 1,
+                    Err(_) => {}
+                }
+            } else {
+                let n = 8 + rng.range(10);
+                let decls: Vec<String> = (1..=n).map(|i| format!("u{i}")).collect();
+                let mut src = format!("local {} = 1\n", decls.join(","));
+                for i in 1..=n {
+                    if rng.coin() {
+                        src.push_str(&format!("u{i} = {{ x = {i} }}\n"));
+                    }
+                }
+                let depth = 1 + rng.range(3);
+                for _ in 0..depth {
+                    src.push_str("local function f()\n");
+                }
+                let uses: Vec<String> = (1..=n)
+                    .map(|i| {
+                        if rng.coin() {
+                            format!("u{i}.x")
+                        } else {
+                            format!("u{i}")
+                        }
+                    })
+                    .collect();
+                src.push_str(&format!("return {}\n", uses.join(",")));
+                for _ in 0..depth {
+                    src.push_str("end\n");
+                }
+                match check_lockstep(&src, tight_up_limits, &mut tight_lua) {
+                    Ok(()) => accepted += 1,
+                    Err(msg) if msg.contains("upvalues") => rejected_upvalues += 1,
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // 3. Goto, label, repeat-until, break, and vararg scope boundaries.
+        let label_names = ["a", "b", "c"];
+        for _ in 0..180 {
+            let mut src = String::new();
+            let in_func = rng.coin();
+            let vararg = rng.coin();
+            if in_func {
+                src.push_str(if vararg {
+                    "local function f(...)\n"
+                } else {
+                    "local function f()\n"
+                });
+            }
+            let block_kind = rng.range(4);
+            match block_kind {
+                0 => src.push_str("do\n"),
+                1 => src.push_str("while true do\n"),
+                2 => src.push_str("repeat\n"),
+                _ => src.push_str("if true then\n"),
+            }
+            let n_stmts = 2 + rng.range(6);
+            for s in 0..n_stmts {
+                match rng.range(6) {
+                    0 => src.push_str(&format!("local x{s} = 1\n")),
+                    1 => src.push_str(&format!("::{}::\n", label_names[rng.range(3)])),
+                    2 => src.push_str(&format!("goto {}\n", label_names[rng.range(3)])),
+                    3 => src.push_str("break\n"),
+                    4 => src.push_str("local _ = ...\n"),
+                    _ => src.push_str("do local y = 1 end\n"),
+                }
+            }
+            match block_kind {
+                2 => src.push_str("until x0\n"),
+                _ => src.push_str("end\n"),
+            }
+            if rng.coin() {
+                src.push_str(&format!("::{}::\n", label_names[rng.range(3)]));
+            }
+            if in_func {
+                src.push_str("end\n");
+            }
+            match check_lockstep(&src, base_limits, &mut lua) {
+                Ok(()) => accepted += 1,
+                Err(msg)
+                    if msg.contains("label")
+                        || msg.contains("<goto")
+                        || msg.contains("break")
+                        || msg.contains("...") =>
+                {
+                    rejected_goto += 1;
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 4. Syntax-depth boundary programs.
+        let shallow_limits = base_limits.with_syntax_depth(14);
+        let mut shallow_lua = crate::Lua::new(shallow_limits, keys).expect("lua");
+        for _ in 0..120 {
+            let depth = 4 + rng.range(24);
+            let mut src = String::new();
+            match rng.range(4) {
+                0 => {
+                    src.push_str("return ");
+                    for _ in 0..depth {
+                        src.push('(');
+                    }
+                    src.push('1');
+                    for _ in 0..depth {
+                        src.push(')');
+                    }
+                }
+                1 => {
+                    for _ in 0..depth {
+                        src.push_str("do ");
+                    }
+                    src.push_str("local x = 1 ");
+                    for _ in 0..depth {
+                        src.push_str("end ");
+                    }
+                }
+                2 => {
+                    src.push_str("return ");
+                    for _ in 0..depth {
+                        src.push('{');
+                    }
+                    src.push('1');
+                    for _ in 0..depth {
+                        src.push('}');
+                    }
+                }
+                _ => {
+                    for _ in 0..depth {
+                        src.push_str("return function() ");
+                    }
+                    src.push_str("return 1 ");
+                    for _ in 0..depth {
+                        src.push_str("end ");
+                    }
+                }
+            }
+            match check_lockstep(&src, shallow_limits, &mut shallow_lua) {
+                Ok(()) => accepted += 1,
+                Err(msg) if msg.contains("syntax levels") => rejected_depth += 1,
+                Err(_) => {}
+            }
+        }
+
+        assert!(accepted > 100, "expected accepted programs, got {accepted}");
+        assert!(
+            rejected_complex > 10,
+            "expected register-limit rejections, got {rejected_complex}"
+        );
+        assert!(
+            rejected_locals > 10,
+            "expected local-limit rejections, got {rejected_locals}"
+        );
+        assert!(
+            rejected_upvalues > 10,
+            "expected upvalue-limit rejections, got {rejected_upvalues}"
+        );
+        assert!(
+            rejected_goto > 20,
+            "expected goto/scope rejections, got {rejected_goto}"
+        );
+        assert!(
+            rejected_depth > 10,
+            "expected syntax-depth rejections, got {rejected_depth}"
+        );
     }
 }

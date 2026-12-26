@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 luagee = { path = "../crates/luagee", default-features = false }
+luagee_syntax = { path = "../crates/luagee_syntax", default-features = false }
 libfuzzer-sys = "0.4"
 
 [workspace]

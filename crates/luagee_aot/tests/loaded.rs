@@ -82,3 +82,99 @@ fn a_program_that_knows_all_its_code_has_nothing_that_loads_any() {
         assert_eq!(batch.run(&program, PLAIN).printed, b"1\n");
     }
 }
+
+#[test]
+fn reassigned_captured_index_register_limit_matches_interpreter() {
+    let locals: Vec<String> = (1..=180).map(|i| format!("l{i}")).collect();
+    let locals = locals.join(",");
+    let concats = "'a'..".repeat(68);
+    let reassigned_src = format!(
+        "local t = {{ x = 'z' }}\n\
+         t = {{ x = 'z' }}\n\
+         local function f() local {locals}\n\
+         return {concats}t.x end\n\
+         print(#f())\n"
+    );
+    let immutable_src = format!(
+        "local t = {{ x = 'z' }}\n\
+         -- immutable\n\
+         local function f() local {locals}\n\
+         return {concats}t.x end\n\
+         print(#f())\n"
+    );
+
+    let reassigned = Program {
+        name: "reassigned_upval_index".to_owned(),
+        folder: folder().to_owned(),
+        chunk: "direct.lua".to_owned(),
+        text: reassigned_src.clone().into_bytes(),
+    };
+    let immutable = Program {
+        name: "immutable_upval_index".to_owned(),
+        folder: folder().to_owned(),
+        chunk: "direct.lua".to_owned(),
+        text: immutable_src.clone().into_bytes(),
+    };
+
+    // Direct compilation: interpreter and AOT must both reject the reassigned case with the same message.
+    let mut lua = luagee::Lua::new(
+        luagee::Limits::DEFAULT,
+        luagee::Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("interpreter");
+    let Err(luagee::Error::Syntax { message, .. }) = lua.load("direct.lua", &reassigned.text)
+    else {
+        panic!("interpreter must reject reassigned captured field access at register limit");
+    };
+    assert_eq!(message, "direct.lua:4: function or expression too complex");
+    let aot_err = reassigned
+        .translate(&Options::default())
+        .expect_err("AOT direct compile must reject reassigned captured field access");
+    assert_eq!(aot_err.trim_end(), message);
+
+    // Runtime loadstring in open AOT mode: must match interpreter verbatim for both reassigned and immutable cases.
+    let loader_src = format!(
+        "local suffix = select('#', ...) == 999 and 'x' or ''\n\
+         local bad = [[\n{reassigned_src}]] .. suffix\n\
+         local good = [[\n{immutable_src}]] .. suffix\n\
+         local f1, e1 = loadstring(bad, '@direct.lua')\n\
+         print(f1, e1)\n\
+         local f2, e2 = loadstring(good, '@direct.lua')\n\
+         assert(f2, e2)\n\
+         f2()\n"
+    );
+    let loader = Program {
+        name: "reassigned_upval_loadstring".to_owned(),
+        folder: folder().to_owned(),
+        chunk: "loader.lua".to_owned(),
+        text: loader_src.into_bytes(),
+    };
+    assert!(
+        loader.loads_more(),
+        "loader must compile in open mode so loadstring runs at runtime"
+    );
+    let expected = loader.interpret();
+    assert_eq!(
+        expected.printed,
+        b"nil\tdirect.lua:4: function or expression too complex\n69\n"
+    );
+    assert_eq!(expected.error, None);
+
+    let batch = Batch::build(
+        "reassigned_upval_index",
+        &[immutable.clone(), loader.clone()],
+        &Options::default(),
+    );
+    let immutable_expected = immutable.interpret();
+    let immutable_got = batch.run(&immutable, PLAIN);
+    assert_eq!(immutable_got.printed, b"69\n");
+    assert_eq!(immutable_got.error, None);
+    assert_eq!(immutable_expected.difference(&immutable_got), None);
+    let loader_got = batch.run(&loader, PLAIN);
+    assert_eq!(loader_got.printed, expected.printed);
+    assert_eq!(loader_got.error, expected.error);
+    assert_eq!(expected.difference(&loader_got), None);
+}
