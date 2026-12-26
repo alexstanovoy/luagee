@@ -279,12 +279,14 @@ impl Vm {
     }
 
     /// The innermost Lua function under way.
+    #[cfg(feature = "open")]
     pub(super) fn innermost(&self) -> Option<Value> {
         let mut active = self.active(&self.x.trace);
         active.next().map(|active| active.function)
     }
 
     /// Where the running library function was called, as it goes in front of a message.
+    #[cfg(feature = "open")]
     pub(super) fn place_of_caller(&self) -> Vec<u8> {
         let call = self.x.trace.calls.last();
         call.map_or_else(Vec::new, |call| self.position(&call.site))

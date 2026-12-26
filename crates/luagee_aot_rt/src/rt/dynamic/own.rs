@@ -5,18 +5,30 @@
 //! they are. The compiler writes each function down for that, in the characters of the facts; it is read when it is first
 //! needed.
 
+#[cfg(any(feature = "open", test))]
 use super::super::Op as Arithmetic;
-use super::super::codec::{Reader, Writer};
-use super::super::error::{R, Site};
+#[cfg(any(feature = "open", test))]
+use super::super::codec::Reader;
+use super::super::codec::Writer;
+#[cfg(feature = "open")]
+use super::super::error::R;
+use super::super::error::Site;
+#[cfg(any(feature = "open", test))]
+use super::super::num;
 use super::super::share::Shared;
-use super::super::value::{NIL, Value};
-use super::super::{SLOTS, Vm, num};
+#[cfg(feature = "open")]
+use super::super::value::NIL;
+use super::super::value::Value;
+#[cfg(feature = "open")]
+use super::super::{SLOTS, Vm};
 use super::PLACE;
-use super::unit::{Capture, Form, Function, Made, Op, Other, Part, Unit, Want, Whose};
+#[cfg(feature = "open")]
+use super::unit::Function;
+use super::unit::{Capture, Form, Made, Op, Other, Part, Unit, Want, Whose};
 
 /// A function as the compiler hands it over.
 #[derive(Clone, PartialEq, Debug, Default)]
-pub(crate) struct Code {
+pub struct Code {
     pub params: u32,
     pub vararg: bool,
     /// Each with its place, whose texts are counted from the first one such places go by.
@@ -43,9 +55,12 @@ impl Own {
 }
 
 /// So many bytes a unit takes at most for each character it is written in, and besides.
+#[cfg(feature = "open")]
 const READ: usize = 64;
+#[cfg(feature = "open")]
 const LEAST: usize = 256;
 
+#[cfg(feature = "open")]
 impl Vm {
     /// The unit of one of the program's functions.
     pub(super) fn own_unit(&mut self, f: u32) -> R<Shared<Unit>> {
@@ -88,6 +103,7 @@ impl Vm {
     }
 }
 
+#[cfg(feature = "open")]
 impl Vm {
     /// One of the program's tables, made of the values from a place of the stack on as its compiled code makes it. The
     /// class it is of may be another where the program has one such table already.
@@ -184,6 +200,7 @@ impl Vm {
     }
 }
 
+#[cfg(feature = "open")]
 fn unit(code: Code, texts: u32, (line, end_line): (u32, u32)) -> Unit {
     let site = |(_, site): &(Op, Site)| Site {
         chunk: texts + site.chunk,
@@ -213,7 +230,7 @@ fn unit(code: Code, texts: u32, (line, end_line): (u32, u32)) -> Unit {
 // --- all functions ------------------------------------------------------------------------------------------
 
 /// Writes all functions of a program: how long each is, and they themselves.
-pub(crate) fn write_all(functions: &[Code]) -> Vec<u8> {
+pub fn write_all(functions: &[Code]) -> Vec<u8> {
     let written: Vec<Vec<u8>> = functions.iter().map(write).collect();
     let mut out = Writer::default();
     out.number(written.len());
@@ -222,6 +239,7 @@ pub(crate) fn write_all(functions: &[Code]) -> Vec<u8> {
     out.done()
 }
 
+#[cfg(any(feature = "open", test))]
 fn starts(code: &'static [u8]) -> Vec<u32> {
     let mut from = Reader::new(code);
     let lengths: Vec<usize> = (0..from.number()).map(|_| from.number()).collect();
@@ -265,6 +283,7 @@ fn write(code: &Code) -> Vec<u8> {
     out.done()
 }
 
+#[cfg(any(feature = "open", test))]
 fn read(code: &'static [u8]) -> Code {
     let from = &mut Reader::new(code);
     let params = from.number() as u32;
@@ -309,6 +328,7 @@ fn write_site(out: &mut Writer, site: &Site, last: &mut Site) {
     last.line = site.line;
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_site(from: &mut Reader, last: &mut Site) -> Site {
     let (away, mut count) = {
         let both = from.wide();
@@ -337,6 +357,7 @@ fn away(n: u32, last: u32) -> u64 {
     away.unsigned_abs() << 1 | u64::from(away < 0)
 }
 
+#[cfg(any(feature = "open", test))]
 fn near(last: u32, away: u64) -> u32 {
     let distance = (away >> 1) as u32;
     match away % 2 {
@@ -358,6 +379,7 @@ fn write_value(out: &mut Writer, value: Value) {
     }
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_value(from: &mut Reader) -> Value {
     match from.wide() {
         0 => Value(from.wide().rotate_right(16)),
@@ -370,6 +392,7 @@ fn write_option(out: &mut Writer, n: Option<u32>) {
     out.number(n.map_or(0, |n| n as usize + 1));
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_option(from: &mut Reader) -> Option<u32> {
     from.number().checked_sub(1).map(|n| n as u32)
 }
@@ -382,6 +405,7 @@ fn write_capture(out: &mut Writer, capture: Capture) {
     });
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_capture(from: &mut Reader) -> Capture {
     match from.number() as u32 {
         0 => Capture::Me,
@@ -408,6 +432,7 @@ fn write_made(out: &mut Writer, made: &Made) {
     }
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_made(from: &mut Reader) -> Made {
     Made {
         function: from.number() as u32,
@@ -439,6 +464,7 @@ fn write_form(out: &mut Writer, form: &Form) {
     }
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_form(from: &mut Reader) -> Form {
     let (number, index) = (from.number() as u32, read_option(from));
     let (whole, keys, flags) = (from.number() as u32, from.number() as u32, from.number());
@@ -493,6 +519,7 @@ fn fails(op: Op) -> bool {
     )
 }
 
+#[cfg(any(feature = "open", test))]
 const ARITHMETIC: [Arithmetic; 6] = [
     Arithmetic::Add,
     Arithmetic::Sub,
@@ -509,6 +536,7 @@ fn write_want(out: &mut Writer, want: Want) {
     });
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_want(from: &mut Reader) -> Want {
     match from.number() as u32 {
         0 => Want::All,
@@ -590,6 +618,7 @@ fn write_op(out: &mut Writer, op: Op) {
     }
 }
 
+#[cfg(any(feature = "open", test))]
 fn read_op(from: &mut Reader) -> Op {
     let number = from.number();
     let mut n = || from.number() as u32;
@@ -658,7 +687,7 @@ fn read_op(from: &mut Reader) -> Op {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::value::{FALSE, TRUE};
+    use super::super::super::value::{FALSE, NIL, TRUE};
     use super::*;
 
     /// One of every kind of instruction.

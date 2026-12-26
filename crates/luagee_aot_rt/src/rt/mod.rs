@@ -31,7 +31,9 @@ mod trace;
 mod value;
 
 pub use call::{Args, Entry, Quick, spill};
-pub(crate) use error::named_operand;
+pub use dynamic::OPEN;
+#[doc(hidden)]
+pub use error::named_operand;
 pub use error::{R, Site, Texts, Thrown};
 pub(crate) use explain::Explaining;
 pub(crate) use fuel::ENDLESS;
@@ -465,6 +467,41 @@ static HOLLOW: Program = Program {
     chunks: &[],
     traced: false,
     counts: false,
+    texts: Texts {
+        bytes: b"",
+        ends: &[0],
+    },
+    strings: 0,
+    protos: &[],
+    layouts: &[],
+    orders: &[],
+    order_caps: &[],
+    global_layout: 0,
+    first_global: 0,
+    gives_globals: false,
+    loading: None,
+    files: &[],
+    modules: &[],
+    statics: 0,
+    ints: 0,
+    tables: 0,
+    pinned_tables: 0,
+    funcs: 0,
+    pinned_funcs: 0,
+    once: &[],
+    limits: Limits::DEFAULT,
+};
+
+/// Minimal fuel-counting program used by the ahead-of-time compiler to fold pure `string.*` calls with bounded fuel
+/// and memory.
+#[doc(hidden)]
+pub static EVAL_PROGRAM: Program = Program {
+    open: |_| (),
+    main: call::unset,
+    main_index: 0,
+    chunks: &[],
+    traced: false,
+    counts: true,
     texts: Texts {
         bytes: b"",
         ends: &[0],

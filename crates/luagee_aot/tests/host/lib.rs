@@ -6,7 +6,7 @@
 #[cfg(feature = "interpreter")]
 use luagee as engine;
 #[cfg(not(feature = "interpreter"))]
-use luagee_aot::host as engine;
+use luagee_aot_rt::host as engine;
 #[cfg(not(feature = "interpreter"))]
 mod objects;
 #[cfg(not(feature = "interpreter"))]
@@ -1008,6 +1008,7 @@ fn interpreters_share_nothing() {
     });
 }
 
+#[cfg(any(feature = "interpreter", feature = "open"))]
 #[test]
 fn source_that_does_not_parse_is_told_as_the_interpreter_tells_it() {
     with(|world| {
@@ -1024,7 +1025,11 @@ mod compiled {
     fn only_source_that_was_compiled_can_be_loaded() {
         with(|world| {
             let other = GREETING.1.replace("hello", "goodbye");
-            for (name, text) in [("greeting", other.as_str()), ("other", GREETING.1)] {
+            for (name, text) in [
+                ("greeting", other.as_str()),
+                ("other", GREETING.1),
+                ("new", "local x = = 1"),
+            ] {
                 let error = world.lua.load(name, text.as_bytes()).expect_err("another chunk");
                 assert_eq!(error.to_string(), format!("chunk {name:?} was not compiled ahead of time"));
             }

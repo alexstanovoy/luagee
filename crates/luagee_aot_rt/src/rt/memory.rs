@@ -256,6 +256,7 @@ impl Vm {
     }
 
     /// Runs code that holds so many bytes in a way of its own.
+    #[cfg(feature = "open")]
     pub(super) fn passing<T>(&mut self, bytes: usize, work: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
         self.admit(bytes)?;
         let bytes = bytes as isize;

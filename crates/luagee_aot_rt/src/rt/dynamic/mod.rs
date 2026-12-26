@@ -6,21 +6,26 @@
 //! [`run`] goes through, and no Rust. So nothing is ever translated or copied between the two, and an object that is
 //! reachable from both is one object.
 //!
-//! The interpreter itself reads every source first, so what does not compile, is too large or is too much fails here with
-//! its words and at its limits. Then its syntax tree is made into the unit.
+//! Every source is parsed and validated once by `luagee_syntax`, so what does not compile, is too large or is too much
+//! fails here with the interpreter's words and at its limits. Then its syntax tree is made into the unit.
 //!
-//! None of this is in a program that does not need it: only [`LOADING`] leads here, which the code of a program names
-//! when the compiler found something it could not know.
+//! None of this is in a program that does not need it: only programs compiled in open mode enable the `open` feature
+//! and construct [`Loading`].
 
+#[cfg(feature = "open")]
 mod compile;
+#[cfg(feature = "open")]
 mod load;
-#[cfg_attr(
-    not(feature = "compiler"),
-    allow(dead_code, reason = "only the compiler writes functions down")
-)]
-pub(crate) mod own;
+#[doc(hidden)]
+pub mod own;
+#[cfg(feature = "open")]
 mod run;
-pub(crate) mod unit;
+#[doc(hidden)]
+pub mod unit;
+
+/// Whether this runtime can load and evaluate Lua source at run time. A program compiled to load code at run time does
+/// not build without feature `open`.
+pub const OPEN: bool = cfg!(feature = "open");
 
 use std::collections::BTreeMap;
 
@@ -74,6 +79,7 @@ pub struct Loading {
     pub(super) watched: &'static facts::Watched,
 }
 
+#[cfg(feature = "open")]
 impl Loading {
     pub const fn new(watched: &'static facts::Watched) -> Loading {
         Loading {
@@ -111,8 +117,10 @@ pub(crate) struct Loads {
     units: Vec<Option<Shared<Unit>>>,
     free: Vec<u32>,
     /// Total source bytes loaded over this runtime's lifetime (`Limits::scripts_size`).
+    #[cfg(feature = "open")]
     pub(super) scripts_loaded: usize,
     /// Total chunks loaded over this runtime's lifetime (`Limits::module_count`).
+    #[cfg(feature = "open")]
     pub(super) modules_loaded: u32,
     pub(crate) loader: Option<Box<dyn luagee_core::Loader>>,
     /// The tables that take the place of the globals, by coroutine (0 is the main program), where `setfenv(0)` set one:
@@ -144,10 +152,12 @@ impl Loads {
     }
 
     /// The number the next unit gets.
+    #[cfg(feature = "open")]
     fn next(&self) -> u32 {
         self.free.last().copied().unwrap_or(self.units.len() as u32)
     }
 
+    #[cfg(feature = "open")]
     fn add(&mut self, unit: Shared<Unit>) {
         match self.free.pop() {
             Some(slot) => self.units[slot as usize] = Some(unit),
@@ -188,6 +198,7 @@ pub(super) struct About {
 }
 
 /// The unit a function's code is in, and its number there. One of the program's own is a unit by itself.
+#[cfg(feature = "open")]
 fn unit_of(vm: &mut Vm, f: Value) -> R<(Shared<Unit>, usize)> {
     let func = &vm.funcs[f.at()];
     if func.proto < LOADED {

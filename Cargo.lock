@@ -15,6 +15,15 @@ name = "luagee_aot"
 version = "1.0.1"
 dependencies = [
  "luagee",
+ "luagee_aot_rt",
+ "luagee_core",
+ "luagee_syntax",
+]
+
+[[package]]
+name = "luagee_aot_rt"
+version = "1.0.1"
+dependencies = [
  "luagee_core",
  "luagee_syntax",
 ]

@@ -81,24 +81,24 @@ fn run_interp(hash: [u64; 2], stress: luagee::GcStress) -> RunOutcome {
 }
 
 fn run_aot(
-    program: &'static luagee_aot::rt::Program,
+    program: &'static luagee_aot_rt::rt::Program,
     hash: [u64; 2],
-    stress: luagee_aot::host::GcStress,
+    stress: luagee_aot_rt::host::GcStress,
 ) -> RunOutcome {
-    let limits = luagee_aot::host::Limits::DEFAULT
+    let limits = luagee_aot_rt::host::Limits::DEFAULT
         .with_call_depth(200)
         .with_fuel_per_call(BUDGET)
         .with_fuel_per_tick(BUDGET);
-    let stack = luagee_aot::host::stack_size(&limits);
+    let stack = luagee_aot_rt::host::stack_size(&limits);
     std::thread::Builder::new()
         .stack_size(stack)
         .spawn(move || {
             run_on_engine!(
-                luagee_aot::host,
-                luagee_aot::host::Lua::open(
+                luagee_aot_rt::host,
+                luagee_aot_rt::host::Lua::open(
                     program,
                     limits,
-                    luagee_aot::host::Keys { hash, random: 0 },
+                    luagee_aot_rt::host::Keys { hash, random: 0 },
                 ),
                 stress
             )
@@ -143,27 +143,27 @@ fn main() {
     let closed_a = run_aot(
         &closed_prog::PROGRAM,
         SEEDS[0],
-        luagee_aot::host::GcStress::Off,
+        luagee_aot_rt::host::GcStress::Off,
     );
     let closed_b = run_aot(
         &closed_prog::PROGRAM,
         SEEDS[1],
-        luagee_aot::host::GcStress::Off,
+        luagee_aot_rt::host::GcStress::Off,
     );
     let open_a = run_aot(
         &open_prog::PROGRAM,
         SEEDS[0],
-        luagee_aot::host::GcStress::Off,
+        luagee_aot_rt::host::GcStress::Off,
     );
     let open_b = run_aot(
         &open_prog::PROGRAM,
         SEEDS[1],
-        luagee_aot::host::GcStress::Off,
+        luagee_aot_rt::host::GcStress::Off,
     );
     let open_stress = run_aot(
         &open_prog::PROGRAM,
         SEEDS[0],
-        luagee_aot::host::GcStress::Incremental,
+        luagee_aot_rt::host::GcStress::Incremental,
     );
 
     // Repeatability check on both engines.
@@ -177,7 +177,7 @@ fn main() {
         run_aot(
             &closed_prog::PROGRAM,
             SEEDS[0],
-            luagee_aot::host::GcStress::Off,
+            luagee_aot_rt::host::GcStress::Off,
         ),
         "aot closed host run not deterministic"
     );
@@ -186,7 +186,7 @@ fn main() {
         run_aot(
             &open_prog::PROGRAM,
             SEEDS[0],
-            luagee_aot::host::GcStress::Off,
+            luagee_aot_rt::host::GcStress::Off,
         ),
         "aot open host run not deterministic"
     );
@@ -195,7 +195,7 @@ fn main() {
         run_aot(
             &open_prog::PROGRAM,
             SEEDS[0],
-            luagee_aot::host::GcStress::Incremental,
+            luagee_aot_rt::host::GcStress::Incremental,
         ),
         "aot open stressed host run not deterministic"
     );

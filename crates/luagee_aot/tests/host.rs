@@ -134,10 +134,11 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
     }
     let manifest = format!(
         "[package]\nname = \"host\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-         [features]\ninterpreter = [\"counts\", \"send\"]\nfuel = [\"counts\", \"luagee_aot/fuel\"]\nsend = [\"luagee_aot/send\"]\nopen = []\ncounts = []\n\n\
-         [dependencies]\nluagee = {{ path = {:?} }}\nluagee_aot = {{ path = {own:?}, default-features = false }}\n\n\
+         [features]\ninterpreter = [\"dep:luagee\", \"counts\", \"send\"]\nfuel = [\"counts\", \"luagee_aot_rt/fuel\"]\nsend = [\"luagee_aot_rt/send\"]\nopen = [\"luagee_aot_rt/open\"]\ncounts = []\n\n\
+         [dependencies]\nluagee = {{ path = {:?}, optional = true }}\nluagee_aot_rt = {{ path = {:?}, default-features = false }}\n\n\
          [profile.dev]\nopt-level = 1\ndebug = false\n",
-        own.join("../luagee")
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
     );
     std::fs::write(folder.join("Cargo.toml"), manifest).expect("the manifest");
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))

@@ -404,7 +404,8 @@ impl Vm {
 }
 
 /// Formats an operand description (`local 'x'`, `method 'm'`, ...) up to the first NUL byte.
-pub(crate) fn named_operand(kind: &str, name: &[u8]) -> Vec<u8> {
+#[doc(hidden)]
+pub fn named_operand(kind: &str, name: &[u8]) -> Vec<u8> {
     let name = name.split(|b| *b == 0).next().unwrap_or_default();
     [kind.as_bytes(), b" '", name, b"'"].concat()
 }

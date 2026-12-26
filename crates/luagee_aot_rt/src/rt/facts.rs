@@ -1392,6 +1392,7 @@ impl Vm {
     }
 
     /// Whether a value is one the compiler knows, to the sign of a zero.
+    #[cfg(feature = "open")]
     pub(super) fn is_same(&self, value: Value, known: Value) -> bool {
         value == known || value.is_str() && known.is_str() && self.raw_eq(value, known)
     }

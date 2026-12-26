@@ -809,8 +809,8 @@ impl Lua {
     ///
     /// # Errors
     ///
-    /// A text that does not parse; one that was not compiled ahead of time, where all must be; more than the limits on
-    /// sources and on memory that is alive.
+    /// A text that does not parse (for a program compiled to load more); one that was not compiled ahead of time, where
+    /// all must be; more than the limits on sources and on memory that is alive.
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         if self.vm.is_over() {
             self.gives(|vm| {
@@ -845,14 +845,6 @@ impl Lua {
                 }),
             };
         }
-        luagee::Lua::new(
-            self.limits,
-            Keys {
-                hash: [0; 2],
-                random: 0,
-            },
-        )?
-        .load(chunk, source)?;
         Err(runtime(&format!(
             "chunk {chunk:?} was not compiled ahead of time"
         )))

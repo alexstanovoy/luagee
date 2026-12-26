@@ -86,8 +86,8 @@ impl Program {
         paths.iter().map(|path| Program::read(path)).collect()
     }
 
-    /// The Rust the compiler makes of it, or its errors.
-    pub fn translate(&self, options: &Options) -> Result<String, String> {
+    /// The Rust the compiler makes of it and whether it needs open mode, or its errors.
+    pub fn translate_compiled(&self, options: &Options) -> Result<(String, bool), String> {
         let options = &Options {
             open: options.open || !options.closed && opens_all(),
             ..options.clone()
@@ -97,8 +97,13 @@ impl Program {
             text: self.text.clone(),
         };
         let compiled = compile(&main, &mut Folders(vec![self.folder.clone()]), options);
-        let compiled = compiled.map(|compiled| compiled.text);
+        let compiled = compiled.map(|compiled| (compiled.text, compiled.open));
         compiled.map_err(|errors| errors.iter().map(|error| format!("{error}\n")).collect())
+    }
+
+    /// The Rust the compiler makes of it, or its errors.
+    pub fn translate(&self, options: &Options) -> Result<String, String> {
+        self.translate_compiled(options).map(|(text, _)| text)
     }
 
     /// Whether it loads code nobody knows before it runs. With LUAGEE_AOT_OPEN=1 all do.
@@ -223,7 +228,7 @@ pub struct Batch {
 const OPEN_TEXT: usize = 4 << 20;
 
 /// Splits programs so that no part has much more text than that.
-fn parts(texts: Vec<(String, String)>) -> Vec<Vec<(String, String)>> {
+fn parts(texts: Vec<(String, String, bool)>) -> Vec<Vec<(String, String, bool)>> {
     let most = if opens_all() { OPEN_TEXT } else { usize::MAX };
     let (mut parts, mut size) = (vec![Vec::new()], 0);
     for text in texts {
@@ -317,7 +322,7 @@ impl Batch {
     /// Compiles programs; `name` keeps apart what tests that run side by side build.
     pub fn build(name: &str, programs: &[Program], options: &Options) -> Batch {
         let translated = each(programs, |program| {
-            (program.name.clone(), program.translate(options))
+            (program.name.clone(), program.translate_compiled(options))
         });
         let refused: Vec<String> = translated
             .iter()
@@ -329,21 +334,20 @@ impl Batch {
             refused.len(),
             refused.join("")
         );
-        let texts: Vec<(String, String)> = translated
+        let texts: Vec<(String, String, bool)> = translated
             .into_iter()
-            .filter_map(|(name, text)| Some((name, text.ok()?)))
+            .filter_map(|(name, compiled)| {
+                let (text, open) = compiled.ok()?;
+                Some((name, text, open))
+            })
             .collect();
-        // What all programs need of the runtime is the same but for the fuel, and built once for all tests. Cargo builds one
-        // project at a time in a target folder, so tests that run side by side may have a folder for each group of them.
+        // What all programs need of the runtime is the same per `(fuel, open)` pair, and built once for all tests.
+        // Cargo builds one project at a time in a target folder, so tests that run side by side may have a folder for
+        // each group of them.
         let group = std::env::var("LUAGEE_AOT_GROUP").unwrap_or_default();
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("aot")
             .join(group);
-        let shared = if options.fuel {
-            "target_fuel"
-        } else {
-            "target"
-        };
         let parts = parts(texts);
         let mut batch = Batch {
             built: Vec::new(),
@@ -351,7 +355,18 @@ impl Batch {
             loads: false,
             left: None,
         };
-        for (i, texts) in parts.iter().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
+            let open = part.iter().any(|(_, _, open)| *open);
+            let shared = match (options.fuel, open) {
+                (false, false) => "target",
+                (true, false) => "target_fuel",
+                (false, true) => "target_open",
+                (true, true) => "target_fuel_open",
+            };
+            let texts: Vec<(String, String)> = part
+                .iter()
+                .map(|(name, text, _)| (name.clone(), text.clone()))
+                .collect();
             let name = match i {
                 0 => name.to_owned(),
                 _ => format!("{name}_{i}"),
@@ -365,8 +380,9 @@ impl Batch {
                 processor: "native".to_owned(),
                 system: std::env::var("LUAGEE_AOT_TARGET").ok(),
                 fuel: options.fuel,
+                open,
             };
-            build.write(texts).expect("the project's files");
+            build.write(&texts).expect("the project's files");
             let built = build
                 .run()
                 .unwrap_or_else(|e| panic!("the generated code does not build:\n{e}"));

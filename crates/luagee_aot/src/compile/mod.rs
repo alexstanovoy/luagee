@@ -206,6 +206,8 @@ pub struct Compiled {
     pub text: String,
     /// Why the program loads code only a run can tell, if it does: it brings along what runs that.
     pub loads: Vec<Error>,
+    /// Whether the program was compiled in open mode and needs feature `open` of `luagee_aot_rt`.
+    pub open: bool,
 }
 
 /// Compiles chunks for a host to load and call. A `main` chunk, if there is one, is what the host runs first, and once.
@@ -322,13 +324,23 @@ fn in_world(
     let mut loads = Vec::new();
     if world != World::Open {
         match attempt(resolver, false) {
-            Ok(text) => return Ok(Compiled { text, loads }),
+            Ok(text) => {
+                return Ok(Compiled {
+                    text,
+                    loads,
+                    open: false,
+                });
+            }
             Err(refused) if world == World::Closed => return Err(refused),
             Err(refused) => loads = refused,
         }
     }
     let text = attempt(resolver, true)?;
-    Ok(Compiled { text, loads })
+    Ok(Compiled {
+        text,
+        loads,
+        open: true,
+    })
 }
 
 fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<String, Vec<Error>> {

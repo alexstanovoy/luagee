@@ -1,0 +1,31 @@
+[package]
+name = "luagee_aot_rt"
+description = "Runtime and host embedding API for Lua programs compiled ahead of time by luagee_aot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+readme = "../../README.md"
+keywords = ["lua", "runtime", "aot", "sandbox", "luajit"]
+categories = ["emulators", "compilers"]
+
+[features]
+default = []
+# A program that runs as a process, and loads code, finds files in the folders `LUAGEE_AOT_PATH` lists. A host's never does:
+# it is given what its host's loader has.
+fs = ["luagee_core/fs"]
+# Programs can count fuel (those compiled with `--fuel`); without it the runtime has nothing to count with.
+fuel = []
+# Dynamic `load`/`loadstring`/`require` and the fallback evaluator for open-mode compiled programs.
+open = ["dep:luagee_syntax"]
+# Interpreters may move between threads. A coroutine's resume then costs several times more.
+send = []
+
+[dependencies]
+luagee_core = { path = "../luagee_core", version = "1.0.1", default-features = false }
+luagee_syntax = { path = "../luagee_syntax", version = "1.0.1", default-features = false, optional = true }
+
+[lints]
+workspace = true

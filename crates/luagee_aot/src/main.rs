@@ -226,10 +226,14 @@ fn run(args: &Args) -> Result<(), String> {
         ));
     }
     let mut programs = Vec::new();
+    let mut any_open = false;
     let mut failures = Vec::new();
     for file in &args.files {
         match translate(file, args) {
-            Ok(text) => programs.push((file.to_string_lossy().into_owned(), text)),
+            Ok((text, open)) => {
+                any_open |= open;
+                programs.push((file.to_string_lossy().into_owned(), text));
+            }
             Err(message) => failures.push(message),
         }
     }
@@ -256,6 +260,7 @@ fn run(args: &Args) -> Result<(), String> {
         processor: args.processor.clone(),
         system: args.system.clone(),
         fuel: args.options.fuel,
+        open: any_open,
     };
     build
         .write(&programs)
@@ -266,7 +271,7 @@ fn run(args: &Args) -> Result<(), String> {
     put(&built, &output).map_err(|e| format!("cannot write {}: {e}", output.display()))
 }
 
-fn translate(file: &Path, args: &Args) -> Result<String, String> {
+fn translate(file: &Path, args: &Args) -> Result<(String, bool), String> {
     let text = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let main = Source {
@@ -287,7 +292,7 @@ fn translate(file: &Path, args: &Args) -> Result<String, String> {
     if !compiled.loads.is_empty() {
         eprintln!("{}", listed("note", &compiled.loads));
     }
-    Ok(compiled.text)
+    Ok((compiled.text, compiled.open))
 }
 
 fn listed(kind: &str, all: &[luagee_aot::compile::Error]) -> String {

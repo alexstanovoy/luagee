@@ -8,20 +8,20 @@
 use super::super::{Op as Arithmetic, Site, Value};
 
 /// A place on the stack, counted from the function's first variable.
-pub(crate) type Place = u32;
+pub type Place = u32;
 /// An instruction, by its number.
-pub(crate) type Target = u32;
+pub type Target = u32;
 
 /// How many values a list is to have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Want {
+pub enum Want {
     Exactly(u32),
     All,
 }
 
 /// Each takes its operands off the stack and leaves its result there, but for the variables, which stay.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Op {
+pub enum Op {
     Constant(Value),
     /// The constant string of a number.
     Text(u32),
@@ -118,7 +118,7 @@ pub(crate) enum Op {
 
 /// Whose variable a function sets that others see, too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Whose {
+pub enum Whose {
     Own,
     Captured,
 }
@@ -126,7 +126,7 @@ pub(crate) enum Whose {
 /// Where a new function finds what it captures: among the variables of the one that makes it, or among what that
 /// captured itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Capture {
+pub enum Capture {
     Local(Place),
     Captured(u32),
     /// It is the function that makes it.
@@ -135,7 +135,7 @@ pub(crate) enum Capture {
 
 /// How one of the program's functions is made.
 #[derive(Clone, PartialEq, Debug, Default)]
-pub(crate) struct Made {
+pub struct Made {
     /// Its number, and the one object it is where it is made once.
     pub function: u32,
     pub index: Option<u32>,
@@ -147,7 +147,7 @@ pub(crate) struct Made {
 
 /// A variable that compiled code finds without looking at the function.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Other {
+pub enum Other {
     /// There is one of it, in a static place.
     Static(Capture),
     /// All code knows its value.
@@ -156,7 +156,7 @@ pub(crate) enum Other {
 
 /// How one of the program's tables is made of the values on the stack: they lie there in the order they are written.
 #[derive(Clone, PartialEq, Debug, Default)]
-pub(crate) struct Form {
+pub struct Form {
     /// What its class goes by, and the one table it is where it is made once.
     pub number: u32,
     pub index: Option<u32>,
@@ -173,13 +173,13 @@ pub(crate) struct Form {
 
 /// A value that is an item, or one with its key before it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Part {
+pub enum Part {
     Item,
     Keyed,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Function {
+pub struct Function {
     pub ops: Box<[Op]>,
     /// Where each is, and how its operands are written.
     pub sites: Box<[Site]>,
@@ -203,20 +203,26 @@ pub struct Unit {
     pub(super) constants: Box<[Value]>,
     pub(super) functions: Box<[Function]>,
     /// The functions and the tables that one of the program's own makes.
+    #[cfg(feature = "open")]
     pub(super) made: Box<[Made]>,
+    #[cfg(feature = "open")]
     pub(super) forms: Box<[Form]>,
 }
 
 /// What a text takes besides its bytes, and a function besides its instructions: the same on every platform.
+#[cfg(feature = "open")]
 const TEXT: usize = 16;
+#[cfg(feature = "open")]
 const FUNCTION: usize = 64;
 /// And one of either kind of what a function makes.
+#[cfg(feature = "open")]
 const MADE: usize = 48;
 
 /// What the unit itself takes, where it is shared.
+#[cfg(feature = "open")]
 const UNIT: usize = 112;
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", feature = "open"))]
 const _: () = {
     assert!(size_of::<Box<[u8]>>() == TEXT);
     assert!(size_of::<Function>() == FUNCTION);
@@ -228,6 +234,7 @@ const _: () = {
 
 impl Unit {
     /// All its bytes but those of its strings, which are objects of their own.
+    #[cfg(feature = "open")]
     pub(super) fn size(&self) -> usize {
         let texts = self.texts.iter().map(|text| TEXT + text.len());
         let functions = self.functions.iter().map(|f| {
@@ -242,6 +249,7 @@ impl Unit {
     }
 
     /// The same of what says how functions and tables are made.
+    #[cfg(feature = "open")]
     fn making(&self) -> usize {
         let made = self.made.iter().map(|made| {
             MADE + made.held.len() * size_of::<Capture>() + made.others.len() * size_of::<Other>()

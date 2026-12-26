@@ -28,6 +28,8 @@ pub struct Build {
     pub system: Option<String>,
     /// The programs count fuel.
     pub fuel: bool,
+    /// At least one program loads code at run time and needs the `open` feature of `luagee_aot_rt`.
+    pub open: bool,
 }
 
 /// Programs by name, as the text of their modules.
@@ -49,7 +51,7 @@ impl Build {
             return Err(io::Error::other(format!("{folder} has other files in it")));
         }
         std::fs::create_dir_all(self.folder.join("src"))?;
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../luagee_aot_rt");
         // At the levels for looking for mistakes a build is short: rustc's units are not optimised together.
         let whole = match (self.whole, self.level) {
             (true, _) => "lto = \"fat\"\ncodegen-units = 1\n",
@@ -62,14 +64,17 @@ impl Build {
         } else {
             ""
         };
-        let features = if self.fuel {
-            "\"fs\", \"fuel\""
-        } else {
-            "\"fs\""
-        };
+        let mut features = vec!["\"fs\""];
+        if self.fuel {
+            features.push("\"fuel\"");
+        }
+        if self.open {
+            features.push("\"open\"");
+        }
+        let features = features.join(", ");
         let manifest = format!(
             "{MARK}[package]\nname = {}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-             [dependencies]\nluagee_aot = {{ path = {}, default-features = false, features = [{features}] }}\n\n\
+             [dependencies]\nluagee_aot_rt = {{ path = {}, default-features = false, features = [{features}] }}\n\n\
              [profile.release]\nopt-level = {}\npanic = \"abort\"\n{checks}{whole}",
             quoted(&self.name),
             quoted(&runtime.to_string_lossy()),
@@ -84,7 +89,7 @@ impl Build {
             writeln!(arms, "        {name:?} => &p{i}::PROGRAM,").ok();
         }
         if let [_] = programs {
-            main.push_str("\nfn main() -> std::process::ExitCode {\n    luagee_aot::rt::run(&p0::PROGRAM, std::env::args().skip(1))\n}\n");
+            main.push_str("\nfn main() -> std::process::ExitCode {\n    luagee_aot_rt::rt::run(&p0::PROGRAM, std::env::args().skip(1))\n}\n");
         } else {
             write!(
                 main,
@@ -92,7 +97,7 @@ impl Build {
                  let name = args.next().unwrap_or_default();\n    let program = match name.as_str() {{\n{arms}        \
                  _ => {{\n            eprintln!(\"no program named {{name:?}}\");\n            \
                  return std::process::ExitCode::from(2);\n        }}\n    }};\n    \
-                 luagee_aot::rt::run(program, args)\n}}\n"
+                 luagee_aot_rt::rt::run(program, args)\n}}\n"
             )
             .ok();
         }

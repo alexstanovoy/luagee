@@ -9,5 +9,4 @@
 
 #[cfg(feature = "compiler")]
 pub mod compile;
-pub mod host;
-pub mod rt;
+pub use luagee_aot_rt::{host, rt};

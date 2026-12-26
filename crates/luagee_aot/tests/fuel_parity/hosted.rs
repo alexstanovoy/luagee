@@ -127,9 +127,10 @@ pub fn measure_host_callback_probe() -> ProgramMeasurement {
          [workspace]\n\n\
          [dependencies]\n\
          luagee = {{ path = {:?}, default-features = false }}\n\
-         luagee_aot = {{ path = {own:?}, default-features = false, features = [\"fuel\"] }}\n\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"fuel\", \"open\"] }}\n\n\
          [profile.dev]\nopt-level = 1\ndebug = false\n",
-        own.join("../luagee")
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
     );
     write_if_changed(&folder.join("Cargo.toml"), &manifest);
 

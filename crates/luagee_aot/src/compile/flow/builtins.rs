@@ -10,7 +10,7 @@ use super::super::Source;
 use super::host;
 use super::{Class, Failure, Flow, GLOBALS, Given, Many};
 use crate::rt::{Value, lib};
-use luagee::number;
+use luagee_core::number;
 
 /// A library function as an object of the analysis.
 pub fn builtin(library: &str, name: &str) -> Obj {
@@ -1241,34 +1241,33 @@ impl Flow<'_> {
         if !args.iter().all(constant) {
             return None;
         }
-        let limits = luagee::Limits::DEFAULT
+        let limits = luagee_core::Limits::DEFAULT
             .with_fuel_per_call(1 << 16)
             .with_memory(1 << 22);
-        let mut lua = luagee::Lua::new(
+        let mut lua = luagee_aot_rt::host::Lua::open(
+            &luagee_aot_rt::rt::EVAL_PROGRAM,
             limits,
-            luagee::Keys {
+            luagee_core::Keys {
                 hash: [0, 0],
                 random: 0,
             },
-        )
-        .ok()?;
+        );
         let mut given = Vec::new();
         for ty in &args {
             given.push(match (ty.one_string(), ty.num.constant()) {
                 (Some(text), _) => lua.string(text).ok()?,
-                (None, Some(n)) => luagee::Value::Number(n),
-                _ => luagee::Value::Nil,
+                (None, Some(n)) => luagee_aot_rt::host::Value::Number(n),
+                _ => luagee_aot_rt::host::Value::Nil,
             });
         }
-        let (library, name) = (
-            lua.global("string").ok()?,
-            lua.string(name.as_bytes()).ok()?,
-        );
-        let function = lua.index(library, name).ok()?;
+        let luagee_aot_rt::host::Value::Table(library) = lua.global("string").ok()? else {
+            return None;
+        };
+        let function = lua.vm().raw_get_field(library, name.as_bytes()).ok()?;
         let results = lua.call(function, &given).ok()?;
-        let known = |value: &luagee::Value| match value {
-            luagee::Value::Number(n) => Some(Ty::num(Num::of(*n))),
-            luagee::Value::Nil => Some(Ty::NIL),
+        let known = |value: &luagee_aot_rt::host::Value| match value {
+            luagee_aot_rt::host::Value::Number(n) => Some(Ty::num(Num::of(*n))),
+            luagee_aot_rt::host::Value::Nil => Some(Ty::NIL),
             _ => lua
                 .bytes(*value)
                 .filter(|text| text.len() <= 1 << 12)
