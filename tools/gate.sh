@@ -51,6 +51,7 @@ fuel_drift_summary() {
         return 1
     fi
     python3 -I - "$report" <<'PY'
+import re
 import sys
 
 EXPECTED_HEADER = (
@@ -66,11 +67,52 @@ EXPECTED_HEADER = (
     "max_checkpoint_delta\tmax_abs_delta\tmax_rel_drift_pct\texact_match"
 )
 EXPECTED_COLS = len(EXPECTED_HEADER.split("\t"))
+UINT_RE = re.compile(r"^[0-9]+$")
+INT_RE = re.compile(r"^-?[0-9]+$")
+RATIO_RE = re.compile(r"^[0-9]+\.[0-9]{4}$")
+PCT_RE = re.compile(r"^[0-9]+\.[0-9]{2}$")
+
+# Per-column format spec for columns 3..29: (regex, allow_dash).
+DATA_CELL_SPECS = (
+    (3, UINT_RE, False),   # interp_seed_a
+    (4, UINT_RE, False),   # interp_seed_b
+    (5, INT_RE, False),    # interp_seed_delta
+    (6, UINT_RE, True),    # interp_gc_stress
+    (7, INT_RE, True),     # interp_gc_stress_delta
+    (8, UINT_RE, True),    # aot_closed
+    (9, UINT_RE, True),    # aot_closed_seed_b
+    (10, INT_RE, True),    # aot_closed_delta
+    (11, RATIO_RE, True),  # aot_closed_ratio
+    (12, UINT_RE, False),  # aot_open
+    (13, UINT_RE, False),  # aot_open_seed_b
+    (14, INT_RE, False),   # aot_open_delta
+    (15, RATIO_RE, False), # aot_open_ratio
+    (16, UINT_RE, True),   # aot_open_gc_stress
+    (17, INT_RE, True),    # aot_open_gc_stress_delta
+    (18, UINT_RE, True),   # aot_left_unmasked
+    (19, INT_RE, True),    # aot_left_unmasked_delta
+    (20, UINT_RE, True),   # aot_left_never
+    (21, INT_RE, True),    # aot_left_never_delta
+    (22, UINT_RE, True),   # aot_left
+    (23, UINT_RE, True),   # aot_left_seed_b
+    (24, INT_RE, True),    # aot_left_delta
+    (25, RATIO_RE, True),  # aot_left_ratio
+    (26, UINT_RE, True),   # max_checkpoint_delta
+    (27, UINT_RE, False),  # max_abs_delta
+    (28, PCT_RE, False),   # max_rel_drift_pct
+)
 
 
 def fail(msg: str) -> None:
     print(f"fuel-drift: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def check_cell(value: str, pattern: re.Pattern[str], allow_dash: bool, ctx: str) -> None:
+    if allow_dash and value == "-":
+        return
+    if not pattern.fullmatch(value):
+        fail(f"{ctx}: invalid value {value!r}")
 
 
 def parse_kv(fields: list[str], line_no: int) -> dict[str, str]:
@@ -83,6 +125,10 @@ def parse_kv(fields: list[str], line_no: int) -> dict[str, str]:
             fail(f"line {line_no}: invalid or duplicate key {k!r}")
         out[k] = v
     return out
+
+
+def fmt_pct(value: str) -> str:
+    return value if value == "-" else f"{value}%"
 
 
 with open(sys.argv[1], encoding="utf-8") as handle:
@@ -135,6 +181,8 @@ for line_no, line in enumerate(raw_lines[1:], start=2):
         fail(f"line {line_no}: unknown contract class {contract!r}")
     if exact_match not in ("true", "false"):
         fail(f"line {line_no}: invalid exact_match value {exact_match!r}")
+    for col_idx, pattern, allow_dash in DATA_CELL_SPECS:
+        check_cell(fields[col_idx], pattern, allow_dash, f"line {line_no} col {col_idx}")
     if row_kind == "program":
         prog_counts[contract] += 1
         if exact_match == "true":
@@ -148,22 +196,65 @@ for line_no, line in enumerate(raw_lines[1:], start=2):
 
 if footer is None:
     fail("missing # footer line (report may be truncated)")
+
+SUMMARY_UINT_KEYS = (
+    "programs",
+    "exact",
+    "interp_seed_drift",
+    "aot_seed_drift",
+    "cross_engine_exact",
+    "checkpoints",
+    "checkpoints_exact",
+    "cross_engine_checkpoints_exact",
+    "cross_engine_checkpoint_max_delta",
+    "gc_stress_checkpoint_max_delta",
+    "max_checkpoint_delta",
+)
+SUMMARY_PCT_KEYS = (
+    "cross_engine_median_pct",
+    "cross_engine_max_pct",
+    "median_max_drift_pct",
+    "max_drift_pct",
+)
+SUMMARY_OPT_PCT_KEYS = (
+    "gc_stress_median_pct",
+    "gc_stress_max_pct",
+    "closed_median_pct",
+    "closed_max_pct",
+    "open_median_pct",
+    "open_max_pct",
+    "left_unmasked_median_pct",
+    "left_unmasked_max_pct",
+    "left_never_median_pct",
+    "left_never_max_pct",
+    "left_median_pct",
+    "left_max_pct",
+    "interp_gc_median_pct",
+    "interp_gc_max_pct",
+    "aot_gc_median_pct",
+    "aot_gc_max_pct",
+)
+SUMMARY_NAME_KEYS = ("cross_engine_worst", "gc_stress_worst", "worst")
+
 for cls in ("in_contract", "observes_gc"):
     if cls not in summaries:
         fail(f"missing # summary line for {cls}")
     if prog_counts[cls] == 0:
         fail(f"no program rows for contract class {cls}")
     s = summaries[cls]
-    for req in (
-        "programs",
-        "exact",
-        "median_max_drift_pct",
-        "max_drift_pct",
-        "worst",
-        "checkpoints",
-        "checkpoints_exact",
-        "max_checkpoint_delta",
-    ):
+    for req in SUMMARY_UINT_KEYS:
+        if req not in s:
+            fail(f"summary[{cls}] missing required field {req!r}")
+        check_cell(s[req], UINT_RE, False, f"summary[{cls}].{req}")
+    for req in SUMMARY_PCT_KEYS:
+        if req not in s:
+            fail(f"summary[{cls}] missing required field {req!r}")
+        check_cell(s[req], PCT_RE, False, f"summary[{cls}].{req}")
+    for req in SUMMARY_OPT_PCT_KEYS:
+        if req not in s:
+            fail(f"summary[{cls}] missing required field {req!r}")
+        check_cell(s[req], PCT_RE, True, f"summary[{cls}].{req}")
+    for req in SUMMARY_NAME_KEYS:
         if req not in s:
             fail(f"summary[{cls}] missing required field {req!r}")
     if int(s["programs"]) != prog_counts[cls]:
@@ -177,17 +268,22 @@ for cls in ("in_contract", "observes_gc"):
             f"summary[{cls}] checkpoints_exact={s['checkpoints_exact']} != counted {exact_cp_counts[cls]}"
         )
 
+for req in ("program_rows", "checkpoint_rows", "total_data_rows"):
+    if req not in footer:
+        fail(f"footer missing required field {req!r}")
+    check_cell(footer[req], UINT_RE, False, f"footer.{req}")
+
 total_progs = sum(prog_counts.values())
 total_cps = sum(cp_counts.values())
 if total_cps == 0:
     fail("no checkpoint rows recorded in report")
-if int(footer.get("program_rows", -1)) != total_progs:
-    fail(f"footer program_rows={footer.get('program_rows')} != counted {total_progs}")
-if int(footer.get("checkpoint_rows", -1)) != total_cps:
-    fail(f"footer checkpoint_rows={footer.get('checkpoint_rows')} != counted {total_cps}")
-if int(footer.get("total_data_rows", -1)) != total_progs + total_cps:
+if int(footer["program_rows"]) != total_progs:
+    fail(f"footer program_rows={footer['program_rows']} != counted {total_progs}")
+if int(footer["checkpoint_rows"]) != total_cps:
+    fail(f"footer checkpoint_rows={footer['checkpoint_rows']} != counted {total_cps}")
+if int(footer["total_data_rows"]) != total_progs + total_cps:
     fail(
-        f"footer total_data_rows={footer.get('total_data_rows')} != counted {total_progs + total_cps}"
+        f"footer total_data_rows={footer['total_data_rows']} != counted {total_progs + total_cps}"
     )
 
 for cls in ("in_contract", "observes_gc"):
@@ -195,12 +291,28 @@ for cls in ("in_contract", "observes_gc"):
     cp_note = ""
     if int(s["checkpoints"]) > 0:
         cp_note = (
-            f" checkpoints={s['checkpoints']} "
-            f"(exact={s['checkpoints_exact']}, max_delta={s['max_checkpoint_delta']})"
+            f" | checkpoints={s['checkpoints']} "
+            f"(exact={s['checkpoints_exact']}, "
+            f"cross_engine_exact={s['cross_engine_checkpoints_exact']}, "
+            f"cross_engine_max_delta={s['cross_engine_checkpoint_max_delta']}, "
+            f"gc_stress_max_delta={s['gc_stress_checkpoint_max_delta']})"
         )
     print(
         f"   fuel-drift[{cls}]: n={s['programs']} exact={s['exact']} "
-        f"median={s['median_max_drift_pct']}% max={s['max_drift_pct']}% ({s['worst']}){cp_note}"
+        f"cross_engine(exact={s['cross_engine_exact']}, med={fmt_pct(s['cross_engine_median_pct'])}, "
+        f"max={fmt_pct(s['cross_engine_max_pct'])}, worst={s['cross_engine_worst']}) | "
+        f"gc_stress(med={fmt_pct(s['gc_stress_median_pct'])}, "
+        f"max={fmt_pct(s['gc_stress_max_pct'])}, worst={s['gc_stress_worst']}){cp_note}"
+    )
+    print(
+        f"      per-mode[{cls}]: "
+        f"closed={fmt_pct(s['closed_median_pct'])}/{fmt_pct(s['closed_max_pct'])} "
+        f"open={fmt_pct(s['open_median_pct'])}/{fmt_pct(s['open_max_pct'])} "
+        f"left_build={fmt_pct(s['left_unmasked_median_pct'])}/{fmt_pct(s['left_unmasked_max_pct'])} "
+        f"left_never={fmt_pct(s['left_never_median_pct'])}/{fmt_pct(s['left_never_max_pct'])} "
+        f"left={fmt_pct(s['left_median_pct'])}/{fmt_pct(s['left_max_pct'])} "
+        f"interp_gc={fmt_pct(s['interp_gc_median_pct'])}/{fmt_pct(s['interp_gc_max_pct'])} "
+        f"aot_gc={fmt_pct(s['aot_gc_median_pct'])}/{fmt_pct(s['aot_gc_max_pct'])}"
     )
 PY
 }

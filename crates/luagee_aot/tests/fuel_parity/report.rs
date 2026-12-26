@@ -112,12 +112,22 @@ impl ModeOmission {
     }
 }
 
+/// Category of a fuel reading on a program row, used to separate cross-engine parity from GC-stress and hash-seed drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingKind {
+    Baseline,
+    InterpSeed,
+    CrossEngine,
+    GcStress,
+}
+
 /// A single named fuel reading on a program row, iterated uniformly by telemetry checks, delta math, and strict mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
     pub label: &'static str,
     pub value: Option<u64>,
     pub optional: Option<OptionalMode>,
+    pub kind: ReadingKind,
 }
 
 /// Fuel consumed up to a mid-execution host callback (`budget - vm.fuel_left()`).
@@ -156,9 +166,54 @@ impl CheckpointObservation {
         [r1, r2, r3, r4, r5, r6, r7]
     }
 
+    /// Unstressed AOT checkpoint readings compared against `interp_seed_a`.
+    #[must_use]
+    pub const fn cross_engine_readings(&self) -> [(&'static str, u64); 4] {
+        [
+            ("aot_closed", self.aot_closed_seed_a),
+            ("aot_closed_seed_b", self.aot_closed_seed_b),
+            ("aot_open", self.aot_open_seed_a),
+            ("aot_open_seed_b", self.aot_open_seed_b),
+        ]
+    }
+
+    /// GC-stress checkpoint readings compared against `interp_seed_a`.
+    #[must_use]
+    pub const fn gc_stress_readings(&self) -> [(&'static str, u64); 2] {
+        [
+            ("interp_gc_stress", self.interp_gc_stress),
+            ("aot_open_gc_stress", self.aot_open_gc_stress),
+        ]
+    }
+
     #[must_use]
     pub fn is_exact_match(&self) -> bool {
         self.max_abs_delta() == 0
+    }
+
+    #[must_use]
+    pub fn is_cross_engine_exact(&self) -> bool {
+        self.cross_engine_max_abs_delta() == 0
+    }
+
+    #[must_use]
+    pub fn cross_engine_max_abs_delta(&self) -> u64 {
+        let base = self.interp_seed_a;
+        self.cross_engine_readings()
+            .into_iter()
+            .map(|(_, value)| value.abs_diff(base))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn gc_stress_max_abs_delta(&self) -> u64 {
+        let base = self.interp_seed_a;
+        self.gc_stress_readings()
+            .into_iter()
+            .map(|(_, value)| value.abs_diff(base))
+            .max()
+            .unwrap_or(0)
     }
 
     #[must_use]
@@ -256,61 +311,73 @@ impl ProgramMeasurement {
                 label: "interp_seed_a",
                 value: Some(self.interp_seed_a),
                 optional: None,
+                kind: ReadingKind::Baseline,
             },
             Reading {
                 label: "interp_seed_b",
                 value: Some(self.interp_seed_b),
                 optional: None,
+                kind: ReadingKind::InterpSeed,
             },
             Reading {
                 label: "interp_gc_stress",
                 value: self.interp_gc_stress,
                 optional: Some(OptionalMode::InterpGcStress),
+                kind: ReadingKind::GcStress,
             },
             Reading {
                 label: "aot_closed",
                 value: self.aot_closed_seed_a,
                 optional: Some(OptionalMode::AotClosedSeedA),
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_closed_seed_b",
                 value: self.aot_closed_seed_b,
                 optional: Some(OptionalMode::AotClosedSeedB),
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_open",
                 value: Some(self.aot_open_seed_a),
                 optional: None,
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_open_seed_b",
                 value: Some(self.aot_open_seed_b),
                 optional: None,
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_open_gc_stress",
                 value: self.aot_open_gc_stress,
                 optional: Some(OptionalMode::AotOpenGcStress),
+                kind: ReadingKind::GcStress,
             },
             Reading {
                 label: "aot_left_unmasked",
                 value: self.aot_left_unmasked,
                 optional: Some(OptionalMode::AotLeftUnmasked),
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_left_never",
                 value: self.aot_left_never,
                 optional: Some(OptionalMode::AotLeftNever),
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_left",
                 value: self.aot_left_seed_a,
                 optional: Some(OptionalMode::AotLeftSeedA),
+                kind: ReadingKind::CrossEngine,
             },
             Reading {
                 label: "aot_left_seed_b",
                 value: self.aot_left_seed_b,
                 optional: Some(OptionalMode::AotLeftSeedB),
+                kind: ReadingKind::CrossEngine,
             },
         ]
     }
@@ -419,6 +486,88 @@ impl ProgramMeasurement {
             .collect()
     }
 
+    fn deltas_by_kind(&self, kind: ReadingKind) -> Vec<ModeDelta> {
+        let base = self.interp_seed_a;
+        self.comparison_readings()
+            .into_iter()
+            .filter(|reading| reading.kind == kind)
+            .filter_map(|reading| reading.value.map(|value| ModeDelta::compute(base, value)))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn cross_engine_max_abs_delta(&self) -> u64 {
+        self.deltas_by_kind(ReadingKind::CrossEngine)
+            .into_iter()
+            .map(|delta| delta.abs_delta)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn cross_engine_max_rel_drift_ppm(&self) -> u64 {
+        self.deltas_by_kind(ReadingKind::CrossEngine)
+            .into_iter()
+            .map(|delta| delta.rel_drift_ppm)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn gc_stress_max_abs_delta(&self) -> Option<u64> {
+        self.deltas_by_kind(ReadingKind::GcStress)
+            .into_iter()
+            .map(|delta| delta.abs_delta)
+            .max()
+    }
+
+    #[must_use]
+    pub fn gc_stress_max_rel_drift_ppm(&self) -> Option<u64> {
+        self.deltas_by_kind(ReadingKind::GcStress)
+            .into_iter()
+            .map(|delta| delta.rel_drift_ppm)
+            .max()
+    }
+
+    #[must_use]
+    pub fn cross_engine_max_checkpoint_delta(&self) -> Option<u64> {
+        (!self.checkpoints.is_empty()).then(|| {
+            self.checkpoints
+                .iter()
+                .map(CheckpointObservation::cross_engine_max_abs_delta)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    #[must_use]
+    pub fn gc_stress_max_checkpoint_delta(&self) -> Option<u64> {
+        (!self.checkpoints.is_empty()).then(|| {
+            self.checkpoints
+                .iter()
+                .map(CheckpointObservation::gc_stress_max_abs_delta)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    #[must_use]
+    pub fn is_cross_engine_exact(&self) -> bool {
+        let missing_cross_engine = self.comparison_readings().into_iter().any(|reading| {
+            reading.kind == ReadingKind::CrossEngine
+                && reading.value.is_none()
+                && reading
+                    .optional
+                    .is_some_and(|mode| !self.is_omission_allowed(mode))
+        });
+        !missing_cross_engine
+            && self.cross_engine_max_abs_delta() == 0
+            && self
+                .checkpoints
+                .iter()
+                .all(CheckpointObservation::is_cross_engine_exact)
+    }
+
     #[must_use]
     pub fn max_checkpoint_delta(&self) -> Option<u64> {
         (!self.checkpoints.is_empty()).then(|| {
@@ -488,11 +637,24 @@ pub struct ClassSummary {
     pub exact_matches: usize,
     pub interp_seed_drifts: usize,
     pub aot_seed_drifts: usize,
+    /// Cross-engine drift across all unstressed AOT modes vs `interp_seed_a`.
+    pub cross_engine_exact: usize,
+    pub cross_engine_median_rel_drift_ppm: u64,
+    pub cross_engine_max_rel_drift_ppm: u64,
+    pub cross_engine_worst_program: Option<String>,
+    /// GC-stress drift (`interp_gc_stress` and `aot_open_gc_stress` vs `interp_seed_a`).
+    pub gc_stress_median_rel_drift_ppm: Option<u64>,
+    pub gc_stress_max_rel_drift_ppm: Option<u64>,
+    pub gc_stress_worst_program: Option<String>,
+    /// Combined drift across all comparison columns (cross-engine, seed, and GC stress).
     pub median_rel_drift_ppm: u64,
     pub max_rel_drift_ppm: u64,
     pub max_drift_program: Option<String>,
     pub checkpoints_total: usize,
     pub checkpoints_exact: usize,
+    pub cross_engine_checkpoints_exact: usize,
+    pub cross_engine_max_checkpoint_delta: u64,
+    pub gc_stress_max_checkpoint_delta: u64,
     pub max_checkpoint_delta: u64,
     pub median_closed_ppm: Option<u64>,
     pub max_closed_ppm: Option<u64>,
@@ -826,6 +988,51 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
         .count();
     let aot_seed_drifts = subset.iter().filter(|row| row.has_aot_seed_drift()).count();
 
+    let cross_engine_exact = subset
+        .iter()
+        .filter(|row| row.is_cross_engine_exact())
+        .count();
+    let mut cross_engine_ppms: Vec<u64> = subset
+        .iter()
+        .map(|row| row.cross_engine_max_rel_drift_ppm())
+        .collect();
+    let cross_engine_median_rel_drift_ppm = median_u64(&mut cross_engine_ppms).unwrap_or(0);
+    let cross_engine_worst = subset.iter().max_by(|a, b| {
+        a.cross_engine_max_rel_drift_ppm()
+            .cmp(&b.cross_engine_max_rel_drift_ppm())
+            .then_with(|| {
+                a.cross_engine_max_abs_delta()
+                    .cmp(&b.cross_engine_max_abs_delta())
+            })
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    let cross_engine_max_rel_drift_ppm =
+        cross_engine_worst.map_or(0, |row| row.cross_engine_max_rel_drift_ppm());
+    let cross_engine_worst_program = cross_engine_worst.map(|row| row.name.clone());
+
+    let mut gc_stress_ppms: Vec<u64> = subset
+        .iter()
+        .filter_map(|row| row.gc_stress_max_rel_drift_ppm())
+        .collect();
+    let gc_stress_median_rel_drift_ppm = median_u64(&mut gc_stress_ppms);
+    let gc_stress_worst = subset
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row,
+                row.gc_stress_max_rel_drift_ppm()?,
+                row.gc_stress_max_abs_delta()?,
+            ))
+        })
+        .max_by(|(row_a, ppm_a, abs_a), (row_b, ppm_b, abs_b)| {
+            ppm_a
+                .cmp(ppm_b)
+                .then_with(|| abs_a.cmp(abs_b))
+                .then_with(|| row_b.name.cmp(&row_a.name))
+        });
+    let gc_stress_max_rel_drift_ppm = gc_stress_worst.map(|(_, ppm, _)| ppm);
+    let gc_stress_worst_program = gc_stress_worst.map(|(row, _, _)| row.name.clone());
+
     let mut all_ppms: Vec<u64> = subset.iter().map(|row| row.max_rel_drift_ppm()).collect();
     let median_rel_drift_ppm = median_u64(&mut all_ppms).unwrap_or(0);
     let worst = subset.iter().max_by(|a, b| {
@@ -843,6 +1050,21 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
         .flat_map(|row| row.checkpoints.iter())
         .filter(|cp| cp.is_exact_match())
         .count();
+    let cross_engine_checkpoints_exact: usize = subset
+        .iter()
+        .flat_map(|row| row.checkpoints.iter())
+        .filter(|cp| cp.is_cross_engine_exact())
+        .count();
+    let cross_engine_max_checkpoint_delta = subset
+        .iter()
+        .filter_map(|row| row.cross_engine_max_checkpoint_delta())
+        .max()
+        .unwrap_or(0);
+    let gc_stress_max_checkpoint_delta = subset
+        .iter()
+        .filter_map(|row| row.gc_stress_max_checkpoint_delta())
+        .max()
+        .unwrap_or(0);
     let max_checkpoint_delta = subset
         .iter()
         .filter_map(|row| row.max_checkpoint_delta())
@@ -867,11 +1089,21 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
         exact_matches,
         interp_seed_drifts,
         aot_seed_drifts,
+        cross_engine_exact,
+        cross_engine_median_rel_drift_ppm,
+        cross_engine_max_rel_drift_ppm,
+        cross_engine_worst_program,
+        gc_stress_median_rel_drift_ppm,
+        gc_stress_max_rel_drift_ppm,
+        gc_stress_worst_program,
         median_rel_drift_ppm,
         max_rel_drift_ppm,
         max_drift_program,
         checkpoints_total,
         checkpoints_exact,
+        cross_engine_checkpoints_exact,
+        cross_engine_max_checkpoint_delta,
+        gc_stress_max_checkpoint_delta,
         max_checkpoint_delta,
         median_closed_ppm,
         max_closed_ppm,
@@ -891,43 +1123,93 @@ fn summarize(rows: &[ProgramMeasurement], contract: ContractClass) -> ClassSumma
 }
 
 fn write_tsv_summary_line(out: &mut String, summary: &ClassSummary) {
+    let cross_worst = summary.cross_engine_worst_program.as_deref().unwrap_or("-");
+    let gc_worst = summary.gc_stress_worst_program.as_deref().unwrap_or("-");
     let worst = summary.max_drift_program.as_deref().unwrap_or("-");
     writeln!(
         out,
         "# summary\t{}\tprograms={}\texact={}\tinterp_seed_drift={}\taot_seed_drift={}\t\
+         cross_engine_exact={}\tcross_engine_median_pct={}\tcross_engine_max_pct={}\tcross_engine_worst={}\t\
+         gc_stress_median_pct={}\tgc_stress_max_pct={}\tgc_stress_worst={}\t\
          median_max_drift_pct={}\tmax_drift_pct={}\tworst={}\t\
-         checkpoints={}\tcheckpoints_exact={}\tmax_checkpoint_delta={}",
+         checkpoints={}\tcheckpoints_exact={}\tcross_engine_checkpoints_exact={}\t\
+         cross_engine_checkpoint_max_delta={}\tgc_stress_checkpoint_max_delta={}\tmax_checkpoint_delta={}\t\
+         closed_median_pct={}\tclosed_max_pct={}\topen_median_pct={}\topen_max_pct={}\t\
+         left_unmasked_median_pct={}\tleft_unmasked_max_pct={}\t\
+         left_never_median_pct={}\tleft_never_max_pct={}\t\
+         left_median_pct={}\tleft_max_pct={}\t\
+         interp_gc_median_pct={}\tinterp_gc_max_pct={}\t\
+         aot_gc_median_pct={}\taot_gc_max_pct={}",
         summary.contract.as_str(),
         summary.total,
         summary.exact_matches,
         summary.interp_seed_drifts,
         summary.aot_seed_drifts,
+        summary.cross_engine_exact,
+        format_pct_plain(summary.cross_engine_median_rel_drift_ppm),
+        format_pct_plain(summary.cross_engine_max_rel_drift_ppm),
+        cross_worst,
+        opt_pct_plain(summary.gc_stress_median_rel_drift_ppm),
+        opt_pct_plain(summary.gc_stress_max_rel_drift_ppm),
+        gc_worst,
         format_pct_plain(summary.median_rel_drift_ppm),
         format_pct_plain(summary.max_rel_drift_ppm),
         worst,
         summary.checkpoints_total,
         summary.checkpoints_exact,
+        summary.cross_engine_checkpoints_exact,
+        summary.cross_engine_max_checkpoint_delta,
+        summary.gc_stress_max_checkpoint_delta,
         summary.max_checkpoint_delta,
+        opt_pct_plain(summary.median_closed_ppm),
+        opt_pct_plain(summary.max_closed_ppm),
+        opt_pct_plain(summary.median_open_ppm),
+        opt_pct_plain(summary.max_open_ppm),
+        opt_pct_plain(summary.median_left_unmasked_ppm),
+        opt_pct_plain(summary.max_left_unmasked_ppm),
+        opt_pct_plain(summary.median_left_never_ppm),
+        opt_pct_plain(summary.max_left_never_ppm),
+        opt_pct_plain(summary.median_left_ppm),
+        opt_pct_plain(summary.max_left_ppm),
+        opt_pct_plain(summary.median_interp_gc_stress_ppm),
+        opt_pct_plain(summary.max_interp_gc_stress_ppm),
+        opt_pct_plain(summary.median_aot_open_gc_stress_ppm),
+        opt_pct_plain(summary.max_aot_open_gc_stress_ppm),
     )
     .expect("in-memory write");
 }
 
 fn write_class_summary(out: &mut String, summary: &ClassSummary) {
+    let cross_worst = summary.cross_engine_worst_program.as_deref().unwrap_or("-");
+    let gc_worst = summary.gc_stress_worst_program.as_deref().unwrap_or("-");
     let worst = summary.max_drift_program.as_deref().unwrap_or("-");
     writeln!(
         out,
         "summary[{}]: count={} exact={} interp_seed_drift={} aot_seed_drift={} \
-         median_max_drift={} max_drift={} (worst={}) checkpoints={} (exact={}, max_delta={})",
+         cross_engine(exact={}, med={}, max={}, worst={}) \
+         gc_stress(med={}, max={}, worst={}) \
+         overall(med={}, max={}, worst={}) \
+         checkpoints={} (exact={}, cross_engine_exact={}, cross_engine_max_delta={}, gc_stress_max_delta={}, max_delta={})",
         summary.contract.as_str(),
         summary.total,
         summary.exact_matches,
         summary.interp_seed_drifts,
         summary.aot_seed_drifts,
+        summary.cross_engine_exact,
+        format_pct(summary.cross_engine_median_rel_drift_ppm),
+        format_pct(summary.cross_engine_max_rel_drift_ppm),
+        cross_worst,
+        opt_pct(summary.gc_stress_median_rel_drift_ppm),
+        opt_pct(summary.gc_stress_max_rel_drift_ppm),
+        gc_worst,
         format_pct(summary.median_rel_drift_ppm),
         format_pct(summary.max_rel_drift_ppm),
         worst,
         summary.checkpoints_total,
         summary.checkpoints_exact,
+        summary.cross_engine_checkpoints_exact,
+        summary.cross_engine_max_checkpoint_delta,
+        summary.gc_stress_max_checkpoint_delta,
         summary.max_checkpoint_delta,
     )
     .expect("in-memory write");
@@ -1000,6 +1282,10 @@ pub fn format_pct_plain(ppm: u64) -> String {
 /// Formats ppm (`1_000_000` == `100.00%`) as `xx.xx%`.
 pub fn format_pct(ppm: u64) -> String {
     format!("{}%", format_pct_plain(ppm))
+}
+
+fn opt_pct_plain(ppm: Option<u64>) -> String {
+    ppm.map_or_else(|| "-".to_owned(), format_pct_plain)
 }
 
 fn opt_pct(ppm: Option<u64>) -> String {

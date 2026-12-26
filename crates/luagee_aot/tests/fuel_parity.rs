@@ -798,7 +798,10 @@ fn tsv_and_summary_formatting_include_checkpoints_and_footer() {
         lines[6]
     );
     assert!(
-        lines[6].contains("checkpoints=1\tcheckpoints_exact=0\tmax_checkpoint_delta=60"),
+        lines[6].contains(
+            "checkpoints=1\tcheckpoints_exact=0\tcross_engine_checkpoints_exact=0\t\
+             cross_engine_checkpoint_max_delta=60\tgc_stress_checkpoint_max_delta=0\tmax_checkpoint_delta=60"
+        ),
         "{}",
         lines[6]
     );
@@ -835,6 +838,152 @@ fn tsv_and_summary_formatting_include_checkpoints_and_footer() {
         human.contains("summary[observes_gc]: count=1 exact=0"),
         "{human}"
     );
+}
+
+#[test]
+fn tsv_exact_full_row_serialization_catches_any_column_swap() {
+    // Every numeric cell on both the program row and the checkpoint row is distinct, so swapping any two columns
+    // in `DriftReport::to_tsv` immediately fails these exact-line assertions.
+    let row = ProgramMeasurement {
+        name: "distinct_cols".to_owned(),
+        contract: ContractClass::InContract,
+        interp_seed_a: 1000,
+        interp_seed_b: 1007,
+        interp_gc_stress: Some(1311),
+        aot_closed_seed_a: Some(877),
+        aot_closed_seed_b: Some(889),
+        aot_open_seed_a: 1141,
+        aot_open_seed_b: 1153,
+        aot_open_gc_stress: Some(1429),
+        aot_left_unmasked: Some(1217),
+        aot_left_never: Some(1263),
+        aot_left_seed_a: Some(1537),
+        aot_left_seed_b: Some(1619),
+        allowed_omissions: Vec::new(),
+        checkpoints: vec![CheckpointObservation {
+            tag: "step_one".to_owned(),
+            interp_seed_a: 2000,
+            interp_seed_b: 2013,
+            interp_gc_stress: 2471,
+            aot_closed_seed_a: 1765,
+            aot_closed_seed_b: 1789,
+            aot_open_seed_a: 2297,
+            aot_open_seed_b: 2819,
+            aot_open_gc_stress: 2743,
+        }],
+    };
+    let report = DriftReport::build(vec![row]);
+    let tsv = report.to_tsv();
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines.len(), 6, "unexpected TSV lines:\n{tsv}");
+    assert_eq!(lines[0], TSV_HEADER);
+
+    let expected_program_row = concat!(
+        "distinct_cols\tprogram\tin_contract\t",
+        "1000\t1007\t7\t",
+        "1311\t311\t",
+        "877\t889\t-123\t0.8770\t",
+        "1141\t1153\t141\t1.1410\t",
+        "1429\t429\t",
+        "1217\t217\t",
+        "1263\t263\t",
+        "1537\t1619\t537\t1.5370\t",
+        "819\t619\t61.90\tfalse",
+    );
+    assert_eq!(lines[1], expected_program_row);
+
+    let expected_checkpoint_row = concat!(
+        "distinct_cols#step_one\tcheckpoint\tin_contract\t",
+        "2000\t2013\t13\t",
+        "2471\t471\t",
+        "1765\t1789\t-235\t0.8825\t",
+        "2297\t2819\t297\t1.1485\t",
+        "2743\t743\t",
+        "-\t-\t",
+        "-\t-\t",
+        "-\t-\t-\t-\t",
+        "-\t819\t40.95\tfalse",
+    );
+    assert_eq!(lines[2], expected_checkpoint_row);
+
+    // Confirm our fixture truly has distinct non-placeholder numeric cells on both rows.
+    for row_line in [lines[1], lines[2]] {
+        let cols: Vec<&str> = row_line.split('\t').collect();
+        let numeric_cells: Vec<&str> = cols[3..cols.len() - 1]
+            .iter()
+            .copied()
+            .filter(|cell| *cell != "-")
+            .collect();
+        let unique: BTreeSet<&str> = numeric_cells.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            numeric_cells.len(),
+            "test fixture must keep every numeric column distinct on {row_line:?}"
+        );
+    }
+
+    // Confirm summary separates cross-engine drift (max 61.90%, cp delta 819) from GC-stress drift (max 42.90%, cp delta 743).
+    assert_eq!(report.in_contract.cross_engine_max_rel_drift_ppm, 619_000);
+    assert_eq!(
+        report.in_contract.gc_stress_max_rel_drift_ppm,
+        Some(429_000)
+    );
+    assert_eq!(report.in_contract.cross_engine_max_checkpoint_delta, 819);
+    assert_eq!(report.in_contract.gc_stress_max_checkpoint_delta, 743);
+    assert!(
+        lines[3].contains(
+            "cross_engine_exact=0\tcross_engine_median_pct=61.90\tcross_engine_max_pct=61.90\tcross_engine_worst=distinct_cols\t\
+             gc_stress_median_pct=42.90\tgc_stress_max_pct=42.90\tgc_stress_worst=distinct_cols\t"
+        ),
+        "{}",
+        lines[3]
+    );
+    assert!(
+        lines[3].contains(
+            "cross_engine_checkpoints_exact=0\tcross_engine_checkpoint_max_delta=819\tgc_stress_checkpoint_max_delta=743\tmax_checkpoint_delta=819"
+        ),
+        "{}",
+        lines[3]
+    );
+}
+
+#[test]
+fn summary_separates_cross_engine_from_gc_stress_when_gc_stress_dominates() {
+    let mut a = exact_sample_row("a_small_cross", ContractClass::InContract, 1000);
+    a.interp_gc_stress = Some(9000);
+    a.aot_open_seed_a = 1050;
+    a.aot_open_seed_b = 1050;
+
+    let mut b = exact_sample_row("b_zero_cross", ContractClass::InContract, 1000);
+    b.interp_gc_stress = Some(5000);
+    b.checkpoints.push(CheckpointObservation {
+        tag: "cp".to_owned(),
+        interp_seed_a: 500,
+        interp_seed_b: 500,
+        interp_gc_stress: 4105,
+        aot_closed_seed_a: 500,
+        aot_closed_seed_b: 500,
+        aot_open_seed_a: 500,
+        aot_open_seed_b: 500,
+        aot_open_gc_stress: 500,
+    });
+
+    let report = DriftReport::build(vec![a, b]);
+    let s = &report.in_contract;
+    assert_eq!(s.exact_matches, 0);
+    assert_eq!(s.cross_engine_exact, 1);
+    assert_eq!(s.cross_engine_max_rel_drift_ppm, 50_000);
+    assert_eq!(
+        s.cross_engine_worst_program.as_deref(),
+        Some("a_small_cross")
+    );
+    assert_eq!(s.gc_stress_max_rel_drift_ppm, Some(8_000_000));
+    assert_eq!(s.gc_stress_worst_program.as_deref(), Some("a_small_cross"));
+    assert_eq!(s.checkpoints_exact, 0);
+    assert_eq!(s.cross_engine_checkpoints_exact, 1);
+    assert_eq!(s.cross_engine_max_checkpoint_delta, 0);
+    assert_eq!(s.gc_stress_max_checkpoint_delta, 3605);
+    assert_eq!(s.max_checkpoint_delta, 3605);
 }
 
 #[test]
