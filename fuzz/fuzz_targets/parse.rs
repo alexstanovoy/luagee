@@ -23,13 +23,17 @@ fn compilation(result: Result<Value, Error>) -> Result<(), Error> {
 fuzz_target!(|data: &[u8]| {
     let (mut lua, _) = interpreter(KEYS);
     let first = lua.load("fuzz", data);
+    let mut fuel = luagee_syntax::Fuel {
+        left: u64::MAX,
+        limit: Limit::FuelPerCall,
+    };
     match &first {
         Ok(_) => {
-            luagee_syntax::parse_and_check(data, &LIMITS)
+            luagee_syntax::parse_and_check(data, &LIMITS, &mut fuel)
                 .expect("parse_and_check rejected source that Lua::load accepted");
         }
         Err(Error::Syntax { line, message, .. }) => {
-            let err = luagee_syntax::parse_and_check(data, &LIMITS)
+            let err = luagee_syntax::parse_and_check(data, &LIMITS, &mut fuel)
                 .expect_err("parse_and_check accepted source that Lua::load rejected");
             assert_eq!(
                 err.format_for_chunk("fuzz"),
@@ -39,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
         }
         Err(Error::Limit(Limit::ModuleSize | Limit::ScriptsSize | Limit::Memory)) => {
             if data.len() <= LIMITS.module_size {
-                let _ = luagee_syntax::parse_and_check(data, &LIMITS);
+                let _ = luagee_syntax::parse_and_check(data, &LIMITS, &mut fuel);
             }
         }
         Err(error) => {

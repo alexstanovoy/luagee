@@ -447,3 +447,75 @@ print(t.a + t.b, t[-{n}], t[1000000 + {n} * 7], t[{n} + 0.25], _G[-{n}], _G[1000
         fuels[0]
     );
 }
+
+#[test]
+fn dynamic_loadstring_charges_goto_propagation_and_capture_fuel() {
+    // 25,000 `goto a` statements nested 180 blocks deep (~176 KB) require ~4.5M goto-propagation fuel
+    // (~180 * 25,000), far above the 250,000 call budget.
+    let many_gotos = Program {
+        name: "loadstring_many_gotos".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "loadstring_many_gotos.lua".to_owned(),
+        text: br#"
+local src = ("do "):rep(180) .. ("goto a "):rep(25000) .. ("end "):rep(180) .. " ::a::"
+print("start")
+local f = loadstring(src)
+print("loaded", type(f))
+"#
+        .to_vec(),
+    };
+    // 30 locals captured through 90 nested functions require 30 * 90 * 4 = 10,800 capture fuel.
+    let deep_captures = Program {
+        name: "loadstring_deep_captures".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "loadstring_deep_captures.lua".to_owned(),
+        text: br#"
+local names, uses = {}, {}
+for i = 1, 30 do
+    names[i] = "u" .. i
+    uses[i] = "_ = u" .. i
+end
+local src = "local " .. table.concat(names, ",") .. "\n"
+    .. ("local function f() "):rep(90)
+    .. table.concat(uses, " ")
+    .. (" end"):rep(90)
+print("start")
+local f = loadstring(src)
+print("loaded", type(f))
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let batch = Batch::build(
+        "loadstring_syntax_fuel",
+        &[many_gotos.clone(), deep_captures.clone()],
+        &options,
+    );
+
+    let goto_end = batch.run(&many_gotos, &[("LUAGEE_AOT_FUEL", "250000")]);
+    assert_eq!(
+        goto_end.error.as_deref(),
+        Some("out of fuel"),
+        "many-goto loadstring must exhaust fuel instead of compiling unpaid transfers: error={:?}",
+        goto_end.error
+    );
+    assert_eq!(goto_end.printed, b"start\n");
+
+    let cap_end = batch.run(&deep_captures, &[("LUAGEE_AOT_FUEL", "8000")]);
+    assert_eq!(
+        cap_end.error.as_deref(),
+        Some("out of fuel"),
+        "deep-capture loadstring must exhaust fuel: error={:?}",
+        cap_end.error
+    );
+    assert_eq!(cap_end.printed, b"start\n");
+
+    // With ample fuel, deep captures compile and print cleanly, matching the interpreter.
+    let cap_ok = batch.run(&deep_captures, &[("LUAGEE_AOT_FUEL", "250000")]);
+    assert_eq!(cap_ok.error, None);
+    assert_eq!(cap_ok.printed, b"start\nloaded\tfunction\n");
+}

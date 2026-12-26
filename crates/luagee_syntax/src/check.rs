@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use luagee_core::fuel::{compile_capture, compile_goto_propagate};
 use luagee_core::work::NoWork;
 use luagee_core::{Fuel, Limit, Limits, shown};
 
@@ -69,28 +70,35 @@ impl CheckError {
     }
 }
 
-/// Parses and validates `source` in a single pass under `limits`, returning the AST and capture metadata on success.
-pub fn parse_and_check(source: &[u8], limits: &Limits) -> Result<ParsedChunk, CheckError> {
+/// Parses and validates `source` in a single pass under `limits` and `fuel`, returning the AST and capture metadata
+/// on success. Token, upvalue-capture, and `goto`-propagation work are charged directly against `fuel`.
+pub fn parse_and_check(
+    source: &[u8],
+    limits: &Limits,
+    fuel: &mut Fuel,
+) -> Result<ParsedChunk, CheckError> {
     if source.first() == Some(&0x1b) {
         return Err(CheckError::Bytecode);
     }
-    let mut fuel = Fuel {
-        left: u64::MAX,
-        limit: Limit::FuelPerCall,
-    };
     let chunk = parse(
         source,
         limits.syntax_depth,
         limits.string_length,
         limits.memory,
-        &mut fuel,
+        fuel,
     )?;
-    validate(&chunk, limits.syntax_depth, limits.function_upvalues)?;
+    validate(&chunk, limits.syntax_depth, limits.function_upvalues, fuel)?;
     Ok(chunk)
 }
 
-/// Validates all compile-time semantic rules and limits on an already-parsed chunk.
-pub fn validate(chunk: &ParsedChunk, max_depth: u32, max_upvalues: u8) -> Result<(), SyntaxError> {
+/// Validates all compile-time semantic rules and limits on an already-parsed chunk, charging upvalue-capture and
+/// `goto`-propagation fuel against `fuel`.
+pub fn validate(
+    chunk: &ParsedChunk,
+    max_depth: u32,
+    max_upvalues: u8,
+    fuel: &mut Fuel,
+) -> Result<(), CheckError> {
     let mut checker = Checker {
         functions: Vec::new(),
         scope: ScopeIndex::new(),
@@ -100,6 +108,7 @@ pub fn validate(chunk: &ParsedChunk, max_depth: u32, max_upvalues: u8) -> Result
         max_depth,
         max_upvalues: usize::from(max_upvalues),
         goto_order: 0,
+        fuel,
     };
     checker.function(&[], true, &chunk.block, 0)?;
     debug_assert_eq!(
@@ -174,7 +183,7 @@ enum KeyKind {
     Reg(u8),
 }
 
-struct Checker<'c> {
+struct Checker<'c, 'f> {
     functions: Vec<FunctionState>,
     scope: ScopeIndex<(usize, usize)>,
     captured: &'c [CaptureMode],
@@ -183,6 +192,7 @@ struct Checker<'c> {
     max_depth: u32,
     max_upvalues: usize,
     goto_order: usize,
+    fuel: &'f mut Fuel,
 }
 
 fn is_arith(op: BinOp) -> bool {
@@ -204,25 +214,25 @@ fn is_constant(e: &Expr) -> bool {
     }
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     fn f(&mut self) -> &mut FunctionState {
         self.functions.last_mut().expect("a function being checked")
     }
 
-    fn syntax(&self, line: u32, message: impl Into<String>) -> SyntaxError {
-        SyntaxError {
+    fn syntax(&self, line: u32, message: impl Into<String>) -> CheckError {
+        CheckError::Syntax(SyntaxError {
             line,
             message: message.into(),
-        }
+        })
     }
 
-    fn enter(&mut self) -> Result<(), SyntaxError> {
+    fn enter(&mut self) -> Result<(), CheckError> {
         self.depth += 1;
         if self.depth > self.max_depth.saturating_mul(2) {
-            return Err(SyntaxError {
+            return Err(CheckError::Syntax(SyntaxError {
                 line: self.functions.last().map_or(0, |f| f.line),
                 message: "chunk has too many syntax levels".into(),
-            });
+            }));
         }
         Ok(())
     }
@@ -231,7 +241,7 @@ impl Checker<'_> {
         self.depth -= 1;
     }
 
-    fn alloc(&mut self, count: u32) -> Result<u8, SyntaxError> {
+    fn alloc(&mut self, count: u32) -> Result<u8, CheckError> {
         let line = self.f().line;
         let f = self.f();
         let first = f.free;
@@ -250,7 +260,7 @@ impl Checker<'_> {
         self.f().free = free;
     }
 
-    fn limit(&self, function: usize, limit: usize, what: &str) -> SyntaxError {
+    fn limit(&self, function: usize, limit: usize, what: &str) -> CheckError {
         let line = self.functions.last().expect("a function").line;
         let message = match self.functions[function].defined {
             0 => format!("main function has more than {limit} {what}"),
@@ -259,7 +269,7 @@ impl Checker<'_> {
         self.syntax(line, message)
     }
 
-    fn declare_local(&mut self, name: &Name, register: u8) -> Result<bool, SyntaxError> {
+    fn declare_local(&mut self, name: &Name, register: u8) -> Result<bool, CheckError> {
         let capture = self.captured[self.declared];
         self.declared += 1;
         if self.f().locals.len() >= MAX_LOCALS {
@@ -278,7 +288,7 @@ impl Checker<'_> {
         Ok(captured)
     }
 
-    fn resolve(&mut self, name: &Name) -> Result<Var, SyntaxError> {
+    fn resolve(&mut self, name: &Name) -> Result<Var, CheckError> {
         let current = self.functions.len() - 1;
         match self.scope.innermost(name).copied() {
             Some((function, position)) if function == current => {
@@ -297,7 +307,7 @@ impl Checker<'_> {
         }
     }
 
-    fn upvalue(&mut self, function: usize, owner: usize, name: &Name) -> Result<(), SyntaxError> {
+    fn upvalue(&mut self, function: usize, owner: usize, name: &Name) -> Result<(), CheckError> {
         debug_assert!(owner < function);
         if self.functions[function].upvalues.contains(name) {
             return Ok(());
@@ -309,6 +319,9 @@ impl Checker<'_> {
         if self.functions[function].upvalues.len() >= self.max_upvalues {
             return Err(self.limit(function, self.max_upvalues, "upvalues"));
         }
+        self.fuel
+            .spend(compile_capture())
+            .map_err(CheckError::Limit)?;
         self.functions[function].upvalues.insert(name.clone());
         Ok(())
     }
@@ -319,7 +332,7 @@ impl Checker<'_> {
         vararg: bool,
         body: &Block,
         line: u32,
-    ) -> Result<(), SyntaxError> {
+    ) -> Result<(), CheckError> {
         self.enter()?;
         self.functions.push(FunctionState::new(vararg, line));
         if params.len() > MAX_LOCALS {
@@ -339,7 +352,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn block(&mut self, block: &Block, is_loop: bool, is_repeat: bool) -> Result<(), SyntaxError> {
+    fn block(&mut self, block: &Block, is_loop: bool, is_repeat: bool) -> Result<(), CheckError> {
         self.begin_block(is_loop, is_repeat);
         self.statements(block)?;
         self.end_block()
@@ -357,7 +370,7 @@ impl Checker<'_> {
         });
     }
 
-    fn statements(&mut self, block: &Block) -> Result<(), SyntaxError> {
+    fn statements(&mut self, block: &Block) -> Result<(), CheckError> {
         self.enter()?;
         let trailing_labels = block
             .statements
@@ -383,7 +396,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn end_block(&mut self) -> Result<(), SyntaxError> {
+    fn end_block(&mut self) -> Result<(), CheckError> {
         let block = self.f().blocks.pop().expect("a block");
         let f = self.functions.last_mut().expect("a function being checked");
         for local in f.locals[block.active..].iter().rev() {
@@ -396,8 +409,10 @@ impl Checker<'_> {
             return Ok(());
         }
         if !self.f().blocks.is_empty() {
-            let parent = self.f().blocks.last_mut().expect("an enclosing block");
             for (name, list) in gotos {
+                let price = compile_goto_propagate(list.len(), name.len());
+                self.fuel.spend(price).map_err(CheckError::Limit)?;
+                let parent = self.f().blocks.last_mut().expect("an enclosing block");
                 if parent.labels.contains(&name) {
                     continue;
                 }
@@ -417,7 +432,7 @@ impl Checker<'_> {
         Err(self.syntax(goto.line, format!("undefined label '{}'", shown(name))))
     }
 
-    fn statement(&mut self, statement: &Statement, at_end: bool) -> Result<(), SyntaxError> {
+    fn statement(&mut self, statement: &Statement, at_end: bool) -> Result<(), CheckError> {
         match statement {
             Statement::Call(e) => {
                 self.f().line = e.line;
@@ -549,7 +564,7 @@ impl Checker<'_> {
         }
     }
 
-    fn goto(&mut self, name: &Name, line: u32) -> Result<(), SyntaxError> {
+    fn goto(&mut self, name: &Name, line: u32) -> Result<(), CheckError> {
         self.f().line = line;
         if self
             .f()
@@ -579,7 +594,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn label(&mut self, name: &Name, line: u32, at_end: bool) -> Result<(), SyntaxError> {
+    fn label(&mut self, name: &Name, line: u32, at_end: bool) -> Result<(), CheckError> {
         if self
             .f()
             .blocks
@@ -624,7 +639,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<(), SyntaxError> {
+    fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<(), CheckError> {
         let base = self.free();
         if let ([target], [value]) = (targets, values) {
             match &target.kind {
@@ -678,7 +693,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn ret(&mut self, values: &[Expr]) -> Result<(), SyntaxError> {
+    fn ret(&mut self, values: &[Expr]) -> Result<(), CheckError> {
         if let [single] = values {
             if matches!(single.kind, ExprKind::Call(..) | ExprKind::Method(..)) {
                 let _ = self.alloc(0)?;
@@ -701,7 +716,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn expr_list(&mut self, values: &[Expr], count: usize) -> Result<(), SyntaxError> {
+    fn expr_list(&mut self, values: &[Expr], count: usize) -> Result<(), CheckError> {
         let base = self.free();
         for (i, value) in values.iter().enumerate() {
             let last = i + 1 == values.len();
@@ -727,7 +742,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn expr_list_open(&mut self, values: &[Expr]) -> Result<(), SyntaxError> {
+    fn expr_list_open(&mut self, values: &[Expr]) -> Result<(), CheckError> {
         let (last, rest) = values.split_last().expect("an open list has a last value");
         for value in rest {
             self.expr_to_next(value)?;
@@ -735,7 +750,7 @@ impl Checker<'_> {
         self.multi(last, Want::All)
     }
 
-    fn call_setup(&mut self, e: &Expr) -> Result<(), SyntaxError> {
+    fn call_setup(&mut self, e: &Expr) -> Result<(), CheckError> {
         let base = self.free();
         let args = match &e.kind {
             ExprKind::Call(function, args) => {
@@ -755,7 +770,7 @@ impl Checker<'_> {
         self.call_arguments(args, e.line)
     }
 
-    fn call_arguments(&mut self, args: &[Expr], line: u32) -> Result<(), SyntaxError> {
+    fn call_arguments(&mut self, args: &[Expr], line: u32) -> Result<(), CheckError> {
         self.f().line = line;
         let open = args.last().is_some_and(Expr::is_multi);
         if open {
@@ -769,14 +784,14 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn call(&mut self, e: &Expr, _want: Want) -> Result<(), SyntaxError> {
+    fn call(&mut self, e: &Expr, _want: Want) -> Result<(), CheckError> {
         let base = self.alloc(0)?;
         self.call_setup(e)?;
         self.set_free(u32::from(base));
         Ok(())
     }
 
-    fn multi(&mut self, e: &Expr, want: Want) -> Result<(), SyntaxError> {
+    fn multi(&mut self, e: &Expr, want: Want) -> Result<(), CheckError> {
         let base = self.free();
         match e.kind {
             ExprKind::Dots => {
@@ -797,13 +812,13 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn expr_to_next(&mut self, e: &Expr) -> Result<u8, SyntaxError> {
+    fn expr_to_next(&mut self, e: &Expr) -> Result<u8, CheckError> {
         let r = self.alloc(1)?;
         self.expr_to_reg(e, r)?;
         Ok(r)
     }
 
-    fn expr_to_any(&mut self, e: &Expr) -> Result<u8, SyntaxError> {
+    fn expr_to_any(&mut self, e: &Expr) -> Result<u8, CheckError> {
         if let ExprKind::Name(name) = &e.kind {
             if let Var::Local(register, false) = self.resolve(name)? {
                 return Ok(register);
@@ -812,7 +827,7 @@ impl Checker<'_> {
         self.expr_to_next(e)
     }
 
-    fn expr_to_rk(&mut self, e: &Expr) -> Result<KeyKind, SyntaxError> {
+    fn expr_to_rk(&mut self, e: &Expr) -> Result<KeyKind, CheckError> {
         if is_constant(e) {
             return Ok(KeyKind::Const);
         }
@@ -828,7 +843,7 @@ impl Checker<'_> {
         locals.get(at).is_some_and(|l| l.register == register)
     }
 
-    fn expr_to_reg(&mut self, e: &Expr, reg: u8) -> Result<(), SyntaxError> {
+    fn expr_to_reg(&mut self, e: &Expr, reg: u8) -> Result<(), CheckError> {
         self.enter()?;
         let saved = self.free();
         self.f().line = e.line;
@@ -898,7 +913,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn suffix_chain_to_reg(&mut self, e: &Expr, reg: u8) -> Result<(), SyntaxError> {
+    fn suffix_chain_to_reg(&mut self, e: &Expr, reg: u8) -> Result<(), CheckError> {
         let mut suffixes = Vec::new();
         let mut first = e;
         while let Some(prefix) = first
@@ -937,7 +952,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn arith_to_reg(&mut self, e: &Expr) -> Result<(), SyntaxError> {
+    fn arith_to_reg(&mut self, e: &Expr) -> Result<(), CheckError> {
         let mut spine = Vec::new();
         let mut node = e;
         while let ExprKind::Binary(op, left, right) = &node.kind {
@@ -964,7 +979,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn concat_to_reg(&mut self, e: &Expr) -> Result<(), SyntaxError> {
+    fn concat_to_reg(&mut self, e: &Expr) -> Result<(), CheckError> {
         let mut operands = Vec::new();
         let mut node = e;
         while let ExprKind::Binary(BinOp::Concat, left, right) = &node.kind {
@@ -992,7 +1007,7 @@ impl Checker<'_> {
         (node, rights)
     }
 
-    fn logical_to_reg(&mut self, e: &Expr, op: BinOp, reg: u8) -> Result<(), SyntaxError> {
+    fn logical_to_reg(&mut self, e: &Expr, op: BinOp, reg: u8) -> Result<(), CheckError> {
         let (first, rights) = Self::logical_spine(e, op);
         let target = if self.needs_temp(reg) {
             self.alloc(1)?
@@ -1006,7 +1021,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn jump_if(&mut self, e: &Expr) -> Result<(), SyntaxError> {
+    fn jump_if(&mut self, e: &Expr) -> Result<(), CheckError> {
         self.enter()?;
         let saved = self.free();
         self.f().line = e.line;
@@ -1041,7 +1056,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn try_dup_table(&mut self, fields: &[Field], reg: u8) -> Result<bool, SyntaxError> {
+    fn try_dup_table(&mut self, fields: &[Field], reg: u8) -> Result<bool, CheckError> {
         let len = fields.len();
         if len == 0
             || len > 16
@@ -1074,7 +1089,7 @@ impl Checker<'_> {
         Ok(true)
     }
 
-    fn table(&mut self, fields: &[Field], reg: u8) -> Result<(), SyntaxError> {
+    fn table(&mut self, fields: &[Field], reg: u8) -> Result<(), CheckError> {
         if self.try_dup_table(fields, reg)? {
             return Ok(());
         }
@@ -1111,7 +1126,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn closure(&mut self, body: &FunctionBody, _reg: u8) -> Result<(), SyntaxError> {
+    fn closure(&mut self, body: &FunctionBody, _reg: u8) -> Result<(), CheckError> {
         self.function(&body.params, body.vararg, &body.body, body.line)?;
         self.f().line = body.line;
         Ok(())
@@ -1122,8 +1137,17 @@ impl Checker<'_> {
 mod tests {
     use super::*;
 
+    fn unlimited_fuel() -> Fuel {
+        Fuel {
+            left: u64::MAX,
+            limit: Limit::FuelPerCall,
+        }
+    }
+
     fn check_err(source: &str, limits: &Limits) -> (u32, String) {
-        let err = parse_and_check(source.as_bytes(), limits).expect_err("expected error");
+        let mut fuel = unlimited_fuel();
+        let err =
+            parse_and_check(source.as_bytes(), limits, &mut fuel).expect_err("expected error");
         err.format_for_chunk("test").expect("syntax error")
     }
 
@@ -1157,7 +1181,14 @@ mod tests {
             )
         );
         // Trailing label at block end is outside locals (not in repeat-until).
-        assert!(parse_and_check(b"do goto a; local x = 1; ::a:: end", &limits).is_ok());
+        assert!(
+            parse_and_check(
+                b"do goto a; local x = 1; ::a:: end",
+                &limits,
+                &mut unlimited_fuel()
+            )
+            .is_ok()
+        );
         assert_eq!(
             check_err("repeat goto a; local x = 1; ::a:: until x", &limits),
             (
@@ -1224,10 +1255,63 @@ mod tests {
             "local t = {{ x = 'z' }}\nt = {{ x = 'z' }}\nlocal function f() local {}\nreturn {concats}t.x end\nreturn #f()",
             locals.join(",")
         );
-        assert!(parse_and_check(immutable.as_bytes(), &limits).is_ok());
+        assert!(parse_and_check(immutable.as_bytes(), &limits, &mut unlimited_fuel()).is_ok());
         assert_eq!(
             check_err(&reassigned, &limits),
             (4, "test:4: function or expression too complex".to_owned())
+        );
+    }
+
+    #[test]
+    fn goto_propagation_and_capture_work_charge_caller_fuel() {
+        let limits = Limits::DEFAULT;
+        // 60 nested blocks with 200 gotos => 60 * 200 = 12,000 goto-propagation fuel plus tokens.
+        let src = format!(
+            "{}{}{} ::a::",
+            "do ".repeat(60),
+            "goto a ".repeat(200),
+            "end ".repeat(60)
+        );
+        let mut ample = unlimited_fuel();
+        parse_and_check(src.as_bytes(), &limits, &mut ample).expect("ample fuel succeeds");
+        let spent = u64::MAX - ample.left;
+        assert!(
+            spent >= 12_000,
+            "expected >= 12,000 fuel for 60*200 goto propagation, got {spent}"
+        );
+        let mut tight = Fuel {
+            left: spent - 1,
+            limit: Limit::FuelPerCall,
+        };
+        assert_eq!(
+            parse_and_check(src.as_bytes(), &limits, &mut tight).err(),
+            Some(CheckError::Limit(Limit::FuelPerCall))
+        );
+
+        // 20 locals captured through 40 nested functions => 20 * 40 * 4 = 3,200 capture fuel.
+        let names: Vec<String> = (1..=20).map(|i| format!("u{i}")).collect();
+        let uses: Vec<String> = (1..=20).map(|i| format!("_ = u{i}")).collect();
+        let cap_src = format!(
+            "local {}\n{}{}\n{}",
+            names.join(","),
+            "local function f() ".repeat(40),
+            uses.join(" "),
+            "end ".repeat(40)
+        );
+        let mut ample = unlimited_fuel();
+        parse_and_check(cap_src.as_bytes(), &limits, &mut ample).expect("ample capture fuel");
+        let cap_spent = u64::MAX - ample.left;
+        assert!(
+            cap_spent >= 3_200,
+            "expected >= 3,200 capture fuel, got {cap_spent}"
+        );
+        let mut tight = Fuel {
+            left: cap_spent - 1,
+            limit: Limit::FuelPerCall,
+        };
+        assert_eq!(
+            parse_and_check(cap_src.as_bytes(), &limits, &mut tight).err(),
+            Some(CheckError::Limit(Limit::FuelPerCall))
         );
     }
 }

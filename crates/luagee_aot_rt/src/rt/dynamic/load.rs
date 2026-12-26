@@ -99,7 +99,7 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     vm.x.loads.modules_loaded += 1;
 
     let limits = vm.x.limits.with_memory(vm.memory_left());
-    let tree = match parse_and_check(source, &limits) {
+    let tree = match vm.with_core_fuel(|fuel| parse_and_check(source, &limits, fuel)) {
         Ok(tree) => tree,
         Err(CheckError::Limit(limit)) => return Err(vm.end(limit)),
         Err(err) => {
@@ -120,9 +120,9 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     Ok(Ok(vm.new_func(f)))
 }
 
-/// The same for the program, which pays for it.
-fn load_paid(vm: &mut Vm, source: &[u8], name: Value) -> R<Result<Value, String>> {
-    vm.pay(1 + fuel::base_load_source(source.len()))?;
+/// The same for the program, which pays for it (`prepaid` already paid while reading pieces).
+fn load_paid(vm: &mut Vm, source: &[u8], name: Value, prepaid: u64) -> R<Result<Value, String>> {
+    vm.pay(fuel::base_load_source(source.len()).saturating_sub(prepaid))?;
     let loaded = load(vm, source, name)?;
     Ok(loaded.map_err(|fault| fault.message))
 }
@@ -183,7 +183,7 @@ fn load_found(vm: &mut Vm, found: Found, name: &[u8]) -> R<Result<Value, String>
             let name = [b"@", name].concat();
             vm.check_length(name.len())?;
             let name = vm.str(&name);
-            load_paid(vm, &source, name)
+            load_paid(vm, &source, name, 0)
         }),
     }
 }
@@ -212,8 +212,9 @@ fn load_given(vm: &mut Vm, a: Args) -> R<usize> {
     };
     let most = vm.x.limits.module_size;
     vm.with_text_up_to(most, |vm, source| {
+        let mut prepaid = 0u64;
         let name = if given.is_func() {
-            if let Err(error) = read(vm, given, source)? {
+            if let Err(error) = read(vm, given, source, &mut prepaid)? {
                 return vm.ret_many(a, &[NIL, error]);
             }
             name.unwrap_or_else(|| vm.str(b"=(load)"))
@@ -227,7 +228,7 @@ fn load_given(vm: &mut Vm, a: Args) -> R<usize> {
         } else {
             return Err(vm.type_error(a, 0, "function"));
         };
-        let loaded = load_paid(vm, source, name)?;
+        let loaded = load_paid(vm, source, name, prepaid)?;
         function_or_message(vm, a, loaded)
     })
 }
@@ -243,7 +244,8 @@ fn function_or_message(vm: &mut Vm, a: Args, loaded: Result<Value, String>) -> R
 }
 
 /// Reads the source a function gives piece by piece, up to nil or an empty one. An error in it is what `load` gives.
-fn read(vm: &mut Vm, reader: Value, source: &mut Text) -> R<Result<(), Value>> {
+fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<Result<(), Value>> {
+    let mut uncharged = 0usize;
     loop {
         let piece = match vm.nested_quick(reader, &[]) {
             Ok(piece) => piece,
@@ -270,8 +272,14 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text) -> R<Result<(), Value>> {
         if source.len().saturating_add(more) > vm.x.limits.module_size {
             return Err(vm.end(Limit::ModuleSize));
         }
-        // A piece costs something, however short it is: there may be no end of them.
-        vm.pay(1 + fuel::base_load_source(more))?;
+        // A piece is paid at the compile price before it is copied, and load_paid charges only the remainder.
+        let acc = uncharged.saturating_add(more);
+        let price = fuel::base_load_source(acc);
+        if price > 0 {
+            vm.pay(price)?;
+            *prepaid = prepaid.saturating_add(price);
+        }
+        uncharged = acc % fuel::SOURCE_BYTES_PER_FUEL;
         vm.add_value(source, piece)?;
     }
 }
@@ -425,7 +433,11 @@ mod tests {
         ];
         let mut vm = Vm::new(&HOLLOW, 0);
         for source in sources {
-            let tree = parse_and_check(source.as_bytes(), &vm.x.limits)
+            let mut fuel = luagee_core::Fuel {
+                left: u64::MAX,
+                limit: luagee_core::Limit::FuelPerCall,
+            };
+            let tree = parse_and_check(source.as_bytes(), &vm.x.limits, &mut fuel)
                 .unwrap_or_else(|err| panic!("{err:?}"));
             let (most, name) = (estimate(source.as_bytes(), &tree), vm.str(b"=name"));
             let unit = compile(&mut vm, 0, name, "name".to_owned(), tree);

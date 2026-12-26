@@ -56,7 +56,7 @@ const FIELDS_PER_FLUSH: u32 = 50;
 /// The fuel a function pays for each upvalue it takes: the name is copied and indexed and the capture listed in it,
 /// and a name used deep inside nested functions is taken by each of them. The work is bounded by the limits (functions
 /// nested x upvalues), not by the size of the source, so it is paid for as it is done.
-pub(super) const CAPTURE_FUEL: u64 = 4;
+pub(super) const CAPTURE_FUEL: u64 = luagee_core::fuel::CAPTURE_FUEL;
 
 /// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
 pub(crate) fn compile(
@@ -802,9 +802,9 @@ impl Compiler<'_> {
     ) -> Compile<()> {
         for (name, list) in gotos {
             // A jump can cross many blocks. Its token pays for recording it, so each transfer pays separately.
-            let price = list.len() + name.len() / 8;
-            self.pay(price as u64)?;
-            work::visit(Work::Steps, price);
+            let price = luagee_core::fuel::compile_goto_propagate(list.len(), name.len());
+            self.pay(price)?;
+            work::visit(Work::Steps, price as usize);
             let parent = self.f().blocks.last_mut().expect("an enclosing block");
             if let Some(&pc) = parent.labels.get(&name) {
                 for goto in list {
@@ -2149,7 +2149,11 @@ mod tests {
             else {
                 panic!("expected syntax error from interpreter for {src:?}, got {interp:?}");
             };
-            let check = luagee_syntax::parse_and_check(src.as_bytes(), &limits)
+            let mut fuel = luagee_core::Fuel {
+                left: u64::MAX,
+                limit: crate::Limit::FuelPerCall,
+            };
+            let check = luagee_syntax::parse_and_check(src.as_bytes(), &limits, &mut fuel)
                 .expect_err("parse_and_check must fail");
             let (c_line, c_msg) = check
                 .format_for_chunk("chunk")
@@ -2189,7 +2193,11 @@ mod tests {
             Err(crate::Error::Syntax { line, message, .. }) => Err((line, message)),
             Err(other) => panic!("unexpected interpreter error {other:?} for:\n{src}"),
         };
-        let checker = match luagee_syntax::parse_and_check(src.as_bytes(), &limits) {
+        let mut fuel = luagee_core::Fuel {
+            left: u64::MAX,
+            limit: crate::Limit::FuelPerCall,
+        };
+        let checker = match luagee_syntax::parse_and_check(src.as_bytes(), &limits, &mut fuel) {
             Ok(_) => Ok(()),
             Err(err) => Err(err
                 .format_for_chunk("gen")

@@ -11,5 +11,6 @@ pub mod scope;
 pub use ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 pub use check::{CheckError, MAX_LOCALS, MAX_REGISTERS, parse_and_check, validate};
 pub use lexer::{Lexer, SyntaxError, Token};
+pub use luagee_core::Fuel;
 pub use parser::{CaptureMode, ParseError, ParsedChunk, TOKEN_FUEL, parse, parse_with_work};
 pub use scope::ScopeIndex;

@@ -367,7 +367,11 @@ impl Hir {
     pub fn add_chunk(&mut self, source: &[u8], name: &[u8]) -> Result<FuncId, String> {
         let limits = self.limits;
         let shown = chunk_id(name);
-        let tree = match parse_and_check(source, &limits) {
+        let mut fuel = luagee_core::Fuel {
+            left: u64::MAX,
+            limit: luagee_core::Limit::FuelPerCall,
+        };
+        let tree = match parse_and_check(source, &limits, &mut fuel) {
             Ok(tree) => tree,
             Err(CheckError::Limit(limit)) => return Err(limit.to_string()),
             Err(err) => {
