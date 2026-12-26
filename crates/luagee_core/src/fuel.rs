@@ -126,13 +126,19 @@ pub const fn string_format_template(template_len: usize) -> u64 {
 #[inline]
 #[must_use]
 pub fn string_format_number(n: f64, conversion: u8, spec: &Spec) -> u64 {
-    let decimals = spec.precision.unwrap_or(6);
     let rendering = spec.width.max(spec.precision.unwrap_or(0)) as u64 / 8;
-    let conversion_fuel = match conversion.to_ascii_lowercase() {
-        b'f' if n.is_finite() => 5 + number::fixed_format_fuel(n, decimals),
-        b'e' if n.is_finite() => 8 + number::decimal_format_fuel(n, decimals),
-        b'g' if n.is_finite() => 10 + number::decimal_format_fuel(n, decimals),
-        b'a' => 7,
+    let conversion_fuel = match conversion {
+        b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' => 4,
+        b'a' | b'A' => 7,
+        b'f' | b'F' if n.is_finite() => {
+            5 + number::fixed_format_fuel(n, spec.precision.unwrap_or(6))
+        }
+        b'e' | b'E' if n.is_finite() => {
+            8 + number::decimal_format_fuel(n, spec.precision.unwrap_or(6))
+        }
+        b'g' | b'G' if n.is_finite() => {
+            10 + number::decimal_format_fuel(n, spec.precision.unwrap_or(6))
+        }
         _ => 4,
     };
     conversion_fuel + rendering

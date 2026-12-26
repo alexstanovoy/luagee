@@ -29,12 +29,17 @@ pub struct Trial<const N: usize> {
 impl<const N: usize> Trial<N> {
     #[inline(always)]
     fn new(vm: &Vm) -> Trial<N> {
+        Self::with_max_depth(vm, vm.x.limits.pattern_depth)
+    }
+
+    #[inline(always)]
+    fn with_max_depth(_vm: &Vm, max_depth: u32) -> Trial<N> {
         Trial {
             captures: [(0, 0); N],
             depth: 0,
-            max_depth: vm.x.limits.pattern_depth,
+            max_depth,
             #[cfg(feature = "fuel")]
-            left: vm.fuel.left(),
+            left: _vm.fuel.left(),
         }
     }
 
@@ -43,7 +48,7 @@ impl<const N: usize> Trial<N> {
     pub fn remaining(&self) -> usize {
         #[cfg(feature = "fuel")]
         {
-            usize::try_from(self.left.max(0)).unwrap_or(usize::MAX)
+            usize::try_from(self.left.max(0) as u64).unwrap_or(usize::MAX)
         }
         #[cfg(not(feature = "fuel"))]
         {
@@ -185,6 +190,19 @@ impl Vm {
     }
 
     #[inline(always)]
+    fn search_in_with_depth<P: Pattern<N>, const N: usize>(
+        &mut self,
+        s: Value,
+        from: usize,
+        max_depth: u32,
+    ) -> R<Option<Found<N>>> {
+        let mut trial = Trial::with_max_depth(self, max_depth);
+        let found = search::<P, N>(self.bytes(s, &mut [0; 8]), from, &mut trial);
+        trial.end(self);
+        found.map_err(|e| self.pattern_error(e))
+    }
+
+    #[inline(always)]
     fn search_in<P: Pattern<N>, const N: usize>(
         &mut self,
         s: Value,
@@ -266,9 +284,10 @@ impl Vm {
             self.pay(P::PARSE_FUEL)?;
         }
         let len = self.str_len(s);
+        let max_depth = self.x.limits.pattern_depth;
         let (mut at, mut copied, mut count) = (0, 0, 0);
         while count < most {
-            let found = self.search_in::<P, N>(s, at)?;
+            let found = self.search_in_with_depth::<P, N>(s, at, max_depth)?;
             self.make_room(out, 0)?;
             let Some(found) = found else {
                 break;

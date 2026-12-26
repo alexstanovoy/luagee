@@ -323,8 +323,10 @@ impl Vm {
             free,
             interner,
             constants,
+            pattern_cache,
             ..
         } = &mut *self.x;
+        pattern_cache.fill(None);
         interner.clear();
         let mut lasting = 0;
         for (i, s) in self.strs[..*constants].iter_mut().enumerate() {

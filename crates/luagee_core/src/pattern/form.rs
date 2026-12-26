@@ -301,10 +301,11 @@ pub fn search_analyzed_or_fallback<W: WorkSink>(
     }
 }
 
-/// Parses and searches `source` once from `from` (used by `string.find`, `string.match`, and `string.gmatch`).
+/// Parses and searches `source` once from `from`.
+#[cfg(test)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn search_once<W: WorkSink>(
+pub(crate) fn search_once<W: WorkSink>(
     source: &[u8],
     pattern: &[u8],
     from: usize,
@@ -630,6 +631,7 @@ impl AnalyzedPattern {
     }
 
     /// Linear-time right-to-left follow-set and settled-repetition analysis, plus in-place literal coalescing.
+    #[inline]
     fn analyze(
         anchored: bool,
         raw_items: &InlineList<PatternItem, MAX_OPS>,

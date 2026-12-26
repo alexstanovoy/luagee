@@ -1,11 +1,16 @@
 //! The string library: the interpreter's pattern engine and number rendering over this runtime's strings.
 
+use std::sync::Arc;
+
 use luagee_core::format::{
     FormatDirective, PadPlan, Spec, format_char_byte, format_invalid_option, next_format_piece,
     quoted_byte, quoted_len, render_number,
 };
 use luagee_core::fuel;
-use luagee_core::pattern::{CaptureBuf, CompiledPattern, PatternError, is_plain, search_once};
+use luagee_core::pattern::{
+    AnalyzedPattern, CaptureBuf, CompiledPattern, PatternError, is_plain,
+    search_analyzed_or_fallback,
+};
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
     find_start, format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture,
@@ -116,6 +121,47 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
+    fn pattern_cache_slot(p: Value, anchors: bool) -> usize {
+        ((p.0 as usize) ^ (usize::from(anchors) << 2)) & 7
+    }
+
+    fn compile_cached(&mut self, p: Value, anchors: bool) -> R<Option<Arc<AnalyzedPattern>>> {
+        let slot = Self::pattern_cache_slot(p, anchors);
+        if let Some((cached_val, cached_anchors, ref cached)) = self.x.pattern_cache[slot]
+            && cached_val == p
+            && cached_anchors == anchors
+        {
+            let parse_fuel = cached.parse_fuel;
+            let cloned = Arc::clone(cached);
+            if parse_fuel > 0 {
+                self.pay(parse_fuel)?;
+            }
+            return Ok(Some(cloned));
+        }
+        let pat_len = self.str_len(p);
+        let parsed = self
+            .with_core_fuel(|fuel| {
+                let mut scratch = [0; 8];
+                AnalyzedPattern::parse_metered(
+                    self.bytes(p, &mut scratch),
+                    anchors,
+                    &mut fuel.left,
+                    fuel.limit,
+                    &mut NoWork,
+                )
+            })
+            .map_err(|e| self.pattern_error(e))?;
+        let Some(analyzed) = parsed else {
+            return Ok(None);
+        };
+        let arc = Arc::new(analyzed);
+        if pat_len <= 64 {
+            self.x.pattern_cache[slot] = Some((p, anchors, Arc::clone(&arc)));
+        }
+        Ok(Some(arc))
+    }
+
     /// The first match of a pattern from a byte offset: where, and its captures.
     fn find_from(
         &mut self,
@@ -125,10 +171,12 @@ impl Vm {
         anchors: bool,
         check: bool,
     ) -> R<Option<(usize, usize, CaptureBuf)>> {
+        let compiled = self.compile_cached(p, anchors)?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let max_depth = self.x.limits.pattern_depth;
         let found = self.with_core_fuel(|fuel| {
-            search_once(
+            search_analyzed_or_fallback(
+                compiled.as_deref(),
                 self.bytes(s, &mut a),
                 self.bytes(p, &mut b),
                 from,
@@ -224,23 +272,17 @@ impl Vm {
     fn gsub_loop(
         &mut self,
         out: &mut Text,
-        compiled: &CompiledPattern,
         anchored: bool,
         source_len: usize,
         max: i64,
-        mut find_at: impl FnMut(
-            &mut Vm,
-            &CompiledPattern,
-            usize,
-            u32,
-        ) -> R<Option<(usize, usize, CaptureBuf)>>,
+        mut find_at: impl FnMut(&mut Vm, usize, u32) -> R<Option<(usize, usize, CaptureBuf)>>,
         mut copy_span: impl FnMut(&mut Vm, &mut Text, usize, usize) -> R<()>,
         mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
     ) -> R<i64> {
         let max_depth = self.x.limits.pattern_depth;
         let (mut at, mut copied, mut count) = (0, 0, 0);
         while count < max {
-            let Some((start, end, captures)) = find_at(self, compiled, at, max_depth)? else {
+            let Some((start, end, captures)) = find_at(self, at, max_depth)? else {
                 break;
             };
             self.spend(1_u64);
@@ -290,11 +332,10 @@ impl Vm {
             .map_err(|e| self.pattern_error(e))?;
         self.gsub_loop(
             out,
-            &compiled,
             anchored,
             source.len(),
             max,
-            |vm, compiled, at, max_depth| {
+            |vm, at, max_depth| {
                 vm.with_core_fuel(|fuel| {
                     compiled.search(
                         source,
@@ -355,29 +396,19 @@ impl Vm {
             return Ok((s, 0));
         }
         let anchored = self.bytes(p, &mut [0; 8]).first() == Some(&b'^');
-        let compiled = self
-            .with_core_fuel(|fuel| {
-                CompiledPattern::parse_metered(
-                    self.bytes(p, &mut [0; 8]),
-                    true,
-                    &mut fuel.left,
-                    fuel.limit,
-                    &mut NoWork,
-                )
-            })
-            .map_err(|e| self.pattern_error(e))?;
+        let compiled = self.compile_cached(p, true)?;
         let len = self.str_len(s);
         self.with_text(|vm, out| {
             let count = vm.gsub_loop(
                 out,
-                &compiled,
                 anchored,
                 len,
                 max,
-                |vm, compiled, at, max_depth| {
+                |vm, at, max_depth| {
                     vm.with_core_fuel(|fuel| {
                         let (mut a, mut b) = ([0; 8], [0; 8]);
-                        compiled.search(
+                        search_analyzed_or_fallback(
+                            compiled.as_deref(),
                             vm.bytes(s, &mut a),
                             vm.bytes(p, &mut b),
                             at,
@@ -694,7 +725,10 @@ fn format(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<()> {
     // It stays among the arguments, whatever the objects shown do meanwhile.
     let template = vm.check_str(a, at)?;
-    vm.pay(fuel::string_format_template(vm.str_len(template)))?;
+    let template_fuel = fuel::string_format_template(vm.str_len(template));
+    if template_fuel > 0 {
+        vm.pay(template_fuel)?;
+    }
     let (mut argument, mut from) = (at + 1, 0);
     loop {
         let mut scratch = [0; 8];

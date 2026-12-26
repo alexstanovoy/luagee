@@ -395,6 +395,12 @@ pub struct Cold {
     pub math: MathMode,
     /// What the program may take. Its patterns only known at run time go by it, and what it loads.
     limits: Limits,
+    /// Fixed-size cache of inline-bounded analyzed runtime patterns (cleared on string sweep).
+    pub(super) pattern_cache: [Option<(
+        Value,
+        bool,
+        std::sync::Arc<luagee_core::pattern::AnalyzedPattern>,
+    )>; 8],
     /// The program is a process of its own: what it prints goes to the standard output, from here.
     is_process: bool,
     pub out: Vec<u8>,
@@ -597,6 +603,7 @@ impl Vm {
             random: luagee_core::Random::new(0),
             math: MathMode::Deterministic,
             limits: Limits::DEFAULT,
+            pattern_cache: [const { None }; 8],
             is_process: false,
             out: Vec::new(),
             sink: None,

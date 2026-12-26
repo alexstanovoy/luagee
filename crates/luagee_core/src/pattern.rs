@@ -2,9 +2,11 @@
 
 mod form;
 
+#[cfg(test)]
+use form::search_once;
 pub use form::{
     AnalyzedOp, AnalyzedPattern, CompiledPattern, FirstSet, STRAIGHT_STEP_UNITS, op_units,
-    search_analyzed_or_fallback, search_once,
+    search_analyzed_or_fallback,
 };
 
 use crate::Limit;
