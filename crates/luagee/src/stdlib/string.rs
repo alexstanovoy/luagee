@@ -7,10 +7,17 @@ use crate::number;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 use crate::work::WorkRecorder;
-use luagee_core::format::{Spec, parse_spec, quoted_byte, render_number};
+use luagee_core::format::{
+    FormatStep, PadPlan, Spec, format_char_byte, next_format_step, quoted_byte, render_number,
+};
+use luagee_core::fuel;
 use luagee_core::pattern::{
-    Capture, CaptureBuf, FirstItem, Matcher, PatternError, is_plain_with_work, knuth_morris_pratt,
-    run_find,
+    CaptureBuf, FirstItem, Matcher, PatternError, is_plain_with_work, knuth_morris_pratt, run_find,
+};
+use luagee_core::string::{
+    self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
+    ResolvedCapture, build_rep, byte_range, find_plain_short, find_start,
+    format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture, sub_range,
 };
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
@@ -45,15 +52,6 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     Ok(string)
 }
 
-/// Lua 5.1's relative string positions: negative counts from the end.
-fn position(i: i64, length: usize) -> i64 {
-    if i < 0 {
-        (length as i64 + i + 1).max(0)
-    } else {
-        i
-    }
-}
-
 /// LuaJIT's 32-bit signed string index argument (`lj_lib_checkint`), using `i32::MIN` for out-of-range/non-finite
 /// values deterministically across all platforms.
 fn check_index(vm: &mut Vm, args: Args, i: usize) -> Result<i64, LuaError> {
@@ -74,13 +72,13 @@ fn charge_copy(vm: &mut Vm, length: usize) -> Result<(), LuaError> {
     if length > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
-    vm.charge_fuel(length as u64 / 16)
+    vm.charge_fuel(fuel::copy_bytes(length))
 }
 
 fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // LuaJIT's fast path sees a missing argument as nil.
     if args.count == 0 {
-        return Err(vm.arg_error(args, 0, "string expected, got nil"));
+        return Err(vm.arg_error(args, 0, core_str::ERR_STRING_EXPECTED_NIL));
     }
     let s = vm.check_string_local(args, 0)?;
     let length = vm.heap.string(s).len();
@@ -90,19 +88,18 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s_id = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s_id).len();
-    let start = position(check_index(vm, args, 1)?, len).max(1);
-    let end = position(opt_index(vm, args, 2, -1)?, len).min(len as i64);
-    if start > end {
+    let i = check_index(vm, args, 1)?;
+    let j = opt_index(vm, args, 2, -1)?;
+    let Some((start, end)) = sub_range(len, i, j) else {
         return vm.push_string(b"");
-    }
-    let slice_len = (end - start + 1) as usize;
-    charge_copy(vm, slice_len)?;
-    if start == 1 && end as usize == len {
+    };
+    charge_copy(vm, end - start)?;
+    if start == 0 && end == len {
         let value = checked_string_identity(vm, s_id)?;
         return vm.results_slots(&[value]);
     }
     let s = vm.heap.string_arc(s_id);
-    vm.push_string(&s[start as usize - 1..end as usize])
+    vm.push_string(&s[start..end])
 }
 
 fn checked_string_identity(vm: &mut Vm, string: LocalHandle) -> Result<SlotVal, LuaError> {
@@ -174,31 +171,16 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // Shared, not copied: a count below 2 never uses the separator.
     let separator = vm.opt_string_arc(args, 2)?;
     let separator = separator.as_deref().unwrap_or(b"");
-    if count <= 0 || (s.is_empty() && separator.is_empty()) {
-        return vm.push_string(b"");
-    }
-    let total =
-        (s.len() as u128 + separator.len() as u128) * count as u128 - separator.len() as u128;
-    if total > vm.limits.string_length as u128 {
-        return Err(vm.string_overflow());
-    }
-    let total = usize::try_from(total)
-        .ok()
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    let total = match rep_total_len(s.len(), separator.len(), count, vm.limits.string_length) {
+        Ok(0) => return vm.push_string(b""),
+        Ok(total) => total,
+        Err(RepError::StringOverflow) => return Err(vm.string_overflow()),
+        Err(RepError::Memory) => return Err(LuaError::Limit(crate::Limit::Memory)),
+    };
     vm.with_transient(total, |vm| {
         charge_copy(vm, total)?;
         crate::work::visit(crate::work::Work::Bytes, total);
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&s);
-        if count > 1 {
-            out.extend_from_slice(separator);
-        }
-        // The prefix is a whole repetition until the last (possibly partial) copy.
-        while out.len() < total {
-            let length = out.len().min(total - out.len());
-            out.extend_from_within(..length);
-        }
+        let out = build_rep(&s, separator, count, total);
         vm.push_string(&out)
     })
 }
@@ -206,23 +188,18 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
-    let first = position(opt_index(vm, args, 1, 1)?, len);
-    let end = match vm.arg_slot(args, 2) {
-        SlotVal::Nil => first,
-        _ => position(check_index(vm, args, 2)?, len),
-    }
-    .min(len as i64);
-    let start = first.max(1);
-    if start > end {
+    let i = opt_index(vm, args, 1, 1)?;
+    let j = match vm.arg_slot(args, 2) {
+        SlotVal::Nil => None,
+        _ => Some(check_index(vm, args, 2)?),
+    };
+    let Some((start_idx, end_idx)) =
+        byte_range(len, i, j, MAX_RESULTS).map_err(|msg| vm.error(msg))?
+    else {
         return Ok(0);
-    }
-    let count = (end - start + 1) as usize;
-    if count >= MAX_RESULTS {
-        return Err(vm.error("string slice too long"));
-    }
-    vm.charge_fuel(count as u64)?;
-    let start_idx = start as usize - 1;
-    let end_idx = end as usize;
+    };
+    let count = end_idx - start_idx;
+    vm.charge_fuel(fuel::string_byte(count))?;
     for i in start_idx..end_idx {
         let b = vm.heap.string(s)[i];
         vm.push(SlotVal::Number(f64::from(b)))?;
@@ -231,7 +208,7 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    vm.charge_fuel(args.count as u64 / 4)?;
+    vm.charge_fuel(fuel::arg_loop(args.count))?;
     if args.count > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
@@ -240,11 +217,11 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         for i in 0..args.count {
             let c = vm.check_integer(args, i)?;
             let Ok(c) = u8::try_from(c) else {
-                return Err(vm.arg_error(args, i, "invalid value"));
+                return Err(vm.arg_error(args, i, core_str::ERR_INVALID_VALUE));
             };
             out.push(c);
         }
-        vm.charge_fuel(out.len() as u64 / 16)?;
+        vm.charge_fuel(fuel::copy_bytes(out.len()))?;
         vm.push_string(&out)
     })
 }
@@ -252,31 +229,19 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 /// Where `needle` first occurs in `haystack`: Knuth-Morris-Pratt, linear in both, whatever the bytes,
 /// charging its failure table (8 logical bytes per needle byte) against the VM memory ceiling first.
 fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, LuaError> {
-    if needle.is_empty() {
-        return Ok(Some(0));
+    if needle.len() <= PLAIN_STACK_LEN {
+        return Ok(find_plain_short(haystack, needle));
     }
     if needle.len() > haystack.len() {
         return Ok(None);
     }
-    if needle.len() == 1 {
-        let b = needle[0];
-        return Ok(haystack.iter().position(|&c| c == b));
-    }
-    let mut stack_failure = [0usize; 32];
-    let mut heap_failure;
-    let _guard;
-    let failure: &mut [usize] = if needle.len() <= stack_failure.len() {
-        &mut stack_failure[..needle.len()]
-    } else {
-        let scratch = needle
-            .len()
-            .checked_mul(8)
-            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        _guard = vm.heap.reserve_transient(scratch)?;
-        heap_failure = vec![0usize; needle.len()];
-        &mut heap_failure
-    };
-    Ok(knuth_morris_pratt(haystack, needle, failure))
+    let scratch = needle
+        .len()
+        .checked_mul(8)
+        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    let _guard = vm.heap.reserve_transient(scratch)?;
+    let mut failure = vec![0usize; needle.len()];
+    Ok(knuth_morris_pratt(haystack, needle, &mut failure))
 }
 
 // --- patterns ------------------------------------------------------------------------------------------------
@@ -309,12 +274,9 @@ pub(crate) fn capture_value(
     start: usize,
     end: usize,
 ) -> Result<SlotVal, LuaError> {
-    match captures.get(i) {
-        None if i == 0 => vm.new_string_slot(&source[start..end]),
-        None => Err(vm.error("invalid capture index")),
-        Some(Capture::Span(s, l)) => vm.new_string_slot(&source[s..s + l]),
-        Some(Capture::Position(p)) => Ok(SlotVal::Number((p + 1) as f64)),
-        Some(Capture::Unfinished(_)) => Err(vm.error("unfinished capture")),
+    match resolve_capture(captures, i, start, end).map_err(|msg| vm.error(msg))? {
+        ResolvedCapture::Span(s, e) => vm.new_string_slot(&source[s..e]),
+        ResolvedCapture::Position(p) => Ok(SlotVal::Number((p + 1) as f64)),
     }
 }
 
@@ -332,12 +294,9 @@ fn push_captures_from_id(
         captures.len()
     };
     for i in 0..count {
-        let value = match captures.get(i) {
-            None if i == 0 => slice_string_slot(vm, source_id, start, end - start)?,
-            None => return Err(vm.error("invalid capture index")),
-            Some(Capture::Span(s, l)) => slice_string_slot(vm, source_id, s, l)?,
-            Some(Capture::Position(p)) => SlotVal::Number((p + 1) as f64),
-            Some(Capture::Unfinished(_)) => return Err(vm.error("unfinished capture")),
+        let value = match resolve_capture(captures, i, start, end).map_err(|msg| vm.error(msg))? {
+            ResolvedCapture::Span(s, e) => slice_string_slot(vm, source_id, s, e - s)?,
+            ResolvedCapture::Position(p) => SlotVal::Number((p + 1) as f64),
         };
         vm.push(value)?;
     }
@@ -392,17 +351,18 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
     let source_id = vm.check_string_local(args, 0)?;
     let pattern_id = vm.check_string_local(args, 1)?;
     let source_len = vm.heap.string(source_id).len();
-    // LuaJIT starts past the end at the end: `("ab"):find("", 10)` finds the empty string at 3.
-    let init = (position(opt_index(vm, args, 2, 1)?, source_len).max(1) - 1).min(source_len as i64)
-        as usize;
+    let init = find_start(source_len, opt_index(vm, args, 2, 1)?);
     let plain = vm.arg_slot(args, 3).is_truthy();
     let pat_len = vm.heap.string(pattern_id).len();
     if find && !plain {
         // Whether the pattern is plain is a scan of it: paid first.
-        vm.charge_fuel(pat_len as u64 / 16)?;
+        vm.charge_fuel(fuel::string_plain_scan(pat_len))?;
     }
     if find && (plain || is_plain_with_work(vm.heap.string(pattern_id), &mut WorkRecorder)) {
-        vm.charge_fuel((source_len.saturating_sub(init) + pat_len) as u64 / 16)?;
+        vm.charge_fuel(fuel::string_plain_find(
+            source_len.saturating_sub(init),
+            pat_len,
+        ))?;
         let found = if pat_len == 0 {
             Some(0)
         } else if pat_len > source_len.saturating_sub(init) {
@@ -613,20 +573,13 @@ fn push_capture_to_buf(
     out: &mut VmBuf,
     source: &[u8],
     captures: &CaptureBuf,
-    index: usize,
+    digit: u8,
     start: usize,
     end: usize,
 ) -> Result<(), LuaError> {
-    if index == 0 {
-        return out.extend(vm, &source[start..end]);
-    }
-    let i = index - 1;
-    match captures.get(i) {
-        None if i == 0 => out.extend(vm, &source[start..end]),
-        None => Err(vm.error("invalid capture index")),
-        Some(Capture::Span(s, l)) => out.extend(vm, &source[s..s + l]),
-        Some(Capture::Position(p)) => out.extend_number(vm, (p + 1) as f64),
-        Some(Capture::Unfinished(_)) => Err(vm.error("unfinished capture")),
+    match resolve_gsub_capture(captures, digit, start, end).map_err(|msg| vm.error(msg))? {
+        ResolvedCapture::Span(s, e) => out.extend(vm, &source[s..e]),
+        ResolvedCapture::Position(p) => out.extend_number(vm, (p + 1) as f64),
     }
 }
 
@@ -642,32 +595,18 @@ fn add_value_sync(
     repl_str: Option<(&[u8], &mut Option<bool>)>,
 ) -> Result<(), LuaError> {
     if let Some((r, has_pct)) = repl_str {
-        vm.charge_fuel(r.len() as u64 / 4)?;
+        vm.charge_fuel(fuel::string_gsub_replacement(r.len()))?;
         if !*has_pct.get_or_insert_with(|| r.contains(&b'%')) {
             return out.extend(vm, r);
         }
-        let mut i = 0usize;
-        while let Some(rel) = r[i..].iter().position(|&b| b == b'%') {
-            if rel > 0 {
-                out.extend(vm, &r[i..i + rel])?;
+        for piece in ReplacementIter::new(r) {
+            match piece {
+                ReplacementPiece::Literal(lit) => out.extend(vm, lit)?,
+                ReplacementPiece::Byte(byte) => out.push(vm, byte)?,
+                ReplacementPiece::Capture(digit) => {
+                    push_capture_to_buf(vm, out, source, captures, digit, start, end)?;
+                }
             }
-            i += rel + 1;
-            // A `%` that ends the replacement stands for the NUL that ends C's string, as in LuaJIT.
-            let d = if i < r.len() {
-                let b = r[i];
-                i += 1;
-                b
-            } else {
-                0
-            };
-            if d.is_ascii_digit() {
-                push_capture_to_buf(vm, out, source, captures, usize::from(d - b'0'), start, end)?;
-            } else {
-                out.push(vm, d)?;
-            }
-        }
-        if i < r.len() {
-            out.extend(vm, &r[i..])?;
         }
         return Ok(());
     }
@@ -683,12 +622,7 @@ fn add_value_sync(
         SlotVal::String(_) | SlotVal::Number(_) => {
             out.extend_value(vm, value)?;
         }
-        other => {
-            return Err(vm.error(format!(
-                "invalid replacement value (a {})",
-                other.type_name()
-            )));
-        }
+        other => return Err(vm.error(format_invalid_replacement(other.type_name()))),
     }
     Ok(())
 }
@@ -710,37 +644,23 @@ pub(super) fn format_into(
     out: &mut VmBuf,
 ) -> Result<(), LuaError> {
     let template = vm.check_string_arc(args, fmt_arg)?;
-    vm.charge_fuel(template.len() as u64 / 16)?;
+    vm.charge_fuel(fuel::string_format_template(template.len()))?;
     let mut argument = fmt_arg + 1;
     let mut rest = &template[..];
-    while let Some(at) = rest.iter().position(|&c| c == b'%') {
-        let (literal, item) = rest.split_at(at);
-        out.extend(vm, literal)?;
-        if item.get(1) == Some(&b'%') {
-            out.push(vm, b'%')?;
-            rest = &item[2..];
-            continue;
+    while let Some(step) = next_format_step(&mut rest).map_err(|msg| vm.error(msg))? {
+        match step {
+            FormatStep::Literal(lit) => out.extend(vm, lit)?,
+            FormatStep::Percent => out.push(vm, b'%')?,
+            FormatStep::Item { spec, conversion } => {
+                if argument >= args.count {
+                    return Err(vm.arg_error(args, argument, "value expected"));
+                }
+                format_item(vm, args, out, argument, conversion, &spec)?;
+                argument += 1;
+            }
         }
-        let (spec, tail) = parse_spec(&item[1..]);
-        let Some((&conversion, after)) = tail.split_first() else {
-            return Err(invalid_format(vm, item));
-        };
-        if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
-            return Err(invalid_format(vm, &item[..item.len() - after.len()]));
-        }
-        if argument >= args.count {
-            return Err(vm.arg_error(args, argument, "value expected"));
-        }
-        format_item(vm, args, out, argument, conversion, &spec)?;
-        argument += 1;
-        rest = after;
     }
-    out.extend(vm, rest)
-}
-
-fn invalid_format(vm: &mut Vm, item: &[u8]) -> LuaError {
-    let shown = crate::shown(item);
-    vm.error(format!("invalid option '{shown}' to 'format'"))
+    Ok(())
 }
 
 fn format_item(
@@ -756,29 +676,18 @@ fn format_item(
         b'q' => return quote(vm, value, out),
         b's' => return format_string(vm, out, value, spec),
         b'p' => {
-            vm.charge_fuel(4)?;
+            vm.charge_fuel(fuel::string_format_pointer())?;
             return out.extend(vm, value.pointer_identity().as_bytes());
         }
         _ => {}
     }
     let n = vm.check_number(args, argument)?;
-    let decimals = spec.precision.unwrap_or(6);
-    let rendering = spec.width.max(spec.precision.unwrap_or(0)) as u64 / 8;
-    let conversion_fuel = match conversion.to_ascii_lowercase() {
-        b'f' if n.is_finite() => 5 + number::fixed_format_fuel(n, decimals),
-        b'e' if n.is_finite() => 8 + number::decimal_format_fuel(n, decimals),
-        b'g' if n.is_finite() => 10 + number::decimal_format_fuel(n, decimals),
-        b'a' => 7,
-        _ => 4,
-    };
+    let price = fuel::string_format_number(n, conversion, spec);
     // The rendered text may be short even when correctly rounding the value is expensive.
-    vm.charge_fuel(conversion_fuel + rendering)?;
-    crate::work::visit(
-        crate::work::Work::Steps,
-        (conversion_fuel + rendering) as usize,
-    );
+    vm.charge_fuel(price)?;
+    crate::work::visit(crate::work::Work::Steps, price as usize);
     if conversion == b'c' {
-        let byte = [number::to_int32_indefinite(n) as u8];
+        let byte = [format_char_byte(n)];
         return write_padded(vm, out, spec, b"", &byte, false);
     }
     let text = render_number(n, conversion, spec);
@@ -798,7 +707,7 @@ fn format_string(
     value: SlotVal,
     spec: &Spec,
 ) -> Result<(), LuaError> {
-    vm.charge_fuel(1)?;
+    vm.charge_fuel(fuel::string_format_string())?;
     let SlotVal::String(s) = format_value(vm, value)? else {
         unreachable!("default rendering returns a string");
     };
@@ -822,15 +731,15 @@ fn write_padded(
     body: &[u8],
     numeric: bool,
 ) -> Result<(), LuaError> {
-    let fill = spec.width.saturating_sub(prefix.len() + body.len());
+    let plan = PadPlan::compute(spec, prefix.len(), body.len(), numeric);
     let spaces = [b' '; 99];
     let zeros = [b'0'; 99];
-    let parts: [&[u8]; 3] = if spec.left {
-        [prefix, body, &spaces[..fill]]
-    } else if spec.zero && numeric {
-        [prefix, &zeros[..fill], body]
+    let parts: [&[u8]; 3] = if plan.right_spaces > 0 {
+        [prefix, body, &spaces[..plan.right_spaces]]
+    } else if plan.zeros > 0 {
+        [prefix, &zeros[..plan.zeros], body]
     } else {
-        [&spaces[..fill], prefix, body]
+        [&spaces[..plan.left_spaces], prefix, body]
     };
     out.extend_parts(vm, &parts)
 }
@@ -842,7 +751,7 @@ fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
         return Err(vm.error("string expected"));
     };
     let bytes = vm.heap.string_arc(id);
-    vm.charge_fuel(3 + bytes.len() as u64 / 4)?;
+    vm.charge_fuel(fuel::string_format_quote(bytes.len()))?;
     out.push(vm, b'"')?;
     for (i, &byte) in bytes.iter().enumerate() {
         let (escaped, length) = quoted_byte(byte, bytes.get(i + 1));

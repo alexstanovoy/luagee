@@ -16,6 +16,8 @@ pub mod module_name;
 pub mod number;
 pub mod pattern;
 pub mod random;
+pub mod string;
+pub mod table;
 pub mod utf8;
 pub mod wire;
 pub mod work;

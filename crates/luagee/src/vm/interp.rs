@@ -201,23 +201,14 @@ fn eval_fast_builtin(
                 _ => return None,
             };
             let bytes = heap.string(s);
-            let len = bytes.len();
-            let first = if idx < 0 {
-                (len as i64 + idx + 1).max(0)
-            } else {
-                idx
+            let Some(pos) = luagee_core::string::byte_at(bytes.len(), idx) else {
+                return Some((None, 1));
             };
-            let start = first.max(1);
-            let end = first.min(len as i64);
-            if start > end {
-                Some((None, 1))
-            } else if fuel < 2 {
+            let cost = 1 + luagee_core::fuel::string_byte(1);
+            if fuel < cost {
                 None
             } else {
-                Some((
-                    Some(SlotVal::Number(f64::from(bytes[start as usize - 1]))),
-                    2,
-                ))
+                Some((Some(SlotVal::Number(f64::from(bytes[pos]))), cost))
             }
         }
         FastBuiltin::StringLen => {

@@ -15,9 +15,8 @@ use super::error::R;
 /// Whether this runtime can count fuel. A program compiled to count it does not build with one that cannot.
 pub const FUEL: bool = cfg!(feature = "fuel");
 
-/// So many bytes, or values, are copied for one unit.
+/// So many bytes are copied for one unit.
 pub(super) const BYTES: usize = luagee_core::fuel::BYTES_PER_FUEL;
-pub(super) const VALUES: usize = luagee_core::fuel::VALUES_PER_FUEL;
 
 /// An amount of fuel, as what there is to do is counted: more than pointers can say, where they are small.
 pub(crate) trait Units {

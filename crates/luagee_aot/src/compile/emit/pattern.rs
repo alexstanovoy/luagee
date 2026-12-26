@@ -675,6 +675,10 @@ impl Emit<'_, '_> {
     /// Appends a constant replacement: its text, and the captures it names. None when it names one there is not.
     fn constant_replacement(&self, by: &[u8], s: &str, captures: usize) -> Option<String> {
         let mut code = String::from("{\n");
+        let price = luagee_core::fuel::string_gsub_replacement(by.len());
+        if self.options.fuel && price > 0 {
+            writeln!(code, "vm.burn({price})?;").ok();
+        }
         let mut text = Vec::new();
         let flush = |code: &mut String, text: &mut Vec<u8>| {
             if !text.is_empty() {
@@ -682,25 +686,22 @@ impl Emit<'_, '_> {
                 text.clear();
             }
         };
-        let mut rest = by.iter();
-        while let Some(&byte) = rest.next() {
-            if byte != b'%' {
-                text.push(byte);
-                continue;
+        for piece in luagee_core::string::ReplacementIter::new(by) {
+            match piece {
+                luagee_core::string::ReplacementPiece::Literal(lit) => text.extend_from_slice(lit),
+                luagee_core::string::ReplacementPiece::Byte(byte) => text.push(byte),
+                luagee_core::string::ReplacementPiece::Capture(k) => {
+                    flush(&mut code, &mut text);
+                    let k = usize::from(k);
+                    let span = match k {
+                        0 => "(f.start, f.end)".to_owned(),
+                        1 if captures == 0 => "(f.start, f.end)".to_owned(),
+                        _ if k <= captures => format!("f.captures[{}]", k - 1),
+                        _ => return None,
+                    };
+                    writeln!(code, "vm.append_capture(out, {s}, {span})?;").ok();
+                }
             }
-            let next = rest.next().copied().unwrap_or(0);
-            let Some(k) = next.checked_sub(b'0').filter(|k| *k <= 9).map(usize::from) else {
-                text.push(next);
-                continue;
-            };
-            flush(&mut code, &mut text);
-            let span = match k {
-                0 => "(f.start, f.end)".to_owned(),
-                1 if captures == 0 => "(f.start, f.end)".to_owned(),
-                _ if k <= captures => format!("f.captures[{}]", k - 1),
-                _ => return None,
-            };
-            writeln!(code, "vm.append_capture(out, {s}, {span})?;").ok();
         }
         flush(&mut code, &mut text);
         code.push_str("Ok(())\n}");

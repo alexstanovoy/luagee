@@ -1,17 +1,25 @@
 //! The string library: the interpreter's pattern engine and number rendering over this runtime's strings.
 
-use luagee_core::format::{Spec, parse_spec, quoted_byte, render_number};
-use luagee_core::pattern::{
-    Capture, CaptureBuf, FirstItem, Matcher, PatternError, is_plain, knuth_morris_pratt, run_find,
+use luagee_core::Limit;
+use luagee_core::format::{
+    FormatStep, PadPlan, Spec, format_char_byte, next_format_step, quoted_byte, quoted_len,
+    render_number,
 };
-use luagee_core::{Limit, shown};
+use luagee_core::fuel;
+use luagee_core::pattern::{
+    CaptureBuf, FirstItem, Matcher, PatternError, is_plain, knuth_morris_pratt, run_find,
+};
+use luagee_core::string::{
+    self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
+    ResolvedCapture, build_rep, byte_at, byte_range, find_plain_short, find_start,
+    format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture, sub_range,
+};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
-use super::super::fuel::{BYTES, VALUES};
 use super::super::string::INTERNED;
 use super::super::value::{NIL, SHORT_MAX, Value};
-use super::super::{Text, Vm, num};
+use super::super::{Text, Vm};
 use super::base::{MAX_RESULTS, identity};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
@@ -29,16 +37,6 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("len", len),
     ("gsub", gsub),
 ];
-
-/// Lua 5.1's relative string positions: negative counts from the end.
-#[inline(always)]
-fn position(i: i64, length: usize) -> i64 {
-    if i < 0 {
-        (length as i64 + i + 1).max(0)
-    } else {
-        i
-    }
-}
 
 impl Vm {
     /// The interpreter's matcher, with the fuel there is.
@@ -63,7 +61,7 @@ impl Vm {
     #[inline]
     fn check_copy(&mut self, length: usize) -> R<()> {
         self.check_length(length)?;
-        self.afford(length / BYTES)
+        self.afford(fuel::copy_bytes(length))
     }
 
     /// The bytes `start..end` of a string, as a string.
@@ -94,12 +92,10 @@ impl Vm {
     #[inline]
     pub fn str_sub(&mut self, s: Value, i: i64, j: i64) -> R<Value> {
         let len = self.str_len(s);
-        let start = position(i, len).max(1);
-        let end = position(j, len).min(len as i64);
-        if start > end {
+        let Some((start, end)) = sub_range(len, i, j) else {
             return Ok(Value::short(b""));
-        }
-        self.slice(s, start as usize - 1, end as usize)
+        };
+        self.slice(s, start, end)
     }
 
     /// `string.sub(s, i, i)`.
@@ -113,7 +109,10 @@ impl Vm {
     #[inline(always)]
     pub fn str_byte(&self, s: Value, i: i64) -> Value {
         match self.byte_at(s, i) {
-            Some(b) => Value::int(i64::from(b)),
+            Some(b) => {
+                self.spend(fuel::string_byte(1));
+                Value::int(i64::from(b))
+            }
             None => NIL,
         }
     }
@@ -122,11 +121,10 @@ impl Vm {
     pub fn byte_at(&self, s: Value, i: i64) -> Option<u8> {
         if s.is_short() {
             let (bytes, len) = s.short_bytes();
-            let at = num::place(position(i, len));
-            return (at < len).then(|| bytes[at & 7]);
+            return byte_at(len, i).map(|at| bytes[at & 7]);
         }
         let bytes = self.strs[s.at()].bytes();
-        bytes.get(num::place(position(i, bytes.len()))).copied()
+        byte_at(bytes.len(), i).map(|at| bytes[at])
     }
 
     fn pattern_error(&mut self, e: PatternError) -> Thrown {
@@ -171,12 +169,9 @@ impl Vm {
         start: usize,
         end: usize,
     ) -> R<Value> {
-        match captures.get(i) {
-            None if i == 0 => self.slice(s, start, end),
-            None => Err(self.error("invalid capture index")),
-            Some(Capture::Span(at, len)) => self.slice(s, at, at + len),
-            Some(Capture::Position(p)) => Ok(Value::int(p as i64 + 1)),
-            Some(Capture::Unfinished(_)) => Err(self.error("unfinished capture")),
+        match resolve_capture(captures, i, start, end).map_err(|msg| self.error(msg))? {
+            ResolvedCapture::Span(at, to) => self.slice(s, at, to),
+            ResolvedCapture::Position(p) => Ok(Value::int(p as i64 + 1)),
         }
     }
 
@@ -340,57 +335,56 @@ impl Vm {
         if !value.truthy() {
             self.add(out, matched)?;
         } else if !self.add_value(out, value)? {
-            let message = format!("invalid replacement value (a {})", value.type_name());
-            return Err(self.error(message));
+            return Err(self.error(format_invalid_replacement(value.type_name())));
         }
         Ok(())
     }
 
     /// `string.gsub` with a replacement string.
     pub fn gsub_str(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
-        self.substitute([s, p, by], max, |vm, out, [source, by], captures, span| {
-            vm.spend(by.len() / BYTES);
-            let mut rest = by;
-            while let Some(plain) = rest.iter().position(|byte| *byte == b'%') {
-                vm.add(out, &rest[..plain])?;
-                let next = rest.get(plain + 1).copied().unwrap_or(0);
-                rest = rest.get(plain + 2..).unwrap_or_default();
-                let Some(d) = next.checked_sub(b'0').filter(|d| *d <= 9) else {
-                    vm.add(out, &[next])?;
-                    continue;
-                };
-                let [start, end] = span;
-                let capture = match usize::from(d).checked_sub(1) {
-                    None => None,
-                    Some(i) => captures.get(i),
-                };
-                let (at, len) = match capture {
-                    None if d <= 1 => (start, end - start),
-                    None => return Err(vm.error("invalid capture index")),
-                    Some(Capture::Span(at, len)) => (at, len),
-                    Some(Capture::Position(p)) => {
-                        vm.add_number(out, (p + 1) as f64)?;
-                        continue;
+        self.substitute(
+            [s, p, by],
+            max,
+            |vm, out, [source, by], captures, [start, end]| {
+                vm.pay(fuel::string_gsub_replacement(by.len()))?;
+                for piece in ReplacementIter::new(by) {
+                    match piece {
+                        ReplacementPiece::Literal(lit) => vm.add(out, lit)?,
+                        ReplacementPiece::Byte(byte) => vm.add(out, &[byte])?,
+                        ReplacementPiece::Capture(digit) => {
+                            match resolve_gsub_capture(captures, digit, start, end)
+                                .map_err(|msg| vm.error(msg))?
+                            {
+                                ResolvedCapture::Span(at, to) => {
+                                    vm.spend(fuel::copy_bytes(to - at));
+                                    vm.add(out, &source[at..to])?;
+                                }
+                                ResolvedCapture::Position(p) => {
+                                    vm.add_number(out, (p + 1) as f64)?
+                                }
+                            }
+                        }
                     }
-                    Some(Capture::Unfinished(_)) => return Err(vm.error("unfinished capture")),
-                };
-                vm.spend(len / BYTES);
-                vm.add(out, &source[at..at + len])?;
-            }
-            vm.add(out, rest)
-        })
+                }
+                Ok(())
+            },
+        )
     }
 
     /// `string.rep`.
     pub fn str_rep(&mut self, s: Value, count: i64, separator: Value) -> R<Value> {
-        let round = self.str_len(s) + self.str_len(separator);
-        if count <= 0 || round == 0 {
-            return Ok(Value::short(b""));
-        }
-        let total = round as u128 * count as u128 - self.str_len(separator) as u128;
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        self.check_length(total)?;
-        self.afford(total / BYTES)?;
+        let total = match rep_total_len(
+            self.str_len(s),
+            self.str_len(separator),
+            count,
+            self.x.limits.string_length,
+        ) {
+            Ok(0) => return Ok(Value::short(b"")),
+            Ok(total) => total,
+            Err(RepError::StringOverflow) => return Err(self.error("string length overflow")),
+            Err(RepError::Memory) => return Err(self.out_of_memory()),
+        };
+        self.afford(fuel::copy_bytes(total))?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
         if total <= INTERNED {
@@ -402,15 +396,7 @@ impl Vm {
                 .for_each(|(to, byte)| *to = *byte);
             return Ok(self.str(&text[..total]));
         }
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(unit);
-        if count > 1 {
-            out.extend_from_slice(separator);
-        }
-        while out.len() < total {
-            let len = out.len().min(total - out.len());
-            out.extend_from_within(..len);
-        }
+        let out = build_rep(unit, separator, count, total);
         Ok(self.string(out.into_boxed_slice()))
     }
 
@@ -435,7 +421,7 @@ impl Vm {
     pub fn str_char(&mut self, byte: i64) -> R<Value> {
         match u8::try_from(byte) {
             Ok(byte) => Ok(Value::short(&[byte])),
-            Err(_) => Err(self.arg_error(0, "invalid value")),
+            Err(_) => Err(self.arg_error(0, core_str::ERR_INVALID_VALUE)),
         }
     }
 
@@ -457,10 +443,8 @@ impl Vm {
 
     /// Where a plain string first occurs, from a byte offset.
     pub fn find_plain(&mut self, s: Value, needle: Value, from: usize) -> R<Option<usize>> {
-        /// The table a search in linear time needs is on the stack for a needle up to this length.
-        const SHORT: usize = 32;
         let length = self.str_len(needle);
-        if length > SHORT {
+        if length > PLAIN_STACK_LEN {
             self.admit(length.saturating_mul(size_of::<usize>()))?;
         }
         let (mut a, mut b) = ([0; 8], [0; 8]);
@@ -468,13 +452,13 @@ impl Vm {
         let Some(source) = source.get(from..) else {
             return Ok(None);
         };
-        self.spend((source.len() + length) / BYTES);
-        let at = match needle {
-            [] => Some(0),
-            [byte] => source.iter().position(|c| c == byte),
-            _ if length > source.len() => None,
-            _ if length <= SHORT => knuth_morris_pratt(source, needle, &mut [0; SHORT][..length]),
-            _ => knuth_morris_pratt(source, needle, &mut vec![0; length]),
+        self.spend(fuel::string_plain_find(source.len(), length));
+        let at = if length <= PLAIN_STACK_LEN {
+            find_plain_short(source, needle)
+        } else if length > source.len() {
+            None
+        } else {
+            knuth_morris_pratt(source, needle, &mut vec![0; length])
         };
         Ok(at.map(|at| from + at))
     }
@@ -482,7 +466,7 @@ impl Vm {
 
 fn len(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if a.n == 0 {
-        return Err(vm.arg_error(0, "string expected, got nil"));
+        return Err(vm.arg_error(0, core_str::ERR_STRING_EXPECTED_NIL));
     }
     let s = vm.check_str(a, 0)?;
     let len = vm.str_len(s);
@@ -522,35 +506,40 @@ fn rep(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn byte(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
     let len = vm.str_len(s);
-    let first = position(vm.opt_int32(a, 1, 1)?, len);
-    let end = match vm.arg(a, 2) {
-        NIL => first,
-        _ => position(vm.check_int32(a, 2)?, len),
+    let i = vm.opt_int32(a, 1, 1)?;
+    let j = match vm.arg(a, 2) {
+        NIL => None,
+        _ => Some(vm.check_int32(a, 2)?),
     };
-    let (start, end) = (first.max(1), end.min(len as i64));
-    if start > end {
+    let Some((start, end)) = byte_range(len, i, j, MAX_RESULTS).map_err(|msg| vm.error(msg))?
+    else {
         return Ok(0);
-    }
-    let count = (end - start + 1) as usize;
-    if count >= MAX_RESULTS {
-        return Err(vm.error("string slice too long"));
-    }
+    };
+    let count = end - start;
+    vm.pay(fuel::string_byte(count))?;
     vm.reserve(count)?;
-    vm.spend(count / VALUES);
-    for i in 0..count {
-        vm.stack[a.base + i] = vm.str_byte(s, start + i as i64);
+    let scratch;
+    let bytes: &[u8] = if s.is_short() {
+        let (b, l) = s.short_bytes();
+        scratch = b;
+        &scratch[..l]
+    } else {
+        vm.strs[s.at()].bytes()
+    };
+    for (offset, &b) in bytes[start..end].iter().enumerate() {
+        vm.stack[a.base + offset] = Value::int(i64::from(b));
     }
     Ok(count)
 }
 
 fn char(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.spend(a.n / VALUES);
+    vm.pay(fuel::arg_loop(a.n))?;
     vm.check_length(a.n)?;
     let mut out = Vec::with_capacity(a.n);
     for i in 0..a.n {
         let c = vm.check_int(a, i)?;
         let Ok(c) = u8::try_from(c) else {
-            return Err(vm.arg_error(i, "invalid value"));
+            return Err(vm.arg_error(i, core_str::ERR_INVALID_VALUE));
         };
         out.push(c);
     }
@@ -568,8 +557,12 @@ fn match_(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn find_or_match(vm: &mut Vm, a: Args, find: bool) -> R<usize> {
     let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
     let len = vm.str_len(s);
-    let from = (position(vm.opt_int32(a, 2, 1)?, len).max(1) - 1).min(len as i64) as usize;
-    if find && (vm.arg(a, 3).truthy() || is_plain(vm.bytes(p, &mut [0; 8]))) {
+    let from = find_start(len, vm.opt_int32(a, 2, 1)?);
+    let plain = vm.arg(a, 3).truthy();
+    if find && !plain {
+        vm.pay(fuel::string_plain_scan(vm.str_len(p)))?;
+    }
+    if find && (plain || is_plain(vm.bytes(p, &mut [0; 8]))) {
         return match vm.find_plain(s, p, from)? {
             Some(at) => {
                 let end = at + vm.str_len(p);
@@ -608,7 +601,7 @@ fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
     let by = vm.arg(a, 2);
     if !(by.is_str() || by.is_num() || by.is_table() || by.is_func()) {
-        return Err(vm.arg_error(2, "string/function/table expected"));
+        return Err(vm.arg_error(2, core_str::ERR_GSUB_REPLACEMENT_TYPE));
     }
     let max = match vm.arg(a, 3) {
         NIL => i64::MAX,
@@ -636,9 +629,6 @@ fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 // --- format --------------------------------------------------------------------------------------------------
 
-/// What formatting a number costs, in fuel.
-const CONVERSION: usize = 4;
-
 fn format(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let text = vm.built(|vm, out| format_into(vm, a, 0, out))?;
     vm.ret(a, &[text])
@@ -648,42 +638,49 @@ fn format(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<()> {
     // It stays among the arguments, whatever the objects shown do meanwhile.
     let template = vm.check_str(a, at)?;
-    vm.spend(vm.str_len(template) / BYTES);
+    vm.pay(fuel::string_format_template(vm.str_len(template)))?;
     let (mut argument, mut from) = (at + 1, 0);
     loop {
         let mut scratch = [0; 8];
-        let rest = &vm.bytes(template, &mut scratch)[from..];
-        let Some(literal) = rest.iter().position(|&c| c == b'%') else {
-            let end = from + rest.len();
-            return vm.add_unpaid(out, template, from, end);
+        let (consumed, step) = {
+            let slice = &vm.bytes(template, &mut scratch)[from..];
+            let mut rest = slice;
+            match next_format_step(&mut rest) {
+                Ok(None) => return Ok(()),
+                Ok(Some(FormatStep::Literal(lit))) => {
+                    let consumed = slice.len() - rest.len();
+                    let took = out.takes(lit);
+                    (consumed, if took { None } else { Some(None) })
+                }
+                Ok(Some(FormatStep::Percent)) => (
+                    slice.len() - rest.len(),
+                    Some(Some((Spec::default(), b'%'))),
+                ),
+                Ok(Some(FormatStep::Item { spec, conversion })) => {
+                    (slice.len() - rest.len(), Some(Some((spec, conversion))))
+                }
+                Err(msg) => return Err(vm.error(msg)),
+            }
         };
-        let item = &rest[literal..];
-        let doubled = item.get(1) == Some(&b'%');
-        let (spec, tail) = parse_spec(&item[1..]);
-        let conversion = tail.first().copied().unwrap_or(0);
-        let length = if doubled {
-            2
-        } else {
-            item.len() - tail.len().saturating_sub(1)
-        };
-        if !doubled && !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
-            let shown = shown(&item[..length]);
-            let message = format!("invalid option '{shown}' to 'format'");
-            return Err(vm.error(message));
+        match step {
+            None => from += consumed,
+            Some(None) => {
+                vm.add_unpaid(out, template, from, from + consumed)?;
+                from += consumed;
+            }
+            Some(Some((_, b'%'))) => {
+                from += consumed;
+                vm.add(out, b"%")?;
+            }
+            Some(Some((spec, conversion))) => {
+                from += consumed;
+                if argument >= a.n {
+                    return Err(vm.arg_error(argument, "value expected"));
+                }
+                format_item(vm, a, out, argument, conversion, &spec)?;
+                argument += 1;
+            }
         }
-        if !out.takes(&rest[..literal]) {
-            vm.add_unpaid(out, template, from, from + literal)?;
-        }
-        from += literal + length;
-        if doubled {
-            vm.add(out, b"%")?;
-            continue;
-        }
-        if argument >= a.n {
-            return Err(vm.arg_error(argument, "value expected"));
-        }
-        format_item(vm, a, out, argument, conversion, &spec)?;
-        argument += 1;
     }
 }
 
@@ -695,24 +692,30 @@ fn format_item(
     conversion: u8,
     spec: &Spec,
 ) -> R<()> {
-    vm.spend(CONVERSION);
     let value = vm.arg(a, i);
-    if matches!(conversion, b'q' | b's') {
-        let shown = vm.tostring(value)?;
-        // It may be anything that a `__tostring` gave.
-        let shown = vm.tostring_raw(shown);
-        vm.spend(vm.str_len(shown) / BYTES);
-        return match conversion {
-            b'q' => quote(vm, out, shown),
-            _ => pad_string(vm, out, spec, shown),
-        };
-    }
-    if conversion == b'p' {
-        return vm.add(out, identity(value).as_bytes());
+    match conversion {
+        b'q' => {
+            let shown = vm.tostring(value)?;
+            let shown = vm.tostring_raw(shown);
+            vm.pay(fuel::string_format_quote(vm.str_len(shown)))?;
+            return quote(vm, out, shown);
+        }
+        b's' => {
+            vm.spend(fuel::string_format_string());
+            let shown = vm.tostring(value)?;
+            let shown = vm.tostring_raw(shown);
+            return pad_string(vm, out, spec, shown);
+        }
+        b'p' => {
+            vm.spend(fuel::string_format_pointer());
+            return vm.add(out, identity(value).as_bytes());
+        }
+        _ => {}
     }
     let n = vm.check_num(a, i)?;
+    vm.pay(fuel::string_format_number(n, conversion, spec))?;
     if conversion == b'c' {
-        let byte = num::to_int32_indefinite(n) as u8;
+        let byte = format_char_byte(n);
         return pad(vm, out, spec, [b"", &[byte]], false);
     }
     let text = render_number(n, conversion, spec);
@@ -727,37 +730,30 @@ fn format_item(
 
 /// `%q`: how long the text gets is known before it is there.
 fn quote(vm: &mut Vm, out: &mut Text, s: Value) -> R<()> {
-    let escaped = |text: &[u8], i: usize| quoted_byte(text[i], text.get(i + 1));
     let mut scratch = [0; 8];
-    let text = vm.bytes(s, &mut scratch);
-    let lengths = (0..text.len()).map(|i| escaped(text, i).1);
-    let length = lengths.fold(0, usize::saturating_add);
-    vm.make_room(out, length.saturating_add(2))?;
+    let length = quoted_len(vm.bytes(s, &mut scratch));
+    vm.make_room(out, length)?;
     let text = vm.bytes(s, &mut scratch);
     out.push(b'"');
-    for i in 0..text.len() {
-        let (bytes, length) = escaped(text, i);
-        out.extend_from_slice(&bytes[..length]);
+    for (i, &byte) in text.iter().enumerate() {
+        let (bytes, len) = quoted_byte(byte, text.get(i + 1));
+        out.extend_from_slice(&bytes[..len]);
     }
     out.push(b'"');
     Ok(())
-}
-
-/// How many bytes a text of some length lacks to fill its field.
-fn lacking(spec: &Spec, length: usize) -> usize {
-    spec.width.saturating_sub(length)
 }
 
 /// `%s`, of a string that may be long.
 fn pad_string(vm: &mut Vm, out: &mut Text, spec: &Spec, s: Value) -> R<()> {
     let length = vm.str_len(s);
     let length = spec.precision.map_or(length, |most| most.min(length));
-    let fill = lacking(spec, length);
-    vm.make_room(out, length.saturating_add(fill))?;
-    let (before, after) = if spec.left { (0, fill) } else { (fill, 0) };
-    out.fill(before, b' ');
+    let plan = PadPlan::compute(spec, 0, length, false);
+    let total = length.saturating_add(plan.fill());
+    vm.spend(fuel::copy_bytes(total));
+    vm.make_room(out, total)?;
+    out.fill(plan.left_spaces, b' ');
     vm.add_unpaid(out, s, 0, length)?;
-    out.fill(after, b' ');
+    out.fill(plan.right_spaces, b' ');
     Ok(())
 }
 
@@ -768,20 +764,12 @@ fn pad(
     [prefix, body]: [&[u8]; 2],
     numeric: bool,
 ) -> R<()> {
-    let length = prefix.len() + body.len();
-    let fill = lacking(spec, length);
-    vm.make_room(out, length + fill)?;
-    let zeros = spec.zero && numeric && !spec.left;
-    if !spec.left && !zeros {
-        out.fill(fill, b' ');
-    }
+    let plan = PadPlan::compute(spec, prefix.len(), body.len(), numeric);
+    vm.make_room(out, prefix.len() + body.len() + plan.fill())?;
+    out.fill(plan.left_spaces, b' ');
     out.extend_from_slice(prefix);
-    if zeros {
-        out.fill(fill, b'0');
-    }
+    out.fill(plan.zeros, b'0');
     out.extend_from_slice(body);
-    if spec.left {
-        out.fill(fill, b' ');
-    }
+    out.fill(plan.right_spaces, b' ');
     Ok(())
 }

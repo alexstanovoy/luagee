@@ -842,7 +842,7 @@ impl Vm {
                 Ok((source, first, last, target, destination))
             })?;
         if last >= first {
-            if target > first && target <= last {
+            if luagee_core::table::move_needs_overlap_check(first, last, target) {
                 if destination == source {
                     move_copy_range(self, source, destination, first, last, target, true)?;
                 } else {
@@ -1688,7 +1688,13 @@ impl Vm {
                 let replacement = match vm.arg_slot(args, 2) {
                     SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
                     r @ (SlotVal::String(_) | SlotVal::Table(_) | SlotVal::Function(_)) => r,
-                    _ => return Err(vm.arg_error(args, 2, "string/function/table expected")),
+                    _ => {
+                        return Err(vm.arg_error(
+                            args,
+                            2,
+                            luagee_core::string::ERR_GSUB_REPLACEMENT_TYPE,
+                        ));
+                    }
                 };
                 let max = match vm.arg_slot(args, 3) {
                     SlotVal::Nil => i64::MAX,
@@ -1848,9 +1854,8 @@ impl Vm {
                 }
             }
             other => {
-                let err = self.error(format!(
-                    "invalid replacement value (a {})",
-                    other.type_name()
+                let err = self.error(luagee_core::string::format_invalid_replacement(
+                    other.type_name(),
                 ));
                 return Err(self.locate_for_site(err, site));
             }

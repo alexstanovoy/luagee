@@ -1,6 +1,12 @@
 //! The table library, with LuaJIT's 5.1 extras (`foreach`, `foreachi`, `getn`, `maxn`); every element moved or
 //! compared is paid in fuel.
 
+use luagee_core::fuel;
+use luagee_core::table::{
+    self as core_table, clamp_new_hint, format_concat_invalid_value, move_key, plan_move,
+    plan_remove,
+};
+
 use crate::heap::ResumableBuiltin;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
@@ -89,14 +95,10 @@ fn load_clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     load_extension(vm, args, "clone", clone)
 }
 
-/// The most array items or other keys `table.new` reserves room for: its sizes are hints, and a script must not make
-/// the interpreter reserve storage it never fills.
-const NEW_HINT: i64 = 1 << 12;
-
 /// `table.new(narray, nhash)`: an empty table, with room reserved as the hints ask (up to a bound).
 fn new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let array = vm.check_integer(args, 0)?.clamp(0, NEW_HINT) as usize;
-    let hash = vm.check_integer(args, 1)?.clamp(0, NEW_HINT) as usize;
+    let array = clamp_new_hint(vm.check_integer(args, 0)?);
+    let hash = clamp_new_hint(vm.check_integer(args, 1)?);
     let table = vm.allocate_table(array, hash)?;
     vm.results_slots(&[SlotVal::Table(table)])
 }
@@ -104,7 +106,7 @@ fn new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 /// `table.clear(t)`: removes every key, keeping the table's storage.
 fn clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
-    vm.charge_fuel(vm.heap.table(t).slots() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(vm.heap.table(t).slots()))?;
     vm.heap.tables.get_mut(t).clear();
     if vm.heap.phase == crate::heap::Phase::Marking {
         vm.heap.weak_dirty = true;
@@ -116,50 +118,46 @@ fn clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 /// `table.nkeys(t)`: total number of non-nil keys (array + hash) in `t`.
 fn nkeys(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
-    let per_fuel = crate::vm::VALUES_PER_FUEL;
-    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
     let Some((count, visited)) = vm.heap.table(t).nkeys(affordable) else {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
-    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(visited))?;
     vm.results_slots(&[SlotVal::Number(count as f64)])
 }
 
 /// `table.isempty(t)`: `true` iff `t` has zero non-nil keys.
 fn isempty(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
-    let per_fuel = crate::vm::VALUES_PER_FUEL;
-    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
     let Some((empty, visited)) = vm.heap.table(t).is_empty_bounded(affordable) else {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
-    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(visited))?;
     vm.results_slots(&[SlotVal::Boolean(empty)])
 }
 
 /// `table.isarray(t)`: `true` iff `t` is empty or contains only contiguous positive integer keys `1..=n`.
 fn isarray(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
-    let per_fuel = crate::vm::VALUES_PER_FUEL;
-    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
     let Some((array, visited)) = vm.heap.table(t).is_array_bounded(affordable) else {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
-    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(visited))?;
     vm.results_slots(&[SlotVal::Boolean(array)])
 }
 
 /// `table.clone(t)`: shallow copy of `t` (array + hash entries, no metatable).
 fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
-    let per_fuel = crate::vm::VALUES_PER_FUEL;
-    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
     let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable) else {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
-    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(visited))?;
     let copy_work = array_end.saturating_add(live_hash);
-    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + (copy_work / per_fuel) as u64)?;
+    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + fuel::table_slots_scan(copy_work))?;
     crate::work::visit(crate::work::Work::Slots, copy_work);
     let cloned = vm.heap.clone_table(t, array_end, live_hash)?;
     vm.results_slots(&[SlotVal::Table(cloned)])
@@ -181,7 +179,7 @@ pub(crate) fn length(vm: &Vm, t: LocalHandle) -> i64 {
 /// LuaJIT's fast path sees a missing first table argument as `nil` rather than `no value`.
 pub(crate) fn check_table_nil(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     if args.count == 0 {
-        return Err(vm.arg_error(args, 0, "table expected, got nil"));
+        return Err(vm.arg_error(args, 0, core_table::ERR_TABLE_EXPECTED_NIL));
     }
     vm.check_table_local(args, 0)
 }
@@ -195,12 +193,11 @@ fn getn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn maxn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
     // The scan stops where the fuel left stops paying for it, and is paid as it went.
-    let per_fuel = crate::vm::VALUES_PER_FUEL;
-    let affordable = vm.heap.fuel.affordable(per_fuel);
+    let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
     let Some((most, visited)) = vm.heap.table(t).max_integer_key(affordable) else {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
-    vm.charge_fuel((visited / per_fuel) as u64)?;
+    vm.charge_fuel(fuel::table_slots_scan(visited))?;
     vm.results_slots(&[SlotVal::Number(most)])
 }
 
@@ -239,8 +236,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let value = vm.arg_slot(args, 2);
             if position <= n {
                 // Every element from `position` to `n` moves: paid before one moves.
-                let moves = (i128::from(n) - i128::from(position) + 1)
-                    .clamp(0, i128::from(u64::MAX)) as u64;
+                let moves = fuel::table_insert_shifts(n, position);
                 vm.charge_fuel(moves)?;
                 if position >= 1 {
                     let pos_idx = (position - 1) as usize;
@@ -284,7 +280,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
             set(vm, t, position, value)?;
         }
-        _ => return Err(vm.error("wrong number of arguments to 'insert'")),
+        _ => return Err(vm.error(core_table::ERR_INSERT_ARGC)),
     }
     Ok(0)
 }
@@ -294,29 +290,25 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let n = length(vm, t);
     let position = vm.opt_integer(args, 1, n)?;
     // LuaJIT removes nothing (and returns nothing) outside 1..n.
-    if position < 1 || position > n {
+    let Some(plan) = plan_remove(n, position) else {
         return Ok(0);
-    }
-    let pos_idx = (position - 1) as usize;
-    let n_idx = n as usize;
-    let removed = vm.heap.tables.get(t).array()[pos_idx];
-    let moves = (n - position) as u64;
-    // Exact fuel parity: upfront shift fuel (`moves`) + `moves` writes + final nil write (`1`).
-    vm.charge_fuel(moves.saturating_mul(2).saturating_add(1))?;
+    };
+    let removed = vm.heap.tables.get(t).array()[plan.pos_idx];
+    vm.charge_fuel(plan.fuel)?;
     if vm.heap.phase == crate::heap::Phase::Marking {
         if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
             vm.heap.weak_dirty = true;
         }
-        for idx in (pos_idx + 1)..n_idx {
+        for idx in (plan.pos_idx + 1)..plan.n_idx {
             let moved = vm.heap.tables.get(t).array()[idx];
             vm.heap.barrier(moved);
         }
     }
     let arr = vm.heap.tables.get_mut(t).array_mut();
-    if pos_idx + 1 < n_idx {
-        arr.copy_within(pos_idx + 1..n_idx, pos_idx);
+    if plan.pos_idx + 1 < plan.n_idx {
+        arr.copy_within(plan.pos_idx + 1..plan.n_idx, plan.pos_idx);
     }
-    arr[n_idx - 1] = SlotVal::Nil;
+    arr[plan.n_idx - 1] = SlotVal::Nil;
     vm.results_slots(&[removed])
 }
 
@@ -330,33 +322,21 @@ pub(crate) fn move_copy_range(
     target: f64,
     backward: bool,
 ) -> Result<(), LuaError> {
-    let step = if backward { -1.0 } else { 1.0 };
-    // One extra step covers rounding when a fractional control crosses an integer binade.
-    let count = crate::number::add(crate::number::sub(last, first).floor(), 2.0);
-    // A control that cannot advance would loop forever in the reference. Exhaust fuel before writing.
-    let work = if !count.is_finite()
-        || crate::number::add(first, step) == first
-        || crate::number::add(last, step) == last
-    {
-        u64::MAX
-    } else {
-        count as u64
-    };
-    vm.charge_fuel(work)?;
-    let difference = crate::number::sub(target, first);
-    let mut index = if backward { last } else { first };
-    for _ in 0..work {
-        if (backward && index < first) || (!backward && index > last) {
+    let plan = plan_move(first, last, target, backward);
+    vm.charge_fuel(plan.work)?;
+    let mut index = plan.start;
+    for _ in 0..plan.work {
+        if (plan.backward && index < first) || (!plan.backward && index > last) {
             break;
         }
         let value = get(vm, source, move_key(index));
         set(
             vm,
             destination,
-            move_key(crate::number::add(index, difference)),
+            move_key(crate::number::add(index, plan.difference)),
             value,
         )?;
-        let next = crate::number::add(index, step);
+        let next = crate::number::add(index, plan.step);
         if next == index {
             // Rounding can stall inside the range even when both endpoints can advance.
             vm.charge_fuel(u64::MAX)?;
@@ -368,13 +348,9 @@ pub(crate) fn move_copy_range(
 
 pub(crate) fn move_control(vm: &mut Vm, args: Args, argument: usize) -> Result<f64, LuaError> {
     if argument >= args.count {
-        return Err(vm.arg_error(args, argument, "number expected, got nil"));
+        return Err(vm.arg_error(args, argument, core_table::ERR_MOVE_NUM_EXPECTED_NIL));
     }
     vm.check_number(args, argument)
-}
-
-fn move_key(index: f64) -> i64 {
-    i64::from(crate::number::to_int32_indefinite(index))
 }
 
 fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -389,14 +365,10 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     vm.with_buf(|vm, out| {
         for i in first..=last {
-            vm.charge_fuel(1)?;
+            vm.charge_fuel(fuel::table_concat_item())?;
             let value = get(vm, t, i);
             if !out.extend_value(vm, value)? {
-                let message = format!(
-                    "invalid value ({}) at index {i} in table for 'concat'",
-                    value.type_name()
-                );
-                return Err(vm.error(message));
+                return Err(vm.error(format_concat_invalid_value(value.type_name(), i)));
             }
             if i < last {
                 out.extend(vm, separator)?;

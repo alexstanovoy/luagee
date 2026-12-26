@@ -253,7 +253,8 @@ impl Vm {
         by: Value,
         found: &Found<N>,
     ) -> R<()> {
-        self.spend(self.str_len(by) / BYTES);
+        let len = self.str_len(by);
+        self.pay(luagee_core::fuel::string_gsub_replacement(len))?;
         let mut at = 0;
         loop {
             // Up to the next capture, as it is.
@@ -277,7 +278,7 @@ impl Vm {
                 found.captures.get(usize::from(i) - 1).copied()
             };
             match span {
-                None => return Err(self.error("invalid capture index")),
+                None => return Err(self.error(luagee_core::string::ERR_INVALID_CAPTURE_INDEX)),
                 Some(span) => self.append_capture(out, s, span)?,
             }
         }
@@ -345,8 +346,9 @@ impl Vm {
         if !value.truthy() {
             self.add_part(out, s, start, end)?;
         } else if !self.add_value(out, value)? {
-            let message = format!("invalid replacement value (a {})", value.type_name());
-            return Err(self.error(message));
+            return Err(self.error(luagee_core::string::format_invalid_replacement(
+                value.type_name(),
+            )));
         }
         Ok(())
     }

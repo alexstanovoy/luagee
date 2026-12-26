@@ -1,6 +1,6 @@
 //! Pure string-formatting and `%q`-quoting kernels shared between `luagee` and `luagee_aot_rt`.
 
-use crate::number;
+use crate::{number, shown};
 
 /// One `%` item's flags, width and precision.
 #[derive(Default)]
@@ -221,6 +221,104 @@ fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> Rendered {
         body.make_ascii_uppercase();
     }
     Rendered::new(&prefix[..n_sign + 2], body, true)
+}
+
+/// One step produced while scanning a `string.format` template string.
+pub enum FormatStep<'a> {
+    Literal(&'a [u8]),
+    Percent,
+    Item { spec: Spec, conversion: u8 },
+}
+
+/// Advances `rest` through the next literal run, `%%`, or format specifier in a `string.format` template.
+pub fn next_format_step<'a>(rest: &mut &'a [u8]) -> Result<Option<FormatStep<'a>>, String> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let Some(at) = rest.iter().position(|&c| c == b'%') else {
+        let literal = *rest;
+        *rest = b"";
+        return Ok(Some(FormatStep::Literal(literal)));
+    };
+    if at > 0 {
+        let (literal, tail) = rest.split_at(at);
+        *rest = tail;
+        return Ok(Some(FormatStep::Literal(literal)));
+    }
+    let item = *rest;
+    if item.get(1) == Some(&b'%') {
+        *rest = &item[2..];
+        return Ok(Some(FormatStep::Percent));
+    }
+    let (spec, tail) = parse_spec(&item[1..]);
+    let Some((&conversion, after)) = tail.split_first() else {
+        return Err(format!("invalid option '{}' to 'format'", shown(item)));
+    };
+    if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
+        let bad = &item[..item.len() - after.len()];
+        return Err(format!("invalid option '{}' to 'format'", shown(bad)));
+    }
+    *rest = after;
+    Ok(Some(FormatStep::Item { spec, conversion }))
+}
+
+/// Padding counts around `(prefix, body)` for a `string.format` specifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadPlan {
+    pub left_spaces: usize,
+    pub zeros: usize,
+    pub right_spaces: usize,
+}
+
+impl PadPlan {
+    #[inline]
+    #[must_use]
+    pub fn compute(spec: &Spec, prefix_len: usize, body_len: usize, numeric: bool) -> Self {
+        let fill = spec.width.saturating_sub(prefix_len + body_len);
+        if spec.left {
+            Self {
+                left_spaces: 0,
+                zeros: 0,
+                right_spaces: fill,
+            }
+        } else if spec.zero && numeric {
+            Self {
+                left_spaces: 0,
+                zeros: fill,
+                right_spaces: 0,
+            }
+        } else {
+            Self {
+                left_spaces: fill,
+                zeros: 0,
+                right_spaces: 0,
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn fill(self) -> usize {
+        self.left_spaces + self.zeros + self.right_spaces
+    }
+}
+
+/// Byte produced by `%c` in `string.format`.
+#[inline]
+#[must_use]
+pub fn format_char_byte(n: f64) -> u8 {
+    number::to_int32_indefinite(n) as u8
+}
+
+/// Total output length of `%q` including the surrounding quotes.
+#[must_use]
+pub fn quoted_len(bytes: &[u8]) -> usize {
+    let inner: usize = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &byte)| quoted_byte(byte, bytes.get(i + 1)).1)
+        .fold(0, usize::saturating_add);
+    inner.saturating_add(2)
 }
 
 /// `%q`'s escape of one byte and its length, which depends on whether a digit follows.

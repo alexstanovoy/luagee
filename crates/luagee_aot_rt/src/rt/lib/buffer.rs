@@ -1,15 +1,16 @@
 //! LuaJIT's `string.buffer`: growing strings, and its binary form of Lua values.
 
+use luagee_core::fuel;
 use luagee_core::wire::{
-    self, DEPTH, TAG_DICT_META, TAG_DICT_STR, TAG_FALSE, TAG_INT, TAG_NIL, TAG_NUM, TAG_STR,
-    TAG_TABLE, TAG_TRUE,
+    self, DEPTH, TAG_DICT_META, TAG_DICT_STR, TAG_FALSE, TAG_NIL, TAG_TRUE, TableHeader, WireError,
+    WireToken, decode_table_after_meta, decode_token, encode_dict_ref, encode_number,
+    encode_string_header, encode_table_header, format_bad_concat, format_bad_put_value,
+    format_cannot_serialize,
 };
 
 use super::super::call::{Args, Entry};
 use super::super::error::R;
 use super::super::facts::DECODED_METAS;
-use super::super::fuel::BYTES;
-use super::super::num;
 use super::super::string::INTERNED;
 use super::super::value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 use super::super::{Text, Tm, UserData, Vm};
@@ -125,7 +126,7 @@ impl Vm {
         let Some(length) = self.buffer(from).map(|buffer| buffer.unread().len()) else {
             return Ok(false);
         };
-        self.spend(length / BYTES);
+        self.spend(fuel::copy_bytes(length));
         self.make_room(text, length)?;
         if let Some(buffer) = self.buffer(from) {
             text.extend_from_slice(buffer.unread());
@@ -199,22 +200,23 @@ impl Vm {
         if !v.is_num() {
             return Err(self.type_error(a, i, "number"));
         }
-        let n = num::to_int32_indefinite(v.f());
-        if !(0..=wire::MAX_SIZE).contains(&n) {
-            return Err(self.arg_error(i, "number out of range"));
-        }
-        Ok(n as usize)
+        wire::check_size(v.f()).map_err(|msg| self.arg_error(i, msg))
     }
 }
 
 /// A dictionary's two directions in one table: `1..n` to the value, the value to its index less one.
 fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value> {
     let source = vm.get_field(options, name);
-    if !source.is_table() || vm.t(source).border() == 0 {
+    if !source.is_table() {
         return Ok(NIL);
     }
+    let border = vm.t(source).border();
+    if border == 0 {
+        return Ok(NIL);
+    }
+    vm.pay(fuel::buffer_dict_header(border as usize))?;
     let dict = vm.table_with(0, 0)?;
-    for i in 1..=vm.t(source).border() {
+    for i in 1..=border {
         vm.pay(1_u64)?;
         let value = vm.get(source, Value::int(i));
         let valid = if tables {
@@ -223,7 +225,7 @@ fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value>
             value.is_str()
         };
         if !valid && value != FALSE {
-            return Err(vm.error("bad options table"));
+            return Err(vm.error(wire::ERR_BAD_OPTIONS));
         }
         if tables && valid {
             // Whatever is decoded from here on may have it.
@@ -323,7 +325,7 @@ impl Vm {
         };
         let (added, fits) = (text.len(), buffer.takes(text, small));
         if fits {
-            self.spend(added / BYTES);
+            self.spend(fuel::copy_bytes(added));
         }
         fits
     }
@@ -332,9 +334,10 @@ impl Vm {
 fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (user, _) = vm.check_buffer(a, 0)?;
     for i in 1..a.n {
+        vm.pay(1_u64)?;
         let value = vm.arg(a, i);
         if value == user {
-            return Err(vm.arg_error(i, "cannot put buffer into itself"));
+            return Err(vm.arg_error(i, wire::ERR_PUT_SELF));
         }
         if vm.put_plain(user, value)? {
             continue;
@@ -346,9 +349,7 @@ fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         // The function may look at the buffer, and change it.
         let given = vm.invoke(handler, &[value])?;
         if !(given.is_str() || given.is_num()) {
-            let got = given.type_name();
-            let message = format!("string/number/__tostring expected, got {got}");
-            return Err(vm.arg_error(i, message));
+            return Err(vm.arg_error(i, format_bad_put_value(given.type_name())));
         }
         vm.put_plain(user, given)?;
     }
@@ -384,9 +385,12 @@ fn get(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.check_buffer(a, 0)?;
     let count = a.n.max(2) - 1;
     if count >= MAX_RESULTS {
-        return Err(vm.error("too many results"));
+        return Err(vm.error(wire::ERR_TOO_MANY_RESULTS));
     }
     for i in 0..count {
+        if a.n > 1 {
+            vm.pay(1_u64)?;
+        }
         let wanted = match vm.arg(a, i + 1) {
             NIL => usize::MAX,
             _ => vm.check_size(a, i + 1)?,
@@ -422,8 +426,7 @@ fn concat(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if let Some(other) = other {
         let handler = vm.metamethod(other, Tm::Concat);
         if handler == NIL {
-            let kind = other.type_name();
-            return Err(vm.error(format!("attempt to concatenate a {kind} value")));
+            return Err(vm.error(format_bad_concat(other.type_name())));
         }
         let joined = vm.invoke(handler, &operands)?;
         return vm.ret(a, &[joined]);
@@ -470,10 +473,10 @@ fn decode(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let given = check_strict_str(vm, a, 0)?;
     let value = vm.with_text(|vm, text| {
         vm.add_value(text, given)?;
-        let mut input = &text[..];
-        let value = vm.making(|vm| PLAIN.read(vm, &mut input, DEPTH))?;
-        if !input.is_empty() {
-            return Err(vm.error("left-over data in buffer"));
+        let mut pos = 0;
+        let value = vm.making(|vm| PLAIN.read(vm, text, &mut pos, DEPTH))?;
+        if pos != text.len() {
+            return Err(vm.error(wire::ERR_LEFT_OVER_DATA));
         }
         Ok(value)
     })?;
@@ -485,86 +488,53 @@ fn decode_from(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let codec = buffer.codec();
     let (value, taken) = vm.with_text(|vm, text| {
         vm.add_unread(text, user)?;
-        let mut input = &text[..];
-        let value = vm.making(|vm| codec.read(vm, &mut input, DEPTH))?;
-        Ok((value, text.len() - input.len()))
+        let mut pos = 0;
+        let value = vm.making(|vm| codec.read(vm, text, &mut pos, DEPTH))?;
+        Ok((value, pos))
     })?;
     let (_, buffer) = vm.check_buffer(a, 0)?;
     buffer.skip(taken);
     vm.ret(a, &[value])
 }
 
-fn write_size(vm: &mut Vm, out: &mut Text, n: u32) -> R<()> {
-    let (bytes, count) = wire::encode_u124(n);
-    vm.add(out, &bytes[..count])
-}
-
-fn take<'a>(vm: &mut Vm, input: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
-    match input.split_at_checked(n) {
-        Some((taken, rest)) => {
-            *input = rest;
-            Ok(taken)
-        }
-        None => Err(vm.error("unexpected end of buffer")),
-    }
-}
-
-fn read_size(vm: &mut Vm, input: &mut &[u8]) -> R<u32> {
-    let mut end = 0;
-    let size = wire::decode_u124(input, &mut end);
-    // Where it ends too early there is nothing after it.
-    *input = input.get(end..).unwrap_or_default();
-    size.ok_or_else(|| vm.error("unexpected end of buffer"))
-}
-
 impl Codec {
     /// Appends a value's form. A table met again is written again, so a text may be far longer than what is in memory:
     /// whatever is added asks first.
     fn write(&self, vm: &mut Vm, out: &mut Text, value: Value, depth: u32) -> R<()> {
+        vm.pay(1_u64)?;
         match value {
             NIL => vm.add(out, &[TAG_NIL as u8]),
             FALSE => vm.add(out, &[TAG_FALSE as u8]),
             TRUE => vm.add(out, &[TAG_TRUE as u8]),
-            _ if value.is_num() => {
-                let n = value.f();
-                let mut form = [TAG_NUM as u8; 9];
-                form[1..].copy_from_slice(&num::canonical(n).to_le_bytes());
-                vm.add(out, &form)
-            }
+            _ if value.is_num() => vm.add(out, &encode_number(value.f())),
             _ if value.is_str() => {
-                write_size(vm, out, TAG_STR + vm.str_len(value) as u32)?;
+                let (hdr, count) = encode_string_header(vm.str_len(value))
+                    .ok_or_else(|| vm.error("string length overflow"))?;
+                vm.add(out, &hdr[..count])?;
                 vm.add_value(out, value).map(|_| ())
             }
             _ if value.is_table() => self.write_table(vm, out, value, depth),
-            _ => {
-                let kind = value.type_name();
-                Err(vm.error(format!("cannot serialize '{kind}'")))
-            }
+            _ => Err(vm.error(format_cannot_serialize(value.type_name()))),
         }
     }
 
     fn write_table(&self, vm: &mut Vm, out: &mut Text, t: Value, depth: u32) -> R<()> {
         if depth == 0 {
-            return Err(vm.error("too deep to serialize"));
+            return Err(vm.error(wire::ERR_TOO_DEEP));
         }
         let meta = vm.t(t).meta;
         if self.metas != NIL && meta != 0 {
             let index = vm.get(self.metas, Value::table(meta));
             if index != NIL {
-                vm.add(out, &[TAG_DICT_META as u8])?;
-                write_size(vm, out, index.i() as u32)?;
+                let (bytes, count) = encode_dict_ref(TAG_DICT_META, index.i() as u32);
+                vm.add(out, &bytes[..count])?;
             }
         }
-        vm.pay(vm.table_slots(t))?;
+        vm.afford(fuel::table_slots_scan(vm.table_slots(t)))?;
         let (end, keys) = vm.shape(t);
-        let tag = TAG_TABLE as u8 + u8::from(keys > 0) + if end > 0 { 4 } else { 0 };
-        vm.add(out, &[tag])?;
-        if end > 0 {
-            write_size(vm, out, end as u32 + 1)?;
-        }
-        if keys > 0 {
-            write_size(vm, out, keys as u32)?;
-        }
+        let (hdr, hdr_len) =
+            encode_table_header(end, keys).ok_or_else(|| vm.error("string length overflow"))?;
+        vm.add(out, &hdr[..hdr_len])?;
         for i in 0..end {
             self.write(vm, out, vm.t(t).arr[i], depth - 1)?;
         }
@@ -598,14 +568,13 @@ impl Codec {
         if known == NIL {
             self.write(vm, out, key, depth - 1)?;
         } else {
-            vm.add(out, &[TAG_DICT_STR as u8])?;
-            write_size(vm, out, known.i() as u32)?;
+            let (bytes, count) = encode_dict_ref(TAG_DICT_STR, known.i() as u32);
+            vm.add(out, &bytes[..count])?;
         }
         self.write(vm, out, value, depth - 1)
     }
 
-    fn known(&self, vm: &mut Vm, dict: Value, input: &mut &[u8]) -> R<Value> {
-        let index = i64::from(read_size(vm, input)?) + 1;
+    fn lookup_dict(&self, vm: &mut Vm, dict: Value, index: i64) -> R<Value> {
         let value = if dict == NIL {
             NIL
         } else {
@@ -614,94 +583,58 @@ impl Codec {
         if value.truthy() {
             return Ok(value);
         }
-        Err(vm.error(format!("cannot deserialize dictionary index {index}")))
+        Err(vm.error(WireError::BadDictIndex(index).message()))
     }
 
-    fn read(&self, vm: &mut Vm, input: &mut &[u8], depth: u32) -> R<Value> {
+    fn read(&self, vm: &mut Vm, input: &[u8], pos: &mut usize, depth: u32) -> R<Value> {
         vm.pay(1_u64)?;
-        let tag = read_size(vm, input)?;
-        if tag >= TAG_STR {
-            let text = take(vm, input, (tag - TAG_STR) as usize)?;
-            vm.check_length(text.len())?;
-            if text.len() > SHORT_MAX {
-                // Nothing is collected before all is read, and a string of a few bytes takes many times that.
-                vm.check_ceiling()?;
+        match decode_token(input, pos, depth).map_err(|e| vm.error(e.message()))? {
+            WireToken::Nil => Ok(NIL),
+            WireToken::False => Ok(FALSE),
+            WireToken::True => Ok(TRUE),
+            WireToken::Number(n) => Ok(Value::canonical_num(n)),
+            WireToken::String(text) => {
+                vm.check_length(text.len())?;
+                if text.len() > SHORT_MAX {
+                    // Nothing is collected before all is read, and a string of a few bytes takes many times that.
+                    vm.check_ceiling()?;
+                }
+                Ok(vm.str(text))
             }
-            return Ok(vm.str(text));
-        }
-        match tag {
-            TAG_NIL => Ok(NIL),
-            TAG_FALSE => Ok(FALSE),
-            TAG_TRUE => Ok(TRUE),
-            TAG_INT => {
-                let n = take(vm, input, 4)?
-                    .iter()
-                    .rev()
-                    .fold(0, |n, b| n << 8 | u32::from(*b));
-                Ok(Value::int(i64::from(n as i32)))
+            WireToken::DictStr(index) => self.lookup_dict(vm, self.strings, index),
+            WireToken::DictMeta(index) => {
+                let meta = self.lookup_dict(vm, self.metas, index)?;
+                let header =
+                    decode_table_after_meta(input, pos).map_err(|e| vm.error(e.message()))?;
+                self.read_table(vm, input, pos, meta, header, depth - 1)
             }
-            TAG_NUM => {
-                let n = take(vm, input, 8)?
-                    .iter()
-                    .rev()
-                    .fold(0, |n, b| n << 8 | u64::from(*b));
-                Ok(Value::canonical_num(f64::from_bits(n)))
-            }
-            TAG_DICT_STR => self.known(vm, self.strings, input),
-            tag @ TAG_TABLE..=TAG_DICT_META => self.read_table(vm, input, tag, depth),
-            tag => Err(vm.error(format!("cannot deserialize tag 0x{tag:02x}"))),
+            WireToken::Table(header) => self.read_table(vm, input, pos, NIL, header, depth - 1),
         }
     }
 
-    fn read_table(&self, vm: &mut Vm, input: &mut &[u8], mut tag: u32, depth: u32) -> R<Value> {
-        if depth == 0 {
-            return Err(vm.error("too deep to serialize"));
-        }
-        let mut meta = NIL;
-        if tag == TAG_DICT_META {
-            meta = self.known(vm, self.metas, input)?;
-            let next = read_size(vm, input)?;
-            if !(TAG_TABLE..TAG_DICT_META).contains(&next) {
-                return Err(vm.error(format!("cannot deserialize tag 0x{next:02x}")));
-            }
-            tag = next;
-        }
-        let items = if tag >= TAG_TABLE + 2 {
-            read_size(vm, input)? as usize
-        } else {
-            0
-        };
-        let keys = if tag & 1 != 0 {
-            read_size(vm, input)? as usize
-        } else {
-            0
-        };
-        let first = usize::from(tag >= TAG_TABLE + 4);
-        // Every value takes a byte at least: a size the input cannot hold reserves nothing.
-        if items
-            .saturating_sub(first)
-            .saturating_add(keys.saturating_mul(2))
-            > input.len()
-        {
-            return Err(vm.error("unexpected end of buffer"));
-        }
-        let t = vm.table_made(
-            items.saturating_sub(1),
-            keys + usize::from(items > 0 && first == 0),
-        )?;
+    fn read_table(
+        &self,
+        vm: &mut Vm,
+        input: &[u8],
+        pos: &mut usize,
+        meta: Value,
+        header: TableHeader,
+        next_depth: u32,
+    ) -> R<Value> {
+        let t = vm.table_made(header.alloc_array, header.alloc_hash)?;
         if meta.is_table() {
             vm.set_any_meta(t, meta)?;
         }
-        for i in first..items {
-            let value = self.read(vm, input, depth - 1)?;
+        for i in header.first..header.items {
+            let value = self.read(vm, input, pos, next_depth)?;
             vm.put(t, Value::int(i as i64), value)?;
         }
-        for _ in 0..keys {
-            let key = self.read(vm, input, depth - 1)?;
+        for _ in 0..header.keys {
+            let key = self.read(vm, input, pos, next_depth)?;
             if key != NIL && !(key.is_num() && key.f().is_nan()) && vm.get(t, key) != NIL {
-                return Err(vm.error("duplicate table key"));
+                return Err(vm.error(wire::ERR_DUPLICATE_KEY));
             }
-            let value = self.read(vm, input, depth - 1)?;
+            let value = self.read(vm, input, pos, next_depth)?;
             vm.set(t, key, value)?;
         }
         Ok(t)

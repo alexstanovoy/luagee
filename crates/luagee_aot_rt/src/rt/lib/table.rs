@@ -2,9 +2,14 @@
 
 use std::cmp::Ordering;
 
+use luagee_core::fuel;
+use luagee_core::table::{
+    self as core_table, clamp_new_hint, format_concat_invalid_value, move_key,
+    move_needs_overlap_check, plan_move, plan_remove,
+};
+
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Site, Thrown};
-use super::super::fuel::{BYTES, VALUES};
 use super::super::num;
 use super::super::table::LOOSE;
 use super::super::value::{NIL, Value};
@@ -39,15 +44,15 @@ const RIGHT: usize = 1;
 const PIVOT: usize = 2;
 
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let array = vm.check_int(a, 0)?.clamp(0, 1 << 12) as usize;
-    let keys = vm.check_int(a, 1)?.clamp(0, 1 << 12) as usize;
+    let array = clamp_new_hint(vm.check_int(a, 0)?);
+    let keys = clamp_new_hint(vm.check_int(a, 1)?);
     let t = vm.making(|vm| vm.table_made(array, keys))?;
     vm.ret(a, &[t])
 }
 
 fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    vm.spend(vm.table_slots(t) / VALUES);
+    vm.spend(fuel::table_slots_scan(vm.table_slots(t)));
     vm.clear_all(t)?;
     Ok(0)
 }
@@ -61,7 +66,7 @@ fn nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let first = vm.t(t).at(0).map(|(_, _, after)| after);
-    vm.spend(first.unwrap_or(vm.table_slots(t)) / VALUES);
+    vm.spend(fuel::table_slots_scan(first.unwrap_or(vm.table_slots(t))));
     let empty = first.is_none() && vm.count_slotted(t) == 0;
     vm.ret(a, &[Value::bool(empty)])
 }
@@ -100,7 +105,7 @@ fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 /// LuaJIT's fast path sees a missing first argument as nil.
 fn check_table_nil(vm: &mut Vm, a: Args) -> R<Value> {
     if a.n == 0 {
-        return Err(vm.arg_error(0, "table expected, got nil"));
+        return Err(vm.arg_error(0, core_table::ERR_TABLE_EXPECTED_NIL));
     }
     vm.check_table(a, 0)
 }
@@ -124,7 +129,7 @@ fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
     pub(super) fn shape(&self, t: Value) -> (usize, usize) {
-        self.spend(self.table_slots(t) / VALUES);
+        self.spend(fuel::table_slots_scan(self.table_slots(t)));
         let (end, keys) = self.t(t).shape();
         (end, keys + self.count_slotted(t))
     }
@@ -206,7 +211,7 @@ impl Vm {
     pub fn insert_at(&mut self, t: Value, position: i64, value: Value) -> R<()> {
         let n = self.t(t).border();
         // From far below the first item there may be more to move than there is time for.
-        self.pay(n.saturating_sub(position).max(0).unsigned_abs())?;
+        self.pay(fuel::table_insert_shifts(n, position))?;
         if position < 1 || position > n {
             for i in (position..=n).rev() {
                 let moved = self.at_int(t, i);
@@ -240,15 +245,12 @@ impl Vm {
         let table = &mut self.tables[t.at()];
         let n = table.border();
         let position = if position == UNSET { n } else { position };
-        if position < 1 || position > n {
-            return None;
-        }
-        let items = &mut table.arr[position as usize - 1..n as usize];
+        let plan = plan_remove(n, position)?;
+        let items = &mut table.arr[plan.pos_idx..plan.n_idx];
         let removed = items[0];
         items.copy_within(1.., 0);
-        let moved = items.len() - 1;
-        items[moved] = NIL;
-        self.spend(moved);
+        items[plan.moves as usize] = NIL;
+        self.spend(plan.fuel);
         Some(removed)
     }
 
@@ -264,17 +266,15 @@ impl Vm {
             let last = last.unwrap_or_else(|| vm.t(t).border());
             let mut i = first;
             while i <= last {
-                vm.spend(1 + separator.len() / BYTES);
+                vm.spend(fuel::table_concat_item());
                 let value = vm.t(t).get_int(i, vm.seed);
                 if !vm.add_value(out, value)? {
-                    let kind = value.type_name();
-                    let message =
-                        format!("invalid value ({kind}) at index {i} in table for 'concat'");
-                    return Err(vm.error(message));
+                    return Err(vm.error(format_concat_invalid_value(value.type_name(), i)));
                 }
                 if i == last {
                     break;
                 }
+                vm.spend(fuel::copy_bytes(separator.len()));
                 vm.add(out, separator)?;
                 i += 1;
             }
@@ -390,7 +390,7 @@ impl Vm {
             let mut left = self.at_int(t, i);
             while less(self, (left, LEFT), (pivot, PIVOT))? {
                 if i >= high {
-                    return Err(self.error("invalid order function for sorting"));
+                    return Err(self.error(core_table::ERR_INVALID_ORDER));
                 }
                 i += 1;
                 left = self.at_int(t, i);
@@ -399,7 +399,7 @@ impl Vm {
             let mut right = self.at_int(t, j);
             while less(self, (pivot, PIVOT), (right, RIGHT))? {
                 if j <= low {
-                    return Err(self.error("invalid order function for sorting"));
+                    return Err(self.error(core_table::ERR_INVALID_ORDER));
                 }
                 j -= 1;
                 right = self.at_int(t, j);
@@ -443,7 +443,7 @@ fn insert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             vm.stray(t, Value::num(position as f64), vm.arg(a, 2))?;
             vm.insert_at(t, position, vm.arg(a, 2))?;
         }
-        _ => return Err(vm.error("wrong number of arguments to 'insert'")),
+        _ => return Err(vm.error(core_table::ERR_INSERT_ARGC)),
     }
     Ok(0)
 }
@@ -534,7 +534,7 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
     let source = check_table_nil(vm, a)?;
     let mut control = |i: usize| match i < a.n {
         true => vm.check_num(a, i),
-        false => Err(vm.arg_error(i, "number expected, got nil")),
+        false => Err(vm.arg_error(i, core_table::ERR_MOVE_NUM_EXPECTED_NIL)),
     };
     let (first, last, to) = (control(1)?, control(2)?, control(3)?);
     let target = match vm.arg(a, 4) {
@@ -542,35 +542,29 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
         _ => vm.check_table(a, 4)?,
     };
     if last >= first {
-        let shift = num::sub(to, first);
         // Overlapping ranges of one table are copied from the end; the tables are compared as Lua's `==` does.
-        let backward = to > first
-            && to <= last
+        let backward = move_needs_overlap_check(first, last, to)
             && same.map_or_else(|| vm.eq(target, source, Site::NONE), Ok)?;
-        let (start, end, step) = if backward {
-            (last, first, -1.0)
-        } else {
-            (first, last, 1.0)
-        };
-        let stays = |i: f64| num::add(i, step) == i;
-        vm.pay(match stays(first) || stays(last) {
-            true => u64::MAX,
-            false => num::sub(last, first) as u64,
-        })?;
+        let plan = plan_move(first, last, to, backward);
+        vm.pay(plan.work)?;
         // Positions may have fractions: they are counted from where the copy starts.
-        let mut i = start;
-        while if backward { i >= end } else { i <= end } {
-            let value = vm.get(source, key_of(i));
-            vm.put_any(target, key_of(num::add(i, shift)), value)?;
-            if stays(i) {
+        let mut i = plan.start;
+        for _ in 0..plan.work {
+            if (plan.backward && i < first) || (!plan.backward && i > last) {
+                break;
+            }
+            let value = vm.get(source, Value::int(move_key(i)));
+            vm.put_any(
+                target,
+                Value::int(move_key(num::add(i, plan.difference))),
+                value,
+            )?;
+            let next = num::add(i, plan.step);
+            if next == i {
                 vm.pay(u64::MAX)?;
             }
-            i = num::add(i, step);
+            i = next;
         }
     }
     vm.ret(a, &[target])
-}
-
-fn key_of(i: f64) -> Value {
-    Value::int(i64::from(num::to_int32_indefinite(i)))
 }

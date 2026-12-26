@@ -438,19 +438,17 @@ fn unpack(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         SlotVal::Nil => vm.heap.table(table).border() as i64,
         _ => vm.check_integer(args, 2)?,
     };
-    if first > last {
+    let count =
+        luagee_core::table::plan_unpack(first, last, MAX_RESULTS).map_err(|msg| vm.error(msg))?;
+    if count == 0 {
         return Ok(0);
     }
-    let count = (last as i128 - first as i128 + 1) as u128;
-    if count >= MAX_RESULTS as u128 {
-        return Err(vm.error("too many results to unpack"));
-    }
-    vm.charge_fuel(count as u64)?;
+    vm.charge_fuel(fuel::table_unpack(count))?;
     for i in first..=last {
         let value = vm.heap.tables.get(table).get_int(i, &vm.heap.hasher);
         vm.push(value)?;
     }
-    Ok(count as usize)
+    Ok(count)
 }
 
 // --- loading -------------------------------------------------------------------------------------------------

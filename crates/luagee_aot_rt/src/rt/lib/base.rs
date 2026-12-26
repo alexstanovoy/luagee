@@ -13,7 +13,7 @@ use super::super::call::{Args, Entry};
 use super::super::dynamic::Loader;
 use super::super::error::{Kind, R, Thrown};
 use super::super::facts::USER_METAS;
-use super::super::fuel::{BYTES, VALUES};
+use super::super::fuel::BYTES;
 use super::super::table::PROXY;
 use super::super::value::{FALSE, NIL, TRUE, Value};
 use super::super::{NATIVE, Tm, UserData, Vm, num};
@@ -671,9 +671,9 @@ impl Vm {
     pub fn unpacked<const N: usize>(&mut self, t: Value) -> R<[Value; N]> {
         let count = self.t(t).border() as usize;
         if count >= MAX_RESULTS {
-            return Err(self.error("too many results to unpack"));
+            return Err(self.error(luagee_core::table::ERR_UNPACK_TOO_MANY));
         }
-        self.spend(count / VALUES);
+        self.pay(fuel::table_unpack(count))?;
         let items = &self.tables[t.at()].arr;
         Ok(std::array::from_fn(|i| match items.get(i) {
             Some(value) if i < count => *value,
@@ -683,15 +683,12 @@ impl Vm {
 
     /// Puts `t[first..=last]` at `stack[base..]`.
     pub fn unpack(&mut self, t: Value, first: i64, last: i64, base: usize) -> R<usize> {
-        if first > last {
+        let count = luagee_core::table::plan_unpack(first, last, MAX_RESULTS)
+            .map_err(|msg| self.error(msg))?;
+        if count == 0 {
             return Ok(0);
         }
-        let count = last.wrapping_sub(first).wrapping_add(1) as u64;
-        if count == 0 || count >= MAX_RESULTS as u64 {
-            return Err(self.error("too many results to unpack"));
-        }
-        let count = count as usize;
-        self.spend(count / VALUES);
+        self.pay(fuel::table_unpack(count))?;
         self.reserve(count + base.saturating_sub(self.top))?;
         let table = &self.tables[t.at()];
         let from = num::place(first);

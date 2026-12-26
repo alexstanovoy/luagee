@@ -10,22 +10,20 @@
 
 use std::sync::Arc;
 
-use super::wire;
+use super::wire::{
+    self, MAX_INITIAL_HINT, MIN_BUFFER_CAP, TableHeader, WireError, WireToken,
+    decode_table_after_meta, decode_token, encode_dict_ref, encode_number, encode_string_header,
+    encode_table_header, format_bad_concat, format_bad_put_value, format_cannot_serialize,
+};
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::{ALLOCATION_FUEL, Args, LuaError, VALUES_PER_FUEL, Vm, VmBuf};
+use crate::vm::{ALLOCATION_FUEL, Args, LuaError, Vm, VmBuf};
 use crate::{Limit, work};
+use luagee_core::fuel;
 
 /// Fixed platform-independent base byte count for a `StringBuffer` payload (so `Lua::memory()` is identical
 /// across 64-bit native and 32-bit `wasm32` targets).
 const BUFFER_BASE_BYTES: usize = 96;
-
-/// Minimum backing capacity when growing an owned buffer (matches LuaJIT's `LJ_MIN_SBUF`).
-const MIN_BUFFER_CAP: usize = 32;
-
-/// Upper bound on the initial size hint accepted by `buffer.new(size)` so a script cannot pre-reserve huge unused
-/// storage; actual writes still grow up to `min(limits.string_length, limits.memory)`.
-const MAX_INITIAL_HINT: usize = 1 << 12;
 
 enum Backing {
     Owned(Vec<u8>),
@@ -191,18 +189,13 @@ fn check_strict_string(vm: &mut Vm, args: Args, i: usize) -> Result<LocalHandle,
     }
 }
 
-/// Strict LuaJIT `lj_lib_checkintrange`: requires an actual number in `[min, max]` without string coercion.
-fn check_int_range(vm: &mut Vm, args: Args, i: usize, min: i32, max: i32) -> Result<i32, LuaError> {
+/// Strict LuaJIT `lj_lib_checkintrange`: requires an actual number in `[0, MAX_SIZE]` without string coercion.
+fn check_size(vm: &mut Vm, args: Args, i: usize) -> Result<usize, LuaError> {
     vm.check_args(args)?;
     let SlotVal::Number(n) = vm.arg_slot(args, i) else {
         return Err(vm.arg_type_error(args, i, "number"));
     };
-    let v = number::to_int32_indefinite(n);
-    if v >= min && v <= max {
-        Ok(v)
-    } else {
-        Err(vm.arg_error(args, i, "number out of range"))
-    }
+    wire::check_size(n).map_err(|msg| vm.arg_error(args, i, msg))
 }
 
 // --- backing storage management (bounded & accounted) --------------------------------------------------------
@@ -252,7 +245,7 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
         }
         // Compact in-place when unread slack is at least 1/8 of capacity (matches `lj_buf_more2`).
         if required_live <= cur_cap && read_pos >= (cur_cap >> 3) {
-            vm.charge_fuel(1 + (live_len / 16) as u64)?;
+            vm.charge_fuel(fuel::buffer_relocate(live_len))?;
             work::visit(work::Work::Bytes, live_len);
             let buf = buf_mut(vm, id);
             if let Backing::Owned(vec) = &mut buf.backing {
@@ -298,7 +291,7 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
     }
 
     // Pay fuel for relocating live bytes before allocating.
-    vm.charge_fuel(1 + (live_len / 16) as u64)?;
+    vm.charge_fuel(fuel::buffer_relocate(live_len))?;
     work::visit(work::Work::Bytes, live_len);
 
     // Account new capacity in heap memory BEFORE host allocation.
@@ -325,7 +318,7 @@ fn buf_append_bytes(vm: &mut Vm, id: LocalHandle, bytes: &[u8]) -> Result<(), Lu
     if bytes.is_empty() {
         return Ok(());
     }
-    vm.charge_fuel((bytes.len() / 16) as u64)?;
+    vm.charge_fuel(fuel::copy_bytes(bytes.len()))?;
     work::visit(work::Work::Bytes, bytes.len());
     buf_prepare_write(vm, id, bytes.len())?;
     let buf = buf_mut(vm, id);
@@ -397,7 +390,7 @@ fn prepare_dict(
     if len == 0 {
         return Ok(None);
     }
-    vm.charge_fuel(1 + (len / VALUES_PER_FUEL) as u64)?;
+    vm.charge_fuel(fuel::buffer_dict_header(len))?;
     let mut vm = vm.root_guard();
     let dst = vm.allocate_table(len, len)?;
     vm.push_root(SlotVal::Table(dst))?;
@@ -417,7 +410,7 @@ fn prepare_dict(
         } else if val == SlotVal::Boolean(false) {
             vm.raw_set_checked(dst, SlotVal::Number(i as f64), SlotVal::Boolean(false))?;
         } else {
-            return Err(vm.error("bad options table"));
+            return Err(vm.error(wire::ERR_BAD_OPTIONS));
         }
     }
     Ok(Some(dst))
@@ -432,7 +425,7 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if args.count > 0 && !matches!(vm.arg_slot(args, 0), SlotVal::Table(_)) {
         opt_arg = 1;
         if vm.arg_slot(args, 0) != SlotVal::Nil {
-            size = check_int_range(vm, args, 0, 0, wire::MAX_SIZE)? as usize;
+            size = check_size(vm, args, 0)?;
         }
     }
     let mut vm = vm.root_guard();
@@ -499,7 +492,7 @@ fn buffer_decode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let mut pos = 0usize;
     let value = serialize_get(vm, &bytes, &mut pos, None, None, wire::DEPTH)?;
     if pos != bytes.len() {
-        return Err(vm.error("left-over data in buffer"));
+        return Err(vm.error(wire::ERR_LEFT_OVER_DATA));
     }
     vm.results_slots(&[value])
 }
@@ -528,7 +521,7 @@ fn method_reset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn method_skip(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
-    let n = check_int_range(vm, args, 1, 0, wire::MAX_SIZE)? as usize;
+    let n = check_size(vm, args, 1)?;
     let buf = buf_mut(vm, id);
     let len = buf.len();
     if n < len {
@@ -593,7 +586,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 SlotVal::Userdata(_) if is_buffer(&vm, value).is_some() => {
                     let other_id = is_buffer(&vm, value).expect("checked buffer");
                     if other_id == id {
-                        return Err(vm.arg_error(args, arg, "cannot put buffer into itself"));
+                        return Err(vm.arg_error(args, arg, wire::ERR_PUT_SELF));
                     }
                     let other_len = buf_ref(&vm, other_id).len();
                     if other_len > 0 {
@@ -606,7 +599,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                         if let Some((arc, read)) = cow {
                             buf_append_bytes(&mut vm, id, &arc[read..read + other_len])?;
                         } else {
-                            vm.charge_fuel((other_len / 16) as u64)?;
+                            vm.charge_fuel(fuel::copy_bytes(other_len))?;
                             work::visit(work::Work::Bytes, other_len);
                             buf_prepare_write(&mut vm, id, other_len)?;
                             let mut chunk = [0u8; 4096];
@@ -635,12 +628,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 }
                 _ => {
                     // Preserve type name of the returned value on failed retry (matches LuaJIT `lib_buffer.c:143`).
-                    let got = value.type_name();
-                    return Err(vm.arg_error(
-                        args,
-                        arg,
-                        &format!("string/number/__tostring expected, got {got}"),
-                    ));
+                    return Err(vm.arg_error(args, arg, &format_bad_put_value(value.type_name())));
                 }
             }
         }
@@ -663,7 +651,7 @@ fn method_get(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     let count = if args.count <= 1 { 1 } else { args.count - 1 };
     if count >= super::base::MAX_RESULTS {
-        return Err(vm.error("too many results"));
+        return Err(vm.error(wire::ERR_TOO_MANY_RESULTS));
     }
     let mut vm = vm.root_guard();
     vm.push_root(SlotVal::Userdata(id))?;
@@ -686,7 +674,7 @@ fn method_get(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.charge_fuel(1)?;
         let want = match vm.arg_slot(args, arg) {
             SlotVal::Nil => usize::MAX,
-            _ => check_int_range(&mut vm, args, arg, 0, wire::MAX_SIZE)? as usize,
+            _ => check_size(&mut vm, args, arg)?,
         };
         let avail = buf_ref(&vm, id).len();
         let take = want.min(avail);
@@ -730,10 +718,7 @@ fn method_concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let res = vm.call_meta(handler, &[left, right])?;
             return vm.results_slots(&[res]);
         }
-        return Err(vm.error(format!(
-            "attempt to concatenate a {} value",
-            left.type_name()
-        )));
+        return Err(vm.error(format_bad_concat(left.type_name())));
     }
     if !is_concat_operand(vm, right) {
         let handler = vm.metamethod(right, vm.names.concat);
@@ -741,10 +726,7 @@ fn method_concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let res = vm.call_meta(handler, &[left, right])?;
             return vm.results_slots(&[res]);
         }
-        return Err(vm.error(format!(
-            "attempt to concatenate a {} value",
-            right.type_name()
-        )));
+        return Err(vm.error(format_bad_concat(right.type_name())));
     }
     let result = vm.with_buf(|vm, out| {
         for operand in [left, right] {
@@ -902,20 +884,10 @@ impl EncodeSink for BufferSink {
     }
 }
 
-fn write_u124(vm: &mut Vm, sink: &mut impl EncodeSink, v: u32) -> Result<(), LuaError> {
-    match wire::encode_u124(v) {
-        ([byte, ..], 1) => sink.write_byte(vm, byte),
-        (bytes, count) => sink.write_bytes(vm, &bytes[..count]),
-    }
-}
-
 fn write_string(vm: &mut Vm, sink: &mut impl EncodeSink, s: LocalHandle) -> Result<(), LuaError> {
     let bytes = vm.heap.string_arc(s);
-    let len = u32::try_from(bytes.len()).map_err(|_| vm.string_overflow())?;
-    let tag = wire::TAG_STR
-        .checked_add(len)
-        .ok_or_else(|| vm.string_overflow())?;
-    write_u124(vm, sink, tag)?;
+    let (hdr, count) = encode_string_header(bytes.len()).ok_or_else(|| vm.string_overflow())?;
+    sink.write_bytes(vm, &hdr[..count])?;
     sink.write_bytes(vm, &bytes)
 }
 
@@ -932,63 +904,31 @@ fn serialize_put(
         SlotVal::Nil => sink.write_byte(vm, wire::TAG_NIL as u8),
         SlotVal::Boolean(false) => sink.write_byte(vm, wire::TAG_FALSE as u8),
         SlotVal::Boolean(true) => sink.write_byte(vm, wire::TAG_TRUE as u8),
-        SlotVal::Number(n) => {
-            let bits = if n.is_nan() {
-                number::det::CANON_NAN.to_bits()
-            } else {
-                n.to_bits()
-            };
-            let b = bits.to_le_bytes();
-            sink.write_bytes(
-                vm,
-                &[
-                    wire::TAG_NUM as u8,
-                    b[0],
-                    b[1],
-                    b[2],
-                    b[3],
-                    b[4],
-                    b[5],
-                    b[6],
-                    b[7],
-                ],
-            )
-        }
+        SlotVal::Number(n) => sink.write_bytes(vm, &encode_number(n)),
         SlotVal::String(s) => write_string(vm, sink, s),
         SlotVal::Table(t) => {
             if depth == 0 {
-                return Err(vm.error("too deep to serialize"));
+                return Err(vm.error(wire::ERR_TOO_DEEP));
             }
             let next_depth = depth - 1;
-            let per_fuel = VALUES_PER_FUEL;
-            let affordable = vm.heap.fuel.affordable(per_fuel);
+            let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
             let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable)
             else {
                 return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
             };
-            vm.charge_fuel((visited / per_fuel) as u64)?;
+            vm.charge_fuel(fuel::table_slots_scan(visited))?;
 
             // Metatable dictionary tag (if the table's metatable is whitelisted in `dict_mt`).
             if let (Some(dmt), Some(mt)) = (dict_mt, vm.heap.table(t).metatable) {
                 if let SlotVal::Number(idx) = vm.heap.raw_get(dmt, SlotVal::Table(mt)) {
-                    sink.write_byte(vm, wire::TAG_DICT_META as u8)?;
-                    write_u124(vm, sink, idx as u32)?;
+                    let (ref_bytes, count) = encode_dict_ref(wire::TAG_DICT_META, idx as u32);
+                    sink.write_bytes(vm, &ref_bytes[..count])?;
                 }
             }
 
-            // LuaJIT 1-based array count is `array_end + 1` (slot 0 omitted -> tag +4).
-            let has_array = array_end > 0;
-            let has_hash = live_hash > 0;
-            let tag = wire::TAG_TABLE + u32::from(has_hash) + if has_array { 4 } else { 0 };
-            sink.write_byte(vm, tag as u8)?;
-            if has_array {
-                let narray = u32::try_from(array_end + 1).map_err(|_| vm.string_overflow())?;
-                write_u124(vm, sink, narray)?;
-            }
-            if has_hash {
-                let nhash = u32::try_from(live_hash).map_err(|_| vm.string_overflow())?;
-                write_u124(vm, sink, nhash)?;
-            }
+            let (hdr, hdr_len) =
+                encode_table_header(array_end, live_hash).ok_or_else(|| vm.string_overflow())?;
+            sink.write_bytes(vm, &hdr[..hdr_len])?;
 
             // Array part in deterministic index order `1..=array_end`.
             for i in 0..array_end {
@@ -997,7 +937,7 @@ fn serialize_put(
             }
 
             // Hash part in deterministic insertion order (independent of `Keys::hash`).
-            if has_hash {
+            if live_hash > 0 {
                 let entry_count = vm.heap.table(t).entry_count();
                 for i in 0..entry_count {
                     let (k, v) = vm.heap.table(t).entry(i);
@@ -1006,8 +946,9 @@ fn serialize_put(
                     }
                     if let (Some(dstr), SlotVal::String(ks)) = (dict_str, k) {
                         if let SlotVal::Number(idx) = vm.heap.raw_get(dstr, SlotVal::String(ks)) {
-                            sink.write_byte(vm, wire::TAG_DICT_STR as u8)?;
-                            write_u124(vm, sink, idx as u32)?;
+                            let (ref_bytes, count) =
+                                encode_dict_ref(wire::TAG_DICT_STR, idx as u32);
+                            sink.write_bytes(vm, &ref_bytes[..count])?;
                         } else {
                             write_string(vm, sink, ks)?;
                         }
@@ -1019,7 +960,7 @@ fn serialize_put(
             }
             Ok(())
         }
-        other => Err(vm.error(format!("cannot serialize '{}'", other.type_name()))),
+        other => Err(vm.error(format_cannot_serialize(other.type_name()))),
     }
 }
 
@@ -1032,164 +973,93 @@ fn serialize_get(
     depth: u32,
 ) -> Result<SlotVal, LuaError> {
     vm.charge_fuel(1)?;
-    let Some(mut tp) = wire::decode_u124(input, pos) else {
-        return Err(vm.error("unexpected end of buffer"));
-    };
-    if tp >= wire::TAG_STR {
-        let len = (tp - wire::TAG_STR) as usize;
-        let Some(slice) = input.get(*pos..(*pos).saturating_add(len)) else {
-            return Err(vm.error("unexpected end of buffer"));
-        };
-        *pos += len;
-        return vm.new_string_slot(slice);
-    }
-    match tp {
-        wire::TAG_NIL => Ok(SlotVal::Nil),
-        wire::TAG_FALSE => Ok(SlotVal::Boolean(false)),
-        wire::TAG_TRUE => Ok(SlotVal::Boolean(true)),
-        wire::TAG_INT => {
-            let Some(slice) = input.get(*pos..(*pos).saturating_add(4)) else {
-                return Err(vm.error("unexpected end of buffer"));
-            };
-            *pos += 4;
-            let n = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            Ok(SlotVal::Number(f64::from(n)))
-        }
-        wire::TAG_NUM => {
-            let Some(slice) = input.get(*pos..(*pos).saturating_add(8)) else {
-                return Err(vm.error("unexpected end of buffer"));
-            };
-            *pos += 8;
-            let bits = u64::from_le_bytes([
-                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-            ]);
-            let n = f64::from_bits(bits);
-            Ok(SlotVal::Number(if n.is_nan() {
-                number::det::CANON_NAN
-            } else {
-                n
-            }))
-        }
-        wire::TAG_DICT_STR => {
-            let Some(idx) = wire::decode_u124(input, pos) else {
-                return Err(vm.error("unexpected end of buffer"));
-            };
-            let one_based = i64::from(idx) + 1;
+    match decode_token(input, pos, depth).map_err(|e| vm.error(e.message()))? {
+        WireToken::Nil => Ok(SlotVal::Nil),
+        WireToken::False => Ok(SlotVal::Boolean(false)),
+        WireToken::True => Ok(SlotVal::Boolean(true)),
+        WireToken::Number(n) => Ok(SlotVal::Number(n)),
+        WireToken::String(slice) => vm.new_string_slot(slice),
+        WireToken::DictStr(one_based) => {
             if let Some(dstr) = dict_str {
                 let val = vm.heap.tables.get(dstr).get_int(one_based, &vm.heap.hasher);
                 if matches!(val, SlotVal::String(_)) {
                     return Ok(val);
                 }
             }
-            Err(vm.error(format!("cannot deserialize dictionary index {one_based}")))
+            Err(vm.error(WireError::BadDictIndex(one_based).message()))
         }
-        wire::TAG_TABLE..=wire::TAG_DICT_META => {
-            if depth == 0 {
-                return Err(vm.error("too deep to serialize"));
-            }
-            let next_depth = depth - 1;
-            let mut mt = None;
-            if tp == wire::TAG_DICT_META {
-                let Some(idx) = wire::decode_u124(input, pos) else {
-                    return Err(vm.error("unexpected end of buffer"));
-                };
-                let one_based = i64::from(idx) + 1;
-                let found = dict_mt.and_then(|dmt| {
-                    match vm.heap.tables.get(dmt).get_int(one_based, &vm.heap.hasher) {
+        WireToken::DictMeta(one_based) => {
+            let mt = dict_mt
+                .and_then(
+                    |dmt| match vm.heap.tables.get(dmt).get_int(one_based, &vm.heap.hasher) {
                         SlotVal::Table(t) => Some(t),
                         _ => None,
-                    }
-                });
-                let Some(mt_table) = found else {
-                    return Err(
-                        vm.error(format!("cannot deserialize dictionary index {one_based}"))
-                    );
-                };
-                mt = Some(mt_table);
-                let Some(next_tp) = wire::decode_u124(input, pos) else {
-                    return Err(vm.error("unexpected end of buffer"));
-                };
-                if !(wire::TAG_TABLE..wire::TAG_DICT_META).contains(&next_tp) {
-                    return Err(vm.error(format!("cannot deserialize tag 0x{next_tp:02x}")));
-                }
-                tp = next_tp;
-            }
-            let narray = if tp >= wire::TAG_TABLE + 2 {
-                let Some(n) = wire::decode_u124(input, pos) else {
-                    return Err(vm.error("unexpected end of buffer"));
-                };
-                n as usize
-            } else {
-                0
-            };
-            let nhash = if (tp & 1) != 0 {
-                let Some(n) = wire::decode_u124(input, pos) else {
-                    return Err(vm.error("unexpected end of buffer"));
-                };
-                n as usize
-            } else {
-                0
-            };
-            let one_based_array = tp >= wire::TAG_TABLE + 4;
-            let array_items = if one_based_array {
-                narray.saturating_sub(1)
-            } else {
-                narray
-            };
-
-            // Bound table allocation against remaining bytes BEFORE allocating (each value >= 1 byte,
-            // each hash pair >= 2 bytes) so crafted headers cannot OOM host RAM.
-            let remaining = input.len() - *pos;
-            let min_bytes = (array_items as u64).saturating_add((nhash as u64).saturating_mul(2));
-            if min_bytes > remaining as u64 {
-                return Err(vm.error("unexpected end of buffer"));
-            }
-
-            let alloc_array = if narray > 0 {
-                narray.saturating_sub(1)
-            } else {
-                0
-            };
-            let alloc_hash = nhash.saturating_add(usize::from(narray > 0 && !one_based_array));
-            vm.charge_fuel(ALLOCATION_FUEL)?;
-            let table = vm.allocate_table(alloc_array, alloc_hash)?;
-            if let Some(mt_table) = mt {
-                vm.heap.set_metatable(table, Some(mt_table));
-            }
-            let mut vm = vm.root_guard();
-            vm.push_root(SlotVal::Table(table))?;
-
-            if narray > 0 {
-                let start = usize::from(one_based_array);
-                for i in start..narray {
-                    let elem = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
-                    if !elem.is_nil() {
-                        vm.raw_set_checked(table, SlotVal::Number(i as f64), elem)?;
-                    }
-                }
-            }
-            if nhash > 0 {
-                let key_slot = vm.push_root(SlotVal::Nil)?;
-                for _ in 0..nhash {
-                    let key = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
-                    vm.set_root(key_slot, key);
-                    if key.is_nil() {
-                        return Err(vm.error("table index is nil"));
-                    }
-                    if matches!(key, SlotVal::Number(n) if n.is_nan()) {
-                        return Err(vm.error("table index is NaN"));
-                    }
-                    if vm.heap.raw_get(table, key) != SlotVal::Nil {
-                        return Err(vm.error("duplicate table key"));
-                    }
-                    let val = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
-                    vm.raw_set_checked(table, key, val)?;
-                }
-            }
-            Ok(SlotVal::Table(table))
+                    },
+                )
+                .ok_or_else(|| vm.error(WireError::BadDictIndex(one_based).message()))?;
+            let header = decode_table_after_meta(input, pos).map_err(|e| vm.error(e.message()))?;
+            deserialize_table(
+                vm,
+                input,
+                pos,
+                dict_str,
+                dict_mt,
+                Some(mt),
+                header,
+                depth - 1,
+            )
         }
-        other => Err(vm.error(format!("cannot deserialize tag 0x{other:02x}"))),
+        WireToken::Table(header) => {
+            deserialize_table(vm, input, pos, dict_str, dict_mt, None, header, depth - 1)
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deserialize_table(
+    vm: &mut Vm,
+    input: &[u8],
+    pos: &mut usize,
+    dict_str: Option<LocalHandle>,
+    dict_mt: Option<LocalHandle>,
+    mt: Option<LocalHandle>,
+    header: TableHeader,
+    next_depth: u32,
+) -> Result<SlotVal, LuaError> {
+    vm.charge_fuel(ALLOCATION_FUEL)?;
+    let table = vm.allocate_table(header.alloc_array, header.alloc_hash)?;
+    if let Some(mt_table) = mt {
+        vm.heap.set_metatable(table, Some(mt_table));
+    }
+    let mut vm = vm.root_guard();
+    vm.push_root(SlotVal::Table(table))?;
+    if header.items > 0 {
+        for i in header.first..header.items {
+            let elem = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
+            if !elem.is_nil() {
+                vm.raw_set_checked(table, SlotVal::Number(i as f64), elem)?;
+            }
+        }
+    }
+    if header.keys > 0 {
+        let key_slot = vm.push_root(SlotVal::Nil)?;
+        for _ in 0..header.keys {
+            let key = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
+            vm.set_root(key_slot, key);
+            if key.is_nil() {
+                return Err(vm.error(wire::ERR_NIL_KEY));
+            }
+            if matches!(key, SlotVal::Number(n) if n.is_nan()) {
+                return Err(vm.error(wire::ERR_NAN_KEY));
+            }
+            if vm.heap.raw_get(table, key) != SlotVal::Nil {
+                return Err(vm.error(wire::ERR_DUPLICATE_KEY));
+            }
+            let val = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
+            vm.raw_set_checked(table, key, val)?;
+        }
+    }
+    Ok(SlotVal::Table(table))
 }
 
 #[cfg(test)]
