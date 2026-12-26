@@ -1,7 +1,7 @@
 //! Finds sources and makes functions of them, as the interpreter's library does.
 
-use luagee::aot::{Tree, chunk_id, module_name, parse, shown};
-use luagee::{Error, Keys, Limit, Limits, Lua, ModuleName};
+use luagee_core::{Limit, Limits, ModuleName, chunk_id, module_name, shown};
+use luagee_syntax::{CheckError, ParsedChunk, parse_and_check};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
@@ -17,7 +17,7 @@ const SOURCE: usize = 4;
 
 /// How large the unit of a source gets: most instructions take no more than half of what the part of the tree they are
 /// made of is counted as. Functions, loops and the ends of assignments have more to them than is written there.
-fn estimate(source: &[u8], tree: &Tree) -> usize {
+fn estimate(source: &[u8], tree: &ParsedChunk) -> usize {
     let count = |word: &[u8]| source.windows(word.len()).filter(|w| *w == word).count();
     tree.size / 2 + 128 * (count(b"function") + count(b"for")) + 64 * count(b"=")
 }
@@ -39,7 +39,7 @@ const PATH: &str = "LUAGEE_AOT_PATH";
 
 /// Where a process finds its files.
 #[cfg(feature = "fs")]
-fn folders(limits: &Limits) -> impl luagee::Loader + 'static {
+fn folders(limits: &Limits) -> impl luagee_core::Loader + 'static {
     let paths = std::env::var_os(PATH).unwrap_or_default();
     let folders: Vec<std::path::PathBuf> = if cfg!(target_family = "wasm") {
         // The standard library knows no lists of paths there.
@@ -51,17 +51,17 @@ fn folders(limits: &Limits) -> impl luagee::Loader + 'static {
     let size = limits.module_size as u64;
     // No path is no folder, and not the one the process happens to be in.
     let folders = folders.iter().filter(|path| !path.as_os_str().is_empty());
-    let loaders = folders.filter_map(|folder| luagee::FolderLoader::new(folder, size).ok());
+    let loaders = folders.filter_map(|folder| luagee_core::FolderLoader::new(folder, size).ok());
     let mut loaders: Vec<_> = loaders.collect();
     move |module: &ModuleName| {
         let mut sources = loaders.iter_mut();
-        sources.find_map(|folder| luagee::Loader::load(folder, module))
+        sources.find_map(|folder| luagee_core::Loader::load(folder, module))
     }
 }
 
 /// A runtime without files has none.
 #[cfg(not(feature = "fs"))]
-fn folders(_: &Limits) -> impl luagee::Loader + 'static {
+fn folders(_: &Limits) -> impl luagee_core::Loader + 'static {
     |_: &ModuleName| None
 }
 
@@ -77,16 +77,38 @@ pub(super) fn call(vm: &mut Vm, loader: Loader, a: Args) -> R<usize> {
 
 // --- sources ------------------------------------------------------------------------------------------------
 
-/// Makes a function of a source with a name.
+/// Makes a function of a source with a name, parsing and validating it once via `luagee_syntax`.
 pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     let shown = chunk_id(vm.bytes(name, &mut [0; 8]));
-    if let Err(fault) = check(vm, source, &shown)? {
-        return Ok(Err(fault));
+    if source.first() == Some(&0x1b) {
+        return Ok(Err(Fault {
+            line: 0,
+            message: format!("{shown}: cannot load bytecode: only source text is accepted"),
+        }));
     }
-    // The interpreter took the source, so all that can be wrong with it is that its tree has no room any more.
+    if source.len() > vm.x.limits.module_size {
+        return Err(vm.end(Limit::ModuleSize));
+    }
+    let scripts_loaded = vm.x.loads.scripts_loaded.saturating_add(source.len());
+    if scripts_loaded > vm.x.limits.scripts_size {
+        return Err(vm.end(Limit::ScriptsSize));
+    }
+    if vm.x.loads.modules_loaded >= vm.x.limits.module_count {
+        return Err(vm.end(Limit::ModuleCount));
+    }
+    vm.x.loads.scripts_loaded = scripts_loaded;
+    vm.x.loads.modules_loaded += 1;
+
     let limits = vm.x.limits.with_memory(vm.memory_left());
-    let Ok(tree) = parse(source, &limits) else {
-        return Err(vm.out_of_memory());
+    let tree = match parse_and_check(source, &limits) {
+        Ok(tree) => tree,
+        Err(CheckError::Limit(limit)) => return Err(vm.end(limit)),
+        Err(err) => {
+            let (line, message) = err
+                .format_for_chunk(&shown)
+                .expect("non-limit error formats for chunk");
+            return Ok(Err(Fault { line, message }));
+        }
     };
     let slot = vm.x.loads.next();
     let both = tree.size.saturating_add(estimate(source, &tree));
@@ -104,51 +126,6 @@ fn load_paid(vm: &mut Vm, source: &[u8], name: Value) -> R<Result<Value, String>
     vm.pay(1 + source.len() / SOURCE)?;
     let loaded = load(vm, source, name)?;
     Ok(loaded.map_err(|fault| fault.message))
-}
-
-/// Has the interpreter compile a source. It counts what it is given over the program's whole life, and has the memory
-/// that is left, besides what it holds already.
-fn check(vm: &mut Vm, source: &[u8], shown: &str) -> R<Result<(), Fault>> {
-    let room = vm.memory_left().saturating_add(vm.x.loads.interpreter_size);
-    let limits = vm.x.limits.with_memory(room.max(Limits::MIN_MEMORY));
-    let mut interpreter = match vm.x.loads.interpreter.take() {
-        Some(interpreter) => interpreter,
-        None => {
-            let keys = Keys {
-                hash: [0; 2],
-                random: 0,
-            };
-            // It runs nothing, so it needs no library.
-            let made = Lua::new_empty(limits, keys);
-            Box::new(made.map_err(|error| refused(vm, &error))?)
-        }
-    };
-    let Some(lua) = interpreter.downcast_mut::<Lua>() else {
-        unreachable!("it was made here");
-    };
-    let checked = lua.set_limits(limits).and_then(|()| {
-        lua.load(shown, source)?;
-        Ok(())
-    });
-    // Its functions are never called.
-    let collected = lua.collect();
-    let size = lua.memory();
-    let before = std::mem::replace(&mut vm.x.loads.interpreter_size, size);
-    vm.x.loads.interpreter = Some(interpreter);
-    vm.count_aside(size as isize - before as isize);
-    match checked.and(collected) {
-        Ok(()) => Ok(Ok(())),
-        Err(Error::Syntax { line, message, .. }) => Ok(Err(Fault { line, message })),
-        Err(error) => Err(refused(vm, &error)),
-    }
-}
-
-/// What the interpreter ended with: a limit of its own is one of the program's.
-fn refused(vm: &mut Vm, error: &Error) -> Thrown {
-    match error {
-        Error::Limit(limit) => vm.end(*limit),
-        error => vm.error(error.to_string()),
-    }
 }
 
 /// What a name leads to.
@@ -429,7 +406,7 @@ fn module(vm: &mut Vm, a: Args) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::super::super::{HOLLOW, Vm};
-    use super::{compile, estimate, parse};
+    use super::{compile, estimate, parse_and_check};
 
     #[test]
     fn a_unit_takes_no_more_than_it_was_estimated_to_before_it_was_made() {
@@ -457,8 +434,8 @@ mod tests {
         ];
         let mut vm = Vm::new(&HOLLOW, 0);
         for source in sources {
-            let tree = parse(source.as_bytes(), &vm.x.limits);
-            let tree = tree.unwrap_or_else(|(line, message)| panic!("{line}: {message}"));
+            let tree = parse_and_check(source.as_bytes(), &vm.x.limits)
+                .unwrap_or_else(|err| panic!("{err:?}"));
             let (most, name) = (estimate(source.as_bytes(), &tree), vm.str(b"=name"));
             let unit = compile(&mut vm, 0, name, "name".to_owned(), tree);
             assert!(

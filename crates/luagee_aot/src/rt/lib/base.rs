@@ -1,7 +1,8 @@
 //! The base library. What loads code is the compiler's, or is with [`dynamic`](super::super::dynamic) where that does
 //! not know the code.
 
-use luagee::aot::{module_name, shown};
+use luagee_core::number::parse_in_base;
+use luagee_core::{ModuleName, module_name, shown};
 
 use super::super::call::{Args, Entry};
 use super::super::dynamic::Loader;
@@ -130,7 +131,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     if loader == NIL {
         let text = vm.text(name)?;
-        let too_long = text.len() > luagee::ModuleName::MAX_LENGTH;
+        let too_long = text.len() > ModuleName::MAX_LENGTH;
         let dot = if too_long { b'.' } else { b'/' };
         let path = text.iter().map(|b| if *b == b'.' { dot } else { *b });
         let path: Vec<u8> = path.collect();
@@ -639,7 +640,7 @@ fn tonumber(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if !(2..=36).contains(&base) {
         return Err(vm.arg_error(1, "base out of range"));
     }
-    let n = luagee::aot::parse_in_base(vm.bytes(s, &mut [0; 8]), base as u32);
+    let n = parse_in_base(vm.bytes(s, &mut [0; 8]), base as u32);
     vm.ret(a, &[n.map_or(NIL, Value::num)])
 }
 

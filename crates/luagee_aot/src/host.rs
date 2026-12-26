@@ -15,7 +15,7 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use luagee::{
+pub use luagee_core::{
     Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError, number,
 };
 
@@ -584,7 +584,7 @@ impl Vm<'_> {
 
     /// What names a compiled function in a message.
     fn place(&self, proto: &Proto) -> String {
-        let source = luagee::aot::chunk_id(self.vm.x.program.texts.get(proto.source));
+        let source = luagee_core::chunk_id(self.vm.x.program.texts.get(proto.source));
         format!("the function at {source}:{}", proto.line)
     }
 
@@ -766,7 +766,7 @@ impl Lua {
     #[must_use]
     pub fn open(program: &'static Program, limits: Limits, keys: Keys) -> Lua {
         let mut vm = rt::Vm::new(program, keys.hash[0] ^ keys.hash[1].rotate_left(32));
-        vm.x.random = luagee::aot::Random::new(keys.random);
+        vm.x.random = luagee_core::Random::new(keys.random);
         vm.set_limits(&limits);
         Lua {
             vm,

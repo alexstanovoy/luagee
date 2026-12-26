@@ -28,6 +28,7 @@ fs = ["luagee_core/fs"]
 
 [dependencies]
 luagee_core = { version = "1.0.1", path = "../luagee_core", default-features = false }
+luagee_syntax = { version = "1.0.1", path = "../luagee_syntax", default-features = false }
 
 [lints]
 workspace = true

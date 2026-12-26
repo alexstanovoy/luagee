@@ -1,6 +1,6 @@
 //! Lua 5.3's `utf8` library.
 
-use luagee::aot::{is_cont, posrelat, utf8_decode};
+use luagee_core::utf8::{is_cont, posrelat, utf8_decode};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};

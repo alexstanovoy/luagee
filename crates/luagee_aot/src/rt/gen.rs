@@ -6,8 +6,7 @@ use super::explain::Explaining;
 use super::memory::bytes_of;
 use super::value::{NIL, Value};
 use super::{Limits, MARGIN, MathMode, Tm, Vm, fuel, lib};
-use luagee::Limit;
-use luagee::aot::shown;
+use luagee_core::{Limit, module_name, shown};
 
 /// Where a `pairs` loop is: a position, good as long as the array part keeps its length.
 #[derive(Clone, Copy, Debug)]
@@ -251,7 +250,7 @@ impl Vm {
         let mut scratch = [0; 8];
         let name = self.bytes(given, &mut scratch);
         let shown = shown(name);
-        let why = luagee::aot::module_name(name).err();
+        let why = module_name(name).err();
         let why = why.unwrap_or_else(|| format!("module '{shown}' not found"));
         let text = if opening {
             format!("cannot open '{shown}': {why}")
@@ -351,7 +350,7 @@ pub fn run(
         body();
     }
     // Lua's calls nest deeper than a main thread's stack may be. Pages it never reaches cost nothing.
-    let stack = crate::host::stack_size(&luagee::Limits::DEFAULT);
+    let stack = crate::host::stack_size(&Limits::DEFAULT);
     let thread = std::thread::Builder::new().stack_size(stack).spawn(body);
     match thread.map(std::thread::JoinHandle::join) {
         Ok(Ok(())) => std::process::ExitCode::SUCCESS,

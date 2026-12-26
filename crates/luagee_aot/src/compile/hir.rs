@@ -7,8 +7,9 @@
 use std::rc::Rc;
 
 use super::map::HashSet;
-use luagee::aot::{self as ast, ExprKind, FunctionBody, Statement};
-pub use luagee::aot::{BinOp, UnOp};
+use luagee_core::{Limits, chunk_id};
+use luagee_syntax::{self as ast, CheckError, ExprKind, FunctionBody, Statement, parse_and_check};
+pub use luagee_syntax::{BinOp, UnOp};
 
 pub type Name = Rc<[u8]>;
 pub type VarId = usize;
@@ -358,30 +359,24 @@ pub struct Hir {
     pub exprs: usize,
     pub labels: usize,
     /// What the interpreter accepts of a source.
-    pub limits: luagee::Limits,
+    pub limits: Limits,
 }
 
 impl Hir {
-    /// Adds a chunk the interpreter accepts; its function is returned.
+    /// Adds a chunk parsed and validated once via `luagee_syntax`; its function is returned.
     pub fn add_chunk(&mut self, source: &[u8], name: &[u8]) -> Result<FuncId, String> {
         let limits = self.limits;
-        let mut lua = luagee::Lua::new(
-            limits,
-            luagee::Keys {
-                hash: [0, 0],
-                random: 0,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let shown = ast::chunk_id(name);
-        // The interpreter's own compiler words every error, those only it finds (a `goto` into a scope) included.
-        let worded = |line, message| format!("{shown}:{line}: {message}");
-        match lua.load(&shown, source) {
-            Ok(_) => {}
-            Err(luagee::Error::Syntax { message, .. }) => return Err(message),
-            Err(e) => return Err(e.to_string()),
-        }
-        let tree = ast::parse(source, &limits).map_err(|(line, message)| worded(line, message))?;
+        let shown = chunk_id(name);
+        let tree = match parse_and_check(source, &limits) {
+            Ok(tree) => tree,
+            Err(CheckError::Limit(limit)) => return Err(limit.to_string()),
+            Err(err) => {
+                let (_, message) = err
+                    .format_for_chunk(&shown)
+                    .expect("non-limit error formats for chunk");
+                return Err(message);
+            }
+        };
         self.chunks.push(Chunk {
             source: name.into(),
             shown,
@@ -818,7 +813,7 @@ impl Lower<'_> {
             ExprKind::Unary(UnOp::Neg, a) => match self.expr(a) {
                 Expr {
                     kind: Kind::Num(n), ..
-                } => Kind::Num(luagee::number::neg(n)),
+                } => Kind::Num(luagee_core::number::neg(n)),
                 a => Kind::Neg(Box::new(a)),
             },
             ExprKind::Name(name) => match self.resolve(name) {

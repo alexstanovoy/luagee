@@ -479,7 +479,7 @@ fn a_closure_the_call_cannot_pay_for_copies_no_cells() {
 /// however long the rest of the source is.
 #[test]
 fn a_compile_whose_fuel_ends_stops_reading_tokens_where_it_ends() {
-    use crate::parser::TOKEN_FUEL;
+    use luagee_syntax::TOKEN_FUEL;
     let row: Row = (
         "tokens",
         "local src = string.rep(';', n)",

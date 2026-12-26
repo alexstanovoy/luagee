@@ -62,7 +62,7 @@ impl Folders {
 
     fn find(&self, paths: &[String], name: &str) -> Option<Source> {
         let read = |root: &Path, path: &String| {
-            let within = path.parse::<luagee::ModuleName>().is_ok();
+            let within = path.parse::<luagee_core::ModuleName>().is_ok();
             let path = root.join(path).canonicalize().ok().filter(|_| within)?;
             let inside = path.starts_with(root.canonicalize().ok()?);
             std::fs::read(path).ok().filter(|_| inside)
@@ -81,7 +81,7 @@ impl Folders {
             .rsplit_once('/')
             .map_or(("", stem), |(folder, start)| (folder, start));
         let mut found = Vec::new();
-        if !folder.is_empty() && folder.parse::<luagee::ModuleName>().is_err() {
+        if !folder.is_empty() && folder.parse::<luagee_core::ModuleName>().is_err() {
             return found;
         }
         for entry in self
@@ -168,7 +168,7 @@ impl Error {
 impl Error {
     /// What is wrong with a source that does not parse: the interpreter's words begin with the place.
     fn unparsed(source: &Source, worded: &str) -> Error {
-        let file = luagee::aot::chunk_id(&source.name);
+        let file = luagee_core::chunk_id(&source.name);
         let placed = worded
             .strip_prefix(&file)
             .and_then(|rest| rest.strip_prefix(':')?.split_once(": "));
@@ -267,7 +267,7 @@ pub fn compile(
         _ => World::AsNeeded,
     };
     in_world(world, resolver, |resolver, open| {
-        let (hir, functions) = read(&[main], luagee::Limits::default())?;
+        let (hir, functions) = read(&[main], luagee_core::Limits::default())?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
         meet(&mut flow, open, options);
         finish(flow, options)
@@ -282,7 +282,10 @@ fn meet(flow: &mut flow::Flow<'_>, open: bool, options: &emit::Options) {
 }
 
 /// Reads the sources a program begins with: the function of each.
-fn read(sources: &[&Source], limits: luagee::Limits) -> Result<(Hir, Vec<FuncId>), Vec<Error>> {
+fn read(
+    sources: &[&Source],
+    limits: luagee_core::Limits,
+) -> Result<(Hir, Vec<FuncId>), Vec<Error>> {
     let mut hir = Hir {
         limits,
         ..Hir::default()
@@ -365,7 +368,7 @@ impl fmt::Display for Shown<'_> {
         match &e.kind {
             Kind::Nil => write!(f, "nil"),
             Kind::Bool(b) => write!(f, "{b}"),
-            Kind::Num(n) => write!(f, "{}", luagee::number::format(*n)),
+            Kind::Num(n) => write!(f, "{}", luagee_core::number::format(*n)),
             Kind::Str(s) => write!(f, "{:?}", text(s)),
             Kind::Dots => write!(f, "..."),
             Kind::Func(_) => write!(f, "function"),

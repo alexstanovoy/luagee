@@ -4,27 +4,17 @@
 //! nesting is bounded by `Limits::syntax_depth`; left-associative chains (`a + b + c ...`) are loops and nest nothing.
 //! Every node is counted against a byte budget, so a source cannot build an unbounded tree.
 
-use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
-use crate::compiler::ScopeIndex;
-use crate::lexer::{Lexer, SyntaxError, Token};
-use crate::work::{self, Work};
-use crate::{Limit, LuaError};
-use luagee_core::Fuel;
+use luagee_core::work::{NoWork, Work, WorkSink};
+use luagee_core::{Fuel, Limit, shown};
 
-pub(crate) enum ParseError {
+use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
+use crate::lexer::{Lexer, SyntaxError, Token};
+use crate::scope::ScopeIndex;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
     Syntax(SyntaxError),
     Limit(Limit),
-}
-
-impl ParseError {
-    pub(crate) fn from_limit(error: LuaError) -> Self {
-        match error {
-            LuaError::Limit(limit) => ParseError::Limit(limit),
-            LuaError::Runtime(_) => {
-                unreachable!("limit-bounded compiler work only fails at a limit")
-            }
-        }
-    }
 }
 
 impl From<SyntaxError> for ParseError {
@@ -33,11 +23,17 @@ impl From<SyntaxError> for ParseError {
     }
 }
 
+impl From<Limit> for ParseError {
+    fn from(limit: Limit) -> Self {
+        ParseError::Limit(limit)
+    }
+}
+
 type Parse<T> = Result<T, ParseError>;
 
 /// How a local declaration is captured by nested functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CaptureMode {
+pub enum CaptureMode {
     /// Never referenced by a nested function.
     None,
     /// Captured by a nested function and read-only in Lua after initialization. Frame reads may be cached.
@@ -66,12 +62,12 @@ impl CaptureTracker {
         }
     }
 
-    fn declare(&mut self, name: &Name) -> usize {
+    fn declare(&mut self, name: &Name, work: &mut impl WorkSink) -> usize {
         let id = self.captured.len();
         self.captured.push(false);
         self.mutated.push(false);
         let function = self.functions.len() - 1;
-        self.scope.declare(name, (function, id));
+        self.scope.declare(name, (function, id), work);
         self.functions
             .last_mut()
             .expect("a function")
@@ -96,7 +92,7 @@ impl CaptureTracker {
             .push(Vec::new());
     }
 
-    fn end_block(&mut self) {
+    fn end_block(&mut self, work: &mut impl WorkSink) {
         let block = self
             .functions
             .last_mut()
@@ -104,25 +100,25 @@ impl CaptureTracker {
             .pop()
             .expect("a block");
         for name in block.iter().rev() {
-            self.scope.end(name);
+            self.scope.end(name, work);
         }
     }
 
-    fn begin_function(&mut self, params: &[Name]) {
+    fn begin_function(&mut self, params: &[Name], work: &mut impl WorkSink) {
         self.functions.push(vec![Vec::new()]);
         for param in params {
-            self.declare(param);
+            self.declare(param, work);
         }
     }
 
-    fn end_function(&mut self) {
-        self.end_block();
+    fn end_function(&mut self, work: &mut impl WorkSink) {
+        self.end_block(work);
         self.functions.pop();
     }
 
-    fn reference(&mut self, name: &Name) {
+    fn reference(&mut self, name: &Name, work: &mut impl WorkSink) {
         let current = self.functions.len() - 1;
-        work::visit(Work::Names, 1);
+        work.visit(Work::Names, 1);
         if let Some(&(function, id)) = self.scope.innermost(name) {
             if function != current {
                 self.captured[id] = true;
@@ -149,7 +145,7 @@ impl CaptureTracker {
     }
 }
 
-pub(crate) struct Parser<'a, 'f> {
+struct Parser<'a, 'f, W: WorkSink> {
     lexer: Lexer<'a>,
     /// The fuel of the call that compiles, which each token read spends.
     fuel: &'f mut Fuel,
@@ -166,6 +162,7 @@ pub(crate) struct Parser<'a, 'f> {
     /// Bytes of tree the parser may still build.
     budget: usize,
     captures: CaptureTracker,
+    work: W,
 }
 
 /// The bytes a node is counted as.
@@ -175,27 +172,40 @@ const NODE: usize = 64;
 /// whatever its length (the dearest are new names and strings, which the heap interns, and chains of fields and
 /// operators), where the quarter fuel a byte that a source pays besides covers only reading its bytes. Eight keeps the
 /// dearest source in `examples/compile_price.rs` within the ~35 ns a fuel the audit allows.
-pub(crate) const TOKEN_FUEL: u64 = 8;
+pub const TOKEN_FUEL: u64 = 8;
 
-pub(crate) struct ParsedChunk {
-    pub(crate) block: Block,
+#[derive(Debug)]
+pub struct ParsedChunk {
+    pub block: Block,
     /// Capture modes in compiler declaration order.
-    pub(crate) captured: Vec<CaptureMode>,
-    pub(crate) end_line: u32,
+    pub captured: Vec<CaptureMode>,
+    pub end_line: u32,
     /// How much of the budget the tree took.
-    pub(crate) size: usize,
+    pub size: usize,
 }
 
 /// Parses a chunk and resolves the locals captured by nested functions.
-pub(crate) fn parse(
+pub fn parse(
     source: &[u8],
     max_depth: u32,
     max_string: usize,
     budget: usize,
     fuel: &mut Fuel,
 ) -> Parse<ParsedChunk> {
+    parse_with_work(source, max_depth, max_string, budget, fuel, NoWork)
+}
+
+/// Parses a chunk, reporting token and scope-lookup work units to `work`.
+pub fn parse_with_work<W: WorkSink>(
+    source: &[u8],
+    max_depth: u32,
+    max_string: usize,
+    budget: usize,
+    fuel: &mut Fuel,
+    mut work: W,
+) -> Parse<ParsedChunk> {
     let mut lexer = Lexer::new(source, max_string);
-    let token = read_token(&mut lexer, fuel)?;
+    let token = read_token(&mut lexer, fuel, &mut work)?;
     let line = lexer.line;
     let text = lexer.text();
     let mut parser = Parser {
@@ -210,9 +220,10 @@ pub(crate) fn parse(
         max_depth,
         budget,
         captures: CaptureTracker::new(),
+        work,
     };
     let block = parser.block_contents()?;
-    parser.captures.end_function();
+    parser.captures.end_function(&mut parser.work);
     if parser.token != Token::Eof {
         return Err(parser.error_near("'<eof>' expected"));
     }
@@ -226,9 +237,9 @@ pub(crate) fn parse(
 
 /// The next token, its price paid before the lexer reads it: a source that the call cannot pay for stops being read
 /// at the token that cannot be paid.
-fn read_token(lexer: &mut Lexer<'_>, fuel: &mut Fuel) -> Parse<Token> {
-    fuel.spend(TOKEN_FUEL).map_err(ParseError::Limit)?;
-    Ok(lexer.next_token()?)
+fn read_token(lexer: &mut Lexer<'_>, fuel: &mut Fuel, work: &mut impl WorkSink) -> Parse<Token> {
+    fuel.spend(TOKEN_FUEL)?;
+    Ok(lexer.next_token(work)?)
 }
 
 fn binary_op(token: &Token) -> Option<(BinOp, u8, u8)> {
@@ -254,7 +265,7 @@ fn binary_op(token: &Token) -> Option<(BinOp, u8, u8)> {
 
 const UNARY_PRIORITY: u8 = 8;
 
-impl Parser<'_, '_> {
+impl<W: WorkSink> Parser<'_, '_, W> {
     fn advance(&mut self) -> Parse<()> {
         self.last_line = self.line;
         match self.ahead.take() {
@@ -264,7 +275,7 @@ impl Parser<'_, '_> {
                 self.text = text;
             }
             None => {
-                self.token = read_token(&mut self.lexer, self.fuel)?;
+                self.token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
                 self.line = self.lexer.line;
                 self.text = self.lexer.text();
             }
@@ -274,7 +285,7 @@ impl Parser<'_, '_> {
 
     fn peek(&mut self) -> Parse<&Token> {
         if self.ahead.is_none() {
-            let token = read_token(&mut self.lexer, self.fuel)?;
+            let token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
             self.ahead = Some((token, self.lexer.line, self.lexer.text()));
         }
         Ok(&self.ahead.as_ref().expect("a token ahead").0)
@@ -294,14 +305,14 @@ impl Parser<'_, '_> {
             Token::Eof => "<eof>".into(),
             Token::String(s) => match self.text.first() {
                 Some(&quote @ (b'"' | b'\'')) => {
-                    let mut shown = vec![quote];
-                    shown.extend_from_slice(&s[..s.len().min(64)]);
-                    shown.push(quote);
-                    crate::shown(&shown)
+                    let mut text = vec![quote];
+                    text.extend_from_slice(&s[..s.len().min(64)]);
+                    text.push(quote);
+                    shown(&text)
                 }
-                _ => crate::shown(self.text),
+                _ => shown(self.text),
             },
-            _ => crate::shown(self.text),
+            _ => shown(self.text),
         }
     }
 
@@ -377,7 +388,7 @@ impl Parser<'_, '_> {
     fn block(&mut self) -> Parse<Block> {
         self.captures.begin_block();
         let block = self.block_contents()?;
-        self.captures.end_block();
+        self.captures.end_block(&mut self.work);
         Ok(block)
     }
 
@@ -450,13 +461,13 @@ impl Parser<'_, '_> {
                 let body = self.block_contents()?;
                 self.expect_match(Token::Until, "until", "repeat", line)?;
                 let condition = self.expr()?;
-                self.captures.end_block();
+                self.captures.end_block(&mut self.work);
                 Ok(Statement::Repeat { body, condition })
             }
             Token::Function => {
                 self.advance()?;
                 let root = self.name()?;
-                self.captures.reference(&root);
+                self.captures.reference(&root, &mut self.work);
                 let mut target = Expr {
                     kind: ExprKind::Name(root),
                     line,
@@ -495,7 +506,7 @@ impl Parser<'_, '_> {
                 if self.token == Token::Function {
                     self.advance()?;
                     let name = self.name()?;
-                    let id = self.captures.declare(&name);
+                    let id = self.captures.declare(&name, &mut self.work);
                     let body = self.function_body(false, line)?;
                     if self.captures.is_captured(id) {
                         // A self-referential local function captures its binding before assignment.
@@ -518,7 +529,7 @@ impl Parser<'_, '_> {
                     Vec::new()
                 };
                 for name in &names {
-                    self.captures.declare(name);
+                    self.captures.declare(name, &mut self.work);
                 }
                 Ok(Statement::Local {
                     names,
@@ -592,9 +603,9 @@ impl Parser<'_, '_> {
                 };
                 self.expect(Token::Do, "do")?;
                 self.captures.begin_block();
-                self.captures.declare(&first);
+                self.captures.declare(&first, &mut self.work);
                 let body = self.block()?;
-                self.captures.end_block();
+                self.captures.end_block(&mut self.work);
                 self.expect_match(Token::End, "end", "for", line)?;
                 Ok(Statement::NumericFor {
                     var: first,
@@ -617,10 +628,10 @@ impl Parser<'_, '_> {
                 self.expect(Token::Do, "do")?;
                 self.captures.begin_block();
                 for name in &names {
-                    self.captures.declare(name);
+                    self.captures.declare(name, &mut self.work);
                 }
                 let body = self.block()?;
-                self.captures.end_block();
+                self.captures.end_block(&mut self.work);
                 self.expect_match(Token::End, "end", "for", line)?;
                 Ok(Statement::GenericFor {
                     names,
@@ -693,9 +704,9 @@ impl Parser<'_, '_> {
             }
         }
         self.expect(Token::RightParen, ")")?;
-        self.captures.begin_function(&params);
+        self.captures.begin_function(&params, &mut self.work);
         let body = self.block_contents()?;
-        self.captures.end_function();
+        self.captures.end_function(&mut self.work);
         let end_line = self.line;
         self.expect_match(Token::End, "end", "function", line)?;
         self.leave();
@@ -717,7 +728,7 @@ impl Parser<'_, '_> {
         Ok(list)
     }
 
-    pub(crate) fn expr(&mut self) -> Parse<Expr> {
+    fn expr(&mut self) -> Parse<Expr> {
         self.subexpr(0)
     }
 
@@ -793,7 +804,7 @@ impl Parser<'_, '_> {
         match self.token {
             Token::Name(_) => {
                 let name = self.name()?;
-                self.captures.reference(&name);
+                self.captures.reference(&name, &mut self.work);
                 Ok(Expr {
                     kind: ExprKind::Name(name),
                     line,

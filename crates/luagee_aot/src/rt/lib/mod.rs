@@ -206,7 +206,7 @@ pub(super) fn open(vm: &mut Vm) -> R<()> {
     );
     vm.set_field(math, "pi", Value::num(std::f64::consts::PI))?;
     vm.set_field(math, "huge", Value::num(f64::INFINITY))?;
-    let pattern = vm.str(luagee::aot::CHAR_PATTERN);
+    let pattern = vm.str(luagee_core::utf8::CHAR_PATTERN);
     vm.set_field(utf8, "charpattern", pattern)?;
     vm.set_field(package, "loaded", LOADED)?;
     vm.set_field(package, "preload", PRELOAD)?;

@@ -7,7 +7,7 @@
 #[cfg(feature = "fuel")]
 use std::cell::Cell;
 
-use luagee::Limit;
+use luagee_core::Limit;
 
 use super::Vm;
 use super::error::R;

@@ -38,7 +38,7 @@ pub(crate) use fuel::ENDLESS;
 pub use fuel::FUEL;
 pub use r#gen::{Cursor, UNSET, math_mode, run, uncalled};
 pub use lib::EMPTY;
-pub use luagee::{Limits, MathMode};
+pub use luagee_core::{Limits, MathMode};
 pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
 pub use table::{CUSTOM_ORDER, Entry as TableEntry, SLOTS, Seed, Table};
@@ -388,7 +388,7 @@ pub struct Cold {
     cells: Vec<share::Shared<share::Lent<Vm>>>,
     /// Stacks of coroutines that ended, for the next ones.
     stacks: Vec<Box<[Value]>>,
-    pub random: luagee::aot::Random,
+    pub random: luagee_core::Random,
     /// How `^`, `math.sin` and their kin are evaluated.
     pub math: MathMode,
     /// What the program may take. Its patterns only known at run time go by it, and what it loads.
@@ -583,7 +583,7 @@ impl Vm {
             home: None,
             cells: Vec::new(),
             stacks: Vec::new(),
-            random: luagee::aot::Random::new(0),
+            random: luagee_core::Random::new(0),
             math: MathMode::Deterministic,
             limits: Limits::DEFAULT,
             is_process: false,

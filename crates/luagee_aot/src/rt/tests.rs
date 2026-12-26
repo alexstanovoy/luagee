@@ -1,7 +1,7 @@
 //! What no program can show for sure: how the state looks after memory ran out in the middle of something.
 
-use luagee::aot::wire::{TAG_STR, TAG_TABLE, encode_u124};
-use luagee::{Limit, Limits};
+use luagee_core::wire::{TAG_STR, TAG_TABLE, encode_u124};
+use luagee_core::{Limit, Limits};
 
 use super::async_rt::Status;
 use super::gc::Observers;
@@ -195,7 +195,7 @@ fn a_text_with_many_values_in_it_is_decoded_no_farther_than_the_fuel_lasts() {
     let mut text = vec![TAG_TABLE as u8 + 4];
     let (bytes, count) = encode_u124(100_001);
     text.extend_from_slice(&bytes[..count]);
-    text.extend_from_slice(&[luagee::aot::wire::TAG_NIL as u8; 100_000]);
+    text.extend_from_slice(&[luagee_core::wire::TAG_NIL as u8; 100_000]);
     let mut vm = Vm::new(&HOLLOW, 0);
     let text = vm.str(&text);
     let a = vm.args(&[text]).expect("room on the stack");

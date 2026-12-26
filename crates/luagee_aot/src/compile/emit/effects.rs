@@ -320,7 +320,7 @@ print(new(1).x, new(2).x, loadstring(tostring(1)))
             text: text.as_bytes().to_vec(),
         };
         let options = Options::default();
-        let (hir, functions) = read(&[&source], luagee::Limits::default()).expect("it is Lua");
+        let (hir, functions) = read(&[&source], luagee_core::Limits::default()).expect("it is Lua");
         let mut folders = Folders(Vec::new());
         let mut flow = Flow::new(hir, functions[0], &mut folders);
         meet(&mut flow, true, &options);

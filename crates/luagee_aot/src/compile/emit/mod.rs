@@ -59,7 +59,7 @@ pub struct Options {
     pub unreached: Vec<(String, u32)>,
     /// The limits of the program as a process, where whoever starts it does not say otherwise: its memory, its longest
     /// string, the math mode, and how much code it may load.
-    pub limits: luagee::Limits,
+    pub limits: luagee_core::Limits,
     /// Refuse a program that loads code nobody knows when it is compiled, rather than have it bring what runs that.
     pub closed: bool,
     /// Compile a program as one of those though it is none.

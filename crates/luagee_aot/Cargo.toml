@@ -16,13 +16,15 @@ default = ["compiler", "fs"]
 compiler = []
 # A program that runs as a process, and loads code, finds files in the folders `LUAGEE_AOT_PATH` lists. A host's never does:
 # it is given what its host's loader has.
-fs = ["luagee/fs"]
+fs = ["luagee_core/fs", "luagee/fs"]
 # Programs can count fuel (those compiled with `--fuel`); without it the runtime has nothing to count with.
 fuel = []
 # Interpreters may move between threads. A coroutine's resume then costs several times more.
 send = []
 
 [dependencies]
+luagee_core = { path = "../luagee_core", version = "1.0.1", default-features = false }
+luagee_syntax = { path = "../luagee_syntax", version = "1.0.1", default-features = false }
 luagee = { path = "../luagee", version = "1.0.1", default-features = false }
 
 [dev-dependencies]

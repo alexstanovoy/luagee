@@ -5,7 +5,7 @@
     reason = "Lua's numbers are doubles; the runtime's arithmetic is kept here"
 )]
 
-pub use luagee::number::{
+pub use luagee_core::number::{
     self, add, by_mode, for_in_range, mul, neg, parse, square_root, sub, to_array_index,
     to_int32_indefinite, truncate,
 };

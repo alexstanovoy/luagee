@@ -7,6 +7,7 @@ name = "luagee"
 version = "1.0.1"
 dependencies = [
  "luagee_core",
+ "luagee_syntax",
 ]
 
 [[package]]
@@ -14,6 +15,8 @@ name = "luagee_aot"
 version = "1.0.1"
 dependencies = [
  "luagee",
+ "luagee_core",
+ "luagee_syntax",
 ]
 
 [[package]]
@@ -32,4 +35,11 @@ name = "luagee_mlua"
 version = "1.0.1"
 dependencies = [
  "luagee",
+]
+
+[[package]]
+name = "luagee_syntax"
+version = "1.0.1"
+dependencies = [
+ "luagee_core",
 ]

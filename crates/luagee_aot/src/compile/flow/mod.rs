@@ -2732,7 +2732,9 @@ fn joined(parts: &[Ty]) -> Option<Vec<u8>> {
         match part.one_string() {
             Some(s) => text.extend_from_slice(s),
             None if part.only(NUM) => {
-                text.extend_from_slice(luagee::number::format(part.num.constant()?).as_bytes());
+                text.extend_from_slice(
+                    luagee_core::number::format(part.num.constant()?).as_bytes(),
+                );
             }
             None => return None,
         }

@@ -1,7 +1,7 @@
 //! What made compiled code go on in the evaluator, in words: which place holds what the compiler did not reckon with, since
 //! when, and how many functions that takes along. For whoever wonders why a program became slower.
 
-use luagee::aot::{chunk_id, shown};
+use luagee_core::{chunk_id, shown};
 
 use super::Vm;
 use super::error::Site;

@@ -10,7 +10,7 @@
 //! the next collection it may hold a quarter more, and what does not fit into that either is refused before it is
 //! allocated. No `pcall` catches either end.
 
-use luagee::Limit;
+use luagee_core::Limit;
 
 use super::error::{R, Thrown};
 use super::table::Spare;

@@ -4,7 +4,7 @@
 //! A library function does not know who called it, so its errors are *pending*: the call site they reach adds its
 //! position, and the name it called the function by. So does the caller an `error(message, 2)` is about.
 
-use luagee::Limit;
+use luagee_core::Limit;
 
 use super::dynamic::is_loaded;
 use super::value::{NIL, Value};

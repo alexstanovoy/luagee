@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use crate::heap::{Function, LuaUpvalues};
-use crate::parser::ParseError;
 use crate::value::{LocalHandle, SlotVal, TableId, ThreadId, Value};
 use crate::vm::{LuaError, PcallOutcome, PrintSink, ResumeOutcome, Thrown, Vm};
+use crate::work::WorkRecorder;
 use crate::{Error, Keys, Limit, Limits};
+use luagee_syntax::ParseError;
 
 /// A host function: it reads its arguments with [`Vm`]'s accessors and pushes its results, returning their count.
 pub type HostFunction = Arc<crate::heap::HostFn>;
@@ -58,12 +59,13 @@ pub(crate) fn compile_chunk(
     chunk: &str,
 ) -> Result<Result<SlotVal, (u32, String)>, LuaError> {
     let budget = vm.heap.cap.saturating_sub(vm.heap.memory);
-    let parsed = match crate::parser::parse(
+    let parsed = match luagee_syntax::parse_with_work(
         source,
         vm.limits.syntax_depth,
         vm.limits.string_length,
         budget,
         &mut vm.heap.fuel,
+        WorkRecorder,
     ) {
         Ok(parsed) => parsed,
         Err(ParseError::Syntax(e)) => {

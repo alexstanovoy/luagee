@@ -1,6 +1,6 @@
 //! LuaJIT's `string.buffer`: growing strings, and its binary form of Lua values.
 
-use luagee::aot::wire::{
+use luagee_core::wire::{
     self, DEPTH, TAG_DICT_META, TAG_DICT_STR, TAG_FALSE, TAG_INT, TAG_NIL, TAG_NUM, TAG_STR,
     TAG_TABLE, TAG_TRUE,
 };

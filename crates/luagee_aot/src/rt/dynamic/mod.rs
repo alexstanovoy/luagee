@@ -22,7 +22,6 @@ pub(crate) mod own;
 mod run;
 pub(crate) mod unit;
 
-use std::any::Any;
 use std::collections::BTreeMap;
 
 use super::async_rt::{self, Body, Cx};
@@ -111,11 +110,11 @@ pub(crate) struct Loads {
     own: own::Own,
     units: Vec<Option<Shared<Unit>>>,
     free: Vec<u32>,
-    /// The interpreter that reads the sources. Only what makes it knows its type: no other program has any of it.
-    interpreter: Option<Box<dyn Any + Send>>,
-    /// The bytes it takes.
-    interpreter_size: usize,
-    pub(crate) loader: Option<Box<dyn luagee::Loader>>,
+    /// Total source bytes loaded over this runtime's lifetime (`Limits::scripts_size`).
+    pub(super) scripts_loaded: usize,
+    /// Total chunks loaded over this runtime's lifetime (`Limits::module_count`).
+    pub(super) modules_loaded: u32,
+    pub(crate) loader: Option<Box<dyn luagee_core::Loader>>,
     /// The tables that take the place of the globals, by coroutine (0 is the main program), where `setfenv(0)` set one:
     /// each goes with its coroutine.
     environments: BTreeMap<u32, u32>,
@@ -131,7 +130,6 @@ impl Loads {
         self.own.size()
             + self.units.capacity() * PLACE
             + self.free.capacity() * size_of::<u32>()
-            + self.interpreter_size
             + self.environments.len() * ENVIRONMENT
     }
 
@@ -223,7 +221,7 @@ impl Vm {
             proto => {
                 let proto = &self.x.program.protos[proto as usize];
                 Some(About {
-                    chunk: luagee::aot::chunk_id(self.x.program.texts.get(proto.source)),
+                    chunk: luagee_core::chunk_id(self.x.program.texts.get(proto.source)),
                     line: proto.line,
                     end_line: proto.end_line,
                 })

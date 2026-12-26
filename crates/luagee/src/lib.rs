@@ -94,17 +94,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[doc(hidden)]
-pub mod aot;
-#[doc(hidden)]
-mod ast;
 mod compiler;
 mod heap;
 mod host;
-mod lexer;
 mod lua;
 pub mod number;
-mod parser;
 mod proto;
 mod root;
 #[doc(hidden)]

@@ -1,10 +1,10 @@
 //! The string library: the interpreter's pattern engine and number rendering over this runtime's strings.
 
-use luagee::Limit;
-use luagee::aot::{
-    Capture, CaptureBuf, FirstItem, Matcher, PatternError, Spec, is_plain, knuth_morris_pratt,
-    parse_spec, quoted_byte, render_number, run_find, shown,
+use luagee_core::format::{Spec, parse_spec, quoted_byte, render_number};
+use luagee_core::pattern::{
+    Capture, CaptureBuf, FirstItem, Matcher, PatternError, is_plain, knuth_morris_pratt, run_find,
 };
+use luagee_core::{Limit, shown};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};

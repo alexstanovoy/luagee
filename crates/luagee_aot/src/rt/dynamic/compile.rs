@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use luagee::aot::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement, Tree, UnOp};
+use luagee_syntax::{
+    BinOp, Block, Expr, ExprKind, Field, FunctionBody, ParsedChunk, Statement, UnOp,
+};
 
 use super::super::{NIL, Op as Arithmetic, Site, Value, Vm};
 use super::LOADED;
@@ -64,7 +66,13 @@ pub(super) struct Compiler<'a> {
 }
 
 /// Compiles a chunk with a name.
-pub(super) fn compile(vm: &mut Vm, slot: u32, source: Value, shown: String, tree: Tree) -> Unit {
+pub(super) fn compile(
+    vm: &mut Vm,
+    slot: u32,
+    source: Value,
+    shown: String,
+    tree: ParsedChunk,
+) -> Unit {
     let mut compiler = Compiler {
         vm,
         slot,

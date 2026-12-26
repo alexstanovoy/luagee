@@ -52,7 +52,7 @@ pub struct Host {
     /// It loads chunks at run time that the compiler was not told of, or lets the program do so.
     pub loads_more: bool,
     /// How large its sources may be, and how many variables their functions may capture.
-    pub limits: luagee::Limits,
+    pub limits: luagee_core::Limits,
 }
 
 /// A host's places in the analysis.

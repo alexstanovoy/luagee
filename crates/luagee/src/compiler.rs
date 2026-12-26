@@ -11,10 +11,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 
 use crate::Limit;
-use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::heap::Heap;
-use crate::lexer::SyntaxError;
-use crate::parser::{CaptureMode, ParseError, ParsedChunk};
 use crate::proto::{
     AUX_LINE_BIT, ArithOp, CMP_EQ, CMP_LE, CMP_LT, Capture, FieldSite, LocalInfo, OP_ADD_KR,
     OP_ADD_RK, OP_ADD_RR, OP_ARITH_AUX, OP_CALL, OP_CLOSURE, OP_CLOSURE_LONG, OP_CMP_AUX,
@@ -32,14 +29,24 @@ use crate::proto::{
     Proto, Rk, TableTemplate, cmp_flags, test_flags,
 };
 use crate::value::{LocalHandle, SlotVal};
-use crate::work::{self, Work};
+use crate::vm::LuaError;
+use crate::work::{self, Work, WorkRecorder};
+use luagee_syntax::{
+    BinOp, Block, CaptureMode, Expr, ExprKind, Field, FunctionBody, MAX_LOCALS, MAX_REGISTERS,
+    Name, ParseError, ParsedChunk, ScopeIndex, Statement, SyntaxError, UnOp,
+};
 
 type Compile<T> = Result<T, ParseError>;
 
-/// The registers a function may use (Lua 5.1's limit is 250).
-const MAX_REGISTERS: u32 = 250;
-/// The locals a function may have active at once (LuaJIT's and Lua 5.1's limit).
-const MAX_LOCALS: usize = 200;
+fn from_limit(error: LuaError) -> ParseError {
+    match error {
+        LuaError::Limit(limit) => ParseError::Limit(limit),
+        LuaError::Runtime(_) => {
+            unreachable!("limit-bounded compiler work only fails at a limit")
+        }
+    }
+}
+
 /// Values a table constructor stores per `SetList`.
 const FIELDS_PER_FLUSH: u32 = 50;
 /// The fuel a function pays for each upvalue it takes: the name is copied and indexed and the capture listed in it,
@@ -82,55 +89,6 @@ pub(crate) fn compile(
             compiler.heap.memory = compiler.heap.memory.saturating_sub(compiler.charged_protos);
             Err(error)
         }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Name lookup. Every active local declaration of every function being compiled, by name, innermost last: a reference
-// finds the declaration it means (the innermost, which is the last declared) in O(log names), however many locals and
-// enclosing functions there are. Scanning each function's locals for each reference instead costs a reference
-// (enclosing functions x locals) steps, which a script of one-line statements can make the whole compile.
-
-pub(crate) struct ScopeIndex<T> {
-    by_name: BTreeMap<Name, Vec<T>>,
-}
-
-impl<T> ScopeIndex<T> {
-    pub(crate) fn new() -> Self {
-        ScopeIndex {
-            by_name: BTreeMap::new(),
-        }
-    }
-
-    /// `name` is declared, shadowing every earlier declaration of it that is still active.
-    pub(crate) fn declare(&mut self, name: &Name, entry: T) {
-        work::visit(Work::Names, 1);
-        match self.by_name.get_mut(name) {
-            Some(entries) => entries.push(entry),
-            None => {
-                self.by_name.insert(name.clone(), vec![entry]);
-            }
-        }
-    }
-
-    /// The innermost declaration of `name` ends: the declarations it shadowed show again. Declarations end in the
-    /// reverse of the order they were made, as scopes nest.
-    pub(crate) fn end(&mut self, name: &Name) {
-        work::visit(Work::Names, 1);
-        let entries = self
-            .by_name
-            .get_mut(name)
-            .expect("an ending declaration was declared");
-        entries.pop();
-        if entries.is_empty() {
-            self.by_name.remove(name);
-        }
-    }
-
-    /// The innermost active declaration of `name`, if any: none means a global. The caller counts the lookup (the
-    /// ones that take an upvalue are paid for by it).
-    pub(crate) fn innermost(&self, name: &Name) -> Option<&T> {
-        self.by_name.get(name).and_then(|entries| entries.last())
     }
 }
 
@@ -529,7 +487,7 @@ impl Compiler<'_> {
     }
 
     fn intern_string(&mut self, bytes: &[u8]) -> Compile<LocalHandle> {
-        self.heap.intern(bytes).map_err(ParseError::from_limit)
+        self.heap.intern(bytes).map_err(from_limit)
     }
 
     fn string_constant(&mut self, bytes: &[u8]) -> Compile<u32> {
@@ -587,7 +545,8 @@ impl Compiler<'_> {
             capture,
             info,
         });
-        self.scope.declare(&name, (function, position));
+        self.scope
+            .declare(&name, (function, position), &mut WorkRecorder);
         let captured = capture != CaptureMode::None;
         if captured {
             self.emit(Op::a_only(OP_NEWCELL, register));
@@ -696,7 +655,7 @@ impl Compiler<'_> {
         // The parameters are in no block: they end with the function.
         let f = self.functions.last().expect("the function being compiled");
         for local in f.locals.iter().rev() {
-            self.scope.end(&local.name);
+            self.scope.end(&local.name, &mut WorkRecorder);
         }
         let f = self.functions.pop().expect("the function being compiled");
         let proto = Proto {
@@ -728,7 +687,7 @@ impl Compiler<'_> {
             visited: AtomicU64::new(0),
         };
         let bytes = proto.bytes();
-        self.heap.charge(bytes).map_err(ParseError::from_limit)?;
+        self.heap.charge(bytes).map_err(from_limit)?;
         self.charged_protos = self.charged_protos.saturating_add(bytes);
         self.leave();
         Ok(Arc::new(proto))
@@ -795,7 +754,7 @@ impl Compiler<'_> {
             info.end = info.end.min(end);
         }
         for local in f.locals[block.active..].iter().rev() {
-            self.scope.end(&local.name);
+            self.scope.end(&local.name, &mut WorkRecorder);
         }
         f.locals.truncate(block.active);
         f.free = block.free;
@@ -1930,7 +1889,7 @@ impl Compiler<'_> {
         }
         let mut keys = Vec::with_capacity(len);
         for bytes in raw_keys {
-            let ks = self.heap.intern(bytes).map_err(ParseError::from_limit)?;
+            let ks = self.heap.intern(bytes).map_err(from_limit)?;
             // Root every template key in `Proto::constants` so GC traces it automatically.
             let _ = self.constant(SlotVal::String(ks))?;
             keys.push(ks);
@@ -2123,5 +2082,75 @@ mod tests {
                 crate::Value::Number(42.0),
             ]
         );
+    }
+
+    #[test]
+    fn syntax_check_matches_interpreter_errors_verbatim() {
+        let many_locals: Vec<String> = (1..=201).map(|i| format!("a{i}")).collect();
+        let many_params: Vec<String> = (1..=201).map(|i| format!("p{i}")).collect();
+        let up_names: Vec<String> = (1..=61).map(|i| format!("u{i}")).collect();
+        let up_uses: Vec<String> = (1..=61).map(|i| format!("u{i} = 2")).collect();
+        let cases = [
+            "return +".to_owned(),
+            "x = = 1".to_owned(),
+            "x = ".to_owned(),
+            "for i = 1 do end".to_owned(),
+            "goto nowhere".to_owned(),
+            "do goto a; goto b end".to_owned(),
+            "break".to_owned(),
+            "local x = 'open".to_owned(),
+            "return return".to_owned(),
+            "x = }".to_owned(),
+            "local function f() return ... end".to_owned(),
+            "::a:: ::a::".to_owned(),
+            "do goto a; local x = 1; ::a:: return x end".to_owned(),
+            "do local a = 1; goto t end; local b = 2; ::t:: return b".to_owned(),
+            "repeat goto a; local x = 1; ::a:: until x".to_owned(),
+            "x = 08e".to_owned(),
+            "--[[ open".to_owned(),
+            "local x = f\n(1)".to_owned(),
+            "a.b:c = 1".to_owned(),
+            "\x1bLuaQ".to_owned(),
+            format!("local {} = 1", many_locals.join(", ")),
+            format!(
+                "x = 1\nlocal function f()\nlocal {} = 1\nend",
+                many_locals.join(", ")
+            ),
+            format!("return function({}) end", many_params.join(",")),
+            format!(
+                "local {}\nlocal function f()\n{}\nend",
+                up_names.join(", "),
+                up_uses.join("\n")
+            ),
+            format!("{}a = f()", "a,".repeat(254)),
+            format!("local x; {}a = f()", "a,".repeat(249)),
+            format!("return {}1{}", "(".repeat(250), ")".repeat(250)),
+            format!("return {}'a'", "'a'..".repeat(260)),
+        ];
+        let limits = crate::Limits::DEFAULT;
+        let keys = crate::Keys {
+            hash: [1, 2],
+            random: 3,
+        };
+        for src in cases {
+            let mut lua = crate::Lua::new(limits, keys).expect("lua");
+            let Err(interp) = lua.load("chunk", src.as_bytes()) else {
+                panic!("interp must fail for {src:?}");
+            };
+            let crate::Error::Syntax {
+                line: i_line,
+                message: i_msg,
+                ..
+            } = interp
+            else {
+                panic!("expected syntax error from interpreter for {src:?}, got {interp:?}");
+            };
+            let check = luagee_syntax::parse_and_check(src.as_bytes(), &limits)
+                .expect_err("parse_and_check must fail");
+            let (c_line, c_msg) = check
+                .format_for_chunk("chunk")
+                .expect("expected syntax error from parse_and_check");
+            assert_eq!((c_line, c_msg), (i_line, i_msg), "mismatch for {src:?}");
+        }
     }
 }

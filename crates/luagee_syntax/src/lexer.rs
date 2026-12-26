@@ -1,10 +1,11 @@
 //! Source text to tokens, as LuaJIT reads Lua 5.1: its number syntax, its string escapes (`\x`, `\z`, `\u{...}`)
 //! and `goto`.
 
-use crate::number;
+use luagee_core::work::{Work, WorkSink};
+use luagee_core::{number, shown};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Token {
+pub enum Token {
     Name(Box<[u8]>),
     String(Box<[u8]>),
     Number(f64),
@@ -60,18 +61,18 @@ pub(crate) enum Token {
 }
 
 /// A syntax error: the line and Lua's words.
-#[derive(Debug)]
-pub(crate) struct SyntaxError {
-    pub(crate) line: u32,
-    pub(crate) message: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxError {
+    pub line: u32,
+    pub message: String,
 }
 
-pub(crate) struct Lexer<'a> {
+pub struct Lexer<'a> {
     source: &'a [u8],
     at: usize,
-    pub(crate) line: u32,
+    pub line: u32,
     /// Where the token read last begins in the source.
-    pub(crate) start: usize,
+    pub start: usize,
     /// The longest string literal or identifier the lexer may build, in bytes.
     max_string: usize,
 }
@@ -109,7 +110,8 @@ fn is_name(c: u8) -> bool {
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(source: &'a [u8], max_string: usize) -> Lexer<'a> {
+    #[must_use]
+    pub fn new(source: &'a [u8], max_string: usize) -> Lexer<'a> {
         // LuaJIT skips a leading UTF-8 BOM before looking for a shebang.
         let mut at = if source.starts_with(b"\xef\xbb\xbf") {
             3
@@ -132,7 +134,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// The source text of the token read last.
-    pub(crate) fn text(&self) -> &'a [u8] {
+    #[must_use]
+    pub fn text(&self) -> &'a [u8] {
         &self.source[self.start..self.at]
     }
 
@@ -168,9 +171,9 @@ impl<'a> Lexer<'a> {
 
     /// The next token. It is counted as work (at the fuel a token is paid) where it is read, so that a token read
     /// without being paid for would show in the tests.
-    pub(crate) fn next_token(&mut self) -> Result<Token, SyntaxError> {
+    pub fn next_token(&mut self, work: &mut impl WorkSink) -> Result<Token, SyntaxError> {
         let token = self.scan()?;
-        crate::work::visit(crate::work::Work::Steps, crate::parser::TOKEN_FUEL as usize);
+        work.visit(Work::Steps, crate::parser::TOKEN_FUEL as usize);
         Ok(token)
     }
 
@@ -450,6 +453,6 @@ impl<'a> Lexer<'a> {
         let digits: Vec<u8> = text.iter().copied().filter(|&c| c != b'_').collect();
         number::parse(&digits)
             .map(Token::Number)
-            .ok_or_else(|| self.error(format!("malformed number near '{}'", crate::shown(text))))
+            .ok_or_else(|| self.error(format!("malformed number near '{}'", shown(text))))
     }
 }
