@@ -296,6 +296,41 @@ impl Vm {
         Ok(count)
     }
 
+    /// Shared replacement template expander over [`luagee_core::string::next_replacement_step`].
+    pub(super) fn expand_replacement(
+        &mut self,
+        out: &mut Text,
+        by: Value,
+        mut on_capture: impl FnMut(&mut Vm, &mut Text, u8) -> R<()>,
+    ) -> R<()> {
+        let len = self.str_len(by);
+        self.pay(luagee_core::fuel::string_gsub_replacement(len))?;
+        let mut at = 0;
+        loop {
+            let mut scratch = [0; 8];
+            let step = {
+                let rest = &self.bytes(by, &mut scratch)[at..];
+                luagee_core::string::next_replacement_step(rest).map(|(piece, consumed)| {
+                    let kind = match piece {
+                        luagee_core::string::ReplacementPiece::Literal(lit) => Ok(lit.len()),
+                        luagee_core::string::ReplacementPiece::Byte(byte) => Err(Ok(byte)),
+                        luagee_core::string::ReplacementPiece::Capture(digit) => Err(Err(digit)),
+                    };
+                    (kind, consumed)
+                })
+            };
+            let Some((kind, consumed)) = step else {
+                return Ok(());
+            };
+            match kind {
+                Ok(lit_len) => self.add_unpaid(out, by, at, at + lit_len)?,
+                Err(Ok(byte)) => self.add(out, &[byte])?,
+                Err(Err(digit)) => on_capture(self, out, digit)?,
+            }
+            at += consumed;
+        }
+    }
+
     /// A replacement string's text, where `%1` is a capture and `%0` the match.
     pub fn expand<const N: usize>(
         &mut self,
@@ -304,24 +339,7 @@ impl Vm {
         by: Value,
         found: &Found<N>,
     ) -> R<()> {
-        let len = self.str_len(by);
-        self.pay(luagee_core::fuel::string_gsub_replacement(len))?;
-        let mut at = 0;
-        loop {
-            // Up to the next capture, as it is.
-            let mut scratch = [0; 8];
-            let rest = &self.bytes(by, &mut scratch)[at..];
-            let Some(plain) = rest.iter().position(|byte| *byte == b'%') else {
-                let end = at + rest.len();
-                return self.add_unpaid(out, by, at, end);
-            };
-            let next = rest.get(plain + 1).copied().unwrap_or(0);
-            self.add_unpaid(out, by, at, at + plain)?;
-            at = (at + plain + 2).min(self.str_len(by));
-            let Some(i) = next.checked_sub(b'0').filter(|i| *i <= 9) else {
-                self.add(out, &[next])?;
-                continue;
-            };
+        self.expand_replacement(out, by, |vm, out, i| {
             let whole = i == 0 || (N == 0 && i == 1);
             let span = if whole {
                 Some((found.start, found.end))
@@ -329,10 +347,10 @@ impl Vm {
                 found.captures.get(usize::from(i) - 1).copied()
             };
             match span {
-                None => return Err(self.error(luagee_core::string::ERR_INVALID_CAPTURE_INDEX)),
-                Some(span) => self.append_capture(out, s, span)?,
+                None => Err(vm.error(luagee_core::string::ERR_INVALID_CAPTURE_INDEX)),
+                Some(span) => vm.append_capture(out, s, span),
             }
-        }
+        })
     }
 
     /// Appends a capture's text.

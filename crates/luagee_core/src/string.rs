@@ -11,12 +11,12 @@ pub const ERR_SLICE_TOO_LONG: &str = "string slice too long";
 pub const ERR_INVALID_VALUE: &str = "invalid value";
 pub const ERR_GSUB_REPLACEMENT_TYPE: &str = "string/function/table expected";
 pub const ERR_INVALID_CAPTURE_INDEX: &str = "invalid capture index";
-pub const ERR_UNFINISHED_CAPTURE: &str = "unfinished capture";
+const ERR_UNFINISHED_CAPTURE: &str = "unfinished capture";
 
 /// Lua 5.1's relative string position: negative counts from the end (clamped at 0).
 #[inline(always)]
 #[must_use]
-pub const fn relative_position(i: i64, len: usize) -> i64 {
+const fn relative_position(i: i64, len: usize) -> i64 {
     if i < 0 {
         let p = len as i64 + i + 1;
         if p < 0 { 0 } else { p }
@@ -134,17 +134,24 @@ pub fn build_rep(unit: &[u8], separator: &[u8], count: i64, total: usize) -> Vec
     out
 }
 
-/// Linear-time plain substring search for needles up to [`PLAIN_STACK_LEN`] bytes (no heap allocation).
+/// Linear-time plain substring search: empty, 1-byte scan, stack KMP up to [`PLAIN_STACK_LEN`], or heap KMP.
+///
+/// Callers enforcing memory caps must reserve `needle.len() * size_of::<usize>()` (or logical bytes) before calling
+/// when `needle.len() > PLAIN_STACK_LEN`.
+#[inline]
 #[must_use]
-pub fn find_plain_short(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    debug_assert!(needle.len() <= PLAIN_STACK_LEN);
+pub fn find_plain(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
-        [byte] => haystack.iter().position(|c| c == byte),
+        [byte] => crate::pattern::find_byte(haystack, *byte),
         _ if needle.len() > haystack.len() => None,
-        _ => {
+        _ if needle.len() <= PLAIN_STACK_LEN => {
             let mut failure = [0usize; PLAIN_STACK_LEN];
             knuth_morris_pratt(haystack, needle, &mut failure[..needle.len()])
+        }
+        _ => {
+            let mut failure = vec![0usize; needle.len()];
+            knuth_morris_pratt(haystack, needle, &mut failure)
         }
     }
 }
@@ -157,20 +164,40 @@ pub enum ReplacementPiece<'a> {
     Capture(u8),
 }
 
+/// Parses the next piece of a `string.gsub` replacement template, returning `(piece, bytes_consumed)`.
+#[inline]
+#[must_use]
+pub fn next_replacement_step(rest: &[u8]) -> Option<(ReplacementPiece<'_>, usize)> {
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.iter().position(|&b| b == b'%') {
+        None => Some((ReplacementPiece::Literal(rest), rest.len())),
+        Some(0) => {
+            // A `%` ending the replacement stands for the NUL byte ending C's string, as in LuaJIT.
+            let next = rest.get(1).copied().unwrap_or(0);
+            let consumed = rest.len().min(2);
+            let piece = if next.is_ascii_digit() {
+                ReplacementPiece::Capture(next - b'0')
+            } else {
+                ReplacementPiece::Byte(next)
+            };
+            Some((piece, consumed))
+        }
+        Some(pos) => Some((ReplacementPiece::Literal(&rest[..pos]), pos)),
+    }
+}
+
 /// Zero-allocation parser for Lua `string.gsub` replacement templates (`%0..%9`, `%%`, trailing `%` -> NUL).
 pub struct ReplacementIter<'a> {
     rest: &'a [u8],
-    pending_escape: Option<u8>,
 }
 
 impl<'a> ReplacementIter<'a> {
     #[inline]
     #[must_use]
     pub const fn new(template: &'a [u8]) -> Self {
-        Self {
-            rest: template,
-            pending_escape: None,
-        }
+        Self { rest: template }
     }
 }
 
@@ -179,40 +206,9 @@ impl<'a> Iterator for ReplacementIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(escaped) = self.pending_escape.take() {
-            return Some(if escaped.is_ascii_digit() {
-                ReplacementPiece::Capture(escaped - b'0')
-            } else {
-                ReplacementPiece::Byte(escaped)
-            });
-        }
-        if self.rest.is_empty() {
-            return None;
-        }
-        match self.rest.iter().position(|&b| b == b'%') {
-            None => {
-                let tail = self.rest;
-                self.rest = b"";
-                Some(ReplacementPiece::Literal(tail))
-            }
-            Some(0) => {
-                // A `%` ending the replacement stands for the NUL byte ending C's string, as in LuaJIT.
-                let next = self.rest.get(1).copied().unwrap_or(0);
-                self.rest = self.rest.get(2..).unwrap_or_default();
-                Some(if next.is_ascii_digit() {
-                    ReplacementPiece::Capture(next - b'0')
-                } else {
-                    ReplacementPiece::Byte(next)
-                })
-            }
-            Some(pos) => {
-                let literal = &self.rest[..pos];
-                let next = self.rest.get(pos + 1).copied().unwrap_or(0);
-                self.rest = self.rest.get(pos + 2..).unwrap_or_default();
-                self.pending_escape = Some(next);
-                Some(ReplacementPiece::Literal(literal))
-            }
-        }
+        let (piece, consumed) = next_replacement_step(self.rest)?;
+        self.rest = &self.rest[consumed..];
+        Some(piece)
     }
 }
 

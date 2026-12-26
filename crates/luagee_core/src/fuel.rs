@@ -12,7 +12,7 @@ pub const BYTES_PER_FUEL: usize = 16;
 pub const VALUES_PER_FUEL: usize = 8;
 
 /// Variadic native arguments processed per unit of fuel.
-pub const ARGS_PER_FUEL: usize = 4;
+const ARGS_PER_FUEL: usize = 4;
 
 /// Source bytes loaded/compiled per unit of fuel.
 pub const SOURCE_BYTES_PER_FUEL: usize = 4;
@@ -21,7 +21,7 @@ pub const SOURCE_BYTES_PER_FUEL: usize = 4;
 pub const CAPTURE_FUEL: u64 = 4;
 
 /// Bytes of a `goto` label name per unit of fuel when propagating across blocks.
-pub const GOTO_NAME_BYTES_PER_FUEL: usize = 8;
+const GOTO_NAME_BYTES_PER_FUEL: usize = 8;
 
 /// The fuel left and which limit runs out with it.
 #[derive(Clone, Copy, Debug)]
@@ -190,7 +190,7 @@ pub const fn table_insert_shifts(len: i64, position: i64) -> u64 {
 /// Total shift + write fuel for `table.remove` shifting `moves` elements plus clearing the tail slot.
 #[inline]
 #[must_use]
-pub const fn table_remove_shifts(moves: u64) -> u64 {
+pub(crate) const fn table_remove_shifts(moves: u64) -> u64 {
     moves.saturating_mul(2).saturating_add(1)
 }
 

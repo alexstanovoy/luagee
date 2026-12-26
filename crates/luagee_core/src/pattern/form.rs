@@ -234,9 +234,10 @@ impl CompiledPattern {
     }
 
     /// Consumes this wrapper and returns its bounded analyzed form, if any.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn into_analyzed(self) -> Option<AnalyzedPattern> {
+    pub(crate) fn into_analyzed(self) -> Option<AnalyzedPattern> {
         self.analyzed
     }
 

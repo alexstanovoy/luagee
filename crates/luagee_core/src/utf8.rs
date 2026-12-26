@@ -5,19 +5,19 @@ use crate::work::{Work, WorkSink};
 use crate::{Limit, number};
 
 /// Maximum Unicode codepoint accepted by Lua 5.3 `utf8` (`MAXUNICODE`).
-pub const MAX_UNICODE: u32 = 0x10_FFFF;
+const MAX_UNICODE: u32 = 0x10_FFFF;
 
 /// Exact Lua pattern matching a single UTF-8 byte sequence (`UTF8PATT`).
 pub const CHAR_PATTERN: &[u8] = b"[\x00-\x7F\xC2-\xF4][\x80-\xBF]*";
 
-pub const ERR_VALUE_OUT_OF_RANGE: &str = "value out of range";
-pub const ERR_OUT_OF_RANGE: &str = "out of range";
-pub const ERR_INVALID_UTF8: &str = "invalid UTF-8 code";
+const ERR_VALUE_OUT_OF_RANGE: &str = "value out of range";
+const ERR_OUT_OF_RANGE: &str = "out of range";
+const ERR_INVALID_UTF8: &str = "invalid UTF-8 code";
 pub const ERR_SLICE_TOO_LONG: &str = "string slice too long";
-pub const ERR_INITIAL_POS_OUT: &str = "initial position out of string";
-pub const ERR_FINAL_POS_OUT: &str = "final position out of string";
-pub const ERR_POS_OUT_OF_RANGE: &str = "position out of range";
-pub const ERR_INITIAL_CONT: &str = "initial position is a continuation byte";
+const ERR_INITIAL_POS_OUT: &str = "initial position out of string";
+const ERR_FINAL_POS_OUT: &str = "final position out of string";
+const ERR_POS_OUT_OF_RANGE: &str = "position out of range";
+const ERR_INITIAL_CONT: &str = "initial position is a continuation byte";
 
 /// Error produced by shared `utf8` kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,14 +32,14 @@ pub enum Utf8Error {
 
 #[inline]
 #[must_use]
-pub const fn is_cont(byte: u8) -> bool {
+const fn is_cont(byte: u8) -> bool {
     (byte & 0xC0) == 0x80
 }
 
 /// Lua 5.3 `u_posrelat`: converts relative (negative) 1-based byte positions to 1-based positions (or `0` before start).
 #[inline]
 #[must_use]
-pub const fn posrelat(pos: i64, len: usize) -> i64 {
+const fn posrelat(pos: i64, len: usize) -> i64 {
     if pos >= 0 {
         pos
     } else if pos.unsigned_abs() > len as u64 {

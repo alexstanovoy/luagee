@@ -11,7 +11,7 @@ use crate::Limit;
 use crate::work::{NoWork, Work, WorkSink};
 
 /// The most captures a pattern may have (Lua's `LUA_MAXCAPTURES`).
-pub const MAX_CAPTURES: usize = 32;
+pub(crate) const MAX_CAPTURES: usize = 32;
 
 /// Sentinel span end denoting a position capture `()`.
 pub const POSITION: usize = usize::MAX;
@@ -196,13 +196,13 @@ impl CaptureBuf {
     }
 }
 
-pub struct Matcher<'a, W: WorkSink = NoWork> {
-    pub source: &'a [u8],
+pub(crate) struct Matcher<'a, W: WorkSink = NoWork> {
+    pub(crate) source: &'a [u8],
     pattern: &'a [u8],
     captures: CaptureBuf,
     depth: u32,
     max_depth: u32,
-    pub fuel: u64,
+    pub(crate) fuel: u64,
     fuel_limit: Limit,
     set_bytes_since_pay: usize,
     work: W,
@@ -280,7 +280,7 @@ const CLASS_SET: [[u64; 4]; 11] = {
 pub struct ByteSet(pub [u64; 4]);
 
 /// Alias preserved for matcher call sites and tests.
-pub type CharSet = ByteSet;
+type CharSet = ByteSet;
 
 impl ByteSet {
     pub const NONE: ByteSet = ByteSet([0; 4]);
@@ -529,7 +529,7 @@ pub fn balance(s: &[u8], at: usize, open: u8, close: u8) -> Option<usize> {
 
 /// Precompiled single-byte matcher for repeated items (`*`, `+`, `-`) and unanchored prefiltering.
 #[derive(Clone, Copy)]
-pub enum ItemPred {
+enum ItemPred {
     Any,
     Byte(u8),
     Class(u16),
@@ -538,7 +538,7 @@ pub enum ItemPred {
 
 impl ItemPred {
     #[inline(always)]
-    pub(crate) fn matches(&self, c: u8) -> bool {
+    fn matches(&self, c: u8) -> bool {
         match *self {
             ItemPred::Any => true,
             ItemPred::Byte(b) => c == b,
@@ -553,7 +553,7 @@ impl ItemPred {
 
 /// Fast prefilter derived from the leading mandatory item of an unanchored pattern.
 #[derive(Clone, Copy)]
-pub enum FirstItem {
+enum FirstItem {
     None,
     Prefix(ItemPred),
     ExactSingle(ItemPred),
@@ -657,7 +657,8 @@ fn single_match(
 }
 
 impl<'a> Matcher<'a, NoWork> {
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         source: &'a [u8],
         pattern: &'a [u8],
         max_depth: u32,
@@ -669,7 +670,7 @@ impl<'a> Matcher<'a, NoWork> {
 }
 
 impl<'a, W: WorkSink> Matcher<'a, W> {
-    pub fn with_work(
+    pub(crate) fn with_work(
         source: &'a [u8],
         pattern: &'a [u8],
         max_depth: u32,
@@ -690,18 +691,19 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    pub fn captures(&self) -> &CaptureBuf {
+    pub(crate) fn captures(&self) -> &CaptureBuf {
         &self.captures
     }
 
     #[inline(always)]
-    pub fn take_captures(&mut self) -> CaptureBuf {
+    pub(crate) fn take_captures(&mut self) -> CaptureBuf {
         std::mem::take(&mut self.captures)
     }
 
     #[inline(always)]
-    pub fn clear_captures(&mut self) {
+    fn clear_captures(&mut self) {
         self.captures.clear();
     }
 
@@ -805,7 +807,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
     }
 
     /// Precompiles the leading mandatory item of an unanchored pattern so search loops can skip non-matching bytes.
-    pub fn prepare_unanchored(&mut self) -> Result<FirstItem, PatternError> {
+    fn prepare_unanchored(&mut self) -> Result<FirstItem, PatternError> {
         if self.pattern.is_empty() || self.max_depth == 0 {
             return Ok(FirstItem::None);
         }
@@ -847,7 +849,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
     }
 
     /// Advances from `s` to the first source byte matching `pred`, paying 1 fuel per skipped byte.
-    pub fn skip_to(&mut self, s: usize, pred: ItemPred) -> Result<Option<usize>, PatternError> {
+    fn skip_to(&mut self, s: usize, pred: ItemPred) -> Result<Option<usize>, PatternError> {
         if s >= self.source.len() {
             return Ok(None);
         }
@@ -890,12 +892,12 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
 
     /// Consumes 1 fuel step (used by callers running an `ExactSingle` fast path).
     #[inline]
-    pub(crate) fn spend_step(&mut self) -> Result<(), PatternError> {
+    fn spend_step(&mut self) -> Result<(), PatternError> {
         self.spend()
     }
 
     /// Tries to match the pattern from `p` against the source from `s`; the end of the match, if any.
-    pub fn run(&mut self, s: usize, p: usize) -> Step {
+    pub(crate) fn run(&mut self, s: usize, p: usize) -> Step {
         self.captures.clear();
         self.do_match(s, p)
     }
@@ -1143,7 +1145,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
     }
 
     /// Checks no capture is left open after a match.
-    pub fn check_captures(&self) -> Result<(), PatternError> {
+    pub(crate) fn check_captures(&self) -> Result<(), PatternError> {
         for i in 0..self.captures.len() {
             if matches!(self.captures.get(i), Some(Capture::Unfinished(_))) {
                 return Err(PatternError::Message("unfinished capture"));
@@ -1171,7 +1173,11 @@ pub fn is_plain_with_work(pattern: &[u8], work: &mut impl WorkSink) -> bool {
 
 /// Linear-time Knuth-Morris-Pratt substring search; `failure` has `needle.len()` and starts zeroed.
 #[inline]
-pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize]) -> Option<usize> {
+pub(crate) fn knuth_morris_pratt(
+    haystack: &[u8],
+    needle: &[u8],
+    failure: &mut [usize],
+) -> Option<usize> {
     let mut k = 0;
     for i in 1..needle.len() {
         while k > 0 && needle[i] != needle[k] {
@@ -1198,7 +1204,7 @@ pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize])
 }
 
 /// Where a pattern first matches from `init`: its start and end.
-pub fn run_find<W: WorkSink>(
+pub(crate) fn run_find<W: WorkSink>(
     m: &mut Matcher<'_, W>,
     init: usize,
     anchored: bool,

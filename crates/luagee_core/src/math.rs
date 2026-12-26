@@ -4,7 +4,7 @@ use crate::MathMode;
 use crate::number::{self, by_mode, det, math};
 
 pub const ERR_WRONG_ARGS: &str = "wrong number of arguments";
-pub const ERR_EMPTY_INTERVAL: &str = "interval is empty";
+const ERR_EMPTY_INTERVAL: &str = "interval is empty";
 
 /// `math.log(x [, base])` under the configured [`MathMode`].
 #[inline]

@@ -10,7 +10,7 @@ pub const C_SOURCE: &[u8] = b"=[C]";
 pub const C_SHORT_SRC: &str = "[C]";
 
 /// `what` field reported for native/C functions in `debug.getinfo`.
-pub const C_WHAT: &str = "C";
+const C_WHAT: &str = "C";
 
 /// Clamps a signed `debug.traceback` level into a non-negative `usize`.
 #[inline]

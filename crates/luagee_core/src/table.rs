@@ -3,7 +3,7 @@
 use crate::{fuel, number};
 
 /// Maximum array or hash preallocation hint accepted by `table.new(narray, nhash)`.
-pub const NEW_HINT: i64 = 1 << 12;
+const NEW_HINT: i64 = 1 << 12;
 
 pub const ERR_TABLE_EXPECTED_NIL: &str = "table expected, got nil";
 pub const ERR_INSERT_ARGC: &str = "wrong number of arguments to 'insert'";

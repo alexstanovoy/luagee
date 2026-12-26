@@ -15,13 +15,12 @@ use luagee_core::format::{
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    AnalyzedPattern, CaptureBuf, PatternError, is_plain_with_work, knuth_morris_pratt,
-    search_analyzed_or_fallback,
+    AnalyzedPattern, CaptureBuf, PatternError, is_plain_with_work, search_analyzed_or_fallback,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
-    ResolvedCapture, build_rep, byte_range, find_plain_short, find_start,
-    format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture, sub_range,
+    ResolvedCapture, build_rep, byte_range, find_start, format_invalid_replacement, rep_total_len,
+    resolve_capture, resolve_gsub_capture, sub_range,
 };
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
@@ -230,22 +229,18 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     })
 }
 
-/// Where `needle` first occurs in `haystack`: Knuth-Morris-Pratt, linear in both, whatever the bytes,
-/// charging its failure table (8 logical bytes per needle byte) against the VM memory ceiling first.
+/// Where `needle` first occurs in `haystack`, charging any KMP failure table (8 logical bytes per needle byte)
+/// against the VM memory ceiling before allocating.
 fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, LuaError> {
-    if needle.len() <= PLAIN_STACK_LEN {
-        return Ok(find_plain_short(haystack, needle));
+    if needle.len() > PLAIN_STACK_LEN && needle.len() <= haystack.len() {
+        let scratch = needle
+            .len()
+            .checked_mul(8)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        let _guard = vm.heap.reserve_transient(scratch)?;
+        return Ok(core_str::find_plain(haystack, needle));
     }
-    if needle.len() > haystack.len() {
-        return Ok(None);
-    }
-    let scratch = needle
-        .len()
-        .checked_mul(8)
-        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-    let _guard = vm.heap.reserve_transient(scratch)?;
-    let mut failure = vec![0usize; needle.len()];
-    Ok(knuth_morris_pratt(haystack, needle, &mut failure))
+    Ok(core_str::find_plain(haystack, needle))
 }
 
 // --- patterns ------------------------------------------------------------------------------------------------
@@ -463,15 +458,11 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
             source_len.saturating_sub(init),
             pat_len,
         ))?;
-        let found = if pat_len == 0 {
-            Some(0)
-        } else if pat_len > source_len.saturating_sub(init) {
-            None
-        } else if pat_len == 1 {
-            let b = vm.heap.string(pattern_id)[0];
-            vm.heap.string(source_id)[init..]
-                .iter()
-                .position(|&c| c == b)
+        let found = if pat_len <= PLAIN_STACK_LEN {
+            core_str::find_plain(
+                &vm.heap.string(source_id)[init..],
+                vm.heap.string(pattern_id),
+            )
         } else {
             let source = vm.heap.string_arc(source_id);
             let pattern = vm.heap.string_arc(pattern_id);

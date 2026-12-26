@@ -5,13 +5,11 @@ use luagee_core::format::{
     quoted_byte, quoted_len, render_number,
 };
 use luagee_core::fuel;
-use luagee_core::pattern::{
-    CaptureBuf, CompiledPattern, PatternError, is_plain, knuth_morris_pratt, search_once,
-};
+use luagee_core::pattern::{CaptureBuf, CompiledPattern, PatternError, is_plain, search_once};
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
-    find_plain_short, find_start, format_invalid_replacement, rep_total_len, resolve_capture,
-    resolve_gsub_capture, sub_range,
+    find_start, format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture,
+    sub_range,
 };
 use luagee_core::work::NoWork;
 
@@ -222,13 +220,61 @@ impl Vm {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn gsub_loop(
+        &mut self,
+        out: &mut Text,
+        compiled: &CompiledPattern,
+        anchored: bool,
+        source_len: usize,
+        max: i64,
+        mut find_at: impl FnMut(
+            &mut Vm,
+            &CompiledPattern,
+            usize,
+            u32,
+        ) -> R<Option<(usize, usize, CaptureBuf)>>,
+        mut copy_span: impl FnMut(&mut Vm, &mut Text, usize, usize) -> R<()>,
+        mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
+    ) -> R<i64> {
+        let max_depth = self.x.limits.pattern_depth;
+        let (mut at, mut copied, mut count) = (0, 0, 0);
+        while count < max {
+            let Some((start, end, captures)) = find_at(self, compiled, at, max_depth)? else {
+                break;
+            };
+            self.spend(1_u64);
+            copy_span(self, out, copied, start)?;
+            count += 1;
+            replace(self, out, &captures, [start, end])?;
+            self.burn(0)?;
+            copied = end;
+            if end > start {
+                at = end;
+            } else if start < source_len {
+                copy_span(self, out, start, start + 1)?;
+                at = start + 1;
+                copied = at;
+            } else {
+                break;
+            }
+            if anchored {
+                break;
+            }
+        }
+        if count > 0 {
+            copy_span(self, out, copied, source_len)?;
+        }
+        Ok(count)
+    }
+
     fn substitute_into(
         &mut self,
         out: &mut Text,
         source: &[u8],
         pattern: &[u8],
         max: i64,
-        mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
+        replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
     ) -> R<i64> {
         let anchored = pattern.first() == Some(&b'^');
         let compiled = self
@@ -242,15 +288,18 @@ impl Vm {
                 )
             })
             .map_err(|e| self.pattern_error(e))?;
-        let max_depth = self.x.limits.pattern_depth;
-        let (mut s, mut copied, mut count) = (0, 0, 0);
-        while count < max {
-            let found = self
-                .with_core_fuel(|fuel| {
+        self.gsub_loop(
+            out,
+            &compiled,
+            anchored,
+            source.len(),
+            max,
+            |vm, compiled, at, max_depth| {
+                vm.with_core_fuel(|fuel| {
                     compiled.search(
                         source,
                         pattern,
-                        s,
+                        at,
                         true,
                         false,
                         max_depth,
@@ -259,33 +308,11 @@ impl Vm {
                         &mut NoWork,
                     )
                 })
-                .map_err(|e| self.pattern_error(e))?;
-            let Some((start, end, captures)) = found else {
-                break;
-            };
-            self.spend(1_u64);
-            self.add(out, &source[copied..start])?;
-            count += 1;
-            replace(self, out, &captures, [start, end])?;
-            self.burn(0)?;
-            copied = end;
-            if end > start {
-                s = end;
-            } else if start < source.len() {
-                self.add(out, &source[start..=start])?;
-                s = start + 1;
-                copied = s;
-            } else {
-                break;
-            }
-            if anchored {
-                break;
-            }
-        }
-        if count > 0 {
-            self.add(out, &source[copied..])?;
-        }
-        Ok(count)
+                .map_err(|e| vm.pattern_error(e))
+            },
+            |vm, out, from, to| vm.add(out, &source[from..to]),
+            replace,
+        )
     }
 
     /// `string.gsub`: the new string and the number of matches. `call` computes the replacement for a match from its
@@ -339,14 +366,16 @@ impl Vm {
                 )
             })
             .map_err(|e| self.pattern_error(e))?;
-        let max_depth = self.x.limits.pattern_depth;
         let len = self.str_len(s);
-        let by_len = self.str_len(by);
         self.with_text(|vm, out| {
-            let (mut at, mut copied, mut count) = (0, 0, 0);
-            while count < max {
-                let found = vm
-                    .with_core_fuel(|fuel| {
+            let count = vm.gsub_loop(
+                out,
+                &compiled,
+                anchored,
+                len,
+                max,
+                |vm, compiled, at, max_depth| {
+                    vm.with_core_fuel(|fuel| {
                         let (mut a, mut b) = ([0; 8], [0; 8]);
                         compiled.search(
                             vm.bytes(s, &mut a),
@@ -360,70 +389,33 @@ impl Vm {
                             &mut NoWork,
                         )
                     })
-                    .map_err(|e| vm.pattern_error(e))?;
-                let Some((start, end, captures)) = found else {
-                    break;
-                };
-                vm.spend(1_u64);
-                vm.add_part(out, s, copied, start)?;
-                count += 1;
-                vm.expand_capture_buf(out, s, by, by_len, &captures, start, end)?;
-                vm.burn(0)?;
-                copied = end;
-                if end > start {
-                    at = end;
-                } else if start < len {
-                    vm.add_part(out, s, start, start + 1)?;
-                    at = start + 1;
-                    copied = at;
-                } else {
-                    break;
-                }
-                if anchored {
-                    break;
-                }
-            }
-            if count > 0 {
-                vm.add_part(out, s, copied, len)?;
-            }
+                    .map_err(|e| vm.pattern_error(e))
+                },
+                |vm, out, from, to| vm.add_part(out, s, from, to),
+                |vm, out, captures, [start, end]| {
+                    vm.expand_capture_buf(out, s, by, captures, start, end)
+                },
+            )?;
             let result = if count == 0 { s } else { vm.finished(out)? };
             Ok((result, count))
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn expand_capture_buf(
         &mut self,
         out: &mut Text,
         s: Value,
         by: Value,
-        by_len: usize,
         captures: &CaptureBuf,
         start: usize,
         end: usize,
     ) -> R<()> {
-        self.pay(fuel::string_gsub_replacement(by_len))?;
-        let mut at = 0;
-        loop {
-            let mut scratch = [0; 8];
-            let rest = &self.bytes(by, &mut scratch)[at..];
-            let Some(plain) = rest.iter().position(|&b| b == b'%') else {
-                return self.add_unpaid(out, by, at, at + rest.len());
-            };
-            let next = rest.get(plain + 1).copied().unwrap_or(0);
-            self.add_unpaid(out, by, at, at + plain)?;
-            at = (at + plain + 2).min(by_len);
-            let Some(digit) = next.checked_sub(b'0').filter(|d| *d <= 9) else {
-                self.add(out, &[next])?;
-                continue;
-            };
-            match resolve_gsub_capture(captures, digit, start, end)
-                .map_err(|msg| self.error(msg))?
-            {
-                ResolvedCapture::Span(from, to) => self.add_part(out, s, from, to)?,
-                ResolvedCapture::Position(pos) => self.add_number(out, (pos + 1) as f64)?,
+        self.expand_replacement(out, by, |vm, out, digit| {
+            match resolve_gsub_capture(captures, digit, start, end).map_err(|msg| vm.error(msg))? {
+                ResolvedCapture::Span(from, to) => vm.add_part(out, s, from, to),
+                ResolvedCapture::Position(pos) => vm.add_number(out, (pos + 1) as f64),
             }
-        }
+        })
     }
 
     /// `string.rep`.
@@ -496,58 +488,36 @@ impl Vm {
         Ok(self.string(reversed))
     }
 
+    #[inline]
+    fn prepare_find_plain(&mut self, s: Value, needle_len: usize, from: usize) -> R<bool> {
+        if needle_len > PLAIN_STACK_LEN {
+            self.admit(needle_len.saturating_mul(size_of::<usize>()))?;
+        }
+        let Some(rem) = self.str_len(s).checked_sub(from) else {
+            return Ok(false);
+        };
+        self.pay(fuel::string_plain_find(rem, needle_len))?;
+        Ok(true)
+    }
+
     /// Where a plain byte slice first occurs, from a byte offset.
     pub fn find_plain_bytes(&mut self, s: Value, needle: &[u8], from: usize) -> R<Option<usize>> {
-        let length = needle.len();
-        if length > PLAIN_STACK_LEN {
-            self.admit(length.saturating_mul(size_of::<usize>()))?;
-        }
-        let len = self.str_len(s);
-        let Some(rem) = len.checked_sub(from) else {
+        if !self.prepare_find_plain(s, needle.len(), from)? {
             return Ok(None);
-        };
-        self.pay(fuel::string_plain_find(rem, length))?;
+        }
         let mut scratch = [0; 8];
         let source = &self.bytes(s, &mut scratch)[from..];
-        let at = if length == 0 {
-            Some(0)
-        } else if length == 1 {
-            luagee_core::pattern::find_byte(source, needle[0])
-        } else if length <= PLAIN_STACK_LEN {
-            find_plain_short(source, needle)
-        } else if length > source.len() {
-            None
-        } else {
-            knuth_morris_pratt(source, needle, &mut vec![0; length])
-        };
-        Ok(at.map(|at| from + at))
+        Ok(core_str::find_plain(source, needle).map(|at| from + at))
     }
 
     /// Where a plain string first occurs, from a byte offset.
     pub fn find_plain(&mut self, s: Value, needle: Value, from: usize) -> R<Option<usize>> {
-        let length = self.str_len(needle);
-        if length > PLAIN_STACK_LEN {
-            self.admit(length.saturating_mul(size_of::<usize>()))?;
-        }
-        let len = self.str_len(s);
-        let Some(rem) = len.checked_sub(from) else {
+        if !self.prepare_find_plain(s, self.str_len(needle), from)? {
             return Ok(None);
-        };
-        self.pay(fuel::string_plain_find(rem, length))?;
+        }
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let (source, needle) = (&self.bytes(s, &mut a)[from..], self.bytes(needle, &mut b));
-        let at = if length == 0 {
-            Some(0)
-        } else if length == 1 {
-            luagee_core::pattern::find_byte(source, needle[0])
-        } else if length <= PLAIN_STACK_LEN {
-            find_plain_short(source, needle)
-        } else if length > source.len() {
-            None
-        } else {
-            knuth_morris_pratt(source, needle, &mut vec![0; length])
-        };
-        Ok(at.map(|at| from + at))
+        Ok(core_str::find_plain(source, needle).map(|at| from + at))
     }
 }
 

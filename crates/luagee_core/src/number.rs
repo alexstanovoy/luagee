@@ -37,7 +37,7 @@ pub fn format(number: f64) -> String {
 
 /// Formats finite `value` as C `%e`, `%f`, or `%g` (lowercase `kind`), without sign or width padding.
 #[must_use]
-pub fn format_float_body(value: f64, kind: u8, precision: usize, alternate: bool) -> String {
+pub(crate) fn format_float_body(value: f64, kind: u8, precision: usize, alternate: bool) -> String {
     match kind {
         b'f' => {
             let mut text = format!("{value:.precision$}");
@@ -113,7 +113,7 @@ pub fn default_format_fuel(n: f64) -> u64 {
 }
 
 /// Additional fuel for decimal digit generation outside the small-exponent, short-precision range.
-pub fn decimal_format_fuel(n: f64, precision: usize) -> u64 {
+pub(crate) fn decimal_format_fuel(n: f64, precision: usize) -> u64 {
     u64::from(
         binary_exponent(n)
             .unsigned_abs()
@@ -123,7 +123,7 @@ pub fn decimal_format_fuel(n: f64, precision: usize) -> u64 {
 }
 
 /// Fixed notation also generates the integer digits that scientific notation skips.
-pub fn fixed_format_fuel(n: f64, precision: usize) -> u64 {
+pub(crate) fn fixed_format_fuel(n: f64, precision: usize) -> u64 {
     let integer = binary_exponent(n).saturating_sub(64).max(0) as u64;
     decimal_format_fuel(n, precision) + integer
 }
@@ -140,7 +140,7 @@ fn binary_exponent(n: f64) -> i32 {
 }
 
 /// Some platform remainder implementations reduce the dividend in steps across the exponent gap.
-pub fn fmod_fuel(a: f64, b: f64) -> u64 {
+pub(crate) fn fmod_fuel(a: f64, b: f64) -> u64 {
     if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
         return 0;
     }

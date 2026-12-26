@@ -10,15 +10,15 @@ pub const LUA_VERSION: &[u8] = b"Lua 5.1";
 
 pub const ERR_ASSERTION_FAILED: &str = "assertion failed!";
 pub const ERR_BAD_PROXY: &str = "boolean or proxy expected";
-pub const ERR_LEVEL_NEGATIVE: &str = "level must be non-negative";
+const ERR_LEVEL_NEGATIVE: &str = "level must be non-negative";
 pub const ERR_INVALID_LEVEL: &str = "invalid level";
 pub const ERR_SETFENV_CANNOT: &str = "'setfenv' cannot change environment of given object";
 pub const ERR_PROTECTED_METATABLE: &str = "cannot change a protected metatable";
 pub const ERR_NIL_OR_TABLE: &str = "nil or table expected";
 pub const ERR_INVALID_NEXT_KEY: &str = "invalid key to 'next'";
 pub const ERR_PRINT_TOSTRING: &str = "'tostring' must return a string to 'print'";
-pub const ERR_INDEX_OUT_OF_RANGE: &str = "index out of range";
-pub const ERR_BASE_OUT_OF_RANGE: &str = "base out of range";
+const ERR_INDEX_OUT_OF_RANGE: &str = "index out of range";
+const ERR_BASE_OUT_OF_RANGE: &str = "base out of range";
 pub const ERR_READER_MUST_RETURN_STRING: &str = "reader function must return a string";
 pub const ERR_NO_STDIN: &str = "cannot open stdin: stdin is unavailable in sandbox";
 pub const ERR_PRELOAD_MUST_BE_TABLE: &str = "'package.preload' must be a table";
@@ -158,7 +158,7 @@ pub fn precheck_source(
 }
 
 #[must_use]
-pub fn format_bytecode_error(chunk: &str) -> String {
+fn format_bytecode_error(chunk: &str) -> String {
     format!("{chunk}: cannot load bytecode: only source text is accepted")
 }
 

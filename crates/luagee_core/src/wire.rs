@@ -17,21 +17,21 @@ pub const MAX_INITIAL_HINT: usize = 1 << 12;
 pub const TAG_NIL: u32 = 0x00;
 pub const TAG_FALSE: u32 = 0x01;
 pub const TAG_TRUE: u32 = 0x02;
-pub const TAG_INT: u32 = 0x06;
-pub const TAG_NUM: u32 = 0x07;
+const TAG_INT: u32 = 0x06;
+const TAG_NUM: u32 = 0x07;
 pub const TAG_TABLE: u32 = 0x08;
 pub const TAG_DICT_META: u32 = 0x0e;
 pub const TAG_DICT_STR: u32 = 0x0f;
 /// A string's tag is this and its length.
 pub const TAG_STR: u32 = 0x20;
 
-pub const ERR_NUMBER_OUT_OF_RANGE: &str = "number out of range";
+const ERR_NUMBER_OUT_OF_RANGE: &str = "number out of range";
 pub const ERR_BAD_OPTIONS: &str = "bad options table";
 pub const ERR_LEFT_OVER_DATA: &str = "left-over data in buffer";
 pub const ERR_PUT_SELF: &str = "cannot put buffer into itself";
 pub const ERR_TOO_MANY_RESULTS: &str = "too many results";
 pub const ERR_TOO_DEEP: &str = "too deep to serialize";
-pub const ERR_UNEXPECTED_END: &str = "unexpected end of buffer";
+const ERR_UNEXPECTED_END: &str = "unexpected end of buffer";
 pub const ERR_DUPLICATE_KEY: &str = "duplicate table key";
 pub const ERR_NIL_KEY: &str = "table index is nil";
 pub const ERR_NAN_KEY: &str = "table index is NaN";
@@ -64,7 +64,7 @@ pub fn encode_u124(n: u32) -> ([u8; 5], usize) {
 
 /// The integer at a position, which moves behind it, or `None` where the input ends too early.
 #[inline]
-pub fn decode_u124(input: &[u8], pos: &mut usize) -> Option<u32> {
+fn decode_u124(input: &[u8], pos: &mut usize) -> Option<u32> {
     let &first = input.get(*pos)?;
     *pos += 1;
     let n = u32::from(first);

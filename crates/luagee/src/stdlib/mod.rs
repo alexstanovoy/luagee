@@ -349,8 +349,9 @@ impl Vm {
     #[inline]
     pub(crate) fn return_top(&mut self, count: usize) -> Result<usize, LuaError> {
         debug_assert!(self.stack.len() >= count);
-        if count >= crate::vm::VALUES_PER_FUEL {
-            self.charge_fuel((count / crate::vm::VALUES_PER_FUEL) as u64)?;
+        let cost = luagee_core::fuel::select_results(count);
+        if cost > 0 {
+            self.charge_fuel(cost)?;
         }
         Ok(count)
     }
@@ -358,8 +359,9 @@ impl Vm {
     /// Pushes internal [`SlotVal`] results and returns their count.
     #[inline]
     pub(crate) fn results_slots(&mut self, values: &[SlotVal]) -> Result<usize, LuaError> {
-        if values.len() >= crate::vm::VALUES_PER_FUEL {
-            self.charge_fuel((values.len() / crate::vm::VALUES_PER_FUEL) as u64)?;
+        let cost = luagee_core::fuel::select_results(values.len());
+        if cost > 0 {
+            self.charge_fuel(cost)?;
         }
         for &value in values {
             self.push(value)?;
@@ -370,8 +372,9 @@ impl Vm {
     /// Pushes results and returns their count.
     #[inline]
     pub fn results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
-        if values.len() >= crate::vm::VALUES_PER_FUEL {
-            self.charge_fuel((values.len() / crate::vm::VALUES_PER_FUEL) as u64)?;
+        let cost = luagee_core::fuel::select_results(values.len());
+        if cost > 0 {
+            self.charge_fuel(cost)?;
         }
         for &value in values {
             self.validate(value)?;
