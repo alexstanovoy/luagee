@@ -1,6 +1,8 @@
 //! The string library, with LuaJIT's extensions (`rep`'s separator, 64-bit `%d` and `%x`), every copy paid in fuel
 //! and bounded by the longest string a script may build. No `string.dump`.
 
+use std::sync::Arc;
+
 use super::base::MAX_RESULTS;
 use crate::heap::{FastBuiltin, Function, ResumableBuiltin};
 use crate::number;
@@ -8,12 +10,13 @@ use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 use crate::work::WorkRecorder;
 use luagee_core::format::{
-    FormatStep, PadPlan, Spec, format_char_byte, next_format_step, quoted_byte, render_number,
+    FormatDirective, PadPlan, Spec, format_char_byte, format_invalid_option, next_format_piece,
+    quoted_byte, render_number,
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    AnalyzedPattern, CaptureBuf, CompiledPattern, PatternError, is_plain_with_work,
-    knuth_morris_pratt, search_analyzed_or_fallback, search_once,
+    AnalyzedPattern, CaptureBuf, PatternError, is_plain_with_work, knuth_morris_pratt,
+    search_analyzed_or_fallback,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
@@ -311,17 +314,41 @@ pub(crate) fn pattern_error_to_lua(vm: &mut Vm, error: PatternError) -> LuaError
     }
 }
 
-pub(crate) fn compile_pattern(
+#[inline(always)]
+fn pattern_cache_slot(pattern_id: LocalHandle, anchors: bool) -> usize {
+    ((pattern_id.index() as usize) ^ (usize::from(anchors) << 3)) & 15
+}
+
+pub(crate) fn compile_pattern_cached(
     vm: &mut Vm,
-    pattern: &[u8],
+    pattern_id: LocalHandle,
     anchors: bool,
-) -> Result<Option<AnalyzedPattern>, LuaError> {
+) -> Result<Option<Arc<AnalyzedPattern>>, LuaError> {
+    let slot = pattern_cache_slot(pattern_id, anchors);
+    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot] {
+        if id == pattern_id && cached_anchors == anchors {
+            let parse_fuel = cached.parse_fuel;
+            let cloned = Arc::clone(cached);
+            if parse_fuel > 0 {
+                vm.charge_fuel(parse_fuel)?;
+            }
+            return Ok(Some(cloned));
+        }
+    }
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
-    let res = CompiledPattern::parse_metered(pattern, anchors, &mut fuel, limit, &mut WorkRecorder);
+    let pat = vm.heap.string(pattern_id);
+    let pat_len = pat.len();
+    let res = AnalyzedPattern::parse_metered(pat, anchors, &mut fuel, limit, &mut WorkRecorder);
     vm.heap.fuel.left = fuel;
-    res.map(CompiledPattern::into_analyzed)
-        .map_err(|e| pattern_error_to_lua(vm, e))
+    let Some(analyzed) = res.map_err(|e| pattern_error_to_lua(vm, e))? else {
+        return Ok(None);
+    };
+    let arc = Arc::new(analyzed);
+    if pat_len <= 64 {
+        vm.pattern_cache[slot] = Some((pattern_id, anchors, Arc::clone(&arc)));
+    }
+    Ok(Some(arc))
 }
 
 pub(crate) fn search_compiled(
@@ -360,20 +387,62 @@ fn find_with_ids(
     anchors: bool,
     check_captures: bool,
 ) -> Result<Option<(usize, usize, CaptureBuf)>, LuaError> {
+    let slot = pattern_cache_slot(pattern_id, anchors);
+    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot] {
+        if id == pattern_id && cached_anchors == anchors {
+            let parse_fuel = cached.parse_fuel;
+            if parse_fuel > 0 {
+                vm.heap.fuel.spend(parse_fuel).map_err(LuaError::Limit)?;
+            }
+            let mut fuel = vm.heap.fuel.left;
+            let limit = vm.heap.fuel.limit;
+            let max_depth = vm.limits.pattern_depth;
+            let outcome = cached.search(
+                vm.heap.string(source_id),
+                init,
+                max_depth,
+                &mut fuel,
+                limit,
+                &mut WorkRecorder,
+            );
+            vm.heap.fuel.left = fuel;
+            return outcome.map_err(|e| pattern_error_to_lua(vm, e));
+        }
+    }
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
+    let pat = vm.heap.string(pattern_id);
+    let pat_len = pat.len();
+    let parsed = AnalyzedPattern::parse_metered(pat, anchors, &mut fuel, limit, &mut WorkRecorder);
+    vm.heap.fuel.left = fuel;
+    let analyzed = parsed.map_err(|e| pattern_error_to_lua(vm, e))?;
     let max_depth = vm.limits.pattern_depth;
-    let outcome = search_once(
-        vm.heap.string(source_id),
-        vm.heap.string(pattern_id),
-        init,
-        anchors,
-        check_captures,
-        max_depth,
-        &mut fuel,
-        limit,
-        &mut WorkRecorder,
-    );
+    let outcome = match analyzed {
+        Some(analyzed) if pat_len <= 64 => {
+            vm.pattern_cache[slot] = Some((pattern_id, anchors, Arc::new(analyzed)));
+            let cached = &vm.pattern_cache[slot].as_ref().expect("just cached").2;
+            cached.search(
+                vm.heap.string(source_id),
+                init,
+                max_depth,
+                &mut fuel,
+                limit,
+                &mut WorkRecorder,
+            )
+        }
+        other => search_analyzed_or_fallback(
+            other.as_ref(),
+            vm.heap.string(source_id),
+            vm.heap.string(pattern_id),
+            init,
+            anchors,
+            check_captures,
+            max_depth,
+            &mut fuel,
+            limit,
+            &mut WorkRecorder,
+        ),
+    };
     vm.heap.fuel.left = fuel;
     outcome.map_err(|e| pattern_error_to_lua(vm, e))
 }
@@ -485,9 +554,11 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 /// Synchronous fast path for `string.gsub` when `replacement` is a string or a plain table (no metatable),
 /// so no Lua callback or metamethod can ever execute.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gsub_sync(
     vm: &mut Vm,
     source_id: LocalHandle,
+    pattern_id: LocalHandle,
     source: &[u8],
     pattern: &[u8],
     replacement: SlotVal,
@@ -497,7 +568,7 @@ pub(crate) fn gsub_sync(
     if max <= 0 {
         return Ok((checked_string_identity(vm, source_id)?, 0));
     }
-    let compiled = compile_pattern(vm, pattern, true)?;
+    let compiled = compile_pattern_cached(vm, pattern_id, true)?;
     let repl_str = match replacement {
         SlotVal::String(r) => Some(vm.heap.string_arc(r)),
         _ => None,
@@ -511,7 +582,7 @@ pub(crate) fn gsub_sync(
         let mut count = 0i64;
         while count < max {
             let Some((start, end, captures)) =
-                search_compiled(vm, compiled.as_ref(), source, pattern, s, true, false)?
+                search_compiled(vm, compiled.as_deref(), source, pattern, s, true, false)?
             else {
                 break;
             };
@@ -635,11 +706,16 @@ pub(super) fn format_into(
     vm.charge_fuel(fuel::string_format_template(template.len()))?;
     let mut argument = fmt_arg + 1;
     let mut rest = &template[..];
-    while let Some(step) = next_format_step(&mut rest).map_err(|msg| vm.error(msg))? {
-        match step {
-            FormatStep::Literal(lit) => out.extend(vm, lit)?,
-            FormatStep::Percent => out.push(vm, b'%')?,
-            FormatStep::Item { spec, conversion } => {
+    loop {
+        let (lit, directive) =
+            next_format_piece(&mut rest).map_err(|bad| vm.error(format_invalid_option(bad)))?;
+        if !lit.is_empty() {
+            out.extend(vm, lit)?;
+        }
+        match directive {
+            None => return Ok(()),
+            Some(FormatDirective::Percent) => out.push(vm, b'%')?,
+            Some(FormatDirective::Item { spec, conversion }) => {
                 if argument >= args.count {
                     return Err(vm.arg_error(args, argument, "value expected"));
                 }
@@ -648,7 +724,6 @@ pub(super) fn format_into(
             }
         }
     }
-    Ok(())
 }
 
 fn format_item(
@@ -679,14 +754,7 @@ fn format_item(
         return write_padded(vm, out, spec, b"", &byte, false);
     }
     let text = render_number(n, conversion, spec);
-    write_padded(
-        vm,
-        out,
-        spec,
-        text.prefix(),
-        text.body.as_bytes(),
-        text.numeric,
-    )
+    write_padded(vm, out, spec, text.prefix(), text.body(), text.numeric)
 }
 
 fn format_string(

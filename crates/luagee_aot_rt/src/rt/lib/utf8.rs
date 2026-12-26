@@ -21,6 +21,8 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("codes", codes),
 ];
 
+#[cold]
+#[inline(never)]
 fn utf8_error(vm: &mut Vm, error: Utf8Error) -> Thrown {
     match error {
         Utf8Error::Arg(i, msg) => vm.arg_error(i, msg),
@@ -76,29 +78,36 @@ fn codepoint(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     else {
         return Ok(0);
     };
-    let mut out = Vec::new();
+    // Fast single-codepoint path avoids Vec construction and drop glue on the common `utf8.codepoint(s, i)` call.
+    let (first_cp, first_width) = {
+        let mut scratch = [0; 8];
+        let bytes = vm.bytes(s, &mut scratch);
+        vm.with_core_fuel(|fuel| decode_codepoint_at(bytes, idx, fuel))
+            .map_err(|e| utf8_error(vm, e))?
+    };
+    let first_val = Value::int(i64::from(first_cp));
+    idx += first_width;
+    if idx >= end {
+        return vm.ret(a, &[first_val]);
+    }
+    let mut out = vec![first_val];
     let result = {
         let mut scratch = [0; 8];
         let bytes = vm.bytes(s, &mut scratch);
-        vm.with_core_fuel(|fuel| -> Result<Option<Value>, Utf8Error> {
+        vm.with_core_fuel(|fuel| -> Result<(), Utf8Error> {
             while idx < end {
                 let (cp, width) = decode_codepoint_at(bytes, idx, fuel)?;
-                let value = Value::int(i64::from(cp));
                 idx += width;
-                if out.is_empty() && idx >= end {
-                    return Ok(Some(value));
-                }
                 if out.len() >= MAX_RESULTS {
                     return Err(Utf8Error::Message(ERR_SLICE_TOO_LONG));
                 }
-                out.push(value);
+                out.push(Value::int(i64::from(cp)));
             }
-            Ok(None)
+            Ok(())
         })
     };
     match result {
-        Ok(Some(single)) => vm.ret(a, &[single]),
-        Ok(None) => vm.ret_many(a, &out),
+        Ok(()) => vm.ret_many(a, &out),
         Err(err) => Err(utf8_error(vm, err)),
     }
 }

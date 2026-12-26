@@ -63,6 +63,7 @@ pub fn encode_u124(n: u32) -> ([u8; 5], usize) {
 }
 
 /// The integer at a position, which moves behind it, or `None` where the input ends too early.
+#[inline]
 pub fn decode_u124(input: &[u8], pos: &mut usize) -> Option<u32> {
     let &first = input.get(*pos)?;
     *pos += 1;
@@ -124,6 +125,7 @@ pub fn encode_dict_ref(tag: u32, idx: u32) -> ([u8; 6], usize) {
 }
 
 /// Encodes a table header tag and optional 1-based array count / hash count into a stack buffer.
+#[inline]
 #[must_use]
 pub fn encode_table_header(array_end: usize, live_hash: usize) -> Option<([u8; 11], usize)> {
     let has_array = array_end > 0;
@@ -157,6 +159,8 @@ pub enum WireError {
 }
 
 impl WireError {
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn message(self) -> String {
         match self {
@@ -197,6 +201,7 @@ pub enum WireToken<'a> {
 }
 
 /// Decodes the next wire token from `input` at `*pos`, enforcing `depth` and remaining-byte bounds.
+#[inline]
 pub fn decode_token<'a>(
     input: &'a [u8],
     pos: &mut usize,
@@ -256,6 +261,7 @@ pub fn decode_token<'a>(
 }
 
 /// Decodes the table tag + header that must immediately follow a `TAG_DICT_META` index.
+#[inline]
 pub fn decode_table_after_meta(input: &[u8], pos: &mut usize) -> Result<TableHeader, WireError> {
     let next_tp = decode_u124(input, pos).ok_or(WireError::UnexpectedEnd)?;
     if !(TAG_TABLE..TAG_DICT_META).contains(&next_tp) {
@@ -264,6 +270,7 @@ pub fn decode_table_after_meta(input: &[u8], pos: &mut usize) -> Result<TableHea
     decode_table_header(next_tp, input, pos)
 }
 
+#[inline]
 fn decode_table_header(tp: u32, input: &[u8], pos: &mut usize) -> Result<TableHeader, WireError> {
     let items = if tp >= TAG_TABLE + 2 {
         decode_u124(input, pos).ok_or(WireError::UnexpectedEnd)? as usize

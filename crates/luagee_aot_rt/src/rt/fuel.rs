@@ -109,7 +109,7 @@ impl Vm {
     }
 
     /// Runs `work` against a [`luagee_core::Fuel`] view of this VM's remaining fuel, writing back whatever remains.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn with_core_fuel<T>(&self, work: impl FnOnce(&mut luagee_core::Fuel) -> T) -> T {
         if !FUEL {
             let mut fuel = luagee_core::Fuel {
@@ -120,12 +120,13 @@ impl Vm {
         }
         let before = self.fuel.left();
         let mut fuel = luagee_core::Fuel {
-            left: u64::try_from(before).unwrap_or(0),
+            left: if before > 0 { before as u64 } else { 0 },
             limit: Limit::FuelPerCall,
         };
         let out = work(&mut fuel);
         if before >= 0 {
-            self.fuel.fill(i64::try_from(fuel.left).unwrap_or(ENDLESS));
+            debug_assert!(fuel.left <= before as u64);
+            self.fuel.fill(fuel.left as i64);
         }
         out
     }

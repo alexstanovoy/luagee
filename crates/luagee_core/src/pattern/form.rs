@@ -884,7 +884,25 @@ impl AnalyzedPattern {
     }
 
     /// Searches `source` from `from`, enforcing exact shared step accounting and `max_depth`.
+    #[inline]
     pub fn search<W: WorkSink>(
+        &self,
+        source: &[u8],
+        at: usize,
+        max_depth: u32,
+        fuel: &mut u64,
+        fuel_limit: Limit,
+        work: &mut W,
+    ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
+        match usize::from(self.capture_len) {
+            0 => self.search_n::<0, W>(source, at, max_depth, fuel, fuel_limit, work),
+            1..=4 => self.search_n::<4, W>(source, at, max_depth, fuel, fuel_limit, work),
+            5..=8 => self.search_n::<8, W>(source, at, max_depth, fuel, fuel_limit, work),
+            _ => self.search_n::<MAX_CAPTURES, W>(source, at, max_depth, fuel, fuel_limit, work),
+        }
+    }
+
+    fn search_n<const N: usize, W: WorkSink>(
         &self,
         source: &[u8],
         mut at: usize,
@@ -897,7 +915,7 @@ impl AnalyzedPattern {
             return Ok(None);
         }
         let mut trial = ExecTrial {
-            captures: [(0, 0); MAX_CAPTURES],
+            captures: [(0, 0); N],
             depth: 0,
             max_depth,
             fuel,
@@ -932,12 +950,12 @@ impl AnalyzedPattern {
         }
     }
 
-    fn exec_from<W: WorkSink>(
+    fn exec_from<const N: usize, W: WorkSink>(
         &self,
         mut op_idx: usize,
         s: &[u8],
         mut i: usize,
-        trial: &mut ExecTrial<'_, W>,
+        trial: &mut ExecTrial<'_, N, W>,
     ) -> Result<Option<usize>, PatternError> {
         let ops = self.ops.as_slice();
         let sets = self.sets.as_slice();
@@ -1114,8 +1132,8 @@ fn scan_set(s: &[u8], mut i: usize, limit: usize, set: ByteSet) -> usize {
     i
 }
 
-struct ExecTrial<'a, W: WorkSink> {
-    captures: [(usize, usize); MAX_CAPTURES],
+struct ExecTrial<'a, const N: usize, W: WorkSink> {
+    captures: [(usize, usize); N],
     depth: u32,
     max_depth: u32,
     fuel: &'a mut u64,
@@ -1123,7 +1141,7 @@ struct ExecTrial<'a, W: WorkSink> {
     work: &'a mut W,
 }
 
-impl<W: WorkSink> ExecTrial<'_, W> {
+impl<const N: usize, W: WorkSink> ExecTrial<'_, N, W> {
     #[inline(always)]
     fn remaining(&self) -> usize {
         usize::try_from(*self.fuel).unwrap_or(usize::MAX)

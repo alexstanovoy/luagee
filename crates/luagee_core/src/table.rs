@@ -74,6 +74,7 @@ pub struct MovePlan {
 }
 
 /// Computes the direction, step, offset, and upfront fuel charge for `table.move`.
+#[inline]
 #[must_use]
 pub fn plan_move(first: f64, last: f64, target: f64, backward: bool) -> MovePlan {
     let step = if backward { -1.0 } else { 1.0 };

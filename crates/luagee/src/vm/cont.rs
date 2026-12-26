@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::Limit;
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::stdlib::string::{capture_value, compile_pattern, gsub_sync, search_compiled};
+use crate::stdlib::string::{capture_value, compile_pattern_cached, gsub_sync, search_compiled};
 use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
     set as tbl_set, swap as tbl_swap,
@@ -1722,6 +1722,7 @@ impl Vm {
             let (result, subs) = gsub_sync(
                 self,
                 source_id,
+                pattern_id,
                 &source,
                 &pattern,
                 replacement,
@@ -1744,9 +1745,8 @@ impl Vm {
             )?;
             return Ok(Trampoline::Drive);
         }
-        let compiled = compile_pattern(self, &pattern, true)
-            .map_err(|e| self.locate_for_site(e, site))?
-            .map(Arc::new);
+        let compiled = compile_pattern_cached(self, pattern_id, true)
+            .map_err(|e| self.locate_for_site(e, site))?;
         let call_slot = self.scratch_call_slot(slot);
         let cont = Box::new(GsubCont {
             slot,

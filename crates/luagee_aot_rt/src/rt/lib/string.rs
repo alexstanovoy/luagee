@@ -1,8 +1,8 @@
 //! The string library: the interpreter's pattern engine and number rendering over this runtime's strings.
 
 use luagee_core::format::{
-    FormatStep, PadPlan, Spec, format_char_byte, next_format_step, quoted_byte, quoted_len,
-    render_number,
+    FormatDirective, PadPlan, Spec, format_char_byte, format_invalid_option, next_format_piece,
+    quoted_byte, quoted_len, render_number,
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
@@ -728,38 +728,27 @@ pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<
     let (mut argument, mut from) = (at + 1, 0);
     loop {
         let mut scratch = [0; 8];
-        let (consumed, step) = {
+        let (lit_len, took_lit, consumed, directive) = {
             let slice = &vm.bytes(template, &mut scratch)[from..];
             let mut rest = slice;
-            match next_format_step(&mut rest) {
-                Ok(None) => return Ok(()),
-                Ok(Some(FormatStep::Literal(lit))) => {
-                    let consumed = slice.len() - rest.len();
-                    let took = out.takes(lit);
-                    (consumed, if took { None } else { Some(None) })
+            let (lit, directive) = match next_format_piece(&mut rest) {
+                Ok(pair) => pair,
+                Err(bad) => {
+                    let message = format_invalid_option(bad);
+                    return Err(vm.error(message));
                 }
-                Ok(Some(FormatStep::Percent)) => (
-                    slice.len() - rest.len(),
-                    Some(Some((Spec::default(), b'%'))),
-                ),
-                Ok(Some(FormatStep::Item { spec, conversion })) => {
-                    (slice.len() - rest.len(), Some(Some((spec, conversion))))
-                }
-                Err(msg) => return Err(vm.error(msg)),
-            }
+            };
+            let took = lit.is_empty() || out.takes(lit);
+            (lit.len(), took, slice.len() - rest.len(), directive)
         };
-        match step {
-            None => from += consumed,
-            Some(None) => {
-                vm.add_unpaid(out, template, from, from + consumed)?;
-                from += consumed;
-            }
-            Some(Some((_, b'%'))) => {
-                from += consumed;
-                vm.add(out, b"%")?;
-            }
-            Some(Some((spec, conversion))) => {
-                from += consumed;
+        if !took_lit {
+            vm.add_unpaid(out, template, from, from + lit_len)?;
+        }
+        from += consumed;
+        match directive {
+            None => return Ok(()),
+            Some(FormatDirective::Percent) => vm.add(out, b"%")?,
+            Some(FormatDirective::Item { spec, conversion }) => {
                 if argument >= a.n {
                     return Err(vm.arg_error(argument, "value expected"));
                 }
@@ -805,13 +794,7 @@ fn format_item(
         return pad(vm, out, spec, [b"", &[byte]], false);
     }
     let text = render_number(n, conversion, spec);
-    pad(
-        vm,
-        out,
-        spec,
-        [text.prefix(), text.body.as_bytes()],
-        text.numeric,
-    )
+    pad(vm, out, spec, [text.prefix(), text.body()], text.numeric)
 }
 
 /// `%q`: how long the text gets is known before it is there.
@@ -830,6 +813,7 @@ fn quote(vm: &mut Vm, out: &mut Text, s: Value) -> R<()> {
 }
 
 /// `%s`, of a string that may be long.
+#[inline]
 fn pad_string(vm: &mut Vm, out: &mut Text, spec: &Spec, s: Value) -> R<()> {
     let length = vm.str_len(s);
     let length = spec.precision.map_or(length, |most| most.min(length));
@@ -837,12 +821,17 @@ fn pad_string(vm: &mut Vm, out: &mut Text, spec: &Spec, s: Value) -> R<()> {
     let total = length.saturating_add(plan.fill());
     vm.spend(fuel::copy_bytes(total));
     vm.make_room(out, total)?;
-    out.fill(plan.left_spaces, b' ');
+    if plan.left_spaces > 0 {
+        out.fill(plan.left_spaces, b' ');
+    }
     vm.add_unpaid(out, s, 0, length)?;
-    out.fill(plan.right_spaces, b' ');
+    if plan.right_spaces > 0 {
+        out.fill(plan.right_spaces, b' ');
+    }
     Ok(())
 }
 
+#[inline]
 fn pad(
     vm: &mut Vm,
     out: &mut Text,
@@ -852,10 +841,18 @@ fn pad(
 ) -> R<()> {
     let plan = PadPlan::compute(spec, prefix.len(), body.len(), numeric);
     vm.make_room(out, prefix.len() + body.len() + plan.fill())?;
-    out.fill(plan.left_spaces, b' ');
-    out.extend_from_slice(prefix);
-    out.fill(plan.zeros, b'0');
+    if plan.left_spaces > 0 {
+        out.fill(plan.left_spaces, b' ');
+    }
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
+    if plan.zeros > 0 {
+        out.fill(plan.zeros, b'0');
+    }
     out.extend_from_slice(body);
-    out.fill(plan.right_spaces, b' ');
+    if plan.right_spaces > 0 {
+        out.fill(plan.right_spaces, b' ');
+    }
     Ok(())
 }

@@ -37,6 +37,7 @@ pub const fn is_cont(byte: u8) -> bool {
 }
 
 /// Lua 5.3 `u_posrelat`: converts relative (negative) 1-based byte positions to 1-based positions (or `0` before start).
+#[inline]
 #[must_use]
 pub const fn posrelat(pos: i64, len: usize) -> i64 {
     if pos >= 0 {
@@ -90,6 +91,7 @@ const fn encode_u32(cp: u32) -> ([u8; 4], usize) {
 /// Decodes one UTF-8 sequence starting at `bytes[0]`, returning `(codepoint, byte_width)`.
 /// Matches PUC-Rio Lua 5.3 `utf8_decode`: rejects overlong sequences, truncated/invalid continuations,
 /// stray continuation bytes, 5/6-byte sequences, and codepoints `> 0x10FFFF`.
+#[inline]
 #[must_use]
 pub fn utf8_decode(bytes: &[u8]) -> Option<(u32, usize)> {
     const LIMITS: [u32; 4] = [0xFF, 0x7F, 0x7FF, 0xFFFF];
@@ -120,6 +122,7 @@ pub fn utf8_decode(bytes: &[u8]) -> Option<(u32, usize)> {
 }
 
 /// One iteration step of `utf8.codes`: returns `Ok(Some((one_based_pos, codepoint)))`, `Ok(None)` at end, or error.
+#[inline]
 pub fn codes_next(
     s: &[u8],
     raw_n: i64,
@@ -160,6 +163,7 @@ pub fn codes_next(
 }
 
 /// Validates and resolves `utf8.codepoint(s [, i [, j]])` byte bounds into an exclusive `(start, end)` range.
+#[inline]
 pub fn codepoint_bounds(
     len: usize,
     raw_i: i64,
@@ -191,6 +195,7 @@ pub fn decode_codepoint_at(
 }
 
 /// Computes `utf8.len(s [, i [, j]])`, returning `Ok(Ok(count))` or `Ok(Err(bad_1based_pos))`.
+#[inline]
 pub fn utf8_len(
     s: &[u8],
     raw_i: i64,
@@ -229,6 +234,7 @@ pub fn utf8_len(
 }
 
 /// Computes `utf8.offset(s, n [, i])`, returning `Ok(Some(1_based_pos))` or `Ok(None)`.
+#[inline]
 pub fn utf8_offset(
     s: &[u8],
     mut n: i64,

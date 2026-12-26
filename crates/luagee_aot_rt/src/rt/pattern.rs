@@ -27,6 +27,7 @@ pub struct Trial<const N: usize> {
 }
 
 impl<const N: usize> Trial<N> {
+    #[inline(always)]
     fn new(vm: &Vm) -> Trial<N> {
         Trial {
             captures: [(0, 0); N],
@@ -92,6 +93,7 @@ impl<const N: usize> Trial<N> {
         self.depth -= 1;
     }
 
+    #[inline(always)]
     fn end(&self, _vm: &Vm) {
         #[cfg(feature = "fuel")]
         _vm.fuel.fill(self.left);
@@ -182,7 +184,7 @@ impl Vm {
         luagee_core::string::find_start(self.str_len(s), position)
     }
 
-    #[inline]
+    #[inline(always)]
     fn search_in<P: Pattern<N>, const N: usize>(
         &mut self,
         s: Value,

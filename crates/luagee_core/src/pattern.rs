@@ -35,13 +35,23 @@ pub enum PatternError {
     Limit(Limit),
 }
 
-/// Fixed storage for Lua's bounded number of captures.
+/// Fixed storage for Lua's bounded number of captures without zeroing all 32 slots on small patterns.
+const SMALL_CAPTURES: usize = 8;
+const UNFINISHED: usize = usize::MAX - 1;
+
+enum CaptureStorage {
+    Empty,
+    Small([(usize, usize); SMALL_CAPTURES]),
+    Large(Box<[(usize, usize); MAX_CAPTURES]>),
+}
+
 pub struct CaptureBuf {
-    captures: [Capture; MAX_CAPTURES],
+    storage: CaptureStorage,
     len: usize,
 }
 
 impl Default for CaptureBuf {
+    #[inline(always)]
     fn default() -> Self {
         Self::new()
     }
@@ -51,7 +61,7 @@ impl CaptureBuf {
     #[inline(always)]
     pub fn new() -> Self {
         Self {
-            captures: [Capture::Position(0); MAX_CAPTURES],
+            storage: CaptureStorage::Empty,
             len: 0,
         }
     }
@@ -72,14 +82,64 @@ impl CaptureBuf {
     }
 
     #[inline(always)]
-    pub fn get(&self, index: usize) -> Option<Capture> {
-        self.captures[..self.len].get(index).copied()
+    fn encode(cap: Capture) -> (usize, usize) {
+        match cap {
+            Capture::Span(start, len) => (start, len),
+            Capture::Position(pos) => (pos, POSITION),
+            Capture::Unfinished(start) => (start, UNFINISHED),
+        }
     }
 
     #[inline(always)]
+    fn decode((a, b): (usize, usize)) -> Capture {
+        if b == POSITION {
+            Capture::Position(a)
+        } else if b == UNFINISHED {
+            Capture::Unfinished(a)
+        } else {
+            Capture::Span(a, b)
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> Option<Capture> {
+        if index >= self.len {
+            return None;
+        }
+        let raw = match &self.storage {
+            CaptureStorage::Empty => return None,
+            CaptureStorage::Small(buf) => buf[index],
+            CaptureStorage::Large(buf) => buf[index],
+        };
+        Some(Self::decode(raw))
+    }
+
+    #[inline]
     fn push(&mut self, cap: Capture) {
-        self.captures[self.len] = cap;
-        self.len += 1;
+        let raw = Self::encode(cap);
+        match &mut self.storage {
+            CaptureStorage::Empty => {
+                let mut buf = [(0, 0); SMALL_CAPTURES];
+                buf[0] = raw;
+                self.storage = CaptureStorage::Small(buf);
+                self.len = 1;
+            }
+            CaptureStorage::Small(buf) if self.len < SMALL_CAPTURES => {
+                buf[self.len] = raw;
+                self.len += 1;
+            }
+            CaptureStorage::Small(buf) => {
+                let mut large = Box::new([(0, 0); MAX_CAPTURES]);
+                large[..SMALL_CAPTURES].copy_from_slice(buf);
+                large[self.len] = raw;
+                self.storage = CaptureStorage::Large(large);
+                self.len += 1;
+            }
+            CaptureStorage::Large(buf) => {
+                buf[self.len] = raw;
+                self.len += 1;
+            }
+        }
     }
 
     #[inline(always)]
@@ -89,23 +149,50 @@ impl CaptureBuf {
 
     #[inline(always)]
     fn set(&mut self, index: usize, cap: Capture) {
-        self.captures[index] = cap;
+        let raw = Self::encode(cap);
+        match &mut self.storage {
+            CaptureStorage::Empty => unreachable!("set on empty CaptureBuf"),
+            CaptureStorage::Small(buf) => buf[index] = raw,
+            CaptureStorage::Large(buf) => buf[index] = raw,
+        }
     }
 
     /// Builds a capture buffer from analyzed `(start, end)` spans and per-capture position flags.
     #[inline]
     pub(crate) fn from_spans(spans: &[(usize, usize)], is_position: &[bool]) -> Self {
-        let mut buf = Self::new();
-        buf.len = is_position.len();
-        for (i, &position) in is_position.iter().enumerate() {
-            let (start, end) = spans[i];
-            buf.captures[i] = if position {
-                Capture::Position(start)
-            } else {
-                Capture::Span(start, end - start)
-            };
+        let len = is_position.len();
+        if len == 0 {
+            return Self::new();
         }
-        buf
+        if len <= SMALL_CAPTURES {
+            let mut buf = [(0, 0); SMALL_CAPTURES];
+            for (i, &position) in is_position.iter().enumerate() {
+                let (start, end) = spans[i];
+                buf[i] = if position {
+                    (start, POSITION)
+                } else {
+                    (start, end - start)
+                };
+            }
+            Self {
+                storage: CaptureStorage::Small(buf),
+                len,
+            }
+        } else {
+            let mut buf = Box::new([(0, 0); MAX_CAPTURES]);
+            for (i, &position) in is_position.iter().enumerate() {
+                let (start, end) = spans[i];
+                buf[i] = if position {
+                    (start, POSITION)
+                } else {
+                    (start, end - start)
+                };
+            }
+            Self {
+                storage: CaptureStorage::Large(buf),
+                len,
+            }
+        }
     }
 }
 
@@ -310,6 +397,7 @@ impl ByteSet {
         ranges
     }
 
+    #[inline]
     pub(crate) fn compile(pattern: &[u8], p: usize, end: usize, work: &mut impl WorkSink) -> Self {
         let mut i = p + 1;
         let mut negate = false;
@@ -1066,12 +1154,14 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
 }
 
 /// Whether a pattern has no special characters (then `find` searches plainly).
+#[inline]
 #[must_use]
 pub fn is_plain(pattern: &[u8]) -> bool {
     is_plain_with_work(pattern, &mut NoWork)
 }
 
 /// Whether a pattern has no special characters, reporting each inspected byte to `work`.
+#[inline]
 pub fn is_plain_with_work(pattern: &[u8], work: &mut impl WorkSink) -> bool {
     !pattern.iter().any(|c| {
         work.visit(Work::Bytes, 1);
@@ -1080,6 +1170,7 @@ pub fn is_plain_with_work(pattern: &[u8], work: &mut impl WorkSink) -> bool {
 }
 
 /// Linear-time Knuth-Morris-Pratt substring search; `failure` has `needle.len()` and starts zeroed.
+#[inline]
 pub fn knuth_morris_pratt(haystack: &[u8], needle: &[u8], failure: &mut [usize]) -> Option<usize> {
     let mut k = 0;
     for i in 1..needle.len() {

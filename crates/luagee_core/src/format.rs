@@ -3,7 +3,7 @@
 use crate::{number, shown};
 
 /// One `%` item's flags, width and precision.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Spec {
     pub left: bool,
     plus: bool,
@@ -14,35 +14,64 @@ pub struct Spec {
     pub precision: Option<usize>,
 }
 
+enum RenderedBody {
+    /// Digits written right-aligned into `buf[start..32]`.
+    Inline([u8; 32], u8),
+    Heap(String),
+}
+
 /// A number's text before padding: a sign or radix prefix (zeros go after it) and the digits.
 pub struct Rendered {
     prefix: [u8; 3],
-    prefix_len: usize,
-    pub body: String,
+    prefix_len: u8,
+    body: RenderedBody,
     /// Whether the `0` flag pads with zeros.
     pub numeric: bool,
 }
 
 impl Rendered {
-    fn new(prefix: &[u8], body: String, numeric: bool) -> Self {
+    #[inline]
+    fn from_inline(prefix: &[u8], buf: [u8; 32], start: u8, numeric: bool) -> Self {
         let mut stored = [0u8; 3];
         stored[..prefix.len()].copy_from_slice(prefix);
         Self {
             prefix: stored,
-            prefix_len: prefix.len(),
-            body,
+            prefix_len: prefix.len() as u8,
+            body: RenderedBody::Inline(buf, start),
             numeric,
         }
     }
 
+    #[inline]
+    fn from_string(prefix: &[u8], body: String, numeric: bool) -> Self {
+        let mut stored = [0u8; 3];
+        stored[..prefix.len()].copy_from_slice(prefix);
+        Self {
+            prefix: stored,
+            prefix_len: prefix.len() as u8,
+            body: RenderedBody::Heap(body),
+            numeric,
+        }
+    }
+
+    #[inline(always)]
     #[must_use]
     pub fn prefix(&self) -> &[u8] {
-        &self.prefix[..self.prefix_len]
+        &self.prefix[..usize::from(self.prefix_len)]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        match &self.body {
+            RenderedBody::Inline(buf, start) => &buf[usize::from(*start)..],
+            RenderedBody::Heap(s) => s.as_bytes(),
+        }
     }
 }
 
-#[must_use]
-pub fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
+#[inline]
+fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
     let mut spec = Spec::default();
     while let Some((&flag, tail)) = text.split_first() {
         match flag {
@@ -64,6 +93,7 @@ pub fn parse_spec(mut text: &[u8]) -> (Spec, &[u8]) {
     (spec, text)
 }
 
+#[inline]
 fn format_digits(mut text: &[u8]) -> (usize, &[u8]) {
     let mut number = 0;
     for _ in 0..2 {
@@ -77,6 +107,7 @@ fn format_digits(mut text: &[u8]) -> (usize, &[u8]) {
 }
 
 /// The text of a number under one of the conversions `diuoxXaAeEfFgG`.
+#[inline]
 #[must_use]
 pub fn render_number(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     match conversion {
@@ -87,59 +118,106 @@ pub fn render_number(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     }
 }
 
-fn sign_of(negative: bool, spec: &Spec) -> &'static str {
+#[inline]
+fn sign_of(negative: bool, spec: &Spec) -> &'static [u8] {
     if negative {
-        "-"
+        b"-"
     } else if spec.plus {
-        "+"
+        b"+"
     } else if spec.space {
-        " "
+        b" "
     } else {
-        ""
+        b""
     }
 }
 
-fn apply_int_precision(digits: &mut String, zero: bool, spec: &Spec) {
-    if let Some(precision) = spec.precision {
-        if precision == 0 && zero {
-            digits.clear();
+/// Formats `val` in base `radix` (8, 10, or 16) with optional precision into a 32-byte stack buffer (zero allocation
+/// when `precision <= 32`).
+#[inline]
+fn format_radix_body(
+    mut val: u64,
+    radix: u64,
+    upper: bool,
+    precision: Option<usize>,
+) -> RenderedBody {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let table = if upper { UPPER } else { LOWER };
+    let mut buf = [0u8; 32];
+    let mut pos = 32usize;
+    if val == 0 {
+        if precision != Some(0) {
+            pos -= 1;
+            buf[pos] = b'0';
         }
-        let padding = precision.saturating_sub(digits.len());
-        if padding != 0 {
-            *digits = "0".repeat(padding) + digits;
+    } else {
+        while val > 0 {
+            pos -= 1;
+            buf[pos] = table[(val % radix) as usize];
+            val /= radix;
         }
     }
+    let min_digits = precision.unwrap_or(0);
+    let len = 32 - pos;
+    if min_digits > 32 {
+        let mut s = String::with_capacity(min_digits);
+        for _ in 0..(min_digits - len) {
+            s.push('0');
+        }
+        s.push_str(std::str::from_utf8(&buf[pos..]).expect("ascii digits"));
+        return RenderedBody::Heap(s);
+    }
+    while 32 - pos < min_digits {
+        pos -= 1;
+        buf[pos] = b'0';
+    }
+    RenderedBody::Inline(buf, pos as u8)
 }
 
+#[inline]
 fn format_integer(n: i64, spec: &Spec) -> Rendered {
-    let mut digits = n.unsigned_abs().to_string();
-    apply_int_precision(&mut digits, n == 0, spec);
-    let sign = sign_of(n < 0, spec).as_bytes();
-    Rendered::new(sign, digits, spec.precision.is_none())
+    let body = format_radix_body(n.unsigned_abs(), 10, false, spec.precision);
+    let sign = sign_of(n < 0, spec);
+    match body {
+        RenderedBody::Inline(buf, start) => {
+            Rendered::from_inline(sign, buf, start, spec.precision.is_none())
+        }
+        RenderedBody::Heap(s) => Rendered::from_string(sign, s, spec.precision.is_none()),
+    }
 }
 
+#[inline]
 fn format_unsigned(n: u64, conversion: u8, spec: &Spec) -> Rendered {
-    let mut digits = match conversion {
-        b'u' => n.to_string(),
-        b'o' => format!("{n:o}"),
-        b'x' => format!("{n:x}"),
-        _ => format!("{n:X}"),
+    let (radix, upper) = match conversion {
+        b'u' => (10, false),
+        b'o' => (8, false),
+        b'x' => (16, false),
+        _ => (16, true),
     };
-    apply_int_precision(&mut digits, n == 0, spec);
+    let body = format_radix_body(n, radix, upper, spec.precision);
+    let starts_zero = match &body {
+        RenderedBody::Inline(buf, start) => buf.get(usize::from(*start)) == Some(&b'0'),
+        RenderedBody::Heap(s) => s.starts_with('0'),
+    };
     let prefix: &[u8] = match conversion {
-        b'o' if spec.alternate && !digits.starts_with('0') => b"0",
+        b'o' if spec.alternate && !starts_zero => b"0",
         b'x' if spec.alternate && n != 0 => b"0x",
         b'X' if spec.alternate && n != 0 => b"0X",
         _ => b"",
     };
-    Rendered::new(prefix, digits, spec.precision.is_none())
+    match body {
+        RenderedBody::Inline(buf, start) => {
+            Rendered::from_inline(prefix, buf, start, spec.precision.is_none())
+        }
+        RenderedBody::Heap(s) => Rendered::from_string(prefix, s, spec.precision.is_none()),
+    }
 }
 
 /// C's `%e`, `%f` and `%g` on a double: Rust's correctly rounded digits, laid out as C does.
 fn format_float(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     let upper = conversion.is_ascii_uppercase();
     let sign = if n.is_nan() {
-        if spec.space { " " } else { "" }
+        if spec.space { &b" "[..] } else { b"" }
     } else {
         sign_of(n.is_sign_negative(), spec)
     };
@@ -150,7 +228,7 @@ fn format_float(n: f64, conversion: u8, spec: &Spec) -> Rendered {
             (false, true) => "INF",
             (false, false) => "inf",
         };
-        return Rendered::new(sign.as_bytes(), text.to_owned(), false);
+        return Rendered::from_string(sign, text.to_owned(), false);
     }
     let precision = spec.precision.unwrap_or(6);
     let mut body = number::format_float_body(
@@ -162,7 +240,7 @@ fn format_float(n: f64, conversion: u8, spec: &Spec) -> Rendered {
     if upper {
         body.make_ascii_uppercase();
     }
-    Rendered::new(sign.as_bytes(), body, true)
+    Rendered::from_string(sign, body, true)
 }
 
 /// `%a`, as LuaJIT writes it, from the bits alone: a subnormal normalized to a leading 1, the 13 hex digits of the
@@ -215,51 +293,56 @@ fn format_hex_float(n: f64, upper: bool, spec: &Spec) -> Rendered {
     );
     let mut prefix = [0u8; 3];
     let n_sign = sign.len();
-    prefix[..n_sign].copy_from_slice(sign.as_bytes());
+    prefix[..n_sign].copy_from_slice(sign);
     prefix[n_sign..n_sign + 2].copy_from_slice(if upper { b"0X" } else { b"0x" });
     if upper {
         body.make_ascii_uppercase();
     }
-    Rendered::new(&prefix[..n_sign + 2], body, true)
+    Rendered::from_string(&prefix[..n_sign + 2], body, true)
 }
 
-/// One step produced while scanning a `string.format` template string.
-pub enum FormatStep<'a> {
-    Literal(&'a [u8]),
+/// One `%` directive following a literal prefix in a `string.format` template.
+#[derive(Clone, Copy)]
+pub enum FormatDirective {
     Percent,
     Item { spec: Spec, conversion: u8 },
 }
 
-/// Advances `rest` through the next literal run, `%%`, or format specifier in a `string.format` template.
-pub fn next_format_step<'a>(rest: &mut &'a [u8]) -> Result<Option<FormatStep<'a>>, String> {
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    let Some(at) = rest.iter().position(|&c| c == b'%') else {
-        let literal = *rest;
+/// Splits `rest` into `(literal_prefix, Option<FormatDirective>)`, advancing `rest` past both.
+/// Returns `Err(invalid_option_bytes)` on a malformed `%` option (format with [`format_invalid_option`]).
+#[inline]
+pub fn next_format_piece<'a>(
+    rest: &mut &'a [u8],
+) -> Result<(&'a [u8], Option<FormatDirective>), &'a [u8]> {
+    let slice = *rest;
+    let Some(at) = slice.iter().position(|&c| c == b'%') else {
         *rest = b"";
-        return Ok(Some(FormatStep::Literal(literal)));
+        return Ok((slice, None));
     };
-    if at > 0 {
-        let (literal, tail) = rest.split_at(at);
-        *rest = tail;
-        return Ok(Some(FormatStep::Literal(literal)));
-    }
-    let item = *rest;
+    let literal = &slice[..at];
+    let item = &slice[at..];
     if item.get(1) == Some(&b'%') {
         *rest = &item[2..];
-        return Ok(Some(FormatStep::Percent));
+        return Ok((literal, Some(FormatDirective::Percent)));
     }
     let (spec, tail) = parse_spec(&item[1..]);
     let Some((&conversion, after)) = tail.split_first() else {
-        return Err(format!("invalid option '{}' to 'format'", shown(item)));
+        return Err(item);
     };
     if !b"diuoxXceEfFgGaAqsp".contains(&conversion) {
         let bad = &item[..item.len() - after.len()];
-        return Err(format!("invalid option '{}' to 'format'", shown(bad)));
+        return Err(bad);
     }
     *rest = after;
-    Ok(Some(FormatStep::Item { spec, conversion }))
+    Ok((literal, Some(FormatDirective::Item { spec, conversion })))
+}
+
+/// Formats the Lua error message for an invalid `string.format` option returned by [`next_format_piece`].
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn format_invalid_option(bad: &[u8]) -> String {
+    format!("invalid option '{}' to 'format'", shown(bad))
 }
 
 /// Padding counts around `(prefix, body)` for a `string.format` specifier.
@@ -311,6 +394,7 @@ pub fn format_char_byte(n: f64) -> u8 {
 }
 
 /// Total output length of `%q` including the surrounding quotes.
+#[inline]
 #[must_use]
 pub fn quoted_len(bytes: &[u8]) -> usize {
     let inner: usize = bytes
@@ -322,6 +406,7 @@ pub fn quoted_len(bytes: &[u8]) -> usize {
 }
 
 /// `%q`'s escape of one byte and its length, which depends on whether a digit follows.
+#[inline]
 #[must_use]
 pub fn quoted_byte(byte: u8, next: Option<&u8>) -> ([u8; 4], usize) {
     match byte {

@@ -662,6 +662,12 @@ pub struct Vm {
     pub(crate) stack_charged: usize,
     pub(crate) scripts_loaded: usize,
     pub(crate) modules_loaded: u32,
+    /// Fixed-size cache of inline-bounded analyzed patterns keyed by generation-safe `(pattern_id, anchors)`.
+    pub(crate) pattern_cache: [Option<(
+        LocalHandle,
+        bool,
+        Arc<luagee_core::pattern::AnalyzedPattern>,
+    )>; 16],
     pub(crate) random: luagee_core::Random,
     pub(crate) print: Option<PrintSink>,
     pub(crate) loader: Option<Box<dyn crate::Loader>>,
@@ -1094,6 +1100,7 @@ impl Vm {
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
+            pattern_cache: [const { None }; 16],
             random: luagee_core::Random::new(keys.random),
             print: None,
             loader: None,
@@ -1159,6 +1166,7 @@ impl Vm {
             stack_charged: 0,
             scripts_loaded: 0,
             modules_loaded: 0,
+            pattern_cache: [const { None }; 16],
             random: luagee_core::Random::new(0),
             print: None,
             loader: None,

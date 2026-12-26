@@ -83,6 +83,7 @@ pub const fn tohex_spec(n: i32) -> (usize, bool) {
 }
 
 /// Formats `x` into `buf` with `digits` hex digits (`0..=MAX_HEX_DIGITS`), zero-extending past 8.
+#[inline]
 #[must_use]
 pub fn format_tohex(x: u32, digits: usize, upper: bool, buf: &mut [u8; MAX_HEX_DIGITS]) -> &[u8] {
     const LOWER: &[u8; 16] = b"0123456789abcdef";

@@ -320,7 +320,7 @@ fn print_pattern(analyzed: &AnalyzedPattern, counts: bool, name: &str, text: &[u
         0
     };
     let mut out = format!(
-        "/// {}\nstruct {name};\nimpl Pattern<{n}> for {name} {{\nconst ANCHORED: bool = {};\nconst CAN_RECURSE: bool = {};\nconst PARSE_FUEL: usize = {parse_fuel};\n#[inline(always)]\nfn next(s: &[u8], at: usize, at_end: bool) -> Option<usize> {{\n{next_body}\n}}\n#[inline]\nfn run(s: &[u8], at: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\nlet mut i = at;\n{run}}}\n}}\n",
+        "/// {}\nstruct {name};\nimpl Pattern<{n}> for {name} {{\nconst ANCHORED: bool = {};\nconst CAN_RECURSE: bool = {};\nconst PARSE_FUEL: usize = {parse_fuel};\n#[inline(always)]\nfn next(s: &[u8], at: usize, at_end: bool) -> Option<usize> {{\n{next_body}\n}}\n#[inline(always)]\nfn run(s: &[u8], at: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\nlet mut i = at;\n{run}}}\n}}\n",
         text.escape_ascii(),
         analyzed.anchored,
         analyzed.can_recurse,
