@@ -6,9 +6,7 @@ pub use luagee_core::number::{
     to_uint64, truncate,
 };
 
-pub(crate) use luagee_core::number::{
-    decimal_format_fuel, default_format_fuel, fixed_format_fuel, fmod_fuel,
-};
+pub(crate) use luagee_core::number::{decimal_format_fuel, default_format_fuel, fixed_format_fuel};
 
 /// Pure-Rust portable IEEE 754 binary64 transcendental math routines for
 /// [`crate::MathMode::Deterministic`].

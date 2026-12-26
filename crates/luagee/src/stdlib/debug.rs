@@ -1,6 +1,10 @@
 //! `debug`, reduced to what scripts use for logging: `traceback`, and `getinfo` with a function's source and lines.
 //! Nothing that reads or changes another function's locals, upvalues, hooks or metatables.
 
+use luagee_core::debug::{
+    C_SHORT_SRC, C_SOURCE, STACK_TRACEBACK_HEADER, function_summary, traceback_level,
+};
+
 use crate::heap::Function;
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
@@ -22,17 +26,12 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
             text.push(vm, b'\n')?;
         }
-        text.extend(vm, b"stack traceback:")?;
+        text.extend(vm, STACK_TRACEBACK_HEADER)?;
         let default_level = match thread {
             Some(co) if co != vm.current => 0,
             _ => 1,
         };
-        let level = vm.opt_integer(args, arg_offset + 1, default_level)?;
-        let level = if level < 0 {
-            0
-        } else {
-            usize::try_from(level).unwrap_or(usize::MAX)
-        };
+        let level = traceback_level(vm.opt_integer(args, arg_offset + 1, default_level)?);
         match thread {
             Some(co) if co != vm.current => vm.thread_traceback_text(co, level, text)?,
             _ => vm.traceback_text(level, text)?,
@@ -67,24 +66,26 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
     };
     let info = vm.allocate_table(0, 7)?;
-    let (source, short, what, defined, end_line) = match function.map(|f| vm.heap.functions.get(f))
-    {
+    let (source, short, defined) = match function.map(|f| vm.heap.functions.get(f)) {
         Some(Function::Lua { proto, .. }) => (
             SlotVal::String(proto.source),
             Some(proto.chunk.clone()),
-            if proto.line == 0 { "main" } else { "Lua" },
-            f64::from(proto.line),
-            f64::from(proto.end_line),
+            Some((proto.line, proto.end_line)),
         ),
-        _ => (vm.new_string_slot(b"=[C]")?, None, "C", -1.0, -1.0),
+        _ => (vm.new_string_slot(C_SOURCE)?, None, None),
     };
+    let (what, linedefined, lastlinedefined) = function_summary(defined);
     vm.set_field(info, "source", source)?;
-    let short = vm.new_string_slot(short.as_deref().unwrap_or("[C]").as_bytes())?;
+    let short = vm.new_string_slot(short.as_deref().unwrap_or(C_SHORT_SRC).as_bytes())?;
     vm.set_field(info, "short_src", short)?;
     let what = vm.new_string_slot(what.as_bytes())?;
     vm.set_field(info, "what", what)?;
-    vm.set_field(info, "linedefined", SlotVal::Number(defined))?;
-    vm.set_field(info, "lastlinedefined", SlotVal::Number(end_line))?;
+    vm.set_field(info, "linedefined", SlotVal::Number(linedefined as f64))?;
+    vm.set_field(
+        info,
+        "lastlinedefined",
+        SlotVal::Number(lastlinedefined as f64),
+    )?;
     vm.set_field(
         info,
         "currentline",

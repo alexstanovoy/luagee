@@ -1,17 +1,15 @@
-//! Conflict-free standard Lua 5.3 `utf8` library (`char`, `charpattern`, `codes`, `codepoint`, `len`, `offset`),
-//! pure Rust, `#![forbid(unsafe_code)]`, deterministic, and bounded by `Limits` (fuel, memory, `string_length`,
-//! `MAX_RESULTS`).
-//!
-//! Follows PUC-Rio Lua 5.3 `lutf8lib.c` semantics: valid codepoints span `0..=0x10FFFF` (rejecting overlong
-//! encodings, truncated sequences, stray continuation bytes, and values `> 0x10FFFF`; UTF-16 surrogate codepoints
-//! `0xD800..=0xDFFF` are accepted for round-trip compatibility with Lua 5.3's `utf8` library).
+//! Lua 5.3 `utf8` library (`char`, `charpattern`, `codes`, `codepoint`, `len`, `offset`) over `luagee_core::utf8`.
 
-use super::base::MAX_RESULTS;
-use crate::number;
+use luagee_core::base::MAX_RESULTS;
+use luagee_core::fuel;
+use luagee_core::utf8::{
+    CHAR_PATTERN, ERR_SLICE_TOO_LONG, Utf8Error, codepoint_bounds, codes_next, decode_codepoint_at,
+    encode_codepoint, utf8_len, utf8_offset,
+};
+
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
-use crate::work;
-use luagee_core::utf8::{CHAR_PATTERN, MAX_UNICODE, is_cont, posrelat, utf8_decode};
+use crate::work::WorkRecorder;
 
 pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let library = vm.library(
@@ -31,39 +29,21 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     Ok(library)
 }
 
+fn utf8_error(vm: &mut Vm, args: Args, error: Utf8Error) -> LuaError {
+    match error {
+        Utf8Error::Arg(i, msg) => vm.arg_error(args, i, msg),
+        Utf8Error::Message(msg) => vm.error(msg),
+        Utf8Error::Limit(limit) => LuaError::Limit(limit),
+    }
+}
+
 fn utf8_char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    vm.charge_fuel(args.count as u64 / 4)?;
+    vm.charge_fuel(fuel::arg_loop(args.count))?;
     vm.with_buf(|vm, out| {
         for i in 0..args.count {
             let n = vm.check_number(args, i)?;
-            if !n.is_finite() || n < 0.0 || n > f64::from(MAX_UNICODE) {
-                return Err(vm.arg_error(args, i, "value out of range"));
-            }
-            let cp = number::truncate(n) as u32;
-            if cp < 0x80 {
-                out.push(vm, cp as u8)?;
-            } else if cp < 0x800 {
-                out.extend(vm, &[0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8])?;
-            } else if cp < 0x1_0000 {
-                out.extend(
-                    vm,
-                    &[
-                        0xE0 | (cp >> 12) as u8,
-                        0x80 | ((cp >> 6) & 0x3F) as u8,
-                        0x80 | (cp & 0x3F) as u8,
-                    ],
-                )?;
-            } else {
-                out.extend(
-                    vm,
-                    &[
-                        0xF0 | (cp >> 18) as u8,
-                        0x80 | ((cp >> 12) & 0x3F) as u8,
-                        0x80 | ((cp >> 6) & 0x3F) as u8,
-                        0x80 | (cp & 0x3F) as u8,
-                    ],
-                )?;
-            }
+            let (bytes, width) = encode_codepoint(n).map_err(|msg| vm.arg_error(args, i, msg))?;
+            out.extend(vm, &bytes[..width])?;
         }
         vm.push_string(out.as_slice())
     })
@@ -78,66 +58,34 @@ fn codes(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn codes_aux(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
     let raw_n = vm.opt_integer(args, 1, 0)?;
-    let len = s.len();
-    let idx = if raw_n <= 0 {
-        0usize
-    } else {
-        let prev = (raw_n - 1) as u64;
-        if prev >= len as u64 {
-            return Ok(0);
+    let mut work = WorkRecorder;
+    match codes_next(&s, raw_n, &mut vm.heap.fuel, &mut work) {
+        Ok(Some((pos, cp))) => {
+            vm.results_slots(&[SlotVal::Number(pos as f64), SlotVal::Number(f64::from(cp))])
         }
-        let mut i = prev as usize + 1;
-        let mut skipped = 0usize;
-        while i < len && is_cont(s[i]) {
-            i += 1;
-            skipped += 1;
-            if skipped & 15 == 0 {
-                vm.charge_fuel(1)?;
-                work::visit(work::Work::Bytes, 16);
-            }
-        }
-        i
-    };
-    if idx >= len {
-        return Ok(0);
+        Ok(None) => Ok(0),
+        Err(err) => Err(utf8_error(vm, args, err)),
     }
-    vm.charge_fuel(1)?;
-    let Some((cp, width)) = utf8_decode(&s[idx..]) else {
-        return Err(vm.error("invalid UTF-8 code"));
-    };
-    if s.get(idx + width).copied().is_some_and(is_cont) {
-        return Err(vm.error("invalid UTF-8 code"));
-    }
-    vm.results_slots(&[
-        SlotVal::Number((idx + 1) as f64),
-        SlotVal::Number(f64::from(cp)),
-    ])
 }
 
 fn codepoint(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
-    let len = s.len();
-    let posi = posrelat(vm.opt_integer(args, 1, 1)?, len);
-    let pose = posrelat(vm.opt_integer(args, 2, posi)?, len);
-    if posi < 1 {
-        return Err(vm.arg_error(args, 1, "out of range"));
-    }
-    if pose > len as i64 {
-        return Err(vm.arg_error(args, 2, "out of range"));
-    }
-    if posi > pose {
+    let raw_i = vm.opt_integer(args, 1, 1)?;
+    let raw_j = match vm.arg_slot(args, 2) {
+        SlotVal::Nil => None,
+        _ => Some(vm.check_integer(args, 2)?),
+    };
+    let Some((mut idx, end)) =
+        codepoint_bounds(s.len(), raw_i, raw_j).map_err(|e| utf8_error(vm, args, e))?
+    else {
         return Ok(0);
-    }
-    let mut idx = (posi - 1) as usize;
-    let end = pose as usize;
+    };
     let mut count = 0usize;
     while idx < end {
-        vm.charge_fuel(1)?;
-        let Some((cp, width)) = utf8_decode(&s[idx..]) else {
-            return Err(vm.error("invalid UTF-8 code"));
-        };
+        let (cp, width) =
+            decode_codepoint_at(&s, idx, &mut vm.heap.fuel).map_err(|e| utf8_error(vm, args, e))?;
         if count >= MAX_RESULTS {
-            return Err(vm.error("string slice too long"));
+            return Err(vm.error(ERR_SLICE_TOO_LONG));
         }
         vm.push(SlotVal::Number(f64::from(cp)))?;
         count += 1;
@@ -148,99 +96,32 @@ fn codepoint(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
-    let byte_len = s.len();
-    let posi = posrelat(vm.opt_integer(args, 1, 1)?, byte_len);
-    let posj = posrelat(vm.opt_integer(args, 2, -1)?, byte_len);
-    if posi < 1 || posi > byte_len as i64 + 1 {
-        return Err(vm.arg_error(args, 1, "initial position out of string"));
+    let raw_i = vm.opt_integer(args, 1, 1)?;
+    let raw_j = vm.opt_integer(args, 2, -1)?;
+    let mut work = WorkRecorder;
+    match utf8_len(&s, raw_i, raw_j, &mut vm.heap.fuel, &mut work) {
+        Ok(Ok(count)) => vm.results_slots(&[SlotVal::Number(count as f64)]),
+        Ok(Err(bad_pos)) => vm.results_slots(&[SlotVal::Nil, SlotVal::Number(bad_pos as f64)]),
+        Err(err) => Err(utf8_error(vm, args, err)),
     }
-    if posj > byte_len as i64 {
-        return Err(vm.arg_error(args, 2, "final position out of string"));
-    }
-    let mut idx = (posi - 1) as usize;
-    let end = posj;
-    let mut count = 0usize;
-    let mut uncharged = 0usize;
-    while (idx as i64) < end {
-        let Some((_, width)) = utf8_decode(&s[idx..]) else {
-            return vm.results_slots(&[SlotVal::Nil, SlotVal::Number((idx + 1) as f64)]);
-        };
-        idx += width;
-        count += 1;
-        uncharged += width;
-        if uncharged >= 16 {
-            let fuel = (uncharged / 16) as u64;
-            vm.charge_fuel(fuel)?;
-            work::visit(work::Work::Bytes, uncharged - (uncharged % 16));
-            uncharged %= 16;
-        }
-    }
-    vm.results_slots(&[SlotVal::Number(count as f64)])
 }
 
 fn offset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
-    let byte_len = s.len();
-    let mut n = vm.check_integer(args, 1)?;
-    let default_i = if n >= 0 { 1 } else { byte_len as i64 + 1 };
-    let posi = posrelat(vm.opt_integer(args, 2, default_i)?, byte_len);
-    if posi < 1 || posi > byte_len as i64 + 1 {
-        return Err(vm.arg_error(args, 2, "position out of range"));
-    }
-    let mut idx = (posi - 1) as usize;
-    let mut scanned = 0usize;
-    if n == 0 {
-        while idx > 0 && s.get(idx).copied().is_some_and(is_cont) {
-            idx -= 1;
-            scanned += 1;
-            if scanned & 15 == 0 {
-                vm.charge_fuel(1)?;
-                work::visit(work::Work::Bytes, 16);
-            }
-        }
-        return vm.results_slots(&[SlotVal::Number((idx + 1) as f64)]);
-    }
-    if idx < byte_len && is_cont(s[idx]) {
-        return Err(vm.error("initial position is a continuation byte"));
-    }
-    if n < 0 {
-        while n < 0 && idx > 0 {
-            loop {
-                idx -= 1;
-                scanned += 1;
-                if scanned & 15 == 0 {
-                    vm.charge_fuel(1)?;
-                    work::visit(work::Work::Bytes, 16);
-                }
-                if idx == 0 || !is_cont(s[idx]) {
-                    break;
-                }
-            }
-            n += 1;
-        }
-    } else {
-        n -= 1;
-        while n > 0 && idx < byte_len {
-            loop {
-                idx += 1;
-                scanned += 1;
-                if scanned & 15 == 0 {
-                    vm.charge_fuel(1)?;
-                    work::visit(work::Work::Bytes, 16);
-                }
-                if idx >= byte_len || !is_cont(s[idx]) {
-                    break;
-                }
-            }
-            n -= 1;
-        }
-    }
-    if n == 0 {
-        vm.results_slots(&[SlotVal::Number((idx + 1) as f64)])
-    } else {
-        vm.results_slots(&[SlotVal::Nil])
+    let n = vm.check_integer(args, 1)?;
+    let raw_i = match vm.arg_slot(args, 2) {
+        SlotVal::Nil => None,
+        _ => Some(vm.check_integer(args, 2)?),
+    };
+    let mut work = WorkRecorder;
+    match utf8_offset(&s, n, raw_i, &mut vm.heap.fuel, &mut work) {
+        Ok(Some(pos)) => vm.results_slots(&[SlotVal::Number(pos as f64)]),
+        Ok(None) => vm.results_slots(&[SlotVal::Nil]),
+        Err(err) => Err(utf8_error(vm, args, err)),
     }
 }
 
+#[cfg(test)]
+use luagee_core::utf8::utf8_decode;
 #[cfg(test)]
 mod tests;

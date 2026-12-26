@@ -1,19 +1,21 @@
 //! Finds sources and makes functions of them, as the interpreter's library does.
 
-use luagee_core::{Limit, Limits, ModuleName, chunk_id, module_name, shown};
+use luagee_core::base::{
+    self as core_base, SourcePrecheckError, format_cannot_open, format_error_loading_module,
+    format_loader_miss, format_module_not_found, format_module_not_found_header, format_no_preload,
+    module_path, precheck_source,
+};
+use luagee_core::fuel;
+use luagee_core::{Limit, Limits, ModuleName, chunk_id, module_name};
 use luagee_syntax::{CheckError, ParsedChunk, parse_and_check};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
-use super::super::fuel::BYTES;
 use super::super::lib::{self, LOADED as MODULES, LOADERS};
 use super::super::share::Shared;
 use super::super::{Func, GLOBALS, NIL, Site, Text, UserData, Value, Vm};
 use super::compile::compile;
 use super::{Fault, Loaded, Loader, run};
-
-/// So many bytes of source are read for one unit of fuel.
-const SOURCE: usize = 4;
 
 /// How large the unit of a source gets: most instructions take no more than half of what the part of the tree they are
 /// made of is counted as. Functions, loops and the ends of assignments have more to them than is written there.
@@ -80,22 +82,19 @@ pub(super) fn call(vm: &mut Vm, loader: Loader, a: Args) -> R<usize> {
 /// Makes a function of a source with a name, parsing and validating it once via `luagee_syntax`.
 pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     let shown = chunk_id(vm.bytes(name, &mut [0; 8]));
-    if source.first() == Some(&0x1b) {
-        return Ok(Err(Fault {
-            line: 0,
-            message: format!("{shown}: cannot load bytecode: only source text is accepted"),
-        }));
-    }
-    if source.len() > vm.x.limits.module_size {
-        return Err(vm.end(Limit::ModuleSize));
-    }
-    let scripts_loaded = vm.x.loads.scripts_loaded.saturating_add(source.len());
-    if scripts_loaded > vm.x.limits.scripts_size {
-        return Err(vm.end(Limit::ScriptsSize));
-    }
-    if vm.x.loads.modules_loaded >= vm.x.limits.module_count {
-        return Err(vm.end(Limit::ModuleCount));
-    }
+    let scripts_loaded = match precheck_source(
+        source,
+        &shown,
+        &vm.x.limits,
+        vm.x.loads.scripts_loaded,
+        vm.x.loads.modules_loaded,
+    ) {
+        Ok(next) => next,
+        Err(SourcePrecheckError::Bytecode(message)) => {
+            return Ok(Err(Fault { line: 0, message }));
+        }
+        Err(SourcePrecheckError::Limit(limit)) => return Err(vm.end(limit)),
+    };
     vm.x.loads.scripts_loaded = scripts_loaded;
     vm.x.loads.modules_loaded += 1;
 
@@ -123,7 +122,7 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
 
 /// The same for the program, which pays for it.
 fn load_paid(vm: &mut Vm, source: &[u8], name: Value) -> R<Result<Value, String>> {
-    vm.pay(1 + source.len() / SOURCE)?;
+    vm.pay(1 + fuel::base_load_source(source.len()))?;
     let loaded = load(vm, source, name)?;
     Ok(loaded.map_err(|fault| fault.message))
 }
@@ -171,7 +170,7 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
     let loader = vm.x.loads.loader.as_mut();
     let source = loader.and_then(|loader| loader.load(&module));
     source.map_or_else(
-        || Err(format!("module '{}' not found", shown(name))),
+        || Err(format_module_not_found(name)),
         |source| Ok(Found::Source(source)),
     )
 }
@@ -193,14 +192,13 @@ fn load_found(vm: &mut Vm, found: Found, name: &[u8]) -> R<Result<Value, String>
 fn file_name(vm: &mut Vm, a: Args) -> R<Vec<u8>> {
     let name = vm.check_str(a, 0)?;
     let len = vm.str_len(name);
-    vm.pay(1 + len / BYTES)?;
+    vm.pay(fuel::base_module_name(len))?;
     let name = vm.slice(name, 0, len.min(ModuleName::MAX_LENGTH + 1))?;
     vm.text(name)
 }
 
 fn not_loaded(vm: &mut Vm, name: &[u8], message: &str) -> Thrown {
-    let name = shown(name);
-    vm.error(format!("error loading module '{name}':\n\t{message}"))
+    vm.error(format_error_loading_module(name, message))
 }
 
 // --- the library's functions --------------------------------------------------------------------------------
@@ -257,7 +255,11 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text) -> R<Result<(), Value>> {
             _ if piece.is_str() => piece,
             _ => {
                 let place = vm.place_of_caller();
-                let message = [&place[..], b"reader function must return a string"].concat();
+                let message = [
+                    &place[..],
+                    core_base::ERR_READER_MUST_RETURN_STRING.as_bytes(),
+                ]
+                .concat();
                 return Ok(Err(vm.str(&message)));
             }
         };
@@ -269,19 +271,17 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text) -> R<Result<(), Value>> {
             return Err(vm.end(Limit::ModuleSize));
         }
         // A piece costs something, however short it is: there may be no end of them.
-        vm.pay(1 + more / SOURCE)?;
+        vm.pay(1 + fuel::base_load_source(more))?;
         vm.add_value(source, piece)?;
     }
 }
 
 fn load_file(vm: &mut Vm, a: Args) -> R<usize> {
     if vm.arg(a, 0) == NIL {
-        let message = "cannot open stdin: stdin is unavailable in sandbox".to_owned();
-        return function_or_message(vm, a, Err(message));
+        return function_or_message(vm, a, Err(core_base::ERR_NO_STDIN.to_owned()));
     }
     let name = file_name(vm, a)?;
-    let found = find(vm, &name, false)
-        .map_err(|reason| format!("cannot open '{}': {reason}", shown(&name)));
+    let found = find(vm, &name, false).map_err(|reason| format_cannot_open(&name, &reason));
     let loaded = match found {
         Ok(found) => load_found(vm, found, &name)?,
         Err(message) => Err(message),
@@ -304,13 +304,13 @@ fn search_preloaded(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let package = lib::library("package").unwrap_or(NIL);
     let preload = vm.get_field(package, "preload");
     if !preload.is_table() {
-        return Err(vm.error("'package.preload' must be a table"));
+        return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
     }
     let loader = vm.get(preload, vm.arg(a, 0));
     if loader != NIL {
         return vm.ret(a, &[loader]);
     }
-    let text = format!("\n\tno field package.preload['{}']", shown(&name));
+    let text = format_no_preload(&name);
     vm.ret_str(a, text.as_bytes())
 }
 
@@ -322,20 +322,11 @@ fn search_files(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     {
         return vm.ret_str(a, format!("\n\t{message}").as_bytes());
     }
-    let path: Vec<u8> = name
-        .iter()
-        .map(|b| if *b == b'.' { b'/' } else { *b })
-        .collect();
+    let path = module_path(&name);
     let found = match find(vm, &path, true) {
         Ok(found) => found,
         Err(reason) => {
-            let shown = shown(&path);
-            let none = reason == format!("module '{shown}' not found");
-            let text = if none {
-                format!("\n\tno module '{shown}'")
-            } else {
-                format!("\n\t{reason}")
-            };
+            let text = format_loader_miss(&path, &reason);
             return vm.ret_str(a, text.as_bytes());
         }
     };
@@ -363,11 +354,11 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     }
     let loaders = vm.get_field(package, "loaders");
     if !loaders.is_table() {
-        return Err(vm.error("'package.loaders' must be a table"));
+        return Err(vm.error(core_base::ERR_LOADERS_MUST_BE_TABLE));
     }
     let module = vm.holding(&[loaders, NIL], |vm, held| {
         let found = vm.with_text(|vm, message| {
-            let missing = format!("module '{}' not found:", shown(&text));
+            let missing = format_module_not_found_header(&text);
             vm.add(message, missing.as_bytes())?;
             for i in 1.. {
                 vm.pay(1_u64)?;
@@ -392,7 +383,7 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
 /// `module(name, ...)`: the globals of the function that calls it become the module's table.
 fn module(vm: &mut Vm, a: Args) -> R<usize> {
     let name = vm.check_str(a, 0)?;
-    vm.pay(1 + vm.str_len(name) / BYTES)?;
+    vm.pay(fuel::base_module_name(vm.str_len(name)))?;
     let table = vm.module(name, Site::NONE)?;
     if let Some(f) = vm.innermost() {
         vm.funcs[f.at()].env = table.at() as u32;

@@ -1,9 +1,12 @@
-//! The math library: every function through `number::math`, or `number::by_mode` where the
-//! [`MathMode`](crate::MathMode) decides; `random` from the host-seeded stream.
+//! The math library: every function through `number::math`, `number::by_mode`, and `luagee_core::math`;
+//! `random` from the host-seeded stream.
+
+use luagee_core::fuel;
+use luagee_core::math as core_math;
 
 use crate::MathMode;
 use crate::heap::FastBuiltin;
-use crate::number::{self, by_mode, det, math};
+use crate::number::{by_mode, math};
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::{Args, LuaError, Vm};
 
@@ -43,10 +46,10 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
                 unary(vm, a, math::floor)
             }),
             ("max", FastBuiltin::MathMax, |vm, a| {
-                extremum(vm, a, |x, best| x > best)
+                extremum(vm, a, core_math::max)
             }),
             ("min", FastBuiltin::MathMin, |vm, a| {
-                extremum(vm, a, |x, best| x < best)
+                extremum(vm, a, core_math::min)
             }),
             ("rad", FastBuiltin::MathRad, |vm, a| unary(vm, a, math::rad)),
             ("sin", FastBuiltin::MathSin, |vm, a| {
@@ -87,20 +90,17 @@ fn binary_by_mode(
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.charge_fuel(number::fmod_fuel(a, b))?;
+    vm.charge_fuel(fuel::math_fmod(a, b))?;
     vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
 }
 
 fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let mode = vm.limits.math_mode;
     let x = vm.check_number(args, 0)?;
-    let value = match vm.arg_slot(args, 1) {
-        SlotVal::Nil => by_mode::ln(mode, x),
-        _ => {
-            let base = vm.check_number(args, 1)?;
-            number::div(by_mode::ln(mode, x), by_mode::ln(mode, base))
-        }
+    let base = match vm.arg_slot(args, 1) {
+        SlotVal::Nil => None,
+        _ => Some(vm.check_number(args, 1)?),
     };
+    let value = core_math::log_with_base(vm.limits.math_mode, x, base);
     vm.results_slots(&[SlotVal::Number(value)])
 }
 
@@ -122,18 +122,14 @@ fn frexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn ldexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let m = vm.check_number(args, 0)?;
     let e = vm.check_integer(args, 1)?;
-    let e = i32::try_from(e.clamp(-100_000, 100_000)).expect("clamped into i32");
-    vm.results_slots(&[SlotVal::Number(math::ldexp(m, e))])
+    vm.results_slots(&[SlotVal::Number(core_math::ldexp_clamped(m, e))])
 }
 
-fn extremum(vm: &mut Vm, args: Args, better: fn(f64, f64) -> bool) -> Result<usize, LuaError> {
-    vm.charge_fuel(args.count as u64 / 4)?;
+fn extremum(vm: &mut Vm, args: Args, combine: fn(f64, f64) -> f64) -> Result<usize, LuaError> {
+    vm.charge_fuel(fuel::arg_loop(args.count))?;
     let mut best = vm.check_number(args, 0)?;
     for i in 1..args.count {
-        let x = vm.check_number(args, i)?;
-        if better(x, best) {
-            best = x;
-        }
+        best = combine(best, vm.check_number(args, i)?);
     }
     vm.results_slots(&[SlotVal::Number(best)])
 }
@@ -148,26 +144,16 @@ fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             } else {
                 (vm.check_number(args, 0)?, vm.check_number(args, 1)?)
             };
-            let (low, high) = (math::floor(low), math::floor(high));
-            if low > high {
-                return Err(vm.arg_error(args, args.count - 1, "interval is empty"));
-            }
-            // floor(unit * (high - low + 1)) + low
-            let span = number::add(number::sub(high, low), 1.0);
-            number::add(math::floor(number::mul(unit, span)), low)
+            core_math::random_in_range(unit, low, high)
+                .map_err(|msg| vm.arg_error(args, args.count - 1, msg))?
         }
-        _ => return Err(vm.error("wrong number of arguments")),
+        _ => return Err(vm.error(core_math::ERR_WRONG_ARGS)),
     };
     vm.results_slots(&[SlotVal::Number(value)])
 }
 
 fn randomseed(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let seed = vm.check_number(args, 0)?;
-    let bits = if seed.is_nan() {
-        det::CANON_NAN.to_bits()
-    } else {
-        seed.to_bits()
-    };
-    vm.random.seed(bits);
+    vm.random.seed(core_math::random_seed_bits(seed));
     Ok(0)
 }

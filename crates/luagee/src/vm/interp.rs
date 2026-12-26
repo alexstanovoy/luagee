@@ -133,7 +133,7 @@ fn eval_fast_builtin(
             let Some(&SlotVal::Number(first)) = call_args.first() else {
                 return None;
             };
-            let total_fuel = 1 + (call_args.len() as u64 / 4);
+            let total_fuel = 1 + luagee_core::fuel::arg_loop(call_args.len());
             if fuel < total_fuel {
                 return None;
             }
@@ -178,13 +178,13 @@ fn eval_fast_builtin(
                 return None;
             };
             let x = number::to_bit(x);
-            let s = (number::to_bit(n) & 31) as u32;
+            let n = number::to_bit(n);
             let res = match fast {
-                FastBuiltin::BitLshift => ((x as u32) << s) as i32,
-                FastBuiltin::BitRshift => ((x as u32) >> s) as i32,
-                FastBuiltin::BitArshift => x >> s,
-                FastBuiltin::BitRol => (x as u32).rotate_left(s) as i32,
-                _ => (x as u32).rotate_right(s) as i32,
+                FastBuiltin::BitLshift => luagee_core::bit::lshift(x, n),
+                FastBuiltin::BitRshift => luagee_core::bit::rshift(x, n),
+                FastBuiltin::BitArshift => luagee_core::bit::arshift(x, n),
+                FastBuiltin::BitRol => luagee_core::bit::rol(x, n),
+                _ => luagee_core::bit::ror(x, n),
             };
             Some((Some(SlotVal::Number(f64::from(res))), 1))
         }
@@ -288,7 +288,7 @@ fn eval_fast_builtin(
             let Some(&SlotVal::Number(mut best)) = call_args.first() else {
                 return None;
             };
-            let total_fuel = 1 + (call_args.len() as u64 / 4);
+            let total_fuel = 1 + luagee_core::fuel::arg_loop(call_args.len());
             if fuel < total_fuel {
                 return None;
             }

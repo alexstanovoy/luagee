@@ -1,4 +1,6 @@
-//! The `math` and `bit` libraries, over the interpreter's kernels.
+//! The `math` and `bit` libraries over `luagee_core`'s kernels and fuel formulas.
+
+use luagee_core::{bit as core_bit, fuel, math as core_math};
 
 use super::super::call::{Args, Entry};
 use super::super::error::R;
@@ -14,7 +16,7 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("atan2", |vm, _, a| binary_by_mode(vm, a, by_mode::atan2)),
     ("cosh", |vm, _, a| unary_by_mode(vm, a, by_mode::cosh)),
     ("exp", |vm, _, a| unary_by_mode(vm, a, by_mode::exp)),
-    ("fmod", |vm, _, a| binary(vm, a, math::fmod)),
+    ("fmod", fmod),
     ("frexp", frexp),
     ("ldexp", ldexp),
     ("log", log),
@@ -31,8 +33,8 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("cos", |vm, _, a| unary_by_mode(vm, a, by_mode::cos)),
     ("deg", |vm, _, a| unary(vm, a, math::deg)),
     ("floor", |vm, _, a| unary(vm, a, math::floor)),
-    ("max", |vm, _, a| fold(vm, a, num::max)),
-    ("min", |vm, _, a| fold(vm, a, num::min)),
+    ("max", |vm, _, a| fold(vm, a, core_math::max)),
+    ("min", |vm, _, a| fold(vm, a, core_math::min)),
     ("rad", |vm, _, a| unary(vm, a, math::rad)),
     ("sin", |vm, _, a| unary_by_mode(vm, a, by_mode::sin)),
     ("sqrt", |vm, _, a| unary(vm, a, math::sqrt)),
@@ -40,31 +42,22 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 
 pub const BIT: &[(&str, Entry)] = &[
     ("tohex", tohex),
-    ("tobit", |vm, _, a| bits1(vm, a, |x| x)),
-    ("bnot", |vm, _, a| bits1(vm, a, |x| !x)),
-    ("band", |vm, _, a| bits_all(vm, a, |x, y| x & y)),
-    ("bor", |vm, _, a| bits_all(vm, a, |x, y| x | y)),
-    ("bxor", |vm, _, a| bits_all(vm, a, |x, y| x ^ y)),
-    ("lshift", |vm, _, a| {
-        shift(vm, a, |x, n| ((x as u32) << n) as i32)
-    }),
-    ("rshift", |vm, _, a| {
-        shift(vm, a, |x, n| ((x as u32) >> n) as i32)
-    }),
-    ("arshift", |vm, _, a| shift(vm, a, |x, n| x >> n)),
-    ("rol", |vm, _, a| shift(vm, a, i32::rotate_left)),
-    ("ror", |vm, _, a| shift(vm, a, i32::rotate_right)),
-    ("bswap", |vm, _, a| bits1(vm, a, i32::swap_bytes)),
+    ("tobit", |vm, _, a| bits1(vm, a, core_bit::tobit)),
+    ("bnot", |vm, _, a| bits1(vm, a, core_bit::bnot)),
+    ("band", |vm, _, a| bits_all(vm, a, core_bit::band)),
+    ("bor", |vm, _, a| bits_all(vm, a, core_bit::bor)),
+    ("bxor", |vm, _, a| bits_all(vm, a, core_bit::bxor)),
+    ("lshift", |vm, _, a| shift(vm, a, core_bit::lshift)),
+    ("rshift", |vm, _, a| shift(vm, a, core_bit::rshift)),
+    ("arshift", |vm, _, a| shift(vm, a, core_bit::arshift)),
+    ("rol", |vm, _, a| shift(vm, a, core_bit::rol)),
+    ("ror", |vm, _, a| shift(vm, a, core_bit::ror)),
+    ("bswap", |vm, _, a| bits1(vm, a, core_bit::bswap)),
 ];
 
 fn unary(vm: &mut Vm, a: Args, f: fn(f64) -> f64) -> R<usize> {
     let x = vm.check_num(a, 0)?;
     vm.ret(a, &[Value::num(f(x))])
-}
-
-fn binary(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
-    let (x, y) = (vm.check_num(a, 0)?, vm.check_num(a, 1)?);
-    vm.ret(a, &[Value::num(f(x, y))])
 }
 
 fn unary_by_mode(vm: &mut Vm, a: Args, f: fn(MathMode, f64) -> f64) -> R<usize> {
@@ -77,7 +70,14 @@ fn binary_by_mode(vm: &mut Vm, a: Args, f: fn(MathMode, f64, f64) -> f64) -> R<u
     vm.ret(a, &[Value::num(f(vm.x.math, x, y))])
 }
 
+fn fmod(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let (x, y) = (vm.check_num(a, 0)?, vm.check_num(a, 1)?);
+    let r = vm.math_fmod(x, y)?;
+    vm.ret(a, &[Value::num(r)])
+}
+
 fn fold(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
+    vm.pay(fuel::arg_loop(a.n))?;
     let mut best = vm.check_num(a, 0)?;
     for i in 1..a.n {
         best = f(best, vm.check_num(a, i)?);
@@ -86,11 +86,12 @@ fn fold(vm: &mut Vm, a: Args, f: fn(f64, f64) -> f64) -> R<usize> {
 }
 
 fn log(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let x = by_mode::ln(vm.x.math, vm.check_num(a, 0)?);
-    let value = match vm.arg(a, 1) {
-        NIL => x,
-        _ => num::div(x, by_mode::ln(vm.x.math, vm.check_num(a, 1)?)),
+    let x = vm.check_num(a, 0)?;
+    let base = match vm.arg(a, 1) {
+        NIL => None,
+        _ => Some(vm.check_num(a, 1)?),
     };
+    let value = core_math::log_with_base(vm.x.math, x, base);
     vm.ret(a, &[Value::num(value)])
 }
 
@@ -106,16 +107,17 @@ fn frexp(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn ldexp(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (m, e) = (vm.check_num(a, 0)?, vm.check_int(a, 1)?);
-    vm.ret(
-        a,
-        &[Value::num(math::ldexp(
-            m,
-            e.clamp(-100_000, 100_000) as i32,
-        ))],
-    )
+    vm.ret(a, &[Value::num(core_math::ldexp_clamped(m, e))])
 }
 
 impl Vm {
+    /// `math.fmod(a, b)` paying exponent-separation fuel when counting fuel.
+    #[inline]
+    pub fn math_fmod(&mut self, a: f64, b: f64) -> R<f64> {
+        self.pay(fuel::math_fmod(a, b))?;
+        Ok(math::fmod(a, b))
+    }
+
     /// `math.random()`.
     #[inline]
     pub fn random(&mut self) -> f64 {
@@ -125,37 +127,30 @@ impl Vm {
     /// `math.random(low, high)` of a range that is not empty.
     #[inline]
     pub fn random_in(&mut self, low: f64, high: f64) -> f64 {
-        let span = num::add(num::sub(high, low), 1.0);
-        num::add(math::floor(num::mul(self.random(), span)), low)
+        core_math::random_in_floored(self.random(), low, high)
     }
 }
 
 fn random(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let (low, high) = match a.n {
-        0 => {
-            let unit = vm.random();
-            return vm.ret(a, &[Value::num(unit)]);
+    let unit = vm.random();
+    let value = match a.n {
+        0 => unit,
+        1 | 2 => {
+            let (low, high) = if a.n == 1 {
+                (1.0, vm.check_num(a, 0)?)
+            } else {
+                (vm.check_num(a, 0)?, vm.check_num(a, 1)?)
+            };
+            core_math::random_in_range(unit, low, high).map_err(|msg| vm.arg_error(a.n - 1, msg))?
         }
-        1 => (1.0, vm.check_num(a, 0)?),
-        2 => (vm.check_num(a, 0)?, vm.check_num(a, 1)?),
-        _ => {
-            vm.random();
-            return Err(vm.error("wrong number of arguments"));
-        }
+        _ => return Err(vm.error(core_math::ERR_WRONG_ARGS)),
     };
-    let (low, high) = (math::floor(low), math::floor(high));
-    if low > high {
-        vm.random();
-        return Err(vm.arg_error(a.n - 1, "interval is empty"));
-    }
-    let n = vm.random_in(low, high);
-    vm.ret(a, &[Value::num(n)])
+    vm.ret(a, &[Value::num(value)])
 }
 
 fn randomseed(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let seed = vm.check_num(a, 0)?;
-    let seed = num::canonical(seed);
-    vm.x.random.seed(seed.to_bits());
+    vm.x.random.seed(core_math::random_seed_bits(seed));
     Ok(0)
 }
 
@@ -171,6 +166,7 @@ fn bits1(vm: &mut Vm, a: Args, f: fn(i32) -> i32) -> R<usize> {
 }
 
 fn bits_all(vm: &mut Vm, a: Args, f: fn(i32, i32) -> i32) -> R<usize> {
+    vm.pay(fuel::arg_loop(a.n))?;
     let mut x = check_bits(vm, a, 0)?;
     for i in 1..a.n {
         x = f(x, check_bits(vm, a, i)?);
@@ -178,9 +174,9 @@ fn bits_all(vm: &mut Vm, a: Args, f: fn(i32, i32) -> i32) -> R<usize> {
     vm.ret(a, &[Value::int(i64::from(x))])
 }
 
-fn shift(vm: &mut Vm, a: Args, f: fn(i32, u32) -> i32) -> R<usize> {
-    let (x, n) = (check_bits(vm, a, 0)?, check_bits(vm, a, 1)? & 31);
-    vm.ret(a, &[Value::int(i64::from(f(x, n as u32)))])
+fn shift(vm: &mut Vm, a: Args, f: fn(i32, i32) -> i32) -> R<usize> {
+    let (x, n) = (check_bits(vm, a, 0)?, check_bits(vm, a, 1)?);
+    vm.ret(a, &[Value::int(i64::from(f(x, n)))])
 }
 
 fn tohex(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -189,17 +185,12 @@ fn tohex(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         NIL => 8,
         _ => check_bits(vm, a, 1)?,
     };
-    let digits = n.unsigned_abs().min(254) as usize;
+    let (digits, upper) = core_bit::tohex_spec(n);
     if digits == 0 {
         return vm.ret_str(a, b"");
     }
-    vm.check_length(digits)?;
-    let kept = x & u32::MAX
-        .checked_shr(32usize.saturating_sub(digits * 4) as u32)
-        .unwrap_or(0);
-    let mut text = format!("{kept:0digits$x}");
-    if n < 0 {
-        text.make_ascii_uppercase();
-    }
-    vm.ret_str(a, text.as_bytes())
+    vm.pay(fuel::bit_tohex(digits))?;
+    let mut buf = [0u8; core_bit::MAX_HEX_DIGITS];
+    let text = core_bit::format_tohex(x, digits, upper, &mut buf);
+    vm.ret_str(a, text)
 }

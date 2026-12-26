@@ -1,4 +1,6 @@
-//! LuaJIT's `bit` library: 32-bit operations on the doubles' integer values.
+//! LuaJIT's `bit` library: 32-bit operations over `luagee_core::bit`.
+
+use luagee_core::{bit as core_bit, fuel};
 
 use crate::heap::FastBuiltin;
 use crate::number::to_bit;
@@ -10,34 +12,38 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
         "bit",
         &[("tohex", tohex)],
         &[
-            ("tobit", FastBuiltin::BitToBit, |vm, a| unary(vm, a, |x| x)),
-            ("bnot", FastBuiltin::BitBnot, |vm, a| unary(vm, a, |x| !x)),
+            ("tobit", FastBuiltin::BitToBit, |vm, a| {
+                unary(vm, a, core_bit::tobit)
+            }),
+            ("bnot", FastBuiltin::BitBnot, |vm, a| {
+                unary(vm, a, core_bit::bnot)
+            }),
             ("band", FastBuiltin::BitBand, |vm, a| {
-                fold(vm, a, |x, y| x & y)
+                fold(vm, a, core_bit::band)
             }),
             ("bor", FastBuiltin::BitBor, |vm, a| {
-                fold(vm, a, |x, y| x | y)
+                fold(vm, a, core_bit::bor)
             }),
             ("bxor", FastBuiltin::BitBxor, |vm, a| {
-                fold(vm, a, |x, y| x ^ y)
+                fold(vm, a, core_bit::bxor)
             }),
             ("lshift", FastBuiltin::BitLshift, |vm, a| {
-                shift(vm, a, |x, n| ((x as u32) << n) as i32)
+                shift(vm, a, core_bit::lshift)
             }),
             ("rshift", FastBuiltin::BitRshift, |vm, a| {
-                shift(vm, a, |x, n| ((x as u32) >> n) as i32)
+                shift(vm, a, core_bit::rshift)
             }),
             ("arshift", FastBuiltin::BitArshift, |vm, a| {
-                shift(vm, a, |x, n| x >> n)
+                shift(vm, a, core_bit::arshift)
             }),
             ("rol", FastBuiltin::BitRol, |vm, a| {
-                shift(vm, a, |x, n| (x as u32).rotate_left(n) as i32)
+                shift(vm, a, core_bit::rol)
             }),
             ("ror", FastBuiltin::BitRor, |vm, a| {
-                shift(vm, a, |x, n| (x as u32).rotate_right(n) as i32)
+                shift(vm, a, core_bit::ror)
             }),
             ("bswap", FastBuiltin::BitBswap, |vm, a| {
-                unary(vm, a, i32::swap_bytes)
+                unary(vm, a, core_bit::bswap)
             }),
         ],
         &[],
@@ -58,18 +64,17 @@ fn unary(vm: &mut Vm, args: Args, op: fn(i32) -> i32) -> Result<usize, LuaError>
 }
 
 fn fold(vm: &mut Vm, args: Args, op: fn(i32, i32) -> i32) -> Result<usize, LuaError> {
-    vm.charge_fuel(args.count as u64 / 4)?;
+    vm.charge_fuel(fuel::arg_loop(args.count))?;
     let mut x = bits(vm, args, 0)?;
     for i in 1..args.count {
-        let y = bits(vm, args, i)?;
-        x = op(x, y);
+        x = op(x, bits(vm, args, i)?);
     }
     result(vm, x)
 }
 
-fn shift(vm: &mut Vm, args: Args, op: fn(i32, u32) -> i32) -> Result<usize, LuaError> {
+fn shift(vm: &mut Vm, args: Args, op: fn(i32, i32) -> i32) -> Result<usize, LuaError> {
     let x = bits(vm, args, 0)?;
-    let n = (bits(vm, args, 1)? & 31) as u32;
+    let n = bits(vm, args, 1)?;
     result(vm, op(x, n))
 }
 
@@ -79,24 +84,12 @@ fn tohex(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         SlotVal::Nil => 8,
         _ => bits(vm, args, 1)?,
     };
-    let (upper, digits) = if n < 0 {
-        (true, n.unsigned_abs())
-    } else {
-        (false, n as u32)
-    };
-    // LuaJIT gives up to 254 digits, the value zero-extended past its 8.
-    let digits = digits.min(254) as usize;
+    let (digits, upper) = core_bit::tohex_spec(n);
     if digits == 0 {
         return vm.push_string(b"");
     }
-    vm.charge_fuel((digits / 8) as u64)?;
-    let masked = x & u32::MAX
-        .checked_shr(32usize.saturating_sub(digits * 4) as u32)
-        .unwrap_or(0);
-    let text = if upper {
-        format!("{masked:0digits$X}")
-    } else {
-        format!("{masked:0digits$x}")
-    };
-    vm.push_string(text.as_bytes())
+    vm.charge_fuel(fuel::bit_tohex(digits))?;
+    let mut buf = [0u8; core_bit::MAX_HEX_DIGITS];
+    let text = core_bit::format_tohex(x, digits, upper, &mut buf);
+    vm.push_string(text)
 }

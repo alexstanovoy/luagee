@@ -1,6 +1,11 @@
 //! Coroutines: resumable across Lua frames, metamethods, protected calls, and resumable stdlib callbacks via
 //! heap continuation frames; yields across non-resumable native/C/finalizer boundaries are rejected.
 
+use luagee_core::base::{
+    ERR_COROUTINE_EXPECTED, ERR_YIELD_OUTSIDE, STATUS_DEAD, STATUS_NORMAL, STATUS_RUNNING,
+    STATUS_SUSPENDED,
+};
+
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 use crate::vm::{Args, LuaError, ThreadStatus, Vm, YIELD_BOUNDARY_ERROR};
 
@@ -54,7 +59,7 @@ fn resume_transfer(
 
 fn resume(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
-        return Err(vm.arg_error(args, 0, "coroutine expected"));
+        return Err(vm.arg_error(args, 0, ERR_COROUTINE_EXPECTED));
     };
     match resume_transfer(vm, co, args, 1)? {
         Ok(results) => {
@@ -95,7 +100,7 @@ fn wrap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if vm.current == vm.main {
-        return Err(vm.error("attempt to yield from outside a coroutine"));
+        return Err(vm.error(ERR_YIELD_OUTSIDE));
     }
     let depth = vm.heap.threads.get(vm.current).depth;
     // The yield must come straight from the coroutine's own loop: the yield is the one native level above its resume.
@@ -122,13 +127,13 @@ fn isyieldable(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
 
 fn status(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
-        return Err(vm.arg_error(args, 0, "coroutine expected"));
+        return Err(vm.arg_error(args, 0, ERR_COROUTINE_EXPECTED));
     };
     let text: &[u8] = match vm.heap.threads.get(co).status {
-        ThreadStatus::Fresh | ThreadStatus::Suspended => b"suspended",
-        ThreadStatus::Running => b"running",
-        ThreadStatus::Normal => b"normal",
-        ThreadStatus::Dead => b"dead",
+        ThreadStatus::Fresh | ThreadStatus::Suspended => STATUS_SUSPENDED,
+        ThreadStatus::Running => STATUS_RUNNING,
+        ThreadStatus::Normal => STATUS_NORMAL,
+        ThreadStatus::Dead => STATUS_DEAD,
     };
     vm.push_string(text)
 }

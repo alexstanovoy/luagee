@@ -3,11 +3,15 @@
 //! fuel accounting, pattern matching, string formatting, UTF-8 helpers, and the binary serialization wire format.
 #![forbid(unsafe_code)]
 
+pub mod base;
+pub mod bit;
+pub mod debug;
 pub mod error;
 pub mod format;
 pub mod fuel;
 pub mod limits;
 pub mod loader;
+pub mod math;
 pub mod module_name;
 pub mod number;
 pub mod pattern;

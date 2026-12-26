@@ -29,7 +29,7 @@ use gc::TRACE_PIECE;
 use gc::{AtomicStage, EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
 
 /// Error raised when a coroutine attempts to yield across a non-resumable native/C/finalizer boundary.
-pub(crate) const YIELD_BOUNDARY_ERROR: &str = "attempt to yield across metamethod/C-call boundary";
+pub(crate) const YIELD_BOUNDARY_ERROR: &str = luagee_core::base::ERR_YIELD_BOUNDARY;
 
 /// How deeply native functions may nest Lua calls ("C stack overflow" past it), as Lua 5.1's C calls do.
 /// Mixed nesting, parsing and pattern matching are checked on a 1 MiB native stack, and under wasmtime with a
@@ -47,7 +47,7 @@ const _: () = assert!(std::mem::size_of::<Frame>() <= FRAME_BYTES);
 /// The fuel an allocation costs beyond its instruction (a string, table or closure: made, counted, collected later).
 pub(crate) const ALLOCATION_FUEL: u64 = 4;
 /// The values copied for one unit of fuel, where one instruction moves many (calls, returns, `...`, constructors).
-pub(crate) const VALUES_PER_FUEL: usize = 8;
+pub(crate) const VALUES_PER_FUEL: usize = luagee_core::fuel::VALUES_PER_FUEL;
 /// The objects the collector traces or sweeps for one unit of fuel.
 pub(crate) const GC_OBJECTS_PER_FUEL: usize = 4;
 

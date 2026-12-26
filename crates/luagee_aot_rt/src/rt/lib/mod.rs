@@ -196,7 +196,7 @@ pub(super) fn open(vm: &mut Vm) -> R<()> {
         }
     }
     vm.set_field(GLOBALS, "_G", GLOBALS)?;
-    let version = vm.str(b"Lua 5.1");
+    let version = vm.str(luagee_core::base::LUA_VERSION);
     vm.set_field(GLOBALS, "_VERSION", version)?;
     let (math, utf8, package) = (library("math"), library("utf8"), library("package"));
     let (math, utf8, package) = (

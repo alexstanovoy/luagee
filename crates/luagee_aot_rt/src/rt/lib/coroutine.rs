@@ -1,5 +1,10 @@
 //! The coroutine library. `yield` exists only for code compiled to be suspended; elsewhere it is an error.
 
+use luagee_core::base::{
+    ERR_COROUTINE_EXPECTED, ERR_YIELD_BOUNDARY, ERR_YIELD_OUTSIDE, STATUS_DEAD, STATUS_NORMAL,
+    STATUS_RUNNING, STATUS_SUSPENDED,
+};
+
 use super::super::async_rt::{self, Body, Cx, Status};
 use super::super::call::{Args, Entry};
 use super::super::error::R;
@@ -162,7 +167,7 @@ fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
     if co.is_thread() {
         Ok(co)
     } else {
-        Err(vm.arg_error(0, "coroutine expected"))
+        Err(vm.arg_error(0, ERR_COROUTINE_EXPECTED))
     }
 }
 
@@ -206,8 +211,8 @@ pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
 
 fn yield_(vm: &mut Vm, _: Value, _: Args) -> R<usize> {
     Err(vm.error(match vm.x.current {
-        0 => "attempt to yield from outside a coroutine",
-        _ => "attempt to yield across metamethod/C-call boundary",
+        0 => ERR_YIELD_OUTSIDE,
+        _ => ERR_YIELD_BOUNDARY,
     }))
 }
 
@@ -222,10 +227,10 @@ fn running(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn status(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let co = check_thread(vm, a)?;
     let text: &[u8] = match vm.status(co) {
-        Status::Suspended => b"suspended",
-        Status::Active if co.at() == vm.x.current as usize => b"running",
-        Status::Active => b"normal",
-        Status::Dead => b"dead",
+        Status::Suspended => STATUS_SUSPENDED,
+        Status::Active if co.at() == vm.x.current as usize => STATUS_RUNNING,
+        Status::Active => STATUS_NORMAL,
+        Status::Dead => STATUS_DEAD,
     };
     vm.ret_str(a, text)
 }

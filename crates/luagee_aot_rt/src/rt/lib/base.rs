@@ -1,6 +1,11 @@
 //! The base library. What loads code is the compiler's, or is with [`dynamic`](super::super::dynamic) where that does
 //! not know the code.
 
+use luagee_core::base::{
+    self as core_base, GcOption, check_tonumber_base, format_require_loop, gc_count_kb, gcinfo_kb,
+    parse_env_level, parse_gc_option, select_skip,
+};
+use luagee_core::fuel;
 use luagee_core::number::parse_in_base;
 use luagee_core::{ModuleName, module_name, shown};
 
@@ -15,7 +20,7 @@ use super::super::{NATIVE, Tm, UserData, Vm, num};
 use super::LOADED;
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
-pub const MAX_RESULTS: usize = 8000;
+pub const MAX_RESULTS: usize = core_base::MAX_RESULTS;
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("assert", assert),
@@ -112,7 +117,7 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
     if !preload.is_table() {
-        return Err(vm.error("'package.preload' must be a table"));
+        return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
     }
     let mut loader = vm.get(preload, name);
     if loader == NIL {
@@ -175,8 +180,7 @@ impl Vm {
     #[inline(never)]
     pub fn load_module(&mut self, name: Value, loader: Value) -> R<Value> {
         if self.get(LOADED, name) == super::LOADING {
-            let text = shown(self.bytes(name, &mut [0; 8]));
-            let message = format!("loop or previous error loading module '{text}'");
+            let message = format_require_loop(self.bytes(name, &mut [0; 8]));
             return Err(self.error(message));
         }
         self.put_any(LOADED, name, super::LOADING)?;
@@ -211,7 +215,7 @@ fn assert(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let message = vm.arg(a, 1);
     if a.n < 2 {
-        return Err(vm.error("assertion failed!"));
+        return Err(vm.error(core_base::ERR_ASSERTION_FAILED));
     }
     Err(vm.asserted(message))
 }
@@ -232,7 +236,7 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         }
         _ => match vm.meta(model) {
             meta if meta != 0 && vm.tables[meta as usize].flags & PROXY != 0 => meta,
-            _ => return Err(vm.arg_error(0, "boolean or proxy expected")),
+            _ => return Err(vm.arg_error(0, core_base::ERR_BAD_PROXY)),
         },
     };
     let user = vm.new_user(meta, UserData::None, 0)?;
@@ -240,23 +244,26 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let option = vm.opt_text(a, 0)?;
-    let result = match option.as_slice() {
-        b"" | b"collect" => {
+    let option = match vm.arg(a, 0) {
+        NIL => None,
+        _ => {
+            let s = vm.check_str(a, 0)?;
+            Some(vm.text(s)?)
+        }
+    };
+    let result = match parse_gc_option(option.as_deref()) {
+        Ok(GcOption::Collect) => {
             vm.collect_now()?;
             Value::int(0)
         }
-        b"step" => {
+        Ok(GcOption::Step) => {
             vm.collect_now()?;
             TRUE
         }
-        b"count" => Value::num(num::div(vm.memory() as f64, 1024.0)),
-        b"stop" | b"restart" => Value::int(0),
-        b"setpause" | b"setstepmul" => Value::int(200),
-        _ => {
-            let shown = shown(&option);
-            return Err(vm.arg_error(0, format!("invalid option '{shown}'")));
-        }
+        Ok(GcOption::Count) => Value::num(gc_count_kb(vm.memory() as i64)),
+        Ok(GcOption::NoOpZero) => Value::int(0),
+        Ok(GcOption::NoOpTuning) => Value::int(200),
+        Err(message) => return Err(vm.arg_error(0, message)),
     };
     vm.ret(a, &[result])
 }
@@ -277,8 +284,7 @@ impl Vm {
 }
 
 fn gcinfo(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let kilobytes = vm.memory() / 1024;
-    vm.ret(a, &[Value::int(kilobytes as i64)])
+    vm.ret(a, &[Value::int(gcinfo_kb(vm.memory() as i64))])
 }
 
 fn error(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -335,13 +341,7 @@ fn getfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 /// error.
 fn at_level(vm: &mut Vm, a: Args) -> R<Option<Value>> {
     let level = vm.check_num(a, 0)?;
-    if level <= -1.0 && level.is_finite() {
-        return Err(vm.arg_error(0, "level must be non-negative"));
-    }
-    if !level.is_finite() || level >= i64::MAX as f64 {
-        return Err(vm.arg_error(0, "invalid level"));
-    }
-    match level as usize {
+    match parse_env_level(level).map_err(|msg| vm.arg_error(0, msg))? {
         0 => Ok(None),
         level => function_at(vm, level),
     }
@@ -350,7 +350,7 @@ fn at_level(vm: &mut Vm, a: Args) -> R<Option<Value>> {
 fn function_at(vm: &mut Vm, level: usize) -> R<Option<Value>> {
     let known = vm.x.program.loading.is_some();
     match vm.caller(level).filter(|_| known) {
-        None => Err(vm.arg_error(0, "invalid level")),
+        None => Err(vm.arg_error(0, core_base::ERR_INVALID_LEVEL)),
         found => Ok(found),
     }
 }
@@ -366,11 +366,11 @@ fn setfenv(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
                 vm.set_environment(env)?;
                 return Ok(0);
             }
-            None => return Err(vm.arg_error(0, "invalid level")),
+            None => return Err(vm.arg_error(0, core_base::ERR_INVALID_LEVEL)),
         };
     }
     if vm.funcs[f.at()].proto >= NATIVE {
-        return Err(vm.error("'setfenv' cannot change environment of given object"));
+        return Err(vm.error(core_base::ERR_SETFENV_CANNOT));
     }
     vm.stray_globals(f, env)?;
     vm.funcs[f.at()].env = env.at() as u32;
@@ -387,7 +387,7 @@ fn setmetatable(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let meta = vm.arg(a, 1);
     if !(meta.is_table() || (meta == NIL && a.n >= 2)) {
-        return Err(vm.arg_error(1, "nil or table expected"));
+        return Err(vm.arg_error(1, core_base::ERR_NIL_OR_TABLE));
     }
     vm.setmetatable(t, meta)?;
     vm.ret(a, &[t])
@@ -408,7 +408,7 @@ impl Vm {
     pub fn setmetatable(&mut self, t: Value, meta: Value) -> R<()> {
         let current = self.t(t).meta;
         if current != 0 && self.metamethod_of(current, Tm::Metatable) != NIL {
-            return Err(self.error("cannot change a protected metatable"));
+            return Err(self.error(core_base::ERR_PROTECTED_METATABLE));
         }
         self.set_any_meta(t, meta)
     }
@@ -424,7 +424,7 @@ impl Vm {
             return self.next_slotted(t, key);
         }
         let Some(position) = self.t(t).position(key, self.seed) else {
-            return Err(self.error("invalid key to 'next'"));
+            return Err(self.error(core_base::ERR_INVALID_NEXT_KEY));
         };
         let next = self.t(t).at(position);
         let after = next.map_or(self.t(t).slots(), |(_, _, after)| after - 1);
@@ -524,7 +524,7 @@ fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             }
             let shown = vm.tostring(vm.arg(a, i))?;
             if !vm.add_value(line, shown)? {
-                return Err(vm.error("'tostring' must return a string to 'print'"));
+                return Err(vm.error(core_base::ERR_PRINT_TOSTRING));
             }
         }
         line.push(b'\n');
@@ -597,19 +597,16 @@ fn rawset(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn select(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let rest = a.n.saturating_sub(1) as i64;
+    let rest = a.n.saturating_sub(1);
     let which = vm.arg(a, 0);
     if which.is_str() && vm.bytes(which, &mut [0; 8]).first() == Some(&b'#') {
-        return vm.ret(a, &[Value::int(rest)]);
+        return vm.ret(a, &[Value::int(rest as i64)]);
     }
     let n = vm.check_int32(a, 0)?;
-    let first = if n < 0 { rest + n } else { n - 1 };
-    if n == 0 || first < 0 {
-        return Err(vm.arg_error(0, "index out of range"));
-    }
-    let kept = (rest - first.min(rest)) as usize;
+    let skipped = select_skip(n, rest).map_err(|msg| vm.arg_error(0, msg))?;
+    let kept = rest - skipped;
     let from = a.base + a.n - kept;
-    vm.spend(kept / VALUES);
+    vm.spend(fuel::select_results(kept));
     vm.stack.copy_within(from..from + kept, a.base);
     Ok(kept)
 }
@@ -617,11 +614,7 @@ fn select(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// `select(n, ...)`: the part of the varargs it gives.
     pub fn select(&mut self, va: Args, n: i64) -> R<Args> {
-        let first = if n < 0 { va.n as i64 + n } else { n - 1 };
-        if n == 0 || first < 0 {
-            return Err(self.arg_error(0, "index out of range"));
-        }
-        let skipped = va.n.min(first as usize);
+        let skipped = select_skip(n, va.n).map_err(|msg| self.arg_error(0, msg))?;
         Ok(Args {
             base: va.base + skipped,
             n: va.n - skipped,
@@ -637,10 +630,9 @@ fn tonumber(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         return vm.ret(a, &[n]);
     }
     let s = vm.check_str(a, 0)?;
-    if !(2..=36).contains(&base) {
-        return Err(vm.arg_error(1, "base out of range"));
-    }
-    let n = parse_in_base(vm.bytes(s, &mut [0; 8]), base as u32);
+    let radix = check_tonumber_base(base).map_err(|msg| vm.arg_error(1, msg))?;
+    vm.pay(fuel::base_tonumber_base(vm.str_len(s)))?;
+    let n = parse_in_base(vm.bytes(s, &mut [0; 8]), radix);
     vm.ret(a, &[n.map_or(NIL, Value::num)])
 }
 
@@ -751,13 +743,13 @@ impl Vm {
         let error = self.caught(thrown)?;
         // There is no room for the handler's own call either; the library's functions need none.
         if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
-            return Ok(self.str(b"error in error handling"));
+            return Ok(self.str(core_base::ERR_ERROR_IN_ERROR_HANDLING.as_bytes()));
         }
         match self.nested_quick(handler, &[error]) {
             Err(thrown) if self.is_spent() => Err(thrown),
             Err(thrown) => {
                 _ = self.caught(thrown)?;
-                Ok(self.str(b"error in error handling"))
+                Ok(self.str(core_base::ERR_ERROR_IN_ERROR_HANDLING.as_bytes()))
             }
             given => given,
         }

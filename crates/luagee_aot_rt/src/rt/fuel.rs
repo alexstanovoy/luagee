@@ -16,8 +16,8 @@ use super::error::R;
 pub const FUEL: bool = cfg!(feature = "fuel");
 
 /// So many bytes, or values, are copied for one unit.
-pub(super) const BYTES: usize = 16;
-pub(super) const VALUES: usize = 8;
+pub(super) const BYTES: usize = luagee_core::fuel::BYTES_PER_FUEL;
+pub(super) const VALUES: usize = luagee_core::fuel::VALUES_PER_FUEL;
 
 /// An amount of fuel, as what there is to do is counted: more than pointers can say, where they are small.
 pub(crate) trait Units {
@@ -107,6 +107,28 @@ impl Vm {
             return self.pay(units);
         }
         Ok(())
+    }
+
+    /// Runs `work` against a [`luagee_core::Fuel`] view of this VM's remaining fuel, writing back whatever remains.
+    #[inline]
+    pub(crate) fn with_core_fuel<T>(&self, work: impl FnOnce(&mut luagee_core::Fuel) -> T) -> T {
+        if !FUEL {
+            let mut fuel = luagee_core::Fuel {
+                left: u64::MAX,
+                limit: Limit::FuelPerCall,
+            };
+            return work(&mut fuel);
+        }
+        let before = self.fuel.left();
+        let mut fuel = luagee_core::Fuel {
+            left: u64::try_from(before).unwrap_or(0),
+            limit: Limit::FuelPerCall,
+        };
+        let out = work(&mut fuel);
+        if before >= 0 {
+            self.fuel.fill(i64::try_from(fuel.left).unwrap_or(ENDLESS));
+        }
+        out
     }
 
     /// Counts what a table's storage changed by, and the entries it moved.

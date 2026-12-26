@@ -244,7 +244,7 @@ impl Emit<'_, '_> {
             return None;
         }
         let special = match library {
-            "math" => self.math_call(name, args, results),
+            "math" => self.math_call(name, args, site, results),
             "bit" => self.bit_call(name, args, site),
             "_G" => self.base_call(name, args, site, results),
             "string" if name == "format" => self.format_call(args, site, results),
@@ -495,7 +495,13 @@ impl Emit<'_, '_> {
         Some(Values::List(Vec::new()))
     }
 
-    fn math_call(&mut self, name: &str, args: &[Val], results: &Many) -> Option<Values> {
+    fn math_call(
+        &mut self,
+        name: &str,
+        args: &[Val],
+        site: &str,
+        results: &Many,
+    ) -> Option<Values> {
         let ty = results.get(0);
         let int = args.first().is_some_and(Val::is_int);
         match (name, args.len()) {
@@ -511,7 +517,22 @@ impl Emit<'_, '_> {
                 let code = format!("num::by_mode::{name}(vm.x.math, {x})");
                 Some(Values::List(vec![self.bind(&code, Repr::Float, ty)]))
             }
+            ("fmod", 2) if self.options.fuel => self.typed_call(
+                &[Num, Num],
+                "vm.math_fmod({0}, {1})!",
+                Float,
+                args,
+                false,
+                site,
+                results,
+            ),
             ("max" | "min", 1..) if args.iter().all(|a| a.ty.only(NUM)) => {
+                if self.options.fuel {
+                    let extra = luagee_core::fuel::arg_loop(args.len());
+                    if extra > 0 {
+                        self.burn(extra as u32);
+                    }
+                }
                 let ints = args.iter().all(Val::is_int);
                 let form = if ints { Repr::Int } else { Repr::Float };
                 let mut code = self.to(&args[0], form);
@@ -551,7 +572,15 @@ impl Emit<'_, '_> {
             return None;
         }
         let used = match name {
-            "band" | "bor" | "bxor" => args.len(),
+            "band" | "bor" | "bxor" => {
+                if self.options.fuel {
+                    let extra = luagee_core::fuel::arg_loop(args.len());
+                    if extra > 0 {
+                        self.burn(extra as u32);
+                    }
+                }
+                args.len()
+            }
             "tobit" | "bnot" | "bswap" => 1,
             _ => 2,
         };

@@ -1,13 +1,17 @@
-//! Lua 5.3's `utf8` library.
+//! Lua 5.3's `utf8` library over `luagee_core::utf8`.
 
-use luagee_core::utf8::{is_cont, posrelat, utf8_decode};
+use luagee_core::base::MAX_RESULTS;
+use luagee_core::fuel;
+use luagee_core::utf8::{
+    ERR_SLICE_TOO_LONG, Utf8Error, codepoint_bounds, codes_next, decode_codepoint_at,
+    encode_codepoint, utf8_len, utf8_offset,
+};
+use luagee_core::work::NoWork;
 
+use super::super::Vm;
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
-use super::super::fuel::VALUES;
 use super::super::value::{NIL, Value};
-use super::super::{Vm, num};
-use super::base::MAX_RESULTS;
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("char", char),
@@ -17,37 +21,25 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("codes", codes),
 ];
 
-const MAX_UNICODE: u32 = 0x10_ffff;
-
-/// The UTF-8 form of a code point, and how long it is; surrogates have one too, which `char` would refuse.
-fn encode(c: u32) -> ([u8; 4], usize) {
-    let low = |shift: u32| 0x80 | (c >> shift & 0x3f) as u8;
-    match c {
-        0..0x80 => ([c as u8, 0, 0, 0], 1),
-        0x80..0x800 => ([0xc0 | (c >> 6) as u8, low(0), 0, 0], 2),
-        0x800..0x1_0000 => ([0xe0 | (c >> 12) as u8, low(6), low(0), 0], 3),
-        _ => ([0xf0 | (c >> 18) as u8, low(12), low(6), low(0)], 4),
+fn utf8_error(vm: &mut Vm, error: Utf8Error) -> Thrown {
+    match error {
+        Utf8Error::Arg(i, msg) => vm.arg_error(i, msg),
+        Utf8Error::Message(msg) => vm.error(msg),
+        Utf8Error::Limit(limit) => vm.end(limit),
     }
 }
 
 fn char(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.spend(a.n / VALUES);
+    vm.pay(fuel::arg_loop(a.n))?;
     let text = vm.built(|vm, out| {
         for i in 0..a.n {
             let n = vm.check_num(a, i)?;
-            if !(0.0..=f64::from(MAX_UNICODE)).contains(&n) {
-                return Err(vm.arg_error(i, "value out of range"));
-            }
-            let (bytes, length) = encode(num::truncate(n) as u32);
+            let (bytes, length) = encode_codepoint(n).map_err(|msg| vm.arg_error(i, msg))?;
             vm.add(out, &bytes[..length])?;
         }
         Ok(())
     })?;
     vm.ret(a, &[text])
-}
-
-fn invalid(vm: &mut Vm) -> Thrown {
-    vm.error("invalid UTF-8 code")
 }
 
 fn codes(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -59,131 +51,89 @@ fn codes(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 pub fn codes_step(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
     let at = vm.opt_int(a, 1, 0)?;
-    let mut scratch = [0; 8];
-    let s = vm.bytes(s, &mut scratch);
-    let mut i = num::amount(at);
-    // `at` is the one-based start of the last character: skip the rest of it.
-    while i > 0 && s.get(i).copied().is_some_and(is_cont) {
-        i += 1;
-    }
-    let Some(rest) = s.get(i..).filter(|rest| !rest.is_empty()) else {
-        return Ok(0);
+    let outcome = {
+        let mut scratch = [0; 8];
+        let bytes = vm.bytes(s, &mut scratch);
+        vm.with_core_fuel(|fuel| codes_next(bytes, at, fuel, &mut NoWork))
     };
-    match utf8_decode(rest) {
-        Some((c, width)) if !rest.get(width).copied().is_some_and(is_cont) => {
-            vm.ret(a, &[Value::int(i as i64 + 1), Value::int(i64::from(c))])
-        }
-        _ => Err(invalid(vm)),
+    match outcome {
+        Ok(Some((pos, cp))) => vm.ret(a, &[Value::int(pos as i64), Value::int(i64::from(cp))]),
+        Ok(None) => Ok(0),
+        Err(err) => Err(utf8_error(vm, err)),
     }
-}
-
-/// The character at a byte offset of a string, and how many bytes it has.
-fn decode(vm: &Vm, s: Value, at: usize) -> Option<(u32, usize)> {
-    utf8_decode(vm.bytes(s, &mut [0; 8]).get(at..)?)
 }
 
 fn codepoint(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
     let size = vm.str_len(s);
-    let first = posrelat(vm.opt_int(a, 1, 1)?, size);
-    let last = posrelat(vm.opt_int(a, 2, first)?, size);
-    if first < 1 {
-        return Err(vm.arg_error(1, "out of range"));
-    }
-    if last > size as i64 {
-        return Err(vm.arg_error(2, "out of range"));
-    }
-    if first > last {
+    let raw_i = vm.opt_int(a, 1, 1)?;
+    let raw_j = match vm.arg(a, 2) {
+        NIL => None,
+        _ => Some(vm.check_int(a, 2)?),
+    };
+    let Some((mut idx, end)) =
+        codepoint_bounds(size, raw_i, raw_j).map_err(|e| utf8_error(vm, e))?
+    else {
         return Ok(0);
-    }
+    };
     let mut out = Vec::new();
-    let mut i = first as usize - 1;
-    while (i as i64) < last {
-        let Some((c, width)) = decode(vm, s, i) else {
-            return Err(invalid(vm));
-        };
-        let c = Value::int(i64::from(c));
-        i += width;
-        if out.is_empty() && i as i64 >= last {
-            return vm.ret(a, &[c]);
-        }
-        if out.len() >= MAX_RESULTS {
-            return Err(vm.error("string slice too long"));
-        }
-        out.push(c);
+    let result = {
+        let mut scratch = [0; 8];
+        let bytes = vm.bytes(s, &mut scratch);
+        vm.with_core_fuel(|fuel| -> Result<Option<Value>, Utf8Error> {
+            while idx < end {
+                let (cp, width) = decode_codepoint_at(bytes, idx, fuel)?;
+                let value = Value::int(i64::from(cp));
+                idx += width;
+                if out.is_empty() && idx >= end {
+                    return Ok(Some(value));
+                }
+                if out.len() >= MAX_RESULTS {
+                    return Err(Utf8Error::Message(ERR_SLICE_TOO_LONG));
+                }
+                out.push(value);
+            }
+            Ok(None)
+        })
+    };
+    match result {
+        Ok(Some(single)) => vm.ret(a, &[single]),
+        Ok(None) => vm.ret_many(a, &out),
+        Err(err) => Err(utf8_error(vm, err)),
     }
-    vm.spend(out.len());
-    vm.ret_many(a, &out)
 }
 
 fn len(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
-    let size = vm.str_len(s);
-    let first = posrelat(vm.opt_int(a, 1, 1)?, size);
-    let last = posrelat(vm.opt_int(a, 2, -1)?, size);
-    if first < 1 || first > size as i64 + 1 {
-        return Err(vm.arg_error(1, "initial position out of string"));
+    let raw_i = vm.opt_int(a, 1, 1)?;
+    let raw_j = vm.opt_int(a, 2, -1)?;
+    let outcome = {
+        let mut scratch = [0; 8];
+        let bytes = vm.bytes(s, &mut scratch);
+        vm.with_core_fuel(|fuel| utf8_len(bytes, raw_i, raw_j, fuel, &mut NoWork))
+    };
+    match outcome {
+        Ok(Ok(count)) => vm.ret(a, &[Value::int(count as i64)]),
+        Ok(Err(bad_pos)) => vm.ret(a, &[NIL, Value::int(bad_pos as i64)]),
+        Err(err) => Err(utf8_error(vm, err)),
     }
-    if last > size as i64 {
-        return Err(vm.arg_error(2, "final position out of string"));
-    }
-    let mut i = first as usize - 1;
-    let mut count = 0;
-    while (i as i64) < last {
-        vm.spend(1_u64);
-        let Some((_, width)) = decode(vm, s, i) else {
-            return vm.ret(a, &[NIL, Value::int(i as i64 + 1)]);
-        };
-        i += width;
-        count += 1;
-    }
-    vm.ret(a, &[Value::int(count)])
 }
 
 fn offset(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let s = vm.check_str(a, 0)?;
-    let size = vm.str_len(s);
-    let mut n = vm.check_int(a, 1)?;
-    let start = if n >= 0 { 1 } else { size as i64 + 1 };
-    let start = posrelat(vm.opt_int(a, 2, start)?, size);
-    if start < 1 || start > size as i64 + 1 {
-        return Err(vm.arg_error(2, "position out of range"));
-    }
-    let mut scratch = [0; 8];
-    let text = vm.bytes(s, &mut scratch);
-    let mut i = start as usize - 1;
-    let cont = |i: usize| text.get(i).copied().is_some_and(is_cont);
-    if n == 0 {
-        while i > 0 && cont(i) {
-            i -= 1;
-        }
-        return vm.ret(a, &[Value::int(i as i64 + 1)]);
-    }
-    if cont(i) {
-        return Err(vm.error("initial position is a continuation byte"));
-    }
-    if n > 0 {
-        n -= 1;
-    }
-    while n < 0 && i > 0 {
-        i -= 1;
-        while i > 0 && cont(i) {
-            i -= 1;
-        }
-        n += 1;
-    }
-    while n > 0 && i < text.len() {
-        i += 1;
-        while cont(i) {
-            i += 1;
-        }
-        n -= 1;
-    }
-    vm.spend(i.abs_diff(start as usize));
-    let found = if n == 0 {
-        Value::int(i as i64 + 1)
-    } else {
-        NIL
+    let n = vm.check_int(a, 1)?;
+    let raw_i = match vm.arg(a, 2) {
+        NIL => None,
+        _ => Some(vm.check_int(a, 2)?),
     };
-    vm.ret(a, &[found])
+    let outcome = {
+        let mut scratch = [0; 8];
+        let bytes = vm.bytes(s, &mut scratch);
+        vm.with_core_fuel(|fuel| utf8_offset(bytes, n, raw_i, fuel, &mut NoWork))
+    };
+    match outcome {
+        Ok(Some(pos)) => vm.ret(a, &[Value::int(pos as i64)]),
+        Ok(None) => vm.ret(a, &[NIL]),
+        Err(err) => Err(utf8_error(vm, err)),
+    }
 }
