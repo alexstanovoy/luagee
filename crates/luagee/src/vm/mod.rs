@@ -88,12 +88,6 @@ pub struct Thrown {
     pub located: bool,
 }
 
-impl From<Limit> for LuaError {
-    fn from(limit: Limit) -> Self {
-        LuaError::Limit(limit)
-    }
-}
-
 impl LuaError {
     /// A Lua error with this value.
     pub fn runtime(value: Value, traceback: Traceback, located: bool) -> LuaError {
@@ -718,7 +712,9 @@ pub(crate) fn push_root_vec(
     if roots.len() == roots.capacity() {
         let growth = roots.capacity().max(4);
         if charge_growth_fuel {
-            heap.fuel.spend(1 + roots.len() as u64 / 8)?;
+            heap.fuel
+                .spend(1 + roots.len() as u64 / 8)
+                .map_err(LuaError::Limit)?;
         }
         heap.charge(
             growth
@@ -2111,7 +2107,9 @@ impl Vm {
                 }
                 Ok(found)
             }
-            Err(crate::table::NextError::Unaffordable) => Err(self.heap.fuel.exhaust().into()),
+            Err(crate::table::NextError::Unaffordable) => {
+                Err(LuaError::Limit(self.heap.fuel.exhaust()))
+            }
             Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
                 Err(self.error("invalid key to 'next'"))
             }

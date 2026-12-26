@@ -12,13 +12,12 @@ pub enum ModuleSource<'a> {
     Source(Cow<'a, [u8]>),
 }
 
-impl<'a> ModuleSource<'a> {
-    /// Extracts the underlying Lua source bytes.
-    #[must_use]
-    pub fn into_bytes(self) -> Cow<'a, [u8]> {
-        match self {
-            ModuleSource::Source(bytes) => bytes,
-        }
+/// Extracts the underlying Lua source bytes from a [`ModuleSource`].
+#[doc(hidden)]
+#[must_use]
+pub fn module_source_bytes(source: ModuleSource<'_>) -> Cow<'_, [u8]> {
+    match source {
+        ModuleSource::Source(bytes) => bytes,
     }
 }
 

@@ -255,7 +255,8 @@ impl<T> Arena<T> {
                 .len()
                 .checked_mul(slot)
                 .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)?;
+            fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
+                .map_err(LuaError::Limit)?;
         }
         // `room` covers both: the sum stays within the ceiling.
         *memory += object + growth * slot;
@@ -2209,7 +2210,7 @@ impl Heap {
             // Growth can be the first operation of a call. Fund the rebuild with this call's fuel.
             let slots = self.intern.len();
             let price = slots / 8;
-            self.fuel.spend(price as u64)?;
+            self.fuel.spend(price as u64).map_err(LuaError::Limit)?;
             crate::work::visit(crate::work::Work::Steps, price);
             slots * INTERN_ENTRY
         } else {
@@ -2865,7 +2866,8 @@ impl Heap {
         let work = self.userdata.slots.len() as u64
             + u64::from(count) * u64::from(1 + u32::BITS - count.leading_zeros());
         self.fuel
-            .spend(1 + work / crate::vm::GC_OBJECTS_PER_FUEL as u64)?;
+            .spend(1 + work / crate::vm::GC_OBJECTS_PER_FUEL as u64)
+            .map_err(LuaError::Limit)?;
         let bytes = live
             .checked_mul(std::mem::size_of::<(u32, u32)>())
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
@@ -2983,7 +2985,9 @@ impl Heap {
             match value {
                 SlotVal::String(s) => {
                     let bytes = self.strings.get(s).bytes.as_ref();
-                    self.fuel.spend(bytes.len() as u64 / 16)?;
+                    self.fuel
+                        .spend(bytes.len() as u64 / 16)
+                        .map_err(LuaError::Limit)?;
                     WeakMode::from_bytes(bytes)
                 }
                 _ => WeakMode::Strong,
@@ -3007,7 +3011,7 @@ impl Heap {
         let swept_delta = &mut self.swept_delta;
         let fuel = &mut self.fuel;
         let mut budget = |work, bytes| {
-            fuel.spend(work)?;
+            fuel.spend(work).map_err(LuaError::Limit)?;
             let total = memory
                 .checked_add(bytes)
                 .ok_or(LuaError::Limit(crate::Limit::Memory))?;

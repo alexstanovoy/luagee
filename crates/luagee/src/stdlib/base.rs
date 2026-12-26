@@ -646,7 +646,7 @@ fn read_module_source(vm: &mut Vm, name: &[u8]) -> Result<Cow<'static, [u8]>, St
         .as_mut()
         .and_then(|loader| loader.load_source(&module))
     {
-        Some(source) => Ok(source.into_bytes()),
+        Some(source) => Ok(luagee_core::loader::module_source_bytes(source)),
         None => Err(format!("module '{}' not found", crate::shown(name))),
     }
 }
