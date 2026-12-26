@@ -1,10 +1,11 @@
 //! Single-pass static validation of a parsed Lua chunk, enforcing the same semantic rules, limits, and error
 //! wording as `luagee`'s bytecode compiler without constructing an interpreter or parsing twice.
 //!
-//! One intentional exception exists for extreme functions with more than `65,280` distinct constants: in the
-//! bytecode compiler, constants past the inline-constant range (`0..65,280`) are materialized into a temporary
-//! register on demand, whereas this validator avoids duplicating the interpreter's constant-table deduplication
-//! and treats constants as register-free.
+//! One intentional exception exists for extreme functions with more than `65,280` distinct constants or more than
+//! `65,536` field and global accesses: in the bytecode compiler, constants past the inline-constant range
+//! (`0..65,280`) are materialized into a temporary register on demand, and once the `65,536`-entry inline-cache
+//! site table is exhausted a captured table field access likewise copies the table into a temporary register,
+//! whereas this validator avoids duplicating the interpreter's constant-table and inline-cache tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 

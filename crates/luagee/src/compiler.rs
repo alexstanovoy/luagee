@@ -2179,123 +2179,6 @@ mod tests {
         }
     }
 
-    fn gen_expr(rng: &mut Rng, depth: usize, n_locals: usize, captured_names: &[&str]) -> String {
-        if depth == 0 {
-            return match rng.range(10) {
-                0 => "nil".to_owned(),
-                1 => "true".to_owned(),
-                2 => "false".to_owned(),
-                3 => format!("{}", rng.range(50)),
-                4 => "'s'".to_owned(),
-                5 => format!("l{}", 1 + rng.range(n_locals.max(1))),
-                6 if !captured_names.is_empty() => {
-                    format!("{}.x", captured_names[rng.range(captured_names.len())])
-                }
-                7 if !captured_names.is_empty() => {
-                    captured_names[rng.range(captured_names.len())].to_owned()
-                }
-                8 => "g".to_owned(),
-                _ => "...".to_owned(),
-            };
-        }
-        match rng.range(14) {
-            0 => {
-                let n = 1 + rng.range(8);
-                let parts: Vec<String> = (0..n)
-                    .map(|_| gen_expr(rng, depth - 1, n_locals, captured_names))
-                    .collect();
-                parts.join(" .. ")
-            }
-            1 => {
-                let op = ["+", "-", "*", "/", "%", "^"][rng.range(6)];
-                format!(
-                    "{} {op} {}",
-                    gen_expr(rng, depth - 1, n_locals, captured_names),
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            2 => {
-                let op = ["and", "or"][rng.range(2)];
-                format!(
-                    "({} {op} {})",
-                    gen_expr(rng, depth - 1, n_locals, captured_names),
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            3 => {
-                let op = ["==", "~=", "<", "<=", ">", ">="][rng.range(6)];
-                format!(
-                    "({} {op} {})",
-                    gen_expr(rng, depth - 1, n_locals, captured_names),
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            4 => {
-                let op = ["-", "not ", "#"][rng.range(3)];
-                format!(
-                    "({op}{})",
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            5 => {
-                let n = rng.range(20);
-                let mut fields = Vec::with_capacity(n);
-                for i in 0..n {
-                    if rng.coin() {
-                        fields.push(format!(
-                            "k{i} = {}",
-                            gen_expr(rng, depth - 1, n_locals, captured_names)
-                        ));
-                    } else {
-                        fields.push(gen_expr(rng, depth - 1, n_locals, captured_names));
-                    }
-                }
-                format!("{{ {} }}", fields.join(", "))
-            }
-            6 => {
-                let n = rng.range(6);
-                let args: Vec<String> = (0..n)
-                    .map(|_| gen_expr(rng, depth - 1, n_locals, captured_names))
-                    .collect();
-                format!("f({})", args.join(", "))
-            }
-            7 => {
-                let base = if !captured_names.is_empty() && rng.coin() {
-                    captured_names[rng.range(captured_names.len())].to_owned()
-                } else {
-                    format!("l{}", 1 + rng.range(n_locals.max(1)))
-                };
-                format!(
-                    "{base}.x[{}]:m({})",
-                    gen_expr(rng, depth - 1, n_locals, captured_names),
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            8 if !captured_names.is_empty() => {
-                let name = captured_names[rng.range(captured_names.len())];
-                format!("{name}.x")
-            }
-            9 => format!("({})", gen_expr(rng, depth - 1, n_locals, captured_names)),
-            10 => format!(
-                "function(a, b) return {} end",
-                gen_expr(rng, depth - 1, n_locals, captured_names)
-            ),
-            11 => format!(
-                "f({}, {})",
-                gen_expr(rng, depth - 1, n_locals, captured_names),
-                if rng.coin() { "g()" } else { "..." }
-            ),
-            12 => {
-                let base = format!("l{}", 1 + rng.range(n_locals.max(1)));
-                format!(
-                    "{base}[{}]",
-                    gen_expr(rng, depth - 1, n_locals, captured_names)
-                )
-            }
-            _ => gen_expr(rng, 0, n_locals, captured_names),
-        }
-    }
-
     fn check_lockstep(
         src: &str,
         limits: crate::Limits,
@@ -2338,161 +2221,142 @@ mod tests {
         let mut rejected_goto = 0usize;
         let mut rejected_depth = 0usize;
 
-        // 1. Register-pressure boundary programs with immutable & reassigned captured upvalues.
-        for _ in 0..320 {
-            let n_locals = 170 + rng.range(26);
-            let mut out = String::new();
-            out.push_str("local t1, t2 = { x = 'a' }, { x = 'b' }\n");
-            let reassign_t1 = rng.coin();
-            let reassign_t2 = rng.coin();
-            if reassign_t1 {
-                out.push_str("t1 = { x = 'c' }\n");
-            }
-            if reassign_t2 {
-                out.push_str("t2 = { x = 'd' }\n");
-            }
-            let nested = rng.coin();
-            let vararg = rng.coin();
-            if nested {
-                out.push_str("local function outer()\n");
-                if rng.coin() {
-                    out.push_str("local s = t1\n");
-                }
-            }
-            out.push_str(if vararg {
-                "local function f(...)\n"
-            } else {
-                "local function f()\n"
-            });
-            out.push_str("local ");
-            for i in 1..=n_locals {
-                if i > 1 {
-                    out.push(',');
-                }
-                out.push_str(&format!("l{i}"));
-            }
-            out.push('\n');
-
-            let tail_cap = if rng.coin() { "t1" } else { "t2" };
-            match rng.range(7) {
-                0 => {
-                    // Concat chain near MAX_REGISTERS ending in captured field access.
-                    let n_ops = 50 + rng.range(30);
-                    out.push_str("return ");
-                    for _ in 0..n_ops {
-                        out.push_str("'a'..");
-                    }
-                    out.push_str(tail_cap);
-                    out.push_str(".x\n");
-                }
-                1 => {
-                    // Multi-assignment with key-register aliasing and expression list.
-                    let n_lhs = 20 + rng.range(45);
-                    let mut lhs = Vec::with_capacity(n_lhs);
-                    let mut rhs = Vec::with_capacity(n_lhs);
-                    for i in 0..n_lhs {
-                        let k = 1 + (i % n_locals);
-                        match rng.range(4) {
-                            0 => lhs.push(format!("l{k}")),
-                            1 => lhs.push(format!("l1[l{k}]")),
-                            2 => lhs.push(format!("{tail_cap}.x")),
-                            _ => lhs.push(format!("l1[{}]", i + 1)),
-                        }
-                        if i + 1 == n_lhs && rng.coin() {
-                            rhs.push(if rng.coin() {
-                                "g()".to_owned()
-                            } else {
-                                "...".to_owned()
-                            });
-                        } else if rng.range(4) == 0 {
-                            rhs.push(format!("{tail_cap}.x"));
-                        } else {
-                            rhs.push(gen_expr(&mut rng, 1, n_locals, &["t1", "t2"]));
-                        }
-                    }
-                    out.push_str(&lhs.join(", "));
-                    out.push_str(" = ");
-                    out.push_str(&rhs.join(", "));
-                    out.push('\n');
-                }
-                2 => {
-                    // Table constructor exercising dup-table (<=16), positional flush (50), and tail multi.
-                    let n_fields = 1 + rng.range(70);
-                    let mut fields = Vec::with_capacity(n_fields);
-                    for i in 0..n_fields {
-                        if i + 1 == n_fields && rng.coin() {
-                            fields.push("g()".to_owned());
-                        } else if rng.range(3) == 0 {
-                            fields.push(format!("k{i} = {tail_cap}.x"));
-                        } else {
-                            fields.push(gen_expr(&mut rng, 1, n_locals, &["t1", "t2"]));
-                        }
-                    }
-                    out.push_str(&format!("l1 = {{ {} }}\n", fields.join(", ")));
-                }
-                3 => {
-                    // Call or method with many arguments near MAX_REGISTERS.
-                    let n_args = 45 + rng.range(38);
-                    let mut args = Vec::with_capacity(n_args);
-                    for i in 0..n_args {
-                        if i + 1 == n_args {
-                            args.push(format!("{tail_cap}.x"));
-                        } else {
-                            args.push("1".to_owned());
-                        }
-                    }
-                    if rng.coin() {
-                        out.push_str(&format!("return l1:m({})\n", args.join(",")));
-                    } else {
-                        out.push_str(&format!("return g({})\n", args.join(",")));
-                    }
-                }
-                4 => {
-                    // Numeric/generic for loops and local function declarations.
-                    if rng.coin() {
-                        out.push_str(&format!(
-                            "for i = 1, 10 do local function h() return {tail_cap}.x end l1 = h() end\n"
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "for k, v in g() do l1 = {tail_cap}.x + {} end\n",
-                            gen_expr(&mut rng, 2, n_locals, &["t1", "t2"])
-                        ));
-                    }
-                }
-                5 => {
-                    // Suffix chain and arithmetic / logical expressions.
-                    let e = gen_expr(&mut rng, 2, n_locals, &["t1", "t2"]);
-                    out.push_str(&format!("if {e} then return {tail_cap}.x, l1 end\n"));
-                }
-                _ => {
-                    // Multiple return values near MAX_REGISTERS.
-                    let n_ret = 50 + rng.range(32);
-                    let mut vals = Vec::with_capacity(n_ret);
-                    for i in 0..n_ret {
-                        if i + 1 == n_ret {
-                            vals.push(format!("{tail_cap}.x"));
-                        } else {
-                            vals.push("l1".to_owned());
-                        }
-                    }
-                    out.push_str(&format!("return {}\n", vals.join(",")));
-                }
-            }
-            out.push_str("end\n");
-            if nested {
-                out.push_str("return f\nend\n");
-            }
-
-            match check_lockstep(&out, base_limits, &mut lua) {
+        // 1. Deterministic near-limit register-pressure sweep across expression and statement shapes.
+        let keyed = |n: usize| {
+            (0..n)
+                .map(|i| format!("k{i}=1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let items = |n: usize| vec!["1"; n].join(",");
+        let mut expressions: Vec<String> = [
+            "1",
+            "t",
+            "u",
+            "t.x",
+            "u.x",
+            "t[p0]",
+            "u.x.y",
+            "p0",
+            "p0.x",
+            "p0[p1]",
+            "p0.x.y",
+            "p0:m()",
+            "p0:m(1)",
+            "t:m()",
+            "u:m()",
+            "p0.x:m()",
+            "p0.x.y:m(p1)",
+            "g()",
+            "g(1)",
+            "g(g())",
+            "g()()",
+            "...",
+            "(...)",
+            "p0+p1",
+            "p0+p1+p2",
+            "g()+1",
+            "g()+g()+g()",
+            "p0..p1",
+            "g()..g()",
+            "p0 and p1",
+            "p0 and g() or t",
+            "not g()",
+            "-g()",
+            "#p0",
+            "p0==p1",
+            "g()<g()",
+            "t.x~=u.x",
+            "{}",
+            "{g()}",
+            "{g(),1}",
+            "{...}",
+            "{[p0]=g()}",
+            "{1,x=g(),2}",
+            "{x=g()}",
+            "function() return t end",
+            "function() return u, p0 end",
+        ]
+        .map(String::from)
+        .to_vec();
+        for n in [15, 16, 17] {
+            expressions.push(format!("{{{}}}", keyed(n)));
+        }
+        for n in [49, 50, 51] {
+            expressions.push(format!("{{{}}}", items(n)));
+        }
+        let statements = [
+            "g()",
+            "p0:m()",
+            "p0 = g()",
+            "p0 = p1",
+            "u = g()",
+            "u.x = g()",
+            "t.x = 1",
+            "p0[g()] = g()",
+            "p0, p1 = g()",
+            "p0, p1 = 1",
+            "p0[p1], p1 = 1, 2",
+            "p0[p1], p0[p2], p1, p2 = 1",
+            "p0[p1], p0[p1], p1 = g()",
+            "local a",
+            "local a, b, c",
+            "local a = g()",
+            "local a, b = g()",
+            "local a, b = ...",
+            "for i = 1, 2 do end",
+            "for i = 1, g(), 3 do end",
+            "for a in g() do end",
+            "for a, b, c, d in p0, p1 do end",
+            "local function r() end",
+            "local function r() return r end",
+            "function p0.f() end",
+            "if p0 == g() then end",
+            "while g() do end",
+            "repeat local z until z.x",
+            "do local a = g() end",
+            "return g()",
+            "return p0, g()",
+            "return ...",
+            "return p0",
+        ];
+        let head = "local t, u = {} u = {}\nlocal function f(...)\n";
+        let locals = |n: usize| (0..n).map(|i| format!("local p{i} ")).collect::<String>();
+        let locals_180 = locals(180);
+        let loop_open = "for i = 1, 2 do ".repeat(17);
+        let loop_close = "end ".repeat(17);
+        let mut sweep_total = 0usize;
+        let mut run_sweep = |src: &str| {
+            sweep_total += 1;
+            match check_lockstep(src, base_limits, &mut lua) {
                 Ok(()) => accepted += 1,
-                Err(msg) => {
-                    if msg.contains("too complex") {
-                        rejected_complex += 1;
-                    }
-                }
+                Err(msg) if msg.contains("too complex") => rejected_complex += 1,
+                Err(_) => {}
+            }
+        };
+        for expr in &expressions {
+            // 180 locals, the called function, then argument counts bracketing the register limit.
+            let widest = if expr.len() > 90 { 70 } else { 71 };
+            for args in (0..4).chain(10..20).chain(48..widest) {
+                let src = format!(
+                    "{head}{locals_180}\nreturn g({}{expr})\nend",
+                    "1,".repeat(args)
+                );
+                run_sweep(&src);
             }
         }
+        for stmt in statements {
+            // Seventeen nested numeric loops take 3 registers each besides their control variables so statements
+            // hit the 250-register boundary at every fill level.
+            for count in 170..=184 {
+                let src = format!(
+                    "{head}{}\n{loop_open}{stmt} {loop_close}\nend",
+                    locals(count)
+                );
+                run_sweep(&src);
+            }
+        }
+        assert_eq!(sweep_total, 2415);
 
         // 2. Local and upvalue limit boundaries (both default and tight upvalue limit).
         let tight_up_limits = base_limits.with_function_upvalues(12);

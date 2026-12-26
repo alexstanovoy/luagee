@@ -39,7 +39,9 @@ seed() { # target
 }
 reference() {
     if [ -z "${LUAGEE_REFERENCE:-}" ]; then
-        LUAGEE_REFERENCE=$("$here/../tools/ref/build.sh" | head -n 1)
+        local ref_paths
+        ref_paths=$("$here/../tools/ref/build.sh")
+        LUAGEE_REFERENCE=${ref_paths%%$'\n'*}
         export LUAGEE_REFERENCE
     fi
 }
