@@ -72,6 +72,14 @@ dependencies = [
 [[package]]
 name = "luagee"
 version = "1.0.1"
+dependencies = [
+ "luagee_core",
+ "luagee_syntax",
+]
+
+[[package]]
+name = "luagee_core"
+version = "1.0.1"
 
 [[package]]
 name = "luagee_fuzz"
@@ -79,6 +87,13 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "luagee",
+]
+
+[[package]]
+name = "luagee_syntax"
+version = "1.0.1"
+dependencies = [
+ "luagee_core",
 ]
 
 [[package]]

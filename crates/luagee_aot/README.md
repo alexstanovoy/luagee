@@ -22,10 +22,10 @@ A program may hold 256 MiB, as on the interpreter. `--memory BYTES` builds one t
 
 `^`, `math.sin`, `math.log` and their kin give the same bits everywhere, as the interpreter's do. `--math-mode native` builds a program that takes them from the system instead, `LUAGEE_AOT_MATH=native` or `deterministic` chooses for one run, and a host's `Limits::math_mode` for its interpreter.
 
-In a Rust host, [`compile::compile_hosted`](src/compile/mod.rs) makes a module of the chunks the host loads, and [`host`](src/host.rs) runs it. Its types and methods have the names and the meaning of the interpreter's, so a host changes what it imports:
+In a Rust host, [`compile::compile_hosted`](src/compile/mod.rs) makes a module of the chunks the host loads, and [`luagee_aot_rt::host`](../luagee_aot_rt/src/host.rs) (also re-exported as `luagee_aot::host`) runs it. Its types and methods have the names and the meaning of the interpreter's, so a host changes what it imports:
 
 ```rust,ignore
-use luagee_aot::host::{Keys, Limits, Lua}; // was: use luagee::{Keys, Limits, Lua};
+use luagee_aot_rt::host::{Keys, Limits, Lua}; // was: use luagee::{Keys, Limits, Lua};
 
 mod scripts; // generated
 
@@ -36,12 +36,16 @@ lua.call(chunk, &[])?;
 
 The compiler is told what the host gives (`Host::gives`: functions and values, by name) and what it takes by name (`Host::takes`). The host can call the functions it was handed or takes, and no others: their code relies on what their other callers pass. Lua's calls are native calls here, so a host runs programs on a thread with `host::stack_size(&limits)` bytes of stack.
 
-| Feature | Default | |
+Generated crates link the runtime crate [`luagee_aot_rt`](../luagee_aot_rt) directly rather than `luagee_aot` or `luagee`: closed-mode programs depend only on `luagee_aot_rt` and `luagee_core` (neither `luagee` nor `luagee_syntax`), and open-mode programs add `luagee_aot_rt`'s `open` feature (pulling in `luagee_syntax`, still without `luagee`).
+
+| Feature (`luagee_aot_rt`) | Default | |
 |---|---|---|
-| `compiler` | yes | The compiler and `luagee-aot`. A crate around generated code needs the runtime alone: `default-features = false`. |
-| `fs` | yes | An executable that loads code finds files in the folders `LUAGEE_AOT_PATH` lists; what `luagee-aot` builds has it. A runtime without it has nothing that reads a file, and a host's programs never look for one: they have what `set_loader` gives. |
+| `fs` | no | An executable that loads code finds files in the folders `LUAGEE_AOT_PATH` lists; what `luagee-aot` builds enables it. A runtime without it has nothing that reads a file, and a host's programs never look for one: they have what `set_loader` gives. |
 | `fuel` | no | Programs compiled with `--fuel` can count. Without it they do not build. |
+| `open` | no | Enables dynamic `load`/`loadstring`/`require` and the fallback evaluator (pulls in `luagee_syntax`). Programs compiled in open mode do not build without it. |
 | `send` | no | Interpreters may move between threads; a coroutine's resume then costs several times more. |
+
+`luagee_aot` enables `compiler` and `fs` by default and forwards `fs`, `fuel`, `open`, and `send` to `luagee_aot_rt`.
 
 Requires Rust 1.88.
 
@@ -78,14 +82,14 @@ A module `require` does not find is an error of the run, as programs test for mo
 
 | Step | Source | |
 |---|---|---|
-| Parse | `luagee` | The interpreter's own parser. |
+| Parse & validate | [`luagee_syntax`](../luagee_syntax) | Shared single-pass lexer, parser, AST, and static validator. |
 | Resolve | [`hir.rs`](src/compile/hir.rs) | Names become variables, chunks are linked. |
 | Analyse | [`flow/`](src/compile/flow) | A fixpoint over the whole program: what each variable, parameter, result, field and element can hold, with ranges for numbers and the exact tables, functions and strings where they are few. |
 | Plan | [`plan.rs`](src/compile/plan.rs) | Integers, doubles or tagged values for each place; slots for fields; which calls can collect, fail or yield. |
 | Print | [`emit/`](src/compile/emit) | Rust, one function for each of Lua's. |
-| Run | [`rt/`](src/rt) | Tagged 8-byte values, objects in arenas, a mark-and-sweep collector, the library. |
-| Load | [`rt/dynamic/`](src/rt/dynamic) | For programs that need it: the interpreter checks a source, its tree becomes a list of instructions, and those run on the same stack and values. |
-| Watch | [`rt/facts.rs`](src/rt/facts.rs) | For these programs, too: what every place may hold and which functions count on it, checked when loaded code or a host stores something. The compiler writes that down, and every function as instructions, to go on with where compiled code no longer holds. |
+| Run | [`luagee_aot_rt/src/rt/`](../luagee_aot_rt/src/rt) | Tagged 8-byte values, objects in arenas, a mark-and-sweep collector, the library. |
+| Load | [`luagee_aot_rt/src/rt/dynamic/`](../luagee_aot_rt/src/rt/dynamic) | For programs that need it (behind feature `open`): `luagee_syntax` parses and validates a source in one pass, its tree becomes a list of instructions, and those run on the same stack and values. |
+| Watch | [`luagee_aot_rt/src/rt/facts.rs`](../luagee_aot_rt/src/rt/facts.rs) | For these programs, too: what every place may hold and which functions count on it, checked when loaded code or a host stores something. The compiler writes that down, and every function as instructions, to go on with where compiled code no longer holds. |
 
 rustc and LLVM do everything else; there is no code generator, no register allocator and no intermediate language of our own. Types come from the analysis alone, never from a profile or from annotations. Where a type is not known the code checks it and goes on with a general operation. Only code that is loaded can make a type untrue.
 

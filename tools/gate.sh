@@ -329,7 +329,12 @@ fuel_drift_summary "$logs/fuel-drift.tsv" || {
     exit 1
 }
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
-step wasm env RUSTFLAGS="-D warnings" cargo build --release -p luagee -p luagee_mlua -p luagee_aot --no-default-features --target wasm32-unknown-unknown
+step wasm bash -c 'set -euo pipefail
+    RUSTFLAGS="-D warnings" cargo build --release \
+        -p luagee_core -p luagee_syntax -p luagee -p luagee_mlua -p luagee_aot_rt \
+        --no-default-features --target wasm32-unknown-unknown
+    RUSTFLAGS="-D warnings" cargo build --release \
+        -p luagee_aot_rt --no-default-features --features open --target wasm32-unknown-unknown'
 step capi-test tools/capi_test.sh
 step fuzz-smoke fuzz/fuzz.sh smoke "${GATE_FUZZ_SECONDS:-20}"
 step wasm-corpus tools/wasm.sh corpus

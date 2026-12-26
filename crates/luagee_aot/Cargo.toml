@@ -54,6 +54,10 @@ name = "corpora"
 required-features = ["compiler"]
 
 [[test]]
+name = "crate_graph"
+required-features = ["compiler"]
+
+[[test]]
 name = "fuel"
 required-features = ["compiler"]
 

@@ -30,6 +30,7 @@ cap_lints = true
 # The ahead-of-time compiler is left out, and so are its tests: each compiles hundreds of programs with rustc.
 additional_cargo_test_args = [
     "--exclude", "luagee_aot",
+    "--exclude", "luagee_aot_rt",
     "--lib",
     "--tests",
     "--",
@@ -48,14 +49,17 @@ build_timeout_multiplier = 4.0
 exclude_globs = [
     # Non-library code: unit test modules, integration tests, examples, benches, fuzzers, and scripts.
     "**/tests.rs",
+    "**/tests_*.rs",
     "**/tests/**",
     "**/examples/**",
     "**/benches/**",
     "fuzz/**",
     "tools/**",
     "crates/luagee_aot/**",
+    "crates/luagee_aot_rt/**",
     # Test-only work-accounting instrumentation (compiles to a no-op outside #[cfg(test)]).
     "crates/luagee/src/work.rs",
+    "crates/luagee_core/src/work.rs",
 ]
 
 exclude_re = [
