@@ -933,4 +933,88 @@ mod tests {
             "expected FuelPerCall on 100k subject with 31-class inline pattern (~800k steps), got: {outcome:?}"
         );
     }
+
+    #[test]
+    fn pattern_set_out_of_fuel_sweeps_without_panicking() {
+        let keys = crate::Keys {
+            hash: [1, 2],
+            random: 3,
+        };
+
+        // Sweep 0..=60 loop padding counts at default limits (500,000 fuel) with 15 prefix bytes
+        // carried right before a `[ab]` set, plus a `pcall`-wrapped sweep and adjacent fuel budgets.
+        for pad in 0..=60usize {
+            let script = format!(
+                r#"
+                    local p = ("a"):rep(15) .. "[ab]" .. ("a"):rep(60)
+                    for i = 1, {pad} do end
+                    while true do string.match("x", p) end
+                "#
+            );
+            let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+            let outcome = lua.exec("set_fuel_pad", script.as_bytes());
+            assert!(
+                matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+                "pad={pad}: expected FuelPerCall, got {outcome:?}"
+            );
+        }
+
+        for pad in 0..=60usize {
+            let script = format!(
+                r#"
+                    local p = ("a"):rep(15) .. "[ab]" .. ("a"):rep(60)
+                    for i = 1, {pad} do end
+                    pcall(function()
+                        while true do string.match("x", p) end
+                    end)
+                "#
+            );
+            let limits = crate::Limits::DEFAULT.with_fuel_per_call(4_000);
+            let mut lua = crate::Lua::new(limits, keys).expect("lua");
+            let outcome = lua.exec("set_fuel_pcall_pad", script.as_bytes());
+            assert!(
+                matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+                "pcall pad={pad}: expected FuelPerCall, got {outcome:?}"
+            );
+        }
+
+        let base_script = br#"
+            local p = ("a"):rep(15) .. "[ab]" .. ("a"):rep(60)
+            while true do string.match("x", p) end
+        "#;
+        for budget in 500_000u64..500_060 {
+            let limits = crate::Limits::DEFAULT.with_fuel_per_call(budget);
+            let mut lua = crate::Lua::new(limits, keys).expect("lua");
+            let outcome = lua.exec("set_fuel_budget", base_script);
+            assert!(
+                matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+                "budget={budget}: expected FuelPerCall, got {outcome:?}"
+            );
+        }
+
+        // Cache-evicting short patterns whose sets follow 15 carried prefix bytes.
+        for pad in 0..=60usize {
+            let script = format!(
+                r#"
+                    local pats = {{}}
+                    for k = 1, 20 do
+                        pats[k] = ("a"):rep(15) .. "[a" .. string.char(96 + k) .. "]"
+                    end
+                    for i = 1, {pad} do end
+                    local i = 1
+                    while true do
+                        string.match("x", pats[i])
+                        i = (i % 20) + 1
+                    end
+                "#
+            );
+            let limits = crate::Limits::DEFAULT.with_fuel_per_call(4_000);
+            let mut lua = crate::Lua::new(limits, keys).expect("lua");
+            let outcome = lua.exec("set_fuel_evict", script.as_bytes());
+            assert!(
+                matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+                "evict pad={pad}: expected FuelPerCall, got {outcome:?}"
+            );
+        }
+    }
 }

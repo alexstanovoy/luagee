@@ -136,7 +136,7 @@ fn compiled_sets_match_the_bytewise_parser_for_every_byte() {
 
 #[test]
 fn analyzed_pattern_matches_matcher_on_results_and_captures() {
-    use super::{AnalyzedPattern, Capture, CompiledPattern, run_find, search_once};
+    use super::{AnalyzedPattern, Capture, run_find, search_once};
     let cases: &[(&[u8], &[u8], bool)] = &[
         (b"aaaaaa abc123 bbb", b"%a+%d", true),
         (b"aaaaaa abc123 bbb", b"%f[%w]abc", true),
@@ -215,15 +215,16 @@ fn analyzed_pattern_matches_matcher_on_results_and_captures() {
         assert_eq!(once_fuel + parsed.parse_fuel, a_fuel);
 
         let mut c_fuel = 100_000;
-        let compiled = CompiledPattern::parse_metered(
+        let metered = AnalyzedPattern::parse_metered(
             pattern,
             anchors,
             &mut c_fuel,
             Limit::FuelPerCall,
             &mut NoWork,
         )
-        .expect("compiled pattern");
-        assert!(compiled.into_analyzed().is_some());
+        .expect("metered pattern");
+        assert!(metered.is_some());
+        assert_eq!(100_000 - c_fuel, parsed.parse_fuel);
     }
 }
 
@@ -387,4 +388,267 @@ fn analyzed_pattern_enforces_exact_steps_and_recursion_depth() {
         ),
         Err(PatternError::Message("malformed pattern (missing ']')"))
     ));
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum ExpectedOutcome {
+    NoMatch,
+    Match(usize, usize, Vec<(usize, usize)>),
+    Message(&'static str),
+}
+
+fn snapshot_captures(captures: &super::CaptureBuf) -> Vec<(usize, usize)> {
+    (0..captures.len())
+        .map(|i| match captures.get(i).expect("capture in range") {
+            super::Capture::Span(start, len) => (start, len),
+            super::Capture::Position(pos) => (pos, super::POSITION),
+            super::Capture::Unfinished(start) => (start, usize::MAX - 1),
+        })
+        .collect()
+}
+
+fn classify_search(
+    res: Result<Option<(usize, usize, super::CaptureBuf)>, PatternError>,
+    label: &str,
+) -> ExpectedOutcome {
+    match res {
+        Ok(None) => ExpectedOutcome::NoMatch,
+        Ok(Some((start, end, caps))) => {
+            ExpectedOutcome::Match(start, end, snapshot_captures(&caps))
+        }
+        Err(PatternError::Message(msg)) => ExpectedOutcome::Message(msg),
+        Err(PatternError::Limit(limit)) => {
+            panic!("unexpected limit {limit:?} at ample fuel for {label}")
+        }
+    }
+}
+
+#[test]
+fn pattern_fuel_budget_sweep_never_panics_and_exhausts_below_full_cost() {
+    use super::{run_find, search_once};
+
+    let mut cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
+
+    // Exact 15-byte carryover before `[ab]` (both miss and match) plus every 0..=16 prefix length
+    // for inline sets, oversized sets, inline `%f[...]`, and oversized `%f[...]`.
+    for prefix_len in 0..=16usize {
+        let prefix = vec![b'a'; prefix_len];
+
+        let mut oversized_set = prefix.clone();
+        oversized_set.extend_from_slice(b"[ab]");
+        oversized_set.extend(std::iter::repeat_n(b'a', 60));
+        cases.push((b"x".to_vec(), oversized_set.clone(), true));
+        let mut oversized_hit = prefix.clone();
+        oversized_hit.push(b'b');
+        oversized_hit.extend(std::iter::repeat_n(b'a', 60));
+        cases.push((oversized_hit, oversized_set, true));
+
+        let mut inline_sets = prefix.clone();
+        inline_sets.extend_from_slice(b"[ab][cd][ef]");
+        let mut inline_hit = prefix.clone();
+        inline_hit.extend_from_slice(b"bce");
+        cases.push((inline_hit, inline_sets.clone(), true));
+        cases.push((b"zzz".to_vec(), inline_sets, true));
+
+        let mut inline_frontier = prefix.clone();
+        inline_frontier.extend_from_slice(b"%f[ab]b");
+        let mut frontier_hit = prefix.clone();
+        frontier_hit.push(b'b');
+        cases.push((frontier_hit, inline_frontier, true));
+
+        let mut oversized_frontier = prefix.clone();
+        oversized_frontier.extend_from_slice(b"%f[ab]");
+        oversized_frontier.extend(std::iter::repeat_n(b'a', 60));
+        cases.push((b"x".to_vec(), oversized_frontier, true));
+    }
+
+    // Diverse pattern features: captures (small/medium/spillover/position), `%f[...]`, `%b()`,
+    // quantifiers (settled, greedy backtrack, lazy, optional), backreferences, anchors,
+    // malformed patterns, and oversized `Matcher` patterns.
+    let static_cases: &[(&[u8], &[u8], bool)] = &[
+        (b"1234567890abc9", b"%a+%d", true),
+        (b"---abc", b"%f[%w]abc", true),
+        (b"   hello world   ", b"^%s*(.-)%s*$", true),
+        (b"k12=34", b"k(%d+)=(%d+)", true),
+        (b"hello world", b"()(%w+)()", true),
+        (b"abcdefgh", b"(a)(b)(c)(d)(e)(f)(g)(h)", true),
+        (b"abcdefghij", b"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", true),
+        (b"x(a(b)c)y", b"%b()", true),
+        (b"(a(b(c(d(e(f(g(h", b"%b()", true),
+        (b"abcdef-abcdef", b"(%a+)%-%1", true),
+        (b"abcdef-abcdeg", b"(%a+)%-%1", true),
+        (b"aaaaab", b"a*ab", true),
+        (b"aaaaab", b"a-b", true),
+        (b"aaaa", b"a?a?a?a?b", true),
+        (b"zz^a", b"^a", false),
+        (b"abc", b"$", true),
+        (b"[]a-c-]x", b"[]a-c-]x", true),
+        // Malformed patterns (lazy miss and syntax errors, including after 15 prefix bytes).
+        (b"x", b"a[", true),
+        (b"a", b"a[", true),
+        (b"a", b"[a", true),
+        (b"a", b"[abcdefghijklmnopqrstuvwxyz", true),
+        (b"x", b"aaaaaaaaaaaaaaa[unclosed", true),
+        (b"aaaaaaaaaaaaaaa", b"aaaaaaaaaaaaaaa[unclosed", true),
+        (b"a", b"aaaaaaaaaaaaaaa[abcdefghijklmnopqrstuv", true),
+        (b"aaaaaaaaaaaaaaa", b"aaaaaaaaaaaaaaa[a-%]", true),
+        (b"aaaaaaaaaaaaaaaab", b"aaaaaaaaaaaaaaa[ab](", true),
+        (b"x", b"%f", true),
+        (b"ab", b"(ab", true),
+        (b"(x)", b"%b(", true),
+        (b"a", b"a%", true),
+    ];
+    for &(source, pattern, anchors) in static_cases {
+        cases.push((source.to_vec(), pattern.to_vec(), anchors));
+    }
+
+    // Long backreference (> 16 bytes) and oversized `Matcher` patterns exercising all residues mod 16.
+    let mut long_ref_src = vec![b'a'; 20];
+    long_ref_src.push(b'-');
+    long_ref_src.extend(std::iter::repeat_n(b'a', 20));
+    cases.push((long_ref_src, b"(%a+)%-%1".to_vec(), true));
+
+    let mut class40 = b"%a".repeat(40);
+    class40.push(b'1');
+    cases.push((vec![b'a'; 40], class40, true));
+
+    cases.push((vec![b'a'; 33], b"[a]".repeat(33), true));
+    cases.push((b"z".to_vec(), b"[a]".repeat(33), true));
+    cases.push((b"ab".repeat(17), b"[ab]".repeat(33), true));
+    cases.push((b"abc".repeat(11), b"[abc]".repeat(33), true));
+    cases.push((b"z".to_vec(), b"[abc]".repeat(33), true));
+
+    let mut distinct17 = Vec::new();
+    for i in 0..17u8 {
+        distinct17.extend_from_slice(&[b'[', b'a' + i, b'z', b']']);
+    }
+    cases.push((b"abcdefghijklmnopq".to_vec(), distinct17, true));
+
+    let mut matcher_rem15 = b"[abcdefghijklm][ab]".to_vec();
+    matcher_rem15.extend(std::iter::repeat_n(b'a', 32));
+    let mut matcher_rem15_src = b"ab".to_vec();
+    matcher_rem15_src.extend(std::iter::repeat_n(b'a', 32));
+    cases.push((matcher_rem15_src, matcher_rem15, true));
+
+    for (source, pattern, anchors) in &cases {
+        let label = format!(
+            "src={} pat={} anchors={anchors}",
+            source.escape_ascii(),
+            pattern.escape_ascii()
+        );
+        let ample = 100_000u64;
+        let mut fuel = ample;
+        let expected = classify_search(
+            search_once(
+                source,
+                pattern,
+                0,
+                *anchors,
+                true,
+                200,
+                &mut fuel,
+                Limit::FuelPerCall,
+                &mut NoWork,
+            ),
+            &label,
+        );
+        let full_cost = ample - fuel;
+
+        for budget in 0..=full_cost {
+            let mut left = budget;
+            let res = search_once(
+                source,
+                pattern,
+                0,
+                *anchors,
+                true,
+                200,
+                &mut left,
+                Limit::FuelPerCall,
+                &mut NoWork,
+            );
+            if budget < full_cost {
+                assert!(
+                    matches!(res, Err(PatternError::Limit(Limit::FuelPerCall))),
+                    "expected out of fuel at budget {budget}/{full_cost} for {label}, got {:?}",
+                    res.as_ref()
+                        .map(|opt| opt.as_ref().map(|(s, e, _)| (*s, *e)))
+                );
+                assert_eq!(
+                    left, 0,
+                    "out of fuel must drain fuel to 0 at budget {budget}/{full_cost} for {label}"
+                );
+            } else {
+                assert_eq!(
+                    classify_search(res, &label),
+                    expected,
+                    "outcome mismatch at exact full cost {full_cost} for {label}"
+                );
+                assert_eq!(
+                    left, 0,
+                    "exact full cost {full_cost} must finish with 0 fuel for {label}"
+                );
+            }
+        }
+    }
+
+    // Direct `Matcher` sweep covering `set_bytes_since_pay` carryover through every residue 0..=15
+    // in `Matcher::item_end` (including `%f[...]` and malformed trailing sets).
+    let matcher_cases: &[(&[u8], &[u8])] = &[
+        (b"aaaaaaaaaaaa", b"[a][a][a][a][a][a][a][a][a][a][a][a]"),
+        (b"abcabcabcabc", b"[abc][abc][abc][abc][abc][abc][abc][abc]"),
+        (b"ab", b"[abcdefghijklm][ab]"),
+        (b"aab", b"[abcdefghijklm][abcdefghijklm][ab]"),
+        (b"aaab", b"[abcde][abcde][abcde][ab]"),
+        (b"b", b"%f[abcdefghijklm]%f[ab]"),
+        (b"a", b"[abcdefghijklm][unclosed"),
+        (
+            b"aaaaaaaaaaaa",
+            b"[a][a][a][a][a][a][a][a][a][a][a][unclosed",
+        ),
+    ];
+    for &(source, pattern) in matcher_cases {
+        let label = format!(
+            "matcher src={} pat={}",
+            source.escape_ascii(),
+            pattern.escape_ascii()
+        );
+        let ample = 100_000u64;
+        let mut baseline = Matcher::new(source, pattern, 200, ample, Limit::FuelPerCall);
+        let expected = match run_find(&mut baseline, 0, false, true) {
+            Ok(span) => Ok(span),
+            Err(PatternError::Message(msg)) => Err(msg),
+            Err(PatternError::Limit(limit)) => {
+                panic!("unexpected limit {limit:?} at ample fuel for {label}")
+            }
+        };
+        let full_cost = ample - baseline.fuel;
+
+        for budget in 0..=full_cost {
+            let mut m = Matcher::new(source, pattern, 200, budget, Limit::FuelPerCall);
+            let res = run_find(&mut m, 0, false, true);
+            if budget < full_cost {
+                assert!(
+                    matches!(res, Err(PatternError::Limit(Limit::FuelPerCall))),
+                    "expected out of fuel at budget {budget}/{full_cost} for {label}, got {res:?}"
+                );
+                assert_eq!(m.fuel, 0, "fuel must drain to 0 for {label}");
+            } else {
+                let actual = match res {
+                    Ok(span) => Ok(span),
+                    Err(PatternError::Message(msg)) => Err(msg),
+                    Err(PatternError::Limit(limit)) => {
+                        panic!(
+                            "unexpected limit {limit:?} at exact full cost {full_cost} for {label}"
+                        )
+                    }
+                };
+                assert_eq!(
+                    actual, expected,
+                    "outcome mismatch at full cost for {label}"
+                );
+                assert_eq!(m.fuel, 0, "exact full cost must leave 0 fuel for {label}");
+            }
+        }
+    }
 }

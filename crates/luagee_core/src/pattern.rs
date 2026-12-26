@@ -5,7 +5,7 @@ mod form;
 #[cfg(test)]
 use form::search_once;
 pub use form::{
-    AnalyzedOp, AnalyzedPattern, CompiledPattern, FirstSet, STRAIGHT_STEP_UNITS, op_units,
+    AnalyzedOp, AnalyzedPattern, FirstSet, STRAIGHT_STEP_UNITS, op_units,
     search_analyzed_or_fallback,
 };
 
@@ -37,7 +37,6 @@ pub enum PatternError {
     Limit(Limit),
 }
 
-/// Fixed storage for Lua's bounded number of captures without zeroing all 32 slots on small patterns.
 const SMALL_CAPTURES: usize = 8;
 const UNFINISHED: usize = usize::MAX - 1;
 
@@ -47,6 +46,7 @@ enum CaptureStorage {
     Large(Box<[(usize, usize); MAX_CAPTURES]>),
 }
 
+/// Fixed storage for Lua's bounded number of captures without zeroing all 32 slots on small patterns.
 pub struct CaptureBuf {
     storage: CaptureStorage,
     len: usize,
@@ -756,6 +756,10 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
         let window = p
             .saturating_add(self.affordable_bytes())
             .min(self.pattern.len());
+        if window == p {
+            self.fuel = 0;
+            return Err(PatternError::Limit(self.fuel_limit));
+        }
         match class_end(&self.pattern[..window], p, &mut self.work) {
             Ok(end) => {
                 self.charge_set_bytes(end - p)?;

@@ -213,64 +213,6 @@ pub struct AnalyzedPattern {
 
 const _: () = assert!(std::mem::size_of::<AnalyzedPattern>() <= 1024);
 
-/// Runtime pattern state: analyzed form when valid and within inline bounds, or lazy [`Matcher`] fallback otherwise.
-#[derive(Clone, Debug)]
-pub struct CompiledPattern {
-    analyzed: Option<AnalyzedPattern>,
-}
-
-impl CompiledPattern {
-    /// Parses `pattern` with fuel and work accounting; malformed or oversized patterns fall back to [`Matcher`].
-    #[inline]
-    pub fn parse_metered(
-        pattern: &[u8],
-        anchors: bool,
-        fuel: &mut u64,
-        fuel_limit: Limit,
-        work: &mut impl WorkSink,
-    ) -> Result<Self, PatternError> {
-        let analyzed = AnalyzedPattern::parse_metered(pattern, anchors, fuel, fuel_limit, work)?;
-        Ok(Self { analyzed })
-    }
-
-    /// Consumes this wrapper and returns its bounded analyzed form, if any.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn into_analyzed(self) -> Option<AnalyzedPattern> {
-        self.analyzed
-    }
-
-    /// Searches `source` from `from`, using the analyzed form when available and [`Matcher`] otherwise.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn search<W: WorkSink>(
-        &self,
-        source: &[u8],
-        raw_pattern: &[u8],
-        from: usize,
-        anchors: bool,
-        check_captures: bool,
-        max_depth: u32,
-        fuel: &mut u64,
-        fuel_limit: Limit,
-        work: &mut W,
-    ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
-        search_analyzed_or_fallback(
-            self.analyzed.as_ref(),
-            source,
-            raw_pattern,
-            from,
-            anchors,
-            check_captures,
-            max_depth,
-            fuel,
-            fuel_limit,
-            work,
-        )
-    }
-}
-
 /// Searches `source` using `analyzed` when present, otherwise falling back to [`Matcher`].
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -316,8 +258,9 @@ pub(crate) fn search_once<W: WorkSink>(
     fuel_limit: Limit,
     work: &mut W,
 ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
-    let compiled = CompiledPattern::parse_metered(pattern, anchors, fuel, fuel_limit, work)?;
-    compiled.search(
+    let analyzed = AnalyzedPattern::parse_metered(pattern, anchors, fuel, fuel_limit, work)?;
+    search_analyzed_or_fallback(
+        analyzed.as_ref(),
         source,
         pattern,
         from,
@@ -386,6 +329,10 @@ impl<W: WorkSink> ParseMeter<'_, W> {
         p: usize,
     ) -> Result<Option<(ByteSet, usize)>, PatternError> {
         let window = p.saturating_add(self.affordable_bytes()).min(pattern.len());
+        if window == p {
+            *self.fuel = 0;
+            return Err(PatternError::Limit(self.fuel_limit));
+        }
         let end = match class_end(&pattern[..window], p, &mut *self.work) {
             Ok(end) => {
                 self.charge_scanned(end - p)?;

@@ -589,3 +589,71 @@ print(string.match(s, "%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%
     assert_eq!(inline_end.error.as_deref(), Some("out of fuel"));
     assert_eq!(inline_end.printed, b"start\n");
 }
+
+#[test]
+fn pattern_set_out_of_fuel_across_adjacent_budgets_does_not_abort() {
+    let program = Program {
+        name: "aot_pattern_set_fuel_boundary".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_pattern_set_fuel_boundary.lua".to_owned(),
+        text: br#"
+local p = ("a"):rep(15) .. "[ab]" .. ("a"):rep(60)
+print("start")
+print(pcall(function()
+    while true do string.match("x", p) end
+end))
+print("after")
+"#
+        .to_vec(),
+    };
+    let padded = Program {
+        name: "aot_pattern_set_fuel_boundary_padded".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_pattern_set_fuel_boundary_padded.lua".to_owned(),
+        text: br#"
+local p = ("a"):rep(15) .. "[ab]" .. ("a"):rep(60)
+for i = 1, 11 do end
+print("start")
+print(pcall(function()
+    while true do string.match("x", p) end
+end))
+print("after")
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build(
+        "pattern_set_fuel_boundary",
+        &[program.clone(), padded.clone()],
+        &options,
+    );
+
+    let budgets: Vec<u64> = (500_000u64..500_060).collect();
+    let wrong: Vec<String> = support::each(&budgets, |&budget| {
+        let limit_val = budget.to_string();
+        for target in [&program, &padded] {
+            let (ended, spent) = batch.run_counting(
+                target,
+                &[PLAIN, &[("LUAGEE_AOT_FUEL", &limit_val)]].concat(),
+            );
+            if ended.printed != b"start\n"
+                || ended.error.as_deref() != Some("out of fuel")
+                || spent != budget
+            {
+                let printed = String::from_utf8_lossy(&ended.printed).into_owned();
+                return Some(format!(
+                    "{} budget={budget}: printed={printed:?} error={:?} spent={spent}",
+                    target.name, ended.error
+                ));
+            }
+        }
+        None
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}

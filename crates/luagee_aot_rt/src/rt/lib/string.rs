@@ -8,8 +8,7 @@ use luagee_core::format::{
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    AnalyzedPattern, CaptureBuf, CompiledPattern, PatternError, is_plain,
-    search_analyzed_or_fallback,
+    AnalyzedPattern, CaptureBuf, PatternError, is_plain, search_analyzed_or_fallback,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
@@ -248,6 +247,7 @@ impl Vm {
         if max <= 0 {
             return Ok((s, 0));
         }
+        let compiled = self.compile_cached(pattern, true)?;
         // They become no string together, so only the memory limits what they come to.
         let lengths = [s, pattern, by].map(|text| self.str_len(text));
         let total = lengths.into_iter().fold(0, usize::saturating_add);
@@ -261,7 +261,8 @@ impl Vm {
                 let replace = |vm: &mut Vm, out: &mut Text, captures: &CaptureBuf, span| {
                     replace(vm, out, [source, by], captures, span)
                 };
-                let count = vm.substitute_into(out, source, pattern, max, replace)?;
+                let count =
+                    vm.substitute_into(out, source, pattern, compiled.as_deref(), max, replace)?;
                 let result = if count == 0 { s } else { vm.finished(out)? };
                 Ok((result, count))
             })
@@ -310,26 +311,17 @@ impl Vm {
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn substitute_into(
         &mut self,
         out: &mut Text,
         source: &[u8],
         pattern: &[u8],
+        compiled: Option<&AnalyzedPattern>,
         max: i64,
         replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
     ) -> R<i64> {
         let anchored = pattern.first() == Some(&b'^');
-        let compiled = self
-            .with_core_fuel(|fuel| {
-                CompiledPattern::parse_metered(
-                    pattern,
-                    true,
-                    &mut fuel.left,
-                    fuel.limit,
-                    &mut NoWork,
-                )
-            })
-            .map_err(|e| self.pattern_error(e))?;
         self.gsub_loop(
             out,
             anchored,
@@ -337,7 +329,8 @@ impl Vm {
             max,
             |vm, at, max_depth| {
                 vm.with_core_fuel(|fuel| {
-                    compiled.search(
+                    search_analyzed_or_fallback(
+                        compiled,
                         source,
                         pattern,
                         at,

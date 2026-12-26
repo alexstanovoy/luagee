@@ -29,6 +29,7 @@ const FOREACHI_CONT_BYTES: usize = 80;
 const TABLE_MOVE_CONT_BYTES: usize = 96;
 const SORT_CONT_BYTES: usize = 160;
 const GSUB_CONT_BYTES: usize = 192;
+const ANALYZED_PATTERN_BYTES: usize = 768;
 const SORT_RANGE_BYTES: usize = 16;
 const SORT_SAVED_SLOTS: usize = 3;
 const MIN_GSUB_CAP: usize = 32;
@@ -39,6 +40,7 @@ const _: () = assert!(std::mem::size_of::<ForeachiCont>() <= FOREACHI_CONT_BYTES
 const _: () = assert!(std::mem::size_of::<TableMoveCont>() <= TABLE_MOVE_CONT_BYTES);
 const _: () = assert!(std::mem::size_of::<SortCont>() <= SORT_CONT_BYTES);
 const _: () = assert!(std::mem::size_of::<GsubCont>() <= GSUB_CONT_BYTES);
+const _: () = assert!(std::mem::size_of::<AnalyzedPattern>() <= ANALYZED_PATTERN_BYTES);
 
 /// Outcome of starting a resumable builtin or dispatching a metamethod from the bytecode loop.
 pub(super) enum CallStep {
@@ -267,7 +269,7 @@ impl Continuation {
             ContKind::StringGsub(g) => {
                 GSUB_CONT_BYTES
                     + g.out_charged
-                    + usize::from(g.compiled.is_some()) * std::mem::size_of::<AnalyzedPattern>()
+                    + usize::from(g.compiled.is_some()) * ANALYZED_PATTERN_BYTES
             }
         }
     }
