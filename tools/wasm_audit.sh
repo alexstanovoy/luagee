@@ -16,7 +16,10 @@ report() { echo "wasm_audit: $1"; bad=1; }
 audit_strict_crate() {
     local crate=$1 fs_file=${2:-}
     local dir="$here/crates/$crate/src"
-    [ -d "$dir" ] || return 0
+    if [ ! -d "$dir" ]; then
+        report "$crate: expected source directory is missing ($dir)"
+        return 1
+    fi
     (
         cd "$dir"
         # Test modules (`tests.rs`, `tests_*.rs`) are no part of the library.
@@ -44,7 +47,9 @@ audit_strict_crate luagee_core loader/folder.rs
 audit_strict_crate luagee_syntax
 audit_strict_crate luagee
 
-if [ -d "$here/crates/luagee_mlua/src" ]; then
+if [ ! -d "$here/crates/luagee_mlua/src" ]; then
+    report "luagee_mlua: expected source directory is missing ($here/crates/luagee_mlua/src)"
+else
     cd "$here/crates/luagee_mlua/src"
     while IFS= read -r file; do
         while IFS= read -r hit; do

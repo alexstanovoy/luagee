@@ -26,7 +26,8 @@ pub enum MathMode {
 /// constant) or by assigning the fields.
 ///
 /// ```
-/// use luagee_core::Limits;
+/// # use luagee_core as luagee;
+/// use luagee::Limits;
 ///
 /// const SMALL: Limits = Limits::DEFAULT.with_memory(8 << 20).with_function_upvalues(120);
 /// let mut limits = SMALL;

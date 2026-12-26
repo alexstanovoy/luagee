@@ -9,8 +9,9 @@
 //! # The sandbox
 //!
 //! Scripts are treated as hostile input. Whatever a script does, the host keeps running:
-//! - `#![forbid(unsafe_code)]` with zero external runtime dependencies: only this crate and Rust's
-//!   standard library execute script code;
+//! - `#![forbid(unsafe_code)]` with zero external runtime dependencies: only this workspace's
+//!   `luagee` crates (`luagee`, `luagee_syntax`, `luagee_core`) and Rust's standard library execute
+//!   script code;
 //! - every VM instruction, stdlib operation, allocation, compile token, and incremental GC step is
 //!   pre-charged in fuel before the work runs; memory is capped by the interpreter's own
 //!   platform-independent byte count, never the OS allocator;

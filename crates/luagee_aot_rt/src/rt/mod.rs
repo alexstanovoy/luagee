@@ -459,73 +459,47 @@ pub struct Cold {
     given: Args,
 }
 
+const fn empty_program(counts: bool) -> Program {
+    Program {
+        open: |_| (),
+        main: call::unset,
+        main_index: 0,
+        chunks: &[],
+        traced: false,
+        counts,
+        texts: Texts {
+            bytes: b"",
+            ends: &[0],
+        },
+        strings: 0,
+        protos: &[],
+        layouts: &[],
+        orders: &[],
+        order_caps: &[],
+        global_layout: 0,
+        first_global: 0,
+        gives_globals: false,
+        loading: None,
+        files: &[],
+        modules: &[],
+        statics: 0,
+        ints: 0,
+        tables: 0,
+        pinned_tables: 0,
+        funcs: 0,
+        pinned_funcs: 0,
+        once: &[],
+        limits: Limits::DEFAULT,
+    }
+}
+
 /// What the cell of a coroutine that is not running holds.
-static HOLLOW: Program = Program {
-    open: |_| (),
-    main: call::unset,
-    main_index: 0,
-    chunks: &[],
-    traced: false,
-    counts: false,
-    texts: Texts {
-        bytes: b"",
-        ends: &[0],
-    },
-    strings: 0,
-    protos: &[],
-    layouts: &[],
-    orders: &[],
-    order_caps: &[],
-    global_layout: 0,
-    first_global: 0,
-    gives_globals: false,
-    loading: None,
-    files: &[],
-    modules: &[],
-    statics: 0,
-    ints: 0,
-    tables: 0,
-    pinned_tables: 0,
-    funcs: 0,
-    pinned_funcs: 0,
-    once: &[],
-    limits: Limits::DEFAULT,
-};
+static HOLLOW: Program = empty_program(false);
 
 /// Minimal fuel-counting program used by the ahead-of-time compiler to fold pure `string.*` calls with bounded fuel
 /// and memory.
 #[doc(hidden)]
-pub static EVAL_PROGRAM: Program = Program {
-    open: |_| (),
-    main: call::unset,
-    main_index: 0,
-    chunks: &[],
-    traced: false,
-    counts: true,
-    texts: Texts {
-        bytes: b"",
-        ends: &[0],
-    },
-    strings: 0,
-    protos: &[],
-    layouts: &[],
-    orders: &[],
-    order_caps: &[],
-    global_layout: 0,
-    first_global: 0,
-    gives_globals: false,
-    loading: None,
-    files: &[],
-    modules: &[],
-    statics: 0,
-    ints: 0,
-    tables: 0,
-    pinned_tables: 0,
-    funcs: 0,
-    pinned_funcs: 0,
-    once: &[],
-    limits: Limits::DEFAULT,
-};
+pub static EVAL_PROGRAM: Program = empty_program(true);
 
 impl Vm {
     /// A program's state before its first instruction, with the library open.
