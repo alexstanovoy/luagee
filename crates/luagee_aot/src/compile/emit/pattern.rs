@@ -6,7 +6,7 @@
 
 use std::fmt::Write;
 
-use luagee_core::pattern::{AnalyzedOp, AnalyzedPattern, ByteSet};
+use luagee_core::pattern::{AnalyzedOp, AnalyzedPattern, ByteSet, STRAIGHT_STEP_UNITS, op_units};
 
 use super::super::flow::Many;
 use super::super::hir::{Expr, Kind, Name};
@@ -92,19 +92,41 @@ fn emit_scan(code: &mut String, set: ByteSet, counts: bool) {
     }
 }
 
-/// Emits Rust matching `analyzed.ops()[from..]` at position `i`, pushing any needed continuation indices to `apart`.
+/// Continuation function name for `(at, budget)` inside compiled pattern `name`.
+fn cont_name(name: &str, at: usize, budget: usize, counts: bool) -> String {
+    if counts {
+        format!("{name}_{at}_{budget}")
+    } else {
+        format!("{name}_{at}")
+    }
+}
+
+/// Emits Rust matching `analyzed.ops()[from..]` at position `i`, pushing any needed `(op_idx, budget)` continuations
+/// to `apart`.
 fn emit_ops(
     analyzed: &AnalyzedPattern,
     counts: bool,
     from: usize,
+    mut budget: usize,
     name: &str,
-    apart: &mut Vec<usize>,
+    apart: &mut Vec<(usize, usize)>,
 ) -> String {
     let mut code = String::new();
     let ops = analyzed.ops();
     let mut at = from;
     while let Some(&op) = ops.get(at) {
         at += 1;
+        if counts {
+            let cost = op_units(op);
+            if cost > 0 {
+                if cost > budget {
+                    let extra = (cost - budget).div_ceil(STRAIGHT_STEP_UNITS);
+                    code.push_str(&steps(true, &extra.to_string()));
+                    budget += extra * STRAIGHT_STEP_UNITS;
+                }
+                budget -= cost;
+            }
+        }
         match op {
             AnalyzedOp::Literal { start, len } => {
                 let lit = analyzed.literal(start, len);
@@ -168,11 +190,13 @@ fn emit_ops(
                 writeln!(code, "let low = i;").ok();
                 emit_scan(&mut code, set, counts);
                 code.push_str(&steps(counts, "i - low"));
-                apart.push(at);
+                let next_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
+                apart.push((at, next_budget));
+                let target = cont_name(name, at, next_budget, counts);
                 let step = steps(counts, "1");
                 writeln!(
                     code,
-                    "loop {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i == low {{ return Ok(None); }}\ni -= 1;\n}}"
+                    "loop {{\n{step}trial.enter()?;\nlet found = {target}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i == low {{ return Ok(None); }}\ni -= 1;\n}}"
                 )
                 .ok();
                 return code;
@@ -180,11 +204,13 @@ fn emit_ops(
             AnalyzedOp::Lazy(set_id) => {
                 let set = analyzed.byte_set(set_id);
                 let test = set_test(set, "s[i]");
-                apart.push(at);
+                let next_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
+                apart.push((at, next_budget));
+                let target = cont_name(name, at, next_budget, counts);
                 let step = steps(counts, "1");
                 writeln!(
                     code,
-                    "loop {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;\n}}"
+                    "loop {{\n{step}trial.enter()?;\nlet found = {target}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;\n}}"
                 )
                 .ok();
                 return code;
@@ -197,11 +223,16 @@ fn emit_ops(
             AnalyzedOp::Optional(set_id) => {
                 let set = analyzed.byte_set(set_id);
                 let test = set_test(set, "s[i]");
-                apart.push(at);
+                let taken_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
+                let skip_budget = if counts { budget } else { 0 };
+                apart.push((at, taken_budget));
+                apart.push((at, skip_budget));
+                let taken = cont_name(name, at, taken_budget, counts);
+                let skip = cont_name(name, at, skip_budget, counts);
                 let step = steps(counts, "1");
                 writeln!(
                     code,
-                    "if i < s.len() && ({test}) {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i + 1, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\n}}\nreturn {name}_{at}(s, i, trial);"
+                    "if i < s.len() && ({test}) {{\n{step}trial.enter()?;\nlet found = {taken}(s, i + 1, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\n}}\nreturn {skip}(s, i, trial);"
                 )
                 .ok();
                 return code;
@@ -281,7 +312,8 @@ fn print_pattern(analyzed: &AnalyzedPattern, counts: bool, name: &str, text: &[u
     };
     let lower = name.to_lowercase();
     let mut apart = Vec::new();
-    let run = emit_ops(analyzed, counts, 0, &lower, &mut apart);
+    let initial_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
+    let run = emit_ops(analyzed, counts, 0, initial_budget, &lower, &mut apart);
     let parse_fuel = if counts {
         analyzed.parse_fuel as usize
     } else {
@@ -294,13 +326,14 @@ fn print_pattern(analyzed: &AnalyzedPattern, counts: bool, name: &str, text: &[u
         analyzed.can_recurse,
     );
     let mut done = Vec::new();
-    while let Some(at) = apart.pop() {
-        if !done.contains(&at) {
-            done.push(at);
-            let rest = emit_ops(analyzed, counts, at, &lower, &mut apart);
+    while let Some((at, budget)) = apart.pop() {
+        if !done.contains(&(at, budget)) {
+            done.push((at, budget));
+            let rest = emit_ops(analyzed, counts, at, budget, &lower, &mut apart);
+            let fn_name = cont_name(&lower, at, budget, counts);
             writeln!(
                 out,
-                "fn {lower}_{at}(s: &[u8], mut i: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\n{rest}}}"
+                "fn {fn_name}(s: &[u8], mut i: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\n{rest}}}"
             )
             .ok();
         }
@@ -431,6 +464,12 @@ impl Emit<'_, '_> {
             _ => "0".to_owned(),
         };
         self.text.vm = true;
+        if find && !plain {
+            let scan = luagee_core::fuel::string_plain_scan(text.len());
+            if scan > 0 {
+                self.burn(scan as u32);
+            }
+        }
         let fails = self.fails_at(site);
         let found = self.temp();
         self.line(&format!(

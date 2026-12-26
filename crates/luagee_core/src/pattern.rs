@@ -3,7 +3,8 @@
 mod form;
 
 pub use form::{
-    AnalyzedOp, AnalyzedPattern, CompiledPattern, FirstSet, PatternItem, Repeat, search_once,
+    AnalyzedOp, AnalyzedPattern, CompiledPattern, FirstSet, STRAIGHT_STEP_UNITS, op_units,
+    search_analyzed_or_fallback, search_once,
 };
 
 use crate::Limit;
@@ -116,6 +117,7 @@ pub struct Matcher<'a, W: WorkSink = NoWork> {
     max_depth: u32,
     pub fuel: u64,
     fuel_limit: Limit,
+    set_bytes_since_pay: usize,
     work: W,
 }
 
@@ -595,6 +597,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
             max_depth,
             fuel,
             fuel_limit,
+            set_bytes_since_pay: 0,
             work,
         }
     }
@@ -632,22 +635,38 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
         Ok(())
     }
 
-    /// The bytes of the pattern the fuel left pays for scanning, at sixteen bytes a fuel.
+    /// The bytes of a `[...]` set the fuel left pays for scanning, carrying any unpaid remainder from prior sets.
     fn affordable_bytes(&self) -> usize {
+        let slack = 15 - self.set_bytes_since_pay;
         usize::try_from(self.fuel).map_or(usize::MAX, |fuel| {
-            fuel.saturating_mul(16).saturating_add(15)
+            fuel.saturating_mul(16).saturating_add(slack)
         })
+    }
+
+    /// Charges scanned `[...]` bytes at 16 bytes per fuel without dropping remainders across short sets.
+    #[inline(always)]
+    fn charge_set_bytes(&mut self, bytes: usize) -> Result<(), PatternError> {
+        self.set_bytes_since_pay += bytes;
+        if self.set_bytes_since_pay >= 16 {
+            let cost = (self.set_bytes_since_pay / 16) as u64;
+            self.set_bytes_since_pay %= 16;
+            self.spend_many(cost)?;
+        }
+        Ok(())
     }
 
     /// The end of the pattern item at `p`. Finding a set's `]` scans the set: it scans no further than the fuel pays
     /// for, and is paid, sixteen bytes a fuel, whether it finds the `]` or the pattern's end.
     fn item_end(&mut self, p: usize) -> Result<usize, PatternError> {
+        if self.pattern[p] != b'[' {
+            return class_end(self.pattern, p, &mut self.work);
+        }
         let window = p
             .saturating_add(self.affordable_bytes())
             .min(self.pattern.len());
         match class_end(&self.pattern[..window], p, &mut self.work) {
             Ok(end) => {
-                self.spend_many(((end - p) / 16) as u64)?;
+                self.charge_set_bytes(end - p)?;
                 Ok(end)
             }
             // What looks malformed may only be cut short: the rest of the set is past what the fuel pays for.
@@ -657,7 +676,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
             }
             // Malformed: the scan to the pattern's end that found it is paid before the error is raised.
             Err(error) => {
-                self.spend_many(((window - p) / 16) as u64)?;
+                self.charge_set_bytes(window - p)?;
                 Err(error)
             }
         }
@@ -666,7 +685,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
     /// Whether `c` matches the item `pattern[p..end]`; testing a set scans it, paid first at sixteen bytes a fuel.
     fn item_matches(&mut self, c: Option<u8>, p: usize, end: usize) -> Result<bool, PatternError> {
         if self.pattern[p] == b'[' {
-            self.spend_many(((end - p) / 16) as u64)?;
+            self.charge_set_bytes(end - p)?;
         }
         Ok(single_match(c, self.pattern, p, end, &mut self.work))
     }
@@ -685,7 +704,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
                 }
             }
             b'[' => {
-                self.spend_many(((end - p) / 16) as u64)?;
+                self.charge_set_bytes(end - p)?;
                 Ok(ItemPred::Set(CharSet::compile(
                     self.pattern,
                     p,

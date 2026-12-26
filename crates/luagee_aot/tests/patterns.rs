@@ -315,7 +315,53 @@ end
             "string.gsub(s, '%a+%d+', 'X')",
             "string.gsub(s, e .. '%a+%d+', 'X')",
         ),
+        (
+            "inline_31_classes",
+            "local s_short = ('a'):rep(10)\nlocal s_long = ('a'):rep(90)",
+            "string.match(s, '%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a1')",
+            "string.match(s, e .. '%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a1')",
+        ),
     ];
+
+    // Also prove constant `string.find` charges `string_plain_scan(pattern.len())` on >= 16-byte non-plain patterns
+    // (68-byte single-set pattern `[a...a]+` vs 4-byte `[a]+`: identical match steps, differing only in scan + parse fuel).
+    let pat68 = format!("[{}]+", "a".repeat(65));
+    let long_pat_const_short = Program {
+        name: "long_find_const_short".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "long_find_const_short.lua".to_owned(),
+        text: format!(
+            "local arg = {{ ... }}\nlocal e = arg[1] or ''\nlocal s = 'zzzzzaaa'\nlocal p1, p2 = e .. '[a]+', e .. '{pat68}'\nlocal a, b = string.find(s, '[a]+')\nprint(#p1, #p2, a, b)\n"
+        )
+        .into_bytes(),
+    };
+    let long_pat_const_long = Program {
+        name: "long_find_const_long".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "long_find_const_long.lua".to_owned(),
+        text: format!(
+            "local arg = {{ ... }}\nlocal e = arg[1] or ''\nlocal s = 'zzzzzaaa'\nlocal p1, p2 = e .. '[a]+', e .. '{pat68}'\nlocal a, b = string.find(s, '{pat68}')\nprint(#p1, #p2, a, b)\n"
+        )
+        .into_bytes(),
+    };
+    let long_pat_rt_short = Program {
+        name: "long_find_rt_short".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "long_find_rt_short.lua".to_owned(),
+        text: format!(
+            "local arg = {{ ... }}\nlocal e = arg[1] or ''\nlocal s = 'zzzzzaaa'\nlocal p1, p2 = e .. '[a]+', e .. '{pat68}'\nlocal a, b = string.find(s, p1)\nprint(#p1, #p2, a, b)\n"
+        )
+        .into_bytes(),
+    };
+    let long_pat_rt_long = Program {
+        name: "long_find_rt_long".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "long_find_rt_long.lua".to_owned(),
+        text: format!(
+            "local arg = {{ ... }}\nlocal e = arg[1] or ''\nlocal s = 'zzzzzaaa'\nlocal p1, p2 = e .. '[a]+', e .. '{pat68}'\nlocal a, b = string.find(s, p2)\nprint(#p1, #p2, a, b)\n"
+        )
+        .into_bytes(),
+    };
 
     let mut step_progs = Vec::new();
     for &(label, setup, const_call, rt_call) in step_cases {
@@ -333,6 +379,13 @@ end
             }
         }
     }
+    let long_find_base = step_progs.len();
+    step_progs.extend([
+        long_pat_const_short,
+        long_pat_const_long,
+        long_pat_rt_short,
+        long_pat_rt_long,
+    ]);
 
     let step_batch = Batch::build("pattern_step_parity", &step_progs, &options);
     for (idx, &(label, _, _, _)) in step_cases.iter().enumerate() {
@@ -367,6 +420,34 @@ end
             "{label}: AOT runtime step delta ({d_aot_rt}) != interpreter ({d_interp})"
         );
     }
+
+    let p_lcs = &step_progs[long_find_base];
+    let p_lcl = &step_progs[long_find_base + 1];
+    let p_lrs = &step_progs[long_find_base + 2];
+    let p_lrl = &step_progs[long_find_base + 3];
+    let (i_lcs, f_i_lcs) = p_lcs.interpret_counting();
+    let (i_lcl, f_i_lcl) = p_lcl.interpret_counting();
+    let (a_lcs, f_a_lcs) = step_batch.run_counting(p_lcs, PLAIN);
+    let (a_lcl, f_a_lcl) = step_batch.run_counting(p_lcl, PLAIN);
+    let (a_lrs, f_a_lrs) = step_batch.run_counting(p_lrs, PLAIN);
+    let (a_lrl, f_a_lrl) = step_batch.run_counting(p_lrl, PLAIN);
+    assert_eq!(a_lcs.printed, i_lcs.printed);
+    assert_eq!(a_lcl.printed, i_lcl.printed);
+    assert_eq!(a_lrs.printed, i_lcs.printed);
+    assert_eq!(a_lrl.printed, i_lcl.printed);
+    // 68-byte `[a...a]+` pays plain_scan(68)=4 + parse_fuel(68)=8 = 12 more fuel than 4-byte `[a]+`.
+    let d_long_interp = f_i_lcl - f_i_lcs;
+    let d_long_const = f_a_lcl - f_a_lcs;
+    let d_long_rt = f_a_lrl - f_a_lrs;
+    assert_eq!(d_long_interp, 12);
+    assert_eq!(
+        d_long_const, d_long_interp,
+        "constant string.find on 68-byte pattern delta ({d_long_const}) != interpreter ({d_long_interp})"
+    );
+    assert_eq!(
+        d_long_rt, d_long_interp,
+        "runtime string.find on 68-byte pattern delta ({d_long_rt}) != interpreter ({d_long_interp})"
+    );
 }
 
 /// Constant patterns compiled by AOT must enforce the exact same `pattern_depth` recursion limit as the interpreter

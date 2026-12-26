@@ -519,3 +519,73 @@ print("loaded", type(f))
     assert_eq!(cap_ok.error, None);
     assert_eq!(cap_ok.printed, b"start\nloaded\tfunction\n");
 }
+
+#[test]
+fn large_and_inline_adversarial_patterns_are_metered_in_aot() {
+    let huge_class_chain = Program {
+        name: "aot_huge_class_chain".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_huge_class_chain.lua".to_owned(),
+        text: br#"
+print("start")
+local s = ("a"):rep(200000)
+local p = ("%a"):rep(150000) .. "1"
+print(string.find(s, p))
+"#
+        .to_vec(),
+    };
+    let empty_many_sets = Program {
+        name: "aot_empty_many_sets".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_empty_many_sets.lua".to_owned(),
+        text: br#"
+local p = ("[ab]"):rep(250000)
+for i = 1, 100 do
+    assert(string.match("", p) == nil)
+end
+print("ok")
+"#
+        .to_vec(),
+    };
+    let inline_31_classes_const = Program {
+        name: "aot_inline_31_classes_const".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_inline_31_classes_const.lua".to_owned(),
+        text: br#"
+print("start")
+local s = ("a"):rep(100000)
+print(string.match(s, "%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a1"))
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build(
+        "adversarial_patterns",
+        &[
+            huge_class_chain.clone(),
+            empty_many_sets.clone(),
+            inline_31_classes_const.clone(),
+        ],
+        &options,
+    );
+
+    let chain_end = batch.run(&huge_class_chain, &[("LUAGEE_AOT_FUEL", "500000")]);
+    assert_eq!(chain_end.error.as_deref(), Some("out of fuel"));
+    assert_eq!(chain_end.printed, b"start\n");
+
+    let (sets_end, sets_spent) =
+        batch.run_counting(&empty_many_sets, &[("LUAGEE_AOT_FUEL", "500000")]);
+    assert_eq!(sets_end.error, None);
+    assert_eq!(sets_end.printed, b"ok\n");
+    assert!(
+        sets_spent < 200_000,
+        "100 empty matches on 250k sets should stay bounded, spent {sets_spent}"
+    );
+
+    let inline_end = batch.run(&inline_31_classes_const, &[("LUAGEE_AOT_FUEL", "500000")]);
+    assert_eq!(inline_end.error.as_deref(), Some("out of fuel"));
+    assert_eq!(inline_end.printed, b"start\n");
+}

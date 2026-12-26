@@ -12,7 +12,8 @@ use luagee_core::format::{
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    CaptureBuf, CompiledPattern, PatternError, is_plain_with_work, knuth_morris_pratt, search_once,
+    AnalyzedPattern, CaptureBuf, CompiledPattern, PatternError, is_plain_with_work,
+    knuth_morris_pratt, search_analyzed_or_fallback, search_once,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
@@ -314,17 +315,18 @@ pub(crate) fn compile_pattern(
     vm: &mut Vm,
     pattern: &[u8],
     anchors: bool,
-) -> Result<CompiledPattern, LuaError> {
+) -> Result<Option<AnalyzedPattern>, LuaError> {
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
     let res = CompiledPattern::parse_metered(pattern, anchors, &mut fuel, limit, &mut WorkRecorder);
     vm.heap.fuel.left = fuel;
-    res.map_err(|e| pattern_error_to_lua(vm, e))
+    res.map(CompiledPattern::into_analyzed)
+        .map_err(|e| pattern_error_to_lua(vm, e))
 }
 
 pub(crate) fn search_compiled(
     vm: &mut Vm,
-    compiled: &CompiledPattern,
+    compiled: Option<&AnalyzedPattern>,
     source: &[u8],
     pattern: &[u8],
     from: usize,
@@ -334,7 +336,8 @@ pub(crate) fn search_compiled(
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
     let max_depth = vm.limits.pattern_depth;
-    let res = compiled.search(
+    let res = search_analyzed_or_fallback(
+        compiled,
         source,
         pattern,
         from,
@@ -508,7 +511,7 @@ pub(crate) fn gsub_sync(
         let mut count = 0i64;
         while count < max {
             let Some((start, end, captures)) =
-                search_compiled(vm, &compiled, source, pattern, s, true, false)?
+                search_compiled(vm, compiled.as_ref(), source, pattern, s, true, false)?
             else {
                 break;
             };
@@ -782,5 +785,93 @@ mod tests {
             "#,
         )
         .expect("pattern edge cases pass");
+    }
+
+    #[test]
+    fn large_and_inline_adversarial_patterns_stay_bounded_in_memory_and_fuel() {
+        let keys = crate::Keys {
+            hash: [1, 2],
+            random: 3,
+        };
+
+        // 1. 600 suspended gsub coroutines on a huge multi-set pattern must NOT hold gigabytes of uncounted heap.
+        // Because oversized patterns exceed the inline analyzed bound, each continuation falls back to Matcher
+        // and runs out of fuel (or stays cleanly under Limits::memory) with zero uncounted pattern heap.
+        let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+        let outcome = lua.exec(
+            "gsub_coroutine_hold",
+            br#"
+                local N = 200000
+                local p, s = "()" .. ("[ab]"):rep(N), ("a"):rep(N)
+                held = {}
+                for i = 1, 600 do
+                    held[i] = coroutine.wrap(function() string.gsub(s, p, coroutine.yield) end)
+                    held[i]()
+                end
+            "#,
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::Error::Limit(
+                    crate::Limit::FuelPerCall | crate::Limit::Memory
+                ))
+            ),
+            "expected fuel or memory limit on 600 suspended huge-pattern gsubs, got: {outcome:?}"
+        );
+        assert!(
+            lua.memory() <= crate::Limits::DEFAULT.memory,
+            "counted memory exceeded limit: {}",
+            lua.memory()
+        );
+
+        // 2. Huge class-chain pattern fails promptly with FuelPerCall under default limits.
+        let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+        let outcome = lua.exec(
+            "huge_class_chain",
+            br#"
+                return string.find(("a"):rep(200000), ("%a"):rep(150000) .. "1")
+            "#,
+        );
+        assert!(
+            matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+            "expected FuelPerCall on huge class chain, got: {outcome:?}"
+        );
+
+        // 3. Matching empty string against 250,000 short sets finishes in O(1) work and bounded fuel.
+        let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+        let prep = lua
+            .exec(
+                "many_short_sets_prep",
+                br#"
+                    local p = ("[ab]"):rep(250000)
+                    return function() return string.match("", p) end
+                "#,
+            )
+            .expect("prepare");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let res = lua.call(prep[0], &[]).expect("empty match succeeds");
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(res, vec![crate::Value::Nil]);
+        assert!(
+            spent < 100,
+            "expected O(1) fuel for empty match on 250k sets, spent {spent}"
+        );
+
+        // 4. Adversarial 31-class inline pattern charges 8 steps per full position attempt (32 ops / 4)
+        // and runs out of fuel promptly on a large subject instead of charging 1 step per 32 ops.
+        let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+        let outcome = lua.exec(
+            "inline_31_classes",
+            br#"
+                local p, s = ("%a"):rep(31) .. "1", ("a"):rep(100000)
+                return string.match(s, p)
+            "#,
+        );
+        assert!(
+            matches!(outcome, Err(crate::Error::Limit(crate::Limit::FuelPerCall))),
+            "expected FuelPerCall on 100k subject with 31-class inline pattern (~800k steps), got: {outcome:?}"
+        );
     }
 }

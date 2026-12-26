@@ -223,7 +223,7 @@ fn analyzed_pattern_matches_matcher_on_results_and_captures() {
             &mut NoWork,
         )
         .expect("compiled pattern");
-        assert!(compiled.is_analyzed());
+        assert!(compiled.into_analyzed().is_some());
     }
 }
 
@@ -266,16 +266,77 @@ fn analyzed_pattern_enforces_exact_steps_and_recursion_depth() {
         Err(PatternError::Message("pattern too complex"))
     ));
 
-    // Deep optional backtracking chain hits pattern_depth = 200.
+    // Inline optional backtracking chain hits a bounded pattern_depth inside AnalyzedPattern.
+    let mut inline_opt = b"a?".repeat(12);
+    inline_opt.push(b'b');
+    let inline_src = vec![b'a'; 12];
+    let parsed_inline = AnalyzedPattern::parse(&inline_opt, true).expect("inline optional chain");
+    let mut fuel = 100_000;
+    assert!(matches!(
+        parsed_inline.search(
+            &inline_src,
+            0,
+            8,
+            &mut fuel,
+            Limit::FuelPerCall,
+            &mut NoWork
+        ),
+        Err(PatternError::Message("pattern too complex"))
+    ));
+
+    // Oversized patterns return None from AnalyzedPattern::parse and fall back to Matcher via search_once.
     let mut opt_pat = b"a?".repeat(250);
     opt_pat.push(b'b');
     let opt_src = vec![b'a'; 250];
-    let parsed_opt = AnalyzedPattern::parse(&opt_pat, true).expect("valid optional chain");
+    assert!(AnalyzedPattern::parse(&opt_pat, true).is_none());
     let mut fuel = 100_000;
     assert!(matches!(
-        parsed_opt.search(&opt_src, 0, 200, &mut fuel, Limit::FuelPerCall, &mut NoWork),
+        search_once(
+            &opt_src,
+            &opt_pat,
+            0,
+            true,
+            true,
+            200,
+            &mut fuel,
+            Limit::FuelPerCall,
+            &mut NoWork
+        ),
         Err(PatternError::Message("pattern too complex"))
     ));
+
+    // Inline 31-class pattern meters straight-line ops (32 ops = 8 steps per full attempt) and short sets carry
+    // remainder fuel across the whole pattern without dropping bytes.
+    let mut pat31 = b"%a".repeat(31);
+    pat31.push(b'1');
+    let parsed31 = AnalyzedPattern::parse(&pat31, true).expect("31-class pattern fits inline");
+    assert_eq!(parsed31.parse_fuel, 63 / 16);
+    let src31 = vec![b'a'; 31];
+    let mut fuel = 1_000;
+    assert!(
+        parsed31
+            .search(&src31, 0, 200, &mut fuel, Limit::FuelPerCall, &mut NoWork)
+            .expect("search")
+            .is_none()
+    );
+    // Position 0 executes all 32 ops (8 fuel), and positions 1..=30 execute 31..=2 ops (`next_start` skips at == 31).
+    let spent = 1_000 - fuel;
+    let expected_steps: u64 = (2..=32usize).map(|ops| ops.div_ceil(4) as u64).sum();
+    assert_eq!(spent, expected_steps);
+
+    // 16 short `[ab]` sets fit inline and carry remainders across all 16 sets (16 * 8 = 128 bytes -> 8 fuel).
+    let sets16 = b"[ab]".repeat(16);
+    let parsed_sets = AnalyzedPattern::parse(&sets16, true).expect("16 sets fit inline");
+    assert_eq!(parsed_sets.parse_fuel, 8);
+    // 17 distinct byte sets exceed inline set capacity and fall back cleanly.
+    let mut distinct17 = Vec::new();
+    for i in 0..17u8 {
+        distinct17.extend_from_slice(&[b'[', b'a' + i, b'z', b']']);
+    }
+    assert!(AnalyzedPattern::parse(&distinct17, true).is_none());
+    // 33 repeated `[ab]` sets exceed inline op capacity and fall back cleanly.
+    let sets33 = b"[ab]".repeat(33);
+    assert!(AnalyzedPattern::parse(&sets33, true).is_none());
 
     // Malformed patterns return None from parse and preserve lazy errors through search_once.
     for malformed in [

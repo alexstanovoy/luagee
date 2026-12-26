@@ -2,9 +2,10 @@
 //!
 //! Both runtime pattern matching (interpreter and AOT runtime) and AOT constant-pattern code generation consume the
 //! exact same [`AnalyzedPattern`], ensuring identical settled-repetition analysis, step accounting, and recursion
-//! depth enforcement. Normal-sized patterns stay completely stack-resident (zero heap allocations during parse and
-//! search), while arbitrarily large patterns spill seamlessly to `Vec`. Malformed patterns return `None` from parsing
-//! so callers fall back to [`Matcher`] and preserve Lua 5.1's lazy match-time error reporting.
+//! depth enforcement. The intermediate form is strictly fixed-size inline (zero heap allocations). Patterns that are
+//! malformed or exceed the inline capacity return `None` from parsing so all engines identically fall back to
+//! [`Matcher`], preserving Lua 5.1's lazy match-time error reporting and keeping memory and parse work strictly
+//! bounded.
 
 use crate::Limit;
 use crate::work::{NoWork, Work, WorkSink};
@@ -14,17 +15,36 @@ use super::{
     balance_bounded, class_end, find_byte, run_find,
 };
 
-/// Inline-first buffer for `Copy` elements: avoids heap allocation for normal patterns and spills to `Vec` for huge ones.
+/// Maximum analyzed operations stored inline in [`AnalyzedPattern`].
+const MAX_OPS: usize = 32;
+
+/// Maximum distinct byte sets stored inline in [`AnalyzedPattern`].
+const MAX_SETS: usize = 16;
+
+/// Maximum coalesced literal bytes stored inline in [`AnalyzedPattern`].
+const MAX_LITERALS: usize = 32;
+
+/// Straight-line op units paid per fuel step (4 straight-line ops or 16 literal bytes per fuel).
+pub const STRAIGHT_STEP_UNITS: usize = 4;
+
+const WORK_BYTES_PER_UNIT: usize = 16 / STRAIGHT_STEP_UNITS;
+
+const _: () = assert!(MAX_OPS <= u8::MAX as usize);
+const _: () = assert!(MAX_SETS <= u8::MAX as usize);
+const _: () = assert!(MAX_LITERALS <= u8::MAX as usize);
+const _: () = assert!(16 % STRAIGHT_STEP_UNITS == 0);
+
+/// Fixed-capacity inline buffer for `Copy` elements (never heap-allocates).
 #[derive(Clone, Debug)]
-enum SmallList<T: Copy, const N: usize> {
-    Inline { buf: [T; N], len: usize },
-    Heap(Vec<T>),
+struct InlineList<T: Copy, const N: usize> {
+    buf: [T; N],
+    len: u8,
 }
 
-impl<T: Copy, const N: usize> SmallList<T, N> {
+impl<T: Copy, const N: usize> InlineList<T, N> {
     #[inline(always)]
     fn new(fill: T) -> Self {
-        Self::Inline {
+        Self {
             buf: [fill; N],
             len: 0,
         }
@@ -32,65 +52,58 @@ impl<T: Copy, const N: usize> SmallList<T, N> {
 
     #[inline(always)]
     fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => *len,
-            Self::Heap(v) => v.len(),
-        }
+        usize::from(self.len)
     }
 
     #[inline(always)]
     fn truncate(&mut self, new_len: usize) {
-        match self {
-            Self::Inline { len, .. } => *len = (*len).min(new_len),
-            Self::Heap(v) => v.truncate(new_len),
-        }
+        self.len = self.len.min(new_len as u8);
     }
 
     #[inline(always)]
     fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len],
-            Self::Heap(v) => v.as_slice(),
-        }
+        &self.buf[..usize::from(self.len)]
     }
 
     #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [T] {
-        match self {
-            Self::Inline { buf, len } => &mut buf[..*len],
-            Self::Heap(v) => v.as_mut_slice(),
-        }
+        &mut self.buf[..usize::from(self.len)]
     }
 
     #[inline(always)]
-    fn push(&mut self, value: T) {
-        match self {
-            Self::Inline { buf, len } if *len < N => {
-                buf[*len] = value;
-                *len += 1;
-            }
-            Self::Inline { buf, len } => {
-                let mut v = Vec::with_capacity(N * 2);
-                v.extend_from_slice(&buf[..*len]);
-                v.push(value);
-                *self = Self::Heap(v);
-            }
-            Self::Heap(v) => v.push(value),
+    fn try_push(&mut self, value: T) -> bool {
+        let len = usize::from(self.len);
+        if len < N {
+            self.buf[len] = value;
+            self.len += 1;
+            true
+        } else {
+            false
         }
     }
 }
 
-impl<T: Copy + PartialEq, const N: usize> PartialEq for SmallList<T, N> {
+/// Interns `set` into `sets`, reusing an existing slot when identical; returns `None` if full.
+#[inline]
+fn intern_set(sets: &mut InlineList<ByteSet, MAX_SETS>, set: ByteSet) -> Option<u8> {
+    if let Some(pos) = sets.as_slice().iter().position(|&existing| existing == set) {
+        return Some(pos as u8);
+    }
+    let id = sets.len() as u8;
+    sets.try_push(set).then_some(id)
+}
+
+impl<T: Copy + PartialEq, const N: usize> PartialEq for InlineList<T, N> {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: Copy + Eq, const N: usize> Eq for SmallList<T, N> {}
+impl<T: Copy + Eq, const N: usize> Eq for InlineList<T, N> {}
 
 /// Repetition quantifier on a single byte-matching pattern item.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Repeat {
+enum Repeat {
     Once,
     /// `*` (`false`) and `+` (`true`): as many as match, at least zero or one.
     Most(bool),
@@ -102,11 +115,11 @@ pub enum Repeat {
 
 /// Raw parsed item prior to follow-set analysis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PatternItem {
-    /// Single literal byte (`Repeat::Once` or repeated).
-    Literal(u8, Repeat),
-    /// Non-single byte set stored at `sets[set]`.
-    Set(u32, Repeat),
+enum PatternItem {
+    /// Unrepeated single literal byte (coalesced into [`AnalyzedOp::Literal`] during analysis).
+    Literal(u8),
+    /// Byte set stored at `sets[set]` (including repeated single-byte literals).
+    Set(u8, Repeat),
     Open(u8),
     Close(u8),
     /// `()`: a position capture.
@@ -114,7 +127,7 @@ pub enum PatternItem {
     /// `%bxy`.
     Balance(u8, u8),
     /// `%f[set]` where `set` indexes `sets`.
-    Frontier(u32),
+    Frontier(u8),
     /// `%1`..`%9`: backreference to an already-closed substring capture.
     Backref(u8),
     /// Trailing `$`.
@@ -137,19 +150,19 @@ pub struct FirstSet {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnalyzedOp {
     /// Exact literal byte slice `literals[start..start + len]` (`len >= 1`).
-    Literal { start: u32, len: u32 },
+    Literal { start: u8, len: u8 },
     /// Single byte belonging to `sets[set]`.
-    Byte(u32),
+    Byte(u8),
     /// Settled repetition (`*`/`+` or settled `-`): scan max without backtracking.
-    Possessive { set: u32, at_least_one: bool },
+    Possessive { set: u8, at_least_one: bool },
     /// Backtracking greedy repetition (`*`/`+`): scan max, backtrack down to min.
-    Greedy { set: u32, at_least_one: bool },
+    Greedy { set: u8, at_least_one: bool },
     /// Backtracking lazy repetition (`-`): try rest, then advance one matching byte.
-    Lazy(u32),
+    Lazy(u8),
     /// Settled optional (`?`): consume one matching byte if present, without backtracking.
-    OptionalSettled(u32),
+    OptionalSettled(u8),
     /// Backtracking optional (`?`): try taking a matching byte first, then fall through without it.
-    Optional(u32),
+    Optional(u8),
     /// Open substring capture `k`.
     Open(u8),
     /// Close substring capture `k`.
@@ -159,14 +172,28 @@ pub enum AnalyzedOp {
     /// Balanced delimiters `%bxy`.
     Balance(u8, u8),
     /// Frontier `%f[set]`.
-    Frontier(u32),
+    Frontier(u8),
     /// Backreference `%k` (0-based closed substring capture index).
     Backref(u8),
     /// End anchor `$`.
     End,
 }
 
-/// Shared analyzed form of a well-formed Lua 5.1 pattern.
+/// Straight-line fuel weight of an [`AnalyzedOp`] in units of `1 / STRAIGHT_STEP_UNITS` fuel.
+///
+/// Multi-byte literals weigh `len.div_ceil(4)` units (16 bytes per fuel), backreferences charge their own
+/// `1 + (len >> 4)` steps directly, and every other op weighs 1 unit (4 straight-line ops per fuel).
+#[inline(always)]
+#[must_use]
+pub const fn op_units(op: AnalyzedOp) -> usize {
+    match op {
+        AnalyzedOp::Literal { len, .. } => (len as usize).div_ceil(4),
+        AnalyzedOp::Backref(_) => 0,
+        _ => 1,
+    }
+}
+
+/// Shared strictly inline-bounded analyzed form of a well-formed Lua 5.1 pattern.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AnalyzedPattern {
     /// Whether a leading `^` anchors the pattern at the starting offset.
@@ -175,23 +202,25 @@ pub struct AnalyzedPattern {
     pub can_recurse: bool,
     /// What a match of the entire pattern can begin with (used for unanchored skipping).
     pub first: FirstSet,
-    /// Exact upfront fuel charged by metered runtime parsing (`0` for short patterns without long sets).
+    /// Exact upfront fuel charged by metered runtime parsing.
     pub parse_fuel: u64,
-    ops: SmallList<AnalyzedOp, 32>,
-    sets: SmallList<ByteSet, 8>,
-    literals: SmallList<u8, 32>,
+    ops: InlineList<AnalyzedOp, MAX_OPS>,
+    sets: InlineList<ByteSet, MAX_SETS>,
+    literals: InlineList<u8, MAX_LITERALS>,
     captures: [bool; MAX_CAPTURES],
-    capture_len: usize,
+    capture_len: u8,
 }
 
-/// Runtime pattern state: analyzed form when valid, or lazy [`Matcher`] fallback when malformed.
+const _: () = assert!(std::mem::size_of::<AnalyzedPattern>() <= 1024);
+
+/// Runtime pattern state: analyzed form when valid and within inline bounds, or lazy [`Matcher`] fallback otherwise.
 #[derive(Clone, Debug)]
 pub struct CompiledPattern {
     analyzed: Option<AnalyzedPattern>,
 }
 
 impl CompiledPattern {
-    /// Parses `pattern` with fuel and work accounting; malformed patterns fall back to [`Matcher`].
+    /// Parses `pattern` with fuel and work accounting; malformed or oversized patterns fall back to [`Matcher`].
     #[inline]
     pub fn parse_metered(
         pattern: &[u8],
@@ -204,14 +233,14 @@ impl CompiledPattern {
         Ok(Self { analyzed })
     }
 
-    /// Whether the pattern parsed into the shared analyzed form (`false` for malformed patterns).
+    /// Consumes this wrapper and returns its bounded analyzed form, if any.
     #[inline]
     #[must_use]
-    pub fn is_analyzed(&self) -> bool {
-        self.analyzed.is_some()
+    pub fn into_analyzed(self) -> Option<AnalyzedPattern> {
+        self.analyzed
     }
 
-    /// Searches `source` from `from`, using the analyzed form when valid and [`Matcher`] otherwise.
+    /// Searches `source` from `from`, using the analyzed form when available and [`Matcher`] otherwise.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn search<W: WorkSink>(
@@ -226,19 +255,47 @@ impl CompiledPattern {
         fuel_limit: Limit,
         work: &mut W,
     ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
-        match &self.analyzed {
-            Some(analyzed) => analyzed.search(source, from, max_depth, fuel, fuel_limit, work),
-            None => {
-                let anchored = anchors && raw_pattern.first() == Some(&b'^');
-                let mut m =
-                    Matcher::with_work(source, raw_pattern, max_depth, *fuel, fuel_limit, work);
-                let outcome = run_find(&mut m, from, anchored, check_captures);
-                *fuel = m.fuel;
-                let Some((start, end)) = outcome? else {
-                    return Ok(None);
-                };
-                Ok(Some((start, end, m.take_captures())))
-            }
+        search_analyzed_or_fallback(
+            self.analyzed.as_ref(),
+            source,
+            raw_pattern,
+            from,
+            anchors,
+            check_captures,
+            max_depth,
+            fuel,
+            fuel_limit,
+            work,
+        )
+    }
+}
+
+/// Searches `source` using `analyzed` when present, otherwise falling back to [`Matcher`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn search_analyzed_or_fallback<W: WorkSink>(
+    analyzed: Option<&AnalyzedPattern>,
+    source: &[u8],
+    raw_pattern: &[u8],
+    from: usize,
+    anchors: bool,
+    check_captures: bool,
+    max_depth: u32,
+    fuel: &mut u64,
+    fuel_limit: Limit,
+    work: &mut W,
+) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
+    match analyzed {
+        Some(analyzed) => analyzed.search(source, from, max_depth, fuel, fuel_limit, work),
+        None => {
+            let anchored = anchors && raw_pattern.first() == Some(&b'^');
+            let mut m = Matcher::with_work(source, raw_pattern, max_depth, *fuel, fuel_limit, work);
+            let outcome = run_find(&mut m, from, anchored, check_captures);
+            *fuel = m.fuel;
+            let Some((start, end)) = outcome? else {
+                return Ok(None);
+            };
+            Ok(Some((start, end, m.take_captures())))
         }
     }
 }
@@ -275,7 +332,7 @@ struct ParseMeter<'a, W: WorkSink> {
     fuel: &'a mut u64,
     fuel_limit: Limit,
     work: &'a mut W,
-    non_set_since_pay: usize,
+    bytes_since_pay: usize,
     parse_fuel: u64,
 }
 
@@ -293,22 +350,29 @@ impl<W: WorkSink> ParseMeter<'_, W> {
 
     #[inline(always)]
     fn affordable_bytes(&self) -> usize {
+        let slack = 15 - self.bytes_since_pay;
         usize::try_from(*self.fuel).map_or(usize::MAX, |fuel| {
-            fuel.saturating_mul(16).saturating_add(15)
+            fuel.saturating_mul(16).saturating_add(slack)
         })
+    }
+
+    /// Charges `bytes` already visited in `work`, carrying remainders across sets so short sets never drop fuel.
+    #[inline(always)]
+    fn charge_scanned(&mut self, bytes: usize) -> Result<(), PatternError> {
+        self.bytes_since_pay += bytes;
+        if self.bytes_since_pay >= 16 {
+            let cost = (self.bytes_since_pay / 16) as u64;
+            self.bytes_since_pay %= 16;
+            self.spend_many(cost)?;
+        }
+        Ok(())
     }
 
     /// Charges non-set pattern bytes incrementally at 16 bytes per fuel.
     #[inline(always)]
     fn consume_non_set(&mut self, bytes: usize) -> Result<(), PatternError> {
         self.work.visit(Work::Bytes, bytes);
-        self.non_set_since_pay += bytes;
-        if self.non_set_since_pay >= 16 {
-            let cost = (self.non_set_since_pay / 16) as u64;
-            self.non_set_since_pay %= 16;
-            self.spend_many(cost)?;
-        }
-        Ok(())
+        self.charge_scanned(bytes)
     }
 
     /// Parses a `[...]` set starting at `p`, paying for both `class_end` and `ByteSet::compile` before scanning.
@@ -322,7 +386,7 @@ impl<W: WorkSink> ParseMeter<'_, W> {
         let window = p.saturating_add(self.affordable_bytes()).min(pattern.len());
         let end = match class_end(&pattern[..window], p, &mut *self.work) {
             Ok(end) => {
-                self.spend_many(((end - p) / 16) as u64)?;
+                self.charge_scanned(end - p)?;
                 end
             }
             Err(PatternError::Message(_)) if window < pattern.len() => {
@@ -330,11 +394,11 @@ impl<W: WorkSink> ParseMeter<'_, W> {
                 return Err(PatternError::Limit(self.fuel_limit));
             }
             Err(_) => {
-                self.spend_many(((window - p) / 16) as u64)?;
+                self.charge_scanned(window - p)?;
                 return Ok(None);
             }
         };
-        self.spend_many(((end - p) / 16) as u64)?;
+        self.charge_scanned(end - p)?;
         let set = ByteSet::compile(pattern, p, end, &mut *self.work);
         Ok(Some((set, end)))
     }
@@ -343,7 +407,7 @@ impl<W: WorkSink> ParseMeter<'_, W> {
 impl AnalyzedPattern {
     /// Parses and analyzes a pattern without a fuel limit (used by AOT constant-pattern codegen).
     ///
-    /// Returns `None` if the pattern is malformed or exceeds [`MAX_CAPTURES`].
+    /// Returns `None` if the pattern is malformed, exceeds [`MAX_CAPTURES`], or exceeds inline bounds.
     #[must_use]
     pub fn parse(pattern: &[u8], anchors: bool) -> Option<AnalyzedPattern> {
         let mut fuel = u64::MAX;
@@ -354,7 +418,8 @@ impl AnalyzedPattern {
 
     /// Parses and analyzes a pattern, charging fuel and reporting work proportionally to pattern bytes and `[...]` sets.
     ///
-    /// Returns `Ok(None)` when the pattern is malformed so callers fall back to lazy [`Matcher`] execution.
+    /// Returns `Ok(None)` when the pattern is malformed or exceeds inline capacity so callers fall back to lazy
+    /// [`Matcher`] execution.
     pub fn parse_metered(
         pattern: &[u8],
         anchors: bool,
@@ -367,15 +432,15 @@ impl AnalyzedPattern {
             fuel,
             fuel_limit,
             work,
-            non_set_since_pay: 0,
+            bytes_since_pay: 0,
             parse_fuel: 0,
         };
         let mut p = usize::from(anchored);
         if anchored {
             meter.consume_non_set(1)?;
         }
-        let mut raw_items: SmallList<PatternItem, 32> = SmallList::new(PatternItem::End);
-        let mut sets: SmallList<ByteSet, 8> = SmallList::new(ByteSet::NONE);
+        let mut raw_items: InlineList<PatternItem, MAX_OPS> = InlineList::new(PatternItem::End);
+        let mut sets: InlineList<ByteSet, MAX_SETS> = InlineList::new(ByteSet::NONE);
         let mut captures = [false; MAX_CAPTURES];
         let mut capture_len = 0usize;
         let mut open = [0u8; MAX_CAPTURES];
@@ -383,6 +448,9 @@ impl AnalyzedPattern {
         let len = pattern.len();
 
         while p < len {
+            if raw_items.len() >= MAX_OPS {
+                return Ok(None);
+            }
             let byte = pattern[p];
             let item = match byte {
                 b'(' if pattern.get(p + 1) == Some(&b')') => {
@@ -443,8 +511,9 @@ impl AnalyzedPattern {
                         return Ok(None);
                     };
                     p = end;
-                    let id = sets.len() as u32;
-                    sets.push(set);
+                    let Some(id) = intern_set(&mut sets, set) else {
+                        return Ok(None);
+                    };
                     PatternItem::Frontier(id)
                 }
                 b'%' if pattern.get(p + 1).is_some_and(u8::is_ascii_digit) => {
@@ -523,16 +592,25 @@ impl AnalyzedPattern {
                         _ => Repeat::Once,
                     };
                     match single_or_set {
-                        Ok(b) => PatternItem::Literal(b, repeat),
+                        Ok(b) if repeat == Repeat::Once => PatternItem::Literal(b),
+                        Ok(b) => {
+                            let Some(id) = intern_set(&mut sets, ByteSet::byte(b)) else {
+                                return Ok(None);
+                            };
+                            PatternItem::Set(id, repeat)
+                        }
                         Err(set) => {
-                            let id = sets.len() as u32;
-                            sets.push(set);
+                            let Some(id) = intern_set(&mut sets, set) else {
+                                return Ok(None);
+                            };
                             PatternItem::Set(id, repeat)
                         }
                     }
                 }
             };
-            raw_items.push(item);
+            if !raw_items.try_push(item) {
+                return Ok(None);
+            }
         }
 
         if open_len != 0 {
@@ -545,7 +623,7 @@ impl AnalyzedPattern {
             &raw_items,
             sets,
             captures,
-            capture_len,
+            capture_len as u8,
             parse_fuel,
         )))
     }
@@ -553,10 +631,10 @@ impl AnalyzedPattern {
     /// Linear-time right-to-left follow-set and settled-repetition analysis, plus in-place literal coalescing.
     fn analyze(
         anchored: bool,
-        raw_items: &SmallList<PatternItem, 32>,
-        mut sets: SmallList<ByteSet, 8>,
+        raw_items: &InlineList<PatternItem, MAX_OPS>,
+        sets: InlineList<ByteSet, MAX_SETS>,
         captures: [bool; MAX_CAPTURES],
-        capture_len: usize,
+        capture_len: u8,
         parse_fuel: u64,
     ) -> AnalyzedPattern {
         let mut suffix_first = FirstSet {
@@ -567,18 +645,19 @@ impl AnalyzedPattern {
         let mut suffix_always = true;
         let mut can_recurse = false;
 
-        let mut ops: SmallList<AnalyzedOp, 32> = SmallList::new(AnalyzedOp::End);
+        let mut ops: InlineList<AnalyzedOp, MAX_OPS> = InlineList::new(AnalyzedOp::End);
 
         for &item in raw_items.as_slice().iter().rev() {
             let after = suffix_first;
             let rest_always = suffix_always;
 
             match item {
-                PatternItem::Literal(byte, Repeat::Once) => {
-                    ops.push(AnalyzedOp::Literal {
-                        start: u32::from(byte),
+                PatternItem::Literal(byte) => {
+                    let pushed = ops.try_push(AnalyzedOp::Literal {
+                        start: byte,
                         len: 1,
                     });
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: ByteSet::byte(byte),
@@ -587,8 +666,9 @@ impl AnalyzedPattern {
                     };
                 }
                 PatternItem::Set(set_id, Repeat::Once) => {
-                    let set = sets.as_slice()[set_id as usize];
-                    ops.push(AnalyzedOp::Byte(set_id));
+                    let set = sets.as_slice()[usize::from(set_id)];
+                    let pushed = ops.try_push(AnalyzedOp::Byte(set_id));
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: set,
@@ -596,93 +676,40 @@ impl AnalyzedPattern {
                         at_end: false,
                     };
                 }
-                PatternItem::Literal(byte, repeat) => {
-                    let set = ByteSet::byte(byte);
-                    let settled = rest_always || (!after.empty && !after.bytes.meets(set));
-                    if !(repeat == Repeat::Least && rest_always) {
-                        let set_id = sets.len() as u32;
-                        sets.push(set);
-                        match repeat {
-                            Repeat::Least if settled => ops.push(AnalyzedOp::Possessive {
-                                set: set_id,
-                                at_least_one: false,
-                            }),
-                            Repeat::Least => {
-                                can_recurse = true;
-                                ops.push(AnalyzedOp::Lazy(set_id));
-                            }
-                            Repeat::Maybe if settled => {
-                                ops.push(AnalyzedOp::OptionalSettled(set_id));
-                            }
-                            Repeat::Maybe => {
-                                can_recurse = true;
-                                ops.push(AnalyzedOp::Optional(set_id));
-                            }
-                            Repeat::Most(at_least_one) if settled => {
-                                ops.push(AnalyzedOp::Possessive {
-                                    set: set_id,
-                                    at_least_one,
-                                });
-                            }
-                            Repeat::Most(at_least_one) => {
-                                can_recurse = true;
-                                ops.push(AnalyzedOp::Greedy {
-                                    set: set_id,
-                                    at_least_one,
-                                });
-                            }
-                            Repeat::Once => unreachable!(),
-                        }
-                    }
-                    if repeat == Repeat::Most(true) {
-                        suffix_always = false;
-                        suffix_first = FirstSet {
-                            bytes: set,
-                            empty: false,
-                            at_end: false,
-                        };
-                    } else {
-                        suffix_first = FirstSet {
-                            bytes: set.or(after.bytes),
-                            empty: after.empty,
-                            at_end: after.at_end,
-                        };
-                    }
-                }
                 PatternItem::Set(set_id, repeat) => {
-                    let set = sets.as_slice()[set_id as usize];
+                    let set = sets.as_slice()[usize::from(set_id)];
                     let settled = rest_always || (!after.empty && !after.bytes.meets(set));
-                    match repeat {
-                        Repeat::Least if rest_always => {}
-                        Repeat::Least if settled => ops.push(AnalyzedOp::Possessive {
+                    let op = match repeat {
+                        Repeat::Least if rest_always => None,
+                        Repeat::Least if settled => Some(AnalyzedOp::Possessive {
                             set: set_id,
                             at_least_one: false,
                         }),
                         Repeat::Least => {
                             can_recurse = true;
-                            ops.push(AnalyzedOp::Lazy(set_id));
+                            Some(AnalyzedOp::Lazy(set_id))
                         }
-                        Repeat::Maybe if settled => {
-                            ops.push(AnalyzedOp::OptionalSettled(set_id));
-                        }
+                        Repeat::Maybe if settled => Some(AnalyzedOp::OptionalSettled(set_id)),
                         Repeat::Maybe => {
                             can_recurse = true;
-                            ops.push(AnalyzedOp::Optional(set_id));
+                            Some(AnalyzedOp::Optional(set_id))
                         }
-                        Repeat::Most(at_least_one) if settled => {
-                            ops.push(AnalyzedOp::Possessive {
-                                set: set_id,
-                                at_least_one,
-                            });
-                        }
+                        Repeat::Most(at_least_one) if settled => Some(AnalyzedOp::Possessive {
+                            set: set_id,
+                            at_least_one,
+                        }),
                         Repeat::Most(at_least_one) => {
                             can_recurse = true;
-                            ops.push(AnalyzedOp::Greedy {
+                            Some(AnalyzedOp::Greedy {
                                 set: set_id,
                                 at_least_one,
-                            });
+                            })
                         }
                         Repeat::Once => unreachable!(),
+                    };
+                    if let Some(op) = op {
+                        let pushed = ops.try_push(op);
+                        debug_assert!(pushed);
                     }
                     if repeat == Repeat::Most(true) {
                         suffix_always = false;
@@ -699,11 +726,21 @@ impl AnalyzedPattern {
                         };
                     }
                 }
-                PatternItem::Open(k) => ops.push(AnalyzedOp::Open(k)),
-                PatternItem::Close(k) => ops.push(AnalyzedOp::Close(k)),
-                PatternItem::Position(k) => ops.push(AnalyzedOp::Position(k)),
+                PatternItem::Open(k) => {
+                    let pushed = ops.try_push(AnalyzedOp::Open(k));
+                    debug_assert!(pushed);
+                }
+                PatternItem::Close(k) => {
+                    let pushed = ops.try_push(AnalyzedOp::Close(k));
+                    debug_assert!(pushed);
+                }
+                PatternItem::Position(k) => {
+                    let pushed = ops.try_push(AnalyzedOp::Position(k));
+                    debug_assert!(pushed);
+                }
                 PatternItem::Balance(open, close) => {
-                    ops.push(AnalyzedOp::Balance(open, close));
+                    let pushed = ops.try_push(AnalyzedOp::Balance(open, close));
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: ByteSet::byte(open),
@@ -712,7 +749,8 @@ impl AnalyzedPattern {
                     };
                 }
                 PatternItem::Frontier(set_id) => {
-                    ops.push(AnalyzedOp::Frontier(set_id));
+                    let pushed = ops.try_push(AnalyzedOp::Frontier(set_id));
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: ByteSet::ALL,
@@ -721,7 +759,8 @@ impl AnalyzedPattern {
                     };
                 }
                 PatternItem::Backref(k) => {
-                    ops.push(AnalyzedOp::Backref(k));
+                    let pushed = ops.try_push(AnalyzedOp::Backref(k));
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: ByteSet::ALL,
@@ -730,7 +769,8 @@ impl AnalyzedPattern {
                     };
                 }
                 PatternItem::End => {
-                    ops.push(AnalyzedOp::End);
+                    let pushed = ops.try_push(AnalyzedOp::End);
+                    debug_assert!(pushed);
                     suffix_always = false;
                     suffix_first = FirstSet {
                         bytes: ByteSet::NONE,
@@ -742,23 +782,24 @@ impl AnalyzedPattern {
         }
 
         // Reverse in place and coalesce consecutive single-byte literals in place.
-        let mut literals: SmallList<u8, 32> = SmallList::new(0);
+        let mut literals: InlineList<u8, MAX_LITERALS> = InlineList::new(0);
         let slice = ops.as_mut_slice();
         slice.reverse();
         let mut write = 0usize;
         for read in 0..slice.len() {
             let op = slice[read];
             if let AnalyzedOp::Literal { start: byte, .. } = op {
-                let byte = byte as u8;
                 if write > 0 {
                     if let AnalyzedOp::Literal { len, .. } = &mut slice[write - 1] {
-                        literals.push(byte);
+                        let pushed = literals.try_push(byte);
+                        debug_assert!(pushed);
                         *len += 1;
                         continue;
                     }
                 }
-                let start = literals.len() as u32;
-                literals.push(byte);
+                let start = literals.len() as u8;
+                let pushed = literals.try_push(byte);
+                debug_assert!(pushed);
                 slice[write] = AnalyzedOp::Literal { start, len: 1 };
                 write += 1;
             } else {
@@ -791,16 +832,16 @@ impl AnalyzedPattern {
     /// Looks up the [`ByteSet`] referenced by an op's set index.
     #[inline(always)]
     #[must_use]
-    pub fn byte_set(&self, id: u32) -> ByteSet {
-        self.sets.as_slice()[id as usize]
+    pub fn byte_set(&self, id: u8) -> ByteSet {
+        self.sets.as_slice()[usize::from(id)]
     }
 
     /// Returns the literal byte slice referenced by [`AnalyzedOp::Literal`].
     #[inline(always)]
     #[must_use]
-    pub fn literal(&self, start: u32, len: u32) -> &[u8] {
-        let s = start as usize;
-        &self.literals.as_slice()[s..s + len as usize]
+    pub fn literal(&self, start: u8, len: u8) -> &[u8] {
+        let s = usize::from(start);
+        &self.literals.as_slice()[s..s + usize::from(len)]
     }
 
     /// Returns all backing literal bytes.
@@ -814,13 +855,13 @@ impl AnalyzedPattern {
     #[inline(always)]
     #[must_use]
     pub fn captures(&self) -> &[bool] {
-        &self.captures[..self.capture_len]
+        &self.captures[..usize::from(self.capture_len)]
     }
 
     /// First candidate offset `>= at` in `s` where a match may begin; `at_end` is true iff `s` reaches the subject's end.
     #[inline]
     #[must_use]
-    pub fn next_start(&self, s: &[u8], at: usize, at_end: bool) -> Option<usize> {
+    fn next_start(&self, s: &[u8], at: usize, at_end: bool) -> Option<usize> {
         if self.anchored || self.first.empty {
             return Some(at);
         }
@@ -870,13 +911,13 @@ impl AnalyzedPattern {
                 let end = at + limit;
                 let next = self.next_start(&source[..end], at, end == source.len());
                 let skipped = next.unwrap_or(end) - at;
-                trial.steps(skipped)?;
+                trial.steps_work(skipped)?;
                 let Some(next) = next else {
                     return Ok(None);
                 };
                 at = next;
             }
-            trial.steps(1)?;
+            trial.steps_only(1)?;
             trial.enter()?;
             let found = self.exec_from(0, source, at, &mut trial);
             trial.leave();
@@ -901,12 +942,23 @@ impl AnalyzedPattern {
         let ops = self.ops.as_slice();
         let sets = self.sets.as_slice();
         let literals = self.literals.as_slice();
+        let mut budget = STRAIGHT_STEP_UNITS;
         while let Some(&op) = ops.get(op_idx) {
             op_idx += 1;
+            let cost = op_units(op);
+            if cost > 0 {
+                if cost > budget {
+                    let extra = (cost - budget).div_ceil(STRAIGHT_STEP_UNITS);
+                    trial.steps_only(extra)?;
+                    budget += extra * STRAIGHT_STEP_UNITS;
+                }
+                budget -= cost;
+                trial.work.visit(Work::Bytes, cost * WORK_BYTES_PER_UNIT);
+            }
             match op {
                 AnalyzedOp::Literal { start, len } => {
-                    let start = start as usize;
-                    let len = len as usize;
+                    let start = usize::from(start);
+                    let len = usize::from(len);
                     if len == 1 {
                         if i >= s.len() || s[i] != literals[start] {
                             return Ok(None);
@@ -920,7 +972,7 @@ impl AnalyzedPattern {
                     }
                 }
                 AnalyzedOp::Byte(set_id) => {
-                    if i >= s.len() || !sets[set_id as usize].has(s[i]) {
+                    if i >= s.len() || !sets[usize::from(set_id)].has(s[i]) {
                         return Ok(None);
                     }
                     i += 1;
@@ -929,7 +981,7 @@ impl AnalyzedPattern {
                     set: set_id,
                     at_least_one,
                 } => {
-                    let set = sets[set_id as usize];
+                    let set = sets[usize::from(set_id)];
                     if at_least_one {
                         if i >= s.len() || !set.has(s[i]) {
                             return Ok(None);
@@ -939,13 +991,13 @@ impl AnalyzedPattern {
                     let low = i;
                     let limit = trial.scan_limit(s.len() - i);
                     i = scan_set(s, i, limit, set);
-                    trial.steps(i - low)?;
+                    trial.steps_work(i - low)?;
                 }
                 AnalyzedOp::Greedy {
                     set: set_id,
                     at_least_one,
                 } => {
-                    let set = sets[set_id as usize];
+                    let set = sets[usize::from(set_id)];
                     if at_least_one {
                         if i >= s.len() || !set.has(s[i]) {
                             return Ok(None);
@@ -955,9 +1007,9 @@ impl AnalyzedPattern {
                     let low = i;
                     let limit = trial.scan_limit(s.len() - i);
                     i = scan_set(s, i, limit, set);
-                    trial.steps(i - low)?;
+                    trial.steps_work(i - low)?;
                     loop {
-                        trial.steps(1)?;
+                        trial.steps_only(1)?;
                         trial.enter()?;
                         let found = self.exec_from(op_idx, s, i, trial);
                         trial.leave();
@@ -971,9 +1023,9 @@ impl AnalyzedPattern {
                     }
                 }
                 AnalyzedOp::Lazy(set_id) => {
-                    let set = sets[set_id as usize];
+                    let set = sets[usize::from(set_id)];
                     loop {
-                        trial.steps(1)?;
+                        trial.steps_only(1)?;
                         trial.enter()?;
                         let found = self.exec_from(op_idx, s, i, trial);
                         trial.leave();
@@ -987,13 +1039,13 @@ impl AnalyzedPattern {
                     }
                 }
                 AnalyzedOp::OptionalSettled(set_id) => {
-                    if i < s.len() && sets[set_id as usize].has(s[i]) {
+                    if i < s.len() && sets[usize::from(set_id)].has(s[i]) {
                         i += 1;
                     }
                 }
                 AnalyzedOp::Optional(set_id) => {
-                    if i < s.len() && sets[set_id as usize].has(s[i]) {
-                        trial.steps(1)?;
+                    if i < s.len() && sets[usize::from(set_id)].has(s[i]) {
+                        trial.steps_only(1)?;
                         trial.enter()?;
                         let found = self.exec_from(op_idx, s, i + 1, trial);
                         trial.leave();
@@ -1007,14 +1059,14 @@ impl AnalyzedPattern {
                 AnalyzedOp::Position(k) => trial.captures[usize::from(k)] = (i, POSITION),
                 AnalyzedOp::Balance(open, close) => {
                     let (end, scanned) = balance_bounded(s, i, open, close, trial.remaining());
-                    trial.steps(scanned)?;
+                    trial.steps_work(scanned)?;
                     let Some(end) = end else {
                         return Ok(None);
                     };
                     i = end;
                 }
                 AnalyzedOp::Frontier(set_id) => {
-                    let set = sets[set_id as usize];
+                    let set = sets[usize::from(set_id)];
                     let before = if i == 0 { 0 } else { s[i - 1] };
                     let here = s.get(i).copied().unwrap_or(0);
                     if set.has(before) || !set.has(here) {
@@ -1027,7 +1079,8 @@ impl AnalyzedPattern {
                     if i + len > s.len() {
                         return Ok(None);
                     }
-                    trial.steps(1 + (len >> 4))?;
+                    trial.steps_only(1 + (len >> 4))?;
+                    trial.work.visit(Work::Bytes, len.max(WORK_BYTES_PER_UNIT));
                     if s[i..i + len] != s[from..to] {
                         return Ok(None);
                     }
@@ -1081,22 +1134,25 @@ impl<W: WorkSink> ExecTrial<'_, W> {
         avail.min(self.remaining().saturating_add(1))
     }
 
+    /// Spends `count` fuel steps without reporting `Work::Steps` (caller reports actual op/byte work directly).
     #[inline(always)]
-    fn steps(&mut self, count: usize) -> Result<(), PatternError> {
+    fn steps_only(&mut self, count: usize) -> Result<(), PatternError> {
         let amount = count as u64;
         if *self.fuel < amount {
-            let paid = usize::try_from(*self.fuel).unwrap_or(usize::MAX);
             *self.fuel = 0;
-            if paid > 0 {
-                self.work.visit(Work::Steps, paid);
-            }
             return Err(PatternError::Limit(self.fuel_limit));
         }
         *self.fuel -= amount;
+        Ok(())
+    }
+
+    /// Spends `count` fuel steps and records `count` units of `Work::Steps` for scanned bytes.
+    #[inline(always)]
+    fn steps_work(&mut self, count: usize) -> Result<(), PatternError> {
         if count > 0 {
             self.work.visit(Work::Steps, count);
         }
-        Ok(())
+        self.steps_only(count)
     }
 
     #[inline(always)]

@@ -17,7 +17,7 @@ use crate::stdlib::table::{
     set as tbl_set, swap as tbl_swap,
 };
 use crate::value::{LocalHandle, SlotVal};
-use luagee_core::pattern::CompiledPattern;
+use luagee_core::pattern::AnalyzedPattern;
 
 use super::{Args, CallSite, FRAME_BOUNDARY, FRAME_CONT, FRAME_NATIVE, LuaError, Pending, Vm};
 
@@ -183,7 +183,7 @@ pub(crate) struct GsubCont {
     pub(crate) site: CallSite,
     pub(crate) source_id: LocalHandle,
     pub(crate) pattern_id: LocalHandle,
-    pub(crate) compiled: Arc<CompiledPattern>,
+    pub(crate) compiled: Option<Arc<AnalyzedPattern>>,
     pub(crate) replacement: SlotVal,
     /// A string key used by a pending replacement lookup, and its watched namespace, if any.
     pub(crate) index_key: Option<(LocalHandle, Option<LocalHandle>)>,
@@ -264,7 +264,11 @@ impl Continuation {
             ContKind::TableForeach(_) => FOREACH_CONT_BYTES,
             ContKind::TableForeachi(_) => FOREACHI_CONT_BYTES,
             ContKind::TableSort(s) => SORT_CONT_BYTES + s.ranges_charged,
-            ContKind::StringGsub(g) => GSUB_CONT_BYTES + g.out_charged,
+            ContKind::StringGsub(g) => {
+                GSUB_CONT_BYTES
+                    + g.out_charged
+                    + usize::from(g.compiled.is_some()) * std::mem::size_of::<AnalyzedPattern>()
+            }
         }
     }
 
@@ -1740,9 +1744,9 @@ impl Vm {
             )?;
             return Ok(Trampoline::Drive);
         }
-        let compiled = Arc::new(
-            compile_pattern(self, &pattern, true).map_err(|e| self.locate_for_site(e, site))?,
-        );
+        let compiled = compile_pattern(self, &pattern, true)
+            .map_err(|e| self.locate_for_site(e, site))?
+            .map(Arc::new);
         let call_slot = self.scratch_call_slot(slot);
         let cont = Box::new(GsubCont {
             slot,
@@ -1938,7 +1942,7 @@ impl Vm {
                 g.site,
                 self.heap.string_arc(g.source_id),
                 self.heap.string_arc(g.pattern_id),
-                Arc::clone(&g.compiled),
+                g.compiled.as_ref().map(Arc::clone),
                 g.replacement,
                 g.max,
                 g.anchored,
@@ -1995,9 +1999,16 @@ impl Vm {
 
         let mut cur_count = count;
         while cur_count < max {
-            let Some((start, end, captures)) =
-                search_compiled(self, &compiled, &source, &pattern, pos, true, false)
-                    .map_err(|e| self.locate_for_site(e, site))?
+            let Some((start, end, captures)) = search_compiled(
+                self,
+                compiled.as_deref(),
+                &source,
+                &pattern,
+                pos,
+                true,
+                false,
+            )
+            .map_err(|e| self.locate_for_site(e, site))?
             else {
                 break;
             };

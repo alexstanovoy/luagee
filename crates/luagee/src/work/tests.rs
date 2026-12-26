@@ -129,6 +129,9 @@ const ROWS: &[Row] = &[
     ("string.find, long set at each position", "local p='['..string.rep('x',n)..']'", "return string.find(string.rep('y',64),p)", "#p == n+2"),
     ("string.match, long set repeated", "local p='['..string.rep('a',n)..'x]*$'", "return string.match(string.rep('x',64),p)", "#p == n+5"),
     ("string.match, long set lazily repeated", "local p='['..string.rep('a',n)..'x]-$'", "return string.match(string.rep('x',64),p)", "#p == n+5"),
+    ("string.match, many short sets", "local p=string.rep('[ab]',n) local s=string.rep('a',n)", "return string.match(s,p)", "#p == 4*n"),
+    ("string.match, many classes at each position", "local p=string.rep('%a',n)..'1' local s=string.rep('a',2*n)", "return string.match(s,p)", "#s == 2*n"),
+    ("string.match, 31-class analyzed pattern", "local p=string.rep('%a',31)..'1' local s=string.rep('a',n)", "return string.match(s,p)", "#s == n"),
     ("string.find, long plain-looking pattern", "local p=string.rep('x',n)..'.'", "return string.find('y',p)", "#p == n+1"),
     // A coroutine that runs out of fuel dies: there the check is only that the call ran.
     ("collectgarbage, deep nil registers", DEEP_REGISTERS, "return coroutine.resume(co)", "true"),
