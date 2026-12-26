@@ -146,3 +146,278 @@ fn compiled_patterns_that_count_fuel_find_the_same() {
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN]);
 }
+
+/// Dedicated parity check for representative pattern families (including malformed patterns): results, captures,
+/// error messages, and pure per-step pattern fuel must agree across interpreter, AOT constant, and AOT runtime.
+#[test]
+fn constant_runtime_and_interpreter_patterns_agree_on_results_errors_and_steps() {
+    let body = |runtime: bool| -> String {
+        let prefix = if runtime {
+            "local arg = { ... }\nlocal e = arg[1] or ''\nlocal function P(p) return e .. p end\n"
+        } else {
+            ""
+        };
+        let pat = |literal: &str| {
+            if runtime {
+                format!("P({literal})")
+            } else {
+                literal.to_owned()
+            }
+        };
+        format!(
+            r#"{prefix}
+local hay = ("aaaaaaaaaa "):rep(12) .. "abc123 " .. ("bbbbbb "):rep(8) .. "k42=99 (x(y)z) foo-foo  trim_me  "
+local function show(tag, ...)
+    local t = {{ ... }}
+    for i = 1, select('#', ...) do t[i] = tostring(t[i]) end
+    print(tag, table.concat(t, '|'))
+end
+show('ad', string.find(hay, {ad}))
+show('front', string.find(hay, {front}))
+show('lit', string.find(hay, {lit}))
+show('lit_plain', string.find(hay, {lit_plain}, 1, true))
+show('trim', string.match("   hello world   ", {trim}))
+show('caps', string.match(hay, {caps}))
+show('pos', string.match("hello world", {pos}))
+show('bal', string.find(hay, {bal}))
+show('backref', string.find(hay, {backref}))
+show('gsub', string.gsub(hay, {gsub_p}, "X"))
+local g = {{}}
+for a, b in string.gmatch("k1=10 k2=20 k3=30", {gmatch_p}) do
+    g[#g + 1] = a .. ':' .. b
+end
+show('gmatch', table.concat(g, ','))
+for _, bad in ipairs({{
+    {{ 'lazy_miss', function() return string.find('x', {bad_lazy}) end }},
+    {{ 'lazy_hit',  function() return string.find('a', {bad_lazy}) end }},
+    {{ 'unfin',     function() return string.find('ab', {bad_unfin}) end }},
+    {{ 'close',     function() return string.find('ab', {bad_close}) end }},
+    {{ 'pct',       function() return string.find('ab', {bad_pct}) end }},
+    {{ 'front_bad', function() return string.find('ab', {bad_front}) end }},
+    {{ 'bal_bad',   function() return string.find('(x)', {bad_bal}) end }},
+    {{ 'cap_bad',   function() return string.find('ab', {bad_cap}) end }},
+}}) do
+    local ok, err = pcall(bad[2])
+    if not ok then
+        err = tostring(err):gsub('^[^:]*:%d+: ', '')
+    end
+    show(bad[1], ok, err)
+end
+"#,
+            ad = pat("'%a+%d'"),
+            front = pat("'%f[%w]b'"),
+            lit = pat("'abc'"),
+            lit_plain = pat("'%a+'"),
+            trim = pat("'^%s*(.-)%s*$'"),
+            caps = pat("'k(%d+)=(%d+)'"),
+            pos = pat("'()(%w+)()'"),
+            bal = pat("'%b()'"),
+            backref = pat("'(%a+)%-%1'"),
+            gsub_p = pat("'%a+%d+'"),
+            gmatch_p = pat("'k(%d+)=(%d+)'"),
+            bad_lazy = pat("'a['"),
+            bad_unfin = pat("'(ab'"),
+            bad_close = pat("')'"),
+            bad_pct = pat("'%'"),
+            bad_front = pat("'%f'"),
+            bad_bal = pat("'%b('"),
+            bad_cap = pat("'%1'"),
+        )
+    };
+
+    let const_prog = Program {
+        name: "pattern_parity_const".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "pattern_parity_const.lua".to_owned(),
+        text: body(false).into_bytes(),
+    };
+    let rt_prog = Program {
+        name: "pattern_parity_rt".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "pattern_parity_rt.lua".to_owned(),
+        text: body(true).into_bytes(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build(
+        "pattern_parity",
+        &[const_prog.clone(), rt_prog.clone()],
+        &options,
+    );
+    let interp_const = const_prog.interpret();
+    let interp_rt = rt_prog.interpret();
+    let (aot_const, _) = batch.run_counting(&const_prog, PLAIN);
+    let (aot_rt, _) = batch.run_counting(&rt_prog, PLAIN);
+    assert!(interp_const.error.is_none());
+    assert_eq!(interp_const.printed, interp_rt.printed);
+    assert_eq!(aot_const.printed, interp_const.printed);
+    assert_eq!(aot_rt.printed, interp_const.printed);
+    assert_eq!(aot_const.error, None);
+    assert_eq!(aot_rt.error, None);
+
+    // Pure per-step pattern fuel parity: each pair constructs identical strings up front, then runs the pattern
+    // operation on the short subject vs the long subject. The difference cancels all Lua setup and call overhead,
+    // isolating pure pattern engine fuel (which must be identical across interpreter, AOT constant, and AOT runtime).
+    let step_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "ad",
+            "local s_short = ('aaaaaaaaaa '):rep(5) .. 'abc123'\nlocal s_long = ('aaaaaaaaaa '):rep(25) .. 'abc123'",
+            "string.find(s, '%a+%d')",
+            "string.find(s, e .. '%a+%d')",
+        ),
+        (
+            "trim_lazy",
+            "local s_short = '   ' .. ('x'):rep(10) .. '   '\nlocal s_long = '   ' .. ('x'):rep(90) .. '   '",
+            "string.find(s, '^%s*.-%s*$')",
+            "string.find(s, e .. '^%s*.-%s*$')",
+        ),
+        (
+            "trim_capture",
+            "local s_short = (' '):rep(5) .. 'hello' .. (' '):rep(5)\nlocal s_long = (' '):rep(45) .. 'hello' .. (' '):rep(45)",
+            "string.match(s, '^%s*(.-)%s*$')",
+            "string.match(s, e .. '^%s*(.-)%s*$')",
+        ),
+        (
+            "frontier",
+            "local s_short = ('aaaa '):rep(5) .. 'bbb'\nlocal s_long = ('aaaa '):rep(25) .. 'bbb'",
+            "string.find(s, '%f[%w]b')",
+            "string.find(s, e .. '%f[%w]b')",
+        ),
+        (
+            "plain_lit",
+            "local s_short = ('zzzzzzzzzz'):rep(5) .. 'abc'\nlocal s_long = ('zzzzzzzzzz'):rep(25) .. 'abc'",
+            "string.find(s, 'abc')",
+            "string.find(s, e .. 'abc')",
+        ),
+        (
+            "captures",
+            "local s_short = ('xxxx '):rep(5) .. 'k12=34'\nlocal s_long = ('xxxx '):rep(25) .. 'k12=34'",
+            "string.match(s, 'k(%d+)=(%d+)')",
+            "string.match(s, e .. 'k(%d+)=(%d+)')",
+        ),
+        (
+            "balance",
+            "local s_short = '(' .. ('a'):rep(20) .. ')'\nlocal s_long = '(' .. ('a'):rep(100) .. ')'",
+            "string.find(s, '%b()')",
+            "string.find(s, e .. '%b()')",
+        ),
+        (
+            "backref",
+            "local s_short = ('b'):rep(10) .. 'aaaa-aaaa'\nlocal s_long = ('b'):rep(90) .. 'aaaa-aaaa'",
+            "string.find(s, '(%a+)%-%1')",
+            "string.find(s, e .. '(%a+)%-%1')",
+        ),
+        (
+            "gsub_scan",
+            "local s_short = ('aaaaaaaaaa '):rep(5)\nlocal s_long = ('aaaaaaaaaa '):rep(25)",
+            "string.gsub(s, '%a+%d+', 'X')",
+            "string.gsub(s, e .. '%a+%d+', 'X')",
+        ),
+    ];
+
+    let mut step_progs = Vec::new();
+    for &(label, setup, const_call, rt_call) in step_cases {
+        for (variant, call) in [("const", const_call), ("rt", rt_call)] {
+            for (size, var) in [("short", "s_short"), ("long", "s_long")] {
+                let text = format!(
+                    "local arg = {{ ... }}\nlocal e = arg[1] or ''\n{setup}\nlocal s = {var}\nlocal a, b = {call}\nprint(#s_short, #s_long, type(a) == 'string' and #a or tostring(a), tostring(b))\n"
+                );
+                step_progs.push(Program {
+                    name: format!("step_{label}_{variant}_{size}"),
+                    folder: env!("CARGO_MANIFEST_DIR").into(),
+                    chunk: format!("step_{label}_{variant}_{size}.lua"),
+                    text: text.into_bytes(),
+                });
+            }
+        }
+    }
+
+    let step_batch = Batch::build("pattern_step_parity", &step_progs, &options);
+    for (idx, &(label, _, _, _)) in step_cases.iter().enumerate() {
+        let base = idx * 4;
+        let p_const_short = &step_progs[base];
+        let p_const_long = &step_progs[base + 1];
+        let p_rt_short = &step_progs[base + 2];
+        let p_rt_long = &step_progs[base + 3];
+
+        let (i_cs, f_i_cs) = p_const_short.interpret_counting();
+        let (i_cl, f_i_cl) = p_const_long.interpret_counting();
+        let (a_cs, f_a_cs) = step_batch.run_counting(p_const_short, PLAIN);
+        let (a_cl, f_a_cl) = step_batch.run_counting(p_const_long, PLAIN);
+        let (a_rs, f_a_rs) = step_batch.run_counting(p_rt_short, PLAIN);
+        let (a_rl, f_a_rl) = step_batch.run_counting(p_rt_long, PLAIN);
+
+        assert_eq!(a_cs.printed, i_cs.printed, "{label} short output");
+        assert_eq!(a_cl.printed, i_cl.printed, "{label} long output");
+        assert_eq!(a_rs.printed, i_cs.printed, "{label} rt short output");
+        assert_eq!(a_rl.printed, i_cl.printed, "{label} rt long output");
+
+        let d_interp = f_i_cl - f_i_cs;
+        let d_aot_const = f_a_cl - f_a_cs;
+        let d_aot_rt = f_a_rl - f_a_rs;
+        assert!(d_interp > 0, "{label}: expected nonzero step delta");
+        assert_eq!(
+            d_aot_const, d_interp,
+            "{label}: AOT constant step delta ({d_aot_const}) != interpreter ({d_interp})"
+        );
+        assert_eq!(
+            d_aot_rt, d_interp,
+            "{label}: AOT runtime step delta ({d_aot_rt}) != interpreter ({d_interp})"
+        );
+    }
+}
+
+/// Constant patterns compiled by AOT must enforce the exact same `pattern_depth` recursion limit as the interpreter
+/// across `find`, `match`, `gsub`, and `gmatch`, both with and without fuel counting.
+#[test]
+fn constant_patterns_enforce_the_same_recursion_limit_as_the_interpreter() {
+    let deep_pattern = format!("{}b", "a?".repeat(250));
+    let text = format!(
+        r#"
+local s = ('a'):rep(250)
+local function check(tag, f)
+    local ok, err = pcall(f)
+    assert(not ok, tag .. ': expected error')
+    err = tostring(err):gsub('^[^:]*:%d+: ', '')
+    print(tag, err)
+end
+check('find',   function() return string.find(s, '{deep_pattern}') end)
+check('match',  function() return string.match(s, '{deep_pattern}') end)
+check('gsub',   function() return string.gsub(s, '{deep_pattern}', 'x') end)
+check('gmatch', function() for _ in string.gmatch(s, '{deep_pattern}') do end end)
+"#
+    );
+    let program = Program {
+        name: "pattern_depth_const".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "pattern_depth_const.lua".to_owned(),
+        text: text.into_bytes(),
+    };
+    let expected = program.interpret();
+    assert_eq!(expected.error, None);
+    let expected_str = String::from_utf8_lossy(&expected.printed);
+    assert_eq!(
+        expected_str,
+        "find\tpattern too complex\nmatch\tpattern too complex\ngsub\tpattern too complex\ngmatch\tpattern too complex\n"
+    );
+
+    for (name, fuel) in [
+        ("pattern_depth_nofuel", false),
+        ("pattern_depth_fuel", true),
+    ] {
+        let options = Options {
+            fuel,
+            ..Options::default()
+        };
+        let batch = Batch::build(name, std::slice::from_ref(&program), &options);
+        let ended = batch.run(&program, PLAIN);
+        assert_eq!(ended.error, None, "{name}: unexpected fatal error");
+        assert_eq!(
+            String::from_utf8_lossy(&ended.printed),
+            expected_str,
+            "{name}: output mismatch"
+        );
+    }
+}

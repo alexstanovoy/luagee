@@ -6,15 +6,18 @@
 //! never on the native Rust call stack. Every stored GC value is traced by both `Vm::push_roots` and
 //! `Vm::trace(SlotVal::Thread)`, and every extra heap allocation is accounted against `Limits::memory`.
 
+use std::sync::Arc;
+
 use crate::Limit;
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
-use crate::stdlib::string::{capture_value, gsub_sync, matcher};
+use crate::stdlib::string::{capture_value, compile_pattern, gsub_sync, search_compiled};
 use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
     set as tbl_set, swap as tbl_swap,
 };
 use crate::value::{LocalHandle, SlotVal};
+use luagee_core::pattern::CompiledPattern;
 
 use super::{Args, CallSite, FRAME_BOUNDARY, FRAME_CONT, FRAME_NATIVE, LuaError, Pending, Vm};
 
@@ -180,6 +183,7 @@ pub(crate) struct GsubCont {
     pub(crate) site: CallSite,
     pub(crate) source_id: LocalHandle,
     pub(crate) pattern_id: LocalHandle,
+    pub(crate) compiled: Arc<CompiledPattern>,
     pub(crate) replacement: SlotVal,
     /// A string key used by a pending replacement lookup, and its watched namespace, if any.
     pub(crate) index_key: Option<(LocalHandle, Option<LocalHandle>)>,
@@ -1724,6 +1728,21 @@ impl Vm {
             self.finish_builtin_results(slot, &[result, SlotVal::Number(subs as f64)], want)?;
             return Ok(Trampoline::Drive);
         }
+        if max <= 0 {
+            if source.len() > self.limits.string_length {
+                let err = self.error("string length overflow");
+                return Err(self.locate_for_site(err, site));
+            }
+            self.finish_builtin_results(
+                slot,
+                &[SlotVal::String(source_id), SlotVal::Number(0.0)],
+                want,
+            )?;
+            return Ok(Trampoline::Drive);
+        }
+        let compiled = Arc::new(
+            compile_pattern(self, &pattern, true).map_err(|e| self.locate_for_site(e, site))?,
+        );
         let call_slot = self.scratch_call_slot(slot);
         let cont = Box::new(GsubCont {
             slot,
@@ -1731,6 +1750,7 @@ impl Vm {
             site,
             source_id,
             pattern_id,
+            compiled,
             replacement,
             index_key: None,
             max,
@@ -1902,6 +1922,7 @@ impl Vm {
             site,
             source,
             pattern,
+            compiled,
             replacement,
             max,
             anchored,
@@ -1917,6 +1938,7 @@ impl Vm {
                 g.site,
                 self.heap.string_arc(g.source_id),
                 self.heap.string_arc(g.pattern_id),
+                Arc::clone(&g.compiled),
                 g.replacement,
                 g.max,
                 g.anchored,
@@ -1971,99 +1993,101 @@ impl Vm {
             }
         }
 
-        let p = usize::from(anchored);
         let mut cur_count = count;
         while cur_count < max {
-            let mut m = matcher(self, &source, &pattern);
-            let outcome = m.run(pos, p);
-            self.heap.fuel.left = m.fuel;
-            let end = outcome
-                .map_err(|e| crate::stdlib::string::pattern_error_to_lua(self, e))
-                .map_err(|e| self.locate_for_site(e, site))?;
-            if let Some(end) = end {
-                cur_count += 1;
-                if let Some(Continuation {
-                    kind: ContKind::StringGsub(g),
-                    ..
-                }) = self.conts.last_mut()
-                {
-                    g.pos = pos;
-                    g.match_end = end;
-                    g.count = cur_count;
-                }
-                match replacement {
-                    SlotVal::Table(t) => {
-                        let key = capture_value(self, &source, m.captures(), 0, pos, end)
-                            .map_err(|e| self.locate_for_site(e, site))?;
-                        match self
-                            .resolve_index_step(SlotVal::Table(t), key)
-                            .map_err(|e| self.locate_for_site(e, site))?
-                        {
-                            IndexStep::Value(val, watched) => {
-                                self.report_missing(watched, key);
-                                self.gsub_append_replacement(val, &source, pos, end, site)?;
-                            }
-                            IndexStep::Call {
-                                handler,
-                                object,
-                                missing,
-                            } => {
-                                if let SlotVal::String(key) = key {
-                                    self.heap.barrier(SlotVal::String(key));
-                                    let Some(Continuation {
-                                        kind: ContKind::StringGsub(g),
-                                        ..
-                                    }) = self.conts.last_mut()
-                                    else {
-                                        unreachable!("expected StringGsub continuation");
-                                    };
-                                    g.index_key = Some((key, missing.map(|(table, _)| table)));
-                                }
-                                self.stage_call(call_slot, handler, &[object, key])?;
-                                return Ok(Trampoline::Dispatch {
-                                    slot: call_slot,
-                                    count: 2,
-                                    want: 1,
-                                    site: CallSite::Native,
-                                    has_cont: true,
-                                });
-                            }
-                        }
-                    }
-                    SlotVal::Function(_) => {
-                        let cap_count = if m.captures().is_empty() {
-                            1
-                        } else {
-                            m.captures().len()
-                        };
-                        self.set_stack(call_slot)?;
-                        self.reserve_stack(call_slot + 1 + cap_count)?;
-                        self.stack.push(replacement);
-                        for ci in 0..cap_count {
-                            let v = capture_value(self, &source, m.captures(), ci, pos, end)
-                                .map_err(|e| self.locate_for_site(e, site))?;
-                            self.stack.push(v);
-                        }
-                        return Ok(Trampoline::Dispatch {
-                            slot: call_slot,
-                            count: cap_count,
-                            want: 1,
-                            site: CallSite::Native,
-                            has_cont: true,
-                        });
-                    }
-                    _ => unreachable!("gsub continuation only handles function or metatable table"),
-                }
+            let Some((start, end, captures)) =
+                search_compiled(self, &compiled, &source, &pattern, pos, true, false)
+                    .map_err(|e| self.locate_for_site(e, site))?
+            else {
+                break;
+            };
+            if start > pos {
+                self.gsub_append_bytes(&source[pos..start])
+                    .map_err(|e| self.locate_for_site(e, site))?;
             }
-            match end {
-                Some(end) if end > pos => pos = end,
-                _ if pos < source.len() => {
-                    let byte = source[pos];
-                    self.gsub_append_bytes(&[byte])
+            cur_count += 1;
+            if let Some(Continuation {
+                kind: ContKind::StringGsub(g),
+                ..
+            }) = self.conts.last_mut()
+            {
+                g.pos = start;
+                g.match_end = end;
+                g.count = cur_count;
+            }
+            match replacement {
+                SlotVal::Table(t) => {
+                    let key = capture_value(self, &source, &captures, 0, start, end)
                         .map_err(|e| self.locate_for_site(e, site))?;
-                    pos += 1;
+                    match self
+                        .resolve_index_step(SlotVal::Table(t), key)
+                        .map_err(|e| self.locate_for_site(e, site))?
+                    {
+                        IndexStep::Value(val, watched) => {
+                            self.report_missing(watched, key);
+                            self.gsub_append_replacement(val, &source, start, end, site)?;
+                        }
+                        IndexStep::Call {
+                            handler,
+                            object,
+                            missing,
+                        } => {
+                            if let SlotVal::String(key) = key {
+                                self.heap.barrier(SlotVal::String(key));
+                                let Some(Continuation {
+                                    kind: ContKind::StringGsub(g),
+                                    ..
+                                }) = self.conts.last_mut()
+                                else {
+                                    unreachable!("expected StringGsub continuation");
+                                };
+                                g.index_key = Some((key, missing.map(|(table, _)| table)));
+                            }
+                            self.stage_call(call_slot, handler, &[object, key])?;
+                            return Ok(Trampoline::Dispatch {
+                                slot: call_slot,
+                                count: 2,
+                                want: 1,
+                                site: CallSite::Native,
+                                has_cont: true,
+                            });
+                        }
+                    }
                 }
-                _ => break,
+                SlotVal::Function(_) => {
+                    let cap_count = if captures.is_empty() {
+                        1
+                    } else {
+                        captures.len()
+                    };
+                    self.set_stack(call_slot)?;
+                    self.reserve_stack(call_slot + 1 + cap_count)?;
+                    self.stack.push(replacement);
+                    for ci in 0..cap_count {
+                        let v = capture_value(self, &source, &captures, ci, start, end)
+                            .map_err(|e| self.locate_for_site(e, site))?;
+                        self.stack.push(v);
+                    }
+                    return Ok(Trampoline::Dispatch {
+                        slot: call_slot,
+                        count: cap_count,
+                        want: 1,
+                        site: CallSite::Native,
+                        has_cont: true,
+                    });
+                }
+                _ => unreachable!("gsub continuation only handles function or metatable table"),
+            }
+            if end > start {
+                pos = end;
+            } else if start < source.len() {
+                let byte = source[start];
+                self.gsub_append_bytes(&[byte])
+                    .map_err(|e| self.locate_for_site(e, site))?;
+                pos = start + 1;
+            } else {
+                pos = source.len();
+                break;
             }
             self.charge_fuel(1)?;
             if anchored {

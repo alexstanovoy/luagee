@@ -1,10 +1,12 @@
-//! Compiles constant patterns to Rust.
+//! Compiles constant patterns to Rust from `luagee_core::pattern::AnalyzedPattern`.
 //!
-//! An item is a few instructions and falls through to the next. Only where a repeated item may have taken what the
-//! rest needs is the rest a function of its own, tried for each length: when the byte after a repetition cannot
-//! belong to it, which is most often, there is one length to try.
+//! Each item lowers directly from the shared analyzed form into specialized Rust code with the exact same
+//! settled-repetition decisions, step accounting, and recursion limit (`Limits::pattern_depth`) as runtime pattern
+//! execution.
 
 use std::fmt::Write;
+
+use luagee_core::pattern::{AnalyzedOp, AnalyzedPattern, ByteSet};
 
 use super::super::flow::Many;
 use super::super::hir::{Expr, Kind, Name};
@@ -13,487 +15,313 @@ use super::super::ty::{self, BUILTIN, FUNC, NIL, NUM, STR, TABLE, Ty};
 use super::{Emit, Val, Values, bytes};
 use crate::rt::{Value, lib};
 
-/// The most captures a pattern can have.
-const CAPTURES: usize = 32;
-
-/// A set of bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Set([u64; 4]);
-
-impl Set {
-    const NONE: Set = Set([0; 4]);
-    const ALL: Set = Set([!0; 4]);
-
-    fn of(holds: impl Fn(u8) -> bool) -> Set {
-        let mut set = Set::NONE;
-        (0..=255)
-            .filter(|byte| holds(*byte))
-            .for_each(|byte| set.0[usize::from(byte >> 6)] |= 1 << (byte & 63));
-        set
+/// Rust expression testing whether `byte` belongs to `set`.
+fn set_test(set: ByteSet, byte: &str) -> String {
+    if set == ByteSet::ALL || set == ByteSet::NONE {
+        return (set == ByteSet::ALL).to_string();
     }
-
-    fn has(self, byte: u8) -> bool {
-        self.0[usize::from(byte >> 6)] >> (byte & 63) & 1 != 0
+    if let Some(one) = set.single() {
+        return format!("{byte} == {one}");
     }
-
-    fn or(self, other: Set) -> Set {
-        Set(std::array::from_fn(|i| self.0[i] | other.0[i]))
+    if let Some(one) = set.not().single() {
+        return format!("{byte} != {one}");
     }
-
-    fn not(self) -> Set {
-        Set(self.0.map(|word| !word))
-    }
-
-    fn meets(self, other: Set) -> bool {
-        (0..4).any(|i| self.0[i] & other.0[i] != 0)
-    }
-
-    /// The one byte in it.
-    fn single(self) -> Option<u8> {
-        let count: u32 = self.0.iter().map(|word| word.count_ones()).sum();
-        (0..=255)
-            .find(|byte| self.has(*byte))
-            .filter(|_| count == 1)
-    }
-
-    /// `%d` and its like; any other letter stands for itself.
-    fn class(letter: u8) -> Set {
-        let set = match letter.to_ascii_lowercase() {
-            b'a' => Set::of(|b| b.is_ascii_alphabetic()),
-            b'c' => Set::of(|b| b.is_ascii_control()),
-            b'd' => Set::of(|b| b.is_ascii_digit()),
-            b'g' => Set::of(|b| b.is_ascii_graphic()),
-            b'l' => Set::of(|b| b.is_ascii_lowercase()),
-            b'p' => Set::of(|b| b.is_ascii_punctuation()),
-            b's' => Set::of(|b| matches!(b, b' ' | b'\t'..=b'\r')),
-            b'u' => Set::of(|b| b.is_ascii_uppercase()),
-            b'w' => Set::of(|b| b.is_ascii_alphanumeric()),
-            b'x' => Set::of(|b| b.is_ascii_hexdigit()),
-            b'z' => Set::of(|b| b == 0),
-            _ => return Set::of(|b| b == letter),
-        };
-        if letter.is_ascii_uppercase() {
-            set.not()
-        } else {
-            set
+    for (candidate, not) in [(set, ""), (set.not(), "!")] {
+        let ranges = candidate.ranges();
+        if ranges.len() <= 3 {
+            let ranges: Vec<String> = ranges
+                .iter()
+                .map(|(low, high)| format!("{low}..={high}"))
+                .collect();
+            return format!("{not}matches!({byte}, {})", ranges.join(" | "));
         }
     }
+    format!("ByteSet({:?}).has({byte})", set.0)
+}
 
-    /// Code that asks whether a byte is in it.
-    fn test(self, byte: &str) -> String {
-        if self == Set::ALL || self == Set::NONE {
-            return (self == Set::ALL).to_string();
-        }
-        if let Some(one) = self.single() {
-            return format!("{byte} == {one}");
-        }
-        if let Some(one) = self.not().single() {
-            return format!("{byte} != {one}");
-        }
-        for (set, not) in [(self, ""), (self.not(), "!")] {
-            let ranges = set.ranges();
-            if ranges.len() <= 3 {
-                let ranges: Vec<String> = ranges
-                    .iter()
-                    .map(|(low, high)| format!("{low}..={high}"))
-                    .collect();
-                return format!("{not}matches!({byte}, {})", ranges.join(" | "));
+/// Code that counts steps when the compiled program tracks fuel.
+fn steps(counts: bool, count: &str) -> String {
+    if counts {
+        format!("trial.steps({count})?;\n")
+    } else {
+        String::new()
+    }
+}
+
+/// Code that scans a run of bytes in `set` starting at `i` (bounded by remaining fuel when `counts` is true).
+fn emit_scan(code: &mut String, set: ByteSet, counts: bool) {
+    if counts {
+        writeln!(code, "let limit = trial.scan_limit(s.len() - i);").ok();
+        match set.not().single() {
+            _ if set == ByteSet::ALL => code.push_str("i += limit;\n"),
+            Some(end) => {
+                writeln!(
+                    code,
+                    "i += find_byte(&s[i..i + limit], {end}).unwrap_or(limit);"
+                )
+                .ok();
+            }
+            None => {
+                let test = set_test(set, "b");
+                writeln!(
+                    code,
+                    "for &b in &s[i..i + limit] {{ if !({test}) {{ break; }} i += 1; }}"
+                )
+                .ok();
             }
         }
-        format!("Bytes({:?}).has({byte})", self.0)
-    }
-
-    fn ranges(self) -> Vec<(u8, u8)> {
-        let mut ranges: Vec<(u8, u8)> = Vec::new();
-        for byte in (0..=255).filter(|byte| self.has(*byte)) {
-            match ranges.last_mut() {
-                Some((_, high)) if *high + 1 == byte => *high = byte,
-                _ => ranges.push((byte, byte)),
+    } else {
+        match set.not().single() {
+            _ if set == ByteSet::ALL => code.push_str("i = s.len();\n"),
+            Some(end) => {
+                writeln!(
+                    code,
+                    "i += find_byte(&s[i..], {end}).unwrap_or(s.len() - i);"
+                )
+                .ok();
+            }
+            None => {
+                let test = set_test(set, "b");
+                writeln!(
+                    code,
+                    "for &b in &s[i..] {{ if !({test}) {{ break; }} i += 1; }}"
+                )
+                .ok();
             }
         }
-        ranges
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Repeat {
-    Once,
-    /// `*` and `+`: as many as there are; at least none, or one.
-    Most(bool),
-    /// `-`: as few as will do.
-    Least,
-    Maybe,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Item {
-    Byte(Set, Repeat),
-    Open(usize),
-    Close(usize),
-    /// `()`.
-    Here(usize),
-    /// `%bxy`, `%f[set]`, `%1`.
-    Balance(u8, u8),
-    Frontier(Set),
-    Again(usize),
-    End,
-}
-
-/// What a match can begin with.
-struct First {
-    bytes: Set,
-    /// It may take nothing: anywhere, or at the end only.
-    empty: bool,
-    at_end: bool,
-}
-
-/// A pattern taken apart.
-#[derive(Clone, Debug)]
-pub(super) struct Pattern {
-    anchored: bool,
-    items: Vec<Item>,
-    /// Whether each capture is a position.
-    captures: Vec<bool>,
-    /// Its code counts the steps it takes.
+/// Emits Rust matching `analyzed.ops()[from..]` at position `i`, pushing any needed continuation indices to `apart`.
+fn emit_ops(
+    analyzed: &AnalyzedPattern,
     counts: bool,
-}
-
-/// Takes a pattern apart; `anchors` tells whether a `^` at its start is one. None if it is malformed.
-fn parse(pattern: &[u8], anchors: bool) -> Option<Pattern> {
-    let anchored = anchors && pattern.first() == Some(&b'^');
-    let mut parsed = Pattern {
-        anchored,
-        items: Vec::new(),
-        captures: Vec::new(),
-        counts: false,
-    };
-    let mut open: Vec<usize> = Vec::new();
-    let mut rest = &pattern[usize::from(anchored)..];
-    while let Some((&byte, after)) = rest.split_first() {
-        let item = match (byte, after) {
-            (b'(', [b')', tail @ ..]) => {
-                rest = tail;
-                parsed.captures.push(true);
-                Item::Here(parsed.captures.len() - 1)
-            }
-            (b'(', _) => {
-                rest = after;
-                open.push(parsed.captures.len());
-                parsed.captures.push(false);
-                Item::Open(parsed.captures.len() - 1)
-            }
-            (b')', _) => {
-                rest = after;
-                Item::Close(open.pop()?)
-            }
-            (b'$', []) => {
-                rest = after;
-                Item::End
-            }
-            (b'%', [b'b', x, y, tail @ ..]) => {
-                rest = tail;
-                Item::Balance(*x, *y)
-            }
-            (b'%', [b'b', ..]) => return None,
-            (b'%', [b'f', tail @ ..]) => {
-                let set;
-                (set, rest) = parse_set(tail.strip_prefix(b"[")?)?;
-                Item::Frontier(set)
-            }
-            (b'%', [digit @ b'0'..=b'9', tail @ ..]) => {
-                rest = tail;
-                let capture = usize::from(digit - b'0').checked_sub(1)?;
-                let closed =
-                    parsed.captures.get(capture) == Some(&false) && !open.contains(&capture);
-                Item::Again(closed.then_some(capture)?)
-            }
-            _ => {
-                let set;
-                (set, rest) = parse_single(rest)?;
-                let (repeat, len) = match rest.first() {
-                    Some(b'*') => (Repeat::Most(false), 1),
-                    Some(b'+') => (Repeat::Most(true), 1),
-                    Some(b'-') => (Repeat::Least, 1),
-                    Some(b'?') => (Repeat::Maybe, 1),
-                    _ => (Repeat::Once, 0),
-                };
-                rest = &rest[len..];
-                Item::Byte(set, repeat)
-            }
-        };
-        parsed.items.push(item);
-    }
-    (open.is_empty() && parsed.captures.len() <= CAPTURES).then_some(parsed)
-}
-
-/// The set one item names, and what follows it.
-fn parse_single(pattern: &[u8]) -> Option<(Set, &[u8])> {
-    match pattern {
-        [b'.', rest @ ..] => Some((Set::ALL, rest)),
-        [b'%', class, rest @ ..] => Some((Set::class(*class), rest)),
-        [b'%'] => None,
-        [b'[', rest @ ..] => parse_set(rest),
-        [byte, rest @ ..] => Some((Set::of(|b| b == *byte), rest)),
-        [] => None,
-    }
-}
-
-/// A set after its `[`: its first byte is part of it, even a `]`.
-fn parse_set(pattern: &[u8]) -> Option<(Set, &[u8])> {
-    let (negated, mut rest) = match pattern {
-        [b'^', rest @ ..] => (true, rest),
-        _ => (false, pattern),
-    };
-    let mut set = Set::NONE;
-    let mut first = true;
-    loop {
-        let more;
-        (more, rest) = match rest {
-            [b']', rest @ ..] if !first => {
-                return Some((if negated { set.not() } else { set }, rest));
-            }
-            [b'%', class, rest @ ..] => (Set::class(*class), rest),
-            [b'%'] | [] => return None,
-            [low, b'-', high, rest @ ..] if *high != b']' => {
-                (Set::of(|b| (*low..=*high).contains(&b)), rest)
-            }
-            [byte, rest @ ..] => (Set::of(|b| b == *byte), rest),
-        };
-        set = set.or(more);
-        first = false;
-    }
-}
-
-/// What some items can begin with.
-fn first(items: &[Item]) -> First {
-    let mut bytes = Set::NONE;
-    for item in items {
-        match item {
-            Item::Byte(set, repeat) => {
-                bytes = bytes.or(*set);
-                if matches!(repeat, Repeat::Once | Repeat::Most(true)) {
-                    return First {
-                        bytes,
-                        empty: false,
-                        at_end: false,
-                    };
+    from: usize,
+    name: &str,
+    apart: &mut Vec<usize>,
+) -> String {
+    let mut code = String::new();
+    let ops = analyzed.ops();
+    let mut at = from;
+    while let Some(&op) = ops.get(at) {
+        at += 1;
+        match op {
+            AnalyzedOp::Literal { start, len } => {
+                let lit = analyzed.literal(start, len);
+                if len == 1 {
+                    writeln!(
+                        code,
+                        "if i >= s.len() || s[i] != {} {{ return Ok(None); }}\ni += 1;",
+                        lit[0]
+                    )
+                    .ok();
+                } else {
+                    writeln!(
+                        code,
+                        "if !s[i..].starts_with({}) {{ return Ok(None); }}\ni += {len};",
+                        bytes(lit)
+                    )
+                    .ok();
                 }
             }
-            Item::Balance(open, _) => {
-                bytes = bytes.or(Set::of(|b| b == *open));
-                return First {
-                    bytes,
-                    empty: false,
-                    at_end: false,
-                };
+            AnalyzedOp::Byte(set_id) => {
+                let set = analyzed.byte_set(set_id);
+                writeln!(
+                    code,
+                    "if i >= s.len() || !({}) {{ return Ok(None); }}\ni += 1;",
+                    set_test(set, "s[i]")
+                )
+                .ok();
             }
-            Item::Frontier(_) | Item::Again(_) => {
-                return First {
-                    bytes: Set::ALL,
-                    empty: true,
-                    at_end: true,
-                };
+            AnalyzedOp::Possessive {
+                set: set_id,
+                at_least_one,
+            } => {
+                let set = analyzed.byte_set(set_id);
+                if at_least_one {
+                    let test = set_test(set, "s[i]");
+                    writeln!(
+                        code,
+                        "if i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;"
+                    )
+                    .ok();
+                }
+                if counts {
+                    writeln!(code, "let low = i;").ok();
+                }
+                emit_scan(&mut code, set, counts);
+                code.push_str(&steps(counts, "i - low"));
             }
-            Item::End => {
-                return First {
-                    bytes,
-                    empty: false,
-                    at_end: true,
-                };
+            AnalyzedOp::Greedy {
+                set: set_id,
+                at_least_one,
+            } => {
+                let set = analyzed.byte_set(set_id);
+                if at_least_one {
+                    let test = set_test(set, "s[i]");
+                    writeln!(
+                        code,
+                        "if i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;"
+                    )
+                    .ok();
+                }
+                writeln!(code, "let low = i;").ok();
+                emit_scan(&mut code, set, counts);
+                code.push_str(&steps(counts, "i - low"));
+                apart.push(at);
+                let step = steps(counts, "1");
+                writeln!(
+                    code,
+                    "loop {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i == low {{ return Ok(None); }}\ni -= 1;\n}}"
+                )
+                .ok();
+                return code;
             }
-            Item::Open(_) | Item::Close(_) | Item::Here(_) => {}
+            AnalyzedOp::Lazy(set_id) => {
+                let set = analyzed.byte_set(set_id);
+                let test = set_test(set, "s[i]");
+                apart.push(at);
+                let step = steps(counts, "1");
+                writeln!(
+                    code,
+                    "loop {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;\n}}"
+                )
+                .ok();
+                return code;
+            }
+            AnalyzedOp::OptionalSettled(set_id) => {
+                let set = analyzed.byte_set(set_id);
+                let test = set_test(set, "s[i]");
+                writeln!(code, "if i < s.len() && ({test}) {{ i += 1; }}").ok();
+            }
+            AnalyzedOp::Optional(set_id) => {
+                let set = analyzed.byte_set(set_id);
+                let test = set_test(set, "s[i]");
+                apart.push(at);
+                let step = steps(counts, "1");
+                writeln!(
+                    code,
+                    "if i < s.len() && ({test}) {{\n{step}trial.enter()?;\nlet found = {name}_{at}(s, i + 1, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\n}}\nreturn {name}_{at}(s, i, trial);"
+                )
+                .ok();
+                return code;
+            }
+            AnalyzedOp::Open(k) => _ = writeln!(code, "trial.captures[{k}].0 = i;"),
+            AnalyzedOp::Close(k) => _ = writeln!(code, "trial.captures[{k}].1 = i;"),
+            AnalyzedOp::Position(k) => _ = writeln!(code, "trial.captures[{k}] = (i, POSITION);"),
+            AnalyzedOp::Balance(open, close) => {
+                if counts {
+                    writeln!(
+                        code,
+                        "let (end, scanned) = balance_bounded(s, i, {open}, {close}, trial.remaining());\ntrial.steps(scanned)?;\nlet Some(end) = end else {{ return Ok(None); }};\ni = end;"
+                    )
+                    .ok();
+                } else {
+                    writeln!(
+                        code,
+                        "let Some(end) = balance(s, i, {open}, {close}) else {{ return Ok(None); }};\ni = end;"
+                    )
+                    .ok();
+                }
+            }
+            AnalyzedOp::Frontier(set_id) => {
+                let set = analyzed.byte_set(set_id);
+                let (before, here) = (set_test(set, "before"), set_test(set, "here"));
+                writeln!(
+                    code,
+                    "let before = if i == 0 {{ 0 }} else {{ s[i - 1] }};\nlet here = s.get(i).copied().unwrap_or(0);\nif ({before}) || !({here}) {{ return Ok(None); }}"
+                )
+                .ok();
+            }
+            AnalyzedOp::Backref(k) => {
+                if counts {
+                    writeln!(
+                        code,
+                        "let (from, to) = trial.captures[{k}];\nlet len = to - from;\nif i + len > s.len() {{ return Ok(None); }}\ntrial.steps(1 + (len >> 4))?;\nif s[i..i + len] != s[from..to] {{ return Ok(None); }}\ni += len;"
+                    )
+                    .ok();
+                } else {
+                    writeln!(
+                        code,
+                        "let (from, to) = trial.captures[{k}];\nlet len = to - from;\nif i + len > s.len() || s[i..i + len] != s[from..to] {{ return Ok(None); }}\ni += len;"
+                    )
+                    .ok();
+                }
+            }
+            AnalyzedOp::End => code.push_str("if i != s.len() { return Ok(None); }\n"),
         }
     }
-    First {
-        bytes,
-        empty: true,
-        at_end: true,
-    }
+    code.push_str("Ok(Some(i))\n");
+    code
 }
 
-/// Whether some items match whatever comes.
-fn always(items: &[Item]) -> bool {
-    items.iter().all(|item| match item {
-        Item::Byte(_, repeat) => !matches!(repeat, Repeat::Once | Repeat::Most(true)),
-        Item::Open(_) | Item::Close(_) | Item::Here(_) => true,
-        _ => false,
-    })
-}
-
-impl Pattern {
-    /// Code that counts steps, if the program counts fuel.
-    fn steps(&self, count: &str) -> String {
-        if self.counts {
-            format!("trial.steps({count})?;\n")
+/// Prints a compiled `Pattern<N>` implementation for `analyzed`.
+fn print_pattern(analyzed: &AnalyzedPattern, counts: bool, name: &str, text: &[u8]) -> String {
+    let n = analyzed.captures().len();
+    let start = analyzed.first;
+    let next_body = if analyzed.anchored || start.empty {
+        "Some(at)".to_owned()
+    } else {
+        let mut base = if start.bytes == ByteSet::ALL {
+            "(!s[at..].is_empty()).then_some(0)".to_owned()
+        } else if start.bytes == ByteSet::NONE {
+            "None::<usize>".to_owned()
+        } else if let Some(byte) = start.bytes.single() {
+            format!("find_byte(&s[at..], {byte})")
         } else {
-            String::new()
-        }
-    }
-
-    /// The code that matches the items from one on at `i`. The items that must be functions are added to `apart`.
-    fn code(&self, from: usize, name: &str, apart: &mut Vec<usize>) -> String {
-        let mut code = String::new();
-        let mut at = from;
-        while let Some(item) = self.items.get(at) {
-            let rest = &self.items[at + 1..];
-            at += 1;
-            match *item {
-                Item::Byte(set, Repeat::Once) => {
-                    let mut text: Vec<u8> = set.single().into_iter().collect();
-                    while let (false, Some(Item::Byte(set, Repeat::Once))) =
-                        (text.is_empty(), self.items.get(at))
-                    {
-                        let Some(byte) = set.single() else {
-                            break;
-                        };
-                        text.push(byte);
-                        at += 1;
-                    }
-                    match text.len() {
-                        0 | 1 => writeln!(
-                            code,
-                            "if i >= s.len() || !({}) {{ return None; }}\ni += 1;",
-                            set.test("s[i]")
-                        )
-                        .ok(),
-                        n => writeln!(
-                            code,
-                            "if !s[i..].starts_with({}) {{ return None; }}\ni += {n};",
-                            bytes(&text)
-                        )
-                        .ok(),
-                    };
-                }
-                Item::Byte(set, repeat) => {
-                    let after = first(rest);
-                    let settled = always(rest) || (!after.empty && !after.bytes.meets(set));
-                    let next = format!("{name}_{at}(s, i, trial)");
-                    let step = self.steps("1");
-                    let test = set.test("s[i]");
-                    if repeat == Repeat::Most(true) {
-                        writeln!(
-                            code,
-                            "if i >= s.len() || !({test}) {{ return None; }}\ni += 1;"
-                        )
-                        .ok();
-                    }
-                    match repeat {
-                        // As few as will do is none when anything does, and all when only what follows ends it.
-                        Repeat::Least if always(rest) => {}
-                        Repeat::Least if !settled => {
-                            apart.push(at);
-                            writeln!(code, "loop {{\n{step}if let Some(end) = {next} {{ return Some(end); }}\nif i >= s.len() || !({test}) {{ return None; }}\ni += 1;\n}}").ok();
-                            return code;
-                        }
-                        Repeat::Maybe if settled => {
-                            _ = writeln!(code, "if i < s.len() && {test} {{ i += 1; }}")
-                        }
-                        Repeat::Maybe => {
-                            apart.push(at);
-                            let taken = next.replace(", i,", ", i + 1,");
-                            writeln!(code, "if i < s.len() && {test} {{\nif let Some(end) = {taken} {{ return Some(end); }}\n}}").ok();
-                        }
-                        _ => {
-                            if !settled || self.counts {
-                                writeln!(code, "let low = i;").ok();
-                            }
-                            match set.not().single() {
-                                _ if set == Set::ALL => code.push_str("i = s.len();\n"),
-                                Some(end) => {
-                                    _ = writeln!(
-                                        code,
-                                        "i += find_byte(&s[i..], {end}).unwrap_or(s.len() - i);"
-                                    )
-                                }
-                                None => {
-                                    _ = writeln!(code, "while i < s.len() && {test} {{ i += 1; }}")
-                                }
-                            }
-                            code.push_str(&self.steps("i - low"));
-                            if !settled {
-                                apart.push(at);
-                                writeln!(code, "loop {{\n{step}if let Some(end) = {next} {{ return Some(end); }}\nif i == low {{ return None; }}\ni -= 1;\n}}").ok();
-                                return code;
-                            }
-                        }
-                    }
-                }
-                Item::Open(k) => _ = writeln!(code, "trial.captures[{k}].0 = i;"),
-                Item::Close(k) => _ = writeln!(code, "trial.captures[{k}].1 = i;"),
-                Item::Here(k) => _ = writeln!(code, "trial.captures[{k}] = (i, POSITION);"),
-                Item::Balance(open, close) => {
-                    let steps = self.steps("end.unwrap_or(s.len()) - i");
-                    writeln!(
-                        code,
-                        "let end = balance(s, i, {open}, {close});\n{steps}i = end?;"
-                    )
-                    .ok();
-                }
-                Item::Frontier(set) => {
-                    let (before, here) = (set.test("before"), set.test("here"));
-                    writeln!(
-                        code,
-                        "let before = if i == 0 {{ 0 }} else {{ s[i - 1] }};\nlet here = s.get(i).copied().unwrap_or(0);\nif {before} || !({here}) {{ return None; }}"
-                    )
-                    .ok();
-                }
-                Item::Again(k) => {
-                    let steps = self.steps("to - from");
-                    writeln!(code, "let (from, to) = trial.captures[{k}];\n{steps}if !s[i..].starts_with(&s[from..to]) {{ return None; }}\ni += to - from;").ok();
-                }
-                Item::End => code.push_str("if i != s.len() { return None; }\n"),
-            }
-        }
-        code.push_str("Some(i)\n");
-        code
-    }
-
-    /// The pattern as a type of the generated module.
-    fn print(&self, name: &str, text: &[u8]) -> String {
-        let n = self.captures.len();
-        let start = first(&self.items);
-        let mut next = match start.bytes.single() {
-            _ if self.anchored || start.empty => "Some(0)".to_owned(),
-            Some(byte) => format!("find_byte(&s[at..], {byte})"),
-            None => format!("s[at..].iter().position(|b| {})", start.bytes.test("*b")),
+            format!(
+                "s[at..].iter().position(|b| {})",
+                set_test(start.bytes, "*b")
+            )
         };
-        if start.at_end && !start.empty {
-            next.push_str(".or(Some(s.len() - at))");
+        if start.at_end {
+            base.push_str(".or_else(|| at_end.then_some(s.len() - at))");
         }
-        let lower = name.to_lowercase();
-        let mut apart = Vec::new();
-        let run = self.code(0, &lower, &mut apart);
-        let mut out = format!(
-            "/// {}\nstruct {name};\nimpl Pattern<{n}> for {name} {{\nconst ANCHORED: bool = {};\n#[inline(always)]\nfn next(s: &[u8], at: usize) -> Option<usize> {{\n{next}.map(|n| at + n)\n}}\n#[inline]\nfn run(s: &[u8], at: usize, trial: &mut Trial<{n}>) -> Option<usize> {{\nlet mut i = at;\n{run}}}\n}}\n",
-            text.escape_ascii(),
-            self.anchored,
-        );
-        let mut done = Vec::new();
-        while let Some(at) = apart.pop() {
-            if !done.contains(&at) {
-                done.push(at);
-                let rest = self.code(at, &lower, &mut apart);
-                writeln!(out, "fn {lower}_{at}(s: &[u8], mut i: usize, trial: &mut Trial<{n}>) -> Option<usize> {{\n{rest}}}").ok();
-            }
+        format!("{base}.map(|n| at + n)")
+    };
+    let lower = name.to_lowercase();
+    let mut apart = Vec::new();
+    let run = emit_ops(analyzed, counts, 0, &lower, &mut apart);
+    let parse_fuel = if counts {
+        analyzed.parse_fuel as usize
+    } else {
+        0
+    };
+    let mut out = format!(
+        "/// {}\nstruct {name};\nimpl Pattern<{n}> for {name} {{\nconst ANCHORED: bool = {};\nconst CAN_RECURSE: bool = {};\nconst PARSE_FUEL: usize = {parse_fuel};\n#[inline(always)]\nfn next(s: &[u8], at: usize, at_end: bool) -> Option<usize> {{\n{next_body}\n}}\n#[inline]\nfn run(s: &[u8], at: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\nlet mut i = at;\n{run}}}\n}}\n",
+        text.escape_ascii(),
+        analyzed.anchored,
+        analyzed.can_recurse,
+    );
+    let mut done = Vec::new();
+    while let Some(at) = apart.pop() {
+        if !done.contains(&at) {
+            done.push(at);
+            let rest = emit_ops(analyzed, counts, at, &lower, &mut apart);
+            writeln!(
+                out,
+                "fn {lower}_{at}(s: &[u8], mut i: usize, trial: &mut Trial<{n}>) -> Result<Option<usize>, PatternError> {{\n{rest}}}"
+            )
+            .ok();
         }
-        out
     }
+    out
 }
 
 impl Emit<'_, '_> {
-    /// The compiled form of a pattern: its type's name and what it captures. None if it is malformed: the library's own
-    /// search words the error.
-    fn pattern(&mut self, text: &Name, anchors: bool) -> Option<(String, Pattern)> {
+    /// The compiled form of a pattern: its type's name and its shared analysis. `None` if malformed so the runtime
+    /// library's lazy matcher reports the error at match time.
+    fn pattern(&mut self, text: &Name, anchors: bool) -> Option<(String, AnalyzedPattern)> {
         let key = (text.clone(), anchors);
         let known = self.patterns.iter().position(|(known, _)| *known == key);
-        let mut parsed = parse(text, anchors)?;
-        parsed.counts = self.options.fuel;
+        let parsed = AnalyzedPattern::parse(text, anchors)?;
         let i = known.unwrap_or(self.patterns.len());
         let name = format!("M{i}");
         if known.is_none() {
-            self.patterns.push((key, parsed.print(&name, text)));
+            self.patterns
+                .push((key, print_pattern(&parsed, self.options.fuel, &name, text)));
         }
-        Some((format!("{name}, {}", parsed.captures.len()), parsed))
+        Some((format!("{name}, {}", parsed.captures().len()), parsed))
     }
 
     /// `string.find`, `match` and `gsub` with a constant pattern.
@@ -535,20 +363,61 @@ impl Emit<'_, '_> {
             Some(_) => return None,
             None => false,
         };
-        let (form, pattern) = match plain {
-            true => {
-                let quoted = text
-                    .iter()
-                    .flat_map(|byte| match byte.is_ascii_alphanumeric() {
-                        true => vec![*byte],
-                        false => vec![b'%', *byte],
-                    });
-                self.pattern(&quoted.collect::<Vec<u8>>().into(), true)?
+        if find && (plain || luagee_core::pattern::is_plain(text)) {
+            if open || args.len() > 4 {
+                return None;
             }
-            false => self.pattern(text, true)?,
-        };
-        let whole = usize::from(!find && pattern.captures.is_empty());
-        let count = pattern.captures.len() + whole + if find { 2 } else { 0 };
+            let s = self.string_arg(&args[0], 0, site);
+            let from = match args.get(2) {
+                Some(from) if !from.ty.only(NIL) => {
+                    let from = self.argument(super::library::POSITION, Some(from), 2, site);
+                    format!("vm.offset({s}, {from})")
+                }
+                _ => "0".to_owned(),
+            };
+            self.text.vm = true;
+            if !plain {
+                let scan = luagee_core::fuel::string_plain_scan(text.len());
+                if scan > 0 {
+                    self.burn(scan as u32);
+                }
+            }
+            let fails = self.fails_at(site);
+            let found = self.temp();
+            self.line(&format!(
+                "let {found} = vm.find_plain_bytes({s}, {}, {from}){fails};",
+                bytes(text)
+            ));
+            let kept = 2usize.min(most.max(1));
+            let len = text.len();
+            let mut codes = vec![
+                "Value::int(at as i64 + 1)".to_owned(),
+                format!("Value::int(at as i64 + {len})"),
+            ];
+            codes.truncate(kept);
+            let given = self.temp();
+            let list = |codes: &[String]| {
+                codes
+                    .iter()
+                    .map(|code| format!("{code}, "))
+                    .collect::<String>()
+            };
+            self.line(&format!(
+                "let {given} = match {found} {{\nSome(at) => ({}),\nNone => ({}),\n}};",
+                list(&codes),
+                "NIL, ".repeat(kept)
+            ));
+            let vals = (0..kept).map(|i| Val {
+                code: format!("{given}.{i}"),
+                repr: Repr::Value,
+                ty: results.get(i),
+            });
+            return Some(Values::List(vals.collect()));
+        }
+        let (form, pattern) = self.pattern(text, true)?;
+        let captures = pattern.captures();
+        let whole = usize::from(!find && captures.is_empty());
+        let count = captures.len() + whole + if find { 2 } else { 0 };
         if (open && count > 1) || args.len() > 4 {
             // How many values there are shows.
             return None;
@@ -562,10 +431,11 @@ impl Emit<'_, '_> {
             _ => "0".to_owned(),
         };
         self.text.vm = true;
+        let fails = self.fails_at(site);
         let found = self.temp();
-        self.line(&format!("let {found} = vm.find_in::<{form}>({s}, {from});"));
-        // The end of the fuel may have ended it.
-        self.burn(0);
+        self.line(&format!(
+            "let {found} = vm.find_in::<{form}>({s}, {from}){fails};"
+        ));
         let kept = count.min(most.max(1));
         let mut codes = Vec::new();
         if find {
@@ -577,7 +447,7 @@ impl Emit<'_, '_> {
         if whole == 1 {
             codes.push(format!("vm.slice({s}, f.start, f.end)?"));
         }
-        for (k, position) in pattern.captures.iter().enumerate() {
+        for (k, position) in captures.iter().enumerate() {
             codes.push(match position {
                 true => format!("Value::int(f.captures[{k}].0 as i64 + 1)"),
                 false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)?"),
@@ -644,7 +514,7 @@ impl Emit<'_, '_> {
             }
         }
         let one = match kind.one_string() {
-            Some(by) => self.constant_replacement(by, &s, pattern.captures.len())?,
+            Some(by) => self.constant_replacement(by, &s, pattern.captures().len())?,
             None if kind.only(STR | NUM) => format!("vm.expand(out, {s}, {by}, f)"),
             None => {
                 self.text.depth = true;
@@ -709,14 +579,14 @@ impl Emit<'_, '_> {
     }
 
     /// Appends what one of the library's own string functions gives.
-    fn string_function(&self, by: &Ty, s: &str, pattern: &Pattern) -> Option<String> {
+    fn string_function(&self, by: &Ty, s: &str, pattern: &AnalyzedPattern) -> Option<String> {
         let (library, name) = lib::describe(Value::func(by.single()?.checked_sub(BUILTIN)?))?;
         let map = match (library, name) {
             ("string", "upper") => "u8::to_ascii_uppercase",
             ("string", "lower") => "u8::to_ascii_lowercase",
             _ => return None,
         };
-        let span = match pattern.captures.first() {
+        let span = match pattern.captures().first() {
             None => "(f.start, f.end)",
             Some(false) => "f.captures[0]",
             Some(true) => return None,
@@ -746,13 +616,15 @@ impl Emit<'_, '_> {
         let s = self.expr(s);
         let code = self.string_arg(&s, 0, &site);
         self.text.vm = true;
+        let fails = self.fails_at(&site);
         let at = self.temp();
         self.line(&format!("let mut {at} = 0;"));
-        let head = format!("while let Some(f) = vm.next_in::<{form}>({code}, &mut {at})");
+        let head = format!("while let Some(f) = vm.next_in::<{form}>({code}, &mut {at}){fails}");
         let mut vals = Vec::new();
+        let captures = pattern.captures();
         for i in 0..count {
-            let (code, ty) = match pattern.captures.get(i) {
-                None if i == 0 && pattern.captures.is_empty() => {
+            let (code, ty) = match captures.get(i) {
+                None if i == 0 && captures.is_empty() => {
                     (format!("vm.slice({code}, f.start, f.end)?"), Ty::STR)
                 }
                 None => ("NIL".to_owned(), Ty::NIL),
@@ -808,8 +680,8 @@ mod tests {
     use super::*;
 
     fn code(pattern: &[u8]) -> String {
-        parse(pattern, true)
-            .map(|parsed| parsed.print("M0", pattern))
+        AnalyzedPattern::parse(pattern, true)
+            .map(|parsed| print_pattern(&parsed, false, "M0", pattern))
             .unwrap_or_default()
     }
 
@@ -828,13 +700,25 @@ mod tests {
     #[test]
     fn a_malformed_pattern_is_left_to_the_library() {
         for pattern in [&b"("[..], b")", b"%", b"[a", b"%f", b"%1", b"(%1)", b"%bx"] {
-            assert!(parse(pattern, true).is_none(), "{}", pattern.escape_ascii());
+            assert!(
+                AnalyzedPattern::parse(pattern, true).is_none(),
+                "{}",
+                pattern.escape_ascii()
+            );
         }
     }
 
     #[test]
     fn a_set_keeps_its_first_bracket_and_reads_ranges() {
-        let (set, rest) = parse_set(b"]a-c-]x").expect("a set");
-        assert_eq!((set, rest), (Set::of(|b| b"]abc-".contains(&b)), &b"x"[..]));
+        let parsed = AnalyzedPattern::parse(b"[]a-c-]x", true).expect("valid set");
+        assert_eq!(
+            parsed.ops(),
+            &[
+                AnalyzedOp::Byte(0),
+                AnalyzedOp::Literal { start: 0, len: 1 },
+            ]
+        );
+        assert_eq!(parsed.byte_set(0), ByteSet::of(|b| b"]abc-".contains(&b)));
+        assert_eq!(parsed.literals(), b"x");
     }
 }

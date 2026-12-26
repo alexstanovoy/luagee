@@ -1,10 +1,22 @@
 //! Lua 5.1's patterns, as `lstrlib.c` matches them, with every step paid in fuel and the recursion bounded.
 
+mod form;
+
+pub use form::{
+    AnalyzedOp, AnalyzedPattern, CompiledPattern, FirstSet, PatternItem, Repeat, search_once,
+};
+
 use crate::Limit;
 use crate::work::{NoWork, Work, WorkSink};
 
 /// The most captures a pattern may have (Lua's `LUA_MAXCAPTURES`).
 pub const MAX_CAPTURES: usize = 32;
+
+/// Sentinel span end denoting a position capture `()`.
+pub const POSITION: usize = usize::MAX;
+
+/// Error raised when pattern backtracking exceeds `Limits::pattern_depth`.
+pub const ERR_PATTERN_TOO_COMPLEX: &str = "pattern too complex";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Capture {
@@ -16,6 +28,7 @@ pub enum Capture {
 }
 
 /// A pattern error: a message for the caller to raise, or a limit.
+#[derive(Debug)]
 pub enum PatternError {
     Message(&'static str),
     Limit(Limit),
@@ -76,6 +89,22 @@ impl CaptureBuf {
     #[inline(always)]
     fn set(&mut self, index: usize, cap: Capture) {
         self.captures[index] = cap;
+    }
+
+    /// Builds a capture buffer from analyzed `(start, end)` spans and per-capture position flags.
+    #[inline]
+    pub(crate) fn from_spans(spans: &[(usize, usize)], is_position: &[bool]) -> Self {
+        let mut buf = Self::new();
+        buf.len = is_position.len();
+        for (i, &position) in is_position.iter().enumerate() {
+            let (start, end) = spans[i];
+            buf.captures[i] = if position {
+                Capture::Position(start)
+            } else {
+                Capture::Span(start, end - start)
+            };
+        }
+        buf
     }
 }
 
@@ -157,17 +186,129 @@ const CLASS_SET: [[u64; 4]; 11] = {
     sets
 };
 
-/// Compiled 256-bit character set for `[...]` items.
-#[derive(Clone, Copy)]
-pub struct CharSet([u64; 4]);
+/// Compiled 256-bit byte set shared by `[...]` items, pattern analysis, and AOT pattern codegen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ByteSet(pub [u64; 4]);
 
-impl CharSet {
+/// Alias preserved for matcher call sites and tests.
+pub type CharSet = ByteSet;
+
+impl ByteSet {
+    pub const NONE: ByteSet = ByteSet([0; 4]);
+    pub const ALL: ByteSet = ByteSet([!0; 4]);
+
     #[inline(always)]
-    pub(crate) fn contains(&self, c: u8) -> bool {
-        (self.0[usize::from(c >> 6)] & (1u64 << (c & 63))) != 0
+    #[must_use]
+    pub const fn byte(b: u8) -> ByteSet {
+        let mut words = [0u64; 4];
+        words[(b >> 6) as usize] = 1u64 << (b & 63);
+        ByteSet(words)
     }
 
-    fn compile(pattern: &[u8], p: usize, end: usize, work: &mut impl WorkSink) -> Self {
+    #[must_use]
+    pub fn of(holds: impl Fn(u8) -> bool) -> ByteSet {
+        let mut bits = [0u64; 4];
+        for byte in 0..=255u8 {
+            if holds(byte) {
+                bits[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+            }
+        }
+        ByteSet(bits)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has(self, c: u8) -> bool {
+        (self.0[(c >> 6) as usize] & (1u64 << (c & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, c: u8) -> bool {
+        self.has(c)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn or(self, other: ByteSet) -> ByteSet {
+        ByteSet([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn not(self) -> ByteSet {
+        ByteSet([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn meets(self, other: ByteSet) -> bool {
+        ((self.0[0] & other.0[0])
+            | (self.0[1] & other.0[1])
+            | (self.0[2] & other.0[2])
+            | (self.0[3] & other.0[3]))
+            != 0
+    }
+
+    /// The unique byte in this set, if it has cardinality 1.
+    #[inline]
+    #[must_use]
+    pub const fn single(self) -> Option<u8> {
+        let count = self.0[0].count_ones()
+            + self.0[1].count_ones()
+            + self.0[2].count_ones()
+            + self.0[3].count_ones();
+        if count != 1 {
+            return None;
+        }
+        if self.0[0] != 0 {
+            Some(self.0[0].trailing_zeros() as u8)
+        } else if self.0[1] != 0 {
+            Some(64 + self.0[1].trailing_zeros() as u8)
+        } else if self.0[2] != 0 {
+            Some(128 + self.0[2].trailing_zeros() as u8)
+        } else {
+            Some(192 + self.0[3].trailing_zeros() as u8)
+        }
+    }
+
+    /// `%d` and its like; any other byte stands for itself.
+    #[inline]
+    #[must_use]
+    pub const fn class(letter: u8) -> ByteSet {
+        let spec = CLASS_SPEC[letter as usize];
+        if spec == 0 {
+            return ByteSet::byte(letter);
+        }
+        let words = CLASS_SET[(spec & !CLASS_NEG).trailing_zeros() as usize];
+        let set = ByteSet(words);
+        if (spec & CLASS_NEG) != 0 {
+            set.not()
+        } else {
+            set
+        }
+    }
+
+    /// Contiguous inclusive byte ranges covering all bytes in this set.
+    #[must_use]
+    pub fn ranges(self) -> Vec<(u8, u8)> {
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        for byte in 0..=255u8 {
+            if self.has(byte) {
+                match ranges.last_mut() {
+                    Some((_, high)) if *high + 1 == byte => *high = byte,
+                    _ => ranges.push((byte, byte)),
+                }
+            }
+        }
+        ranges
+    }
+
+    pub(crate) fn compile(pattern: &[u8], p: usize, end: usize, work: &mut impl WorkSink) -> Self {
         let mut i = p + 1;
         let mut negate = false;
         if pattern[i] == b'^' {
@@ -225,8 +366,75 @@ impl CharSet {
                 *w = !*w;
             }
         }
-        CharSet(bits)
+        ByteSet(bits)
     }
+}
+
+/// First position of `byte` in `s`, scanning 32 bytes at a time.
+#[inline(always)]
+#[must_use]
+pub fn find_byte(s: &[u8], byte: u8) -> Option<usize> {
+    let mut before = 0;
+    for block in s.chunks_exact(32) {
+        let mut found = false;
+        for &b in block {
+            found |= b == byte;
+        }
+        if found {
+            break;
+        }
+        before += 32;
+    }
+    s[before..]
+        .iter()
+        .position(|&b| b == byte)
+        .map(|at| before + at)
+}
+
+/// `%bxy` with a fuel step cap: returns `(end, scanned_steps)`.
+///
+/// When `s[at] != open`, returns `(None, 0)`. Otherwise scans at most `limit` bytes after `at`; if `s` extends past
+/// `at + 1 + limit` without closing, returns `(None, limit.saturating_add(1))` so charging `scanned_steps` fails fuel.
+#[inline]
+#[must_use]
+pub fn balance_bounded(
+    s: &[u8],
+    at: usize,
+    open: u8,
+    close: u8,
+    limit: usize,
+) -> (Option<usize>, usize) {
+    if s.get(at) != Some(&open) {
+        return (None, 0);
+    }
+    let mut depth = 1usize;
+    let start = at + 1;
+    let max_end = start.saturating_add(limit).min(s.len());
+    let mut i = start;
+    while i < max_end {
+        let byte = s[i];
+        if byte == close {
+            depth -= 1;
+            if depth == 0 {
+                return (Some(i + 1), i - at);
+            }
+        } else if byte == open {
+            depth += 1;
+        }
+        i += 1;
+    }
+    if max_end < s.len() {
+        (None, limit.saturating_add(1))
+    } else {
+        (None, s.len() - start)
+    }
+}
+
+/// `%bxy`: the end of what is balanced from `at` (unbounded, used when fuel is disabled).
+#[inline]
+#[must_use]
+pub fn balance(s: &[u8], at: usize, open: u8, close: u8) -> Option<usize> {
+    balance_bounded(s, at, open, close, s.len()).0
 }
 
 /// Precompiled single-byte matcher for repeated items (`*`, `+`, `-`) and unanchored prefiltering.

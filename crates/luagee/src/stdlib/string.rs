@@ -12,7 +12,7 @@ use luagee_core::format::{
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    CaptureBuf, FirstItem, Matcher, PatternError, is_plain_with_work, knuth_morris_pratt, run_find,
+    CaptureBuf, CompiledPattern, PatternError, is_plain_with_work, knuth_morris_pratt, search_once,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
@@ -310,19 +310,43 @@ pub(crate) fn pattern_error_to_lua(vm: &mut Vm, error: PatternError) -> LuaError
     }
 }
 
-pub(crate) fn matcher<'a>(
-    vm: &Vm,
-    source: &'a [u8],
-    pattern: &'a [u8],
-) -> Matcher<'a, WorkRecorder> {
-    Matcher::with_work(
+pub(crate) fn compile_pattern(
+    vm: &mut Vm,
+    pattern: &[u8],
+    anchors: bool,
+) -> Result<CompiledPattern, LuaError> {
+    let mut fuel = vm.heap.fuel.left;
+    let limit = vm.heap.fuel.limit;
+    let res = CompiledPattern::parse_metered(pattern, anchors, &mut fuel, limit, &mut WorkRecorder);
+    vm.heap.fuel.left = fuel;
+    res.map_err(|e| pattern_error_to_lua(vm, e))
+}
+
+pub(crate) fn search_compiled(
+    vm: &mut Vm,
+    compiled: &CompiledPattern,
+    source: &[u8],
+    pattern: &[u8],
+    from: usize,
+    anchors: bool,
+    check_captures: bool,
+) -> Result<Option<(usize, usize, CaptureBuf)>, LuaError> {
+    let mut fuel = vm.heap.fuel.left;
+    let limit = vm.heap.fuel.limit;
+    let max_depth = vm.limits.pattern_depth;
+    let res = compiled.search(
         source,
         pattern,
-        vm.limits.pattern_depth,
-        vm.heap.fuel.left,
-        vm.heap.fuel.limit,
-        WorkRecorder,
-    )
+        from,
+        anchors,
+        check_captures,
+        max_depth,
+        &mut fuel,
+        limit,
+        &mut WorkRecorder,
+    );
+    vm.heap.fuel.left = fuel;
+    res.map_err(|e| pattern_error_to_lua(vm, e))
 }
 
 fn find_with_ids(
@@ -330,21 +354,25 @@ fn find_with_ids(
     source_id: LocalHandle,
     pattern_id: LocalHandle,
     init: usize,
-    anchored: bool,
+    anchors: bool,
     check_captures: bool,
 ) -> Result<Option<(usize, usize, CaptureBuf)>, LuaError> {
-    let (outcome, fuel_left, captures) = {
-        let mut m = matcher(vm, vm.heap.string(source_id), vm.heap.string(pattern_id));
-        let outcome = run_find(&mut m, init, anchored, check_captures);
-        let fuel_left = m.fuel;
-        let captures = matches!(outcome, Ok(Some(_))).then(|| m.take_captures());
-        (outcome, fuel_left, captures)
-    };
-    vm.heap.fuel.left = fuel_left;
-    let Some((start, end)) = outcome.map_err(|e| pattern_error_to_lua(vm, e))? else {
-        return Ok(None);
-    };
-    Ok(Some((start, end, captures.expect("captures on match"))))
+    let mut fuel = vm.heap.fuel.left;
+    let limit = vm.heap.fuel.limit;
+    let max_depth = vm.limits.pattern_depth;
+    let outcome = search_once(
+        vm.heap.string(source_id),
+        vm.heap.string(pattern_id),
+        init,
+        anchors,
+        check_captures,
+        max_depth,
+        &mut fuel,
+        limit,
+        &mut WorkRecorder,
+    );
+    vm.heap.fuel.left = fuel;
+    outcome.map_err(|e| pattern_error_to_lua(vm, e))
 }
 
 fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
@@ -385,9 +413,7 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
             None => vm.results_slots(&[SlotVal::Nil]),
         };
     }
-    let anchored = vm.heap.string(pattern_id).first() == Some(&b'^');
-    let Some((start, end, captures)) =
-        find_with_ids(vm, source_id, pattern_id, init, anchored, true)?
+    let Some((start, end, captures)) = find_with_ids(vm, source_id, pattern_id, init, true, true)?
     else {
         return vm.results_slots(&[SlotVal::Nil]);
     };
@@ -468,7 +494,7 @@ pub(crate) fn gsub_sync(
     if max <= 0 {
         return Ok((checked_string_identity(vm, source_id)?, 0));
     }
-    let p = usize::from(anchored);
+    let compiled = compile_pattern(vm, pattern, true)?;
     let repl_str = match replacement {
         SlotVal::String(r) => Some(vm.heap.string_arc(r)),
         _ => None,
@@ -477,82 +503,41 @@ pub(crate) fn gsub_sync(
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
-        let mut m = matcher(vm, source, pattern);
-        let first = if anchored {
-            FirstItem::None
-        } else {
-            let res = m.prepare_unanchored();
-            vm.heap.fuel.left = m.fuel;
-            res.map_err(|e| pattern_error_to_lua(vm, e))?
-        };
         let mut s = 0usize;
         let mut last_copied = 0usize;
         let mut count = 0i64;
         while count < max {
-            let end = match first {
-                FirstItem::ExactSingle(pred) => {
-                    m.clear_captures();
-                    m.fuel = vm.heap.fuel.left;
-                    let hit = m.skip_to(s, pred);
-                    vm.heap.fuel.left = m.fuel;
-                    let Some(hit) = hit.map_err(|e| pattern_error_to_lua(vm, e))? else {
-                        break;
-                    };
-                    s = hit;
-                    Some(hit + 1)
-                }
-                FirstItem::Prefix(pred) => {
-                    m.fuel = vm.heap.fuel.left;
-                    let hit = m.skip_to(s, pred);
-                    vm.heap.fuel.left = m.fuel;
-                    let Some(hit) = hit.map_err(|e| pattern_error_to_lua(vm, e))? else {
-                        break;
-                    };
-                    s = hit;
-                    m.fuel = vm.heap.fuel.left;
-                    let outcome = m.run(s, 0);
-                    vm.heap.fuel.left = m.fuel;
-                    outcome.map_err(|e| pattern_error_to_lua(vm, e))?
-                }
-                FirstItem::None => {
-                    m.fuel = vm.heap.fuel.left;
-                    let outcome = m.run(s, p);
-                    vm.heap.fuel.left = m.fuel;
-                    outcome.map_err(|e| pattern_error_to_lua(vm, e))?
-                }
+            let Some((start, end, captures)) =
+                search_compiled(vm, &compiled, source, pattern, s, true, false)?
+            else {
+                break;
             };
-            if let Some(end) = end {
-                if s > last_copied {
-                    out.extend(vm, &source[last_copied..s])?;
-                }
-                count += 1;
-                add_value_sync(
-                    vm,
-                    out,
-                    source,
-                    m.captures(),
-                    s,
-                    end,
-                    replacement,
-                    repl_str.as_deref().map(|bytes| (bytes, &mut has_pct)),
-                )?;
-                if end > s {
-                    s = end;
-                    last_copied = end;
-                } else if s < source.len() {
-                    out.push(vm, source[s])?;
-                    s += 1;
-                    last_copied = s;
-                } else {
-                    last_copied = source.len();
-                    break;
-                }
-            } else if s < source.len() {
-                s += 1;
+            if start > last_copied {
+                out.extend(vm, &source[last_copied..start])?;
+            }
+            count += 1;
+            vm.charge_fuel(1)?;
+            add_value_sync(
+                vm,
+                out,
+                source,
+                &captures,
+                start,
+                end,
+                replacement,
+                repl_str.as_deref().map(|bytes| (bytes, &mut has_pct)),
+            )?;
+            if end > start {
+                s = end;
+                last_copied = end;
+            } else if start < source.len() {
+                out.push(vm, source[start])?;
+                s = start + 1;
+                last_copied = s;
             } else {
+                last_copied = source.len();
                 break;
             }
-            vm.charge_fuel(1)?;
             if anchored {
                 break;
             }

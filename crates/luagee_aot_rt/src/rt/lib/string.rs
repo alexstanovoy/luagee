@@ -1,19 +1,19 @@
 //! The string library: the interpreter's pattern engine and number rendering over this runtime's strings.
 
-use luagee_core::Limit;
 use luagee_core::format::{
     FormatStep, PadPlan, Spec, format_char_byte, next_format_step, quoted_byte, quoted_len,
     render_number,
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    CaptureBuf, FirstItem, Matcher, PatternError, is_plain, knuth_morris_pratt, run_find,
+    CaptureBuf, CompiledPattern, PatternError, is_plain, knuth_morris_pratt, search_once,
 };
 use luagee_core::string::{
-    self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
-    ResolvedCapture, build_rep, byte_at, byte_range, find_plain_short, find_start,
-    format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture, sub_range,
+    self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
+    find_plain_short, find_start, format_invalid_replacement, rep_total_len, resolve_capture,
+    resolve_gsub_capture, sub_range,
 };
+use luagee_core::work::NoWork;
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
@@ -39,24 +39,6 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 ];
 
 impl Vm {
-    /// The interpreter's matcher, with the fuel there is.
-    fn matcher<'a>(&self, source: &'a [u8], pattern: &'a [u8]) -> Matcher<'a> {
-        let left = u64::try_from(self.fuel.left()).unwrap_or(0);
-        Matcher::new(
-            source,
-            pattern,
-            self.x.limits.pattern_depth,
-            left,
-            Limit::FuelPerCall,
-        )
-    }
-
-    /// Takes back what a matcher left.
-    #[inline]
-    fn matched(&self, m: &Matcher<'_>) {
-        self.fuel.fill(m.fuel as i64);
-    }
-
     /// A string of some length may be made of another. It is paid for as it is allocated.
     #[inline]
     fn check_copy(&mut self, length: usize) -> R<()> {
@@ -127,17 +109,13 @@ impl Vm {
         byte_at(bytes.len(), i).map(|at| bytes[at])
     }
 
-    fn pattern_error(&mut self, e: PatternError) -> Thrown {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pattern_error(&mut self, e: PatternError) -> Thrown {
         match e {
             PatternError::Message(message) => self.error(message),
             PatternError::Limit(limit) => self.end(limit),
         }
-    }
-
-    /// What a matcher failed with: what it spent until then is spent.
-    fn failed(&mut self, m: &Matcher<'_>, e: PatternError) -> Thrown {
-        self.matched(m);
-        self.pattern_error(e)
     }
 
     /// The first match of a pattern from a byte offset: where, and its captures.
@@ -146,18 +124,25 @@ impl Vm {
         s: Value,
         p: Value,
         from: usize,
-        anchored: bool,
+        anchors: bool,
         check: bool,
     ) -> R<Option<(usize, usize, CaptureBuf)>> {
         let (mut a, mut b) = ([0; 8], [0; 8]);
-        let mut m = self.matcher(self.bytes(s, &mut a), self.bytes(p, &mut b));
-        let found = run_find(&mut m, from, anchored, check);
-        self.matched(&m);
-        let captures = m.take_captures();
-        match found {
-            Ok(found) => Ok(found.map(|(start, end)| (start, end, captures))),
-            Err(e) => Err(self.pattern_error(e)),
-        }
+        let max_depth = self.x.limits.pattern_depth;
+        let found = self.with_core_fuel(|fuel| {
+            search_once(
+                self.bytes(s, &mut a),
+                self.bytes(p, &mut b),
+                from,
+                anchors,
+                check,
+                max_depth,
+                &mut fuel.left,
+                fuel.limit,
+                &mut NoWork,
+            )
+        });
+        found.map_err(|e| self.pattern_error(e))
     }
 
     /// Capture `i`, or the whole match when the pattern has none.
@@ -246,61 +231,57 @@ impl Vm {
         mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
     ) -> R<i64> {
         let anchored = pattern.first() == Some(&b'^');
-        let mut m = self.matcher(source, pattern);
-        let first = match anchored {
-            true => FirstItem::None,
-            false => {
-                let prepared = m.prepare_unanchored();
-                prepared.map_err(|e| self.failed(&m, e))?
-            }
-        };
+        let compiled = self
+            .with_core_fuel(|fuel| {
+                CompiledPattern::parse_metered(
+                    pattern,
+                    true,
+                    &mut fuel.left,
+                    fuel.limit,
+                    &mut NoWork,
+                )
+            })
+            .map_err(|e| self.pattern_error(e))?;
+        let max_depth = self.x.limits.pattern_depth;
         let (mut s, mut copied, mut count) = (0, 0, 0);
         while count < max {
-            let end = match first {
-                FirstItem::None => m.run(s, usize::from(anchored)),
-                FirstItem::ExactSingle(pred) | FirstItem::Prefix(pred) => {
-                    m.clear_captures();
-                    let hit = m.skip_to(s, pred);
-                    match hit.map_err(|e| self.failed(&m, e))? {
-                        None => break,
-                        Some(hit) => {
-                            s = hit;
-                            match first {
-                                FirstItem::ExactSingle(_) => Ok(Some(hit + 1)),
-                                _ => m.run(hit, 0),
-                            }
-                        }
-                    }
-                }
+            let found = self
+                .with_core_fuel(|fuel| {
+                    compiled.search(
+                        source,
+                        pattern,
+                        s,
+                        true,
+                        false,
+                        max_depth,
+                        &mut fuel.left,
+                        fuel.limit,
+                        &mut NoWork,
+                    )
+                })
+                .map_err(|e| self.pattern_error(e))?;
+            let Some((start, end, captures)) = found else {
+                break;
             };
-            match end.map_err(|e| self.failed(&m, e))? {
-                Some(end) => {
-                    self.matched(&m);
-                    self.spend(1_u64);
-                    self.add(out, &source[copied..s])?;
-                    count += 1;
-                    replace(self, out, m.captures(), [s, end])?;
-                    self.burn(0)?;
-                    m.fuel = self.fuel.left() as u64;
-                    copied = end;
-                    if end > s {
-                        s = end;
-                    } else if s < source.len() {
-                        self.add(out, &source[s..=s])?;
-                        s += 1;
-                        copied = s;
-                    } else {
-                        break;
-                    }
-                }
-                None if s < source.len() => s += 1,
-                None => break,
+            self.spend(1_u64);
+            self.add(out, &source[copied..start])?;
+            count += 1;
+            replace(self, out, &captures, [start, end])?;
+            self.burn(0)?;
+            copied = end;
+            if end > start {
+                s = end;
+            } else if start < source.len() {
+                self.add(out, &source[start..=start])?;
+                s = start + 1;
+                copied = s;
+            } else {
+                break;
             }
             if anchored {
                 break;
             }
         }
-        self.matched(&m);
         if count > 0 {
             self.add(out, &source[copied..])?;
         }
@@ -340,35 +321,109 @@ impl Vm {
         Ok(())
     }
 
-    /// `string.gsub` with a replacement string.
+    /// `string.gsub` with a replacement string (borrows `s`, `p`, and `by` directly without copying).
     pub fn gsub_str(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
-        self.substitute(
-            [s, p, by],
-            max,
-            |vm, out, [source, by], captures, [start, end]| {
-                vm.pay(fuel::string_gsub_replacement(by.len()))?;
-                for piece in ReplacementIter::new(by) {
-                    match piece {
-                        ReplacementPiece::Literal(lit) => vm.add(out, lit)?,
-                        ReplacementPiece::Byte(byte) => vm.add(out, &[byte])?,
-                        ReplacementPiece::Capture(digit) => {
-                            match resolve_gsub_capture(captures, digit, start, end)
-                                .map_err(|msg| vm.error(msg))?
-                            {
-                                ResolvedCapture::Span(at, to) => {
-                                    vm.spend(fuel::copy_bytes(to - at));
-                                    vm.add(out, &source[at..to])?;
-                                }
-                                ResolvedCapture::Position(p) => {
-                                    vm.add_number(out, (p + 1) as f64)?
-                                }
-                            }
-                        }
-                    }
+        self.check_length(self.str_len(s))?;
+        if max <= 0 {
+            return Ok((s, 0));
+        }
+        let anchored = self.bytes(p, &mut [0; 8]).first() == Some(&b'^');
+        let compiled = self
+            .with_core_fuel(|fuel| {
+                CompiledPattern::parse_metered(
+                    self.bytes(p, &mut [0; 8]),
+                    true,
+                    &mut fuel.left,
+                    fuel.limit,
+                    &mut NoWork,
+                )
+            })
+            .map_err(|e| self.pattern_error(e))?;
+        let max_depth = self.x.limits.pattern_depth;
+        let len = self.str_len(s);
+        let by_len = self.str_len(by);
+        self.with_text(|vm, out| {
+            let (mut at, mut copied, mut count) = (0, 0, 0);
+            while count < max {
+                let found = vm
+                    .with_core_fuel(|fuel| {
+                        let (mut a, mut b) = ([0; 8], [0; 8]);
+                        compiled.search(
+                            vm.bytes(s, &mut a),
+                            vm.bytes(p, &mut b),
+                            at,
+                            true,
+                            false,
+                            max_depth,
+                            &mut fuel.left,
+                            fuel.limit,
+                            &mut NoWork,
+                        )
+                    })
+                    .map_err(|e| vm.pattern_error(e))?;
+                let Some((start, end, captures)) = found else {
+                    break;
+                };
+                vm.spend(1_u64);
+                vm.add_part(out, s, copied, start)?;
+                count += 1;
+                vm.expand_capture_buf(out, s, by, by_len, &captures, start, end)?;
+                vm.burn(0)?;
+                copied = end;
+                if end > start {
+                    at = end;
+                } else if start < len {
+                    vm.add_part(out, s, start, start + 1)?;
+                    at = start + 1;
+                    copied = at;
+                } else {
+                    break;
                 }
-                Ok(())
-            },
-        )
+                if anchored {
+                    break;
+                }
+            }
+            if count > 0 {
+                vm.add_part(out, s, copied, len)?;
+            }
+            let result = if count == 0 { s } else { vm.finished(out)? };
+            Ok((result, count))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_capture_buf(
+        &mut self,
+        out: &mut Text,
+        s: Value,
+        by: Value,
+        by_len: usize,
+        captures: &CaptureBuf,
+        start: usize,
+        end: usize,
+    ) -> R<()> {
+        self.pay(fuel::string_gsub_replacement(by_len))?;
+        let mut at = 0;
+        loop {
+            let mut scratch = [0; 8];
+            let rest = &self.bytes(by, &mut scratch)[at..];
+            let Some(plain) = rest.iter().position(|&b| b == b'%') else {
+                return self.add_unpaid(out, by, at, at + rest.len());
+            };
+            let next = rest.get(plain + 1).copied().unwrap_or(0);
+            self.add_unpaid(out, by, at, at + plain)?;
+            at = (at + plain + 2).min(by_len);
+            let Some(digit) = next.checked_sub(b'0').filter(|d| *d <= 9) else {
+                self.add(out, &[next])?;
+                continue;
+            };
+            match resolve_gsub_capture(captures, digit, start, end)
+                .map_err(|msg| self.error(msg))?
+            {
+                ResolvedCapture::Span(from, to) => self.add_part(out, s, from, to)?,
+                ResolvedCapture::Position(pos) => self.add_number(out, (pos + 1) as f64)?,
+            }
+        }
     }
 
     /// `string.rep`.
@@ -441,19 +496,51 @@ impl Vm {
         Ok(self.string(reversed))
     }
 
+    /// Where a plain byte slice first occurs, from a byte offset.
+    pub fn find_plain_bytes(&mut self, s: Value, needle: &[u8], from: usize) -> R<Option<usize>> {
+        let length = needle.len();
+        if length > PLAIN_STACK_LEN {
+            self.admit(length.saturating_mul(size_of::<usize>()))?;
+        }
+        let len = self.str_len(s);
+        let Some(rem) = len.checked_sub(from) else {
+            return Ok(None);
+        };
+        self.pay(fuel::string_plain_find(rem, length))?;
+        let mut scratch = [0; 8];
+        let source = &self.bytes(s, &mut scratch)[from..];
+        let at = if length == 0 {
+            Some(0)
+        } else if length == 1 {
+            luagee_core::pattern::find_byte(source, needle[0])
+        } else if length <= PLAIN_STACK_LEN {
+            find_plain_short(source, needle)
+        } else if length > source.len() {
+            None
+        } else {
+            knuth_morris_pratt(source, needle, &mut vec![0; length])
+        };
+        Ok(at.map(|at| from + at))
+    }
+
     /// Where a plain string first occurs, from a byte offset.
     pub fn find_plain(&mut self, s: Value, needle: Value, from: usize) -> R<Option<usize>> {
         let length = self.str_len(needle);
         if length > PLAIN_STACK_LEN {
             self.admit(length.saturating_mul(size_of::<usize>()))?;
         }
-        let (mut a, mut b) = ([0; 8], [0; 8]);
-        let (source, needle) = (self.bytes(s, &mut a), self.bytes(needle, &mut b));
-        let Some(source) = source.get(from..) else {
+        let len = self.str_len(s);
+        let Some(rem) = len.checked_sub(from) else {
             return Ok(None);
         };
-        self.spend(fuel::string_plain_find(source.len(), length));
-        let at = if length <= PLAIN_STACK_LEN {
+        self.pay(fuel::string_plain_find(rem, length))?;
+        let (mut a, mut b) = ([0; 8], [0; 8]);
+        let (source, needle) = (&self.bytes(s, &mut a)[from..], self.bytes(needle, &mut b));
+        let at = if length == 0 {
+            Some(0)
+        } else if length == 1 {
+            luagee_core::pattern::find_byte(source, needle[0])
+        } else if length <= PLAIN_STACK_LEN {
             find_plain_short(source, needle)
         } else if length > source.len() {
             None
@@ -571,8 +658,7 @@ fn find_or_match(vm: &mut Vm, a: Args, find: bool) -> R<usize> {
             None => vm.ret(a, &[NIL]),
         };
     }
-    let anchored = vm.bytes(p, &mut [0; 8]).first() == Some(&b'^');
-    let Some((start, end, captures)) = vm.find_from(s, p, from, anchored, true)? else {
+    let Some((start, end, captures)) = vm.find_from(s, p, from, true, true)? else {
         return vm.ret(a, &[NIL]);
     };
     if !find {

@@ -31,3 +31,10 @@ impl WorkSink for NoWork {
     #[inline(always)]
     fn visit(&mut self, _work: Work, _units: usize) {}
 }
+
+impl<W: WorkSink + ?Sized> WorkSink for &mut W {
+    #[inline(always)]
+    fn visit(&mut self, work: Work, units: usize) {
+        (**self).visit(work, units);
+    }
+}

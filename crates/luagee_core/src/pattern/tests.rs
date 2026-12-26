@@ -108,7 +108,7 @@ fn compiled_sets_match_the_bytewise_parser_for_every_byte() {
         b"[\x3e-\xc1]",
         b"[z-a%-]",
     ] {
-        let end = class_end(pattern, 0, &mut work).ok().expect("valid set");
+        let end = class_end(pattern, 0, &mut work).expect("valid set");
         let compiled = CharSet::compile(pattern, 0, end, &mut work);
         for byte in u8::MIN..=u8::MAX {
             assert_eq!(
@@ -132,4 +132,198 @@ fn compiled_sets_match_the_bytewise_parser_for_every_byte() {
             }
         }
     }
+}
+
+#[test]
+fn analyzed_pattern_matches_matcher_on_results_and_captures() {
+    use super::{AnalyzedPattern, Capture, CompiledPattern, run_find, search_once};
+    let cases: &[(&[u8], &[u8], bool)] = &[
+        (b"aaaaaa abc123 bbb", b"%a+%d", true),
+        (b"aaaaaa abc123 bbb", b"%f[%w]abc", true),
+        (b"aaaaaa abc123 bbb", b"abc", true),
+        (b"   hello world   ", b"^%s*(.-)%s*$", true),
+        (b"k12=34", b"k(%d+)=(%d+)", true),
+        (b"\"quoted\" rest", b"\"([^\"]*)\"", true),
+        (b"hello world", b"()(%w+)()", true),
+        (b"x(a(b)c)y", b"%b()", true),
+        (b"ababab", b"(%a%a)%1%1", true),
+        (b"aaabaa", b"(a*)b%1", true),
+        (b"abc", b"$", true),
+        (b"^abc", b"^a", false),
+        (b"[]a-c-]x", b"[]a-c-]x", true),
+        (b"abc", b"[^%a%A]", true),
+        (b"aaab", b"a*ab", true),
+        (b"aaab", b"a-b", true),
+        (b"a", b"(a?)(a*)", true),
+        (b"aaa", b"(a-)(a*)", true),
+    ];
+    for &(source, pattern, anchors) in cases {
+        let parsed = AnalyzedPattern::parse(pattern, anchors)
+            .unwrap_or_else(|| panic!("expected valid pattern: {}", pattern.escape_ascii()));
+        let mut a_fuel = 100_000;
+        let analyzed = parsed
+            .search(source, 0, 200, &mut a_fuel, Limit::FuelPerCall, &mut NoWork)
+            .expect("analyzed search");
+
+        let mut m = Matcher::new(source, pattern, 200, 100_000, Limit::FuelPerCall);
+        let anchored = anchors && pattern.first() == Some(&b'^');
+        let expected = run_find(&mut m, 0, anchored, true).expect("matcher search");
+
+        match (analyzed, expected) {
+            (None, None) => {}
+            (Some((as_, ae, acaps)), Some((ms, me))) => {
+                assert_eq!((as_, ae), (ms, me), "span for {}", pattern.escape_ascii());
+                assert_eq!(acaps.len(), m.captures().len());
+                for i in 0..acaps.len() {
+                    let ac = acaps.get(i);
+                    let mc = m.captures().get(i);
+                    let same = match (ac, mc) {
+                        (Some(Capture::Span(a, b)), Some(Capture::Span(c, d))) => (a, b) == (c, d),
+                        (Some(Capture::Position(a)), Some(Capture::Position(b))) => a == b,
+                        _ => false,
+                    };
+                    assert!(
+                        same,
+                        "capture {i} for {}: {ac:?} != {mc:?}",
+                        pattern.escape_ascii()
+                    );
+                }
+            }
+            (a, b) => panic!(
+                "mismatch for {}: analyzed={:?} matcher={:?}",
+                pattern.escape_ascii(),
+                a.map(|(s, e, _)| (s, e)),
+                b
+            ),
+        }
+
+        // Verify search_once matches AnalyzedPattern::search with identical fuel consumption.
+        let mut once_fuel = 100_000;
+        let once = search_once(
+            source,
+            pattern,
+            0,
+            anchors,
+            true,
+            200,
+            &mut once_fuel,
+            Limit::FuelPerCall,
+            &mut NoWork,
+        )
+        .expect("search_once");
+        assert_eq!(once.is_some(), expected.is_some());
+        assert_eq!(once_fuel + parsed.parse_fuel, a_fuel);
+
+        let mut c_fuel = 100_000;
+        let compiled = CompiledPattern::parse_metered(
+            pattern,
+            anchors,
+            &mut c_fuel,
+            Limit::FuelPerCall,
+            &mut NoWork,
+        )
+        .expect("compiled pattern");
+        assert!(compiled.is_analyzed());
+    }
+}
+
+#[test]
+fn analyzed_pattern_enforces_exact_steps_and_recursion_depth() {
+    use super::{AnalyzedPattern, search_once};
+
+    // Depth release on greedy backtrack: a*ab needs depth 2 (fails at 1, succeeds at 2).
+    let greedy = AnalyzedPattern::parse(b"a*ab", true).expect("valid");
+    let mut fuel = 100;
+    assert!(matches!(
+        greedy.search(b"aab", 0, 1, &mut fuel, Limit::FuelPerCall, &mut NoWork),
+        Err(PatternError::Message("pattern too complex"))
+    ));
+    let mut fuel = 100;
+    let found = greedy
+        .search(b"aab", 0, 2, &mut fuel, Limit::FuelPerCall, &mut NoWork)
+        .expect("depth 2 succeeds");
+    assert_eq!(found.map(|(s, e, _)| (s, e)), Some((0, 3)));
+    let exact_steps = 100 - fuel;
+    let mut exact = exact_steps;
+    assert!(
+        greedy
+            .search(b"aab", 0, 2, &mut exact, Limit::FuelPerCall, &mut NoWork)
+            .expect("exact fuel succeeds")
+            .is_some()
+    );
+    assert_eq!(exact, 0);
+    let mut short = exact_steps - 1;
+    assert!(matches!(
+        greedy.search(b"aab", 0, 2, &mut short, Limit::FuelPerCall, &mut NoWork),
+        Err(PatternError::Limit(Limit::FuelPerCall))
+    ));
+
+    // Zero pattern_depth rejects even trivial matches.
+    let simple = AnalyzedPattern::parse(b"a", true).expect("valid");
+    let mut fuel = 100;
+    assert!(matches!(
+        simple.search(b"a", 0, 0, &mut fuel, Limit::FuelPerCall, &mut NoWork),
+        Err(PatternError::Message("pattern too complex"))
+    ));
+
+    // Deep optional backtracking chain hits pattern_depth = 200.
+    let mut opt_pat = b"a?".repeat(250);
+    opt_pat.push(b'b');
+    let opt_src = vec![b'a'; 250];
+    let parsed_opt = AnalyzedPattern::parse(&opt_pat, true).expect("valid optional chain");
+    let mut fuel = 100_000;
+    assert!(matches!(
+        parsed_opt.search(&opt_src, 0, 200, &mut fuel, Limit::FuelPerCall, &mut NoWork),
+        Err(PatternError::Message("pattern too complex"))
+    ));
+
+    // Malformed patterns return None from parse and preserve lazy errors through search_once.
+    for malformed in [
+        &b"("[..],
+        b")",
+        b"%",
+        b"[a",
+        b"[a-%]",
+        b"%f",
+        b"%1",
+        b"(%1)",
+        b"%bx",
+    ] {
+        assert!(
+            AnalyzedPattern::parse(malformed, true).is_none(),
+            "expected malformed: {}",
+            malformed.escape_ascii()
+        );
+    }
+    let mut fuel = 100;
+    assert!(
+        search_once(
+            b"x",
+            b"a[",
+            0,
+            true,
+            true,
+            200,
+            &mut fuel,
+            Limit::FuelPerCall,
+            &mut NoWork
+        )
+        .expect("lazy miss does not error")
+        .is_none()
+    );
+    let mut fuel = 100;
+    assert!(matches!(
+        search_once(
+            b"a",
+            b"a[",
+            0,
+            true,
+            true,
+            200,
+            &mut fuel,
+            Limit::FuelPerCall,
+            &mut NoWork
+        ),
+        Err(PatternError::Message("malformed pattern (missing ']')"))
+    ));
 }
