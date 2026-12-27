@@ -316,22 +316,6 @@ impl Vm {
         None
     }
 
-    /// The one string that stands for every equal one as a table key.
-    /// Every string is interned on creation, so every string value is already canonical.
-    #[inline(always)]
-    pub fn canonical(&mut self, s: Value) -> R<Value> {
-        debug_assert_ne!(self.strs[s.at()].hash, 0);
-        Ok(s)
-    }
-
-    /// The canonical form of a long string that is already some table's key.
-    /// Every string is interned on creation, so every string value is already canonical.
-    #[inline(always)]
-    pub fn find_canonical(&self, s: Value) -> Option<Value> {
-        debug_assert_ne!(self.strs[s.at()].hash, 0);
-        Some(s)
-    }
-
     /// Frees the strings the collector did not reach, and links the others again. The program's own constants, first
     /// in the arena, stay: the bytes they have elsewhere are given besides.
     pub(super) fn sweep_strings(&mut self, epoch: u8) -> (Lives, isize) {
@@ -361,12 +345,6 @@ impl Vm {
                 Found::Dead(0)
             });
         (lives, lasting)
-    }
-
-    /// Pure byte equality for internal compiler guards and chunk dispatch (never charges fuel).
-    #[inline]
-    pub fn bytes_eq(&self, a: Value, b: Value) -> bool {
-        a == b
     }
 
     #[inline]

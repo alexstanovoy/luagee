@@ -477,7 +477,7 @@ impl Emit<'_, '_> {
             text.depth = true;
             text.throws = true;
             head.push_str(
-                "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > CALL_DEPTH { return Err(Thrown); }\n",
+                "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { return Err(Thrown); }\n",
             );
         }
         let framed = self.most_slots > 0;
@@ -2081,18 +2081,26 @@ impl Emit<'_, '_> {
                 out.push_str("vm: &mut Vm, ");
             }
             if text.depth {
-                out.push_str("d: u64, ");
+                if text.is_async {
+                    out.push_str("mut d: u64, ");
+                } else {
+                    out.push_str("d: u64, ");
+                }
             }
             writeln!(out, "{}) -> {ret} {{", text.head).ok();
             if text.is_async {
                 out.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
             }
             let mut body = text.body.clone();
-            // A frame too large for the stack a call is given counts as several.
+            // A frame too large for the stack a call is given counts as several native frames (without distorting logical depth).
             let extra =
                 (body.matches("let ").count() as u32 / FRAME).saturating_sub(crate::rt::CALL);
             if text.depth && extra > 0 {
-                writeln!(out, "let d = d + {extra}u64;").ok();
+                if text.is_async {
+                    writeln!(out, "d = d.saturating_add(({extra}u64) << 32);").ok();
+                } else {
+                    writeln!(out, "let d = d.saturating_add(({extra}u64) << 32);").ok();
+                }
             }
             if unrolls && copy == 0 {
                 for kind in ["c", "t"] {
@@ -2503,7 +2511,7 @@ impl Emit<'_, '_> {
         texts: &HashMap<(FuncId, bool), Text>,
     ) {
         // A call in tail position leaves this function's native frame where it is: the larger, the fewer.
-        let price = (1 + body.matches("let ").count() as u32 / FRAME).min(crate::rt::CALL);
+        let price = (1 + body.matches("let ").count() as u32 / 16).min(crate::rt::CALL);
         let mut rest = body;
         while let Some(at) = rest.find(MARK) {
             out.push_str(&rest[..at]);
@@ -2537,7 +2545,7 @@ impl Emit<'_, '_> {
                         if kind == "t" {
                             write!(out, "d + (({price}u64) << 32), ").ok()
                         } else {
-                            write!(out, "d + CALL as u64, ").ok()
+                            write!(out, "d + (((CALL as u64) << 32) | CALL as u64), ").ok()
                         };
                     }
                 }

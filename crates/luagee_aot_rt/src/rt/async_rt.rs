@@ -14,7 +14,7 @@ use super::facts::{PASSED_OUT, RAISED, Way};
 pub use super::share::Body;
 use super::share::{Lent, Shared};
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, Step, Vm};
+use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, STACK_LIMIT, Step, Vm};
 
 /// Where a coroutine's code finds the [`Vm`] while it runs: the one place all coroutines share, which names the cell
 /// the state is in. That changes only when code that holds the state itself, no cell, resumes a coroutine; coroutines
@@ -80,6 +80,8 @@ pub struct Thread {
     /// What the code that made it knows: `Called`: whom it calls; `All`: also that nobody asks for the calls in it, nor
     /// does it keep any while it waits.
     trust: Trust,
+    /// Native stack frames (in units of `CALL`) above this coroutine's resume base when suspended.
+    yield_frames: u16,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -102,6 +104,7 @@ impl Thread {
             top: BOTTOM,
             at: BOTTOM as u32,
             trust: Trust::None,
+            yield_frames: 0,
             mark: 0,
             round: 0,
             code: 0,
@@ -181,14 +184,25 @@ pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
 pub fn resume(cx: &Cx, co: Value, a: Args) -> R<Result<usize, Value>> {
     let cell = cx.cell();
     let mut vm = cell.borrow_mut();
-    vm.pay(1_u64)?;
-    let mut run = match vm.begin(co, a)? {
-        Ok(run) => run,
-        Err(refused) => return Ok(Err(refused)),
+    vm.enter_c()?;
+    let begun = vm.pay(1_u64).and_then(|()| vm.begin(co, a));
+    let mut run = match begun {
+        Ok(Ok(run)) => run,
+        Ok(Err(refused)) => {
+            vm.leave_c();
+            return Ok(Err(refused));
+        }
+        Err(thrown) => {
+            vm.leave_c();
+            return Err(thrown);
+        }
     };
     drop(vm);
     let polled = advance(&mut run.body);
-    cell.borrow_mut().settle(run, polled)
+    let mut vm = cell.borrow_mut();
+    let res = vm.settle(run, polled);
+    vm.leave_c();
+    res
 }
 
 /// Calls the function `coroutine.wrap` made for a coroutine.
@@ -254,19 +268,21 @@ async fn enter(
 ) -> R<usize> {
     enum Entered {
         Done(usize),
-        Running(Body, Code, Args, u32, Trust),
+        Running(Body, Code, Args, u32, u32, Trust),
     }
     let entered = cx.with(|vm| {
-        let depth = vm.depth;
-        if check && depth >= CALL_DEPTH {
+        let (depth, stack_depth) = (vm.depth, vm.stack_depth);
+        if check && (depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT) {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
-        let deeper = if protect || (check && !vm.is_lua_func(f)) {
+        let is_lua = vm.is_lua_func(f);
+        let deeper = if protect || (check && !is_lua) {
             CALL
         } else {
             0
         };
+        let stack_deeper = if check && !is_lua { CALL } else { 0 };
         let trust = std::mem::take(&mut vm.x.trust);
         let way = if vouched {
             Way::Compiled
@@ -276,21 +292,25 @@ async fn enter(
         };
         let Some(body) = vm.body_of(cx, f, a, way) else {
             vm.depth = depth + deeper;
+            vm.stack_depth = stack_depth + stack_deeper;
             let n = vm.call(f, a);
-            (vm.depth, vm.x.trust) = (depth, trust);
+            (vm.depth, vm.stack_depth, vm.x.trust) = (depth, stack_depth, trust);
             return n.map(Entered::Done);
         };
         let code = vm.count_code(vm.funcs[f.at()].proto, size_of_val(&*body))?;
-        (vm.top, vm.depth) = (a.base + a.n, depth + deeper);
-        Ok(Entered::Running(body, code, a, depth, trust))
+        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
+        (vm.top, vm.depth, vm.stack_depth) =
+            (a.base + a.n, depth + deeper, stack_depth + stack_deeper);
+        Ok(Entered::Running(body, code, a, depth, stack_offset, trust))
     })?;
     match entered {
         Entered::Done(n) => Ok(n),
-        Entered::Running(body, code, a, depth, trust) => {
+        Entered::Running(body, code, a, depth, stack_offset, trust) => {
             let n = body.await;
             cx.with(|vm| {
                 vm.drop_code(code);
-                (vm.top, vm.depth) = (a.base, depth);
+                let restored_stack = vm.x.resume_base.saturating_add(stack_offset);
+                (vm.top, vm.depth, vm.stack_depth) = (a.base, depth, restored_stack);
                 vm.x.trust = trust;
             });
             n
@@ -387,7 +407,9 @@ struct Run {
     body: Option<Body>,
     from: u32,
     depth: u32,
-    tail_depth: u32,
+    stack_depth: u32,
+    prev_resume_base: u32,
+    new_resume_base: u32,
     trust: Trust,
     /// Its calls are the ones under way as long as it runs.
     traced: bool,
@@ -466,33 +488,34 @@ impl Vm {
     /// Runs a coroutine until it yields or ends. The values at `a` go in, those it gives take their place; an error
     /// it ends with is the inner `Err`.
     pub fn resume(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
-        self.pay(1_u64)?;
-        let mut run = match self.begin(co, a)? {
-            Ok(run) => run,
-            Err(refused) => return Ok(Err(refused)),
-        };
-        // The place's own cell is free unless this code was itself called by a coroutine, which holds it.
-        let polled = match self.x.home.take() {
-            Some(cell) => {
-                let polled = self.lend(&cell, &mut run.body);
-                self.x.home = Some(cell);
-                polled
-            }
-            None => {
-                let place = self.shared_place();
-                let cell = self
-                    .x
-                    .cells
-                    .pop()
-                    .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
-                let outer = place.0.replace(cell.clone());
-                let polled = self.lend(&cell, &mut run.body);
-                place.0.replace(outer);
-                self.x.cells.push(cell);
-                polled
-            }
-        };
-        self.settle(run, polled)
+        self.with_c(|vm| {
+            vm.pay(1_u64)?;
+            let mut run = match vm.begin(co, a)? {
+                Ok(run) => run,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            // The place's own cell is free unless this code was itself called by a coroutine, which holds it.
+            let polled = match vm.x.home.take() {
+                Some(cell) => {
+                    let polled = vm.lend(&cell, &mut run.body);
+                    vm.x.home = Some(cell);
+                    polled
+                }
+                None => {
+                    let place = vm.shared_place();
+                    let cell =
+                        vm.x.cells
+                            .pop()
+                            .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
+                    let outer = place.0.replace(cell.clone());
+                    let polled = vm.lend(&cell, &mut run.body);
+                    place.0.replace(outer);
+                    vm.x.cells.push(cell);
+                    polled
+                }
+            };
+            vm.settle(run, polled)
+        })
     }
 
     /// Runs a coroutine's code with the state in a cell. What stays the same for long is swapped, and what was written
@@ -505,13 +528,13 @@ impl Vm {
             exchange(self, &mut inner);
             (inner.seed, inner.debt) = (self.seed, self.debt);
             inner.fuel.fill(self.fuel.left());
-            (inner.top, inner.depth, inner.tail_depth) = (self.top, self.depth, self.tail_depth);
+            (inner.top, inner.depth, inner.stack_depth) = (self.top, self.depth, self.stack_depth);
             std::mem::swap(&mut inner.stack, &mut self.stack);
         }
         let polled = advance(body);
         let mut inner = cell.borrow_mut();
         exchange(self, &mut inner);
-        (self.debt, self.top) = (inner.debt, inner.top);
+        (self.debt, self.top, self.stack_depth) = (inner.debt, inner.top, inner.stack_depth);
         self.fuel.fill(inner.fuel.left());
         std::mem::swap(&mut inner.stack, &mut self.stack);
         polled
@@ -561,15 +584,31 @@ impl Vm {
             given.base,
             &self.stack[a.base..a.base + a.n],
         );
-        let (mut body, depth, tail_depth) = (None, self.depth, self.tail_depth);
+        let (mut body, depth, stack_depth) = (None, self.depth, self.stack_depth);
+        let yield_frames = thread.yield_frames;
+        let next_stack_depth = stack_depth.saturating_add(CALL);
+        let needed_stack = if thread.body.is_none() {
+            next_stack_depth
+        } else {
+            next_stack_depth.saturating_add(u32::from(yield_frames).saturating_mul(CALL))
+        };
+        if needed_stack > STACK_LIMIT {
+            self.x.threads[co.at()].status = Status::Dead;
+            self.empty_thread(co);
+            return Ok(Err(self.str(b"stack overflow")));
+        }
+        let thread = &mut self.x.threads[co.at()];
         std::mem::swap(&mut body, &mut thread.body);
         let mut started = NIL;
         if body.is_none() {
-            let (f, created) = self.start(co, given, a)?;
+            let (f, created) = self.start(co, given, a, next_stack_depth)?;
             started = f;
             body = Some(created);
+        } else {
+            self.stack_depth = needed_stack;
         }
         let x = &mut *self.x;
+        let prev_resume_base = std::mem::replace(&mut x.resume_base, next_stack_depth);
         (x.nesting, x.transfer) = (x.nesting + 1, given);
         let from = std::mem::replace(&mut x.current, co.at() as u32);
         let trust = std::mem::take(&mut x.trust);
@@ -590,7 +629,9 @@ impl Vm {
             body,
             from,
             depth,
-            tail_depth,
+            stack_depth,
+            prev_resume_base,
+            new_resume_base: next_stack_depth,
             trust,
             traced,
             at: a,
@@ -644,7 +685,13 @@ impl Vm {
     /// The first resume: starts the coroutine's function, rooting it at the bottom only if it cannot tail-call away.
     /// Its arguments are at `a` as well, where they came from.
     #[inline(never)]
-    fn start(&mut self, co: Value, given: Args, a: Args) -> R<(Value, Body)> {
+    fn start(
+        &mut self,
+        co: Value,
+        given: Args,
+        a: Args,
+        next_stack_depth: u32,
+    ) -> R<(Value, Body)> {
         let place = self.shared_place();
         let f = self.x.threads[co.at()].function;
         let guessed = self.guessed_code_of(f);
@@ -667,7 +714,7 @@ impl Vm {
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
         self.depth = self.x.base_depth;
-        self.tail_depth = self.tail_depth.saturating_add(1);
+        self.stack_depth = next_stack_depth;
         let thread = &mut self.x.threads[co.at()];
         // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
         thread.function = Value(guessed as u64);
@@ -680,8 +727,15 @@ impl Vm {
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
+        let yield_frames = if polled.is_pending() {
+            (self.stack_depth.saturating_sub(run.new_resume_base) / CALL).min(u32::from(u16::MAX))
+                as u16
+        } else {
+            0
+        };
         self.depth = run.depth;
-        self.tail_depth = run.tail_depth;
+        self.stack_depth = run.stack_depth;
+        self.x.resume_base = run.prev_resume_base;
         let ended = match polled {
             Poll::Pending => Ok(self.x.transfer),
             Poll::Ready(Ok(n)) => {
@@ -712,7 +766,8 @@ impl Vm {
             &thread.stack[out.base..out.base + out.n],
         );
         if polled.is_pending() {
-            (thread.status, thread.at) = (Status::Suspended, out.base as u32);
+            (thread.status, thread.at, thread.yield_frames) =
+                (Status::Suspended, out.base as u32, yield_frames);
             std::mem::swap(&mut thread.body, &mut run.body);
         } else {
             thread.status = Status::Dead;

@@ -75,13 +75,7 @@ impl Vm {
 
     /// `rawget` with a key that is no number: the value, and its place among the hash entries if it is there.
     #[inline]
-    pub fn get_entry(&self, t: Value, mut key: Value) -> (Value, usize) {
-        if key.is_long() {
-            let Some(known) = self.find_canonical(key) else {
-                return (NIL, usize::MAX);
-            };
-            key = known;
-        }
+    pub fn get_entry(&self, t: Value, key: Value) -> (Value, usize) {
         let table = &self.tables[t.at()];
         if table.has_slots()
             && let Some(slot) = self.slot_of(table.layout, key)
@@ -162,10 +156,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn put_far(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
-        if key.is_long() {
-            key = self.canonical(key)?;
-        }
+    fn put_far(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         let table = self.t(t);
         if table.has_slots()
             && let Some(slot) = self.slot_of(table.layout, key)

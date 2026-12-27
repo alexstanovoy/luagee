@@ -162,17 +162,21 @@ fn check_function(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn create(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let f = check_function(vm, a)?;
-    let co = vm.new_thread(f)?;
-    vm.ret(a, &[co])
+    vm.with_c(|vm| {
+        let f = check_function(vm, a)?;
+        let co = vm.new_thread(f)?;
+        vm.ret(a, &[co])
+    })
 }
 
 fn wrap(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let f = check_function(vm, a)?;
-    let co = vm.new_thread(f)?;
-    vm.pay(luagee_core::fuel::CLOSURE_COST)?;
-    let step = vm.native("", "wrap", [co, NIL, NIL]);
-    vm.ret(a, &[step])
+    vm.with_c(|vm| {
+        let f = check_function(vm, a)?;
+        let co = vm.new_thread(f)?;
+        vm.pay(luagee_core::fuel::CLOSURE_COST)?;
+        let step = vm.native("", "wrap", [co, NIL, NIL]);
+        vm.ret(a, &[step])
+    })
 }
 
 fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
@@ -185,6 +189,9 @@ fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    if vm.x.c_depth >= super::super::MAX_C_DEPTH {
+        return Err(vm.error("C stack overflow"));
+    }
     let co = check_thread(vm, a)?;
     let given = Args {
         base: a.base + 1,

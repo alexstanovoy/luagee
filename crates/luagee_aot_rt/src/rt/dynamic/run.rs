@@ -10,7 +10,7 @@ use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
 use super::super::lib::{LOADED as MODULES, LOADING};
 use super::super::share::Shared;
-use super::super::{CALL, CALL_DEPTH, Func, NIL, Step, Value, Vm, num};
+use super::super::{CALL, CALL_DEPTH, Func, NIL, STACK_LIMIT, Step, Value, Vm, num};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
 use super::{LOADED, Rest, unit_of};
 
@@ -55,6 +55,9 @@ struct Activation {
     /// The arguments beyond its parameters.
     rest: Args,
     depth: u32,
+    stack_depth: u32,
+    /// Offset of `stack_depth` above `vm.x.resume_base` (for resyncing across coroutine yields).
+    stack_offset: u32,
     after: After,
     /// Of one of the program's own functions: the variables there is one of in the program are others here.
     fresh: bool,
@@ -68,15 +71,15 @@ struct Activation {
 
 /// Calls a function of a unit.
 pub(super) fn enter(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
-    let depth = vm.depth + CALL;
-    let activation = Activation::begin(vm, me, a, depth, Way::Evaluated)?;
+    let (depth, stack_depth) = (vm.depth + CALL, vm.stack_depth + CALL);
+    let activation = Activation::begin(vm, me, a, depth, stack_depth, Way::Evaluated)?;
     activation.finish_all(vm)
 }
 
 /// The same for one of the program's own.
 pub(super) fn evaluate(vm: &mut Vm, me: Value, a: Args, way: Way) -> R<usize> {
-    let depth = vm.depth + CALL;
-    let activation = Activation::begin(vm, me, a, depth, way)?;
+    let (depth, stack_depth) = (vm.depth + CALL, vm.stack_depth + CALL);
+    let activation = Activation::begin(vm, me, a, depth, stack_depth, way)?;
     activation.finish_all(vm)
 }
 
@@ -94,8 +97,8 @@ pub(super) fn enter_suspendable(cx: Cx, me: Value, a: Args) -> Body {
 pub(super) fn evaluate_suspendable(cx: Cx, me: Value, a: Args, way: Way) -> Body {
     Box::pin(async move {
         let begun = cx.with(|vm| {
-            let depth = vm.depth + CALL;
-            Activation::begin(vm, me, a, depth, way)
+            let (depth, stack_depth) = (vm.depth + CALL, vm.stack_depth + CALL);
+            Activation::begin(vm, me, a, depth, stack_depth, way)
         });
         begun?.finish_all_suspendable(cx).await
     })
@@ -140,16 +143,25 @@ impl Activation {
                 Next::Returned(n) => return Ok(n),
                 Next::Call(f, a) => {
                     let given = async_rt::call_any(&cx, f, a).await;
-                    cx.with(|vm| self.returned(vm, given))?
+                    cx.with(|vm| {
+                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        self.returned(vm, given)
+                    })?
                 }
                 Next::Compiled(f, a) => {
                     let given = async_rt::call(&cx, f, a).await;
-                    cx.with(|vm| self.returned(vm, given))?
+                    cx.with(|vm| {
+                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        self.returned(vm, given)
+                    })?
                 }
                 Next::Metamethod(step) => {
                     let site = self.site();
                     let value = async_rt::finish(&cx, step, &site).await?;
-                    cx.with(|vm| self.told(vm, value))?
+                    cx.with(|vm| {
+                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        self.told(vm, value)
+                    })?
                 }
             }
         }
@@ -193,8 +205,15 @@ impl Vm {
 
 impl Activation {
     /// Lays out a call's arguments as the function's variables. What it takes no parameter for stays below them.
-    fn begin(vm: &mut Vm, me: Value, a: Args, depth: u32, way: Way) -> R<Activation> {
-        if depth > CALL_DEPTH {
+    fn begin(
+        vm: &mut Vm,
+        me: Value,
+        a: Args,
+        depth: u32,
+        stack_depth: u32,
+        way: Way,
+    ) -> R<Activation> {
+        if depth > CALL_DEPTH || stack_depth > STACK_LIMIT {
             return Err(Thrown);
         }
         let (unit, function) = unit_of(vm, me)?;
@@ -219,6 +238,7 @@ impl Activation {
         vm.adjust(base, params)?;
         // It lives as long as it runs, whoever else lets it go.
         vm.push(me)?;
+        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
         Ok(Activation {
             unit,
             function,
@@ -227,6 +247,8 @@ impl Activation {
             home: a.base,
             rest,
             depth,
+            stack_depth,
+            stack_offset,
             after: After::Nothing,
             fresh: way == Way::Afresh,
             odd: false,
@@ -238,6 +260,9 @@ impl Activation {
     /// Takes a call over from compiled code. What it was left at has given its results: they lie on top of what the
     /// function holds, as they do after the instruction before the one to go on with.
     fn go_on(vm: &mut Vm, rest: Rest) -> R<Activation> {
+        let depth = rest.depth as u32;
+        let stack_depth = (rest.depth >> 32) as u32;
+        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
         let activation = Activation {
             unit: vm.own_unit(rest.function)?,
             function: 0,
@@ -245,7 +270,9 @@ impl Activation {
             base: rest.base,
             home: rest.base,
             rest: rest.extra,
-            depth: rest.depth,
+            depth,
+            stack_depth,
+            stack_offset,
             after: After::Nothing,
             fresh: false,
             odd: false,
@@ -341,7 +368,6 @@ impl Activation {
                 vm.poll_openly(&[])?;
             }
             if let Some(next) = self.step(vm, op)? {
-                vm.depth = self.depth;
                 return Ok(next);
             }
         }
@@ -514,7 +540,8 @@ impl Activation {
                     true => loaded,
                     false => {
                         vm.depth = self.depth;
-                        let made = vm.load_module(name, function);
+                        vm.stack_depth = self.stack_depth;
+                        let made = vm.require_own_module(name, function);
                         made.map_err(|e| vm.at(e, &self.site()))?
                     }
                 };
@@ -588,7 +615,11 @@ impl Activation {
         self.after = after;
         match step {
             Step::Value(value) => self.take(vm, value),
-            Step::Call(..) => Ok(Some(Next::Metamethod(step))),
+            Step::Call(..) => {
+                vm.depth = self.depth;
+                vm.stack_depth = self.stack_depth;
+                Ok(Some(Next::Metamethod(step)))
+            }
         }
     }
 
@@ -628,6 +659,7 @@ impl Activation {
             step => {
                 self.after = After::Join(first, count);
                 vm.depth = self.depth;
+                vm.stack_depth = self.stack_depth;
                 Ok(Some(Next::Metamethod(step)))
             }
         }
@@ -644,6 +676,8 @@ impl Activation {
             vm.stack[at] = NIL;
         }
         self.after = After::Results(at, want);
+        vm.depth = self.depth;
+        vm.stack_depth = self.stack_depth;
         Next::Call(f, arguments(vm, at))
     }
 
@@ -689,6 +723,8 @@ impl Activation {
                 true => self.clear_frame(vm, a),
                 false => a,
             };
+            let packed = u64::from(self.depth) | (u64::from(self.stack_depth) << 32);
+            vm.set_tail_depth(f, packed, CALL);
             return Ok(Some(Next::Call(f, a)));
         }
         let own = vm.funcs[f.at()].proto < LOADED;
@@ -702,6 +738,8 @@ impl Activation {
                 true => self.clear_frame(vm, a),
                 false => a,
             };
+            let packed = u64::from(self.depth) | (u64::from(self.stack_depth) << 32);
+            vm.set_tail_depth(f, packed, CALL);
             return Ok(Some(Next::Compiled(f, a)));
         }
         vm.stack.copy_within(a.base..a.base + a.n, self.home);
@@ -710,7 +748,7 @@ impl Activation {
             n: a.n,
         };
         let suspends = self.suspends;
-        *self = Activation::begin(vm, f, a, self.depth, way)?;
+        *self = Activation::begin(vm, f, a, self.depth, self.stack_depth, way)?;
         self.suspends = suspends;
         Ok(None)
     }

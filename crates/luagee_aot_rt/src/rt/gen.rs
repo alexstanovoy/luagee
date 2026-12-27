@@ -401,6 +401,13 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
         vm.x.explaining = Explaining::Printing;
     }
     vm.fuel.fill(settings.fuel);
+    let base_depth =
+        (super::CALL_DEPTH / super::CALL).saturating_sub(settings.limits.call_depth) * super::CALL;
+    vm.depth = base_depth;
+    vm.stack_depth = base_depth;
+    vm.x.base_depth = base_depth;
+    vm.x.resume_base = base_depth;
+    vm.x.c_depth = 1;
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
     let main = Value::func(program.main_index);
     let outcome = vm

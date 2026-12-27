@@ -292,20 +292,21 @@ impl Emit<'_, '_> {
 
     /// `coroutine.yield` where the function can be suspended: what the next resume brings takes the values' place.
     fn pause(&mut self, args: Values, results: &Many) -> Values {
+        self.text.depth = true;
         let known = if let Values::List(vals) = &args {
             Some(vals.len().to_string())
         } else {
             None
         };
         let (base, n) = self.on_top(args);
-        let (at, count) = (self.temp(), self.temp());
+        let (at, count, d0) = (self.temp(), self.temp(), self.temp());
         let sent = known.unwrap_or(n);
         if self.options.fuel {
             let fails = self.fails();
             self.line(&format!("vm.pay_transfer({sent}){fails};"));
         }
         self.line(&format!(
-            "let {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = vm.passed();"
+            "let {d0} = vm.resume_offset(d);\nvm.stack_depth = (d >> 32) as u32;\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\nlet {count} = vm.passed();"
         ));
         self.given(&at, &count, results)
     }
@@ -426,7 +427,11 @@ impl Emit<'_, '_> {
             p.protecting = Some(site.to_owned());
             let given = match known {
                 Some(g) => {
-                    p.line("let d = d + CALL as u64;");
+                    if p.twin {
+                        p.line("let mut d = d + CALL as u64;");
+                    } else {
+                        p.line("let d = d + CALL as u64;");
+                    }
                     p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM), None)
                 }
                 None => p.call_protected(f, args, id, suspends, count <= 2),
@@ -548,7 +553,8 @@ impl Emit<'_, '_> {
         ));
         let outcome = match suspends {
             true => {
-                self.line(&format!("{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"));
+                let d0 = self.temp();
+                self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\n{end}"));
                 "r".to_owned()
             }
             false => {
@@ -728,7 +734,7 @@ impl Emit<'_, '_> {
             let code = self.value(f);
             let recorded = self.records(id);
             self.enter_any(f, id, site, recorded);
-            self.pass_depth();
+            self.pass_depth(&code);
             self.clear_dynamic_tail(f, id, &code);
             let fails = self.fails_at(site);
             let ty = results.get(0);
@@ -759,8 +765,8 @@ impl Emit<'_, '_> {
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
         let recorded = self.records(id) && (named.is_none() || self.flow.is_untold(id));
         self.enter_any(f, id, site, recorded);
-        self.pass_depth();
         let code = self.value(f);
+        self.pass_depth(&code);
         self.clear_dynamic_tail(f, id, &code);
         let count = self.temp();
         let fails = self.fails_at(site);
@@ -771,11 +777,12 @@ impl Emit<'_, '_> {
             None => (String::new(), ""),
         };
         if suspends {
+            let d0 = self.temp();
             let call = match library {
                 Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
                 _ => format!("call{any}(&cx, {code}, {a})"),
             };
-            self.line(&format!("{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};"));
+            self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\n{end}let {count} = r{fails};"));
         } else if self.twin && library == Some(("", "wrap")) {
             self.line(&format!("{trust}drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};\nvm.top = {a}.base;"));
         } else if let (Some(function), true) = (
@@ -924,9 +931,9 @@ impl Emit<'_, '_> {
     }
 
     /// Tells a function called through its value how deep it is: its entry adds a call, too much for a tail call.
-    fn pass_depth(&mut self) {
+    fn pass_depth(&mut self, callee: &str) {
         self.line(&if self.in_tail {
-            format!("vm.set_tail_depth(d, {MARK}d{END});")
+            format!("vm.set_tail_depth({callee}, d, {MARK}d{END});")
         } else {
             "vm.set_depth(d);".to_owned()
         });
@@ -1173,7 +1180,11 @@ impl Emit<'_, '_> {
         self.text.throws = true;
         let call = format!("{MARK}a{f}{END}{})", names.concat());
         let site = if self.in_tail { "" } else { site };
-        let given_back = "cell = cx.cell();\nvm = cell.borrow_mut();";
+        let d0 = self.temp();
+        let given_back = format!(
+            "cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});"
+        );
+        self.line(&format!("let {d0} = vm.resume_offset(d);"));
         if self.plan.funcs[f].recursive {
             // On a cycle of calls no code can be a part of its caller's.
             let (boxed, code) = (self.temp(), self.temp());
@@ -1418,7 +1429,7 @@ impl Emit<'_, '_> {
             String::new()
         };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.set_depth(d);\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x})){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
@@ -1538,10 +1549,7 @@ impl Emit<'_, '_> {
         self.line(&format!("let mut {choice} = [NIL; 2];"));
         for (text, known) in known {
             let key = self.key(text);
-            let same = match text.len() > crate::rt::INTERNED {
-                true => format!("vm.bytes_eq({given}, {key})"),
-                false => format!("{given} == {key}"),
-            };
+            let same = format!("{given} == {key}");
             self.line(&format!("if {same} {{"));
             if self.options.fuel {
                 let compile_fuel = match known {

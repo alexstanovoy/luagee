@@ -258,7 +258,15 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<R
     let mut uncharged = 0usize;
     loop {
         vm.pay(1_u64)?;
-        let piece = match vm.nested_quick(reader, &[]) {
+        let needs_c = vm.needs_caller_c_depth(reader);
+        if needs_c {
+            vm.enter_c()?;
+        }
+        let called = vm.nested_quick(reader, &[]);
+        if needs_c {
+            vm.leave_c();
+        }
+        let piece = match called {
             Ok(piece) => piece,
             Err(thrown) => return vm.caught(thrown).map(Err),
         };
@@ -313,46 +321,50 @@ fn do_file(vm: &mut Vm, a: Args) -> R<usize> {
     let found = find(vm, &name, false).map_err(|reason| vm.error(reason))?;
     let f = load_found(vm, found, &name)?;
     let f = f.map_err(|message| not_loaded(vm, &name, &message))?;
-    let results = vm.nested(f, Args { base: a.base, n: 0 });
+    let results = vm.native_nested(f, Args { base: a.base, n: 0 });
     results.map_err(|e| vm.nowhere(e))
 }
 
 /// `package.loaders[1]`.
 fn search_preloaded(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let name = file_name(vm, a)?;
-    let package = lib::library("package").unwrap_or(NIL);
-    let preload = vm.get_field(package, "preload");
-    if !preload.is_table() {
-        return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
-    }
-    let loader = vm.get(preload, vm.arg(a, 0));
-    if loader != NIL {
-        return vm.ret(a, &[loader]);
-    }
-    let text = format_no_preload(&name);
-    vm.ret_str(a, text.as_bytes())
+    vm.with_c(|vm| {
+        let name = file_name(vm, a)?;
+        let package = lib::library("package").unwrap_or(NIL);
+        let preload = vm.get_field(package, "preload");
+        if !preload.is_table() {
+            return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
+        }
+        let loader = vm.get(preload, vm.arg(a, 0));
+        if loader != NIL {
+            return vm.ret(a, &[loader]);
+        }
+        let text = format_no_preload(&name);
+        vm.ret_str(a, text.as_bytes())
+    })
 }
 
 /// `package.loaders[2]`.
 fn search_files(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let name = file_name(vm, a)?;
-    if name.len() > ModuleName::MAX_LENGTH
-        && let Err(message) = module_name(&name)
-    {
-        return vm.ret_str(a, format!("\n\t{message}").as_bytes());
-    }
-    let path = module_path(&name);
-    let found = match find(vm, &path, true) {
-        Ok(found) => found,
-        Err(reason) => {
-            let text = format_loader_miss(&path, &reason);
-            return vm.ret_str(a, text.as_bytes());
+    vm.with_c(|vm| {
+        let name = file_name(vm, a)?;
+        if name.len() > ModuleName::MAX_LENGTH
+            && let Err(message) = module_name(&name)
+        {
+            return vm.ret_str(a, format!("\n\t{message}").as_bytes());
         }
-    };
-    match load_found(vm, found, &path)? {
-        Ok(f) => vm.ret(a, &[f]),
-        Err(message) => Err(not_loaded(vm, &name, &message)),
-    }
+        let path = module_path(&name);
+        let found = match find(vm, &path, true) {
+            Ok(found) => found,
+            Err(reason) => {
+                let text = format_loader_miss(&path, &reason);
+                return vm.ret_str(a, text.as_bytes());
+            }
+        };
+        match load_found(vm, found, &path)? {
+            Ok(f) => vm.ret(a, &[f]),
+            Err(message) => Err(not_loaded(vm, &name, &message)),
+        }
+    })
 }
 
 fn require(vm: &mut Vm, a: Args) -> R<usize> {
@@ -388,7 +400,7 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
                 if searcher == NIL {
                     break;
                 }
-                let found = vm.invoke(searcher, &[name])?;
+                let found = vm.native_invoke(searcher, &[name])?;
                 if found.is_func() {
                     return Ok(found);
                 }
@@ -416,7 +428,7 @@ fn module(vm: &mut Vm, a: Args) -> R<usize> {
     }
     for i in 1..a.n {
         vm.pay(1_u64)?;
-        vm.invoke(vm.arg(a, i), &[table])?;
+        vm.native_invoke(vm.arg(a, i), &[table])?;
     }
     Ok(0)
 }

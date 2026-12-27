@@ -13,7 +13,7 @@ use super::super::error::{R, Site, Thrown};
 use super::super::num;
 use super::super::table::LOOSE;
 use super::super::value::{NIL, Value};
-use super::super::{CALL, CALL_DEPTH, UNSET, Vm};
+use super::super::{CALL, CALL_DEPTH, STACK_LIMIT, UNSET, Vm};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("concat", concat),
@@ -308,22 +308,26 @@ impl Vm {
         less: Value,
         quick: impl Fn(&mut Vm, Value, Value, Value, Value, u32) -> R<Value>,
     ) -> R<()> {
-        let depth = self.depth;
-        if depth >= CALL_DEPTH {
-            return Err(Thrown);
-        }
-        let call_depth = if self.is_lua_func(less) {
-            depth
+        let (depth, stack_depth) = (self.depth, self.stack_depth);
+        let is_lua = self.is_lua_func(less);
+        let call_depth = if is_lua { depth } else { depth + CALL };
+        let call_stack_depth = if is_lua {
+            stack_depth
         } else {
-            depth + CALL
+            stack_depth + CALL
         };
         let sorted = self.sort_with(t, less, |vm, x, y| {
             vm.pay(1_u64)?;
+            if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+                return Err(vm.nowhere(Thrown));
+            }
             vm.depth = call_depth;
+            vm.stack_depth = call_stack_depth;
             let result = quick(vm, less, x, y, NIL, 2);
             result.map(Value::truthy).map_err(|e| vm.nowhere(e))
         });
         self.depth = depth;
+        self.stack_depth = stack_depth;
         sorted
     }
 

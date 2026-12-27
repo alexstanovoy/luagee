@@ -528,28 +528,30 @@ impl Vm {
 }
 
 fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let (user, _) = vm.check_buffer(a, 0)?;
-    for i in 1..a.n {
-        vm.pay(1_u64)?;
-        let value = vm.arg(a, i);
-        if value == user {
-            return Err(vm.arg_error(i, wire::ERR_PUT_SELF));
+    vm.with_c(|vm| {
+        let (user, _) = vm.check_buffer(a, 0)?;
+        for i in 1..a.n {
+            vm.pay(1_u64)?;
+            let value = vm.arg(a, i);
+            if value == user {
+                return Err(vm.arg_error(i, wire::ERR_PUT_SELF));
+            }
+            if vm.put_plain(user, value)? {
+                continue;
+            }
+            let handler = vm.metamethod(value, Tm::ToString);
+            if handler == NIL {
+                return Err(vm.type_error(a, i, "string/number/__tostring"));
+            }
+            // The function may look at the buffer, and change it.
+            let given = vm.native_invoke(handler, &[value])?;
+            if !(given.is_str() || given.is_num()) {
+                return Err(vm.arg_error(i, format_bad_put_value(given.type_name())));
+            }
+            vm.put_plain(user, given)?;
         }
-        if vm.put_plain(user, value)? {
-            continue;
-        }
-        let handler = vm.metamethod(value, Tm::ToString);
-        if handler == NIL {
-            return Err(vm.type_error(a, i, "string/number/__tostring"));
-        }
-        // The function may look at the buffer, and change it.
-        let given = vm.invoke(handler, &[value])?;
-        if !(given.is_str() || given.is_num()) {
-            return Err(vm.arg_error(i, format_bad_put_value(given.type_name())));
-        }
-        vm.put_plain(user, given)?;
-    }
-    vm.ret(a, &[user])
+        vm.ret(a, &[user])
+    })
 }
 
 impl Vm {
@@ -613,12 +615,14 @@ impl Vm {
 }
 
 fn putf(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let (user, _) = vm.check_buffer(a, 0)?;
-    vm.with_text(|vm, text| {
-        super::string::format_into(vm, a, 1, text)?;
-        vm.buf_append_bytes(user, text)
-    })?;
-    vm.ret(a, &[user])
+    vm.with_c(|vm| {
+        let (user, _) = vm.check_buffer(a, 0)?;
+        vm.with_text(|vm, text| {
+            super::string::format_into(vm, a, 1, text)?;
+            vm.buf_append_bytes(user, text)
+        })?;
+        vm.ret(a, &[user])
+    })
 }
 
 fn get(vm: &mut Vm, _: Value, a: Args) -> R<usize> {

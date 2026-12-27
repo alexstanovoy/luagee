@@ -55,6 +55,15 @@ pub const CALL: u32 = 64;
 
 /// The deepest nesting of calls, as the interpreter's default limit.
 pub const CALL_DEPTH: u32 = 10_000 * CALL;
+/// Native Rust stack ceiling: allows a small fixed slack above `CALL_DEPTH` (well within the `+100`
+/// frame margin reserved by `host::stack_size`) so normal coroutine resumes and left-everywhere tail
+/// calls hit logical `CALL_DEPTH` first for exact cross-engine parity while unbounded native growth
+/// still overflows cleanly.
+pub const STACK_LIMIT: u32 = CALL_DEPTH + 32 * CALL;
+
+/// How deeply native functions and coroutine resumes may nest Lua calls ("C stack overflow" past it),
+/// matching the interpreter's `MAX_NATIVE_DEPTH`.
+pub const MAX_C_DEPTH: u32 = 200;
 
 /// The stack room above `top` every callee may use without asking.
 pub const MARGIN: usize = 64;
@@ -354,8 +363,8 @@ pub struct Vm {
     pub top: usize,
     /// The logical Lua call depth of the function making a dynamic call.
     pub depth: u32,
-    /// Native Rust stack frame counter for non-self tail calls (kept separate from Lua logical call depth).
-    pub tail_depth: u32,
+    /// Cumulative native Rust stack depth across tail calls and nested coroutines (starts at `base_depth`).
+    pub stack_depth: u32,
     /// Last: it takes no room in a runtime that does not count.
     pub(crate) fuel: fuel::Tank,
 }
@@ -388,6 +397,10 @@ pub struct Cold {
     nesting: u32,
     /// Starting logical call depth for newly started coroutines (0 under default `call_depth`).
     pub(crate) base_depth: u32,
+    /// Cumulative native stack depth at the entry of the active coroutine resume (or `base_depth` on main).
+    pub(crate) resume_base: u32,
+    /// Current native-reentry / coroutine-resume nesting depth (checked against `MAX_C_DEPTH`).
+    pub(crate) c_depth: u32,
     /// The values a yield or a resume passes, on the coroutine's stack.
     transfer: Args,
     /// Where coroutines find the state, the cell it names while no coroutine runs, and others.
@@ -602,6 +615,8 @@ impl Vm {
             current: 0,
             nesting: 0,
             base_depth: 0,
+            resume_base: 0,
+            c_depth: 0,
             transfer: Args { base: 0, n: 0 },
             place: None,
             home: None,
@@ -663,30 +678,79 @@ impl Vm {
             n: Box::default(),
             seed: Seed(0),
             depth: 0,
-            tail_depth: 0,
+            stack_depth: 0,
             x: Box::new(cold),
         }
     }
 
-    /// Packs logical call depth (low 32 bits) and native tail-call depth (high 32 bits) into one register value.
+    /// Enters one native-reentry level, raising `"C stack overflow"` past [`MAX_C_DEPTH`].
     #[inline(always)]
-    pub fn depth_pack(&self) -> u64 {
-        u64::from(self.depth) | (u64::from(self.tail_depth) << 32)
+    pub(crate) fn enter_c(&mut self) -> R<()> {
+        if self.x.c_depth >= MAX_C_DEPTH {
+            return Err(self.error("C stack overflow"));
+        }
+        self.x.c_depth += 1;
+        Ok(())
     }
 
-    /// Stores packed `(lua_depth, tail_depth)` back to `self` before a dynamic call or runtime helper.
+    /// Leaves one native-reentry level entered with [`Self::enter_c`].
+    #[inline(always)]
+    pub(crate) fn leave_c(&mut self) {
+        self.x.c_depth -= 1;
+    }
+
+    /// Runs `f` inside one native-reentry level guarded against [`MAX_C_DEPTH`].
+    #[inline]
+    pub(crate) fn with_c<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.enter_c()?;
+        let res = f(self);
+        self.leave_c();
+        res
+    }
+
+    /// Packs logical call depth (low 32 bits) and cumulative native stack depth (high 32 bits) into one register.
+    #[inline(always)]
+    pub fn depth_pack(&self) -> u64 {
+        u64::from(self.depth) | (u64::from(self.stack_depth) << 32)
+    }
+
+    /// Stores packed `(lua_depth, stack_depth)` back to `self` before a dynamic call or runtime helper.
     #[inline(always)]
     pub fn set_depth(&mut self, d: u64) {
         self.depth = d as u32;
-        self.tail_depth = (d >> 32) as u32;
+        self.stack_depth = (d >> 32) as u32;
     }
 
-    /// Stores packed `(lua_depth, tail_depth)` before a dynamic tail call: the callee's entry adds `CALL` back to
-    /// `depth`, leaving logical call depth unchanged while accounting for the native tail frame.
+    /// Stores packed `(lua_depth, stack_depth)` before a dynamic tail call: reduces logical depth only when
+    /// `called` eliminates the caller's logical frame (matching the interpreter), while bounding native stack growth.
     #[inline(always)]
-    pub fn set_tail_depth(&mut self, d: u64, price: u32) {
-        self.depth = (d as u32).saturating_sub(CALL);
-        self.tail_depth = ((d >> 32) as u32).saturating_add(price);
+    pub fn set_tail_depth(&mut self, called: Value, d: u64, price: u32) {
+        let lua_depth = d as u32;
+        let native_depth = (d >> 32) as u32;
+        self.depth = if self.tail_reduces_depth(called) {
+            lua_depth.saturating_sub(CALL)
+        } else {
+            lua_depth
+        };
+        self.stack_depth = if self.is_lua_func(called) {
+            native_depth
+                .saturating_sub(CALL)
+                .saturating_add(price.clamp(8, CALL))
+        } else {
+            native_depth
+        };
+    }
+
+    /// Offset of `d`'s native stack depth above the current coroutine resume base.
+    #[inline(always)]
+    pub fn resume_offset(&self, d: u64) -> u32 {
+        ((d >> 32) as u32).saturating_sub(self.x.resume_base)
+    }
+
+    /// Recomputes `d`'s native stack depth relative to the active coroutine resume base after an `.await`.
+    #[inline(always)]
+    pub fn sync_resumed_depth(&self, d: u64, offset: u32) -> u64 {
+        (d & 0xffff_ffff) | (u64::from(self.x.resume_base.saturating_add(offset)) << 32)
     }
 
     #[inline(always)]

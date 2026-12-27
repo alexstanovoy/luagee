@@ -199,12 +199,20 @@ impl Part {
             .collect();
         let (back_list, given_list) = (list(&back), list(&given));
         if self.suspends {
+            let has_d = uses("d");
+            if has_d {
+                writeln!(out, "let d0_part = vm.resume_offset(d);").ok();
+            }
             writeln!(
                 out,
                 "drop(vm);\nlet r = {name}(&cx, {own_args}{given_list}).await;\ncell = cx.cell();\n\
-                 vm = cell.borrow_mut();\n({back_list}) = r{fails};"
+                 vm = cell.borrow_mut();"
             )
             .ok();
+            if has_d {
+                writeln!(out, "d = vm.sync_resumed_depth(d, d0_part);").ok();
+            }
+            writeln!(out, "({back_list}) = r{fails};").ok();
         } else {
             writeln!(
                 out,
@@ -214,7 +222,13 @@ impl Part {
         }
         let params: String = context
             .iter()
-            .map(|(name, ty, _)| format!("{name}: {ty}, "))
+            .map(|(name, ty, _)| {
+                if self.suspends && *name == "d" {
+                    format!("mut {name}: {ty}, ")
+                } else {
+                    format!("{name}: {ty}, ")
+                }
+            })
             .collect();
         let params = given.iter().fold(params, |params, (name, ty)| {
             params + &format!("mut {name}: {ty}, ")

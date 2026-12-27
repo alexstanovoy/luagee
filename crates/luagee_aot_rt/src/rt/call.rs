@@ -3,7 +3,7 @@
 use super::error::{Kind, R, Thrown};
 use super::facts::Way;
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, NATIVE, Tm, Vm};
+use super::{CALL, CALL_DEPTH, NATIVE, STACK_LIMIT, Tm, Vm};
 
 /// `n` values at `stack[base..]`: a call's arguments, then its results.
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +181,70 @@ impl Vm {
         proto < super::NATIVE || super::lib::releases_tail(Value::func(proto - super::NATIVE))
     }
 
+    /// Whether a tail call to `called` eliminates the caller's logical Lua frame depth.
+    #[inline]
+    pub fn tail_reduces_depth(&self, called: Value) -> bool {
+        let f = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if !f.is_func() {
+            return false;
+        }
+        let proto = self.funcs[f.at()].proto;
+        proto < super::NATIVE || super::lib::tail_reduces_depth(Value::func(proto - super::NATIVE))
+    }
+
+    /// Whether calling `called` from a non-resumable native needs the caller to increment `c_depth`
+    /// (true for Lua functions, resumable builtins, and plain natives without their own `enter_c`;
+    /// false for host functions and natives that call `enter_c` on entry, and for non-callable values).
+    #[inline]
+    pub(crate) fn needs_caller_c_depth(&self, called: Value) -> bool {
+        let f = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if !f.is_func() {
+            return false;
+        }
+        let proto = self.funcs[f.at()].proto;
+        if proto < super::NATIVE {
+            return true;
+        }
+        if proto == super::HOSTED {
+            return false;
+        }
+        !super::lib::manages_own_c_depth(Value::func(proto - super::NATIVE))
+    }
+
+    /// Invokes `f` from a non-resumable native, enforcing the shared `MAX_C_DEPTH` reentry bound.
+    pub(crate) fn native_invoke(&mut self, f: Value, values: &[Value]) -> R<Value> {
+        let needs_c = self.needs_caller_c_depth(f);
+        if needs_c {
+            self.enter_c()?;
+        }
+        let res = self.invoke(f, values);
+        if needs_c {
+            self.leave_c();
+        }
+        res
+    }
+
+    /// Calls `f` with `a` from a non-resumable native or host entry, enforcing `MAX_C_DEPTH`.
+    pub(crate) fn native_nested(&mut self, f: Value, a: Args) -> R<usize> {
+        let needs_c = self.needs_caller_c_depth(f);
+        if needs_c {
+            self.enter_c()?;
+        }
+        let res = self.nested(f, a);
+        if needs_c {
+            self.leave_c();
+        }
+        res
+    }
+
     /// From here on compiled code knows whom the operation under way calls, and with what; not whom those call.
     #[inline(always)]
     pub fn vouch(&mut self) {
@@ -226,11 +290,16 @@ impl Vm {
 
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
-        let depth = self.depth;
-        if depth >= CALL_DEPTH {
+        let (depth, stack_depth) = (self.depth, self.stack_depth);
+        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
         self.depth = depth + CALL;
+        self.stack_depth = if self.is_lua_func(f) {
+            stack_depth
+        } else {
+            stack_depth + CALL
+        };
         self.entered(f);
         let n = if self.is_vouched() {
             let trust = std::mem::take(&mut self.x.trust);
@@ -242,19 +311,22 @@ impl Vm {
         };
         self.left(&n);
         self.depth = depth;
+        self.stack_depth = stack_depth;
         n
     }
 
     /// A call from the runtime itself, one level deeper (without double-counting Lua functions whose entries add `CALL`).
     pub fn nested(&mut self, f: Value, a: Args) -> R<usize> {
-        let depth = self.depth;
-        if depth >= CALL_DEPTH {
+        let (depth, stack_depth) = (self.depth, self.stack_depth);
+        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
-        self.depth = if self.is_lua_func(f) {
-            depth
+        let is_lua = self.is_lua_func(f);
+        self.depth = if is_lua { depth } else { depth + CALL };
+        self.stack_depth = if is_lua {
+            stack_depth
         } else {
-            depth + CALL
+            stack_depth + CALL
         };
         self.entered(f);
         let n = if self.is_vouched() {
@@ -267,6 +339,7 @@ impl Vm {
         };
         self.left(&n);
         self.depth = depth;
+        self.stack_depth = stack_depth;
         n
     }
 
@@ -278,12 +351,17 @@ impl Vm {
     /// The first result of a protected call (`pcall`/`xpcall`) with at most three arguments.
     #[inline]
     pub fn nested_quick_protected(&mut self, f: Value, values: &[Value]) -> R<Value> {
-        let depth = self.depth;
-        if depth >= CALL_DEPTH {
+        let (depth, stack_depth) = (self.depth, self.stack_depth);
+        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
         self.depth = depth + CALL;
+        self.stack_depth = if self.is_lua_func(f) {
+            stack_depth
+        } else {
+            stack_depth + CALL
+        };
         self.entered(f);
         let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
         let result = if self.is_vouched() {
@@ -296,21 +374,24 @@ impl Vm {
         };
         self.left(&result);
         self.depth = depth;
+        self.stack_depth = stack_depth;
         result
     }
 
     /// The first result of a call with at most three arguments, one level deeper (without double-counting Lua entries).
     #[inline]
     pub fn nested_quick(&mut self, f: Value, values: &[Value]) -> R<Value> {
-        let depth = self.depth;
-        if depth >= CALL_DEPTH {
+        let (depth, stack_depth) = (self.depth, self.stack_depth);
+        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
-        self.depth = if self.is_lua_func(f) {
-            depth
+        let is_lua = self.is_lua_func(f);
+        self.depth = if is_lua { depth } else { depth + CALL };
+        self.stack_depth = if is_lua {
+            stack_depth
         } else {
-            depth + CALL
+            stack_depth + CALL
         };
         self.entered(f);
         let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
@@ -324,6 +405,7 @@ impl Vm {
         };
         self.left(&result);
         self.depth = depth;
+        self.stack_depth = stack_depth;
         result
     }
 

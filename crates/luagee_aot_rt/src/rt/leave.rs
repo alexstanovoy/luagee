@@ -19,7 +19,7 @@ impl Vm {
     #[inline(never)]
     pub fn leave(
         &mut self,
-        (function, at, depth): (u32, u32, u32),
+        (function, at, depth): (u32, u32, u64),
         extra: Args,
         frame: &[Value],
         given: R<Args>,
@@ -38,7 +38,7 @@ impl Vm {
     #[inline(never)]
     pub fn hand_over(
         &mut self,
-        (function, at, depth): (u32, u32, u32),
+        (function, at, depth): (u32, u32, u64),
         extra: Args,
         frame: &[Value],
         given: R<Args>,

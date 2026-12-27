@@ -909,7 +909,7 @@ impl Vm {
         }
         self.x.condemned.pop_front();
         if !gone {
-            self.invoke(finalizer, &[user])?;
+            self.with_c(|vm| vm.native_invoke(finalizer, &[user]))?;
         }
         Ok(true)
     }

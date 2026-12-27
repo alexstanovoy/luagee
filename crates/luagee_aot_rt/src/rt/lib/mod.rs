@@ -98,6 +98,57 @@ const RELEASES_TAIL: [bool; FUNCTIONS] = {
     flags
 };
 
+/// Whether each fixed library function (1-indexed) eliminates the caller's logical Lua frame depth when tail-called
+/// (matching the interpreter: `pcall`/`xpcall` add a `Protect` cont, `tostring` tail-dispatches `__tostring`, while
+/// `table.foreach*`/`table.sort`/`string.gsub` count a `from_tail` continuation frame and non-resumable natives keep
+/// the caller frame).
+const TAIL_REDUCES_DEPTH: [bool; FUNCTIONS] = {
+    let mut flags = [false; FUNCTIONS];
+    let (mut at, mut i) = (0, 0);
+    while i < LIBRARIES.len() {
+        let (lib, functions) = LIBRARIES[i];
+        let mut j = 0;
+        while j < functions.len() {
+            let name = functions[j].0;
+            flags[at] = same(lib, "_G")
+                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring"));
+            at += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    flags
+};
+
+/// Whether each fixed library function (1-indexed) accounts for its own `c_depth` entry via `enter_c`.
+const MANAGES_OWN_C_DEPTH: [bool; FUNCTIONS] = {
+    let mut flags = [false; FUNCTIONS];
+    let (mut at, mut i) = (0, 0);
+    while i < LIBRARIES.len() {
+        let (lib, functions) = LIBRARIES[i];
+        let mut j = 0;
+        while j < functions.len() {
+            let name = functions[j].0;
+            flags[at] = (same(lib, "_G")
+                && (same(name, "print")
+                    || same(name, "require")
+                    || same(name, "module")
+                    || same(name, "dofile")
+                    || same(name, "load")
+                    || same(name, "loadstring")))
+                || (same(lib, "string") && same(name, "format"))
+                || (same(lib, "string.buffer") && (same(name, "put") || same(name, "putf")))
+                || (same(lib, "coroutine")
+                    && (same(name, "create") || same(name, "wrap") || same(name, "resume")))
+                || (same(lib, "") && same(name, "wrap"));
+            at += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    flags
+};
+
 /// Tables with fixed indexes: none, the globals, the libraries', `package.loaded`, `preload` and `loaders`, the string
 /// metatable, the buffer module and its metatable.
 pub const TABLES: usize = 1 + GLOBAL_LIBRARIES + 6;
@@ -171,6 +222,26 @@ pub fn releases_tail(function: Value) -> bool {
         .at()
         .checked_sub(1)
         .and_then(|at| RELEASES_TAIL.get(at).copied())
+        .unwrap_or(false)
+}
+
+/// Whether a library function called in tail position reduces logical Lua call depth by 1.
+#[inline(always)]
+pub fn tail_reduces_depth(function: Value) -> bool {
+    function
+        .at()
+        .checked_sub(1)
+        .and_then(|at| TAIL_REDUCES_DEPTH.get(at).copied())
+        .unwrap_or(false)
+}
+
+/// Whether a library function manages its own `c_depth` guard on entry.
+#[inline(always)]
+pub fn manages_own_c_depth(function: Value) -> bool {
+    function
+        .at()
+        .checked_sub(1)
+        .and_then(|at| MANAGES_OWN_C_DEPTH.get(at).copied())
         .unwrap_or(false)
 }
 

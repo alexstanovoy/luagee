@@ -1123,7 +1123,7 @@ impl Vm {
     fn fits_text(&self, kind: &Kind, value: Value) -> bool {
         let mut texts = kind.texts.iter();
         if kind.allows & LISTED != 0 {
-            return texts.any(|text| self.bytes_eq(*text, value));
+            return texts.any(|text| *text == value);
         }
         let begins = |text: &Value| {
             let (mut own, mut other) = ([0; 8], [0; 8]);
@@ -1179,11 +1179,7 @@ impl Vm {
 
     /// The same with a key that is neither nil nor NaN.
     #[inline]
-    pub fn put_any(&mut self, t: Value, mut key: Value, value: Value) -> R<()> {
-        if key.is_long() {
-            // The names of fields are known by the one there is of each text.
-            key = self.canonical(key)?;
-        }
+    pub fn put_any(&mut self, t: Value, key: Value, value: Value) -> R<()> {
         self.stray(t, key, value)?;
         self.put(t, key, value)
     }
@@ -1396,7 +1392,7 @@ impl Vm {
     /// Whether a value is one the compiler knows, to the sign of a zero.
     #[cfg(feature = "open")]
     pub(super) fn is_same(&self, value: Value, known: Value) -> bool {
-        value == known || value.is_str() && known.is_str() && self.bytes_eq(value, known)
+        value == known
     }
 
     /// A value is about to come to one of the places that are no table's.
@@ -2022,6 +2018,7 @@ impl Vm {
             } else if let Some(at) = table.find(key, self.seed) {
                 items + names.len() + at + 1
             } else {
+                self.pay(luagee_core::fuel::ERROR_COST)?;
                 return Err(self.error("invalid key to 'next'"));
             }
         } else if table.has_custom_order() {
@@ -2039,7 +2036,10 @@ impl Vm {
             });
             match found {
                 Some(pos) => items + pos + 1,
-                None => return Err(self.error("invalid key to 'next'")),
+                None => {
+                    self.pay(luagee_core::fuel::ERROR_COST)?;
+                    return Err(self.error("invalid key to 'next'"));
+                }
             }
         } else {
             let prefix = table.order_prefix();
@@ -2049,7 +2049,10 @@ impl Vm {
                 .and_then(|s| canonical[..prefix].iter().position(|&c| c as usize == s))
             {
                 Some(pos) => items + pos + 1,
-                None => return Err(self.error("invalid key to 'next'")),
+                None => {
+                    self.pay(luagee_core::fuel::ERROR_COST)?;
+                    return Err(self.error("invalid key to 'next'"));
+                }
             }
         };
 

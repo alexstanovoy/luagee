@@ -21,7 +21,8 @@ pub use luagee_core::{
 
 use crate::rt::dynamic::is_loaded;
 use crate::rt::{
-    self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, HOSTED, NATIVE, Program, Proto, R, UserData,
+    self, CALL, CALL_DEPTH, Func, GLOBALS, Globals, HOSTED, NATIVE, Program, Proto, R, STACK_LIMIT,
+    UserData,
 };
 
 pub use crate::rt::{Args, PrintSink};
@@ -151,13 +152,18 @@ pub struct Vm<'a> {
 fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let at = vm.funcs[me.at()].up[0].f() as usize;
     let function = vm.x.hosted.get(at);
-    let depth = vm.depth;
-    if depth >= CALL_DEPTH {
+    let (depth, stack_depth) = (vm.depth, vm.stack_depth);
+    if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
         return Err(rt::Thrown);
     }
+    vm.enter_c()?;
     // Nothing the host can see happens once the fuel has ended (caller AST Call already paid 1).
-    vm.burn(0)?;
+    if let Err(thrown) = vm.burn(0) {
+        vm.leave_c();
+        return Err(thrown);
+    }
     vm.depth = depth + CALL;
+    vm.stack_depth = stack_depth + CALL;
     vm.x.hosting += 1;
     let calls = vm.trace_depth();
     let n = function(
@@ -169,6 +175,8 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     );
     vm.x.hosting -= 1;
     vm.depth = depth;
+    vm.stack_depth = stack_depth;
+    vm.leave_c();
     match n {
         Ok(_) => {
             // An error in what it called may have ended with it.
@@ -544,7 +552,7 @@ impl Vm<'_> {
             base: a.base + 1,
             n: args.len(),
         };
-        let called = self.vm.nested(f, a);
+        let called = self.vm.native_nested(f, a);
         self.vm.top = top;
         let called = called.map_err(|e| self.vm.nowhere(e));
         let n = self.spent(called)?;
@@ -954,7 +962,10 @@ impl Lua {
             vm.spent(tidied)?;
             let a = vm.vm.args(&given);
             let a = vm.spent(a)?;
-            let called = vm.vm.nested(f, a).and_then(|n| vm.vm.burn(0).map(|()| n));
+            let called = vm
+                .vm
+                .native_nested(f, a)
+                .and_then(|n| vm.vm.burn(0).map(|()| n));
             let called = called.map_err(|e| vm.vm.nowhere(e));
             let n = vm.spent(called)?;
             Ok(vm.vm.stack[a.base..a.base + n]
@@ -985,11 +996,14 @@ impl Lua {
         self.vm.fuel.fill(budget);
         let base_depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
         self.vm.depth = base_depth;
-        self.vm.tail_depth = 0;
+        self.vm.stack_depth = base_depth;
         self.vm.x.base_depth = base_depth;
+        self.vm.x.resume_base = base_depth;
+        self.vm.x.c_depth = 0;
         let top = self.vm.top;
         let result = f(&mut self.vm());
         self.vm.top = top;
+        self.vm.x.c_depth = 0;
         let spent = if self.vm.x.program.counts {
             budget - self.vm.fuel.left().max(0)
         } else {

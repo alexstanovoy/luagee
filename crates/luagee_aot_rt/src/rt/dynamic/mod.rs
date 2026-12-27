@@ -107,7 +107,8 @@ pub struct Rest {
     pub given: usize,
     /// The arguments beyond its parameters.
     pub extra: Args,
-    pub depth: u32,
+    /// Packed `(logical_depth, stack_depth)` handed over from compiled code.
+    pub depth: u64,
 }
 
 /// What a program holds that loads code.
