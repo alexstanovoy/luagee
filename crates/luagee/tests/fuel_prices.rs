@@ -344,8 +344,8 @@ fn concatenating_one_primitive_run_only_pays_for_one_copy_and_one_intern() {
     lua.begin_tick();
     let before = lua.tick_fuel_left();
     assert_eq!(lua.call(join, &parts).unwrap(), [expected]);
-    // Host entry (1), AST segment (Return 1 + 3 Concat ops 3 = 4), and four copy fuel (64 / 16 = 4).
-    assert_eq!(before - lua.tick_fuel_left(), 9);
+    // Host entry (1), AST segment (Return 1 + 3 Concat ops 3 = 4), one STRING_COST (4), and copy fuel (64 / 16 = 4).
+    assert_eq!(before - lua.tick_fuel_left(), 13);
 }
 
 /// A block of ordinary code, about 280 bytes: `docs/embedding.md` quotes what loading it repeated costs.
