@@ -828,3 +828,110 @@ fn require_and_dofile_handle_long_names_and_reject_invalid_utf8() {
         seen.lock().unwrap()
     );
 }
+
+#[test]
+fn buffer_relocation_near_memory_cap_charges_relocate_fuel() {
+    let limits = Limits::DEFAULT
+        .with_memory(3 * 1024 * 1024)
+        .with_fuel_per_call(5_000_000)
+        .with_fuel_per_tick(5_000_000);
+    let mut lua = new_lua(limits);
+    let setup = lua
+        .load(
+            "setup",
+            br#"
+                local buffer = require("string.buffer")
+                b = buffer.new()
+                local chunk = string.rep("x", 1024)
+                for i = 1, 2048 do b:put(chunk) end
+                b:skip(262144)
+                b:put(string.rep("z", 262144))
+            "#,
+        )
+        .expect("load setup");
+    lua.call(setup, &[]).expect("setup buffer near memory cap");
+
+    // Once read_pos >= cap >> 3, a single 1-byte write triggers in-place compaction of ~2 MiB live bytes
+    // and must charge `buffer_relocate(live_len)` (~131k fuel) before memmoving.
+    let step = lua
+        .load(
+            "step",
+            br#"
+                b:skip(262144)
+                b:put("y")
+            "#,
+        )
+        .expect("load step");
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    lua.call(step, &[]).expect("compacting put succeeds");
+    let spent = before - lua.tick_fuel_left();
+    assert!(
+        spent >= 100_000,
+        "expected >= 100,000 relocate fuel for ~2 MiB in-place buffer compaction, got {spent}"
+    );
+
+    // Repeating with insufficient fuel must exhaust without mutating the buffer length.
+    let fail_step = lua
+        .load(
+            "fail_step",
+            br#"
+                b:skip(262144)
+                b:put(string.rep("z", 262143))
+                b:skip(262144)
+                b:put("y")
+            "#,
+        )
+        .expect("load fail_step");
+    let (res, used) = lua.call_with_budget(fail_step, &[], 20_000, Limit::FuelPerCall, false);
+    assert!(
+        matches!(res, Err(Error::Limit(Limit::FuelPerCall))),
+        "tight fuel budget must stop before relocating ~2 MiB buffer: {res:?} (spent={used})"
+    );
+}
+
+#[test]
+fn buffer_decode_one_byte_on_large_string_and_buffer_is_bounded() {
+    let limits = Limits::DEFAULT
+        .with_memory(16 * 1024 * 1024)
+        .with_fuel_per_call(2_000_000)
+        .with_fuel_per_tick(2_000_000);
+    let mut lua = new_lua(limits);
+    let setup = lua
+        .load(
+            "setup",
+            br#"
+                local buffer = require("string.buffer")
+                s = string.rep("\0", 1024 * 1024)
+                b_cow = buffer.new():set(s)
+                b_own = buffer.new():put(s)
+                decode_fn = buffer.decode
+            "#,
+        )
+        .expect("load setup");
+    lua.call(setup, &[]).expect("setup");
+
+    let run = lua
+        .load(
+            "run",
+            br#"
+                for i = 1, 2000 do
+                    local ok = pcall(decode_fn, s)
+                    assert(not ok)
+                    assert(b_cow:decode() == nil)
+                    assert(b_own:decode() == nil)
+                end
+            "#,
+        )
+        .expect("load run");
+    // Decoding 1 byte per call across a 1 MiB string/buffer must stay O(1) per call (not copying unread bytes).
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    lua.call(run, &[])
+        .expect("2000 1-byte decodes stay well within budget");
+    let spent = before - lua.tick_fuel_left();
+    assert!(
+        spent < 200_000,
+        "2000 1-byte decodes on 1 MiB inputs should stay O(calls), got {spent} fuel"
+    );
+}

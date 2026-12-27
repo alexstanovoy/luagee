@@ -76,10 +76,6 @@ impl Text {
             self.bytes.resize(self.bytes.len() + count, byte);
         }
     }
-
-    pub(super) fn truncate(&mut self, length: usize) {
-        self.bytes.truncate(length);
-    }
 }
 
 impl Vm {
@@ -122,7 +118,7 @@ impl Vm {
         let bytes = std::mem::take(&mut text.bytes);
         self.pass(-(text.counted as isize));
         (text.counted, text.unasked) = (0, 0);
-        Ok(self.string(bytes.into_boxed_slice()))
+        Ok(self.str(&bytes))
     }
 
     #[inline(always)]
@@ -209,9 +205,15 @@ impl Vm {
         Ok(())
     }
 
-    /// Charges incremental byte-copy fuel on `text` for `added` bytes.
+    /// Charges incremental byte-copy fuel on `text` for `added` bytes (checking length overflow first, matching `VmBuf`).
     #[inline(always)]
     pub(super) fn charge_text(&mut self, text: &mut Text, added: usize) -> R<()> {
+        let Some(total) = text.bytes.len().checked_add(added) else {
+            return Err(self.error("string length overflow"));
+        };
+        if total > text.longest {
+            return Err(self.error("string length overflow"));
+        }
         let cost = text.fuel.add(added);
         if cost > 0 {
             self.pay(cost)?;

@@ -252,25 +252,17 @@ impl Vm {
             return Ok((s, 0));
         }
         let compiled = self.compile_cached(pattern, true)?;
-        // They become no string together, so only the memory limits what they come to.
-        let lengths = [s, pattern, by].map(|text| self.str_len(text));
-        let total = lengths.into_iter().fold(0, usize::saturating_add);
-        self.with_text_up_to(total, |vm, copy| {
-            for text in [s, pattern, by] {
-                let len = vm.str_len(text);
-                vm.add_unpaid(copy, text, 0, len)?;
-            }
-            let (source, rest) = copy.split_at(vm.str_len(s));
-            let (pattern, by) = rest.split_at(vm.str_len(pattern));
-            vm.with_text(|vm, out| {
-                let replace = |vm: &mut Vm, out: &mut Text, captures: &CaptureBuf, span| {
-                    replace(vm, out, [source, by], captures, span)
-                };
-                let count =
-                    vm.substitute_into(out, source, pattern, compiled.as_deref(), max, replace)?;
-                let result = if count == 0 { s } else { vm.finished(out)? };
-                Ok((result, count))
-            })
+        let source = self.str_bytes(s);
+        let pattern = self.str_bytes(pattern);
+        let by = self.str_bytes(by);
+        self.with_text(|vm, out| {
+            let replace = |vm: &mut Vm, out: &mut Text, captures: &CaptureBuf, span| {
+                replace(vm, out, [&source, &by], captures, span)
+            };
+            let count =
+                vm.substitute_into(out, &source, &pattern, compiled.as_deref(), max, replace)?;
+            let result = if count == 0 { s } else { vm.finished(out)? };
+            Ok((result, count))
         })
     }
 

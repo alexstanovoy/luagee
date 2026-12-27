@@ -107,7 +107,7 @@ pub(super) fn register_preload(vm: &mut Vm) -> Result<(), LuaError> {
 /// Instantiates the `string.buffer` module table and buffer metatable on first `require("string.buffer")`.
 fn load_module(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     let mut vm = vm.root_guard();
-    let mt = vm.allocate_table(0, 16)?;
+    let mt = vm.allocate_table_priced(0, 16, 0)?;
     vm.push_root(SlotVal::Table(mt))?;
     let tostring_fn = vm.native("tostring", method_tostring, Vec::new())?;
     vm.push_root(tostring_fn)?;
@@ -128,11 +128,11 @@ fn load_module(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     }
     vm.set_field(mt, "tostring", tostring_fn)?;
     vm.set_field(mt, "__tostring", tostring_fn)?;
-    let mt_name = vm.new_string_slot(b"buffer")?;
+    let mt_name = vm.intern_string_value(b"buffer")?;
     vm.set_field(mt, "__metatable", mt_name)?;
     vm.set_field(mt, "__index", SlotVal::Table(mt))?;
 
-    let module = vm.allocate_table(0, 3)?;
+    let module = vm.allocate_table_priced(0, 3, 0)?;
     vm.push_root(SlotVal::Table(module))?;
     let new_fn = vm.native("new", buffer_new, vec![SlotVal::Table(mt)])?;
     vm.set_field(module, "new", new_fn)?;
@@ -249,6 +249,7 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
         }
         // Compact in-place when unread slack is at least 1/8 of capacity (matches `lj_buf_more2`).
         if required_live <= cur_cap && read_pos >= (cur_cap >> 3) {
+            vm.charge_fuel(fuel::buffer_relocate(live_len))?;
             work::visit(work::Work::Bytes, live_len);
             let buf = buf_mut(vm, id);
             if let Backing::Owned(vec) = &mut buf.backing {
@@ -284,6 +285,8 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
         .min(isize::MAX as usize)
         .max(required_live);
 
+    // Pay fuel for relocating live bytes before allocating.
+    vm.charge_fuel(fuel::buffer_relocate(live_len))?;
     work::visit(work::Work::Bytes, live_len);
 
     // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` (retrying after
@@ -982,7 +985,7 @@ fn serialize_put(
                                     encode_dict_ref(wire::TAG_DICT_STR, idx as u32);
                                 sink.write_bytes(&mut vm, &ref_bytes[..count])?;
                             } else {
-                                write_string(&mut vm, sink, ks)?;
+                                serialize_put(&mut vm, sink, k, dict_str, dict_mt, next_depth)?;
                             }
                         } else {
                             serialize_put(&mut vm, sink, k, dict_str, dict_mt, next_depth)?;

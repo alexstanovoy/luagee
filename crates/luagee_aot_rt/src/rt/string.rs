@@ -1,6 +1,8 @@
 //! Strings: up to five bytes inside the value, up to [`INTERNED`] interned, so equal ones have equal values, and
 //! longer ones by themselves, compared by their bytes.
 
+use std::sync::Arc;
+
 use super::Vm;
 use super::error::R;
 use super::fuel::BYTES;
@@ -16,7 +18,25 @@ const LEAST: usize = 256;
 #[derive(Debug)]
 enum Data {
     Inline(u8, [u8; INTERNED]),
-    Heap(Box<[u8]>),
+    Heap(Arc<[u8]>),
+}
+
+/// Shared or inline view of a Lua string's bytes (zero-copy for heap strings).
+pub(super) enum StrBytes {
+    Inline(u8, [u8; INTERNED]),
+    Heap(Arc<[u8]>),
+}
+
+impl std::ops::Deref for StrBytes {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            StrBytes::Inline(len, bytes) => &bytes[..usize::from(*len)],
+            StrBytes::Heap(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -162,6 +182,26 @@ impl Vm {
         self.strs[s.at()].bytes().len()
     }
 
+    /// Shared or inline view of a string's bytes without copying heap strings.
+    #[inline]
+    pub(super) fn str_bytes(&self, s: Value) -> StrBytes {
+        if s.is_short() {
+            let (bytes, len) = s.short_bytes();
+            let mut buf = [0u8; INTERNED];
+            buf[..len].copy_from_slice(&bytes[..len]);
+            return StrBytes::Inline(len as u8, buf);
+        }
+        let text = &self.strs[s.at()];
+        debug_assert!(
+            text.mark != super::gc::FREE,
+            "a string used after it was collected"
+        );
+        match &text.data {
+            Data::Inline(len, bytes) => StrBytes::Inline(*len, *bytes),
+            Data::Heap(bytes) => StrBytes::Heap(Arc::clone(bytes)),
+        }
+    }
+
     #[inline]
     pub fn str(&mut self, bytes: &[u8]) -> Value {
         if bytes.len() <= SHORT_MAX {
@@ -169,7 +209,7 @@ impl Vm {
         } else if bytes.len() <= INTERNED {
             self.intern(bytes, false)
         } else {
-            self.string(bytes.into())
+            self.intern(bytes, true)
         }
     }
 
@@ -184,10 +224,7 @@ impl Vm {
 
     /// A string from bytes already allocated.
     pub fn string(&mut self, bytes: Box<[u8]>) -> Value {
-        if bytes.len() <= INTERNED {
-            return self.str(&bytes);
-        }
-        self.new_str(Data::Heap(bytes), 0, true)
+        self.str(&bytes)
     }
 
     fn new_str(&mut self, data: Data, hash: u32, long: bool) -> Value {
@@ -242,7 +279,7 @@ impl Vm {
             return Value::heap_str(found, long);
         }
         let data = if long {
-            Data::Heap(bytes.into())
+            Data::Heap(Arc::from(bytes))
         } else {
             Data::inline(bytes)
         };
@@ -280,31 +317,19 @@ impl Vm {
     }
 
     /// The one string that stands for every equal one as a table key.
-    #[cold]
+    /// Every string is interned on creation, so every string value is already canonical.
+    #[inline(always)]
     pub fn canonical(&mut self, s: Value) -> R<Value> {
-        let text = &self.strs[s.at()];
-        if text.hash != 0 {
-            return Ok(s);
-        }
-        let hash = self.hash_bytes(text.bytes());
-        if let Some(found) = self.find_interned(text.bytes(), hash) {
-            return Ok(Value::heap_str(found, true));
-        }
-        self.check_length(self.str_len(s))?;
-        let copy = self.strs[s.at()].bytes().into();
-        Ok(self.add_interned(Data::Heap(copy), hash, true))
+        debug_assert_ne!(self.strs[s.at()].hash, 0);
+        Ok(s)
     }
 
     /// The canonical form of a long string that is already some table's key.
-    #[cold]
+    /// Every string is interned on creation, so every string value is already canonical.
+    #[inline(always)]
     pub fn find_canonical(&self, s: Value) -> Option<Value> {
-        let text = &self.strs[s.at()];
-        if text.hash != 0 {
-            return Some(s);
-        }
-        let hash = self.hash_bytes(text.bytes());
-        let found = self.find_interned(text.bytes(), hash);
-        found.map(|found| Value::heap_str(found, true))
+        debug_assert_ne!(self.strs[s.at()].hash, 0);
+        Some(s)
     }
 
     /// Frees the strings the collector did not reach, and links the others again. The program's own constants, first
@@ -342,9 +367,6 @@ impl Vm {
     #[inline]
     pub fn bytes_eq(&self, a: Value, b: Value) -> bool {
         a == b
-            || (a.is_long()
-                && b.is_long()
-                && self.strs[a.at()].bytes() == self.strs[b.at()].bytes())
     }
 
     #[inline]
@@ -356,7 +378,14 @@ impl Vm {
             }
             return true;
         }
-        a.is_long() && b.is_long() && self.same_text(a, b)
+        if a.is_long() && b.is_long() {
+            let (ba, bb) = (self.strs[a.at()].bytes(), self.strs[b.at()].bytes());
+            let cost = luagee_core::fuel::string_long_eq(ba.len(), bb.len());
+            if cost > 0 {
+                self.spend(cost);
+            }
+        }
+        false
     }
 
     /// Checked string equality (immediate fuel trap on equal-length `> 38`-byte strings, including `a == a`).
@@ -378,20 +407,8 @@ impl Vm {
             if cost > 0 {
                 self.pay(cost)?;
             }
-            return Ok(self.strs[a.at()].bytes() == self.strs[b.at()].bytes());
         }
         Ok(false)
-    }
-
-    /// Whether two long strings have the same bytes.
-    #[inline]
-    fn same_text(&self, a: Value, b: Value) -> bool {
-        let (a, b) = (self.strs[a.at()].bytes(), self.strs[b.at()].bytes());
-        let cost = luagee_core::fuel::string_long_eq(a.len(), b.len());
-        if cost > 0 {
-            self.spend(cost);
-        }
-        a == b
     }
 
     /// Lua's `==` without metamethods.
@@ -561,7 +578,7 @@ impl Vm {
         for &part in parts {
             self.append(&mut out, part);
         }
-        Ok(self.string(out.into_boxed_slice()))
+        Ok(self.str(&out))
     }
 }
 

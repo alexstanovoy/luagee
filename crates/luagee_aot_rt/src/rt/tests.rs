@@ -55,8 +55,8 @@ fn an_error_made_where_no_more_may_be_held_is_the_end_of_the_memory() {
     for (name, fail) in cases {
         let mut vm = with_room(100_000);
         // Nobody asks about short texts.
-        for _ in 0..4 {
-            vm.str(&[b'x'; 50_000]);
+        for i in 0..4u8 {
+            vm.str(&[b'a' + i; 50_000]);
         }
         let thrown = fail(&mut vm);
         let thrown = vm.at(thrown, &LINE);
@@ -228,19 +228,20 @@ fn a_table_of_more_places_than_there_is_memory_is_refused() {
 }
 
 #[test]
-fn a_long_string_becomes_a_key_only_where_there_is_room_for_its_copy() {
+fn a_long_string_is_canonical_on_creation_and_needs_no_copy_as_a_key() {
     let mut vm = Vm::new(&HOLLOW, 0);
     let long = vm.string(vec![b'x'; 1 << 20].into());
     let t = vm.new_table(0);
-    give_room(&mut vm, 1 << 19);
-    let ceiling = vm.held() + (1 << 19);
-    assert_eq!(vm.put(t, long, Value::int(1)), Err(Thrown));
-    assert_eq!(vm.ended(), Some(Limit::Memory));
-    assert!(vm.held() <= ceiling, "{} of {ceiling}", vm.held());
-    give_room(&mut vm, 1 << 21);
+    // Tight room well below 1 MiB still allows keying by `long` because it is already interned.
+    give_room(&mut vm, 1 << 16);
     assert_eq!(vm.put(t, long, Value::int(1)), Ok(()));
     let same = vm.string(vec![b'x'; 1 << 20].into());
+    assert_eq!(same, long);
     assert_eq!(vm.get(t, same), Value::int(1));
+    vm.set_limits(&Limits::DEFAULT);
+    vm.collect(&[t, long]).expect("collect");
+    assert_eq!(vm.held(), vm.measure());
+    assert_eq!(vm.get(t, long), Value::int(1));
 }
 
 #[test]

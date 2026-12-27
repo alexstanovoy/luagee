@@ -31,25 +31,9 @@ fn rejects_unaddressable_capacity_before_allocating_or_charging_copy_fuel() {
         buf_prepare_write(vm, id.0.to_local(), isize::MAX as usize + 1),
         Err(LuaError::Limit(Limit::Memory))
     ));
-    let mut bounded = Lua::new(
-        Limits::DEFAULT.with_string_length(usize::MAX),
-        Keys {
-            hash: [1, 2],
-            random: 3,
-        },
-    )
-    .expect("lua");
-    let bounded_buf = bounded
-        .exec("buffer", b"return require('string.buffer').new()")
-        .expect("empty buffer");
-    let Value::Userdata(bounded_id) = bounded_buf[0] else {
-        panic!("expected a buffer");
-    };
-    let bvm = bounded.vm();
-    bvm.heap.fuel.left = 0;
     assert!(matches!(
-        buf_prepare_write(bvm, bounded_id.0.to_local(), isize::MAX as usize),
-        Err(LuaError::Limit(Limit::Memory))
+        buf_prepare_write(vm, id.0.to_local(), isize::MAX as usize),
+        Err(LuaError::Limit(Limit::FuelPerCall))
     ));
 }
 
@@ -122,8 +106,15 @@ fn compaction_charges_before_moving_live_bytes() {
     buf_append_bytes(vm, id, b"0123456789abcdefghijklmnopqrstuv").expect("fill buffer");
     buf_mut(vm, id).read = 4;
 
-    vm.heap.fuel.left = 0;
-    buf_prepare_write(vm, id, 4).expect("in-place compaction is zero-fuel under Model A+");
+    vm.heap.fuel.left = 1;
+    assert!(matches!(
+        buf_prepare_write(vm, id, 4),
+        Err(LuaError::Limit(Limit::FuelPerCall))
+    ));
+    assert_eq!(buf_ref(vm, id).read, 4);
+
+    vm.heap.fuel.left = 2;
+    buf_prepare_write(vm, id, 4).expect("fuel for compaction");
     assert_eq!(vm.heap.fuel.left, 0);
     assert_eq!(buf_ref(vm, id).read, 0);
     assert_eq!(buf_ref(vm, id).readable(), b"456789abcdefghijklmnopqrstuv");
