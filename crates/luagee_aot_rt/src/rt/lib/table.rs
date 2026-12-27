@@ -46,41 +46,50 @@ const PIVOT: usize = 2;
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let array = clamp_new_hint(vm.check_int(a, 0)?);
     let keys = clamp_new_hint(vm.check_int(a, 1)?);
+    vm.pay(fuel::table_new(array, keys))?;
     let t = vm.making(|vm| vm.table_made(array, keys))?;
     vm.ret(a, &[t])
 }
 
 fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    vm.spend(fuel::table_slots_scan(vm.table_slots(t)));
+    let scan = fuel::table_slots_scan(vm.table_slots(t));
+    if scan > 0 {
+        vm.pay(scan)?;
+    }
     vm.clear_all(t)?;
     Ok(0)
 }
 
 fn nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let live = vm.t(t).arr.iter().filter(|v| **v != NIL).count() + vm.shape(t).1;
+    let (_, hash_live) = vm.shape(t)?;
+    let live = vm.t(t).arr.iter().filter(|v| **v != NIL).count() + hash_live;
     vm.ret(a, &[Value::int(live as i64)])
 }
 
 fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let first = vm.t(t).at(0).map(|(_, _, after)| after);
-    vm.spend(fuel::table_slots_scan(first.unwrap_or(vm.table_slots(t))));
+    let scan = fuel::table_slots_scan(first.unwrap_or(vm.table_slots(t)));
+    if scan > 0 {
+        vm.pay(scan)?;
+    }
     let empty = first.is_none() && vm.count_slotted(t) == 0;
     vm.ret(a, &[Value::bool(empty)])
 }
 
 fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let (end, keys) = vm.shape(t);
+    let (end, keys) = vm.shape(t)?;
     let array = keys == 0 && !vm.t(t).arr[..end].contains(&NIL);
     vm.ret(a, &[Value::bool(array)])
 }
 
 fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let (end, keys) = vm.shape(t);
+    let (end, keys) = vm.shape(t)?;
+    vm.pay(fuel::table_clone(end, keys))?;
     let hash_cap = if keys == 0 {
         0
     } else {
@@ -123,7 +132,7 @@ fn getn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let (end, _) = vm.shape(t);
+    let (end, _) = vm.shape(t)?;
     let keys = vm.t(t).entries().iter();
     let most = keys
         .filter(|e| e.value != NIL && e.key.is_num())
@@ -133,10 +142,13 @@ fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 impl Vm {
     /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
-    pub(super) fn shape(&self, t: Value) -> (usize, usize) {
-        self.spend(fuel::table_slots_scan(self.table_slots(t)));
+    pub(super) fn shape(&mut self, t: Value) -> R<(usize, usize)> {
+        let scan = fuel::table_slots_scan(self.table_slots(t));
+        if scan > 0 {
+            self.pay(scan)?;
+        }
         let (end, keys) = self.t(t).shape();
-        (end, keys + self.count_slotted(t))
+        Ok((end, keys + self.count_slotted(t)))
     }
 
     #[inline(always)]
@@ -246,17 +258,19 @@ impl Vm {
 
     /// `table.remove(t, position)`, of the last item when it is [`UNSET`]: None when nothing is there to remove.
     #[inline]
-    pub fn remove_at(&mut self, t: Value, position: i64) -> Option<Value> {
-        let table = &mut self.tables[t.at()];
-        let n = table.border();
+    pub fn remove_at(&mut self, t: Value, position: i64) -> R<Option<Value>> {
+        let n = self.tables[t.at()].border();
         let position = if position == UNSET { n } else { position };
-        let plan = plan_remove(n, position)?;
+        let Some(plan) = plan_remove(n, position) else {
+            return Ok(None);
+        };
+        self.pay(plan.fuel)?;
+        let table = &mut self.tables[t.at()];
         let items = &mut table.arr[plan.pos_idx..plan.n_idx];
         let removed = items[0];
         items.copy_within(1.., 0);
         items[plan.moves as usize] = NIL;
-        self.spend(plan.fuel);
-        Some(removed)
+        Ok(Some(removed))
     }
 
     /// `table.concat`.
@@ -271,7 +285,7 @@ impl Vm {
             let last = last.unwrap_or_else(|| vm.t(t).border());
             let mut i = first;
             while i <= last {
-                vm.spend(fuel::table_concat_item());
+                vm.pay(fuel::table_concat_item())?;
                 let value = vm.t(t).get_int(i, vm.seed);
                 if !vm.add_value(out, value)? {
                     return Err(vm.error(format_concat_invalid_value(value.type_name(), i)));
@@ -279,7 +293,6 @@ impl Vm {
                 if i == last {
                     break;
                 }
-                vm.spend(fuel::copy_bytes(separator.len()));
                 vm.add(out, separator)?;
                 i += 1;
             }
@@ -300,6 +313,7 @@ impl Vm {
             return Err(Thrown);
         }
         let sorted = self.sort_with(t, less, |vm, x, y| {
+            vm.pay(1_u64)?;
             vm.depth = depth + CALL;
             let result = quick(vm, less, x, y, NIL, 2);
             result.map(Value::truthy).map_err(|e| vm.nowhere(e))
@@ -428,7 +442,7 @@ impl Vm {
                 return Ok(a.f() < b.f());
             }
             if a.is_str() && b.is_str() {
-                return Ok(vm.str_cmp(a, b) == Ordering::Less);
+                return Ok(vm.cmp_str(a, b)? == Ordering::Less);
             }
             vm.lt(a, b, Site::NONE)
         })
@@ -459,7 +473,7 @@ fn remove(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         NIL => UNSET,
         _ => vm.check_int(a, 1)?,
     };
-    match vm.remove_at(t, position) {
+    match vm.remove_at(t, position)? {
         Some(removed) => vm.ret(a, &[removed]),
         None => Ok(0),
     }
@@ -467,13 +481,26 @@ fn remove(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn concat(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let separator = vm.opt_text(a, 1)?;
+    let sep_val = match vm.arg(a, 1) {
+        NIL => None,
+        _ => Some(vm.check_str(a, 1)?),
+    };
     let first = vm.opt_int(a, 2, 1)?;
     let last = match vm.arg(a, 3) {
         NIL => None,
         _ => Some(vm.check_int(a, 3)?),
     };
-    let joined = vm.table_concat(t, &separator, first, last)?;
+    let joined = match sep_val {
+        None => vm.table_concat(t, b"", first, last)?,
+        Some(sep) if sep.is_short() => {
+            let (buf, len) = sep.short_bytes();
+            vm.table_concat(t, &buf[..len], first, last)?
+        }
+        Some(sep) => {
+            let sep_bytes = vm.strs[sep.at()].bytes().to_vec();
+            vm.table_concat(t, &sep_bytes, first, last)?
+        }
+    };
     vm.ret(a, &[joined])
 }
 
@@ -482,7 +509,10 @@ fn sort(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     match vm.arg(a, 1) {
         NIL => vm.sort_default(t)?,
         less if less.is_func() => {
-            vm.sort_with(t, less, |vm, x, y| Ok(vm.invoke(less, &[x, y])?.truthy()))?;
+            vm.sort_with(t, less, |vm, x, y| {
+                vm.pay(1_u64)?;
+                Ok(vm.invoke(less, &[x, y])?.truthy())
+            })?;
         }
         _ => return Err(vm.type_error(a, 1, "function")),
     }
@@ -493,14 +523,17 @@ fn foreach(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let f = check_function(vm, a)?;
     let result = vm.holding(&[NIL], |vm, key| {
-        while let Some((k, v)) = vm.next(t, vm.stack[key])? {
+        loop {
+            vm.pay(1_u64)?;
+            let Some((k, v)) = vm.next(t, vm.stack[key])? else {
+                return Ok(NIL);
+            };
             vm.stack[key] = k;
             let result = vm.invoke(f, &[k, v])?;
             if result != NIL {
                 return Ok(result);
             }
         }
-        Ok(NIL)
     })?;
     match result {
         NIL => Ok(0),
@@ -512,6 +545,7 @@ fn foreachi(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let f = check_function(vm, a)?;
     for i in 1..=vm.t(t).border() {
+        vm.pay(1_u64)?;
         let value = vm.at_int(t, i);
         let result = vm.invoke(f, &[Value::int(i), value])?;
         if result != NIL {

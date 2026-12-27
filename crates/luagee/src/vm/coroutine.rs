@@ -79,7 +79,7 @@ impl Vm {
         let status = self.heap.threads.get(co).status;
         if status == ThreadStatus::Fresh && self.heap.threads.get(co).stack.is_empty() {
             let Some(f) = func else {
-                let msg = self.new_string_slot(b"cannot resume empty coroutine")?;
+                let msg = self.intern_string_value(b"cannot resume empty coroutine")?;
                 return Ok(super::ResumeOutcome::Error(self.to_value(msg)));
             };
             self.heap.charge(INITIAL_STACK_BYTES)?;
@@ -146,7 +146,7 @@ impl Vm {
                 ThreadStatus::Running => "cannot resume running coroutine",
                 _ => "cannot resume non-suspended coroutine",
             };
-            return Ok(Err(self.new_string_slot(message.as_bytes())?));
+            return Ok(Err(self.intern_string_value(message.as_bytes())?));
         }
         let from = self.current;
         self.heap.threads.get_mut(from).status = ThreadStatus::Normal;

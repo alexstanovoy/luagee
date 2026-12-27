@@ -421,8 +421,8 @@ impl fmt::Display for Shown<'_> {
                 };
                 write!(f, "{} {op} {}", of(a), of(b))
             }
-            Kind::And(a, b) => write!(f, "{} and {}", of(a), of(b)),
-            Kind::Or(a, b) => write!(f, "{} or {}", of(a), of(b)),
+            Kind::And(a, b, _) => write!(f, "{} and {}", of(a), of(b)),
+            Kind::Or(a, b, _) => write!(f, "{} or {}", of(a), of(b)),
             Kind::Concat(parts) => {
                 for (i, part) in parts.iter().enumerate() {
                     write!(f, "{}{}", if i > 0 { " .. " } else { "" }, of(part))?;

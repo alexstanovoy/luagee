@@ -385,9 +385,14 @@ print(acc)
     let (masked_end, masked_fuel) =
         batch.run_counting(&probe, &[("LUAGEE_AOT_LEAVE", NEVER_LEAVE)]);
     assert_eq!(masked_end.error, None);
-    assert_ne!(
+    assert_eq!(
         clean_fuel, masked_fuel,
-        "probe must observe LUAGEE_AOT_LEAVE when explicitly requested"
+        "LUAGEE_AOT_LEAVE must not alter fuel accounting after runtime comparison masks were removed"
+    );
+    let (capped_end, _) = batch.run_counting(&probe, &[("LUAGEE_AOT_FUEL", "10")]);
+    assert!(
+        capped_end.error.is_some(),
+        "probe must observe LUAGEE_AOT_FUEL when explicitly requested"
     );
 
     let exe = std::env::current_exe().expect("current test executable");

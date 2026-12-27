@@ -4,7 +4,6 @@ use super::super::flow::{Many, source_texts};
 use super::super::hir::{Expr, FuncId, Kind, Name};
 use super::super::plan::{Repr, Ret};
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, STR, TABLE, Ty};
-use super::unit::{Chunk, Known};
 use super::{END, Emit, MARK, Step, Val, Values, Wanted};
 use crate::rt::{Value, lib};
 
@@ -132,14 +131,36 @@ impl Emit<'_, '_> {
         // Looked for through an `__index` function, a method that is known is still asked for.
         let direct = !ty.only(NIL) && !self.index_calls(&o.ty);
         if let (Some(value), true) = (self.plan.constant(&ty), direct) {
-            if !indexed {
-                let site = self.site_of(e.line, &[object]);
-                let o = self.value(o);
-                self.text.vm = true;
-                self.text.throws = true;
-                self.line(&format!("if !vm.is_indexed({o}) {{ return Err(vm.fail_on({site}, 0, \"index\", {o})); }}"));
+            if self.options.fuel {
+                if o.ty.only(STR) && !o.ty.is_bottom() {
+                    let beyond = self
+                        .event(&Ty::obj(lib::STRING_META.at() as u32), b"__index", e.id)
+                        .0;
+                    if !beyond.is_bottom() && beyond.only(TABLE) && !self.has_metas(&beyond) {
+                        self.burn(1);
+                        return self.constant(value, &ty);
+                    }
+                } else if o.ty.only(TABLE)
+                    && !o.ty.is_bottom()
+                    && (!self.has_metas(&o.ty)
+                        || self
+                            .flow
+                            .classes_of(&o.ty)
+                            .iter()
+                            .all(|c| self.always_has(*c, name, e.id)))
+                {
+                    return self.constant(value, &ty);
+                }
+            } else {
+                if !indexed {
+                    let site = self.site_of(e.line, &[object]);
+                    let o = self.value(o);
+                    self.text.vm = true;
+                    self.text.throws = true;
+                    self.line(&format!("if !vm.is_indexed({o}) {{ return Err(vm.fail_on({site}, 0, \"index\", {o})); }}"));
+                }
+                return self.constant(value, &ty);
             }
-            return self.constant(value, &ty);
         }
         let key = self.string(name);
         let site = self.site_of(e.line, &[object]);
@@ -278,9 +299,13 @@ impl Emit<'_, '_> {
         };
         let (base, n) = self.on_top(args);
         let (at, count) = (self.temp(), self.temp());
+        let sent = known.unwrap_or(n);
+        if self.options.fuel {
+            let fails = self.fails();
+            self.line(&format!("vm.pay_transfer({sent}){fails};"));
+        }
         self.line(&format!(
-            "let {at} = {base};\nvm.part({at}, {});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = vm.passed();",
-            known.unwrap_or(n)
+            "let {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nlet {count} = vm.passed();"
         ));
         self.given(&at, &count, results)
     }
@@ -367,6 +392,7 @@ impl Emit<'_, '_> {
         // Where the function may be left, the results must be there whatever became of the call.
         if !handled
             || self.plan.leaves(self.flow, id)
+            || (self.options.fuel && known.is_some_and(|g| self.plan.funcs[g].recursive))
             || wanted.tail
             || wanted.open
             || count > 5
@@ -380,6 +406,14 @@ impl Emit<'_, '_> {
         self.text.vm = true;
         self.text.depth = true;
         self.text.throws = true;
+        if self.options.fuel {
+            let entry_cost = if name == "xpcall" {
+                1u64.saturating_add(luagee_core::fuel::copy_values(given.len()))
+            } else {
+                1
+            };
+            self.burn(entry_cost as u32);
+        }
         let (top, failed, calls) = (self.temp(), self.temp(), self.temp());
         self.line(&format!("let {top} = vm.top;\nlet mut {failed} = NIL;"));
         if self.traced() {
@@ -1183,10 +1217,7 @@ impl Emit<'_, '_> {
             && match name {
                 "require" => self.own_module(&first).is_some(),
                 "load" | "loadstring" => first.has(STR | NUM),
-                "dofile" | "loadfile" => {
-                    let files = self.flow.files.get(&e.id);
-                    files.is_some_and(|files| files.len() == 1 || !self.is_tested())
-                }
+                "dofile" | "loadfile" => self.flow.files.contains_key(&e.id),
                 // The calling function itself, which no record of calls is needed for.
                 "getinfo" => !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0),
                 "module" => true,
@@ -1236,6 +1267,14 @@ impl Emit<'_, '_> {
                     ));
                 };
                 args.iter().for_each(|a| self.effect(a));
+                if self.options.fuel {
+                    let file_name = &files[0].0;
+                    let chunk_fuel =
+                        self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
+                    let total = luagee_core::fuel::base_module_name(file_name.len())
+                        .saturating_add(chunk_fuel);
+                    self.burn(total as u32);
+                }
                 let ty = Ty::obj(FUNCTION + f as u32);
                 let function = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
@@ -1335,6 +1374,10 @@ impl Emit<'_, '_> {
         let key = self.key(&name);
         let ty = self.ty(e).clone();
         self.text.vm = true;
+        if self.options.fuel {
+            let name_fuel = luagee_core::fuel::base_module_name(name.len());
+            self.burn(name_fuel as u32);
+        }
         let site = self.site_of(e.line, &[]);
         let loaded = self
             .bind(
@@ -1347,8 +1390,21 @@ impl Emit<'_, '_> {
         self.in_tail = in_tail;
         let (function, fails) = (Value::func(index).0, self.fails_at(&site));
         self.in_tail = false;
+        let load_burn = if self.options.fuel {
+            let chunk_fuel = self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
+            let name_fuel = luagee_core::fuel::base_module_name(name.len());
+            let miss_len = luagee_core::base::format_no_preload(&name).len();
+            let miss_fuel = luagee_core::fuel::copy_bytes(miss_len);
+            let total = 2u64
+                .saturating_add(name_fuel.saturating_mul(2))
+                .saturating_add(miss_fuel)
+                .saturating_add(chunk_fuel);
+            format!("if {loaded} != lib::LOADING {{ vm.burn({total})?; }}\n")
+        } else {
+            String::new()
+        };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\nvm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
@@ -1368,54 +1424,41 @@ impl Emit<'_, '_> {
         self.flow.sources.get(&(chunk, text.clone())).cloned()
     }
 
-    /// What a call of a loader comes to, where that is known.
-    pub(super) fn chunks_of(&self, e: &Expr) -> Option<Known> {
-        let Kind::Call(callee, args) = &e.kind else {
-            return None;
-        };
-        let callee = self.ty(callee);
-        let function = callee.single().filter(|_| callee.only(FUNC))?;
-        let named = lib::describe(Value::func(function.checked_sub(BUILTIN)?));
-        let Some(("_G", name)) = named.filter(|_| !self.flow.is_untold(e.id)) else {
-            return None;
-        };
-        let given = self.ty(args.first()?);
-        match name {
-            "load" | "loadstring" => {
-                let texts = source_texts(given)?.into_iter();
-                let made = |text: Name| Some((text.clone(), self.made_of(args, &text)?));
-                let all = texts.map(made).collect::<Option<Vec<Chunk>>>()?;
-                Some(Known::Chunks { all, runs: false })
-            }
-            "dofile" | "loadfile" => {
-                let files = self
-                    .flow
-                    .files
-                    .get(&e.id)
-                    .filter(|files| files.len() == 1)?;
-                let all = files
-                    .iter()
-                    .map(|(name, f)| (name.clone(), Ok(*f)))
-                    .collect();
-                Some(Known::Chunks {
-                    all,
-                    runs: name == "dofile",
-                })
-            }
-            "require" => {
-                let (_, function) = self.own_module(given)?;
-                Some(Known::Module(given.one_string()?.clone(), function))
-            }
-            _ => None,
-        }
-    }
-
     /// `load` of constant text: the function it is, or nil and the message.
     fn load(&mut self, e: &Expr, args: &[Expr], source: &Ty, site: &str, wanted: Wanted) -> Values {
         let texts = source_texts(source).unwrap_or_default();
         let known: Vec<_> = texts.iter().map(|text| self.made_of(args, text)).collect();
         if let ([Some(known)], true) = (&known[..], source.only(STR) || source.only(NUM)) {
             args.iter().for_each(|a| self.effect(a));
+            if self.options.fuel {
+                let fmt_fuel = if source.only(NUM) {
+                    source
+                        .num
+                        .constant()
+                        .map_or(0, luagee_core::number::default_format_fuel)
+                } else {
+                    0
+                };
+                let compile_fuel = fmt_fuel.saturating_add(match known {
+                    Ok(f) => self.flow.hir.chunks[self.flow.hir.funcs[*f].chunk].compile_fuel,
+                    Err(_) => {
+                        let mut fuel = luagee_core::Fuel {
+                            left: u64::MAX,
+                            limit: luagee_core::Limit::FuelPerCall,
+                        };
+                        let _ = luagee_syntax::parse_and_check(
+                            &texts[0],
+                            &self.flow.hir.limits,
+                            &mut fuel,
+                        );
+                        luagee_core::fuel::base_load_source(texts[0].len())
+                            .saturating_add(u64::MAX - fuel.left)
+                    }
+                });
+                if compile_fuel > 0 {
+                    self.burn(compile_fuel as u32);
+                }
+            }
             return Values::List(match known {
                 Ok(f) => vec![self.closure_of(*f)],
                 Err(message) => vec![self.nil(), self.string(message.as_bytes())],
@@ -1482,10 +1525,36 @@ impl Emit<'_, '_> {
         for (text, known) in known {
             let key = self.key(text);
             let same = match text.len() > crate::rt::INTERNED {
-                true => format!("vm.str_eq({given}, {key})"),
+                true => format!("vm.bytes_eq({given}, {key})"),
                 false => format!("{given} == {key}"),
             };
             self.line(&format!("if {same} {{"));
+            if self.options.fuel {
+                let compile_fuel = match known {
+                    Some(Ok(f)) => {
+                        let base = self.flow.hir.chunks[self.flow.hir.funcs[*f].chunk].compile_fuel;
+                        if files.is_some() {
+                            luagee_core::fuel::base_module_name(text.len()).saturating_add(base)
+                        } else {
+                            base
+                        }
+                    }
+                    Some(Err(_)) if files.is_none() => {
+                        let mut fuel = luagee_core::Fuel {
+                            left: u64::MAX,
+                            limit: luagee_core::Limit::FuelPerCall,
+                        };
+                        let _ =
+                            luagee_syntax::parse_and_check(text, &self.flow.hir.limits, &mut fuel);
+                        luagee_core::fuel::base_load_source(text.len())
+                            .saturating_add(u64::MAX - fuel.left)
+                    }
+                    _ => 0,
+                };
+                if compile_fuel > 0 {
+                    self.burn(compile_fuel as u32);
+                }
+            }
             let made = match known {
                 Some(Ok(f)) => format!("[{}, NIL]", self.closure_of(*f).code),
                 Some(Err(message)) => format!("[NIL, {}]", self.key(message.as_bytes())),

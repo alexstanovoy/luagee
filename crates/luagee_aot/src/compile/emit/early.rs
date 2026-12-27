@@ -174,6 +174,7 @@ impl Emit<'_, '_> {
                 } == *key;
                 same && !self.ty(e).is_bottom()
                     && is_only(object, TABLE)
+                    && (!self.options.fuel || !self.has_metas(object))
                     && self.is_only_stored_to(object)
                     && self.is_steady(o, changes)
                     && self.is_steady(k, changes)
@@ -251,7 +252,7 @@ fn add_all_reads<'e>(statement: &'e Stat, reads: &mut Vec<&'e Expr>) {
     match statement {
         Stat::If { arms, .. } => arms[..1]
             .iter()
-            .for_each(|(test, _)| add_reads(test, reads)),
+            .for_each(|(test, _, _)| add_reads(test, reads)),
         // What is stored to is not read.
         Stat::Assign {
             targets, values, ..
@@ -274,7 +275,7 @@ fn add_all_reads<'e>(statement: &'e Stat, reads: &mut Vec<&'e Expr>) {
 /// Adds the reads of tables that evaluating an expression always makes, each after those it depends on.
 fn add_reads<'e>(e: &'e Expr, reads: &mut Vec<&'e Expr>) {
     match &e.kind {
-        Kind::And(a, _) | Kind::Or(a, _) => add_reads(a, reads),
+        Kind::And(a, _, _) | Kind::Or(a, _, _) => add_reads(a, reads),
         _ => {
             e.children(&mut |child| add_reads(child, reads));
             reads.extend(matches!(e.kind, Kind::Index(..)).then_some(e));

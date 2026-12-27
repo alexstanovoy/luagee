@@ -13,7 +13,6 @@ use super::super::call::{Args, Entry};
 use super::super::dynamic::Loader;
 use super::super::error::{Kind, R, Thrown};
 use super::super::facts::USER_METAS;
-use super::super::fuel::BYTES;
 use super::super::table::PROXY;
 use super::super::value::{FALSE, NIL, TRUE, Value};
 use super::super::{NATIVE, Tm, UserData, Vm, num};
@@ -112,7 +111,11 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let name = vm.check_str(a, 0)?;
     let loaded = vm.get(LOADED, name);
-    if loaded.truthy() && loaded != super::LOADING {
+    if loaded == super::LOADING {
+        let _ = vm.load_module(name, NIL)?;
+        return Ok(0);
+    }
+    if loaded.truthy() {
         return vm.ret(a, &[loaded]);
     }
     let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
@@ -126,13 +129,21 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             vm.put_any(LOADED, name, module)?;
             return vm.ret(a, &[module]);
         }
-        let text = vm.text(name)?;
+        let text = vm.bytes(name, &mut [0; 8]).to_vec();
         let own =
             vm.x.program
                 .modules
                 .iter()
-                .find(|(module, _)| *module == text);
-        loader = own.map_or(NIL, |(_, f)| Value::func(*f));
+                .find(|(module, _, _)| *module == &text[..])
+                .copied();
+        loader = if let Some((_, f, compile_fuel)) = own {
+            if compile_fuel > 0 {
+                vm.pay(compile_fuel)?;
+            }
+            Value::func(f)
+        } else {
+            NIL
+        };
     }
     if loader == NIL {
         let text = vm.text(name)?;
@@ -225,10 +236,12 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         // A compiled loop that makes them may be the only code that runs: those that died would pile up.
         vm.poll_openly(&[])?;
     }
+    vm.pay(fuel::USERDATA_COST)?;
     let model = vm.arg(a, 0);
     let meta = match model {
         NIL | FALSE => 0,
         TRUE => {
+            vm.pay(fuel::TABLE_COST)?;
             let meta = vm.making(|vm| vm.table_made(0, 0))?;
             vm.tm(meta).flags |= PROXY;
             vm.stray_special(USER_METAS, meta)?;
@@ -271,14 +284,8 @@ fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 impl Vm {
     /// A collection the program asks for: no allocation paid for it.
     fn collect_now(&mut self) -> R<()> {
-        // Which objects live, and so what it costs, differs between runs that are compared.
-        let work = if self.is_compared() {
-            1000
-        } else {
-            self.collection_work()
-        };
-        self.spend(work);
-        self.burn(0)?;
+        let work = self.collection_work();
+        self.pay(work)?;
         self.collect(&[])
     }
 }
@@ -428,7 +435,10 @@ impl Vm {
         };
         let next = self.t(t).at(position);
         let after = next.map_or(self.t(t).slots(), |(_, _, after)| after - 1);
-        self.spend(after.saturating_sub(position));
+        let skipped = after.saturating_sub(position);
+        if skipped > 0 {
+            self.pay(skipped)?;
+        }
         Ok(next.map(|(k, v, _)| (k, v)))
     }
 
@@ -439,7 +449,7 @@ impl Vm {
             return Ok(v);
         }
         if v.is_num() {
-            return Ok(self.num_str(v.f()));
+            return self.num_to_str(v.f());
         }
         self.tostring_slow(v)
     }
@@ -448,6 +458,7 @@ impl Vm {
     fn tostring_slow(&mut self, v: Value) -> R<Value> {
         let handler = self.metamethod(v, Tm::ToString);
         if handler != NIL {
+            self.pay(1_u64)?;
             return self.invoke(handler, &[v]);
         }
         Ok(self.tostring_raw(v))
@@ -520,14 +531,15 @@ fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.with_text(|vm, line| {
         for i in 0..a.n {
             if i > 0 {
-                vm.add(line, b"\t")?;
+                vm.add_byte(line, b'\t')?;
             }
             let shown = vm.tostring(vm.arg(a, i))?;
+            vm.pay(1_u64)?;
             if !vm.add_value(line, shown)? {
                 return Err(vm.error(core_base::ERR_PRINT_TOSTRING));
             }
         }
-        line.push(b'\n');
+        vm.add_raw_unpaid(line, b"\n")?;
         vm.burn(0)?;
         vm.write(&line[..]);
         Ok(0)
@@ -543,7 +555,6 @@ const WAITING: usize = 1 << 16;
 impl Vm {
     /// Writes to the program's output: where the host takes it, or the standard output of a process of its own.
     pub fn write(&mut self, bytes: &[u8]) {
-        self.spend(bytes.len() / BYTES);
         if let Some(sink) = &mut self.x.sink {
             sink(bytes);
         } else if self.x.is_process {
@@ -578,7 +589,7 @@ impl Vm {
 
 fn rawequal(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (x, y) = (vm.check_any(a, 0)?, vm.check_any(a, 1)?);
-    let equal = vm.raw_eq(x, y);
+    let equal = vm.eq_raw(x, y)?;
     vm.ret(a, &[Value::bool(equal)])
 }
 
@@ -606,7 +617,10 @@ fn select(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let skipped = select_skip(n, rest).map_err(|msg| vm.arg_error(0, msg))?;
     let kept = rest - skipped;
     let from = a.base + a.n - kept;
-    vm.spend(fuel::select_results(kept));
+    let cost = fuel::select_results(kept);
+    if cost > 0 {
+        vm.pay(cost)?;
+    }
     vm.stack.copy_within(from..from + kept, a.base);
     Ok(kept)
 }
@@ -615,9 +629,14 @@ impl Vm {
     /// `select(n, ...)`: the part of the varargs it gives.
     pub fn select(&mut self, va: Args, n: i64) -> R<Args> {
         let skipped = select_skip(n, va.n).map_err(|msg| self.arg_error(0, msg))?;
+        let kept = va.n - skipped;
+        let cost = fuel::select_results(kept);
+        if cost > 0 {
+            self.pay(cost)?;
+        }
         Ok(Args {
             base: va.base + skipped,
-            n: va.n - skipped,
+            n: kept,
         })
     }
 }
@@ -626,7 +645,7 @@ fn tonumber(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let value = vm.check_any(a, 0)?;
     let base = vm.opt_int(a, 1, 10)?;
     if base == 10 {
-        let n = vm.coerce(value).map_or(NIL, Value::num);
+        let n = vm.coerce_num(value)?.map_or(NIL, Value::num);
         return vm.ret(a, &[n]);
     }
     let s = vm.check_str(a, 0)?;
@@ -705,6 +724,7 @@ impl Vm {
 
 fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.check_any(a, 0)?;
+    vm.pay(1_u64)?;
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
     }
@@ -766,6 +786,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if !handler.is_func() {
         return Err(vm.type_error(a, 1, "function"));
     }
+    vm.pay(1 + fuel::copy_values(a.n.saturating_sub(2)))?;
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
     }
@@ -801,12 +822,18 @@ fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     match vm.metamethod(value, Tm::ToString) {
         NIL => {
-            let text = vm.tostring_raw(value);
+            let text = if value.is_num() {
+                vm.num_to_str(value.f())?
+            } else {
+                vm.tostring_raw(value)
+            };
             vm.ret(a, &[text])
         }
-        handler => vm
-            .nested(handler, Args { n: 1, ..a })
-            .map_err(|e| vm.nowhere(e)),
+        handler => {
+            vm.pay(1_u64)?;
+            vm.nested(handler, Args { n: 1, ..a })
+                .map_err(|e| vm.nowhere(e))
+        }
     }
 }
 

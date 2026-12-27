@@ -4,26 +4,15 @@
 //! operation in which strangers may run it is noted: [`super::exits`] is about compiled code that is left after one.
 
 use super::super::flow::Many;
-use super::super::hir::{BinOp, Block, Expr, Field, FuncId, Kind, Name, Stat, VarId};
+use super::super::hir::{BinOp, Block, Expr, Field, FuncId, Kind, Stat, VarId};
 use super::super::map::HashMap;
 use super::super::plan::{Ret, Store};
 use super::super::ty::{BUILTIN, NIL, Ty};
+use super::Emit;
 use super::exits::{Exit, Exits, Slot, Step};
-use super::{Emit, fuel};
 use crate::rt::dynamic::own::Code;
 use crate::rt::dynamic::unit::{Capture, Form, Made, Op, Other, Part, Place, Target, Want, Whose};
 use crate::rt::{self, Site, Value, lib};
-
-/// What compiled code does instead of calling a loader.
-pub(super) enum Known {
-    /// It has the functions of the texts that may be given, or runs them.
-    Chunks { all: Vec<Chunk>, runs: bool },
-    /// It asks for one of the program's modules, or runs its function.
-    Module(Name, u32),
-}
-
-/// A source, or the name of a file, and the function that is, or what is wrong with it.
-pub(super) type Chunk = (Name, Result<FuncId, String>);
 
 #[derive(Default)]
 struct Label {
@@ -184,9 +173,8 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    /// The end of a loop's round.
-    fn round(&mut self, id: usize, work: u32) {
-        self.burn(work);
+    /// The end of a loop's round: a collection if enough was allocated.
+    fn round(&mut self, id: usize) {
         if self.emit.plan.polls.contains(&id) {
             self.op(Op::Poll);
         }
@@ -316,7 +304,6 @@ impl Lower<'_, '_, '_> {
         for (i, param) in func.params.iter().enumerate() {
             self.declare(*param, i as Place);
         }
-        self.burn(fuel::block(&func.body));
         self.statements(&func.body, false);
         self.give(&[]);
     }
@@ -364,7 +351,7 @@ impl Lower<'_, '_, '_> {
         let own = self.labels.entry(label).or_default();
         let (at, id) = (own.at, own.id);
         if at.is_some() {
-            self.round(id, 1);
+            self.round(id);
         }
         let jump = self.op(Op::Cut(self.height()));
         self.op(Op::Jump(0));
@@ -385,12 +372,7 @@ impl Lower<'_, '_, '_> {
 
     fn statement(&mut self, statement: &Stat) {
         match statement {
-            Stat::Call(call) => {
-                let skips = self.emit.is_tested() && self.emit.is_pure(call);
-                let sound = skips.then(|| self.op(Op::Sound(0)));
-                self.call(call, Want::Exactly(0));
-                sound.into_iter().for_each(|sound| self.land(sound));
-            }
+            Stat::Call(call) => self.call(call, Want::Exactly(0)),
             Stat::Local { vars, values } => self.local(vars, values),
             Stat::Assign {
                 targets,
@@ -401,15 +383,19 @@ impl Lower<'_, '_, '_> {
             Stat::While {
                 condition,
                 body,
+                header_fuel,
                 id,
             } => {
                 let head = self.here();
                 self.enter_loop();
+                if *header_fuel > 0 {
+                    self.burn(*header_fuel);
+                }
                 self.expr(condition);
                 let end = self.op(Op::Unless(0));
                 self.pop(1);
                 self.block(body);
-                self.round(*id, 1 + fuel::expression(condition) + fuel::block(body));
+                self.round(*id);
                 self.op(Op::Jump(head));
                 self.land(end);
                 self.leave_loop();
@@ -417,8 +403,9 @@ impl Lower<'_, '_, '_> {
             Stat::Repeat {
                 body,
                 condition,
+                cond_fuel,
                 id,
-            } => self.repeat(body, condition, *id),
+            } => self.repeat(body, condition, *cond_fuel, *id),
             Stat::If { arms, otherwise } => self.conditional(arms, otherwise.as_ref()),
             Stat::NumericFor {
                 var,
@@ -444,6 +431,11 @@ impl Lower<'_, '_, '_> {
             }
             Stat::Goto(label) => self.goto(*label),
             Stat::Label { .. } => unreachable!("the block's own"),
+            Stat::Burn(work) => {
+                if *work > 0 {
+                    self.burn(*work);
+                }
+            }
         }
     }
 
@@ -497,10 +489,13 @@ impl Lower<'_, '_, '_> {
             && !plan.names_itself(flow, g, *var)
     }
 
-    fn repeat(&mut self, body: &Block, condition: &Expr, id: usize) {
+    fn repeat(&mut self, body: &Block, condition: &Expr, cond_fuel: u32, id: usize) {
         let (head, height) = (self.here(), self.height());
         self.enter_loop();
         self.statements(body, true);
+        if cond_fuel > 0 {
+            self.burn(cond_fuel);
+        }
         self.expr(condition);
         let again = self.op(Op::Unless(0));
         self.pop(1);
@@ -509,16 +504,16 @@ impl Lower<'_, '_, '_> {
         let end = self.op(Op::Jump(0));
         self.land(again);
         self.slots = inside;
-        self.round(id, 1 + fuel::expression(condition) + fuel::block(body));
+        self.round(id);
         self.cut(height);
         self.op(Op::Jump(head));
         self.land(end);
         self.leave_loop();
     }
 
-    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) {
+    fn conditional(&mut self, arms: &[(Expr, Block, u32)], otherwise: Option<&Block>) {
         let mut ends = Vec::new();
-        for (i, (condition, body)) in arms.iter().enumerate() {
+        for (i, (condition, body, else_diff)) in arms.iter().enumerate() {
             self.expr(condition);
             let next = self.op(Op::Unless(0));
             self.pop(1);
@@ -527,6 +522,9 @@ impl Lower<'_, '_, '_> {
                 ends.push(self.op(Op::Jump(0)));
             }
             self.land(next);
+            if *else_diff > 0 {
+                self.burn(*else_diff);
+            }
         }
         otherwise.into_iter().for_each(|body| self.block(body));
         ends.into_iter().for_each(|end| self.land(end));
@@ -549,7 +547,7 @@ impl Lower<'_, '_, '_> {
         self.declare(var, first + 3);
         self.statements(body, false);
         self.cut(first + 3);
-        self.round(id, 1 + fuel::block(body));
+        self.round(id);
         self.op(Op::Again(first, head));
         self.land(count);
         self.leave_loop();
@@ -570,6 +568,7 @@ impl Lower<'_, '_, '_> {
         self.slots.truncate(first as usize);
         self.slots.extend((0..3).map(|i| Slot::Control(id, i)));
         let head = self.here();
+        self.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
         let called: Vec<&Expr> = values.first().into_iter().collect();
         self.op_at(Op::Step(first, vars.len() as u32), line, &called);
         self.step(Step::Value(step));
@@ -580,7 +579,7 @@ impl Lower<'_, '_, '_> {
         }
         self.statements(body, false);
         self.cut(first + 3);
-        self.round(id, 1 + fuel::block(body));
+        self.round(id);
         self.op(Op::Jump(head));
         self.land(leave);
         self.leave_loop();
@@ -716,21 +715,7 @@ impl Lower<'_, '_, '_> {
     }
 
     fn call(&mut self, e: &Expr, want: Want) {
-        let known = self.known(e).filter(|_| want == Want::Exactly(1));
-        self.either(known, |lower| lower.call_out(e, want, false));
-    }
-
-    /// Takes the value compiled code knows, as long as that is true; else does what gives it.
-    fn either(&mut self, known: Option<Op>, usual: impl FnOnce(&mut Self)) {
-        let Some(known) = known else {
-            return usual(self);
-        };
-        let sound = self.op(Op::Sound(0));
-        usual(self);
-        let end = self.op(Op::Jump(0));
-        self.land(sound);
-        self.op(known);
-        self.land(end);
+        self.call_out(e, want, false);
     }
 
     /// Calls what is called: `last` is all a function still does.
@@ -756,12 +741,6 @@ impl Lower<'_, '_, '_> {
             }
             _ => unreachable!("only calls are called"),
         };
-        let known = self
-            .emit
-            .is_tested()
-            .then(|| self.emit.chunks_of(e))
-            .flatten();
-        let sound = known.as_ref().map(|_| self.op(Op::Sound(0)));
         self.announce(e, &callee);
         let call = if last {
             Op::Tail(at)
@@ -771,15 +750,6 @@ impl Lower<'_, '_, '_> {
         self.op_at_names(call, e.line, &[named]);
         self.slots.truncate(at as usize);
         self.step(Step::Value(e.id));
-        if let (Some(known), Some(sound)) = (known, sound) {
-            let end = self.op(Op::Jump(0));
-            self.land(sound);
-            self.load(e, known, (at, want), call);
-            if last {
-                self.op(Op::Return(at));
-            }
-            self.land(end);
-        }
         self.wanted(e, want);
     }
 
@@ -801,72 +771,6 @@ impl Lower<'_, '_, '_> {
         }
     }
 
-    // --- what compiled code knows ---------------------------------------------------------------------------
-
-    /// The value of an expression that costs something, where compiled code has it without evaluating that.
-    fn known(&mut self, e: &Expr) -> Option<Op> {
-        if !self.emit.is_tested() || !costs(e) || self.emit.known(e).is_none() {
-            return None;
-        }
-        let ty = self.emit.ty(e).clone();
-        Some(match ty.one_string() {
-            Some(text) => Op::Text(self.text(text)),
-            None => Op::Constant(self.emit.plan.constant(&ty)?),
-        })
-    }
-
-    /// Does what compiled code does instead of a call of a loader, whose arguments lie on the stack.
-    fn load(&mut self, e: &Expr, known: Known, (at, want): (Place, Want), call: Op) {
-        match known {
-            Known::Module(name, function) => {
-                self.op(Op::Cut(at));
-                let name = self.text(&name);
-                self.op_at(Op::Module(name, function), e.line, &[]);
-            }
-            Known::Chunks { all, runs } => self.choose(e, &all, runs, (at, call)),
-        }
-        if let Want::Exactly(count) = want {
-            self.op(Op::Adjust(at, count));
-        }
-    }
-
-    /// Makes the function of the text that is the first argument; `runs`: and calls it. Any other text is for `call`.
-    fn choose(&mut self, e: &Expr, all: &[Chunk], runs: bool, (at, call): (Place, Op)) {
-        let mut ends = Vec::new();
-        for (text, made) in all {
-            let next = (all.len() > 1).then(|| {
-                let text = self.text(text);
-                self.op(Op::Local(at + 1));
-                self.op(Op::Text(text));
-                self.op_at(Op::Equal, e.line, &[]);
-                self.op(Op::Unless(0))
-            });
-            self.op(Op::Cut(at));
-            match made {
-                Ok(f) => {
-                    let made = self.made(*f);
-                    self.op(Op::Function(made));
-                }
-                Err(message) => {
-                    let message = self.text(message.as_bytes());
-                    self.op(Op::Constant(rt::NIL));
-                    self.op(Op::Text(message));
-                }
-            }
-            if let (Ok(f), true) = (made, runs) {
-                self.op(Op::Once(*f as u32));
-                self.op_at(call, e.line, &[]);
-            }
-            ends.push(self.op(Op::Jump(0)));
-            next.into_iter().for_each(|next| self.land(next));
-        }
-        if all.len() > 1 {
-            // It is none of them.
-            self.op_at(call, e.line, &[]);
-        }
-        ends.into_iter().for_each(|end| self.land(end));
-    }
-
     // --- expressions ----------------------------------------------------------------------------------------
 
     /// The value of an expression, on top of the stack.
@@ -874,8 +778,7 @@ impl Lower<'_, '_, '_> {
         if let Kind::Call(..) | Kind::Method(..) = e.kind {
             return self.call(e, Want::Exactly(1));
         }
-        let known = self.known(e);
-        self.either(known, |lower| lower.evaluate(e));
+        self.evaluate(e);
     }
 
     fn evaluate(&mut self, e: &Expr) {
@@ -889,6 +792,12 @@ impl Lower<'_, '_, '_> {
             }
             Kind::Dots => _ = self.op(Op::Rest(Want::Exactly(1))),
             Kind::Func(g) => {
+                let cap_fuel = luagee_core::fuel::closure_captures(
+                    self.emit.flow.hir.funcs[*g].captures.len(),
+                );
+                if cap_fuel > 0 {
+                    self.burn(cap_fuel as u32);
+                }
                 let number = self.made(*g);
                 self.op(Op::Function(number));
             }
@@ -899,10 +808,13 @@ impl Lower<'_, '_, '_> {
             }
             Kind::Call(..) | Kind::Method(..) => unreachable!("a call has a list"),
             Kind::Table(fields) => self.table(e, fields),
-            Kind::And(a, b) | Kind::Or(a, b) => {
+            Kind::And(a, b, rhs_fuel) | Kind::Or(a, b, rhs_fuel) => {
                 self.expr(a);
                 let end = self.op(Op::Decide(matches!(e.kind, Kind::Or(..)), 0));
                 self.pop(1);
+                if *rhs_fuel > 0 {
+                    self.burn(*rhs_fuel);
+                }
                 self.expr(b);
                 self.pop(1);
                 self.land(end);
@@ -1063,17 +975,6 @@ impl Lower<'_, '_, '_> {
             open,
         }
     }
-}
-
-/// Whether the runtime counts anything for an expression.
-fn costs(e: &Expr) -> bool {
-    let makes = matches!(
-        e.kind,
-        Kind::Call(..) | Kind::Method(..) | Kind::Concat(_) | Kind::Table(_)
-    );
-    let mut costly = makes;
-    e.children(&mut |child| costly |= costs(child));
-    costly
 }
 
 impl Emit<'_, '_> {

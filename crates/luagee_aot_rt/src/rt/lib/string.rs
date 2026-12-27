@@ -41,11 +41,15 @@ pub const FUNCTIONS: &[(&str, Entry)] = &[
 ];
 
 impl Vm {
-    /// A string of some length may be made of another. It is paid for as it is allocated.
+    /// A string of some length may be made of another.
     #[inline]
     fn check_copy(&mut self, length: usize) -> R<()> {
         self.check_length(length)?;
-        self.afford(fuel::copy_bytes(length))
+        let cost = fuel::copy_bytes(length);
+        if cost > 0 {
+            self.pay(cost)?;
+        }
+        Ok(())
     }
 
     /// The bytes `start..end` of a string, as a string.
@@ -55,6 +59,7 @@ impl Vm {
         if s.is_short() {
             return Ok(s.short_slice(start, end));
         }
+        self.check_copy(len)?;
         let bytes = self.strs[s.at()].bytes();
         if len <= SHORT_MAX {
             return Ok(Value::short(&bytes[start..end]));
@@ -67,7 +72,6 @@ impl Vm {
             copy[..len].copy_from_slice(&bytes[start..end]);
             return Ok(self.str(&copy[..len]));
         }
-        self.check_copy(len)?;
         let copy = self.strs[s.at()].bytes()[start..end].into();
         Ok(self.string(copy))
     }
@@ -91,13 +95,13 @@ impl Vm {
 
     /// `string.byte(s, i)`: nil outside the string.
     #[inline(always)]
-    pub fn str_byte(&self, s: Value, i: i64) -> Value {
+    pub fn str_byte(&mut self, s: Value, i: i64) -> R<Value> {
         match self.byte_at(s, i) {
             Some(b) => {
-                self.spend(fuel::string_byte(1));
-                Value::int(i64::from(b))
+                self.pay(fuel::string_byte(1))?;
+                Ok(Value::int(i64::from(b)))
             }
-            None => NIL,
+            None => Ok(NIL),
         }
     }
 
@@ -253,7 +257,8 @@ impl Vm {
         let total = lengths.into_iter().fold(0, usize::saturating_add);
         self.with_text_up_to(total, |vm, copy| {
             for text in [s, pattern, by] {
-                vm.add_value(copy, text)?;
+                let len = vm.str_len(text);
+                vm.add_unpaid(copy, text, 0, len)?;
             }
             let (source, rest) = copy.split_at(vm.str_len(s));
             let (pattern, by) = rest.split_at(vm.str_len(pattern));
@@ -286,7 +291,7 @@ impl Vm {
             let Some((start, end, captures)) = find_at(self, at, max_depth)? else {
                 break;
             };
-            self.spend(1_u64);
+            self.pay(1_u64)?;
             copy_span(self, out, copied, start)?;
             count += 1;
             replace(self, out, &captures, [start, end])?;
@@ -455,7 +460,10 @@ impl Vm {
             Err(RepError::StringOverflow) => return Err(self.error("string length overflow")),
             Err(RepError::Memory) => return Err(self.out_of_memory()),
         };
-        self.afford(fuel::copy_bytes(total))?;
+        let copy_fuel = fuel::copy_bytes(total);
+        if copy_fuel > 0 {
+            self.pay(copy_fuel)?;
+        }
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
         if total <= INTERNED {
@@ -477,12 +485,12 @@ impl Vm {
         if s.is_short() {
             return Ok(s.short_map(map));
         }
+        self.check_copy(self.str_len(s))?;
         let text = &self.strs[s.at()];
         if let Some((mut bytes, len)) = text.inline_bytes() {
             bytes.iter_mut().for_each(|byte| *byte = map(byte));
             return Ok(self.str(&bytes[..len]));
         }
-        self.check_copy(self.str_len(s))?;
         let mapped = self.strs[s.at()].bytes().iter().map(map).collect();
         Ok(self.string(mapped))
     }
@@ -497,6 +505,15 @@ impl Vm {
     }
 
     pub fn str_reverse(&mut self, s: Value) -> R<Value> {
+        if s.is_short() {
+            let (bytes, len) = s.short_bytes();
+            let mut copy = [0; SHORT_MAX];
+            for (to, &from) in copy[..len].iter_mut().zip(bytes[..len].iter().rev()) {
+                *to = from;
+            }
+            return Ok(Value::short(&copy[..len]));
+        }
+        self.check_copy(self.str_len(s))?;
         if s.len_at_most_inline() {
             let mut copy = [0; INTERNED];
             let mut scratch = [0; 8];
@@ -507,7 +524,6 @@ impl Vm {
             let len = bytes.len();
             return Ok(self.str(&copy[..len]));
         }
-        self.check_copy(self.str_len(s))?;
         let reversed = self.bytes(s, &mut [0; 8]).iter().rev().copied().collect();
         Ok(self.string(reversed))
     }
@@ -624,6 +640,10 @@ fn char(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         };
         out.push(c);
     }
+    let copy_fuel = fuel::copy_bytes(out.len());
+    if copy_fuel > 0 {
+        vm.pay(copy_fuel)?;
+    }
     vm.ret_str(a, &out)
 }
 
@@ -725,7 +745,7 @@ pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<
     let (mut argument, mut from) = (at + 1, 0);
     loop {
         let mut scratch = [0; 8];
-        let (lit_len, took_lit, consumed, directive) = {
+        let (lit_len, consumed, directive) = {
             let slice = &vm.bytes(template, &mut scratch)[from..];
             let mut rest = slice;
             let (lit, directive) = match next_format_piece(&mut rest) {
@@ -735,16 +755,15 @@ pub(super) fn format_into(vm: &mut Vm, a: Args, at: usize, out: &mut Text) -> R<
                     return Err(vm.error(message));
                 }
             };
-            let took = lit.is_empty() || out.takes(lit);
-            (lit.len(), took, slice.len() - rest.len(), directive)
+            (lit.len(), slice.len() - rest.len(), directive)
         };
-        if !took_lit {
-            vm.add_unpaid(out, template, from, from + lit_len)?;
+        if lit_len > 0 {
+            vm.add_part(out, template, from, from + lit_len)?;
         }
         from += consumed;
         match directive {
             None => return Ok(()),
-            Some(FormatDirective::Percent) => vm.add(out, b"%")?,
+            Some(FormatDirective::Percent) => vm.add_byte(out, b'%')?,
             Some(FormatDirective::Item { spec, conversion }) => {
                 if argument >= a.n {
                     return Err(vm.arg_error(argument, "value expected"));
@@ -773,13 +792,13 @@ fn format_item(
             return quote(vm, out, shown);
         }
         b's' => {
-            vm.spend(fuel::string_format_string());
+            vm.pay(fuel::string_format_string())?;
             let shown = vm.tostring(value)?;
             let shown = vm.tostring_raw(shown);
             return pad_string(vm, out, spec, shown);
         }
         b'p' => {
-            vm.spend(fuel::string_format_pointer());
+            vm.pay(fuel::string_format_pointer())?;
             return vm.add(out, identity(value).as_bytes());
         }
         _ => {}
@@ -798,6 +817,7 @@ fn format_item(
 fn quote(vm: &mut Vm, out: &mut Text, s: Value) -> R<()> {
     let mut scratch = [0; 8];
     let length = quoted_len(vm.bytes(s, &mut scratch));
+    vm.charge_text(out, length)?;
     vm.make_room(out, length)?;
     let text = vm.bytes(s, &mut scratch);
     out.push(b'"');
@@ -816,7 +836,7 @@ fn pad_string(vm: &mut Vm, out: &mut Text, spec: &Spec, s: Value) -> R<()> {
     let length = spec.precision.map_or(length, |most| most.min(length));
     let plan = PadPlan::compute(spec, 0, length, false);
     let total = length.saturating_add(plan.fill());
-    vm.spend(fuel::copy_bytes(total));
+    vm.charge_text(out, total)?;
     vm.make_room(out, total)?;
     if plan.left_spaces > 0 {
         out.fill(plan.left_spaces, b' ');
@@ -837,7 +857,9 @@ fn pad(
     numeric: bool,
 ) -> R<()> {
     let plan = PadPlan::compute(spec, prefix.len(), body.len(), numeric);
-    vm.make_room(out, prefix.len() + body.len() + plan.fill())?;
+    let total = prefix.len() + body.len() + plan.fill();
+    vm.charge_text(out, total)?;
+    vm.make_room(out, total)?;
     if plan.left_spaces > 0 {
         out.fill(plan.left_spaces, b' ');
     }

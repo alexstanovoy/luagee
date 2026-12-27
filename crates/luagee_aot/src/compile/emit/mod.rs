@@ -11,7 +11,6 @@ mod early;
 mod effects;
 mod exits;
 mod expr;
-mod fuel;
 mod library;
 mod loops;
 mod parts;
@@ -459,7 +458,6 @@ impl Emit<'_, '_> {
         for &param in &func.params {
             self.enter_param(param);
         }
-        self.burn(fuel::block(&func.body));
         self.text.body.push(CUT);
         self.outermost = true;
         self.shown = self.plan.lexical || self.exits();
@@ -799,9 +797,8 @@ impl Emit<'_, '_> {
         }
     }
 
-    /// The end of a loop's round: fuel for what it did, and a collection if enough was allocated.
-    fn round(&mut self, id: usize, work: u32) {
-        self.burn(work);
+    /// The end of a loop's round: a collection if enough was allocated.
+    fn round(&mut self, id: usize) {
         if self.plan.polls.contains(&id) {
             let mut live: Vec<String> = self.hidden.clone();
             for &var in &self.scope {
@@ -1053,13 +1050,15 @@ impl Emit<'_, '_> {
             Stat::While {
                 condition,
                 body,
+                header_fuel,
                 id,
-            } => return self.while_loop(condition, body, *id),
+            } => return self.while_loop(condition, body, *header_fuel, *id),
             Stat::Repeat {
                 body,
                 condition,
+                cond_fuel,
                 id,
-            } => return self.repeat_loop(body, condition, *id),
+            } => return self.repeat_loop(body, condition, *cond_fuel, *id),
             Stat::If { arms, otherwise } => return self.conditional(arms, otherwise.as_ref()),
             Stat::NumericFor {
                 var,
@@ -1092,12 +1091,17 @@ impl Emit<'_, '_> {
                 self.linger(&self.scope.clone());
                 let (jump, back) = self.jumps[label].clone();
                 if let Some(id) = back {
-                    self.round(id, 1);
+                    self.round(id);
                 }
                 self.line(&jump);
                 return false;
             }
             Stat::Label { .. } => unreachable!("labels split their block"),
+            Stat::Burn(work) => {
+                if *work > 0 {
+                    self.burn(*work);
+                }
+            }
         }
         true
     }
@@ -1327,14 +1331,17 @@ impl Emit<'_, '_> {
 
     // --- control --------------------------------------------------------------------------------------------
 
-    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> bool {
-        let Some(((condition, body), rest)) = arms.split_first() else {
+    fn conditional(&mut self, arms: &[(Expr, Block, u32)], otherwise: Option<&Block>) -> bool {
+        let Some(((condition, body, else_diff), rest)) = arms.split_first() else {
             return otherwise.is_none_or(|body| self.block(body));
         };
         let tested = self.flow.types[condition.id].clone();
         let falsy = NIL | FALSE;
         if !tested.is_bottom() && tested.only(falsy) {
             self.effect(condition);
+            if *else_diff > 0 {
+                self.burn(*else_diff);
+            }
             return self.conditional(rest, otherwise);
         }
         let test = self.condition(condition);
@@ -1346,7 +1353,12 @@ impl Emit<'_, '_> {
         }
         self.line(&format!("if {test} {{"));
         let mut falls = self.block(body);
-        let (rest_falls, printed) = self.aside(|p| p.conditional(rest, otherwise));
+        let (rest_falls, printed) = self.aside(|p| {
+            if *else_diff > 0 {
+                p.burn(*else_diff);
+            }
+            p.conditional(rest, otherwise)
+        });
         falls |= rest_falls;
         if printed.is_empty() {
             self.line("}");
@@ -1369,14 +1381,22 @@ impl Emit<'_, '_> {
         self.line("}");
     }
 
-    fn while_loop(&mut self, condition: &Expr, body: &Block, id: usize) -> bool {
+    fn while_loop(&mut self, condition: &Expr, body: &Block, header_fuel: u32, id: usize) -> bool {
         let tested = self.flow.types[condition.id].clone();
         if !tested.is_bottom() && tested.only(NIL | FALSE) {
+            if header_fuel > 0 {
+                self.burn(header_fuel);
+            }
             self.effect(condition);
             return true;
         }
         let early = self.read_early(&[], Some(condition), body);
-        let (test, before) = self.aside(|p| p.condition(condition));
+        let (test, before) = self.aside(|p| {
+            if header_fuel > 0 {
+                p.burn(header_fuel);
+            }
+            p.condition(condition)
+        });
         let endless = !tested.is_bottom() && !tested.has(NIL | FALSE);
         let head = if before.is_empty() && !endless {
             format!("while {test}")
@@ -1389,24 +1409,27 @@ impl Emit<'_, '_> {
                 p.line(&format!("if !{test} {{ break; }}"));
             }
             if p.block(body) {
-                p.round(id, 1 + fuel::expression(condition) + fuel::block(body));
+                p.round(id);
             }
         });
         self.early.truncate(early);
         !endless || super::flow::leaves(body)
     }
 
-    fn repeat_loop(&mut self, body: &Block, condition: &Expr, id: usize) -> bool {
+    fn repeat_loop(&mut self, body: &Block, condition: &Expr, cond_fuel: u32, id: usize) -> bool {
         let mut ends = true;
         let early = self.read_early(&[], Some(condition), body);
         self.looped("loop", |p| {
             let depth = p.scope.len();
             if p.statements(&body.statements) {
+                if cond_fuel > 0 {
+                    p.burn(cond_fuel);
+                }
                 let tested = p.flow.types[condition.id].clone();
                 let test = p.condition(condition);
                 ends = tested.is_bottom() || tested.has(!(NIL | FALSE));
                 p.line(&format!("if {test} {{ break; }}"));
-                p.round(id, 1 + fuel::expression(condition) + fuel::block(body));
+                p.round(id);
             } else {
                 ends = false;
             }
@@ -1488,7 +1511,7 @@ impl Emit<'_, '_> {
                 },
             );
             if p.statements(&body.statements) {
-                p.round(id, 1 + fuel::block(body));
+                p.round(id);
                 p.line(&format!("{counter} += {by};"));
             }
             p.scope.truncate(depth);
@@ -1528,7 +1551,7 @@ impl Emit<'_, '_> {
     ) {
         // One that may be left in the middle needs an iterator the evaluator can go on with.
         let whole = !self.may_leave(body);
-        if let Some((s, head, vals)) = whole
+        if let Some((s, next_call, vals)) = whole
             .then(|| self.gmatch_loop(values, vars.len()))
             .flatten()
         {
@@ -1537,9 +1560,18 @@ impl Emit<'_, '_> {
                 true => self.protect(&s),
                 false => self.hidden.push(s.code),
             }
-            self.loop_with(&head, vars, |_| vals, body, id);
-            // The end of the fuel may have ended the last search.
-            self.burn(0);
+            self.looped("loop", |p| {
+                p.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
+                p.line(&format!("let Some(f) = {next_call} else {{ break; }};"));
+                let depth = p.scope.len();
+                for (&var, val) in vars.iter().zip(vals) {
+                    p.declare(var, val);
+                }
+                if p.statements(&body.statements) {
+                    p.round(id);
+                }
+                p.scope.truncate(depth);
+            });
             self.hidden.truncate(kept);
             return;
         }
@@ -1591,45 +1623,28 @@ impl Emit<'_, '_> {
         let (k, v) = (self.temp(), self.temp());
         let next = lib::function("_G", "next").unwrap_or(crate::rt::NIL);
         self.note_control(id, [literal(next, Repr::Value), self.value(t), k.clone()]);
-        let head = format!(
-            "while let Some(({k}, {v})) = vm.advance({}, &mut {at})",
-            t.code
-        );
-        self.loop_over(&head, vars, &[k, v], body, id);
-    }
-
-    /// A loop whose head binds [`Value`]s its variables start from.
-    fn loop_over(&mut self, head: &str, vars: &[VarId], given: &[String], body: &Block, id: usize) {
-        let vals = |p: &Self| {
-            let val = |(i, var): (usize, &VarId)| match given.get(i) {
-                Some(code) => Val {
-                    code: code.clone(),
-                    repr: Repr::Value,
-                    ty: p.place(p.flow.vars[*var]).clone(),
-                },
-                None => p.nil(),
-            };
-            vars.iter().enumerate().map(val).collect()
-        };
-        self.loop_with(head, vars, vals, body, id);
-    }
-
-    /// A loop whose head gives its variables their values.
-    fn loop_with(
-        &mut self,
-        head: &str,
-        vars: &[VarId],
-        vals: impl FnOnce(&Self) -> Vec<Val>,
-        body: &Block,
-        id: usize,
-    ) {
-        self.looped(head, |p| {
+        let fails = self.fails();
+        let t_code = t.code.clone();
+        self.looped("loop", |p| {
+            p.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
+            p.line(&format!(
+                "let Some(({k}, {v})) = vm.advance({t_code}, &mut {at}){fails} else {{ break; }};"
+            ));
             let depth = p.scope.len();
-            for (&var, val) in vars.iter().zip(vals(p)) {
+            let given = [k, v];
+            for (i, &var) in vars.iter().enumerate() {
+                let val = match given.get(i) {
+                    Some(code) => Val {
+                        code: code.clone(),
+                        repr: Repr::Value,
+                        ty: p.place(p.flow.vars[var]).clone(),
+                    },
+                    None => p.nil(),
+                };
                 p.declare(var, val);
             }
             if p.statements(&body.statements) {
-                p.round(id, 1 + fuel::block(body));
+                p.round(id);
             }
             p.scope.truncate(depth);
         });
@@ -1643,6 +1658,7 @@ impl Emit<'_, '_> {
         self.line(&format!("let mut {i}: i64 = 0;"));
         self.looped("loop", |p| {
             let depth = p.scope.len();
+            p.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
             p.line(&format!("{i} += 1;"));
             let index = Val {
                 code: i.clone(),
@@ -1666,7 +1682,7 @@ impl Emit<'_, '_> {
                 p.declare(var, val);
             }
             if p.statements(&body.statements) {
-                p.round(id, 1 + fuel::block(body));
+                p.round(id);
             }
             p.scope.truncate(depth);
         });
@@ -1690,6 +1706,7 @@ impl Emit<'_, '_> {
         self.looped("loop", |p| {
             let depth = p.scope.len();
             let slots = p.slots;
+            p.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
             let arg = Val {
                 code: control.clone(),
                 repr: Repr::Value,
@@ -1724,7 +1741,7 @@ impl Emit<'_, '_> {
                 p.declare(var, val);
             }
             if p.statements(&body.statements) {
-                p.round(id, 1 + fuel::block(body));
+                p.round(id);
             }
             p.scope.truncate(depth);
         });
@@ -2110,9 +2127,13 @@ impl Emit<'_, '_> {
             }
         }
         let chunk = |f: FuncId, name: &str| {
-            let text = flow.hir.chunks[flow.hir.funcs[f].chunk].fingerprint;
+            let own_chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
+            let text = own_chunk.fingerprint;
+            let compile_fuel = own_chunk.compile_fuel;
             let entries = self.entries(f).replacen(", ", ", quick: ", 1);
-            format!("Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f} }},\n")
+            format!(
+                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel} }},\n"
+            )
         };
         let shown = |f: FuncId| &flow.hir.chunks[flow.hir.funcs[f].chunk].shown;
         let chunks: String = flow
@@ -2185,11 +2206,14 @@ impl Emit<'_, '_> {
         }
         let mut modules: Vec<String> = Vec::new();
         if flow.by_value || flow.strangers.is_some() {
-            let indexed = flow
-                .modules
-                .iter()
-                .filter_map(|(name, f)| Some((name, plan.funcs[*f].index?)));
-            modules.extend(indexed.map(|(name, index)| format!("({}, {index})", bytes(name))));
+            let indexed = flow.modules.iter().filter_map(|(name, f)| {
+                let index = plan.funcs[*f].index?;
+                let compile_fuel = flow.hir.chunks[flow.hir.funcs[*f].chunk].compile_fuel;
+                Some((name, index, compile_fuel))
+            });
+            modules.extend(indexed.map(|(name, index, compile_fuel)| {
+                format!("({}, {index}, {compile_fuel})", bytes(name))
+            }));
             modules.sort_unstable();
         }
         let texts: Vec<Name> = self.strings.iter().chain(&self.texts).cloned().collect();

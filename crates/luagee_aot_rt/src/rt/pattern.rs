@@ -10,7 +10,6 @@ pub use luagee_core::pattern::{
 
 use super::call::Args;
 use super::error::R;
-use super::fuel::BYTES;
 use super::value::Value;
 use super::{Site, Text, Vm};
 
@@ -292,7 +291,7 @@ impl Vm {
             let Some(found) = found else {
                 break;
             };
-            self.spend(1_u64);
+            self.pay(1_u64)?;
             self.add_part(out, s, copied, found.start)?;
             count += 1;
             by(self, out, &found)?;
@@ -342,8 +341,8 @@ impl Vm {
                 return Ok(());
             };
             match kind {
-                Ok(lit_len) => self.add_unpaid(out, by, at, at + lit_len)?,
-                Err(Ok(byte)) => self.add(out, &[byte])?,
+                Ok(lit_len) => self.add_part(out, by, at, at + lit_len)?,
+                Err(Ok(byte)) => self.add_byte(out, byte)?,
                 Err(Err(digit)) => on_capture(self, out, digit)?,
             }
             at += consumed;
@@ -391,7 +390,7 @@ impl Vm {
         (start, end): Span,
         map: fn(&u8) -> u8,
     ) -> R<()> {
-        self.spend((end - start) / BYTES);
+        self.charge_text(out, end - start)?;
         self.make_room(out, end - start)?;
         out.extend(self.bytes(s, &mut [0; 8])[start..end].iter().map(map));
         Ok(())

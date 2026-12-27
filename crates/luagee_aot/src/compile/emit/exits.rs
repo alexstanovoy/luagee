@@ -67,12 +67,6 @@ impl Emit<'_, '_> {
         self.plan.funcs[self.cur].exits
     }
 
-    /// Whether functions are left though all they go by is true, which must cost no more: for that the library itself is
-    /// asked for what compiled code otherwise does in another way, at another price.
-    pub(super) fn is_tested(&self) -> bool {
-        self.flow.strangers.as_ref().is_some_and(|s| s.everywhere)
-    }
-
     /// Notes a value the function holds, in case it is left before the value was used.
     pub(super) fn note_value(&mut self, id: usize, i: usize, val: &Val) {
         if self.exits() {

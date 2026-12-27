@@ -1718,12 +1718,13 @@ impl Vm {
         let (b, c) = operands;
         let (x, y) = values;
         save_pc!(self, pc);
-        if let (Some(nx), Some(ny)) = (
-            self.coerce_number(x)
-                .map_err(|e| self.locate(e, Some(pc)))?,
-            self.coerce_number(y)
-                .map_err(|e| self.locate(e, Some(pc)))?,
-        ) {
+        let nx = self
+            .coerce_number(x)
+            .map_err(|e| self.locate(e, Some(pc)))?;
+        let ny = self
+            .coerce_number(y)
+            .map_err(|e| self.locate(e, Some(pc)))?;
+        if let (Some(nx), Some(ny)) = (nx, ny) {
             let base = self.frames.last().expect("a running frame").base;
             self.stack[base + usize::from(dst)] = SlotVal::Number(self.arith_numbers(op, nx, ny));
             return Ok(CallStep::Done);
@@ -1734,11 +1735,7 @@ impl Vm {
             handler = self.metamethod(y, event);
         }
         if handler.is_nil() {
-            let (culprit_rk, culprit_val) = match self.coerce_number(x) {
-                Ok(Some(_)) => (c, y),
-                Ok(None) => (b, x),
-                Err(limit) => return Err(limit),
-            };
+            let (culprit_rk, culprit_val) = if nx.is_some() { (c, y) } else { (b, x) };
             let err = self.error(format!(
                 "attempt to perform arithmetic on a {} value",
                 culprit_val.type_name()

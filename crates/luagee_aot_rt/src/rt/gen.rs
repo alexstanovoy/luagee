@@ -32,24 +32,36 @@ pub const UNSET: i64 = i64::MIN + 1;
 impl Vm {
     /// The next key and value of a `pairs` loop.
     #[inline(always)]
-    pub fn advance(&self, t: Value, at: &mut Cursor) -> Option<(Value, Value)> {
+    pub fn advance(&mut self, t: Value, at: &mut Cursor) -> R<Option<(Value, Value)>> {
         let table = &self.tables[t.at()];
         if at.len != table.arr.len() && at.position > 0 {
             // The loop's body grew the array part: find the key again.
-            at.position = table.position(at.key, self.seed)?;
+            let Some(pos) = table.position(at.key, self.seed) else {
+                return Ok(None);
+            };
+            at.position = pos;
         }
         let from = at.position;
-        let Some((key, value, position)) = table.at(from) else {
-            self.spend(table.slots().saturating_sub(from));
-            return None;
+        let found = table.at(from);
+        let slots = table.slots();
+        let arr_len = table.arr.len();
+        let Some((key, value, position)) = found else {
+            let skipped = slots.saturating_sub(from);
+            if skipped > 0 {
+                self.pay(skipped)?;
+            }
+            return Ok(None);
         };
-        self.spend(position - from - 1);
+        let skipped = position - from - 1;
+        if skipped > 0 {
+            self.pay(skipped)?;
+        }
         *at = Cursor {
             position,
-            len: table.arr.len(),
+            len: arr_len,
             key,
         };
-        Some((key, value))
+        Ok(Some((key, value)))
     }
 
     /// Sets a constant field kept as a hash entry.
@@ -101,8 +113,17 @@ impl Vm {
         self.count_aside(storage);
     }
 
-    /// Stores values on the stack in a new table after its first `count` items.
+    /// Stores values on the stack in a new table after its first `count` items (open trailing multi-result).
     pub fn extend(&mut self, t: Value, count: usize, base: usize, n: usize) -> R<()> {
+        let copy = luagee_core::fuel::copy_values((count % 50).saturating_add(n));
+        if copy > 0 {
+            self.pay(copy)?;
+        }
+        self.extend_fixed(t, count, base, n)
+    }
+
+    /// Stores a statically sized chunk of positional constructor items into `t` (no extra copy fuel).
+    pub fn extend_fixed(&mut self, t: Value, count: usize, base: usize, n: usize) -> R<()> {
         self.admit(n * size_of::<Value>())?;
         self.allocated((n * 8) as isize);
         let table = &mut self.tables[t.at()];
@@ -188,7 +209,7 @@ impl Vm {
         if separator.is_short() {
             return self.table_concat(t, &scratch[..len], first, last);
         }
-        let separator = self.text(separator)?;
+        let separator = self.bytes(separator, &mut [0; 8]).to_vec();
         self.table_concat(t, &separator, first, last)
     }
 
@@ -197,6 +218,7 @@ impl Vm {
         if !name.is_str() {
             return Err(self.arg_error(0, format!("string expected, got {}", name.type_name())));
         }
+        self.pay(luagee_core::fuel::base_module_name(self.str_len(name)))?;
         let mut t = self.get(lib::LOADED, name);
         if !t.is_table() {
             // `a.b.c` is a field of a field of a global; tables on the way are made.
@@ -205,6 +227,7 @@ impl Vm {
                 let key = self.str(part);
                 let mut next = self.get(t, key);
                 if next == NIL {
+                    self.pay(luagee_core::fuel::table_new(0, 1))?;
                     next = self.table_with(0, 1)?;
                     self.put_any(t, key, next)?;
                 }
@@ -371,17 +394,30 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     vm.fuel.fill(settings.fuel);
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
     let main = Value::func(program.main_index);
-    let outcome = vm.args(&values).and_then(|a| {
-        vm.top = a.base + a.n;
-        vm.entered(main);
-        (program.main)(&mut vm, main, a)
-    });
+    let outcome = vm
+        .pay(luagee_core::fuel::host_call_entry(values.len()))
+        .and_then(|()| vm.args(&values))
+        .and_then(|a| {
+            vm.top = a.base + a.n;
+            vm.entered(main);
+            (program.main)(&mut vm, main, a)
+        });
     let outcome = outcome.and_then(|_| vm.burn(0));
-    let spent = settings.fuel - vm.fuel.left().max(0);
     let failed = outcome.is_err();
     if let Err(thrown) = outcome {
         let message = match (vm.caught(thrown), vm.ended()) {
-            (Ok(error), _) => vm.uncaught(error),
+            (Ok(error), _) => {
+                if error.is_str() {
+                    let export_cost = luagee_core::fuel::copy_bytes(vm.str_len(error));
+                    if export_cost > 0 {
+                        let _ = vm.pay(export_cost);
+                    }
+                }
+                match vm.ended() {
+                    Some(Limit::FuelPerCall | Limit::FuelPerTick) => "out of fuel".to_owned(),
+                    _ => vm.uncaught(error),
+                }
+            }
             (Err(_), Some(Limit::Memory)) => "out of memory".to_owned(),
             (Err(_), None | Some(Limit::FuelPerCall | Limit::FuelPerTick)) => {
                 "out of fuel".to_owned()
@@ -391,6 +427,7 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
         vm.flush();
         eprintln!("{message}");
     }
+    let spent = settings.fuel - vm.fuel.left().max(0);
     vm.flush();
     if program.counts && settings.tells {
         eprintln!("fuel={spent}");

@@ -62,7 +62,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "string",
         "byte",
         &[Str, WordOr("1")],
-        "vm.str_byte({0}, {1})",
+        "vm.str_byte({0}, {1})!",
         Maybe,
     ),
     (
@@ -132,7 +132,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "table",
         "remove",
         &[Table, IntOr("UNSET")],
-        "vm.remove_at({0}, {1}).unwrap_or(NIL)",
+        "vm.remove_at({0}, {1})!.unwrap_or(NIL)",
         Maybe,
     ),
     (
@@ -210,7 +210,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "_G",
         "tonumber",
         &[Any],
-        "vm.coerce({0}).map_or(NIL, Value::num)",
+        "vm.coerce_num({0})!.map_or(NIL, Value::num)",
         Gives::Value,
     ),
 ];
@@ -440,7 +440,7 @@ impl Emit<'_, '_> {
     /// `string.format` with a constant template that only asks for strings and integers as they are: a concatenation.
     fn format_call(&mut self, args: &[Val], site: &str, results: &Many) -> Option<Values> {
         let template = args.first()?.ty.one_string()?.clone();
-        if self.is_tested() {
+        if self.options.fuel {
             return None;
         }
         let (mut parts, mut given) = (Vec::new(), args[1..].iter());
@@ -627,7 +627,16 @@ impl Emit<'_, '_> {
             ("tostring", 1) if first.ty.only(STR) => first.clone(),
             ("tostring", 1) if first.ty.only(NUM) => {
                 let n = self.to(first, Repr::Float);
-                self.bind(&format!("vm.num_str({n})"), Repr::Value, Ty::STR)
+                if self.options.fuel {
+                    let fails = self.fails_at(site);
+                    self.bind(&format!("vm.num_to_str({n}){fails}"), Repr::Value, Ty::STR)
+                } else {
+                    self.bind(&format!("vm.num_str({n})"), Repr::Value, Ty::STR)
+                }
+            }
+            ("rawequal", 2) if self.options.fuel => {
+                let (a, b, fails) = (self.value(first), self.value(&args[1]), self.fails_at(site));
+                self.bind(&format!("vm.eq_raw({a}, {b}){fails}"), Repr::Bool, Ty::BOOL)
             }
             ("tostring", 1) if first.ty.only(NIL | ty::BOOL) => {
                 let code = self.value(first);
@@ -702,9 +711,19 @@ impl Emit<'_, '_> {
             }
             ("select", 2..) if first.is_int() => {
                 let n = first.ty.num.constant()?;
-                return (1.0..=ty::LISTED)
-                    .contains(&n)
-                    .then(|| Values::List(args.iter().skip(n as usize).cloned().collect()));
+                if !(1.0..=ty::LISTED).contains(&n) {
+                    return None;
+                }
+                let kept = args.len().saturating_sub(n as usize);
+                if self.options.fuel {
+                    let cost = luagee_core::fuel::select_results(kept);
+                    if cost > 0 {
+                        self.burn(cost as u32);
+                    }
+                }
+                return Some(Values::List(
+                    args.iter().skip(n as usize).cloned().collect(),
+                ));
             }
             _ => return None,
         };
@@ -729,9 +748,6 @@ impl Emit<'_, '_> {
         site: &str,
         results: &Many,
     ) -> Option<Values> {
-        if self.is_tested() {
-            return None;
-        }
         let [
             which,
             Expr {
@@ -750,6 +766,10 @@ impl Emit<'_, '_> {
         self.effect(callee);
         if counts {
             self.effect(which);
+            if self.options.fuel {
+                let fails = self.fails();
+                self.line(&format!("vm.pay_copy_values(va.n){fails};"));
+            }
             return self.one(
                 "(va.n as i64)".to_owned(),
                 Repr::Int,
@@ -758,7 +778,11 @@ impl Emit<'_, '_> {
         }
         let n = self.expr(which);
         let n = self.argument(Word, Some(&n), 0, site);
-        if wanted.most == 1 && ty.num.lo >= 1.0 && ty.num.hi <= ty::LISTED {
+        if self.options.fuel {
+            let fails = self.fails();
+            self.line(&format!("vm.pay_copy_values(va.n){fails};"));
+        }
+        if !self.options.fuel && wanted.most == 1 && ty.num.lo >= 1.0 && ty.num.hi <= ty::LISTED {
             let picked = self.bind_value(
                 &format!("vm.arg(va, ({n} - 1) as usize)"),
                 results.get(0).or(&Ty::NIL),

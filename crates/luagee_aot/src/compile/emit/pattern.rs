@@ -368,9 +368,6 @@ impl Emit<'_, '_> {
         results: &Many,
     ) -> Option<Values> {
         let text = args.get(1)?.ty.one_string()?.clone();
-        if self.is_tested() {
-            return None;
-        }
         match name {
             "find" | "match" => {
                 self.search(name == "find", &text, args, (open, most), site, results)
@@ -589,9 +586,14 @@ impl Emit<'_, '_> {
             writeln!(code, "vm.burn({price})?;").ok();
         }
         let mut text = Vec::new();
+        let counts = self.options.fuel;
         let flush = |code: &mut String, text: &mut Vec<u8>| {
             if !text.is_empty() {
-                writeln!(code, "out.extend_from_slice({});", bytes(text)).ok();
+                if counts {
+                    writeln!(code, "vm.add(out, {})?;", bytes(text)).ok();
+                } else {
+                    writeln!(code, "out.extend_from_slice({});", bytes(text)).ok();
+                }
                 text.clear();
             }
         };
@@ -655,10 +657,13 @@ impl Emit<'_, '_> {
         let s = self.expr(s);
         let code = self.string_arg(&s, 0, &site);
         self.text.vm = true;
+        if self.options.fuel && matches!(call.kind, Kind::Method(..)) {
+            self.burn(1);
+        }
         let fails = self.fails_at(&site);
         let at = self.temp();
         self.line(&format!("let mut {at} = 0;"));
-        let head = format!("while let Some(f) = vm.next_in::<{form}>({code}, &mut {at}){fails}");
+        let next_call = format!("vm.next_in::<{form}>({code}, &mut {at}){fails}");
         let mut vals = Vec::new();
         let captures = pattern.captures();
         for i in 0..count {
@@ -688,7 +693,7 @@ impl Emit<'_, '_> {
             repr: Repr::Value,
             ty: Ty::STR,
         };
-        Some((s, head, vals))
+        Some((s, next_call, vals))
     }
 
     /// The string and constant pattern of a call of `string.gmatch`.

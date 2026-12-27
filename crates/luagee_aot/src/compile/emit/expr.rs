@@ -109,7 +109,7 @@ impl Emit<'_, '_> {
                 }
             }
             Kind::Binary(op, a, b) => self.binary(*op, a, b, e),
-            Kind::And(a, b) | Kind::Or(a, b) => self.choice(e, a, b),
+            Kind::And(a, b, rhs_fuel) | Kind::Or(a, b, rhs_fuel) => self.choice(e, a, b, *rhs_fuel),
             Kind::Concat(parts) => self.concat(parts, e),
             Kind::Not(a) => {
                 let test = self.condition(a);
@@ -131,7 +131,9 @@ impl Emit<'_, '_> {
                         ty,
                     };
                 }
-                if let Some(result) = self.overloaded("__unm", &a_val, &a_val, e) {
+                if !(self.options.fuel && a_val.ty.has(STR))
+                    && let Some(result) = self.overloaded("__unm", &a_val, &a_val, e)
+                {
                     return self.refined(result, ty);
                 }
                 let site = self.site_of(e.line, &[a]);
@@ -225,7 +227,7 @@ impl Emit<'_, '_> {
         let wait =
             format!("drop(vm); let r = async_rt::finish(&cx, s, {site}).await; {given_back}");
         match name {
-            "eq" => format!("{{ {trust}let s = vm.eq_step({args}); {wait} r?.truthy() }}"),
+            "eq" => format!("{{ {trust}let s = vm.eq_step({args}){fails}; {wait} r?.truthy() }}"),
             "lt" => format!(
                 "{{ {trust}let s = vm.lt_step({args}, {site}){fails}; {wait} r?.truthy() }}"
             ),
@@ -263,7 +265,7 @@ impl Emit<'_, '_> {
                 Kind::Str(name) => ("field", name),
                 _ => return Vec::new(),
             },
-            Kind::And(_, b) | Kind::Or(_, b) => return self.describe(b),
+            Kind::And(_, b, _) | Kind::Or(_, b, _) => return self.describe(b),
             _ => return Vec::new(),
         };
         crate::rt::named_operand(kind, name)
@@ -382,6 +384,13 @@ impl Emit<'_, '_> {
 
     fn closure(&mut self, f: usize, ty: Ty) -> Val {
         self.text.vm = true;
+        if self.options.fuel {
+            let cap_fuel =
+                luagee_core::fuel::closure_captures(self.flow.hir.funcs[f].captures.len());
+            if cap_fuel > 0 {
+                self.burn(cap_fuel as u32);
+            }
+        }
         let own_globals = self.has_own_globals(f);
         if let Some(index) = self.plan.funcs[f].index {
             if own_globals {
@@ -436,10 +445,15 @@ impl Emit<'_, '_> {
         }
         match &e.kind {
             Kind::Not(a) => format!("(!{})", self.condition(a)),
-            Kind::And(a, b) | Kind::Or(a, b) => {
+            Kind::And(a, b, rhs_fuel) | Kind::Or(a, b, rhs_fuel) => {
                 let and = matches!(e.kind, Kind::And(..));
                 let left = self.condition(a);
-                let (right, printed) = self.aside(|p| p.condition(b));
+                let (right, printed) = self.aside(|p| {
+                    if *rhs_fuel > 0 {
+                        p.burn(*rhs_fuel);
+                    }
+                    p.condition(b)
+                });
                 if printed.is_empty() {
                     return format!("({left} {} {right})", if and { "&&" } else { "||" });
                 }
@@ -470,13 +484,16 @@ impl Emit<'_, '_> {
     }
 
     /// `a and b`, `a or b` as values.
-    fn choice(&mut self, e: &Expr, a: &Expr, b: &Expr) -> Val {
+    fn choice(&mut self, e: &Expr, a: &Expr, b: &Expr, rhs_fuel: u32) -> Val {
         let and = matches!(e.kind, Kind::And(..));
         let ty = self.ty(e).clone();
         let repr = Repr::of(&ty);
         let left_ty = self.ty(a).clone();
         if left_ty.when(!and).is_bottom() && !left_ty.is_bottom() {
             self.effect(a);
+            if rhs_fuel > 0 {
+                self.burn(rhs_fuel);
+            }
             return self.expr(b);
         }
         if left_ty.when(and).is_bottom() && !left_ty.is_bottom() {
@@ -493,6 +510,9 @@ impl Emit<'_, '_> {
         }
         let test = self.truth(&left);
         let (right, printed) = self.aside(|p| {
+            if rhs_fuel > 0 {
+                p.burn(rhs_fuel);
+            }
             let right = p.expr(b);
             p.to(&right, repr)
         });
@@ -561,7 +581,9 @@ impl Emit<'_, '_> {
             return self.arithmetic(op, &x, &y, ty);
         }
         self.text.vm = true;
-        if let Some(result) = self.overloaded(op_event(op), &x, &y, e) {
+        if !(self.options.fuel && (x.ty.has(STR) || y.ty.has(STR)))
+            && let Some(result) = self.overloaded(op_event(op), &x, &y, e)
+        {
             return self.refined(result, ty);
         }
         let site = self.site_of(e.line, &[a, b]);
@@ -804,8 +826,13 @@ impl Emit<'_, '_> {
             return format!("({v} == {w})");
         }
         self.text.vm = true;
-        self.bind(&format!("vm.raw_eq({v}, {w})"), Repr::Bool, Ty::BOOL)
-            .code
+        let code = if self.options.fuel && long {
+            let fails = self.fails();
+            format!("vm.eq_raw({v}, {w}){fails}")
+        } else {
+            format!("vm.raw_eq({v}, {w})")
+        };
+        self.bind(&code, Repr::Bool, Ty::BOOL).code
     }
 
     fn compare(&mut self, op: BinOp, x: &Val, y: &Val, e: &Expr) -> String {
@@ -827,12 +854,15 @@ impl Emit<'_, '_> {
         }
         self.text.vm = true;
         if x.ty.only(STR) && y.ty.only(STR) {
+            let cmp = if self.options.fuel {
+                let fails = self.fails();
+                format!("vm.cmp_str({}, {}){fails}", x.code, y.code)
+            } else {
+                format!("vm.str_cmp({}, {})", x.code, y.code)
+            };
             return self
                 .bind(
-                    &format!(
-                        "vm.str_cmp({}, {}) {sign} std::cmp::Ordering::Equal",
-                        x.code, y.code
-                    ),
+                    &format!("{cmp} {sign} std::cmp::Ordering::Equal"),
                     Repr::Bool,
                     Ty::BOOL,
                 )
@@ -913,12 +943,26 @@ impl Emit<'_, '_> {
         if let Kind::Call(..) | Kind::Method(..) = e.kind {
             return self.call(e);
         }
-        self.wanted = Wanted::default();
+        let wanted = std::mem::take(&mut self.wanted);
         match &e.kind {
-            Kind::Dots => Values::Varargs {
-                base: "va.base".to_owned(),
-                n: "va.n".to_owned(),
-            },
+            Kind::Dots => {
+                if self.options.fuel {
+                    if wanted.open {
+                        self.text.vm = true;
+                        let fails = self.fails();
+                        self.line(&format!("vm.pay_copy_values(va.n){fails};"));
+                    } else {
+                        let cost = luagee_core::fuel::copy_values(wanted.most);
+                        if cost > 0 {
+                            self.burn(cost as u32);
+                        }
+                    }
+                }
+                Values::Varargs {
+                    base: "va.base".to_owned(),
+                    n: "va.n".to_owned(),
+                }
+            }
             _ => Values::List(vec![self.expr(e)]),
         }
     }

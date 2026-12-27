@@ -60,8 +60,8 @@ pub enum Op {
     /// A list from here on becomes so many values.
     Adjust(Place, u32),
     Table(u32, u32),
-    /// Puts the values above a table into it, from this number on.
-    Items(Place, u32),
+    /// Puts the values above a table into it, from this number on (`open` = trailing multi-result).
+    Items(Place, u32, bool),
     /// Sets a field of a table: the key and the value go.
     Field(Place),
     Closure(u32),

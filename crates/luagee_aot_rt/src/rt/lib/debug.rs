@@ -21,7 +21,7 @@ fn traceback(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         }
         let co = Some(vm.arg(a, 0)).filter(|co| at == 1 && co.at() != vm.x.current as usize);
         let level = traceback_level(vm.opt_int(a, at + 1, i64::from(co.is_none()))?);
-        let calls = vm.traceback(co, level.saturating_sub(1));
+        let calls = vm.traceback(co, level.saturating_sub(1))?;
         vm.add(text, &calls)?;
         vm.finished(text)
     })?;
@@ -45,6 +45,7 @@ fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
 
 impl Vm {
     pub fn function_info(&mut self, f: Value, line: i64) -> R<Value> {
+        self.pay(luagee_core::fuel::TABLE_COST)?;
         let info = self.making(|vm| vm.table_made(0, 7))?;
         let (short, defined) = match self.about(f) {
             None => (C_SHORT_SRC.to_owned(), None),

@@ -144,6 +144,7 @@ impl Vm {
                 self.x.err = f;
                 return Err(self.thrown(Kind::NotCallable));
             }
+            self.pay(1 + luagee_core::fuel::copy_values(a.n))?;
             self.reserve(a.base + a.n + 1 - self.top.min(a.base))?;
             self.stack.copy_within(a.base..a.base + a.n, a.base + 1);
             self.stack[a.base] = f;

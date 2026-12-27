@@ -155,8 +155,8 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     if depth >= CALL_DEPTH {
         return Err(rt::Thrown);
     }
-    // Nothing the host can see happens once the fuel has ended.
-    vm.pay(1_u64)?;
+    // Nothing the host can see happens once the fuel has ended (caller AST Call already paid 1).
+    vm.burn(0)?;
     vm.depth = depth + CALL;
     vm.x.hosting += 1;
     let calls = vm.trace_depth();
@@ -530,6 +530,9 @@ impl Vm<'_> {
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
         let f = function.into();
         self.check_call(f, args)?;
+        let entry_fuel = luagee_core::fuel::host_call_entry(args.len());
+        let paid = self.vm.pay(entry_fuel);
+        self.spent(paid)?;
         let top = self.vm.top;
         let kept = self.vm.set_aside();
         // It stays below the arguments, where a collection finds its value.
@@ -545,6 +548,9 @@ impl Vm<'_> {
         self.vm.top = top;
         let called = called.map_err(|e| self.vm.nowhere(e));
         let n = self.spent(called)?;
+        let result_fuel = luagee_core::fuel::host_call_results(n);
+        let paid_out = self.vm.pay(result_fuel);
+        self.spent(paid_out)?;
         self.vm.resume_error(kept);
         Ok(self.vm.stack[a.base..a.base + n]
             .iter()
@@ -938,6 +944,9 @@ impl Lua {
         charge_tick: bool,
     ) -> (Result<Vec<Value>, Error>, u64) {
         let (result, spent) = self.with_budget(budget, limit, |vm| {
+            let entry_fuel = luagee_core::fuel::host_call_entry(args.len());
+            let paid = vm.vm.pay(entry_fuel);
+            vm.spent(paid)?;
             let given: Vec<rt::Value> = args.iter().map(|arg| (*arg).into()).collect();
             let kept: Vec<rt::Value> = given.iter().copied().chain([f]).collect();
             let tidied = vm.vm.tidy_between_calls(&kept);

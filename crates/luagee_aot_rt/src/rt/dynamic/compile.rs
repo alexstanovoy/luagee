@@ -3,6 +3,10 @@
 
 use std::collections::HashMap;
 
+use luagee_syntax::fuel::{
+    BlockPlan, FuelAnalyzer, GENERIC_FOR_STEP_COST, expr_cost, function_entry_burn,
+    numeric_for_body_burn, repeat_body_burn, while_header_burn,
+};
 use luagee_syntax::{
     BinOp, Block, Expr, ExprKind, Field, FunctionBody, ParsedChunk, Statement, UnOp,
 };
@@ -63,6 +67,7 @@ pub(super) struct Compiler<'a> {
     /// Every variable there is, by its name, the innermost last: how many functions its own is in, and its place there.
     /// A source is paid for by its length, so nothing here may take longer the more variables or labels there are.
     variables: HashMap<Box<[u8]>, Vec<(usize, Place)>>,
+    fuel: FuelAnalyzer,
 }
 
 /// Compiles a chunk with a name.
@@ -83,6 +88,7 @@ pub(super) fn compile(
         functions: Vec::new(),
         under: Vec::new(),
         variables: HashMap::new(),
+        fuel: FuelAnalyzer::new(),
     };
     compiler.function(&[], true, &tree.block, (0, tree.end_line));
     Unit {
@@ -243,6 +249,12 @@ impl Compiler<'_> {
         same.push((level, place));
     }
 
+    fn emit_burn(&mut self, cost: u32, line: u32) {
+        if cost > 0 {
+            self.emit(Op::Burn(cost), line, 0);
+        }
+    }
+
     // --- functions and blocks -------------------------------------------------------------------------------
 
     fn function(
@@ -268,7 +280,10 @@ impl Compiler<'_> {
         for (i, name) in params.iter().enumerate() {
             self.declare(name, i as Place);
         }
-        self.statements(body, false);
+        let plan = self.fuel.block_plan(body);
+        let entry = function_entry_burn(params.len(), plan.entry_weight);
+        self.emit_burn(entry, line);
+        self.statements_with_plan(body, &plan, false);
         let height = self.height();
         self.emit(Op::Return(height), end_line, 0);
         self.leave();
@@ -304,10 +319,10 @@ impl Compiler<'_> {
         }
     }
 
-    fn block(&mut self, block: &Block, line: u32) {
+    fn block_with_plan(&mut self, block: &Block, plan: &BlockPlan, line: u32) {
         let height = self.height();
         self.open(block);
-        self.statements(block, false);
+        self.statements_with_plan(block, plan, false);
         self.close(height, line);
     }
 
@@ -325,7 +340,7 @@ impl Compiler<'_> {
     }
 
     /// The statements of the block that is open. `tested`: what comes after them still sees its variables.
-    fn statements(&mut self, block: &Block, tested: bool) {
+    fn statements_with_plan(&mut self, block: &Block, plan: &BlockPlan, tested: bool) {
         let base = self.height();
         let is_label = |statement: &&Statement| matches!(statement, Statement::Label { .. });
         let labels = block.statements.iter().rev().take_while(is_label).count();
@@ -339,9 +354,15 @@ impl Compiler<'_> {
                 self.label(name);
                 continue;
             }
+            if plan.before_stmt[i] > 0 {
+                self.emit_burn(plan.before_stmt[i], 0);
+            }
             self.statement(statement);
         }
         if let Some((values, line)) = &block.ret {
+            if plan.before_ret > 0 {
+                self.emit_burn(plan.before_ret, *line);
+            }
             self.give(values, *line);
         }
     }
@@ -413,13 +434,20 @@ impl Compiler<'_> {
                 values,
                 line,
             } => self.assign(targets, values, *line),
-            Statement::Do(body) => self.block(body, 0),
+            Statement::Do(body) => {
+                let plan = self.fuel.block_plan(body);
+                self.emit_burn(plan.entry_weight, 0);
+                self.block_with_plan(body, &plan, 0);
+            }
             Statement::While { condition, body } => {
                 let head = self.here();
                 self.enter_loop();
+                self.emit_burn(while_header_burn(condition), condition.line);
                 self.expr(condition);
                 let end = self.emit(Op::Unless(0), condition.line, -1);
-                self.block(body, condition.line);
+                let plan = self.fuel.block_plan(body);
+                self.emit_burn(plan.entry_weight, condition.line);
+                self.block_with_plan(body, &plan, condition.line);
                 self.emit(Op::Jump(head), condition.line, 0);
                 self.land(end);
                 self.leave_loop();
@@ -444,8 +472,10 @@ impl Compiler<'_> {
                 }
                 let count = self.emit(Op::Count(first, 0), *line, 0);
                 let head = self.here();
+                let plan = self.fuel.block_plan(body);
+                self.emit_burn(numeric_for_body_burn(plan.entry_weight), *line);
                 self.emit(Op::Local(first), *line, 1);
-                self.loop_body(std::slice::from_ref(var), body, first + 3, *line);
+                self.loop_body(std::slice::from_ref(var), body, &plan, first + 3, *line);
                 self.emit(Op::Again(first, head), *line, 0);
                 self.land(count);
                 self.leave_loop();
@@ -462,11 +492,14 @@ impl Compiler<'_> {
                 self.enter_loop();
                 self.values(values, 3, *line);
                 let head = self.here();
+                self.emit_burn(GENERIC_FOR_STEP_COST, *call_line);
                 let count = names.len() as u32;
                 let called: Vec<&Expr> = values.first().into_iter().collect();
                 self.emit_named(Op::Step(first, count), *call_line, count as i32, &called);
                 let leave = self.emit(Op::Leave(first, 0), *call_line, 0);
-                self.loop_body(names, body, first + 3, *line);
+                let plan = self.fuel.block_plan(body);
+                self.emit_burn(plan.entry_weight, *line);
+                self.loop_body(names, body, &plan, first + 3, *line);
                 self.emit(Op::Jump(head), *line, 0);
                 self.land(leave);
                 self.leave_loop();
@@ -498,12 +531,19 @@ impl Compiler<'_> {
     }
 
     /// A `for` loop's body: its variables lie on the stack from a place on, and go at the end of the round.
-    fn loop_body(&mut self, names: &[Box<[u8]>], body: &Block, first: Place, line: u32) {
+    fn loop_body(
+        &mut self,
+        names: &[Box<[u8]>],
+        body: &Block,
+        plan: &BlockPlan,
+        first: Place,
+        line: u32,
+    ) {
         self.open(body);
         for (i, name) in names.iter().enumerate() {
             self.declare(name, first + i as Place);
         }
-        self.statements(body, false);
+        self.statements_with_plan(body, plan, false);
         self.close(first, line);
     }
 
@@ -512,7 +552,10 @@ impl Compiler<'_> {
         let (head, height) = (self.here(), self.height());
         self.enter_loop();
         self.open(body);
-        self.statements(body, true);
+        let plan = self.fuel.block_plan(body);
+        self.emit_burn(repeat_body_burn(plan.entry_weight), condition.line);
+        self.statements_with_plan(body, &plan, true);
+        self.emit_burn(expr_cost(condition), condition.line);
         self.expr(condition);
         let again = self.emit(Op::Unless(0), condition.line, -1);
         let inside = self.height();
@@ -527,18 +570,25 @@ impl Compiler<'_> {
     }
 
     fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) {
+        let if_plan = self.fuel.if_plan(arms, otherwise);
         let mut ends = Vec::new();
-        for (i, (condition, body)) in arms.iter().enumerate() {
+        for (i, ((condition, body), &(then_diff, else_diff))) in
+            arms.iter().zip(&if_plan.arms).enumerate()
+        {
             self.expr(condition);
             let next = self.emit(Op::Unless(0), condition.line, -1);
-            self.block(body, condition.line);
+            self.emit_burn(then_diff, condition.line);
+            let body_plan = self.fuel.block_plan(body);
+            self.block_with_plan(body, &body_plan, condition.line);
             if i + 1 < arms.len() || otherwise.is_some() {
                 ends.push(self.emit(Op::Jump(0), condition.line, 0));
             }
             self.land(next);
+            self.emit_burn(else_diff, condition.line);
         }
         if let Some(body) = otherwise {
-            self.block(body, 0);
+            let else_plan = self.fuel.block_plan(body);
+            self.block_with_plan(body, &else_plan, 0);
         }
         for end in ends {
             self.land(end);
@@ -784,6 +834,7 @@ impl Compiler<'_> {
 
     fn decide(&mut self, by: bool, b: &Expr, line: u32) {
         let end = self.emit(Op::Decide(by, 0), line, -1);
+        self.emit_burn(expr_cost(b), b.line);
         self.expr(b);
         self.land(end);
     }
@@ -870,7 +921,7 @@ impl Compiler<'_> {
     fn items(&mut self, place: Place, stored: &mut u32, line: u32, open: bool) {
         let count = self.height() - place - 1;
         if count > 0 || open {
-            self.emit(Op::Items(place, *stored + 1), line, -(count as i32));
+            self.emit(Op::Items(place, *stored + 1, open), line, -(count as i32));
             *stored += count;
         }
     }

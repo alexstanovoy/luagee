@@ -165,6 +165,10 @@ pub fn pause() -> impl Future<Output = ()> {
 /// `coroutine.yield` of the values at `a`; those of the next resume take their place.
 pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
     cx.with(|vm| {
+        let xfer = luagee_core::fuel::coroutine_transfer(a.n);
+        if xfer > 0 {
+            vm.pay(xfer)?;
+        }
         vm.stray_list(PASSED_OUT, a)?;
         vm.part(a.base, a.n);
         Ok(())
@@ -177,6 +181,7 @@ pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
 pub fn resume(cx: &Cx, co: Value, a: Args) -> R<Result<usize, Value>> {
     let cell = cx.cell();
     let mut vm = cell.borrow_mut();
+    vm.pay(1_u64)?;
     let mut run = match vm.begin(co, a)? {
         Ok(run) => run,
         Err(refused) => return Ok(Err(refused)),
@@ -275,6 +280,7 @@ async fn enter(cx: &Cx, f: Value, a: Args, (deeper, vouched): (u32, bool)) -> R<
 pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
     let f = cx.with(|vm| -> R<Value> {
         let f = vm.check_any(a, 0)?;
+        vm.pay(1_u64)?;
         if vm.releases_tail(f) {
             vm.stack[a.base] = NIL;
         }
@@ -387,11 +393,12 @@ impl Vm {
         }
     }
 
-    pub fn new_thread(&mut self, function: Value) -> Value {
+    pub fn new_thread(&mut self, function: Value) -> R<Value> {
+        self.pay(luagee_core::fuel::THREAD_COST)?;
         let co = self.place_thread(function);
         self.x.threads[co.at()].trust = self.x.trust;
         self.inherit_environment(co);
-        co
+        Ok(co)
     }
 
     fn place_thread(&mut self, function: Value) -> Value {
@@ -436,6 +443,7 @@ impl Vm {
     /// Runs a coroutine until it yields or ends. The values at `a` go in, those it gives take their place; an error
     /// it ends with is the inner `Err`.
     pub fn resume(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
+        self.pay(1_u64)?;
         let mut run = match self.begin(co, a)? {
             Ok(run) => run,
             Err(refused) => return Ok(Err(refused)),
@@ -504,6 +512,15 @@ impl Vm {
         let mut thread = &mut self.x.threads[co.at()];
         if thread.status != Status::Suspended || nested {
             return Ok(Err(self.cannot_resume(co)));
+        }
+        let xfer = luagee_core::fuel::coroutine_transfer(a.n);
+        if xfer > 0 {
+            if let Err(thrown) = self.pay(xfer) {
+                self.x.threads[co.at()].status = Status::Dead;
+                self.empty_thread(co);
+                return Err(thrown);
+            }
+            thread = &mut self.x.threads[co.at()];
         }
         let given = Args {
             base: thread.at as usize,

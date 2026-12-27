@@ -248,8 +248,16 @@ impl Vm {
         if name.is_empty() {
             message.extend_from_slice(format!("a {kind} value").as_bytes());
         } else {
+            // Charge canonical `error_name(ident.len())` matching the interpreter's `name_error_with`.
+            let cost = name.iter().position(|&b| b == b' ').map_or(0, |space| {
+                let raw = &name[space + 2..name.len().saturating_sub(1)];
+                luagee_core::fuel::error_name(raw.len())
+            });
             message.extend_from_slice(name);
             message.extend_from_slice(format!(" (a {kind} value)").as_bytes());
+            if cost > 0 && self.pay(cost).is_err() {
+                return Thrown;
+            }
         }
         self.fail(site, message)
     }
@@ -272,7 +280,12 @@ impl Vm {
                 }
                 self.x.deep = kind == Kind::Overflow;
             }
-            Kind::Pending(1) => self.finish_message(site),
+            Kind::Pending(1) => {
+                self.finish_message(site);
+                if self.is_spent() {
+                    return Thrown;
+                }
+            }
             Kind::Pending(level) => return self.thrown(Kind::Pending(level - 1)),
         }
         if self.x.program.traced && site.line != 0 {
@@ -285,6 +298,10 @@ impl Vm {
             } else {
                 0
             };
+            let prefix_cost = luagee_core::fuel::error_prefix(length);
+            if prefix_cost > 0 && self.pay(prefix_cost).is_err() {
+                return Thrown;
+            }
             if let Err(thrown) = self.admit(length.saturating_mul(2)) {
                 return thrown;
             }
@@ -315,6 +332,7 @@ impl Vm {
             return;
         };
         let (kind, name) = self.callee(site);
+        let name_cost = luagee_core::fuel::error_name(name.len());
         let method = kind == b"method";
         let mut text = Vec::new();
         if method && i == 0 {
@@ -326,6 +344,9 @@ impl Vm {
             text.extend_from_slice(format!("bad argument #{argument} to '").as_bytes());
             text.extend_from_slice(name);
             text.extend_from_slice(format!("' ({message})").as_bytes());
+        }
+        if name_cost > 0 && self.pay(name_cost).is_err() {
+            return;
         }
         self.x.err = self.str(&text);
     }

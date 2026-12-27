@@ -181,7 +181,7 @@ impl Emit<'_, '_> {
     }
 
     /// Whether every table of a class has a field where `id` is evaluated.
-    fn always_has(&self, c: ClassId, name: &[u8], id: usize) -> bool {
+    pub(super) fn always_has(&self, c: ClassId, name: &[u8], id: usize) -> bool {
         let class = &self.flow.classes[c];
         let Some(loc) = self.find_field(c, name) else {
             return false;
@@ -351,10 +351,16 @@ impl Emit<'_, '_> {
         depth: usize,
         sure: bool,
     ) -> Option<String> {
-        if !self.leads_anywhere(classes, &key.ty) && !self.index_circles(classes) {
+        if !self.options.fuel
+            && !self.leads_anywhere(classes, &key.ty)
+            && !self.index_circles(classes)
+        {
             return Some("NIL".to_owned());
         }
         let beyond = self.beyond(classes, id);
+        if beyond.handler.only(NIL) || beyond.handler.is_bottom() {
+            return Some("NIL".to_owned());
+        }
         if beyond.handler.has(!(TABLE | NIL)) {
             return None;
         }
@@ -397,6 +403,15 @@ impl Emit<'_, '_> {
                 handler.or(&Ty::NIL)
             },
         };
+        if self.options.fuel {
+            if next_sure {
+                self.burn(1);
+            } else {
+                self.text.vm = true;
+                let fails = self.fails();
+                self.line(&format!("if {table} != NIL {{ vm.burn(1){fails}; }}"));
+            }
+        }
         let own = if self.may_have(&next, &key.ty) {
             self.get_own(&holder, key)
         } else {
@@ -413,7 +428,7 @@ impl Emit<'_, '_> {
             self.aside(|p| p.look_beyond(&table, &next, key, site, id, depth + 1, next_sure));
         let more = more?;
         Some(match (&own[..], &more[..]) {
-            (_, "NIL") => own,
+            (_, "NIL") if printed.is_empty() => own,
             ("NIL", _) => {
                 self.text.body.push_str(&printed);
                 more
@@ -495,7 +510,9 @@ impl Emit<'_, '_> {
             self.aside(|p| p.look_beyond(&object, &classes, key, site, id, 0, true));
         let beyond = if sure { beyond } else { None };
         match beyond {
-            Some(beyond) if beyond == "NIL" => return self.bind_value(&own, ty),
+            Some(beyond) if beyond == "NIL" && printed.is_empty() => {
+                return self.bind_value(&own, ty);
+            }
             Some(beyond) if own == "NIL" => {
                 self.text.body.push_str(&printed);
                 return self.bind_value(&beyond, ty);

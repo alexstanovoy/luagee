@@ -302,37 +302,39 @@ impl Vm {
     }
 
     /// The lines of a traceback, of another coroutine or the running one.
-    pub(super) fn traceback(&self, co: Option<Value>, skip: usize) -> Vec<u8> {
+    pub(super) fn traceback(&mut self, co: Option<Value>, skip: usize) -> R<Vec<u8>> {
         let mut text = b"stack traceback:".to_vec();
         let trace = co.map_or(Some(&self.x.trace), |co| self.x.traces.get(co.at()));
-        let calls: Vec<Active<'_>> = trace
+        let frames: Vec<(Value, u32, Vec<u8>)> = trace
             .into_iter()
             .flat_map(|trace| self.active(trace))
             .skip(skip)
+            .map(|call| (call.function, call.line, call.name.to_vec()))
             .collect();
-        let hidden = if calls.len() > FIRST + LAST {
-            FIRST..calls.len() - LAST
+        let hidden = if frames.len() > FIRST + LAST {
+            FIRST..frames.len() - LAST
         } else {
             0..0
         };
-        for (i, call) in calls.iter().enumerate() {
+        for (i, (function, line, name)) in frames.iter().enumerate() {
             if hidden.contains(&i) {
                 text.extend_from_slice(if i == hidden.start { b"\n\t..." } else { b"" });
                 continue;
             }
-            let Some(about) = self.about(call.function) else {
+            let Some(about) = self.about(*function) else {
                 continue;
             };
+            self.pay(luagee_core::fuel::debug_traceback_frame())?;
             let chunk = about.chunk;
-            text.extend_from_slice(format!("\n\t{chunk}:{}: ", call.line).as_bytes());
-            match (call.name, about.line) {
+            text.extend_from_slice(format!("\n\t{chunk}:{line}: ").as_bytes());
+            match (name.as_slice(), about.line) {
                 (b"", 0) => text.extend_from_slice(b"in main chunk"),
-                (b"", line) => {
-                    text.extend_from_slice(format!("in function <{chunk}:{line}>").as_bytes())
+                (b"", def_line) => {
+                    text.extend_from_slice(format!("in function <{chunk}:{def_line}>").as_bytes())
                 }
                 (name, _) => text.extend_from_slice(&[b"in function '", name, b"'"].concat()),
             }
         }
-        text
+        Ok(text)
     }
 }

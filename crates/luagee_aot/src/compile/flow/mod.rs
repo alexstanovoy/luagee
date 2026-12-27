@@ -1930,6 +1930,7 @@ impl<'a> Flow<'a> {
                 condition,
                 body,
                 id,
+                ..
             } => {
                 self.enter_loop(*id, body, None);
                 let before = self.facts.clone();
@@ -1951,6 +1952,7 @@ impl<'a> Flow<'a> {
                 body,
                 condition,
                 id,
+                ..
             } => {
                 self.enter_loop(*id, body, None);
                 let before = self.facts.clone();
@@ -1993,6 +1995,7 @@ impl<'a> Flow<'a> {
             }
             Stat::Break | Stat::Goto(_) => return false,
             Stat::Label { .. } => self.facts.clear(),
+            Stat::Burn(_) => {}
         }
         true
     }
@@ -2017,10 +2020,10 @@ impl<'a> Flow<'a> {
         self.facts = before;
     }
 
-    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> bool {
+    fn conditional(&mut self, arms: &[(Expr, Block, u32)], otherwise: Option<&Block>) -> bool {
         let mut ends: Vec<Facts> = Vec::new();
         let mut open = true;
-        for (condition, body) in arms {
+        for (condition, body, _) in arms {
             let tested = self.expr(condition);
             let before = self.facts.clone();
             if tested.has(!(NIL | ty::FALSE)) {
@@ -2258,11 +2261,11 @@ impl<'a> Flow<'a> {
                 }
             }
             Kind::Not(inner) => self.assume(inner, !truthy),
-            Kind::And(a, b) if truthy => {
+            Kind::And(a, b, _) if truthy => {
                 self.assume(a, true);
                 self.assume(b, true);
             }
-            Kind::Or(a, b) if !truthy => {
+            Kind::Or(a, b, _) if !truthy => {
                 self.assume(a, false);
                 self.assume(b, false);
             }
@@ -2485,7 +2488,7 @@ impl<'a> Flow<'a> {
                 self.get_key(&object, &key, e.id)
             }
             Kind::Binary(op, a, b) => self.binary(*op, a, b, e.id),
-            Kind::And(a, b) | Kind::Or(a, b) => {
+            Kind::And(a, b, _) | Kind::Or(a, b, _) => {
                 let and = matches!(e.kind, Kind::And(..));
                 let left = self.expr(a);
                 let kept = left.when(!and);

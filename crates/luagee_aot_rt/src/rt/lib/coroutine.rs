@@ -53,10 +53,12 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
             return Err(cx.with(|vm| vm.type_error(a, 1, "function")));
         }
         cx.with(|vm| {
+            vm.pay(1 + luagee_core::fuel::copy_values(a.n.saturating_sub(2)))?;
             if vm.releases_tail(f) {
                 vm.stack[a.base] = NIL;
             }
-        });
+            Ok(())
+        })?;
         let inner = Args {
             base: a.base + 2,
             n: a.n - 2,
@@ -88,11 +90,16 @@ async fn tostring(cx: Cx, a: Args) -> R<usize> {
         false => vm.metamethod(value, Tm::ToString),
     });
     if handler != NIL {
+        cx.with(|vm| vm.pay(1_u64))?;
         let given = async_rt::nested(&cx, handler, Args { n: 1, ..a }).await;
         return given.map_err(|e| cx.with(|vm| vm.nowhere(e)));
     }
     cx.with(|vm| {
-        let text = vm.tostring_raw(value);
+        let text = if value.is_num() {
+            vm.num_to_str(value.f())?
+        } else {
+            vm.tostring_raw(value)
+        };
         vm.ret(a, &[text])
     })
 }
@@ -111,10 +118,15 @@ async fn foreach(cx: Cx, a: Args, numbered: bool) -> R<usize> {
     let mut i = 0;
     loop {
         i += 1;
-        let next = cx.with(|vm| match numbered {
-            true if i > border => Ok(None),
-            true => Ok(Some((Value::int(i), vm.t(t).get_int(i, vm.seed)))),
-            false => vm.next(t, vm.stack[key]),
+        let next = cx.with(|vm| {
+            if !numbered || i <= border {
+                vm.pay(1_u64)?;
+            }
+            match numbered {
+                true if i > border => Ok(None),
+                true => Ok(Some((Value::int(i), vm.t(t).get_int(i, vm.seed)))),
+                false => vm.next(t, vm.stack[key]),
+            }
         })?;
         let Some((k, v)) = next else {
             return Ok(0);
@@ -133,7 +145,7 @@ async fn move_(cx: Cx, a: Args) -> R<usize> {
     if !target.is_table() || !source.is_table() {
         return cx.with(|vm| super::table::move_with(vm, a, None));
     }
-    let step = cx.with(|vm| vm.eq_step(target, source));
+    let step = cx.with(|vm| vm.eq_step(target, source))?;
     let same = async_rt::finish(&cx, step, super::super::Site::NONE)
         .await?
         .truthy();
@@ -151,13 +163,14 @@ fn check_function(vm: &mut Vm, a: Args) -> R<Value> {
 
 fn create(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = check_function(vm, a)?;
-    let co = vm.new_thread(f);
+    let co = vm.new_thread(f)?;
     vm.ret(a, &[co])
 }
 
 fn wrap(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = check_function(vm, a)?;
-    let co = vm.new_thread(f);
+    let co = vm.new_thread(f)?;
+    vm.pay(luagee_core::fuel::CLOSURE_COST)?;
     let step = vm.native("", "wrap", [co, NIL, NIL]);
     vm.ret(a, &[step])
 }

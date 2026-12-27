@@ -411,8 +411,8 @@ fn fuel_is_counted_only_when_asked_for() {
         ..Options::default()
     };
     let counting = compiled(LOOPS, &[], &options).expect("it compiles");
-    // The main chunk, the function, and its two loops.
-    assert_eq!(counting.matches("vm.burn(").count(), 4);
+    // The main chunk, function entry, `for` body, `while` header, `while` body, and trailing `return s`.
+    assert_eq!(counting.matches("vm.burn(").count(), 6);
 }
 
 /// Nothing of the compiler's own hashing or timing shows in what it prints.

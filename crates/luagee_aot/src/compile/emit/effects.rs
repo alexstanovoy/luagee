@@ -36,19 +36,47 @@ impl Emit<'_, '_> {
                 true
             }
             // One that is not there is looked for where the metatable of the globals leads.
-            Kind::Global(_) => !calls && !self.index_circles(&[GLOBALS]),
+            Kind::Global(_) => {
+                !calls
+                    && !self.index_circles(&[GLOBALS])
+                    && (!self.options.fuel || !self.has_metas(self.environment()))
+            }
             // One made once is stored where it was made, with the globals it sees.
-            Kind::Func(f) => self.plan.funcs[*f].index.is_none() || !self.has_own_globals(*f),
+            Kind::Func(f) => {
+                (self.plan.funcs[*f].index.is_none() || !self.has_own_globals(*f))
+                    && (!self.options.fuel
+                        || luagee_core::fuel::closure_captures(
+                            self.flow.hir.funcs[*f].captures.len(),
+                        ) == 0)
+            }
             Kind::Index(o, k) => {
                 !calls
-                    && is_only(ty(o), TABLE | STR)
+                    && is_only(
+                        ty(o),
+                        if self.options.fuel {
+                            TABLE
+                        } else {
+                            TABLE | STR
+                        },
+                    )
+                    && (!self.options.fuel || !self.has_metas(ty(o)))
                     && !self.index_calls(ty(o))
                     && self.only_makes(o, texts)
                     && self.only_makes(k, texts)
             }
             Kind::Binary(op, a, b) => {
+                let short_str = |t: &Ty| {
+                    t.strings()
+                        .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
+                };
+                let long_str_eq = self.options.fuel
+                    && ty(a).has(STR)
+                    && ty(b).has(STR)
+                    && !short_str(ty(a))
+                    && !short_str(ty(b));
                 let equality = matches!(op, BinOp::Eq | BinOp::Ne)
                     && !calls
+                    && !long_str_eq
                     && !(self.has_metas(ty(a)) && self.has_metas(ty(b)));
                 let plain = |e| ty(e).only(NUM) || equality;
                 plain(a) && plain(b) && self.only_makes(a, texts) && self.only_makes(b, texts)
@@ -56,15 +84,23 @@ impl Emit<'_, '_> {
             Kind::Not(a) => self.only_makes(a, texts),
             Kind::Neg(a) => ty(a).only(NUM) && self.only_makes(a, texts),
             Kind::Len(a) => is_only(ty(a), TABLE | STR) && self.only_makes(a, texts),
-            Kind::And(a, b) | Kind::Or(a, b) => {
-                self.only_makes(a, texts) && self.only_makes(b, texts)
+            Kind::And(a, b, rhs_fuel) | Kind::Or(a, b, rhs_fuel) => {
+                (!self.options.fuel || *rhs_fuel == 0)
+                    && self.only_makes(a, texts)
+                    && self.only_makes(b, texts)
             }
             Kind::Concat(parts) => {
                 let mut parts = parts.iter();
-                fits && parts.all(|p| self.only_makes(p, texts) && ty(p).only(STR | NUM))
+                !self.options.fuel
+                    && fits
+                    && parts.all(|p| self.only_makes(p, texts) && ty(p).only(STR | NUM))
             }
             Kind::One(inner) => self.only_makes(inner, texts),
-            Kind::Table(fields) => self.only_make(fields, texts),
+            Kind::Table(fields) => {
+                (!self.options.fuel
+                    || !matches!(fields.last(), Some(Field::Item(v)) if v.is_multi()))
+                    && self.only_make(fields, texts)
+            }
             Kind::Call(callee, args) => {
                 let types: Vec<&Ty> = args.iter().map(ty).collect();
                 // A list may be empty, an error to functions that take nil.
@@ -83,7 +119,15 @@ impl Emit<'_, '_> {
                         self.plan.constant(f).is_some() && self.is_pure_call(f, &types, texts, fits)
                     });
                 direct
-                    && is_only(ty(o), TABLE | STR)
+                    && is_only(
+                        ty(o),
+                        if self.options.fuel {
+                            TABLE
+                        } else {
+                            TABLE | STR
+                        },
+                    )
+                    && (!self.options.fuel || !self.has_metas(ty(o)))
                     && self.only_makes(o, texts)
                     && args.iter().all(|a| self.only_makes(a, texts))
             }
@@ -137,28 +181,57 @@ impl Emit<'_, '_> {
         match lib::describe(Value::func(function - BUILTIN)) {
             Some(("math", name)) => {
                 let two = matches!(name, "atan2" | "fmod" | "ldexp" | "pow");
-                args.len() > usize::from(two) && all(NUM) && !name.starts_with("random")
+                let dynamic_fuel = self.options.fuel
+                    && (name == "fmod"
+                        || (matches!(name, "min" | "max")
+                            && luagee_core::fuel::arg_loop(args.len()) > 0));
+                !dynamic_fuel
+                    && args.len() > usize::from(two)
+                    && all(NUM)
+                    && !name.starts_with("random")
             }
-            Some(("bit", "tohex")) => fits && !args.is_empty() && all(NUM),
+            Some(("bit", "tohex")) => !self.options.fuel && fits && !args.is_empty() && all(NUM),
             Some(("bit", name)) => {
                 let two = matches!(name, "arshift" | "lshift" | "rol" | "ror" | "rshift");
-                args.len() > usize::from(two) && all(NUM)
+                let dynamic_fuel = self.options.fuel
+                    && matches!(name, "band" | "bor" | "bxor")
+                    && luagee_core::fuel::arg_loop(args.len()) > 0;
+                !dynamic_fuel && args.len() > usize::from(two) && all(NUM)
             }
-            Some(("string", "len")) => first(STR | NUM),
-            Some(("string", "lower" | "upper" | "reverse")) => fits && first(STR | NUM),
+            Some(("string", "len")) => first(if self.options.fuel { STR } else { STR | NUM }),
+            Some(("string", "lower" | "upper" | "reverse")) => {
+                !self.options.fuel && fits && first(STR | NUM)
+            }
             Some(("string", name @ ("sub" | "byte"))) => {
                 let few = match name {
                     "sub" => fits,
                     _ => args.get(1..).is_some_and(is_short_slice),
                 };
-                first(STR | NUM)
+                !self.options.fuel
+                    && first(STR | NUM)
                     && args.len() > 1
                     && args[1..].iter().all(|a| is_only(a, NUM))
                     && few
             }
-            Some(("_G", "tostring")) => first(NIL | ty::BOOL | NUM | STR),
-            Some(("_G", "tonumber" | "type")) => args.len() == 1,
-            Some(("_G", "rawequal")) => args.len() == 2,
+            Some(("_G", "tostring")) => first(if self.options.fuel {
+                NIL | ty::BOOL | STR
+            } else {
+                NIL | ty::BOOL | NUM | STR
+            }),
+            Some(("_G", "tonumber")) => args.len() == 1 && (!self.options.fuel || first(NUM)),
+            Some(("_G", "type")) => args.len() == 1,
+            Some(("_G", "rawequal")) => {
+                let short_str = |t: &Ty| {
+                    t.strings()
+                        .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
+                };
+                args.len() == 2
+                    && (!self.options.fuel
+                        || !(args[0].has(STR)
+                            && args[1].has(STR)
+                            && !short_str(args[0])
+                            && !short_str(args[1])))
+            }
             Some(("_G", "pairs" | "ipairs")) => first(TABLE),
             Some(("_G", "rawget")) => first(TABLE) && args.len() == 2,
             _ => false,
@@ -218,14 +291,17 @@ impl Emit<'_, '_> {
                 .all(|value| self.only_makes(value, texts) || self.is_fresh(value, fresh, texts)),
             Stat::Do(body) => self.is_pure_block(body, fresh, texts),
             Stat::If { arms, otherwise } => {
-                let mut all = arms.iter().map(|(condition, body)| {
-                    self.only_makes(condition, texts) && self.is_pure_block(body, fresh, texts)
+                let mut all = arms.iter().map(|(condition, body, else_diff)| {
+                    (!self.options.fuel || *else_diff == 0)
+                        && self.only_makes(condition, texts)
+                        && self.is_pure_block(body, fresh, texts)
                 });
                 all.all(|pure| pure)
                     && otherwise
                         .as_ref()
                         .is_none_or(|body| self.is_pure_block(body, fresh, texts))
             }
+            Stat::Burn(work) => !self.options.fuel || *work == 0,
             Stat::NumericFor { range, body, .. } => {
                 let pure = range
                     .iter()

@@ -1123,7 +1123,7 @@ impl Vm {
     fn fits_text(&self, kind: &Kind, value: Value) -> bool {
         let mut texts = kind.texts.iter();
         if kind.allows & LISTED != 0 {
-            return texts.any(|text| self.priced(|| self.raw_eq(*text, value)));
+            return texts.any(|text| self.bytes_eq(*text, value));
         }
         let begins = |text: &Value| {
             let (mut own, mut other) = ([0; 8], [0; 8]);
@@ -1396,7 +1396,7 @@ impl Vm {
     /// Whether a value is one the compiler knows, to the sign of a zero.
     #[cfg(feature = "open")]
     pub(super) fn is_same(&self, value: Value, known: Value) -> bool {
-        value == known || value.is_str() && known.is_str() && self.raw_eq(value, known)
+        value == known || value.is_str() && known.is_str() && self.bytes_eq(value, known)
     }
 
     /// A value is about to come to one of the places that are no table's.
@@ -1559,25 +1559,7 @@ impl Vm {
     pub(super) fn leave_every(&mut self, count: u32) {
         (self.x.leave_every, self.x.until_left) = (count, count);
         self.x.wary = count != 0;
-        // Nobody vouches for calls after a change, and some cost more then: not where that is compared.
         self.x.broken = count != 0 && !FUEL;
-    }
-
-    /// Whether tests leave functions to compare what the two ways to run them spend. The evaluator does some things more
-    /// often than compiled code, and keeps values for longer or shorter; neither may show there.
-    #[inline(always)]
-    pub(super) fn is_compared(&self) -> bool {
-        FUEL && self.x.leave_every != 0
-    }
-
-    /// Does what one of the two does less often or never: that is paid for, but not where they are compared.
-    pub(super) fn priced<T>(&self, work: impl FnOnce() -> T) -> T {
-        let before = self.fuel.left();
-        let done = work();
-        if self.is_compared() {
-            self.fuel.fill(before);
-        }
-        done
     }
 
     pub(super) fn is_unsound(&self, f: u32) -> bool {

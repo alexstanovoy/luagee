@@ -126,7 +126,19 @@ impl Vm {
         let Some(length) = self.buffer(from).map(|buffer| buffer.unread().len()) else {
             return Ok(false);
         };
-        self.spend(fuel::copy_bytes(length));
+        self.charge_text(text, length)?;
+        self.make_room(text, length)?;
+        if let Some(buffer) = self.buffer(from) {
+            text.extend_from_slice(buffer.unread());
+        }
+        Ok(true)
+    }
+
+    /// Copies what a buffer has left to read into internal scratch without charging byte fuel.
+    fn add_unread_unpaid(&mut self, text: &mut Text, from: Value) -> R<bool> {
+        let Some(length) = self.buffer(from).map(|buffer| buffer.unread().len()) else {
+            return Ok(false);
+        };
         self.make_room(text, length)?;
         if let Some(buffer) = self.buffer(from) {
             text.extend_from_slice(buffer.unread());
@@ -171,6 +183,10 @@ impl Vm {
     fn unread_text(&mut self, user: Value, length: usize) -> R<Value> {
         self.burn(0)?;
         self.check_length(length)?;
+        let copy_fuel = fuel::copy_bytes(length);
+        if copy_fuel > 0 {
+            self.pay(copy_fuel)?;
+        }
         let text = match self.buffer(user) {
             Some(buffer) => &buffer.unread()[..length],
             None => b"",
@@ -242,16 +258,26 @@ fn dictionary(vm: &mut Vm, options: Value, name: &str, tables: bool) -> R<Value>
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let mut buffer = Buffer::default();
     let sized = a.n > 0 && !vm.arg(a, 0).is_table();
+    let mut hint = 0usize;
     if sized && vm.arg(a, 0) != NIL {
-        let size = vm.check_size(a, 0)?.min(1 << 20);
-        vm.admit(size)?;
-        buffer.bytes.reserve_exact(size);
+        hint = vm
+            .check_size(a, 0)?
+            .min(1 << 20)
+            .min(vm.x.limits.string_length);
+        vm.admit(hint)?;
+        buffer.bytes.reserve_exact(hint);
     }
     if usize::from(sized) < a.n {
         let options = vm.check_table(a, usize::from(sized))?;
         buffer.strings = dictionary(vm, options, "dict", false)?;
         buffer.metas = dictionary(vm, options, "metatable", true)?;
     }
+    let cap = if hint > 0 {
+        hint.max(32).min(vm.x.limits.string_length)
+    } else {
+        0
+    };
+    vm.pay(fuel::buffer_new(cap))?;
     let held = buffer.size().unsigned_abs();
     let user = vm.new_user(
         BUFFER_META.at() as u32,
@@ -303,7 +329,7 @@ impl Vm {
     /// `buffer:put(value)`.
     #[inline]
     pub fn buffer_put(&mut self, user: Value, value: Value) -> R<Value> {
-        if value.is_str() && self.put_string(user, value) {
+        if value.is_str() && self.put_string(user, value)? {
             return Ok(user);
         }
         // A `__tostring` may run.
@@ -312,22 +338,40 @@ impl Vm {
     }
 
     /// Appends a string to a buffer that has room for it.
-    fn put_string(&mut self, user: Value, s: Value) -> bool {
+    fn put_string(&mut self, user: Value, s: Value) -> R<bool> {
         let (scratch, small) = (s.short_bytes().0, self.longest_unasked());
         let text = if s.is_short() {
             &scratch[..s.short_bytes().1]
         } else {
             self.strs[s.at()].bytes()
         };
-        let user = self.x.users.get_mut(user.at()).filter(|_| user.is_user());
-        let Some(UserData::Buffer(buffer)) = user.map(|user| &mut user.data) else {
-            return false;
-        };
-        let (added, fits) = (text.len(), buffer.takes(text, small));
-        if fits {
-            self.spend(fuel::copy_bytes(added));
+        let added = text.len();
+        let can_take = self
+            .x
+            .users
+            .get(user.at())
+            .filter(|_| user.is_user())
+            .and_then(|u| match &u.data {
+                UserData::Buffer(b) => {
+                    Some(added <= b.bytes.capacity().min(small).saturating_sub(b.bytes.len()))
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        if !can_take {
+            return Ok(false);
         }
-        fits
+        self.pay(1 + fuel::copy_bytes(added))?;
+        let text = if s.is_short() {
+            &scratch[..s.short_bytes().1]
+        } else {
+            self.strs[s.at()].bytes()
+        };
+        if let Some(UserData::Buffer(buffer)) = self.x.users.get_mut(user.at()).map(|u| &mut u.data)
+        {
+            buffer.bytes.extend_from_slice(text);
+        }
+        Ok(true)
     }
 }
 
@@ -372,11 +416,15 @@ fn putf(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (user, _) = vm.check_buffer(a, 0)?;
     vm.with_text(|vm, text| {
         super::string::format_into(vm, a, 1, text)?;
+        let copy_fuel = fuel::copy_bytes(text.len());
+        if copy_fuel > 0 {
+            vm.pay(copy_fuel)?;
+        }
         let small = vm.longest_unasked();
         if vm.buffer(user).is_some_and(|to| to.takes(text, small)) {
             return Ok(());
         }
-        vm.append_text(user, |vm, to| vm.add(to, text))
+        vm.append_text(user, |vm, to| vm.add_raw_unpaid(to, text))
     })?;
     vm.ret(a, &[user])
 }
@@ -472,7 +520,8 @@ fn encode_into(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn decode(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let given = check_strict_str(vm, a, 0)?;
     let value = vm.with_text(|vm, text| {
-        vm.add_value(text, given)?;
+        let len = vm.str_len(given);
+        vm.add_unpaid(text, given, 0, len)?;
         let mut pos = 0;
         let value = vm.making(|vm| PLAIN.read(vm, text, &mut pos, DEPTH))?;
         if pos != text.len() {
@@ -487,7 +536,7 @@ fn decode_from(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (user, buffer) = vm.check_buffer(a, 0)?;
     let codec = buffer.codec();
     let (value, taken) = vm.with_text(|vm, text| {
-        vm.add_unread(text, user)?;
+        vm.add_unread_unpaid(text, user)?;
         let mut pos = 0;
         let value = vm.making(|vm| codec.read(vm, text, &mut pos, DEPTH))?;
         Ok((value, pos))
@@ -531,7 +580,7 @@ impl Codec {
             }
         }
         vm.afford(fuel::table_slots_scan(vm.table_slots(t)))?;
-        let (end, keys) = vm.shape(t);
+        let (end, keys) = vm.shape(t)?;
         let (hdr, hdr_len) =
             encode_table_header(end, keys).ok_or_else(|| vm.error("string length overflow"))?;
         vm.add(out, &hdr[..hdr_len])?;
@@ -595,6 +644,10 @@ impl Codec {
             WireToken::Number(n) => Ok(Value::canonical_num(n)),
             WireToken::String(text) => {
                 vm.check_length(text.len())?;
+                let copy_fuel = fuel::copy_bytes(text.len());
+                if copy_fuel > 0 {
+                    vm.pay(copy_fuel)?;
+                }
                 if text.len() > SHORT_MAX {
                     // Nothing is collected before all is read, and a string of a few bytes takes many times that.
                     vm.check_ceiling()?;
@@ -621,6 +674,7 @@ impl Codec {
         header: TableHeader,
         next_depth: u32,
     ) -> R<Value> {
+        vm.pay(fuel::table_new(header.alloc_array, header.alloc_hash))?;
         let t = vm.table_made(header.alloc_array, header.alloc_hash)?;
         if meta.is_table() {
             vm.set_any_meta(t, meta)?;

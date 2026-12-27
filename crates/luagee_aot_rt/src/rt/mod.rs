@@ -199,6 +199,8 @@ pub struct Chunk {
     pub entry: Entry,
     pub quick: Quick,
     pub proto: u32,
+    /// Canonical load + parse fuel for compiling this chunk's source at runtime.
+    pub compile_fuel: u64,
 }
 
 /// Tells the texts of a host's chunks apart (FNV-1a).
@@ -241,8 +243,8 @@ pub struct Program {
     pub loading: Option<&'static dynamic::Loading>,
     /// The files such a program was compiled with, by the names it asks for them.
     pub files: &'static [Chunk],
-    /// The modules `require` finds, for the calls of it the compiler could not replace: their functions' indexes.
-    pub modules: &'static [(&'static [u8], u32)],
+    /// The modules `require` finds, for the calls of it the compiler could not replace: `(name, index, compile_fuel)`.
+    pub modules: &'static [(&'static [u8], u32, u64)],
     /// How many static values and integers the program uses.
     pub statics: usize,
     pub ints: usize,

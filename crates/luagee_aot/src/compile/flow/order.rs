@@ -291,12 +291,12 @@ impl Clock<'_, '_> {
     /// some part of it that may run leaves the block is returned.
     fn conditional(
         &mut self,
-        arms: &[(Expr, Block)],
+        arms: &[(Expr, Block, u32)],
         otherwise: Option<&Block>,
         mut runs: Runs,
     ) -> bool {
         let mut leaves = false;
-        for (condition, body) in arms {
+        for (condition, body, _) in arms {
             self.expr(condition, runs);
             let tested = &self.flow.types[condition.id];
             let (holds, fails) = (tested.has(!(NIL | FALSE)), tested.has(NIL | FALSE));
@@ -317,7 +317,7 @@ impl Clock<'_, '_> {
     }
 
     fn expr(&mut self, e: &Expr, runs: Runs) {
-        if let Kind::And(a, b) | Kind::Or(a, b) = &e.kind {
+        if let Kind::And(a, b, _) | Kind::Or(a, b, _) = &e.kind {
             self.expr(a, runs);
             self.expr(b, runs.when(false));
         } else {

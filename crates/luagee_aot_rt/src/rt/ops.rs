@@ -1,7 +1,6 @@
 //! Lua's operations on values of any type, with their metamethods: what generated code falls back to.
 
 use super::error::{R, Site, Thrown};
-use super::fuel::BYTES;
 use super::num;
 use super::table::Entry;
 use super::value::{FALSE, NIL, TRUE, Value};
@@ -253,6 +252,7 @@ impl Vm {
                 };
                 return Err(self.fail_on(site, name, "index", o));
             }
+            self.pay(1_u64)?;
             o = handler;
         }
         Err(self.fail(site, "loop in gettable"))
@@ -275,6 +275,7 @@ impl Vm {
             if next == NIL {
                 return Ok(NIL);
             }
+            self.pay(1_u64)?;
             t = next.at();
             let found = self.tables[t].slot(slot);
             if found != NIL {
@@ -328,12 +329,25 @@ impl Vm {
                 let name = if object.is_table() { step.min(1) } else { 0 };
                 return Err(self.fail_on(site, name, "index", o));
             }
+            self.pay(1_u64)?;
             o = handler;
         }
         Err(self.fail(site, "loop in settable"))
     }
 
     // --- arithmetic -----------------------------------------------------------------------------------------
+
+    /// A number, or a string that reads as one (charging canonical coercion fuel `1 + len / 16`).
+    pub fn coerce_num(&mut self, v: Value) -> R<Option<f64>> {
+        if v.is_num() {
+            return Ok(Some(v.f()));
+        }
+        if !v.is_str() {
+            return Ok(None);
+        }
+        self.pay(luagee_core::fuel::coerce_number(self.str_len(v)))?;
+        Ok(num::parse(self.bytes(v, &mut [0; 8])))
+    }
 
     /// A number, or a string that reads as one.
     pub fn coerce(&self, v: Value) -> Option<f64> {
@@ -343,7 +357,7 @@ impl Vm {
         if !v.is_str() {
             return None;
         }
-        self.spend(self.str_len(v) / BYTES);
+        self.spend(luagee_core::fuel::coerce_number(self.str_len(v)));
         num::parse(self.bytes(v, &mut [0; 8]))
     }
 
@@ -363,7 +377,8 @@ impl Vm {
     }
 
     pub fn arith_step(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Step> {
-        let (x, y) = (self.coerce(a), self.coerce(b));
+        let x = self.coerce_num(a)?;
+        let y = self.coerce_num(b)?;
         if let (Some(x), Some(y)) = (x, y) {
             return Ok(Step::Value(Value::num(op.apply(self.x.math, x, y))));
         }
@@ -398,7 +413,7 @@ impl Vm {
     }
 
     pub fn unm_step(&mut self, a: Value, site: &Site) -> R<Step> {
-        if let Some(x) = self.coerce(a) {
+        if let Some(x) = self.coerce_num(a)? {
             return Ok(Step::Value(Value::num(num::neg(x))));
         }
         match self.metamethod(a, Tm::Unm) {
@@ -445,23 +460,23 @@ impl Vm {
 
     #[inline]
     pub fn eq(&mut self, a: Value, b: Value, site: &Site) -> R<bool> {
-        let step = self.eq_step(a, b);
+        let step = self.eq_step(a, b)?;
         Ok(self.finish(step, site)?.truthy())
     }
 
-    pub fn eq_step(&mut self, a: Value, b: Value) -> Step {
-        if self.raw_eq(a, b) {
-            return Step::Value(TRUE);
+    pub fn eq_step(&mut self, a: Value, b: Value) -> R<Step> {
+        if self.eq_raw(a, b)? {
+            return Ok(Step::Value(TRUE));
         }
         let comparable = (a.is_table() && b.is_table()) || (a.is_user() && b.is_user());
         if !comparable || self.meta(a) == 0 || self.meta(b) == 0 {
-            return Step::Value(FALSE);
+            return Ok(Step::Value(FALSE));
         }
         let handler = self.metamethod(a, Tm::Eq);
         if handler == NIL || handler != self.metamethod(b, Tm::Eq) {
-            return Step::Value(FALSE);
+            return Ok(Step::Value(FALSE));
         }
-        Step::Call(handler, [a, b, NIL], 2, Tm::Eq)
+        Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Eq))
     }
 
     fn order_handler(&self, a: Value, b: Value, event: Tm) -> Value {
@@ -483,7 +498,7 @@ impl Vm {
         }
         if a.is_str() && b.is_str() {
             return Ok(Step::Value(Value::bool(
-                self.str_cmp(a, b) == Ordering::Less,
+                self.cmp_str(a, b)? == Ordering::Less,
             )));
         }
         match self.order_handler(a, b, Tm::Lt) {
@@ -506,7 +521,7 @@ impl Vm {
         }
         if a.is_str() && b.is_str() {
             return Ok((
-                Step::Value(Value::bool(self.str_cmp(a, b) != Ordering::Greater)),
+                Step::Value(Value::bool(self.cmp_str(a, b)? != Ordering::Greater)),
                 false,
             ));
         }
@@ -598,7 +613,7 @@ impl Vm {
     /// The start, limit or step of a numeric `for`.
     #[inline]
     pub fn for_number(&mut self, v: Value, what: &str, site: &Site) -> R<f64> {
-        match self.coerce(v) {
+        match self.coerce_num(v)? {
             Some(n) => Ok(n),
             None => Err(self.fail(site, format!("'for' {what} must be a number"))),
         }

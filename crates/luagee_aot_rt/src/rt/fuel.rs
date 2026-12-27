@@ -73,10 +73,12 @@ impl Vm {
     #[inline(always)]
     pub fn burn(&mut self, cost: i64) -> R<()> {
         if FUEL {
-            self.fuel.fill(self.fuel.left() - cost);
-            if self.fuel.left() < 0 {
+            let left = self.fuel.left() - cost;
+            if left < 0 {
+                self.fuel.fill(0);
                 return Err(self.end(Limit::FuelPerCall));
             }
+            self.fuel.fill(left);
         }
         Ok(())
     }
@@ -96,6 +98,26 @@ impl Vm {
     pub(crate) fn pay(&mut self, units: impl Units) -> R<()> {
         self.spend(units);
         self.burn(0)
+    }
+
+    /// Charges canonical value-copy fuel (`n / 8`) for vararg expansion in generated code.
+    #[inline(always)]
+    pub fn pay_copy_values(&mut self, n: usize) -> R<()> {
+        let cost = luagee_core::fuel::copy_values(n);
+        if cost > 0 {
+            self.pay(cost)?;
+        }
+        Ok(())
+    }
+
+    /// Charges canonical coroutine value-transfer fuel (`n / 8`) for compiled `coroutine.yield`.
+    #[inline(always)]
+    pub fn pay_transfer(&mut self, n: usize) -> R<()> {
+        let cost = luagee_core::fuel::coroutine_transfer(n);
+        if cost > 0 {
+            self.pay(cost)?;
+        }
+        Ok(())
     }
 
     /// Makes sure that there is enough for work that counts what it costs itself, but only once it is done.
@@ -131,21 +153,17 @@ impl Vm {
         out
     }
 
-    /// Counts what a table's storage changed by, and the entries it moved.
+    /// Counts what a table's storage changed by (zero fuel under Model A+; growth slack amortizes rehashing).
     #[inline(always)]
     pub(super) fn grown(&mut self, bytes: isize) {
         self.allocated(bytes);
         self.part_with_spare();
-        if FUEL {
-            let moved = self.x.spare.take_moved();
-            self.spend(moved);
-        }
+        let _ = self.x.spare.take_moved();
     }
 
-    /// Counts bytes just allocated, or given back: they bring the next collection nearer, and pay for it.
+    /// Counts bytes just allocated, or given back: they bring the next collection nearer (zero automatic-GC fuel).
     #[inline(always)]
     pub(super) fn allocated(&mut self, bytes: isize) {
         self.debt += bytes;
-        self.spend(bytes.max(0).unsigned_abs() / BYTES);
     }
 }

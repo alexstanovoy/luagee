@@ -917,7 +917,6 @@ impl Vm {
     /// Frees what is dead. The bytes of the objects that live are returned; what else is held is counted aside.
     fn sweep(&mut self, epoch: u8) -> isize {
         let (strings, lasting) = self.sweep_strings(epoch);
-        let compared = self.is_compared();
         let Cold {
             free,
             spare,
@@ -951,7 +950,7 @@ impl Vm {
             .sum::<isize>();
         *spare = Spare::default();
         let link = |t: &mut Table, next| t.meta = next;
-        let kept = if compared { 0 } else { 8 };
+        let kept = 8;
         let tables = free.tables.sweep(&mut self.tables, *tables, link, |i, t| {
             if t.mark == epoch {
                 return Found::Alive(super::TABLE_SIZE + t.storage());

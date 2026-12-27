@@ -21,7 +21,9 @@ use super::{Fault, Loaded, Loader, run};
 /// made of is counted as. Functions, loops and the ends of assignments have more to them than is written there.
 fn estimate(source: &[u8], tree: &ParsedChunk) -> usize {
     let count = |word: &[u8]| source.windows(word.len()).filter(|w| *w == word).count();
-    tree.size / 2 + 128 * (count(b"function") + count(b"for")) + 64 * count(b"=")
+    tree.size / 2
+        + 128 * (count(b"function") + count(b"for") + count(b"while") + count(b"repeat"))
+        + 64 * (count(b"=") + count(b"if"))
 }
 
 /// Puts the two searchers into `package.loaders`.
@@ -129,8 +131,8 @@ fn load_paid(vm: &mut Vm, source: &[u8], name: Value, prepaid: u64) -> R<Result<
 
 /// What a name leads to.
 enum Found {
-    /// A function that was compiled.
-    Compiled(Value),
+    /// A function that was compiled, together with its canonical compile fuel.
+    Compiled(Value, u64),
     Source(Vec<u8>),
 }
 
@@ -142,17 +144,18 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
     if as_module && vm.is_watching() {
         let slashed = |b: &u8| if *b == b'.' { b'/' } else { *b };
         let mut modules = program.modules.iter();
-        let own = modules.find(|(module, _)| module.iter().map(slashed).eq(name.iter().copied()));
-        if let Some((_, f)) = own {
-            let (function, globals) = (Value::func(*f), vm.environment());
+        let own =
+            modules.find(|(module, _, _)| module.iter().map(slashed).eq(name.iter().copied()));
+        if let Some(&(_, f, compile_fuel)) = own {
+            let (function, globals) = (Value::func(f), vm.environment());
             if globals == GLOBALS {
-                return Ok(Found::Compiled(function));
+                return Ok(Found::Compiled(function, compile_fuel));
             }
             // Its compiled code is for the program's own globals.
             let own = &vm.funcs[function.at()];
             let mut other = Func::new(own.entry, own.quick, own.proto);
             (other.env, other.fresh) = (globals.at() as u32, true);
-            return Ok(Found::Compiled(vm.new_func(other)));
+            return Ok(Found::Compiled(vm.new_func(other), compile_fuel));
         }
     }
     let compiled = program.files.iter().find(|f| f.name.as_bytes() == name);
@@ -161,7 +164,7 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
         f.env = vm.environment().at() as u32;
         // The compiled code of a file that is watched is for where the program itself runs it.
         f.fresh = vm.is_watching();
-        return Ok(Found::Compiled(vm.new_func(f)));
+        return Ok(Found::Compiled(vm.new_func(f), file.compile_fuel));
     }
     let module = module_name(name)?;
     if vm.x.loads.loader.is_none() && vm.x.is_process {
@@ -178,7 +181,12 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
 /// The function of a file's source, which goes by the file's name.
 fn load_found(vm: &mut Vm, found: Found, name: &[u8]) -> R<Result<Value, String>> {
     match found {
-        Found::Compiled(f) => Ok(Ok(f)),
+        Found::Compiled(f, compile_fuel) => {
+            if compile_fuel > 0 {
+                vm.pay(compile_fuel)?;
+            }
+            Ok(Ok(f))
+        }
         Found::Source(source) => vm.passing(source.capacity(), |vm| {
             let name = [b"@", name].concat();
             vm.check_length(name.len())?;
@@ -193,8 +201,9 @@ fn file_name(vm: &mut Vm, a: Args) -> R<Vec<u8>> {
     let name = vm.check_str(a, 0)?;
     let len = vm.str_len(name);
     vm.pay(fuel::base_module_name(len))?;
-    let name = vm.slice(name, 0, len.min(ModuleName::MAX_LENGTH + 1))?;
-    vm.text(name)
+    let mut scratch = [0; 8];
+    let keep = len.min(ModuleName::MAX_LENGTH + 1);
+    Ok(vm.bytes(name, &mut scratch)[..keep].to_vec())
 }
 
 fn not_loaded(vm: &mut Vm, name: &[u8], message: &str) -> Thrown {
@@ -220,10 +229,11 @@ fn load_given(vm: &mut Vm, a: Args) -> R<usize> {
             name.unwrap_or_else(|| vm.str(b"=(load)"))
         } else if given.is_str() || given.is_num() {
             let text = vm.check_str(a, 0)?;
-            if vm.str_len(text) > most {
+            let len = vm.str_len(text);
+            if len > most {
                 return Err(vm.end(Limit::ModuleSize));
             }
-            vm.add_value(source, text)?;
+            vm.add_unpaid(source, text, 0, len)?;
             name.unwrap_or(text)
         } else {
             return Err(vm.type_error(a, 0, "function"));
@@ -247,13 +257,14 @@ fn function_or_message(vm: &mut Vm, a: Args, loaded: Result<Value, String>) -> R
 fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<Result<(), Value>> {
     let mut uncharged = 0usize;
     loop {
+        vm.pay(1_u64)?;
         let piece = match vm.nested_quick(reader, &[]) {
             Ok(piece) => piece,
             Err(thrown) => return vm.caught(thrown).map(Err),
         };
         let piece = match piece {
             NIL => return Ok(Ok(())),
-            _ if piece.is_num() => vm.num_str(piece.f()),
+            _ if piece.is_num() => vm.num_to_str(piece.f())?,
             _ if piece.is_str() => piece,
             _ => {
                 let place = vm.place_of_caller();
@@ -280,7 +291,7 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<R
             *prepaid = prepaid.saturating_add(price);
         }
         uncharged = acc % fuel::SOURCE_BYTES_PER_FUEL;
-        vm.add_value(source, piece)?;
+        vm.add_unpaid(source, piece, 0, more)?;
     }
 }
 
@@ -348,7 +359,11 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     let text = file_name(vm, a)?;
     let name = vm.arg(a, 0);
     let loaded = vm.get(MODULES, name);
-    if loaded.truthy() && loaded != lib::LOADING {
+    if loaded == lib::LOADING {
+        let _ = vm.load_module(name, NIL)?;
+        return Ok(0);
+    }
+    if loaded.truthy() {
         return vm.ret(a, &[loaded]);
     }
     let package = lib::library("package").unwrap_or(NIL);
@@ -366,8 +381,6 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
     }
     let module = vm.holding(&[loaders, NIL], |vm, held| {
         let found = vm.with_text(|vm, message| {
-            let missing = format_module_not_found_header(&text);
-            vm.add(message, missing.as_bytes())?;
             for i in 1.. {
                 vm.pay(1_u64)?;
                 let searcher = vm.t(loaders).get_int(i, vm.seed);
@@ -380,7 +393,12 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
                 }
                 vm.add_value(message, found)?;
             }
-            Err(vm.error(&message[..]))
+            let prefix = format_module_not_found_header(&text);
+            let total = prefix.len().saturating_add(message.len());
+            vm.pay(fuel::copy_bytes(total))?;
+            let mut full = prefix.into_bytes();
+            full.extend_from_slice(&message[..]);
+            Err(vm.error(full))
         })?;
         vm.stack[held + 1] = found;
         vm.load_module(name, found)
@@ -391,12 +409,12 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
 /// `module(name, ...)`: the globals of the function that calls it become the module's table.
 fn module(vm: &mut Vm, a: Args) -> R<usize> {
     let name = vm.check_str(a, 0)?;
-    vm.pay(fuel::base_module_name(vm.str_len(name)))?;
     let table = vm.module(name, Site::NONE)?;
     if let Some(f) = vm.innermost() {
         vm.funcs[f.at()].env = table.at() as u32;
     }
     for i in 1..a.n {
+        vm.pay(1_u64)?;
         vm.invoke(vm.arg(a, i), &[table])?;
     }
     Ok(0)

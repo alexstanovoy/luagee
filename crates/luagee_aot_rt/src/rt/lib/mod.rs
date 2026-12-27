@@ -257,7 +257,7 @@ impl Vm {
     pub fn str_arg(&mut self, v: Value, i: usize) -> R<Value> {
         match v {
             _ if v.is_str() => Ok(v),
-            _ if v.is_num() => Ok(self.num_str(v.f())),
+            _ if v.is_num() => self.num_to_str(v.f()),
             _ => Err(self.wrong_arg(v, i, "string")),
         }
     }
@@ -275,7 +275,8 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn num_from(&mut self, v: Value, i: usize) -> R<f64> {
-        self.coerce(v).ok_or_else(|| self.wrong_arg(v, i, "number"))
+        self.coerce_num(v)?
+            .ok_or_else(|| self.wrong_arg(v, i, "number"))
     }
 
     #[inline(always)]
@@ -321,7 +322,7 @@ impl Vm {
         if v.is_num() {
             return Ok(v.f());
         }
-        self.coerce(v)
+        self.coerce_num(v)?
             .ok_or_else(|| self.type_error(a, i, "number"))
     }
 
@@ -357,7 +358,7 @@ impl Vm {
             return Ok(v);
         }
         if v.is_num() {
-            let s = self.num_str(v.f());
+            let s = self.num_to_str(v.f())?;
             self.stack[a.base + i] = s;
             return Ok(s);
         }

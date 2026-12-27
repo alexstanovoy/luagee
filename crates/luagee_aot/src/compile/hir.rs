@@ -8,6 +8,10 @@ use std::rc::Rc;
 
 use super::map::HashSet;
 use luagee_core::{Limits, chunk_id};
+use luagee_syntax::fuel::{
+    BlockPlan, FuelAnalyzer, expr_cost, function_entry_burn, numeric_for_body_burn,
+    repeat_body_burn, while_header_burn,
+};
 use luagee_syntax::{self as ast, CheckError, ExprKind, FunctionBody, Statement, parse_and_check};
 pub use luagee_syntax::{BinOp, UnOp};
 
@@ -72,15 +76,19 @@ pub enum Stat {
     While {
         condition: Expr,
         body: Block,
+        header_fuel: u32,
         id: usize,
     },
     Repeat {
         body: Block,
         condition: Expr,
+        cond_fuel: u32,
         id: usize,
     },
     If {
-        arms: Vec<(Expr, Block)>,
+        /// `(condition, body, else_diff)`: `then_diff` is prepended inside `body`; `else_diff` is burned on entering
+        /// the else-branch of this arm.
+        arms: Vec<(Expr, Block, u32)>,
         otherwise: Option<Block>,
     },
     NumericFor {
@@ -108,6 +116,8 @@ pub enum Stat {
         label: usize,
         id: usize,
     },
+    /// Canonical AST-segment static fuel charge (Model A+).
+    Burn(u32),
 }
 
 #[derive(Debug)]
@@ -133,8 +143,8 @@ pub enum Kind {
     Method(Box<Expr>, Name, Vec<Expr>),
     /// Arithmetic and comparison.
     Binary(BinOp, Box<Expr>, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>, u32),
+    Or(Box<Expr>, Box<Expr>, u32),
     Concat(Vec<Expr>),
     Not(Box<Expr>),
     Neg(Box<Expr>),
@@ -173,7 +183,7 @@ impl Expr {
                     f(value);
                 }
             }),
-            Kind::Index(a, b) | Kind::Binary(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) => {
+            Kind::Index(a, b) | Kind::Binary(_, a, b) | Kind::And(a, b, _) | Kind::Or(a, b, _) => {
                 f(a);
                 f(b);
             }
@@ -295,7 +305,7 @@ impl Stat {
                 f(Part::Expr(condition));
             }
             Stat::If { arms, otherwise } => {
-                for (condition, body) in arms {
+                for (condition, body, _) in arms {
                     f(Part::Expr(condition));
                     f(Part::Block(body));
                 }
@@ -310,7 +320,7 @@ impl Stat {
                 values.iter().for_each(|e| f(Part::Expr(e)));
                 f(Part::Block(body));
             }
-            Stat::Break | Stat::Goto(_) | Stat::Label { .. } => {}
+            Stat::Break | Stat::Goto(_) | Stat::Label { .. } | Stat::Burn(_) => {}
         }
     }
 
@@ -348,6 +358,8 @@ pub struct Chunk {
     pub shown: String,
     /// Tells its text from others'.
     pub fingerprint: u64,
+    /// Canonical load + parse fuel for compiling this source at runtime.
+    pub compile_fuel: u64,
 }
 
 #[derive(Debug, Default)]
@@ -381,10 +393,14 @@ impl Hir {
                 return Err(message);
             }
         };
+        let parse_fuel = u64::MAX - fuel.left;
+        let compile_fuel =
+            luagee_core::fuel::base_load_source(source.len()).saturating_add(parse_fuel);
         self.chunks.push(Chunk {
             source: name.into(),
             shown,
             fingerprint: crate::rt::fingerprint(source),
+            compile_fuel,
         });
         let body = FunctionBody {
             params: Vec::new(),
@@ -397,6 +413,7 @@ impl Hir {
             chunk: self.chunks.len() - 1,
             hir: self,
             functions: Vec::new(),
+            fuel: FuelAnalyzer::new(),
         };
         let f = lower.function(&body, None);
         for var in &mut self.vars {
@@ -462,6 +479,7 @@ struct Lower<'a> {
     hir: &'a mut Hir,
     chunk: usize,
     functions: Vec<Function>,
+    fuel: FuelAnalyzer,
 }
 
 impl Lower<'_> {
@@ -488,7 +506,9 @@ impl Lower<'_> {
         });
         self.open(&f.body);
         let params: Vec<VarId> = f.params.iter().map(|name| self.declare(name)).collect();
-        let body = self.statements(&f.body);
+        let plan = self.fuel.block_plan(&f.body);
+        let entry = function_entry_burn(params.len(), plan.entry_weight);
+        let body = self.statements_with_plan(&f.body, &plan, entry);
         let function = self.functions.pop().expect("pushed above");
         for &var in &function.captures {
             if self.hir.vars[var].func != self.current() {
@@ -568,24 +588,39 @@ impl Lower<'_> {
         Some(found)
     }
 
-    fn block(&mut self, block: &ast::Block) -> Block {
+    fn block_with_plan(&mut self, block: &ast::Block, plan: &BlockPlan, entry_burn: u32) -> Block {
         self.open(block);
-        let lowered = self.statements(block);
+        let lowered = self.statements_with_plan(block, plan, entry_burn);
         self.top().scopes.pop();
         lowered
     }
 
-    /// The statements of the block whose scope is open.
-    fn statements(&mut self, block: &ast::Block) -> Block {
+    /// The statements of the block whose scope is open, inserting canonical AST-segment `Stat::Burn`s.
+    fn statements_with_plan(
+        &mut self,
+        block: &ast::Block,
+        plan: &BlockPlan,
+        entry_burn: u32,
+    ) -> Block {
         let mut statements = Vec::new();
+        if entry_burn > 0 {
+            statements.push(Stat::Burn(entry_burn));
+        }
         let loops = self.top().loops;
-        for statement in &block.statements {
+        for (i, statement) in block.statements.iter().enumerate() {
+            let before = plan.before_stmt[i];
+            if before > 0 {
+                statements.push(Stat::Burn(before));
+            }
             let lowered = self.statement(statement);
             // What follows a label may run again and again.
             self.top().loops += u32::from(matches!(lowered, Stat::Label { .. }));
             statements.push(lowered);
         }
         if let Some((values, line)) = &block.ret {
+            if plan.before_ret > 0 {
+                statements.push(Stat::Burn(plan.before_ret));
+            }
             let values = self.exprs(values);
             statements.push(Stat::Return(values, *line));
         }
@@ -623,30 +658,57 @@ impl Lower<'_> {
                 values,
                 line,
             } => self.assign(targets, values, *line),
-            Statement::Do(body) => Stat::Do(self.block(body)),
-            Statement::While { condition, body } => self.in_loop(|l| Stat::While {
-                condition: l.expr(condition),
-                body: l.block(body),
-                id: l.number(),
+            Statement::Do(body) => {
+                let plan = self.fuel.block_plan(body);
+                Stat::Do(self.block_with_plan(body, &plan, plan.entry_weight))
+            }
+            Statement::While { condition, body } => self.in_loop(|l| {
+                let header_fuel = while_header_burn(condition);
+                let plan = l.fuel.block_plan(body);
+                Stat::While {
+                    condition: l.expr(condition),
+                    body: l.block_with_plan(body, &plan, plan.entry_weight),
+                    header_fuel,
+                    id: l.number(),
+                }
             }),
             Statement::Repeat { body, condition } => self.in_loop(|l| {
                 l.open(body);
-                let lowered = l.statements(body);
+                let plan = l.fuel.block_plan(body);
+                let entry = repeat_body_burn(plan.entry_weight);
+                let lowered = l.statements_with_plan(body, &plan, entry);
+                let cond_fuel = expr_cost(condition);
                 let condition = l.expr(condition);
                 l.top().scopes.pop();
                 Stat::Repeat {
                     body: lowered,
                     condition,
+                    cond_fuel,
                     id: l.number(),
                 }
             }),
-            Statement::If { arms, otherwise } => Stat::If {
-                arms: arms
+            Statement::If { arms, otherwise } => {
+                let if_plan = self.fuel.if_plan(arms, otherwise.as_ref());
+                let arms = arms
                     .iter()
-                    .map(|(condition, body)| (self.expr(condition), self.block(body)))
-                    .collect(),
-                otherwise: otherwise.as_ref().map(|body| self.block(body)),
-            },
+                    .zip(if_plan.arms)
+                    .map(|((condition, body), (then_diff, else_diff))| {
+                        let cond = self.expr(condition);
+                        let plan = self.fuel.block_plan(body);
+                        (
+                            cond,
+                            self.block_with_plan(body, &plan, then_diff),
+                            else_diff,
+                        )
+                    })
+                    .collect();
+                let otherwise = otherwise.as_ref().map(|body| {
+                    let plan = self.fuel.block_plan(body);
+                    // Remaining entry-segment burn of `otherwise` is carried by the last arm's `else_diff`.
+                    self.block_with_plan(body, &plan, 0)
+                });
+                Stat::If { arms, otherwise }
+            }
             Statement::NumericFor {
                 var,
                 start,
@@ -657,7 +719,9 @@ impl Lower<'_> {
             } => {
                 let range = [Some(start), Some(limit), step.as_ref()];
                 let range = range.into_iter().flatten().map(|e| self.expr(e)).collect();
-                let (vars, body) = self.loop_body(std::slice::from_ref(var), body);
+                let plan = self.fuel.block_plan(body);
+                let entry = numeric_for_body_burn(plan.entry_weight);
+                let (vars, body) = self.loop_body(std::slice::from_ref(var), body, &plan, entry);
                 Stat::NumericFor {
                     var: vars[0],
                     range,
@@ -675,7 +739,8 @@ impl Lower<'_> {
             } => {
                 let values = self.exprs(values);
                 let step = self.number();
-                let (vars, body) = self.loop_body(names, body);
+                let plan = self.fuel.block_plan(body);
+                let (vars, body) = self.loop_body(names, body, &plan, plan.entry_weight);
                 Stat::GenericFor {
                     vars,
                     values,
@@ -712,11 +777,17 @@ impl Lower<'_> {
         }
     }
 
-    fn loop_body(&mut self, names: &[ast::Name], body: &ast::Block) -> (Vec<VarId>, Block) {
+    fn loop_body(
+        &mut self,
+        names: &[ast::Name],
+        body: &ast::Block,
+        plan: &BlockPlan,
+        entry_burn: u32,
+    ) -> (Vec<VarId>, Block) {
         self.in_loop(|l| {
             l.open(body);
             let vars = names.iter().map(|name| l.declare(name)).collect();
-            let body = l.statements(body);
+            let body = l.statements_with_plan(body, plan, entry_burn);
             l.top().scopes.pop();
             (vars, body)
         })
@@ -839,8 +910,8 @@ impl Lower<'_> {
 
     fn binary(&mut self, op: BinOp, a: &ast::Expr, b: &ast::Expr) -> Kind {
         match op {
-            BinOp::And => Kind::And(self.boxed(a), self.boxed(b)),
-            BinOp::Or => Kind::Or(self.boxed(a), self.boxed(b)),
+            BinOp::And => Kind::And(self.boxed(a), self.boxed(b), expr_cost(b)),
+            BinOp::Or => Kind::Or(self.boxed(a), self.boxed(b), expr_cost(b)),
             BinOp::Concat => {
                 // `a .. b .. c` groups to the right: one join of all its operands.
                 let mut parts = vec![self.expr(a)];

@@ -337,9 +337,6 @@ impl Activation {
             let own = self.is_own();
             let op = self.function().ops[self.at];
             self.at += 1;
-            if !own {
-                vm.burn(1)?;
-            }
             if !own || vm.x.unordered && self.turns(op) {
                 vm.poll_openly(&[])?;
             }
@@ -487,7 +484,7 @@ impl Activation {
             }
             Op::Equal => {
                 let (b, a) = (vm.pop(), vm.pop());
-                let step = vm.eq_step(a, b);
+                let step = vm.eq_step(a, b)?;
                 return self.finish(vm, step, After::Test(true));
             }
             Op::Less { or_equal, swapped } => {
@@ -541,10 +538,14 @@ impl Activation {
                 let table = vm.table_with(items as usize, keys as usize)?;
                 vm.push(table)?;
             }
-            Op::Items(place, first) => {
+            Op::Items(place, first, open) => {
                 let place = self.place(place);
                 let table = vm.stack[place];
-                vm.extend(table, first as usize - 1, place + 1, vm.top - place - 1)?;
+                if open {
+                    vm.extend(table, first as usize - 1, place + 1, vm.top - place - 1)?;
+                } else {
+                    vm.extend_fixed(table, first as usize - 1, place + 1, vm.top - place - 1)?;
+                }
                 vm.top = place + 1;
             }
             Op::Field(place) => {
@@ -832,6 +833,14 @@ impl Activation {
 
     /// The arguments beyond the parameters.
     fn rest(&self, vm: &mut Vm, want: Want) -> R<()> {
+        let wanted = match want {
+            Want::Exactly(count) => count as usize,
+            Want::All => self.rest.n,
+        };
+        let copy_fuel = luagee_core::fuel::copy_values(wanted);
+        if copy_fuel > 0 {
+            vm.pay(copy_fuel)?;
+        }
         let first = vm.top;
         let count = match want {
             Want::Exactly(count) => self.rest.n.min(count as usize),
@@ -849,6 +858,10 @@ impl Activation {
 
     fn closure(&self, vm: &mut Vm, number: u32) -> R<()> {
         let captures = &self.unit.functions[number as usize].captures;
+        let cap_fuel = luagee_core::fuel::closure_captures(captures.len());
+        if cap_fuel > 0 {
+            vm.pay(cap_fuel)?;
+        }
         let mut captured = Vec::with_capacity(captures.len());
         for capture in captures {
             captured.push(match *capture {

@@ -73,7 +73,7 @@ fn coroutines_without_room(mut check: impl FnMut(&Vm, Value, bool)) {
     for room in rooms {
         let mut vm = Vm::new(&HOLLOW, 0);
         let items = vm.table_of(&[super::TRUE; 7000]);
-        let co = vm.new_thread(function("_G", "unpack"));
+        let co = vm.new_thread(function("_G", "unpack")).expect("thread");
         let a = vm.args(&[items]).expect("room on the stack");
         vm.top = a.base + a.n;
         give_room(&mut vm, room);

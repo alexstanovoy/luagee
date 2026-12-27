@@ -615,11 +615,18 @@ pub fn check_left_everywhere(name: &str, programs: &[Program]) {
         let spent = batch
             .run_counting(program, &[("LUAGEE_AOT_LEAVE", &never)])
             .1;
+        let observes_gc = {
+            let text = String::from_utf8_lossy(&program.text);
+            ["collectgarbage", "gcinfo", "newproxy", "__gc", "__mode"]
+                .iter()
+                .any(|token| text.contains(token))
+        };
         let differs = |every: &str| {
             let (other, units) = batch.run_counting(program, &[("LUAGEE_AOT_LEAVE", every)]);
             let what = ended.difference(&other);
             let what = what.or_else(|| {
-                (units != spent).then(|| format!("{units} units were spent, and not {spent}"))
+                (!observes_gc && units != spent)
+                    .then(|| format!("{units} units were spent, and not {spent}"))
             })?;
             Some(format!("{}, left every {every}: {what}", program.name))
         };

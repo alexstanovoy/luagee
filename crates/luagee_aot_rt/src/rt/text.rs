@@ -7,9 +7,9 @@
 
 use super::Vm;
 use super::error::R;
-use super::fuel::BYTES;
 use super::num::number;
 use super::value::Value;
+use luagee_core::fuel::ByteFuel;
 
 /// The most storage that is kept for the next text.
 const KEPT: usize = 1 << 20;
@@ -26,6 +26,8 @@ pub struct Text {
     /// How long it may get before anybody has to be asked, and at all.
     unasked: usize,
     longest: usize,
+    /// Incremental byte-copy fuel accumulator matching the interpreter's buffer accounting.
+    fuel: ByteFuel,
 }
 
 impl std::ops::Deref for Text {
@@ -60,6 +62,7 @@ impl Text {
             counted,
             unasked: counted.min(longest),
             longest,
+            fuel: ByteFuel::new(),
         }
     }
 
@@ -72,16 +75,6 @@ impl Text {
         if count > 0 {
             self.bytes.resize(self.bytes.len() + count, byte);
         }
-    }
-
-    /// Whether some bytes fit in without asking anybody. Then they are in.
-    #[inline(always)]
-    pub(super) fn takes(&mut self, bytes: &[u8]) -> bool {
-        let fits = bytes.len() <= self.unasked.saturating_sub(self.bytes.len());
-        if fits {
-            self.bytes.extend_from_slice(bytes);
-        }
-        fits
     }
 
     pub(super) fn truncate(&mut self, length: usize) {
@@ -216,15 +209,43 @@ impl Vm {
         Ok(())
     }
 
-    /// Appends some bytes.
+    /// Charges incremental byte-copy fuel on `text` for `added` bytes.
     #[inline(always)]
-    pub(super) fn add(&mut self, text: &mut Text, bytes: &[u8]) -> R<()> {
+    pub(super) fn charge_text(&mut self, text: &mut Text, added: usize) -> R<()> {
+        let cost = text.fuel.add(added);
+        if cost > 0 {
+            self.pay(cost)?;
+        }
+        Ok(())
+    }
+
+    /// Appends some bytes (charging incremental byte-copy fuel).
+    #[inline(always)]
+    pub fn add(&mut self, text: &mut Text, bytes: &[u8]) -> R<()> {
+        self.charge_text(text, bytes.len())?;
         self.make_room(text, bytes.len())?;
         text.bytes.extend_from_slice(bytes);
         Ok(())
     }
 
-    /// Appends a part of a string.
+    /// Appends some bytes without charging byte fuel (for internal scratch copies or pre-charged writes).
+    #[inline(always)]
+    pub(super) fn add_raw_unpaid(&mut self, text: &mut Text, bytes: &[u8]) -> R<()> {
+        self.make_room(text, bytes.len())?;
+        text.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Appends a single byte (charging incremental byte-copy fuel).
+    #[inline(always)]
+    pub(super) fn add_byte(&mut self, text: &mut Text, byte: u8) -> R<()> {
+        self.charge_text(text, 1)?;
+        self.make_room(text, 1)?;
+        text.bytes.push(byte);
+        Ok(())
+    }
+
+    /// Appends a part of a string (charging incremental byte-copy fuel).
     #[inline(always)]
     pub(super) fn add_part(
         &mut self,
@@ -233,11 +254,11 @@ impl Vm {
         start: usize,
         end: usize,
     ) -> R<()> {
-        self.spend((end - start) / BYTES);
+        self.charge_text(text, end - start)?;
         self.add_unpaid(text, s, start, end)
     }
 
-    /// The same where the fuel for it was spent.
+    /// The same where the fuel for it was spent (or internal scratch copy).
     #[inline(always)]
     pub(super) fn add_unpaid(
         &mut self,
@@ -252,11 +273,17 @@ impl Vm {
         Ok(())
     }
 
-    /// Appends the text of a number.
+    /// Appends the text of a number (charging decimal-format exponent fuel and byte-copy fuel).
     pub(super) fn add_number(&mut self, text: &mut Text, n: f64) -> R<()> {
         match number::format_int_bytes(n, &mut [0; 24]) {
             Some(digits) => self.add(text, digits),
-            None => self.add(text, number::format(n).as_bytes()),
+            None => {
+                let fmt_cost = number::default_format_fuel(n);
+                if fmt_cost > 0 {
+                    self.pay(fmt_cost)?;
+                }
+                self.add(text, number::format(n).as_bytes())
+            }
         }
     }
 

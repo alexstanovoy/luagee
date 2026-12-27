@@ -10,10 +10,6 @@ use super::value::{SHORT_MAX, Value};
 /// The longest interned string; it is also what a [`Str`] keeps without a second allocation.
 pub const INTERNED: usize = 38;
 
-/// Joined values that take at most so much are put together without storage of their own, if some are numbers: how long
-/// those get is not known before.
-const GUESSED: usize = 96;
-
 /// The least buckets of the interned strings.
 const LEAST: usize = 256;
 
@@ -219,7 +215,6 @@ impl Vm {
     }
 
     fn hash_bytes(&self, bytes: &[u8]) -> u32 {
-        self.spend(bytes.len() / BYTES);
         let mut hash = self.seed.0 ^ bytes.len() as u64;
         let mut mix = |word: u64| {
             let product =
@@ -244,10 +239,6 @@ impl Vm {
     fn intern(&mut self, bytes: &[u8], long: bool) -> Value {
         let hash = self.hash_bytes(bytes);
         if let Some(found) = self.find_interned(bytes, hash) {
-            // Whether it is there still depends on what else was kept: where that may not show, it costs what a new one does.
-            if self.is_compared() {
-                self.spend(self.strs[found as usize].size().unsigned_abs() / BYTES);
-            }
             return Value::heap_str(found, long);
         }
         let data = if long {
@@ -295,7 +286,7 @@ impl Vm {
         if text.hash != 0 {
             return Ok(s);
         }
-        let hash = self.priced(|| self.hash_bytes(text.bytes()));
+        let hash = self.hash_bytes(text.bytes());
         if let Some(found) = self.find_interned(text.bytes(), hash) {
             return Ok(Value::heap_str(found, true));
         }
@@ -311,7 +302,7 @@ impl Vm {
         if text.hash != 0 {
             return Some(s);
         }
-        let hash = self.priced(|| self.hash_bytes(text.bytes()));
+        let hash = self.hash_bytes(text.bytes());
         let found = self.find_interned(text.bytes(), hash);
         found.map(|found| Value::heap_str(found, true))
     }
@@ -347,17 +338,58 @@ impl Vm {
         (lives, lasting)
     }
 
+    /// Pure byte equality for internal compiler guards and chunk dispatch (never charges fuel).
+    #[inline]
+    pub fn bytes_eq(&self, a: Value, b: Value) -> bool {
+        a == b
+            || (a.is_long()
+                && b.is_long()
+                && self.strs[a.at()].bytes() == self.strs[b.at()].bytes())
+    }
+
     #[inline]
     pub fn str_eq(&self, a: Value, b: Value) -> bool {
-        a == b || (a.is_long() && b.is_long() && self.same_text(a, b))
+        if a == b {
+            if a.is_long() {
+                let len = self.strs[a.at()].bytes().len();
+                self.spend(luagee_core::fuel::string_long_eq(len, len));
+            }
+            return true;
+        }
+        a.is_long() && b.is_long() && self.same_text(a, b)
+    }
+
+    /// Checked string equality (immediate fuel trap on equal-length `> 38`-byte strings, including `a == a`).
+    #[inline]
+    pub fn eq_str(&mut self, a: Value, b: Value) -> R<bool> {
+        if a == b {
+            if a.is_long() {
+                let len = self.strs[a.at()].bytes().len();
+                let cost = luagee_core::fuel::string_long_eq(len, len);
+                if cost > 0 {
+                    self.pay(cost)?;
+                }
+            }
+            return Ok(true);
+        }
+        if a.is_long() && b.is_long() {
+            let (ba, bb) = (self.strs[a.at()].bytes(), self.strs[b.at()].bytes());
+            let cost = luagee_core::fuel::string_long_eq(ba.len(), bb.len());
+            if cost > 0 {
+                self.pay(cost)?;
+            }
+            return Ok(self.strs[a.at()].bytes() == self.strs[b.at()].bytes());
+        }
+        Ok(false)
     }
 
     /// Whether two long strings have the same bytes.
     #[inline]
     fn same_text(&self, a: Value, b: Value) -> bool {
         let (a, b) = (self.strs[a.at()].bytes(), self.strs[b.at()].bytes());
-        if a.len() == b.len() {
-            self.spend(a.len() / BYTES);
+        let cost = luagee_core::fuel::string_long_eq(a.len(), b.len());
+        if cost > 0 {
+            self.spend(cost);
         }
         a == b
     }
@@ -371,6 +403,15 @@ impl Vm {
         self.str_eq(a, b)
     }
 
+    /// Checked `==` without metamethods (immediate fuel check on long-string equality).
+    #[inline]
+    pub fn eq_raw(&mut self, a: Value, b: Value) -> R<bool> {
+        if a.is_num() && b.is_num() {
+            return Ok(a.f() == b.f());
+        }
+        self.eq_str(a, b)
+    }
+
     pub fn str_cmp(&self, a: Value, b: Value) -> std::cmp::Ordering {
         let (mut x, mut y) = ([0; 8], [0; 8]);
         let (x, y) = (self.bytes(a, &mut x), self.bytes(b, &mut y));
@@ -378,20 +419,52 @@ impl Vm {
         x.cmp(y)
     }
 
+    /// Checked string ordering (immediate fuel check on `min(a.len(), b.len()) / 16`).
+    #[inline]
+    pub fn cmp_str(&mut self, a: Value, b: Value) -> R<std::cmp::Ordering> {
+        let cost = (self.str_len(a).min(self.str_len(b)) / BYTES) as u64;
+        if cost > 0 {
+            self.pay(cost)?;
+        }
+        let (mut x, mut y) = ([0; 8], [0; 8]);
+        let (x, y) = (self.bytes(a, &mut x), self.bytes(b, &mut y));
+        Ok(x.cmp(y))
+    }
+
+    /// The text of a number, as `tostring` gives it (charging decimal-formatting exponent work for non-integers).
+    pub fn num_to_str(&mut self, n: f64) -> R<Value> {
+        let mut buffer = [0; 24];
+        match super::num::number::format_int_bytes(n, &mut buffer) {
+            Some(text) => Ok(self.str(text)),
+            None => {
+                let cost = super::num::number::default_format_fuel(n);
+                if cost > 0 {
+                    self.pay(cost)?;
+                }
+                Ok(self.str(super::num::number::format(n).as_bytes()))
+            }
+        }
+    }
+
     /// The text of a number, as `tostring` gives it.
     pub fn num_str(&mut self, n: f64) -> Value {
         let mut buffer = [0; 24];
         match super::num::number::format_int_bytes(n, &mut buffer) {
             Some(text) => self.str(text),
-            None => self.str(super::num::number::format(n).as_bytes()),
+            None => {
+                let cost = super::num::number::default_format_fuel(n);
+                if cost > 0 {
+                    self.spend(cost);
+                }
+                self.str(super::num::number::format(n).as_bytes())
+            }
         }
     }
 
-    /// Appends a string's bytes or a number's text; false for any other value.
+    /// Appends a string's bytes or a number's text without charging byte fuel (caller charges).
     #[inline]
     pub fn append(&self, out: &mut Vec<u8>, value: Value) -> bool {
         if value.is_str() {
-            self.spend(self.str_len(value) / BYTES);
             out.extend_from_slice(self.bytes(value, &mut [0; 8]));
         } else if value.is_num() {
             append_number(out, value.f());
@@ -416,19 +489,52 @@ impl Vm {
         if let Some(short) = Value::short_join(parts) {
             return Ok(short);
         }
-        // Where pointers are small, the sum of many long ones is more than they can say.
-        let (mut len, mut guessed) = (0_u64, false);
+        // Charge non-integer decimal formatting work in order, matching `VmBuf::extend_number`.
+        let mut total_len = 0usize;
+        let mut has_non_int = false;
+        let mut buf = [0; 24];
         for &part in parts {
-            guessed |= part.is_num();
-            len += if part.is_num() {
-                24
+            if part.is_num() {
+                let n = part.f();
+                if let Some(digits) = super::num::number::format_int_bytes(n, &mut buf) {
+                    total_len = total_len.saturating_add(digits.len());
+                } else {
+                    has_non_int = true;
+                    let cost = super::num::number::default_format_fuel(n);
+                    if cost > 0 {
+                        self.pay(cost)?;
+                    }
+                    total_len = total_len.saturating_add(super::num::number::format(n).len());
+                }
             } else {
-                self.str_len(part) as u64
-            };
+                total_len = total_len.saturating_add(self.str_len(part));
+            }
         }
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        if len <= INTERNED || guessed && len <= GUESSED {
-            let mut buffer = [0u8; GUESSED];
+        self.check_length(total_len)?;
+        let copy_fuel = luagee_core::fuel::copy_bytes(total_len);
+        if copy_fuel > 0 {
+            self.pay(copy_fuel)?;
+        }
+        if total_len <= INTERNED && !has_non_int {
+            let mut buffer = [0u8; INTERNED];
+            let mut at = 0;
+            for &part in parts {
+                let (mut digits, mut scratch);
+                let bytes = if part.is_num() {
+                    digits = [0; 24];
+                    super::num::number::format_int_bytes(part.f(), &mut digits)
+                        .expect("checked integer above")
+                } else {
+                    scratch = [0; 8];
+                    self.bytes(part, &mut scratch)
+                };
+                buffer[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            }
+            return Ok(self.str(&buffer[..at]));
+        }
+        if total_len <= INTERNED {
+            let mut buffer = [0u8; INTERNED];
             let mut at = 0;
             for &part in parts {
                 let (mut digits, mut scratch, number);
@@ -448,15 +554,9 @@ impl Vm {
                 buffer[at..at + bytes.len()].copy_from_slice(bytes);
                 at += bytes.len();
             }
-            self.check_length(at)?;
             return Ok(self.str(&buffer[..at]));
         }
-        if self.is_long(len) {
-            let numbers = parts.iter().filter(|part| part.is_num());
-            let guessed = numbers.map(|part| 24 - super::num::number::format(part.f()).len());
-            self.check_length(len - guessed.sum::<usize>())?;
-        }
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(total_len);
         for &part in parts {
             self.append(&mut out, part);
         }
