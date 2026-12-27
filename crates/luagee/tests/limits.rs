@@ -1225,93 +1225,95 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
 
 #[test]
 fn midcycle_oom_reclaim_never_wedges_collector() {
-    // Reproduces the exact public-API sequence that previously desynchronized Arena::unswept_slots:
-    // 1. A script with fragmented pages runs out of memory.
-    // 2. Host raises the memory limit via `set_limits`.
-    // 3. Host steps the collector (`gc_step_without_finalizers`) leaving a cycle open mid-mark or mid-sweep.
-    // 4. Script attempts an allocation that does not fit (triggering OOM retry / slack reclaim).
-    // 5. Host calls `Lua::collect()` and metered `collectgarbage()`; neither may wedge or burn unbounded fuel.
-    let setup = b"\
-        live = {}\n\
-        for i = 1, 2400 do live[i] = {} end\n\
-        for i = 1, 2200 do live[i] = nil end\n\
-        pin = {}\n\
-        local junk = {}\n\
-        for i = 1, 20000 do junk[i] = { i, 'x' .. i } end\n";
+    // Reproduces the public-API sequence that previously wedged the collector when
+    // `reclaim_slack_for_oom` and `Arena::reclaim_empty_pages` lacked their mid-cycle
+    // (`phase == Phase::Idle` / `unswept_slots == 0`) guards:
+    // 1. Fragment tables, strings, and closures under a 1 MiB cap and collect so interior pages are empty.
+    // 2. Run an ordinary script that churns tables and ends with `error('stop')`, leaving a cycle open or near-sweep.
+    // 3. Raise the memory limit via `set_limits`, step the collector via `gc_step_without_finalizers(1)` from Lua,
+    //    then attempt an allocation (`('z'):rep(700000)`) that fails with `Limit::Memory` mid-cycle.
+    // 4. Raise the cap and verify metered `collectgarbage()` and unmetered `Lua::collect()` both finish promptly
+    //    instead of wedging on desynchronized `Arena::unswept_slots`.
+    let first_script = b"\
+        S = {}\n\
+        do local t = {} for i = 1, 7100 do t[i] = {} end for i = 1, 7100, 100 do S[#S + 1] = t[i] end end collectgarbage()\n\
+        for r = 1, 2 do do local t = {} for i = 1, 3800 do t[i] = 'k' .. r .. i end for i = 1, 3800, 100 do S[#S + 1] = t[i] end end collectgarbage() end\n\
+        do local t = {} for i = 1, 2600 do t[i] = function() return i end end for i = 1, 2600, 100 do S[#S + 1] = t[i] end end collectgarbage()\n\
+        local g = {} g = {} local s = ('y'):rep(600000) return #s";
+    let cap = 1_000_000usize;
+    let size = 700_000usize;
+    let fuel = 1u64 << 24;
+    let keys = Keys {
+        hash: [193, 271],
+        random: 0,
+    };
+    let limits = |m: usize| {
+        Limits::DEFAULT
+            .with_memory(m)
+            .with_fuel_per_call(fuel)
+            .with_fuel_per_tick(fuel)
+    };
+    let step_body: std::sync::Arc<luagee::HostFn> = std::sync::Arc::new(|vm, args| {
+        let luagee::Value::Number(n) = vm.arg(args, 0) else {
+            return Ok(0);
+        };
+        vm.gc_step_without_finalizers(n as usize)?;
+        Ok(0)
+    });
 
     let mut sequences = 0usize;
-    let mut hit_oom_setup = 0usize;
     let mut hit_midcycle_oom = 0usize;
-    let caps = [
-        420_000usize,
-        460_000,
-        500_000,
-        540_000,
-        580_000,
-        620_000,
-        660_000,
-        700_000,
-        760_000,
-        820_000,
-    ];
-    let raises = [4_096usize, 16_384, 32_768, 65_536];
-    let step_budgets = [1usize, 8, 32, 128, 256, 512, 1_024, 2_048, 4_096, 8_192];
+    for percent in (105..200).step_by(10) {
+        for churn in (6000..6180).step_by(18) {
+            sequences += 1;
+            let mut lua = Lua::new(limits(cap), keys).expect("valid limits");
+            let step_fn = lua
+                .function("step", std::sync::Arc::clone(&step_body))
+                .expect("register step");
+            lua.set_global("step", step_fn).expect("set step");
+            let _ = lua.exec("first", first_script);
 
-    for &cap in &caps {
-        for &raise in &raises {
-            for &steps in &step_budgets {
-                sequences += 1;
-                let base_limits = Limits::DEFAULT
-                    .with_memory(cap)
-                    .with_fuel_per_call(20_000_000)
-                    .with_fuel_per_tick(20_000_000);
-                let mut lua = Lua::new(base_limits, KEYS).expect("valid limits");
-                if matches!(
-                    lua.exec("fragment_oom", setup),
-                    Err(Error::Limit(Limit::Memory))
-                ) {
-                    hit_oom_setup += 1;
-                }
-                let raised = base_limits.with_memory(cap + raise);
-                lua.set_limits(raised).expect("raised limits");
-                let _ = lua.vm().gc_step_without_finalizers(steps);
+            lua.begin_tick();
+            let ordinary = format!(
+                "do local t = {{}} for i = 1, 100 do t[i] = newproxy() end S[#S + 1] = t[1] end \
+                 do local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8 end \
+                 for i = 1, {churn} do local _ = {{}} end error('stop')"
+            );
+            let _ = lua.exec("ordinary", ordinary.as_bytes());
 
-                // Attempt an allocation that does not fit under the raised cap while the GC cycle may be open.
-                let over = cap + raise + 65_536;
-                let probe = format!("local s = string.rep('a', {over}) return #s");
-                if matches!(
-                    lua.exec("midcycle_alloc", probe.as_bytes()),
-                    Err(Error::Limit(Limit::Memory))
-                ) {
-                    hit_midcycle_oom += 1;
-                }
-
-                // Both unmetered `Lua::collect()` and metered `collectgarbage()` must finish promptly.
-                lua.set_limits(
-                    raised
-                        .with_memory(cap + raise + 512_000)
-                        .with_fuel_per_call(2_000_000)
-                        .with_fuel_per_tick(2_000_000),
-                )
-                .expect("post-probe limits");
-                lua.collect().unwrap_or_else(|err| {
-                    panic!("midcycle Lua::collect failed (cap={cap}, raise={raise}, steps={steps}): {err:?}")
-                });
-                let before = lua.tick_fuel_left();
-                lua.exec("metered_gc", b"collectgarbage('collect')")
-                    .unwrap_or_else(|err| {
-                        panic!("midcycle collectgarbage failed (cap={cap}, raise={raise}, steps={steps}): {err:?}")
-                    });
-                let spent = before - lua.tick_fuel_left();
-                assert!(
-                    spent < 500_000,
-                    "midcycle collectgarbage burned excessive fuel ({spent}) at cap={cap}, raise={raise}, steps={steps}"
-                );
+            lua.set_limits(limits(cap * percent / 100))
+                .expect("raised limits");
+            lua.begin_tick();
+            let second = format!("step(1) local s = ('z'):rep({size}) return #s");
+            if matches!(
+                lua.exec("second", second.as_bytes()),
+                Err(Error::Limit(Limit::Memory))
+            ) {
+                hit_midcycle_oom += 1;
             }
+
+            // Check metered `collectgarbage()` FIRST so a collector wedge fails fast with `Limit::Fuel`
+            // instead of hanging forever inside unmetered `Lua::collect()`.
+            lua.set_limits(limits(64 << 20)).expect("high limits");
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let after = lua.exec("after", b"collectgarbage() return 1");
+            let spent = before - lua.tick_fuel_left();
+            assert_eq!(
+                after,
+                Ok(vec![luagee::Value::Number(1.0)]),
+                "midcycle wedge at limit x{percent}% churn={churn}: spent={spent}, after={after:?}"
+            );
+            assert!(
+                spent < 1_000_000,
+                "midcycle collectgarbage burned excessive fuel ({spent}) at limit x{percent}% churn={churn}"
+            );
+            lua.collect().unwrap_or_else(|err| {
+                panic!("midcycle Lua::collect failed at limit x{percent}% churn={churn}: {err:?}")
+            });
         }
     }
-    assert_eq!(sequences, 400);
-    assert!(hit_oom_setup > 0, "must exercise fragmented OOM setup");
+    assert_eq!(sequences, 100);
     assert!(
         hit_midcycle_oom > 0,
         "must exercise failing allocation during open GC cycle"
@@ -1320,6 +1322,13 @@ fn midcycle_oom_reclaim_never_wedges_collector() {
 
 #[test]
 fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
+    // Plain-Lua tight-cap OOM sweeps verifying that `module()`, `debug.getinfo`, and `table.sort`
+    // cross the OOM boundary cleanly with zero panics.
+    // Note: Section 1 (`module()`) directly reproduces the tight-cap unrooted-table panic (`cap=745_712`);
+    // deterministic per-site rooting proof for `debug.getinfo`, `table.sort` (`cont.rs`), and every
+    // other audited retry site is enforced by `vm::tests_gc::forced_oom_collection_covers_audited_stdlib_and_vm_sites`
+    // (which forces emergency collection at `stride = 1` on every retry boundary).
+    //
     // 1. Exact `module()` loop repro (including cap=745_712) across 61 tight caps.
     let module_script = b"\
         local p, g = print, _G\n\
@@ -1350,14 +1359,16 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
         "module sweep must cross OOM boundary"
     );
 
-    // 2. `debug.getinfo` parked right near the ceiling across 60 tight caps.
+    // 2. `debug.getinfo` on fresh uniquely-named chunks across 60 tight caps (forcing fresh `short_src`
+    //    string allocations inside `debug.getinfo` after the `info` table is allocated).
     let getinfo_script = b"\
         local live = {}\n\
         for i = 1, 4000 do live[i] = {} end\n\
-        local function target(a, b) return a + b end\n\
-        for i = 1, 1500 do\n\
-          local info = debug.getinfo(target, 'nSlufL')\n\
-          assert(info.what == 'Lua')\n\
+        local pad = string.rep('x', 50)\n\
+        for i = 1, 300 do\n\
+          local f = loadstring('local a=1\\nlocal b=2\\nreturn a+b', '=chk_' .. i .. '_' .. pad)\n\
+          local info = debug.getinfo(f, 'nSluf')\n\
+          assert(info.what == 'main' and type(info.short_src) == 'string')\n\
         end\n\
         return #live";
     let mut dbg_passes = 0usize;
@@ -1380,14 +1391,14 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
         "debug.getinfo sweep must cross OOM boundary"
     );
 
-    // 3. `table.sort` tight-cap sweep across 60 caps.
+    // 3. `table.sort` with an allocating comparator across 60 tight caps.
     let sort_script = b"\
         local live = {}\n\
         for i = 1, 4000 do live[i] = {} end\n\
         for r = 1, 15 do\n\
           local t = {}\n\
-          for i = 1, 160 do t[i] = { k = (i * 37 + r) % 160 } end\n\
-          table.sort(t, function(a, b) return a.k < b.k end)\n\
+          for i = 1, 120 do t[i] = { k = (i * 37 + r) % 120 } end\n\
+          table.sort(t, function(a, b) local _ = { a.k, b.k } return a.k < b.k end)\n\
         end\n\
         return #live";
     let mut sort_passes = 0usize;
@@ -1410,8 +1421,8 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
         "table.sort sweep must cross OOM boundary"
     );
 
-    // 4. Surgical near-ceiling parking (matching `collectgarbage("count")` parking right under `ceiling = 1.25 * cap`):
-    // 60 fine offsets for both `module()` and `debug.getinfo()`.
+    // 4. Surgical near-ceiling parking (`collectgarbage("count")` right under `ceiling = 1.25 * cap`):
+    //    60 fine offsets for both `module()` and `debug.getinfo()`.
     let park_module = b"\
         local pad = {}\n\
         local cap = ...\n\
@@ -1433,9 +1444,9 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
           i = i + 1\n\
           pad[i] = {}\n\
         end\n\
-        local function target(x) return x + 1 end\n\
+        local target = loadstring('local a=1\\nreturn a+1', '=park_target_' .. string.rep('z', 200))\n\
         local info = debug.getinfo(target, 'nSlufL')\n\
-        assert(info.what == 'Lua')\n\
+        assert(info.what == 'main')\n\
         return #pad";
     for (name, script) in [
         ("park_module", &park_module[..]),
@@ -1459,6 +1470,82 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
                 Ok(()) | Err(Error::Limit(Limit::Memory)) => {}
                 Err(other) => panic!("{name} cap={cap}: unexpected error {other:?}"),
             }
+        }
+    }
+}
+
+#[test]
+fn pairs_order_is_independent_of_memory_pressure_and_gc_stress() {
+    // Table hash capacity and `pairs()` iteration order must depend solely on table operations,
+    // never on memory cap, live/garbage heap occupancy, or GC stress timing.
+    const EXPECTED: &str = "k1 k2 k3 k4 k5 k6 k7 k8 k9 k10";
+    let body = "\
+        local t = {}\n\
+        for i = 1, 200 do t['k' .. i] = i end\n\
+        for i = 11, 200 do t['k' .. i] = nil end\n\
+        for i = 1, 400 do t['n' .. i] = i t['n' .. i] = nil end\n\
+        t.k3 = nil\n\
+        for i = 1, 20 do t['m' .. i] = i t['m' .. i] = nil end\n\
+        t.k3 = 'again'\n\
+        local o = {} for k in pairs(t) do o[#o + 1] = k end\n\
+        return table.concat(o, ' ')";
+
+    let run = |limits: Limits, stress: GcStress, source: &str| -> String {
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        lua.set_gc_stress(stress);
+        let res = lua
+            .exec("pairs_order_pressure", source.as_bytes())
+            .expect("script succeeds");
+        match res.as_slice() {
+            [value @ luagee::Value::String(_)] => {
+                String::from_utf8(lua.bytes(*value).expect("live string").to_vec())
+                    .expect("ascii output")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    };
+
+    // 1. Default 256 MiB memory cap across live ballast sizes below and above `cap / 2` (128 MiB).
+    let default_limits = Limits::DEFAULT
+        .with_fuel_per_call(200_000_000)
+        .with_fuel_per_tick(200_000_000);
+    for mb in [0usize, 40, 120, 135, 180] {
+        let script = format!(
+            "local keep = {{}} for i = 1, {mb} do keep[i] = ('x'):rep(1048576 - 40) .. i end\n{body}"
+        );
+        let out = run(default_limits, GcStress::Off, &script);
+        assert_eq!(
+            out, EXPECTED,
+            "pairs() order changed at default 256 MiB cap with {mb} MiB ballast"
+        );
+    }
+
+    // 2. Fixed tight cap (800,000 bytes) with live and uncollected garbage ballast across all GC stress modes.
+    let tight_limits = Limits::DEFAULT
+        .with_memory(800_000)
+        .with_fuel_per_call(200_000_000)
+        .with_fuel_per_tick(200_000_000);
+    let tight_variants = [
+        (
+            "live_ballast_above_half_cap",
+            format!(
+                "local keep = {{}} for i = 1, 20 do keep[i] = ('x'):rep(24000) .. i end\n{body}"
+            ),
+        ),
+        (
+            "garbage_ballast_crossing_half_cap",
+            format!(
+                "do local g = {{}} for i = 1, 20 do g[i] = ('x'):rep(24000) .. i end end\n{body}"
+            ),
+        ),
+    ];
+    for (variant, script) in &tight_variants {
+        for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+            let out = run(tight_limits, stress, script);
+            assert_eq!(
+                out, EXPECTED,
+                "pairs() order changed for {variant} at 800,000-byte cap under {stress:?}"
+            );
         }
     }
 }

@@ -597,24 +597,49 @@ fn run_hot_loop<const FLAT: bool>(
                     break 'hot_frame;
                 };
                 let val = $val;
-                let no_newindex = heap.tables.get_mode::<FLAT>(t).metatable.is_none_or(|mt| {
-                    heap.tables
-                        .get_mode::<FLAT>(mt)
-                        .lacks_tm(crate::table::TM_NEWINDEX)
-                });
                 let tbl = heap.tables.get_mode_mut::<FLAT>(t);
+                let mt = tbl.metatable;
                 if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                    if fuel >= 2 && (no_newindex || !slot.is_nil()) {
-                        *slot = val;
+                    if fuel >= 2 {
+                        if !slot.is_nil() || mt.is_none() {
+                            *slot = val;
+                            pc += 1;
+                            fuel -= 2;
+                            continue;
+                        }
+                        if let Some(mt) = mt
+                            && heap
+                                .tables
+                                .get_mode::<FLAT>(mt)
+                                .lacks_tm(crate::table::TM_NEWINDEX)
+                        {
+                            heap.tables.get_mode_mut::<FLAT>(t).array_mut()[idx] = val;
+                            pc += 1;
+                            fuel -= 2;
+                            continue;
+                        }
+                    }
+                } else if !val.is_nil() && fuel >= 3 {
+                    if mt.is_none() {
+                        if tbl.try_append_fast(idx, val) {
+                            pc += 1;
+                            fuel -= 3;
+                            continue;
+                        }
+                    } else if let Some(mt) = mt
+                        && heap
+                            .tables
+                            .get_mode::<FLAT>(mt)
+                            .lacks_tm(crate::table::TM_NEWINDEX)
+                        && heap
+                            .tables
+                            .get_mode_mut::<FLAT>(t)
+                            .try_append_fast(idx, val)
+                    {
                         pc += 1;
-                        fuel -= 2;
+                        fuel -= 3;
                         continue;
                     }
-                } else if no_newindex && !val.is_nil() && fuel >= 3 && tbl.try_append_fast(idx, val)
-                {
-                    pc += 1;
-                    fuel -= 3;
-                    continue;
                 }
                 break 'hot_frame;
             }};
@@ -785,18 +810,21 @@ fn run_hot_loop<const FLAT: bool>(
                         break;
                     }
                     let packed = site.pic.load(Ordering::Relaxed);
-                    let no_newindex = heap.tables.get_mode::<FLAT>(t).metatable.is_none_or(|mt| {
-                        heap.tables
+                    let val = regs[usize::from(op.b())];
+                    let tbl = heap.tables.get_mode_mut::<FLAT>(t);
+                    let mt = tbl.metatable;
+                    if pic_set_entry(tbl, ks, packed, val, mt.is_none()) {
+                        pc += 1;
+                        fuel -= 2;
+                        continue;
+                    }
+                    if let Some(mt) = mt
+                        && heap
+                            .tables
                             .get_mode::<FLAT>(mt)
                             .lacks_tm(crate::table::TM_NEWINDEX)
-                    });
-                    if pic_set_entry(
-                        heap.tables.get_mode_mut::<FLAT>(t),
-                        ks,
-                        packed,
-                        regs[usize::from(op.b())],
-                        no_newindex,
-                    ) {
+                        && pic_set_entry(heap.tables.get_mode_mut::<FLAT>(t), ks, packed, val, true)
+                    {
                         pc += 1;
                         fuel -= 2;
                         continue;
@@ -2736,7 +2764,7 @@ impl Vm {
                 if (!had_gc && self.heap.has_any_gc)
                     || (!had_weak_v && self.heap.has_any_weak_values)
                 {
-                    self.on_first_gc_finalizer();
+                    self.on_first_gc_or_weak_value();
                 }
                 Ok(CallStep::Done)
             }
@@ -3008,10 +3036,12 @@ impl Vm {
                     save_pc!(self, pc);
                     continue 'frame;
                 }
+                let hot_mode = self.heap.hot_arena_mode();
                 let can_hot = !need_gc
                     && !self.gc_requested
                     && self.gc_stress == super::GcStress::Off
                     && self.heap.phase == crate::heap::Phase::Idle
+                    && hot_mode != crate::heap::HotArenaMode::HasTail
                     && fuel > 0
                     && code[pc].op() < OP_HOT_END;
                 if can_hot {
@@ -3027,7 +3057,7 @@ impl Vm {
                         math_mode: self.limits.math_mode,
                         can_fast_builtin: self.native_depth < super::MAX_NATIVE_DEPTH,
                     };
-                    if self.heap.hot_arenas_flat() {
+                    if hot_mode == crate::heap::HotArenaMode::AllFlat {
                         run_hot_loop::<true>(
                             &self.proto_pool,
                             &mut self.heap,
@@ -4567,8 +4597,8 @@ mod tests {
             math_mode: vm.limits.math_mode,
             can_fast_builtin: vm.native_depth < crate::vm::MAX_NATIVE_DEPTH,
         };
-        if vm.heap.hot_arenas_flat() {
-            run_hot_loop::<true>(
+        match vm.heap.hot_arena_mode() {
+            crate::heap::HotArenaMode::AllFlat => run_hot_loop::<true>(
                 &vm.proto_pool,
                 &mut vm.heap,
                 &mut vm.stack,
@@ -4576,9 +4606,8 @@ mod tests {
                 &mut vm.top,
                 ctx,
                 &mut hot,
-            );
-        } else {
-            run_hot_loop::<false>(
+            ),
+            crate::heap::HotArenaMode::PagedNoTail => run_hot_loop::<false>(
                 &vm.proto_pool,
                 &mut vm.heap,
                 &mut vm.stack,
@@ -4586,7 +4615,8 @@ mod tests {
                 &mut vm.top,
                 ctx,
                 &mut hot,
-            );
+            ),
+            crate::heap::HotArenaMode::HasTail => unreachable!("test arenas have no partial page"),
         }
         assert_eq!(hot.pc, pc + 2);
         assert_eq!(

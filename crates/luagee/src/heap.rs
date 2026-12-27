@@ -153,7 +153,7 @@ fn stale_internal_handle() -> ! {
     panic!("a live internal handle");
 }
 
-/// Per-page occupancy and generation-safety metadata kept out of the hot `Arena::pages` lookup slice.
+/// Per-page occupancy and generation-safety metadata kept out of the hot `Arena::full_pages` lookup slice.
 #[derive(Clone, Copy, Debug, Default)]
 struct PageMeta {
     objects: u16,
@@ -220,7 +220,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     pub(crate) const PAGE_MASK: usize = PAGE_SIZE - 1;
     const PAGE_HEADER_BYTES: usize = 16;
     const FLAT_MAX: usize = if PAGE_SIZE >= 128 {
-        PAGE_SIZE * 64
+        PAGE_SIZE * 512
     } else {
         PAGE_SIZE * 8
     };
@@ -249,6 +249,13 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     }
 
     #[inline(always)]
+    pub(crate) fn has_partial_page(&self) -> bool {
+        self.paged
+            .as_deref()
+            .is_some_and(|p| p.partial_page.is_some())
+    }
+
+    #[inline(always)]
     fn total_slots(&self) -> usize {
         match self.paged.as_deref() {
             None => self.flat.len(),
@@ -273,19 +280,30 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     fn slot_ref(&self, idx: usize) -> &Slot<T> {
         if let Some(slot) = self.flat.get(idx) {
             slot
-        } else if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
-            &page[idx & Self::PAGE_MASK]
         } else {
-            self.slot_ref_tail(idx)
+            self.slot_ref_paged(idx)
         }
     }
 
-    #[inline(always)]
-    fn slot_ref_paged_first(&self, idx: usize) -> &Slot<T> {
+    #[cold]
+    #[inline(never)]
+    fn slot_ref_paged(&self, idx: usize) -> &Slot<T> {
         if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
             &page[idx & Self::PAGE_MASK]
-        } else if let Some(slot) = self.flat.get(idx) {
+        } else {
+            let paged = self.paged.as_deref().expect("live paged arena");
+            debug_assert_eq!(paged.partial_page, Some((idx >> Self::SHIFT) as u32));
+            &paged.tail_page[idx & Self::PAGE_MASK]
+        }
+    }
+
+    /// Inline flat-or-paged lookup for GC marking/tracing so paged heaps avoid call overhead per object.
+    #[inline(always)]
+    fn slot_ref_inline(&self, idx: usize) -> &Slot<T> {
+        if let Some(slot) = self.flat.get(idx) {
             slot
+        } else if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
+            &page[idx & Self::PAGE_MASK]
         } else {
             self.slot_ref_tail(idx)
         }
@@ -299,23 +317,47 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         &paged.tail_page[idx & Self::PAGE_MASK]
     }
 
+    /// Leaf paged-or-flat lookup for `run_hot_loop::<false>` after verifying `has_partial_page() == false`:
+    /// zero returning function calls so LLVM keeps hot interpreter state in registers.
     #[inline(always)]
-    fn slot_mut(&mut self, idx: usize) -> &mut Slot<T> {
-        if idx < self.flat.len() {
-            &mut self.flat[idx]
-        } else if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
-            &mut page[idx & Self::PAGE_MASK]
+    fn slot_ref_no_tail(&self, idx: usize) -> &Slot<T> {
+        if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
+            &page[idx & Self::PAGE_MASK]
+        } else if let Some(slot) = self.flat.get(idx) {
+            slot
         } else {
-            Self::slot_mut_tail(&mut self.paged, idx)
+            stale_internal_handle()
         }
     }
 
     #[inline(always)]
-    fn slot_mut_paged_first(&mut self, idx: usize) -> &mut Slot<T> {
+    fn slot_mut(&mut self, idx: usize) -> &mut Slot<T> {
+        if idx < self.flat.len() {
+            &mut self.flat[idx]
+        } else {
+            self.slot_mut_paged(idx)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_mut_paged(&mut self, idx: usize) -> &mut Slot<T> {
         if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
             &mut page[idx & Self::PAGE_MASK]
-        } else if idx < self.flat.len() {
+        } else {
+            let paged = self.paged.as_deref_mut().expect("live paged arena");
+            debug_assert_eq!(paged.partial_page, Some((idx >> Self::SHIFT) as u32));
+            &mut paged.tail_page[idx & Self::PAGE_MASK]
+        }
+    }
+
+    /// Inline flat-or-paged mutable lookup for GC marking/tracing so paged heaps avoid call overhead per object.
+    #[inline(always)]
+    fn slot_mut_inline(&mut self, idx: usize) -> &mut Slot<T> {
+        if idx < self.flat.len() {
             &mut self.flat[idx]
+        } else if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
+            &mut page[idx & Self::PAGE_MASK]
         } else {
             Self::slot_mut_tail(&mut self.paged, idx)
         }
@@ -330,6 +372,19 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         let paged = paged.as_deref_mut().expect("live paged arena");
         debug_assert_eq!(paged.partial_page, Some((idx >> Self::SHIFT) as u32));
         &mut paged.tail_page[idx & Self::PAGE_MASK]
+    }
+
+    /// Leaf paged-or-flat mutable lookup for `run_hot_loop::<false>` after verifying `has_partial_page() == false`:
+    /// zero returning function calls so LLVM keeps hot interpreter state in registers.
+    #[inline(always)]
+    fn slot_mut_no_tail(&mut self, idx: usize) -> &mut Slot<T> {
+        if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
+            &mut page[idx & Self::PAGE_MASK]
+        } else if idx < self.flat.len() {
+            &mut self.flat[idx]
+        } else {
+            stale_internal_handle()
+        }
     }
 
     #[inline(always)]
@@ -931,13 +986,14 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         }
     }
 
-    /// Const-specialized read for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: paged-first lookup).
+    /// Const-specialized read for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: leaf paged-first
+    /// lookup assuming `has_partial_page() == false`).
     #[inline(always)]
     pub(crate) fn get_mode<const FLAT: bool>(&self, id: LocalHandle) -> &T {
         if FLAT {
             self.get_flat(id)
         } else {
-            let slot = self.slot_ref_paged_first(id.index() as usize);
+            let slot = self.slot_ref_no_tail(id.index() as usize);
             if slot.generation != id.generation() {
                 stale_internal_handle();
             }
@@ -948,13 +1004,14 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         }
     }
 
-    /// Const-specialized write for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: paged-first lookup).
+    /// Const-specialized write for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: leaf paged-first
+    /// lookup assuming `has_partial_page() == false`).
     #[inline(always)]
     pub(crate) fn get_mode_mut<const FLAT: bool>(&mut self, id: LocalHandle) -> &mut T {
         if FLAT {
             self.get_flat_mut(id)
         } else {
-            let slot = self.slot_mut_paged_first(id.index() as usize);
+            let slot = self.slot_mut_no_tail(id.index() as usize);
             if slot.generation != id.generation() {
                 stale_internal_handle();
             }
@@ -989,10 +1046,23 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         }
     }
 
+    /// GC-tracing read with inline paged lookup so marking large paged heaps avoids per-object call overhead.
+    #[inline(always)]
+    pub(crate) fn get_gc(&self, id: LocalHandle) -> &T {
+        let slot = self.slot_ref_inline(id.index() as usize);
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
+        match slot.object.as_ref() {
+            Some(object) => object,
+            None => stale_internal_handle(),
+        }
+    }
+
     /// Whether an internal live handle has been reached (`Gray` or `Black`).
     #[inline]
     pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
-        let slot = self.slot_ref(id.index() as usize);
+        let slot = self.slot_ref_inline(id.index() as usize);
         if slot.generation != id.generation() {
             stale_internal_handle();
         }
@@ -1002,7 +1072,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Whether an internal live handle is fully traced (`Black`).
     #[inline]
     pub(crate) fn is_black(&self, id: LocalHandle) -> bool {
-        let slot = self.slot_ref(id.index() as usize);
+        let slot = self.slot_ref_inline(id.index() as usize);
         if slot.generation != id.generation() {
             stale_internal_handle();
         }
@@ -1012,7 +1082,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Transitions `White -> Gray`; returns true only on that transition so each object enters `Heap::gray` at most once.
     #[inline]
     pub(crate) fn mark_gray(&mut self, id: LocalHandle) -> bool {
-        let slot = self.slot_mut(id.index() as usize);
+        let slot = self.slot_mut_inline(id.index() as usize);
         if slot.generation != id.generation() {
             stale_internal_handle();
         }
@@ -1028,7 +1098,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// already `Gray`. Used when an already-black object (a switched coroutine or newly-born function) needs tracing.
     #[inline]
     pub(crate) fn force_gray(&mut self, id: LocalHandle) -> bool {
-        let slot = self.slot_mut(id.index() as usize);
+        let slot = self.slot_mut_inline(id.index() as usize);
         if slot.generation != id.generation() {
             stale_internal_handle();
         }
@@ -1038,7 +1108,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Transitions an internal live handle to `Black`; true when it was not `Black` yet.
     #[inline]
     pub(crate) fn mark_black(&mut self, id: LocalHandle) -> bool {
-        let slot = self.slot_mut(id.index() as usize);
+        let slot = self.slot_mut_inline(id.index() as usize);
         if slot.generation != id.generation() {
             stale_internal_handle();
         }
@@ -1812,6 +1882,17 @@ impl std::fmt::Debug for Userdata {
     }
 }
 
+/// Cached layout state of the five arenas read inside `run_hot_loop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HotArenaMode {
+    /// All five hot arenas (`tables`, `functions`, `cells`, `strings`, `userdata`) are flat contiguous `Vec`s.
+    AllFlat,
+    /// At least one hot arena is paged, and none holds a partially-allocated `tail_page`.
+    PagedNoTail,
+    /// At least one hot arena holds a partially-allocated `tail_page` (tight-cap growth).
+    HasTail,
+}
+
 /// The heap.
 pub(crate) struct Heap {
     pub(crate) strings: Arena<LuaString>,
@@ -1829,6 +1910,8 @@ pub(crate) struct Heap {
     pub(crate) memory: usize,
     /// Cached sum of `storage_bytes` across all six arenas (kept in lockstep with arena mutations for O(1) `total_memory`).
     pub(crate) arena_slack_bytes: usize,
+    /// Cached flat/paged/tail state of the five arenas accessed by `run_hot_loop` (1-byte dispatch check).
+    hot_arena_mode: HotArenaMode,
     /// Bytes allocated since the end of the last completed collection (paces automatic GC, including free-slot reuse).
     pub(crate) gc_alloc: usize,
     /// Slot bytes freed by `Arena::sweep` during an active `Phase::Sweeping` before `gc_end_sweep` recounts `memory`.
@@ -2885,6 +2968,7 @@ impl Heap {
             hasher: KeyHasher::new(hash_key),
             memory: 0,
             arena_slack_bytes: 0,
+            hot_arena_mode: HotArenaMode::AllFlat,
             gc_alloc: 0,
             swept_freed_slots: 0,
             transient: 0,
@@ -2931,6 +3015,7 @@ impl Heap {
             hasher: KeyHasher::new([0, 0]),
             memory: 0,
             arena_slack_bytes: 0,
+            hot_arena_mode: HotArenaMode::AllFlat,
             gc_alloc: 0,
             swept_freed_slots: 0,
             transient: 0,
@@ -2963,14 +3048,49 @@ impl Heap {
         }
     }
 
-    /// Whether all arenas accessed by `run_hot_loop` are in flat contiguous mode.
-    #[inline(always)]
-    pub(crate) fn hot_arenas_flat(&self) -> bool {
-        self.tables.is_flat()
+    /// Computes the exact flat/paged/tail state of the five arenas accessed by `run_hot_loop`.
+    pub(crate) fn compute_hot_arena_mode(&self) -> HotArenaMode {
+        if self.tables.is_flat()
             && self.functions.is_flat()
             && self.cells.is_flat()
             && self.strings.is_flat()
             && self.userdata.is_flat()
+        {
+            HotArenaMode::AllFlat
+        } else if !self.tables.has_partial_page()
+            && !self.functions.has_partial_page()
+            && !self.cells.has_partial_page()
+            && !self.strings.has_partial_page()
+            && !self.userdata.has_partial_page()
+        {
+            HotArenaMode::PagedNoTail
+        } else {
+            HotArenaMode::HasTail
+        }
+    }
+
+    #[inline]
+    pub(crate) fn refresh_hot_arena_mode(&mut self) {
+        self.hot_arena_mode = self.compute_hot_arena_mode();
+    }
+
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    fn assert_hot_arena_mode(&self) {
+        assert_eq!(
+            self.hot_arena_mode,
+            self.compute_hot_arena_mode(),
+            "cached hot_arena_mode out of sync"
+        );
+    }
+
+    /// Cached flat/paged/tail state of the five arenas accessed by `run_hot_loop` (O(1) 1-byte load).
+    #[inline(always)]
+    pub(crate) fn hot_arena_mode(&self) -> HotArenaMode {
+        #[cfg(debug_assertions)]
+        self.assert_hot_arena_mode();
+        self.hot_arena_mode
     }
 
     /// Exact sum of empty arena slots and free-list/page-directory storage across all six arenas.
@@ -2989,8 +3109,8 @@ impl Heap {
         self.arena_slack_bytes = self.compute_arena_slack();
     }
 
-    /// Reusable empty arena slots and free-list storage across all arenas (cached O(1)).
     #[cfg(debug_assertions)]
+    #[cold]
     #[inline(never)]
     fn assert_arena_slack(&self) {
         assert_eq!(
@@ -3000,6 +3120,7 @@ impl Heap {
         );
     }
 
+    /// Reusable empty arena slots and free-list/page-directory storage across all arenas (cached O(1)).
     #[inline(always)]
     pub(crate) fn arena_slack(&self) -> usize {
         #[cfg(debug_assertions)]
@@ -3312,6 +3433,7 @@ impl Heap {
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let interned = self.interned;
+        let had_free = self.strings.has_free_slot();
         let id = alloc_in_arena(
             &mut self.strings,
             &mut self.memory,
@@ -3333,6 +3455,9 @@ impl Heap {
                 }
             },
         )?;
+        if !had_free {
+            self.refresh_hot_arena_mode();
+        }
         let mask = self.intern.len() - 1;
         let mut slot = home(hash) & mask;
         while self.intern[slot] != 0 {
@@ -3849,7 +3974,8 @@ impl Heap {
             Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
-        alloc_in_arena(
+        let had_free = self.tables.has_free_slot();
+        let id = alloc_in_arena(
             &mut self.tables,
             &mut self.memory,
             &mut self.gc_alloc,
@@ -3868,11 +3994,53 @@ impl Heap {
                 );
                 table
             },
-        )
+        )?;
+        if !had_free {
+            self.refresh_hot_arena_mode();
+        }
+        Ok(id)
     }
 
     /// Allocates and populates a record table directly from a `TableTemplate` (`Op::DupTable`).
+    #[inline]
     pub(crate) fn new_record_table(
+        &mut self,
+        keys: &[LocalHandle],
+        values: &[SlotVal],
+        index_name: LocalHandle,
+    ) -> Result<LocalHandle, LuaError> {
+        if self.phase == Phase::Idle && self.tables.has_free_slot() {
+            let bytes =
+                Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+            let extra = bytes.saturating_sub(TABLE_SIZE);
+            if self
+                .total_memory()
+                .checked_add(extra)
+                .is_some_and(|t| t <= self.ceiling())
+            {
+                self.memory = self.memory.saturating_add(bytes);
+                self.gc_alloc = self.gc_alloc.saturating_add(bytes);
+                self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
+                let strings = &self.strings;
+                let table = if strings.is_flat() {
+                    Table::from_record(keys, values, index_name, |ks| strings.get_flat(ks).hash)
+                } else {
+                    Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash)
+                };
+                debug_assert_eq!(
+                    table.bytes(),
+                    bytes,
+                    "a new record table holds the storage planned for it"
+                );
+                return Ok(self.tables.insert(table));
+            }
+        }
+        self.new_record_table_slow(keys, values, index_name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_record_table_slow(
         &mut self,
         keys: &[LocalHandle],
         values: &[SlotVal],
@@ -3926,6 +4094,7 @@ impl Heap {
                 .arena_slack_bytes
                 .saturating_sub(slack_before)
                 .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
+            self.refresh_hot_arena_mode();
             id
         };
         if self.phase == Phase::Sweeping
@@ -3948,7 +4117,40 @@ impl Heap {
 
     /// Shallow-clones table `src` into a fresh table with planned clone capacity (`rehash_hash_capacity`) and no
     /// metatable, maintaining GC marking and sweep-delta invariants.
+    #[inline]
     pub(crate) fn clone_table(
+        &mut self,
+        src: LocalHandle,
+        array_end: usize,
+        live_hash: usize,
+    ) -> Result<LocalHandle, LuaError> {
+        if self.phase == Phase::Idle && self.tables.has_free_slot() {
+            let bytes = Table::planned_clone_bytes(array_end, live_hash)
+                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+            let extra = bytes.saturating_sub(TABLE_SIZE);
+            if self
+                .total_memory()
+                .checked_add(extra)
+                .is_some_and(|t| t <= self.ceiling())
+            {
+                self.memory = self.memory.saturating_add(bytes);
+                self.gc_alloc = self.gc_alloc.saturating_add(bytes);
+                self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
+                let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+                debug_assert_eq!(
+                    cloned.bytes(),
+                    bytes,
+                    "a cloned table holds the storage planned for it"
+                );
+                return Ok(self.tables.insert(cloned));
+            }
+        }
+        self.clone_table_slow(src, array_end, live_hash)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clone_table_slow(
         &mut self,
         src: LocalHandle,
         array_end: usize,
@@ -3996,6 +4198,7 @@ impl Heap {
                 .arena_slack_bytes
                 .saturating_sub(slack_before)
                 .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
+            self.refresh_hot_arena_mode();
             id
         };
         if self.phase == Phase::Sweeping
@@ -4083,6 +4286,7 @@ impl Heap {
             .arena_slack_bytes
             .saturating_sub(slack_before)
             .saturating_add(self.functions.storage_bytes(FUNCTION_SIZE));
+        self.refresh_hot_arena_mode();
         Ok(())
     }
 
@@ -4127,6 +4331,7 @@ impl Heap {
     fn new_cell_slow(&mut self, value: SlotVal) -> Result<LocalHandle, LuaError> {
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
+        let had_free = self.cells.has_free_slot();
         let id = alloc_in_arena(
             &mut self.cells,
             &mut self.memory,
@@ -4139,6 +4344,9 @@ impl Heap {
             (CELL_SIZE, CELL_SIZE, CELL_SIZE),
             || value,
         )?;
+        if !had_free {
+            self.refresh_hot_arena_mode();
+        }
         self.barrier(value);
         Ok(id)
     }
@@ -4167,6 +4375,7 @@ impl Heap {
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let seq = self.udata_seq + 1;
+        let had_free = self.userdata.has_free_slot();
         let id = alloc_in_arena(
             &mut self.userdata,
             &mut self.memory,
@@ -4187,6 +4396,9 @@ impl Heap {
                 created_seq: seq,
             },
         )?;
+        if !had_free {
+            self.refresh_hot_arena_mode();
+        }
         self.udata_seq = seq;
         // Prepend to the intrusive unfinalized list so walking from `udata_head` visits newest-first (LIFO).
         let idx = id.index();
@@ -4386,7 +4598,6 @@ impl Heap {
             .saturating_sub(self.arena_slack().saturating_sub(self.swept_freed_slots));
         let count_swept =
             self.phase == Phase::Sweeping && (t.index() as usize) < self.tables.swept_cursor();
-        let allow_shrink = self.total_memory() > self.cap / 2;
         let memory = &mut self.memory;
         let gc_alloc = &mut self.gc_alloc;
         let swept_delta = &mut self.swept_delta;
@@ -4418,7 +4629,6 @@ impl Heap {
             value,
             &hasher,
             &mut budget,
-            allow_shrink,
         )?;
         if freed > 0 {
             self.memory = self.memory.saturating_sub(freed);

@@ -351,6 +351,7 @@ impl Vm {
                         crate::work::visit(crate::work::Work::Collector, work);
                         $arena.reclaim_empty_pages(true);
                         self.heap.refresh_arena_slack();
+                        self.heap.refresh_hot_arena_mode();
                         reclaimed = true;
                     } else if (work as u64) <= max_call_work {
                         return Err(self.out_of_fuel());
@@ -668,9 +669,11 @@ impl Vm {
         self.next_runway(live)
     }
 
+    /// Clamps the automatic GC runway when the first `__gc` finalizer or weak-value table is registered
+    /// so finalizable/weak-valued workloads switch promptly from the `live / 4` to `live / 8` floor.
     #[cold]
     #[inline(never)]
-    pub(crate) fn on_first_gc_finalizer(&mut self) {
+    pub(crate) fn on_first_gc_or_weak_value(&mut self) {
         if !self.gc_requested && self.heap.phase == Phase::Idle {
             let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
             self.gc_threshold = self.gc_threshold.min(self.next_runway(live_objects));
@@ -679,8 +682,9 @@ impl Vm {
 
     /// Allocation runway (in newly allocated bytes) before the next automatic collection starts:
     /// `max(live_objects, MIN_THRESHOLD)` clamped to remaining headroom below `cap`, with a cap-independent
-    /// `max(live_objects / divisor, min(cap / 4, 16 KiB))` floor (`divisor = 8` when `__gc` finalizers exist,
-    /// else `4`) so tight-cap churn never thrashes GC while half-full heaps keep their full `live_objects` runway.
+    /// `max(live_objects / divisor, min(cap / 4, 16 KiB))` floor (`divisor = 8` when `__gc` finalizers or
+    /// weak-value tables exist, else `4`) so tight-cap churn never thrashes GC while half-full heaps keep
+    /// their full `live_objects` runway.
     pub(crate) fn next_runway(&self, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
             let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values {
@@ -809,14 +813,14 @@ impl Vm {
                 array,
                 mode,
             } => {
-                let entries = entries.min(heap.tables.get(id).entry_count());
+                let entries = entries.min(heap.tables.get_gc(id).entry_count());
                 if array.is_none() && entries > 0 {
                     let from = entries.saturating_sub(room);
                     match mode {
                         WeakMode::Strong => {
                             for index in (from..entries).rev() {
                                 // A removed key is never looked at again: its key need not stay alive.
-                                let (key, value) = heap.tables.get(id).entry(index);
+                                let (key, value) = heap.tables.get_gc(id).entry(index);
                                 if !value.is_nil() {
                                     heap.gray_value(key);
                                     heap.gray_value(value);
@@ -826,7 +830,7 @@ impl Vm {
                         WeakMode::Values => {
                             // Strong keys, weak values (strings are non-collectable values).
                             for index in (from..entries).rev() {
-                                let (key, value) = heap.tables.get(id).entry(index);
+                                let (key, value) = heap.tables.get_gc(id).entry(index);
                                 if !value.is_nil() {
                                     heap.gray_value(key);
                                     if matches!(value, SlotVal::String(_)) {
@@ -847,21 +851,21 @@ impl Vm {
                     });
                     entries - from
                 } else {
-                    let array_len = heap.tables.get(id).array().len();
+                    let array_len = heap.tables.get_gc(id).array().len();
                     let end = array.unwrap_or(array_len).min(array_len);
                     let from = end.saturating_sub(room);
                     match mode {
                         WeakMode::Strong | WeakMode::Keys => {
                             // Integer array keys are always alive, so array values of Strong and Keys tables are strong.
                             for index in from..end {
-                                let value = heap.tables.get(id).array()[index];
+                                let value = heap.tables.get_gc(id).array()[index];
                                 heap.gray_value(value);
                             }
                         }
                         WeakMode::Values => {
                             // Only string values (value semantics) are kept strongly; collectable values stay weak.
                             for index in from..end {
-                                let value = heap.tables.get(id).array()[index];
+                                let value = heap.tables.get_gc(id).array()[index];
                                 if matches!(value, SlotVal::String(_)) {
                                     heap.gray_value(value);
                                 }
@@ -1789,6 +1793,7 @@ impl Vm {
         let slack_before = self.heap.arena_slack();
         match_arena!(self, a => a.shrink(), done => {});
         self.heap.refresh_arena_slack();
+        self.heap.refresh_hot_arena_mode();
         let slack_after = self.heap.arena_slack();
         self.heap.swept_freed_slots = self
             .heap
@@ -1994,6 +1999,7 @@ impl Vm {
                         crate::work::visit(crate::work::Work::Collector, work);
                         $arena.reclaim_empty_pages(aggressive);
                         self.heap.refresh_arena_slack();
+                        self.heap.refresh_hot_arena_mode();
                     } else if (work as u64) <= max_call_work {
                         return Err(self.out_of_fuel());
                     }
@@ -2283,7 +2289,7 @@ impl Vm {
                     return 0;
                 }
                 let (mt, entries, array_len) = {
-                    let table = heap.tables.get(t);
+                    let table = heap.tables.get_gc(t);
                     (table.metatable, table.entry_count(), table.array().len())
                 };
                 if let Some(mt) = mt {
@@ -2329,7 +2335,7 @@ impl Vm {
                 if !heap.functions.mark_black(f) {
                     return 0;
                 }
-                match heap.functions.get(f) {
+                match heap.functions.get_gc(f) {
                     Function::Lua {
                         proto,
                         upvalues,
@@ -2340,7 +2346,7 @@ impl Vm {
                         let proto = (proto.visited.load(Ordering::Relaxed) != self.gc_epoch)
                             .then(|| proto.clone());
                         for i in 0..len {
-                            let uv = match heap.functions.get(f) {
+                            let uv = match heap.functions.get_gc(f) {
                                 Function::Lua { upvalues, .. } => upvalues.as_slice()[i],
                                 Function::Native { .. } => unreachable!("checked Lua"),
                             };
@@ -2382,7 +2388,7 @@ impl Vm {
                 if !heap.cells.mark_black(c) {
                     return 0;
                 }
-                let inner = *heap.cells.get(c);
+                let inner = *heap.cells.get_gc(c);
                 heap.gray_value(inner);
                 1
             }
@@ -2391,7 +2397,7 @@ impl Vm {
                     return 0;
                 }
                 let (mt, env, extra) = {
-                    let ud = heap.userdata.get(u);
+                    let ud = heap.userdata.get_gc(u);
                     let extra = ud
                         .data
                         .downcast_ref::<crate::stdlib::buffer::StringBuffer>()

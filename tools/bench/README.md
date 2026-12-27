@@ -21,7 +21,7 @@ libraries using their respective headers.
 
 | Suite | Workloads |
 |---|---|
-| `micro` | 20 pure-Lua kernels: original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, GC churn and userdata finalizers, pattern building, `string.buffer`, `utf8`, and table extensions |
+| `micro` | 21 pure-Lua kernels: original and Dellingr kernels, numeric matrix, bit mixing, polymorphic dispatch and upvalues, coroutine ping-pong, large live heap (20k tables + 20k closures), GC churn and userdata finalizers, pattern building, `string.buffer`, `utf8`, and table extensions |
 | `host` | The same Lua callback and table/userdata scripts through native Rust (`luagee`) and the `Send` facade (`luagee_mlua`), plus 500,000 protected C → Lua → C round trips (`luagee_capi`) |
 | `macro` | Factorio data-stage, SupCom FAF Core, kividb, Bevy Lua ECS, Valkey scripting, LibDeflate compression and decompression, Fennel, mlcache, Jumper, Teal, and Inspect |
 | `awfy` | All 14 Are We Fast Yet benchmarks (`bounce`, `cd`, `deltablue`, `havlak`, `json`, `list`, `mandelbrot`, `nbody`, `permute`, `queens`, `richards`, `sieve`, `storage`, `towers`; see `tools/bench/awfy/SOURCES.md`) |

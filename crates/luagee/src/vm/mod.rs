@@ -2475,7 +2475,7 @@ impl Vm {
                 if (!had_gc && self.heap.has_any_gc)
                     || (!had_weak_v && self.heap.has_any_weak_values)
                 {
-                    self.on_first_gc_finalizer();
+                    self.on_first_gc_or_weak_value();
                 }
                 Ok(slot)
             }

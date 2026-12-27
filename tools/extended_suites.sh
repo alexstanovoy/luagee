@@ -333,7 +333,7 @@ run_wave2_lua() {
 run_factorio() {
     local golden_raw="6d17fe850ff604e0330f088e7d05fa2bfb773a5308a1d9de428cd73a98c10b3c"
     local golden_sorted="356f3c80936ae75f2fcfbf179be72ed41a17c14e81e42f4aaf81adbc3480cf54"
-    local golden_fuel="10496912"
+    local golden_fuel="10501116"
 
     echo "== fetch factorio-data + serpent (pinned sha256)"
     local fetch_out

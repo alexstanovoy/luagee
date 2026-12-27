@@ -282,3 +282,40 @@ fn tables_hold_the_same_when_fuel_is_counted() {
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
 }
+
+#[test]
+fn pairs_order_under_memory_pressure_matches_interpreter() {
+    let source = "\
+local keep = {} for i = 1, 135 do keep[i] = ('x'):rep(1048576 - 40) .. i end
+local t = {}
+for i = 1, 200 do t['k' .. i] = i end
+for i = 11, 200 do t['k' .. i] = nil end
+for i = 1, 400 do t['n' .. i] = i t['n' .. i] = nil end
+t.k3 = nil
+for i = 1, 20 do t['m' .. i] = i t['m' .. i] = nil end
+t.k3 = 'again'
+local o = {} for k in pairs(t) do o[#o + 1] = k end
+print(table.concat(o, ' '))
+";
+    let program = Program {
+        name: "pairs_pressure_135mb".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "pairs_pressure_135mb.lua".to_owned(),
+        text: source.as_bytes().to_vec(),
+    };
+    let expected = b"k1 k2 k3 k4 k5 k6 k7 k8 k9 k10\n";
+    let interp = program.interpret();
+    assert_eq!(interp.error, None);
+    assert_eq!(
+        interp.printed,
+        expected,
+        "interpreter pairs() order drifted under 135 MiB ballast: {:?}",
+        String::from_utf8_lossy(&interp.printed)
+    );
+    let batch = Batch::build(
+        "pairs_pressure",
+        std::slice::from_ref(&program),
+        &Options::default(),
+    );
+    batch.check(&[program], Program::interpret, &[PLAIN, STRESS]);
+}

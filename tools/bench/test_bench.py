@@ -195,7 +195,7 @@ class PlatformTests(unittest.TestCase):
         self.assertNotIn("latency/bit_mixer_tick.lua", report["summaries"])
         skips = {entry["workload"] for entry in report["skipped"]}
         self.assertEqual(skips, {"bit_mixer.lua", "string_buffer.lua", "table_reuse.lua", "table_shape.lua", "utf8_scan.lua"})
-        self.assertEqual(len(report["summaries"]) + len(skips), 20)
+        self.assertEqual(len(report["summaries"]) + len(skips), 21)
 
     def test_jit_mode_mismatch_fails_during_warmup(self):
         kernel = self.folder / "answer.lua"
@@ -391,7 +391,7 @@ class PlatformTests(unittest.TestCase):
         args = SimpleNamespace(kernels=HERE, candidate=[])
         skipped = []
         workloads = dict(bench.micro_workloads(args, {"luagee": ["luagee"]}, skipped))
-        self.assertEqual(len(workloads), 20)
+        self.assertEqual(len(workloads), 21)
         self.assertEqual(skipped, [])
         for name in workloads:
             for excluded in ("host/", "latency/", "awfy/", "luau/", "engines/"):

@@ -57,5 +57,5 @@ Mutation testing is kept outside `tools/gate.sh` so the merge gate stays fast.
 ## Fuzzing & Benchmarks
 
 - **`fuzz/fuzz.sh`** — builds and runs the 7 coverage-guided libFuzzer targets on stable Rust.
-- **`tools/bench/bench.py`** — times `luagee`, `luagee_mlua`, `luagee_capi`, PUC Lua 5.1.5, and LuaJIT 2.1 (`-joff` and JIT-on) across 20 micro kernels, 3 host-boundary benchmarks, and real-world macro suites (see [tools/bench/README.md](../tools/bench/README.md) and [benchmarks.md](benchmarks.md)).
+- **`tools/bench/bench.py`** — times `luagee`, `luagee_mlua`, `luagee_capi`, PUC Lua 5.1.5, and LuaJIT 2.1 (`-joff` and JIT-on) across 21 micro kernels, 3 host-boundary benchmarks, and real-world macro suites (see [tools/bench/README.md](../tools/bench/README.md) and [benchmarks.md](benchmarks.md)).
 - **`examples/bench_latency.rs`** — measures per-tick responsiveness percentiles (`p50`/`p95`/`p99`/`p99.9`/`max` µs) across the 8 workloads in `tools/bench/latency/*.lua`.
