@@ -131,6 +131,37 @@ const BASE: &[Case<'static>] = &[
     call("loadstring", "return loadstring('return 42')"),
     call("module", "module('sample', package.seeall); return 42"),
     prepared("next", SMALL_TABLE, "return next(t, 1)"),
+    extended(
+        "pcall.next.invalid_key",
+        SMALL_TABLE,
+        "return pcall(next, t, 'missing')",
+    ),
+    extended(
+        "getfenv.deep_stack",
+        "local function deep(n)\n\
+           if n == 0 then\n\
+             local e\n\
+             for i = 1, 20000 do e = getfenv(9000) end\n\
+             return e\n\
+           end\n\
+           local r = deep(n - 1)\n\
+           return r\n\
+         end",
+        "return deep(9600)",
+    ),
+    extended(
+        "pcall.error.deep_stack",
+        "local function deep(n)\n\
+           if n == 0 then\n\
+             local ok\n\
+             for i = 1, 10000 do ok = pcall(error, 'x', 9000) end\n\
+             return ok\n\
+           end\n\
+           local r = deep(n - 1)\n\
+           return r\n\
+         end",
+        "return deep(9600)",
+    ),
     prepared("pairs", SMALL_TABLE, "return pairs(t)"),
     call("pcall", "return pcall(type, 42)"),
     call("pcall.error", "return pcall(error, 'sample', 0)"),
@@ -435,11 +466,50 @@ const RUNTIME: &[Case<'static>] = &[
         "return coroutine.resume(coroutine.create(function() coroutine.yield(42) end))",
     ),
     call("debug.getinfo", "return debug.getinfo(1)"),
+    extended(
+        "debug.getinfo.deep_stack",
+        "local function deep(n)\n\
+           if n == 0 then\n\
+             local v\n\
+             for i = 1, 15000 do v = debug.getinfo(20000) end\n\
+             return v\n\
+           end\n\
+           local r = deep(n - 1)\n\
+           return r\n\
+         end",
+        "return deep(9600)",
+    ),
+    extended(
+        "debug.traceback.deep_stack",
+        "local function deep(n)\n\
+           if n == 0 then\n\
+             local v\n\
+             for i = 1, 12000 do v = debug.traceback('', 20000) end\n\
+             return v\n\
+           end\n\
+           local r = deep(n - 1)\n\
+           return r\n\
+         end",
+        "return deep(9600)",
+    ),
     extended_capped(
         "debug.getinfo.churn_near_cap",
         "local live = {}\n\
          for i = 1, 60000 do live[i] = {} end",
         "local last; for i = 1, 256 do last = debug.getinfo(1) end; return last",
+        7_000_000,
+    ),
+    extended_capped(
+        "vm.captured_local_churn_near_cap",
+        "local live = {}\n\
+         for i = 1, 60000 do live[i] = {} end",
+        "local s = 0\n\
+         for i = 1, 256 do\n\
+           local a, b, c, d, e, f, g, h = i, i, i, i, i, i, i, i\n\
+           if false then return function() return a+b+c+d+e+f+g+h end end\n\
+           s = s + a\n\
+         end\n\
+         return s",
         7_000_000,
     ),
     extended(

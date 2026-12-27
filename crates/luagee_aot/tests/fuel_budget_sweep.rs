@@ -665,12 +665,15 @@ fn aot_compiled_generated_programs_zero_drift_parity() {
 /// Permanent DoS regression probes verifying exact interp/AOT fuel parity and O(1)/linear cost bounds on:
 /// 1. 1 MiB long-string table key lookups/writes/`next` (must not re-hash or copy the string on every lookup);
 /// 2. 1 MiB `buffer.decode(s)` and `buf:decode()` repeated 1-byte decodes (must not copy unread bytes);
-/// 3. Tight-cap `string.buffer` in-place compaction (`buffer_relocate` billed identically before memmove).
+/// 3. Tight-cap `string.buffer` in-place compaction (`buffer_relocate` billed identically before memmove);
+/// 4. Deep-stack (9,600 frames) `debug.getinfo`, `debug.traceback`, `getfenv`, and `error` introspection;
+/// 5. Invalid-key `pcall(next, t, missing)` and near-cap 60k-table captured-local churn.
 #[test]
 fn aot_dos_regression_probes_match_fuel_and_stay_fast() {
     let probes = [
         (
             "dos_long_string_key",
+            true,
             r#"
 local s1 = string.rep("a", 1024 * 1024)
 local s2 = string.rep("a", 1024 * 1024 - 1) .. "a"
@@ -690,6 +693,7 @@ print(acc, t[s1])
         ),
         (
             "dos_buffer_decode_1b",
+            true,
             r#"
 local buffer = require("string.buffer")
 local s = string.rep("\0", 1024 * 1024)
@@ -709,6 +713,7 @@ print(n)
         ),
         (
             "dos_buffer_relocate_near_cap",
+            true,
             r#"
 local buffer = require("string.buffer")
 local b = buffer.new()
@@ -724,16 +729,137 @@ print(#b)
             Some("500000"),
             Some("3145728"),
         ),
+        (
+            "dos_deep_stack_getinfo",
+            true,
+            r#"
+local function deep(n)
+    if n == 0 then
+        local c = 0
+        for i = 1, 100000 do
+            if debug.getinfo(20000) == nil then c = c + 1 end
+        end
+        return c
+    end
+    local r = deep(n - 1)
+    return r
+end
+print(deep(9600))
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_deep_stack_traceback",
+            true,
+            r#"
+local function deep(n)
+    if n == 0 then
+        local c = 0
+        for i = 1, 100000 do
+            c = c + #debug.traceback("", 20000)
+        end
+        return c
+    end
+    local r = deep(n - 1)
+    return r
+end
+print(deep(9600))
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_deep_stack_getfenv",
+            false,
+            r#"
+local function deep(n)
+    if n == 0 then
+        local c = 0
+        for i = 1, 100000 do
+            if getfenv(9000) ~= nil then c = c + 1 end
+        end
+        return c
+    end
+    local r = deep(n - 1)
+    return r
+end
+print(deep(9600))
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_deep_stack_error",
+            true,
+            r#"
+local function deep(n)
+    if n == 0 then
+        local c = 0
+        for i = 1, 100000 do
+            local ok = pcall(error, "x", 9000)
+            if not ok then c = c + 1 end
+        end
+        return c
+    end
+    local r = deep(n - 1)
+    return r
+end
+print(deep(9600))
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_pcall_next_missing_key",
+            true,
+            r#"
+local t = { a = 1, b = 2 }
+local n = 0
+for i = 1, 50000 do
+    local ok = pcall(next, t, "missing")
+    if not ok then n = n + 1 end
+end
+print(n)
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_captured_local_churn",
+            true,
+            r#"
+local live = {}
+for i = 1, 60000 do live[i] = {} end
+local c = 0
+for i = 1, 20000 do
+    local a, b, d, e, f, g, h, j = i, i, i, i, i, i, i, i
+    if false then
+        return function() return a + b + d + e + f + g + h + j end
+    end
+    c = c + a
+end
+print(c)
+"#,
+            Some("500000"),
+            Some("10000000"),
+        ),
     ];
 
     let programs: Vec<Program> = probes
         .iter()
-        .map(|(name, src, _, _)| Program {
+        .map(|(name, _, src, _, _)| Program {
             name: (*name).to_owned(),
             folder: env!("CARGO_MANIFEST_DIR").into(),
             chunk: format!("{name}.lua"),
             text: src.as_bytes().to_vec(),
         })
+        .collect();
+    let closed_programs: Vec<Program> = probes
+        .iter()
+        .zip(&programs)
+        .filter(|((_, closed_capable, _, _, _), _)| *closed_capable)
+        .map(|(_, prog)| prog.clone())
         .collect();
     let closed_opts = Options {
         fuel: true,
@@ -745,10 +871,10 @@ print(#b)
         open: true,
         ..Options::default()
     };
-    let closed_batch = Batch::build("dos_probes_closed", &programs, &closed_opts);
+    let closed_batch = Batch::build("dos_probes_closed", &closed_programs, &closed_opts);
     let open_batch = Batch::build("dos_probes_open", &programs, &open_opts);
 
-    for ((name, _, fuel_lim, mem_lim), program) in probes.iter().zip(&programs) {
+    for ((name, closed_capable, _, fuel_lim, mem_lim), program) in probes.iter().zip(&programs) {
         let budget: u64 = fuel_lim.expect("fuel budget").parse().expect("u64");
         let memory: usize = mem_lim.expect("memory cap").parse().expect("usize");
         let limits = luagee::Limits::DEFAULT
@@ -792,7 +918,12 @@ print(#b)
             ("LUAGEE_AOT_FUEL", fuel_lim.unwrap()),
             ("LUAGEE_AOT_MEMORY", mem_lim.unwrap()),
         ];
-        for (label, batch) in [("closed", &closed_batch), ("open", &open_batch)] {
+        let mut batches: Vec<(&str, &Batch)> = Vec::with_capacity(2);
+        if *closed_capable {
+            batches.push(("closed", &closed_batch));
+        }
+        batches.push(("open", &open_batch));
+        for (label, batch) in batches {
             let started = std::time::Instant::now();
             let (end, spent) = batch.run_counting(program, &env);
             let elapsed = started.elapsed();

@@ -778,6 +778,84 @@ print(ok_tail, err_tail:match("stack overflow"), ok_idx, err_idx:match("stack ov
             ClosedCapable,
         ),
         inline_probe(
+            "probe/recursion_native_tail",
+            "recursion_native_tail.lua",
+            r#"
+local function r_foreachi() return table.foreachi({ 1 }, r_foreachi) end
+local function r_foreach() return table.foreach({ 1 }, r_foreach) end
+local function r_sort_tail() return table.sort({ 1, 2 }, r_sort_tail) end
+local function r_sort_nontail()
+    table.sort({ 1, 2 }, r_sort_nontail)
+    return false
+end
+local ok1, e1 = pcall(r_foreachi)
+local ok2, e2 = pcall(r_foreach)
+local ok3, e3 = pcall(r_sort_tail)
+local ok4, e4 = pcall(r_sort_nontail)
+print(ok1, e1)
+print(ok2, e2)
+print(ok3, e3)
+print(ok4, e4)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/recursion_c_stack_reentry",
+            "recursion_c_stack_reentry.lua",
+            r#"
+local buffer = require("string.buffer")
+
+local t_fmt
+t_fmt = setmetatable({}, { __tostring = function() return ("%s"):format(t_fmt) end })
+local ok_fmt, e_fmt = pcall(tostring, t_fmt)
+
+local t_print
+t_print = setmetatable({}, { __tostring = function() return print(t_print) end })
+local ok_print, e_print = pcall(tostring, t_print)
+
+local b = buffer.new()
+local t_buf
+t_buf = setmetatable({}, { __tostring = function() b:put(t_buf) return "" end })
+local ok_buf, e_buf = pcall(tostring, t_buf)
+
+package.preload.self_req_loop = function()
+    package.loaded.self_req_loop = nil
+    return require("self_req_loop")
+end
+local ok_req, e_req = pcall(require, "self_req_loop")
+
+local function r_wrap()
+    return coroutine.wrap(r_wrap)()
+end
+local ok_wrap, e_wrap = pcall(r_wrap)
+
+print(ok_fmt, e_fmt)
+print(ok_print, e_print)
+print(ok_buf, e_buf)
+print(ok_req, e_req)
+print(ok_wrap, e_wrap)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/tail_call_depth_and_traceback_arg",
+            "tail_call_depth_and_traceback_arg.lua",
+            r#"
+local function r() return 1 + r() end
+local function v(x)
+    if x <= 0 then return 0 end
+    pcall(r)
+    return v(x - 1)
+end
+print(v(5))
+print(pcall(debug.traceback, "m", "x"))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/gc_finalizers_weak",
             "gc_finalizers_weak.lua",
             r#"

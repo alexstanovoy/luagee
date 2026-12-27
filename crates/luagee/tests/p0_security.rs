@@ -935,3 +935,231 @@ fn buffer_decode_one_byte_on_large_string_and_buffer_is_bounded() {
         "2000 1-byte decodes on 1 MiB inputs should stay O(calls), got {spent} fuel"
     );
 }
+
+#[test]
+fn deep_stack_introspection_is_bounded() {
+    let cases = [
+        (
+            "getinfo",
+            r#"
+                local function deep(n)
+                    if n == 0 then
+                        for i = 1, 20000 do assert(debug.getinfo(20000) == nil) end
+                        return 1
+                    end
+                    local r = deep(n - 1)
+                    return r
+                end
+                return deep(9600)
+            "#,
+        ),
+        (
+            "traceback",
+            r#"
+                local function deep(n)
+                    if n == 0 then
+                        for i = 1, 15000 do
+                            assert(debug.traceback("", 20000) == "\nstack traceback:")
+                        end
+                        return 1
+                    end
+                    local r = deep(n - 1)
+                    return r
+                end
+                return deep(9600)
+            "#,
+        ),
+        (
+            "getfenv_setfenv",
+            r#"
+                local function deep(n)
+                    if n == 0 then
+                        local env = getfenv(9000)
+                        for i = 1, 15000 do
+                            assert(getfenv(9000) == env)
+                            setfenv(9000, env)
+                        end
+                        return 1
+                    end
+                    local r = deep(n - 1)
+                    return r
+                end
+                return deep(9600)
+            "#,
+        ),
+        (
+            "error_level",
+            r#"
+                local function deep(n)
+                    if n == 0 then
+                        for i = 1, 10000 do
+                            local ok, msg = pcall(error, "x", 9000)
+                            assert(not ok and msg:find(": x", 1, true) ~= nil)
+                        end
+                        return 1
+                    end
+                    local r = deep(n - 1)
+                    return r
+                end
+                return deep(9600)
+            "#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(500_000)
+            .with_fuel_per_tick(500_000);
+        let mut lua = new_lua(limits);
+        let chunk = lua.load(name, src.as_bytes()).expect("load");
+        let started = std::time::Instant::now();
+        let (res, spent) = lua.call_with_budget(chunk, &[], 500_000, Limit::FuelPerCall, false);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(res, Ok(_) | Err(Error::Limit(Limit::FuelPerCall))),
+            "{name}: unexpected result {res:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "{name}: 9600-frame introspection took {elapsed:?} for {spent} fuel"
+        );
+    }
+}
+
+#[test]
+fn getfenv_setfenv_level_indexing_across_mixed_frames() {
+    let mut lua = new_lua(Limits::DEFAULT);
+    let out = lua
+        .exec(
+            "env_levels",
+            br#"
+                local getfenv, setfenv, assert, pcall, tostring, table, coroutine =
+                    getfenv, setfenv, assert, pcall, tostring, table, coroutine
+                local e1, e2, e3 = { tag = "e1" }, { tag = "e2" }, { tag = "e3" }
+                local function with_env(env, fn)
+                    setfenv(fn, env)
+                    return fn
+                end
+
+                local f3 = with_env(e3, function()
+                    assert(getfenv(1) == e3)
+                    assert(getfenv(2) == e2)
+                    assert(getfenv(3) == e1)
+                    -- Non-tail getfenv through pcall (C boundary): level 1 = inner fn, level 2 = pcall (C), level 3 = f3
+                    local ok_p, res = pcall(function()
+                        local env = getfenv(3)
+                        return env
+                    end)
+                    assert(ok_p and res == e3)
+                    -- Tail getfenv skips inner fn: level 1 = pcall (C), level 2 = f3, level 3 = f2
+                    local ok_pt, r2, r3 = pcall(function()
+                        return getfenv(2)
+                    end)
+                    assert(ok_pt and r2 == e3)
+                    local ok_pt3, r3_val = pcall(function()
+                        return getfenv(3)
+                    end)
+                    assert(ok_pt3 and r3_val == e2)
+                    -- setfenv on a C frame (pcall at level 2) must fail
+                    local ok_c, err_c = pcall(function()
+                        setfenv(2, {})
+                    end)
+                    assert(not ok_c and tostring(err_c):find("cannot change environment", 1, true))
+                    -- setfenv past top of stack must fail with invalid level
+                    local ok_hi, err_hi = pcall(getfenv, 50)
+                    assert(not ok_hi and tostring(err_hi):find("invalid level", 1, true))
+                    -- Tail call replaces caller frame without adding an extra level
+                    local tail = with_env(e3, function()
+                        local env = getfenv(2)
+                        return env
+                    end)
+                    local function via_tail() return tail() end
+                    setfenv(via_tail, { tag = "skipped" })
+                    assert(via_tail() == e3)
+                    -- Inside table.foreachi (resumable native continuation): level 1 = cb, level 2 = foreachi (C), level 3 = f3
+                    local seen
+                    table.foreachi({ 1 }, function()
+                        seen = getfenv(3)
+                        -- inside pcall(setfenv, n, {}): level 1 = pcall (C), level 2 = cb (Lua), level 3 = foreachi (C)
+                        local ok_pcall_c = pcall(setfenv, 1, {})
+                        assert(not ok_pcall_c)
+                        local ok_foreach_c = pcall(setfenv, 3, {})
+                        assert(not ok_foreach_c)
+                    end)
+                    assert(seen == e3)
+                    -- Inside a coroutine: levels stop at coroutine stack boundary
+                    -- (inside pcall(getfenv, n): level 1 = pcall, level 2 = coroutine entry fn, level 3 = invalid)
+                    local co = coroutine.create(with_env(e2, function()
+                        assert(getfenv(1) == e2)
+                        local ok_in, val_in = pcall(getfenv, 2)
+                        assert(ok_in and val_in == e2)
+                        local ok_out = pcall(getfenv, 3)
+                        assert(not ok_out)
+                        return "co_ok"
+                    end))
+                    local ok_co, val_co = coroutine.resume(co)
+                    assert(ok_co and val_co == "co_ok")
+                    return "ok"
+                end)
+
+                local f2 = with_env(e2, function()
+                    local r = f3()
+                    return r
+                end)
+                local f1 = with_env(e1, function()
+                    local r = f2()
+                    return r
+                end)
+                return f1()
+            "#,
+        )
+        .expect("mixed env level checks");
+    assert_eq!(out.len(), 1);
+    assert_eq!(lua.bytes(out[0]), Some(b"ok".as_slice()));
+}
+
+#[test]
+fn next_invalid_key_and_captured_locals_charge_fuel() {
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(500_000)
+        .with_fuel_per_tick(500_000);
+    let mut lua = new_lua(limits);
+
+    let ok_chunk = lua
+        .load(
+            "next_ok",
+            b"local t = { a = 1 }; return pcall(next, t, 'a')",
+        )
+        .expect("load ok");
+    let bad_chunk = lua
+        .load(
+            "next_bad",
+            b"local t = { a = 1 }; return pcall(next, t, 'missing')",
+        )
+        .expect("load bad");
+    let (_, ok_fuel) = lua.call_with_budget(ok_chunk, &[], 500_000, Limit::FuelPerCall, false);
+    let (_, bad_fuel) = lua.call_with_budget(bad_chunk, &[], 500_000, Limit::FuelPerCall, false);
+    assert!(
+        bad_fuel >= ok_fuel + luagee_core::fuel::ERROR_COST,
+        "invalid next key must charge ERROR_COST: ok={ok_fuel}, bad={bad_fuel}"
+    );
+
+    let plain = lua
+        .load(
+            "plain_locals",
+            b"local s = 0; for i = 1, 100 do local a, b, c, d = i, i, i, i; s = s + a + b + c + d end; return s",
+        )
+        .expect("load plain");
+    let captured = lua
+        .load(
+            "captured_locals",
+            b"local s = 0; for i = 1, 100 do local a, b, c, d = i, i, i, i; if false then return function() return a+b+c+d end end; s = s + a + b + c + d end; return s",
+        )
+        .expect("load captured");
+    let (_, plain_fuel) = lua.call_with_budget(plain, &[], 500_000, Limit::FuelPerCall, false);
+    let (_, cap_fuel) = lua.call_with_budget(captured, &[], 500_000, Limit::FuelPerCall, false);
+    assert!(
+        cap_fuel >= plain_fuel + 400 * luagee_core::fuel::CELL_COST,
+        "captured locals must charge CELL_COST per binding: plain={plain_fuel}, captured={cap_fuel}"
+    );
+}
