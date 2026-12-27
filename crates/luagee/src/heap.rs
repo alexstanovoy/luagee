@@ -1889,7 +1889,8 @@ pub(crate) enum HotArenaMode {
     AllFlat,
     /// At least one hot arena is paged, and none holds a partially-allocated `tail_page`.
     PagedNoTail,
-    /// At least one hot arena holds a partially-allocated `tail_page` (tight-cap growth).
+    /// At least one hot arena holds a partially-allocated `tail_page` (tight-cap growth);
+    /// bypasses `run_hot_loop` until the partial tail fills or is reclaimed.
     HasTail,
 }
 
@@ -1966,7 +1967,7 @@ pub(crate) struct Heap {
     pub(crate) partial: Option<Partial>,
     /// Bytes charged during `Phase::Sweeping` in already-swept arenas or slots that the sweep will not recount.
     pub(crate) swept_delta: usize,
-    /// Bytes refunded during `Phase::Sweeping` from already-swept tables (e.g. sparse-array demotion or hash shrink).
+    /// Bytes refunded during `Phase::Sweeping` from already-swept tables (e.g. sparse-array demotion).
     pub(crate) swept_refund: usize,
 }
 
