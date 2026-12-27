@@ -663,6 +663,7 @@ impl Vm {
                 }
                 let start_slot = base + usize::from(start);
                 let end_slot = base + usize::from(current);
+                self.charge_fuel(luagee_core::fuel::STRING_COST)?;
                 accumulated = {
                     let mut vm = self.oom_root_guard(&[accumulated]);
                     let mut hint = match accumulated {

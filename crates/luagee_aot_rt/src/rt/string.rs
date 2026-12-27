@@ -476,6 +476,7 @@ impl Vm {
 
     /// `..` of strings and numbers. The error of an operator does not say where it was.
     pub fn join(&mut self, parts: &[Value]) -> R<Value> {
+        self.pay(luagee_core::fuel::STRING_COST)?;
         self.joined(parts).map_err(|thrown| self.nowhere(thrown))
     }
 

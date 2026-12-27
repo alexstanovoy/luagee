@@ -1596,7 +1596,7 @@ impl Emit<'_, '_> {
         }
     }
 
-    /// Returns `Some((iter_cost, writes_observable))` when a numeric `for` body satisfies every §3.5 safety invariant
+    /// Returns `Some((iter_cost, writes_observable))` when a numeric `for` body satisfies every safety invariant
     /// for sound counted-loop fuel batching: fixed per-iteration cost `iter_cost`, no calls, no metamethod-capable or
     /// raising operations, no `break`/`goto`/`return`/inner loops, no allocations, and no data-dependent fuel charges.
     fn batchable_for_body(&self, var: VarId, body: &Block, id: usize) -> Option<(u32, bool)> {

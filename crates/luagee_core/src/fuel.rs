@@ -36,7 +36,7 @@ pub const THREAD_COST: u64 = 16;
 pub const BUFFER_COST: u64 = 10;
 
 /// Canonical creation cost of a userdata or proxy object (independent of Rust `size_of`).
-pub const USERDATA_COST: u64 = 4;
+pub const USERDATA_COST: u64 = 8;
 
 /// Canonical creation cost of a host-allocated string (`Vm::new_string`).
 pub const STRING_COST: u64 = 4;

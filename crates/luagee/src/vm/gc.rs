@@ -525,7 +525,7 @@ impl Vm {
     }
 
     /// Explicit script-requested collection (`collectgarbage("collect"|"step")`) and test-only `GcStress::Full`:
-    /// meters collector mark/sweep work in fuel while keeping automatic `Off`/`Incremental` GC zero-fuel (per §3.7 Option B).
+    /// meters collector mark/sweep work in fuel while keeping automatic `Off`/`Incremental` GC zero-fuel.
     pub(crate) fn collect_without_finalizers_explicit(&mut self) -> Result<(), LuaError> {
         let prev = self.gc_charge_fuel;
         self.gc_charge_fuel = true;
