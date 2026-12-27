@@ -1080,6 +1080,48 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
              for i=1,4000 do local c=coroutine.create(function() coroutine.yield() end) \
              coroutine.resume(c) l[i%8+1]=c end return #l",
         ),
+        (
+            "format",
+            "local live={} for i=1,8000 do live[i]={} end local s=('x'):rep(60000) \
+             for i=1,300 do local q=string.format('%s%d',s,i) end return #live",
+        ),
+        (
+            "gsub",
+            "local live={} for i=1,8000 do live[i]={} end local s=('x'):rep(60000) \
+             for i=1,200 do local q=s:gsub('^x',tostring(i)) end return #live",
+        ),
+        (
+            "phases",
+            "local live={} for i=1,8000 do live[i]={} end for i=1,9000 do live[1]={} end \
+             for i=1,20000 do local s='s'..i end for i=1,20000 do local f=function() return i end end \
+             for i=1,9000 do live[1]={} end return #live",
+        ),
+        (
+            "spike_late",
+            "local live={} for i=1,8000 do live[i]={} end for i=1,30000 do live[1]={} end \
+             local t={} for i=1,3000 do t[i]={} end t=nil for i=1,9000 do live[1]={} end return #live",
+        ),
+        (
+            "holes_strings",
+            "local live={} for i=1,20000 do live[i]={} end for i=1,6000 do live[1]={} end \
+             for i=1,50000 do local _='str_payload_xxxxxxxxxxxxxxxx_'..i end return #live",
+        ),
+        (
+            "tostr",
+            "local live={} for i=1,8000 do live[i]={} end \
+             for i=1,60000 do local s=tostring(i+0.5) end return #live",
+        ),
+        (
+            "weakfin",
+            "local l={} for i=1,6000 do l[i]={} end local w=setmetatable({},{__mode='k'}) local n=0 \
+             for i=1,6000 do local p=newproxy(true) getmetatable(p).__gc=function() n=n+1 end \
+             w[p]={p} w[{}]={i} end return #l",
+        ),
+        (
+            "load",
+            "local l={} for i=1,8000 do l[i]={} end \
+             for i=1,400 do local f=loadstring('local a='..i..' return {a,function() return a end,\"'..('z'):rep(200)..'\"}') f() end return #l",
+        ),
     ];
 
     for &(name, script) in dense_workloads {
@@ -1107,7 +1149,7 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
             let (res, fuel) = run_cap_fuel(bytes, cap);
             match res {
                 Ok(()) => {
-                    let _base = *first_pass.get_or_insert(cap);
+                    first_pass.get_or_insert(cap);
                     // With guaranteed cap/4 GC headroom, fuel must stay bounded from the very first passing cap (1.00x).
                     if fuel > fuel_2x.saturating_mul(5) {
                         fuel_spikes.push(format!(

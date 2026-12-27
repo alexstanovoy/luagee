@@ -102,7 +102,7 @@ fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return vm.results_slots(&[value]);
     }
     let s = vm.heap.string_arc(s_id);
-    vm.push_string_retry(&s[start..end])
+    vm.push_string(&s[start..end])
 }
 
 fn checked_string_identity(vm: &mut Vm, string: LocalHandle) -> Result<SlotVal, LuaError> {
@@ -130,11 +130,11 @@ fn map_case(
         for (dst, src) in buf[..len].iter_mut().zip(vm.heap.string(s)) {
             *dst = map_byte(src);
         }
-        return vm.push_string_retry(&buf[..len]);
+        return vm.push_string(&buf[..len]);
     }
-    vm.with_transient_retry(len, |vm| {
+    vm.with_transient(len, |vm| {
         let out: Vec<u8> = vm.heap.string(s).iter().map(map_byte).collect();
-        vm.push_string_retry(&out)
+        vm.push_string(&out)
     })
 }
 
@@ -159,12 +159,12 @@ fn reverse(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         for (dst, &src) in buf[..len].iter_mut().zip(vm.heap.string(s).iter().rev()) {
             *dst = src;
         }
-        return vm.push_string_retry(&buf[..len]);
+        return vm.push_string(&buf[..len]);
     }
-    vm.with_transient_retry(len, |vm| {
+    vm.with_transient(len, |vm| {
         let mut reversed = vm.heap.string(s).to_vec();
         reversed.reverse();
-        vm.push_string_retry(&reversed)
+        vm.push_string(&reversed)
     })
 }
 
@@ -180,11 +180,11 @@ fn rep(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         Err(RepError::StringOverflow) => return Err(vm.string_overflow()),
         Err(RepError::Memory) => return Err(LuaError::Limit(crate::Limit::Memory)),
     };
-    vm.with_transient_retry(total, |vm| {
+    vm.with_transient(total, |vm| {
         charge_copy(vm, total)?;
         crate::work::visit(crate::work::Work::Bytes, total);
         let out = build_rep(&s, separator, count, total);
-        vm.push_string_retry(&out)
+        vm.push_string(&out)
     })
 }
 
@@ -215,7 +215,7 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if args.count > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
-    vm.with_transient_retry(args.count, |vm| {
+    vm.with_transient(args.count, |vm| {
         let mut out = Vec::with_capacity(args.count);
         for i in 0..args.count {
             let c = vm.check_integer(args, i)?;
@@ -225,7 +225,7 @@ fn char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             out.push(c);
         }
         vm.charge_fuel(fuel::copy_bytes(out.len()))?;
-        vm.push_string_retry(&out)
+        vm.push_string(&out)
     })
 }
 
@@ -237,8 +237,7 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
             .len()
             .checked_mul(8)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        let _guard = vm.heap.reserve_transient(scratch)?;
-        return Ok(core_str::find_plain(haystack, needle));
+        return vm.with_transient(scratch, |_| Ok(core_str::find_plain(haystack, needle)));
     }
     Ok(core_str::find_plain(haystack, needle))
 }

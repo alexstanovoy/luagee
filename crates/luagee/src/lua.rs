@@ -31,6 +31,7 @@ impl Drop for CallScope<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.vm.retired = true;
+            self.vm.heap.refresh_arena_slack();
         }
         if self.charge_tick {
             self.vm.tick_fuel = self
@@ -53,6 +54,26 @@ impl Drop for CallScope<'_> {
 
 /// Compiles source into a function in the thread's globals: `Ok(Err((line, message)))` when it does not compile.
 pub(crate) fn compile_chunk(
+    vm: &mut Vm,
+    source: &[u8],
+    name: LocalHandle,
+    chunk: &str,
+) -> Result<Result<SlotVal, (u32, String)>, LuaError> {
+    let mut stage = 0u8;
+    loop {
+        let attempt = compile_chunk_once(vm, source, name, chunk);
+        match attempt {
+            Err(LuaError::Limit(Limit::Memory)) => {
+                if !vm.oom_retry_step(&[SlotVal::String(name)], &mut stage)? {
+                    return Err(LuaError::Limit(Limit::Memory));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+fn compile_chunk_once(
     vm: &mut Vm,
     source: &[u8],
     name: LocalHandle,
@@ -112,7 +133,7 @@ impl Lua {
         vm.unmetered(crate::stdlib::open)
             .map_err(|e| to_error(None, e))?;
         vm.heap.gc_alloc = 0;
-        vm.gc_threshold = vm.next_runway(vm.heap.total_memory(), vm.heap.memory);
+        vm.gc_threshold = vm.next_runway(vm.heap.memory);
         Ok(Lua { vm })
     }
 
@@ -366,7 +387,7 @@ impl Lua {
         self.run_with_budget(budget, limit, charge_tick, |vm| {
             let slot = vm.stack.len();
             let count = vm.invoke_host_args(slot, function, args)?;
-            if vm.gc_requested || vm.heap.memory > vm.heap.cap {
+            if vm.gc_requested || vm.heap.total_memory() > vm.heap.cap {
                 vm.tidy_between_calls()?;
             }
             let owner = vm.owner;
@@ -390,7 +411,7 @@ impl Lua {
                         vm.yielding = false;
                         return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                     }
-                    if vm.gc_requested || vm.heap.memory > vm.heap.cap {
+                    if vm.gc_requested || vm.heap.total_memory() > vm.heap.cap {
                         vm.tidy_between_calls()?;
                     }
                     vm.charge_fuel(1 + count as u64 / 8)?;
@@ -705,10 +726,13 @@ impl Lua {
         self.vm.userdata_mut(value)
     }
 
-    /// The bytes the interpreter holds, as it counts them.
+    /// Total tracked bytes currently held by the interpreter (live/unswept objects, stacks, intern table,
+    /// auxiliary buffers, plus retained empty arena slots and page directories). Empty arena pages are
+    /// reclaimed back to the allocator on collection; partially occupied pages remain counted here so hosts
+    /// budgeting multiple interpreters see retained storage honestly.
     #[must_use]
     pub fn memory(&self) -> usize {
-        self.vm.heap.memory
+        self.vm.heap.total_memory()
     }
 
     /// Runs a whole collection now, outside any call's fuel for mark/sweep at top level (or under the active budget
@@ -789,9 +813,7 @@ impl Lua {
     #[doc(hidden)]
     pub fn set_gc_stress(&mut self, stress: crate::vm::GcStress) {
         self.vm.gc_stress = stress;
-        self.vm.gc_threshold = self
-            .vm
-            .next_runway(self.vm.heap.total_memory(), self.vm.heap.memory);
+        self.vm.gc_threshold = self.vm.next_runway(self.vm.heap.memory);
     }
 
     fn ensure_active(&self) -> Result<(), Error> {

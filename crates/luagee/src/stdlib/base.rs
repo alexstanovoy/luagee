@@ -175,7 +175,7 @@ fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let metatable = match vm.arg_slot(args, 0) {
         SlotVal::Nil | SlotVal::Boolean(false) => None,
         SlotVal::Boolean(true) => {
-            let mt = vm.allocate_table_retry(0, 0)?;
+            let mt = vm.allocate_table(0, 0)?;
             vm.heap.tables.get_mut(mt).proxy_meta = true;
             Some(mt)
         }
@@ -209,7 +209,7 @@ fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             vm.results_slots(&[SlotVal::Boolean(true)])
         }
         Ok(GcOption::Count) => {
-            vm.results_slots(&[SlotVal::Number(gc_count_kb(vm.heap.memory as i64))])
+            vm.results_slots(&[SlotVal::Number(gc_count_kb(vm.heap.total_memory() as i64))])
         }
         // The collector runs by the interpreter's own accounting; scripts cannot stop or tune it.
         Ok(GcOption::NoOpZero) => vm.results_slots(&[SlotVal::Number(0.0)]),
@@ -219,7 +219,9 @@ fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gcinfo(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
-    vm.results_slots(&[SlotVal::Number(gcinfo_kb(vm.heap.memory as i64) as f64)])
+    vm.results_slots(&[SlotVal::Number(
+        gcinfo_kb(vm.heap.total_memory() as i64) as f64
+    )])
 }
 
 fn error(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -391,7 +393,7 @@ fn rawset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let table = vm.check_table_local(args, 0)?;
     let key = vm.check_any_slot(args, 1)?;
     let value = vm.check_any_slot(args, 2)?;
-    vm.raw_set_checked_retry(table, key, value)?;
+    vm.raw_set_checked(table, key, value)?;
     vm.results_slots(&[SlotVal::Table(table)])
 }
 
@@ -563,7 +565,12 @@ fn read_from_reader(
                 .max(64)
                 .min(vm.limits.module_size);
             let growth = new_cap - source.capacity();
-            vm.heap.add_transient(growth)?;
+            let piece_root = match piece_data {
+                ReaderPiece::String(s) => SlotVal::String(s),
+                _ => SlotVal::Nil,
+            };
+            let mut vm = vm.oom_root_guard(&[piece_root]);
+            vm.add_transient(growth)?;
             *reserved = reserved.saturating_add(growth);
             source.reserve_exact(new_cap - source.len());
         }
@@ -607,7 +614,11 @@ fn load(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         // Without a name, a string chunk is named by its source, as in Lua, and a reader's chunk is "=(load)".
         let name = match (given, source_name) {
             (Some(name), _) | (None, Some(name)) => name,
-            (None, None) => vm.heap.intern(b"=(load)")?,
+            (None, None) => {
+                let id = vm.intern_bytes(b"=(load)")?;
+                vm.push_root(SlotVal::String(id))?;
+                id
+            }
         };
         let shown = chunk_id(vm.heap.string(name));
         let compiled = compile(&mut vm, source, name, &shown, prepaid)?;
@@ -658,22 +669,28 @@ fn run_module(vm: &mut Vm, name: &[u8], arg: Option<SlotVal>) -> Result<usize, L
             if chunk.len() > vm.limits.string_length {
                 return Err(vm.string_overflow());
             }
-            let source_name = vm.heap.intern(chunk.as_bytes())?;
-            match compile(vm, &source, source_name, &chunk_id(chunk.as_bytes()), 0)? {
+            let source_name = vm.intern_bytes(chunk.as_bytes())?;
+            let mut vm = vm.root_guard();
+            vm.push_root(SlotVal::String(source_name))?;
+            match compile(
+                &mut vm,
+                &source,
+                source_name,
+                &chunk_id(chunk.as_bytes()),
+                0,
+            )? {
                 Ok(function) => Ok(function),
                 Err((_, message)) => Err(vm.error(format_error_loading_module(name, &message))),
             }
         })?
     };
     let slot = vm.stack.len();
-    vm.push(function)?;
-    let count = match arg {
-        Some(value) => {
-            vm.push(value)?;
-            1
-        }
-        None => 0,
-    };
+    let count = usize::from(arg.is_some());
+    vm.reserve_stack_rooted(slot + 1 + count, &[function, arg.unwrap_or(SlotVal::Nil)])?;
+    vm.stack.push(function);
+    if let Some(value) = arg {
+        vm.stack.push(value);
+    }
     vm.call_value(slot, count)
 }
 
@@ -712,7 +729,7 @@ fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     let source_bytes = owned_source_capacity(&source);
     let compiled = vm.with_transient(source_bytes, |vm| {
-        let source_name = vm.heap.intern(chunk.as_bytes())?;
+        let source_name = vm.intern_bytes(chunk.as_bytes())?;
         let mut vm = vm.root_guard();
         vm.push_root(SlotVal::String(source_name))?;
         compile(
@@ -781,7 +798,7 @@ fn loader_host(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     let source_bytes = owned_source_capacity(&source);
     let compiled = vm.with_transient(source_bytes, |vm| {
-        let source_name = vm.heap.intern(chunk.as_bytes())?;
+        let source_name = vm.intern_bytes(chunk.as_bytes())?;
         let mut vm = vm.root_guard();
         vm.push_root(SlotVal::String(source_name))?;
         compile(
@@ -833,7 +850,7 @@ fn require(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let total = prefix_len.saturating_add(message.len());
                 vm.charge_fuel(fuel::copy_bytes(total))?;
                 crate::work::visit(crate::work::Work::Bytes, total);
-                vm.heap.add_transient(prefix_len)?;
+                vm.add_transient(prefix_len)?;
                 message.splice(0..0, prefix.into_bytes());
                 let err = vm.error(message);
                 vm.heap.release_transient(prefix_len);

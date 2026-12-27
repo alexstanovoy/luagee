@@ -14,8 +14,7 @@ fn four_slot_heap(cap: usize) -> Heap {
         heap.fuel.left, 1_000,
         "geometric growth has no fallback charge"
     );
-    assert_eq!(heap.tables.slots.len(), 4);
-    assert_eq!(heap.tables.slots.capacity(), 4);
+    assert_eq!(heap.tables.slot_capacity(), 4);
     heap
 }
 
@@ -23,8 +22,9 @@ fn four_slot_heap(cap: usize) -> Heap {
 fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
     let price =
         1 + (4 * TABLE_SIZE / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64;
-    // Cap = 500 -> ceiling = 625. Four live tables take 4 * 96 = 384 bytes, leaving room = 241 bytes:
-    // capped growth shares half the remaining room with sibling arenas, fitting (241 / 2) / 100 = 1 slot (4 -> 5).
+    // Cap = 500 -> ceiling = 625. Four live tables take 4 * 96 = 384 bytes plus 40 bytes of directory/free
+    // metadata (424 total), leaving room = 201 bytes: capped growth shares half the room with sibling arenas,
+    // fitting (201 / 2) / 100 = 1 slot (4 -> 5).
     let cap = 500;
     for initial in [price - 1, price] {
         let mut heap = four_slot_heap(cap);
@@ -37,9 +37,8 @@ fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
         );
         if initial == price {
             result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.tables.slots.capacity(), 5);
+            assert_eq!(heap.tables.slot_capacity(), 5);
             assert_eq!(heap.memory, before + TABLE_SIZE);
-            assert_eq!(heap.total_memory(), before + TABLE_SIZE);
         } else {
             assert!(matches!(
                 result,
@@ -49,8 +48,7 @@ fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
                 heap.memory, before,
                 "refused work cannot allocate or charge memory"
             );
-            assert_eq!(heap.tables.slots.capacity(), 4);
-            assert_eq!(heap.tables.slots.len(), 4);
+            assert_eq!(heap.tables.slot_capacity(), 4);
         }
     }
 }
@@ -87,14 +85,14 @@ fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
         );
         if initial == price {
             result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.strings.slots.capacity(), 5);
+            assert_eq!(heap.strings.slot_capacity(), 5);
         } else {
             assert!(matches!(
                 result,
                 Err(crate::LuaError::Limit(Limit::FuelPerCall))
             ));
             assert_eq!(heap.memory, before, "refused work counts no memory");
-            assert_eq!(heap.strings.slots.capacity(), 4);
+            assert_eq!(heap.strings.slot_capacity(), 4);
         }
     }
 }
@@ -142,8 +140,7 @@ fn table_arena_refuses_before_work_when_no_new_slot_fits() {
         "zero-growth refusal precedes relocation work"
     );
     assert_eq!(heap.memory, before);
-    assert_eq!(heap.tables.slots.capacity(), 4);
-    assert_eq!(heap.tables.slots.len(), 4);
+    assert_eq!(heap.tables.slot_capacity(), 4);
 }
 
 fn arena_caps() -> [usize; 3] {
@@ -301,12 +298,12 @@ fn vm_dense_numeric_writes_do_not_hash_array_keys() {
 
 #[test]
 fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
-    let mut arena = Arena::default();
+    let mut arena = Arena::<i32>::default();
     let original = arena.insert(17);
     arena.begin_collection();
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
     arena.end_sweep(0);
-    arena.slots[original.index() as usize].generation = u32::MAX - 1;
+    arena.slot_mut(original.index() as usize).generation = u32::MAX - 1;
     let last = arena.insert(29);
     assert_eq!(last.generation(), u32::MAX);
     arena.begin_collection();
@@ -319,7 +316,7 @@ fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
 
 #[test]
 fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
-    let mut arena = Arena::new(1);
+    let mut arena = Arena::<usize>::new(1);
     let mut handles = Vec::new();
     for i in 0..512 {
         handles.push(arena.insert(i));
@@ -327,11 +324,10 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
     let victim = handles[300];
     arena.begin_collection();
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
-    assert!(arena.shrinkable().is_some());
+    assert!(arena.reclaim_work(false).is_some());
     arena.shrink();
     arena.end_sweep(0);
-    assert_eq!(arena.slots.len(), 0);
-    assert_eq!(arena.slots.capacity(), 0);
+    assert_eq!(arena.slot_capacity(), 0);
     assert_eq!(arena.free.capacity(), 0);
     for i in 0..512 {
         let fresh = arena.insert(i);
@@ -342,7 +338,7 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
 
 #[test]
 fn try_get_rejects_condemned_slots_only_during_sweeping() {
-    let mut arena = Arena::new(1);
+    let mut arena = Arena::<i32>::new(1);
     let kept_early = arena.insert(10);
     let dead_early = arena.insert(20);
     let kept_late = arena.insert(30);
@@ -440,20 +436,32 @@ fn try_get_rejects_condemned_slots_only_during_sweeping() {
 }
 
 #[test]
-fn shrinking_an_arena_releases_even_a_short_empty_tail() {
-    let mut arena = Arena::new(1);
-    arena.slots.reserve_exact(128);
-    let handles: Vec<_> = (0..128).map(|value| arena.insert(value)).collect();
-    let last_live = handles[126];
+fn shrinking_an_arena_reclaims_interior_empty_pages_pinned_by_a_live_tail() {
+    let mut arena = Arena::<usize>::new(1);
+    let handles: Vec<_> = (0..1024).map(|value| arena.insert(value)).collect();
+    let tail_live = handles[1023];
+    let interior_victim = handles[100];
     arena.begin_collection();
-    arena.mark_black(last_live);
+    arena.mark_black(tail_live);
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
-    assert!(arena.shrinkable().is_some());
+    assert!(arena.reclaim_work(false).is_some());
     arena.shrink();
     arena.end_sweep(0);
-    assert_eq!(arena.slots.capacity(), 127);
-    assert_eq!(*arena.get(last_live), 126);
-    assert!(arena.shrinkable().is_none());
+    // Pages 0..7 (896 slots) are completely empty and dropped; only the final page (128 slots) remains.
+    assert_eq!(arena.slot_capacity(), 128);
+    assert_eq!(*arena.get(tail_live), 1023);
+    assert!(arena.reclaim_work(false).is_none());
+    // Re-allocating reuses interior page 0 with strictly higher generation than `interior_victim`.
+    for i in 0..128 {
+        let fresh = arena.insert(10_000 + i);
+        assert!(fresh.generation() > interior_victim.generation());
+    }
+    assert!(
+        arena
+            .try_get(interior_victim.with_owner(1), Phase::Idle)
+            .is_none()
+    );
+    assert_eq!(*arena.get(tail_live), 1023);
 }
 
 fn reused_arena_slot() -> (Arena<i32>, super::LocalHandle) {
@@ -523,7 +531,7 @@ fn vm_hash_storage_writes_keep_the_numeric_hash_counter_connected() {
 
 #[test]
 fn arena_unswept_and_is_sweep_done_track_sweep_progress() {
-    let mut arena = Arena::new(1);
+    let mut arena = Arena::<i32>::new(1);
     assert!(arena.is_sweep_done());
     for i in 0..4 {
         arena.insert(i);
@@ -552,6 +560,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     let mut arena: Arena<usize> = Arena::new(1);
     let mut memory = 0usize;
     let mut gc_alloc = 0usize;
+    let mut slack = 0usize;
     let ceiling = 1 << 20;
     let mut fuel = luagee_core::Fuel {
         left: 10_000,
@@ -568,6 +577,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
             &mut arena,
             &mut memory,
             &mut gc_alloc,
+            &mut slack,
             total,
             ceiling,
             &mut fuel,
@@ -586,6 +596,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
             &mut arena,
             &mut memory,
             &mut gc_alloc,
+            &mut slack,
             total,
             ceiling,
             &mut fuel,
@@ -597,6 +608,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     }
     arena.begin_collection();
     arena.sweep(2, |_| object_bytes, |_, _| {});
+    slack = arena.storage_bytes(slot_bytes);
     assert_eq!(arena.swept_cursor(), 2);
 
     // 2) Sweeping with recycled slot index < swept_cursor (free list has 0, 1): adds object_bytes.
@@ -606,6 +618,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut arena,
         &mut memory,
         &mut gc_alloc,
+        &mut slack,
         total,
         ceiling,
         &mut fuel,
@@ -623,6 +636,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut arena,
         &mut memory,
         &mut gc_alloc,
+        &mut slack,
         total,
         ceiling,
         &mut fuel,
@@ -639,6 +653,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut arena,
         &mut memory,
         &mut gc_alloc,
+        &mut slack,
         total,
         ceiling,
         &mut fuel,
@@ -652,6 +667,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
 
     // Also test exact boundary index == swept_cursor (swept_cursor == 0 on fresh collection after appending at 0).
     let mut fresh: Arena<usize> = Arena::new(1);
+    let mut fresh_slack = 0usize;
     fresh.begin_collection();
     assert_eq!(fresh.swept_cursor(), 0);
     swept_delta = 0;
@@ -660,6 +676,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut fresh,
         &mut memory,
         &mut gc_alloc,
+        &mut fresh_slack,
         total,
         ceiling,
         &mut fuel,
@@ -674,6 +691,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     // 4) Sweeping after arena.end_sweep() (is_sweep_done() == true): adds reserve_bytes (exact, no double-count).
     arena.sweep(usize::MAX, |_| object_bytes, |_, _| {});
     arena.end_sweep(slot_bytes);
+    slack = arena.storage_bytes(slot_bytes);
     assert!(arena.is_sweep_done());
     swept_delta = 0;
     let mem_before = memory;
@@ -682,6 +700,7 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut arena,
         &mut memory,
         &mut gc_alloc,
+        &mut slack,
         total,
         ceiling,
         &mut fuel,
@@ -718,6 +737,7 @@ fn alloc_in_arena_and_record_swept_delta_for_table_clones() {
     heap.tables.keep(retained);
     heap.phase = Phase::Sweeping;
     heap.tables.sweep(2, |table| table.bytes(), |_, _| {});
+    heap.refresh_arena_slack();
 
     let recycled = heap
         .clone_table(source, 0, 0)
@@ -727,21 +747,23 @@ fn alloc_in_arena_and_record_swept_delta_for_table_clones() {
     assert_eq!(heap.swept_delta, TABLE_SIZE);
 
     heap.tables.sweep(1, |table| table.bytes(), |_, _| {});
+    heap.refresh_arena_slack();
     let cursor = heap.tables.swept_cursor();
     let at_cursor = heap.clone_table(source, 0, 0).expect("clone at cursor");
     assert_eq!(at_cursor.index() as usize, cursor);
     assert_eq!(heap.swept_delta, TABLE_SIZE);
 
     heap.tables.sweep(1, |table| table.bytes(), |_, _| {});
+    heap.refresh_arena_slack();
     assert!(heap.tables.is_swept());
     heap.tables.end_sweep(TABLE_SIZE);
-    let cap_before = heap.tables.slots.capacity();
+    let cap_before = heap.tables.slot_capacity();
     let memory_before = heap.memory;
     let delta_before = heap.swept_delta;
     heap.clone_table(source, 0, 0)
         .expect("clone after table sweep completes");
     assert!(
-        heap.tables.slots.capacity() > cap_before,
+        heap.tables.slot_capacity() > cap_before,
         "this clone grows the arena"
     );
     let charged = heap.memory - memory_before;

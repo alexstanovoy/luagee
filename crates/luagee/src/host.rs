@@ -338,11 +338,27 @@ impl Vm {
         for &value in args {
             self.validate(value)?;
         }
-        self.push(SlotVal::from_validated(function))?;
-        for &value in args {
-            self.push(SlotVal::from_validated(value))?;
+        let needed = self.stack.len() + 1 + args.len();
+        if needed > self.stack.capacity() {
+            self.push_host_args_slow(function, args)?;
+        } else {
+            self.stack.push(SlotVal::from_validated(function));
+            for &value in args {
+                self.stack.push(SlotVal::from_validated(value));
+            }
         }
         self.call_value(slot, args.len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_host_args_slow(&mut self, function: Value, args: &[Value]) -> Result<(), LuaError> {
+        let mut slots = Vec::with_capacity(1 + args.len());
+        slots.push(SlotVal::from_validated(function));
+        for &value in args {
+            slots.push(SlotVal::from_validated(value));
+        }
+        self.push_slot_vec(slots)
     }
 
     pub(crate) fn validate_opt_table(
@@ -448,7 +464,7 @@ impl Vm {
         self.heap.cap = limits.memory;
         self.heap.ceiling_dirty = self.heap.total_memory() > self.heap.ceiling();
         if self.heap.phase == Phase::Idle && !self.gc_requested {
-            self.gc_threshold = self.next_runway(self.heap.total_memory(), self.heap.memory);
+            self.gc_threshold = self.next_runway(self.heap.memory);
         }
         self.tick_fuel = limits.fuel_per_tick;
         let call_cap = limits.fuel_per_call.min(limits.fuel_per_tick);
@@ -466,10 +482,10 @@ impl Vm {
         self.heap.rekey(keys.hash);
     }
 
-    /// Accounted heap memory in bytes.
+    /// Total tracked bytes currently held by the interpreter (live/unswept objects plus retained arena storage).
     #[must_use]
     pub fn memory(&self) -> usize {
-        self.heap.memory
+        self.heap.total_memory()
     }
 
     /// Fuel remaining in the current call budget.
@@ -598,7 +614,6 @@ impl Vm {
         array: usize,
         hash: usize,
     ) -> Result<TableId, LuaError> {
-        self.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
         let id = self.allocate_table(array, hash)?;
         Ok(self.to_table_id(id))
     }
@@ -1168,7 +1183,7 @@ impl Vm {
                         vm.yielding = false;
                         return Err(vm.error(crate::vm::YIELD_BOUNDARY_ERROR));
                     }
-                    if vm.gc_requested || vm.heap.memory > vm.heap.cap {
+                    if vm.gc_requested || vm.heap.total_memory() > vm.heap.cap {
                         vm.tidy_between_calls()?;
                     }
                     let owner = vm.owner;

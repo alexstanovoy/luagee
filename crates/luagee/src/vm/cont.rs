@@ -208,7 +208,41 @@ impl Continuation {
     /// GC-traceable values held inside this continuation. Observed namespaces are weak handles.
     #[inline]
     pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 4] {
+        self.kind.gc_roots()
+    }
+
+    /// Extra heap bytes owned by boxed continuation payloads (beyond `CONT_BYTES`).
+    #[inline]
+    pub(crate) fn extra_bytes(&self) -> usize {
         match &self.kind {
+            ContKind::Protect { .. }
+            | ContKind::MetaAssign { .. }
+            | ContKind::MetaSelf { .. }
+            | ContKind::MetaDiscard { .. }
+            | ContKind::MetaCompare { .. }
+            | ContKind::MetaConcat { .. } => 0,
+            ContKind::TableMove(_) => TABLE_MOVE_CONT_BYTES,
+            ContKind::TableForeach(_) => FOREACH_CONT_BYTES,
+            ContKind::TableForeachi(_) => FOREACHI_CONT_BYTES,
+            ContKind::TableSort(s) => SORT_CONT_BYTES + s.ranges_charged,
+            ContKind::StringGsub(g) => {
+                GSUB_CONT_BYTES
+                    + g.out_charged
+                    + usize::from(g.compiled.is_some()) * ANALYZED_PATTERN_BYTES
+            }
+        }
+    }
+
+    /// Reports a missing table read if an `__index` continuation is unwound by an error.
+    pub(crate) fn report_missing_on_error(&self, vm: &Vm) {
+        self.kind.report_missing_on_error(vm);
+    }
+}
+
+impl ContKind {
+    #[inline]
+    pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 4] {
+        match self {
             ContKind::Protect { handler, .. } => [Some(*handler), None, None, None],
             ContKind::MetaAssign { missing, .. } => {
                 [missing.map(|(_, k)| SlotVal::String(k)), None, None, None]
@@ -252,35 +286,6 @@ impl Continuation {
         }
     }
 
-    /// Extra heap bytes owned by boxed continuation payloads (beyond `CONT_BYTES`).
-    #[inline]
-    pub(crate) fn extra_bytes(&self) -> usize {
-        match &self.kind {
-            ContKind::Protect { .. }
-            | ContKind::MetaAssign { .. }
-            | ContKind::MetaSelf { .. }
-            | ContKind::MetaDiscard { .. }
-            | ContKind::MetaCompare { .. }
-            | ContKind::MetaConcat { .. } => 0,
-            ContKind::TableMove(_) => TABLE_MOVE_CONT_BYTES,
-            ContKind::TableForeach(_) => FOREACH_CONT_BYTES,
-            ContKind::TableForeachi(_) => FOREACHI_CONT_BYTES,
-            ContKind::TableSort(s) => SORT_CONT_BYTES + s.ranges_charged,
-            ContKind::StringGsub(g) => {
-                GSUB_CONT_BYTES
-                    + g.out_charged
-                    + usize::from(g.compiled.is_some()) * ANALYZED_PATTERN_BYTES
-            }
-        }
-    }
-
-    /// Reports a missing table read if an `__index` continuation is unwound by an error.
-    pub(crate) fn report_missing_on_error(&self, vm: &Vm) {
-        self.kind.report_missing_on_error(vm);
-    }
-}
-
-impl ContKind {
     pub(crate) fn report_missing_on_error(&self, vm: &Vm) {
         let missing = match self {
             ContKind::MetaAssign { missing, .. } | ContKind::MetaSelf { missing, .. } => *missing,
@@ -400,8 +405,12 @@ impl Vm {
         args: &[SlotVal],
     ) -> Result<(), LuaError> {
         let needed = call_slot + 1 + args.len();
-        self.set_stack(call_slot)?;
-        self.reserve_stack(needed)?;
+        self.reserve_stack_rooted_pair(needed, callee, args)?;
+        if self.stack.len() < call_slot {
+            self.stack.resize(call_slot, SlotVal::Nil);
+        } else {
+            self.stack.truncate(call_slot);
+        }
         self.stack.push(callee);
         self.stack.extend_from_slice(args);
         Ok(())
@@ -423,11 +432,18 @@ impl Vm {
     ) -> Result<CallStep, LuaError> {
         let call_slot = self.meta_call_slot();
         let site = CallSite::Meta { event };
-        if let Err(err) = self.stage_call(call_slot, handler, args) {
-            cont_kind.report_missing_on_error(self);
-            return Err(err);
+        let mut cont_roots = [SlotVal::Nil; 4];
+        let mut cont_roots_len = 0usize;
+        for root in cont_kind.gc_roots().into_iter().flatten() {
+            cont_roots[cont_roots_len] = root;
+            cont_roots_len += 1;
         }
-        let (function, count) = match self.callable(call_slot, args.len()) {
+        let stage_res = {
+            let mut vm = self.oom_root_guard(&cont_roots[..cont_roots_len]);
+            vm.stage_call(call_slot, handler, args)
+                .and_then(|()| vm.callable(call_slot, args.len()))
+        };
+        let (function, count) = match stage_res {
             Ok(resolved) => resolved,
             Err(err) => {
                 cont_kind.report_missing_on_error(self);
@@ -633,15 +649,31 @@ impl Vm {
                 }
                 let start_slot = base + usize::from(start);
                 let end_slot = base + usize::from(current);
-                accumulated = self.retry_oom_rooted(accumulated, |vm| {
+                accumulated = {
+                    let mut vm = self.oom_root_guard(&[accumulated]);
+                    let mut hint = match accumulated {
+                        SlotVal::String(s) => vm.heap.string(s).len(),
+                        SlotVal::Number(_) => 24,
+                        _ => 0,
+                    };
+                    for j in start_slot..end_slot {
+                        hint = hint.saturating_add(match vm.stack[j] {
+                            SlotVal::String(s) => vm.heap.string(s).len(),
+                            SlotVal::Number(_) => 24,
+                            _ => 0,
+                        });
+                    }
                     vm.with_buf(|vm, buf| {
+                        if hint <= vm.limits.string_length {
+                            buf.reserve_exact(vm, hint)?;
+                        }
                         for j in start_slot..end_slot {
                             buf.extend_value(vm, vm.stack[j])?;
                         }
                         buf.extend_value(vm, accumulated)?;
                         vm.new_string_slot(buf.as_slice())
-                    })
-                })?;
+                    })?
+                };
                 current = start;
             } else {
                 let mut handler = self.metamethod(left, self.names.concat);
@@ -663,16 +695,20 @@ impl Vm {
                     return Err(self.locate(err, Some(caller.pc)));
                 }
                 let next_current = current - 1;
-                self.push_cont(Continuation {
-                    depth: self.frames.len(),
-                    kind: ContKind::MetaConcat {
-                        top,
-                        dst,
-                        first,
-                        current: next_current,
-                    },
-                })?;
-                self.stage_call(call_slot, handler, &[left, accumulated])?;
+                let depth = self.frames.len();
+                {
+                    let mut vm = self.oom_root_guard(&[handler, left, accumulated]);
+                    vm.push_cont(Continuation {
+                        depth,
+                        kind: ContKind::MetaConcat {
+                            top,
+                            dst,
+                            first,
+                            current: next_current,
+                        },
+                    })?;
+                    vm.stage_call(call_slot, handler, &[left, accumulated])?;
+                }
                 return Ok(Trampoline::Dispatch {
                     slot: call_slot,
                     count: 2,
@@ -814,8 +850,8 @@ impl Vm {
                         .conts
                         .last()
                         .is_some_and(|c| c.depth == self.frames.len());
+                self.reserve_stack_rooted(slot + 2, &[handler, value])?;
                 self.stack.truncate(slot);
-                self.reserve_stack(slot + 2)?;
                 self.stack.push(handler);
                 self.stack.push(value);
                 return Ok(Trampoline::Dispatch {
@@ -874,15 +910,19 @@ impl Vm {
                             target,
                             call_slot,
                         });
-                        self.push_cont(Continuation {
-                            depth: self.frames.len(),
-                            kind: ContKind::TableMove(cont),
-                        })?;
-                        self.stage_call(
-                            call_slot,
-                            eq_handler,
-                            &[SlotVal::Table(destination), SlotVal::Table(source)],
-                        )?;
+                        let depth = self.frames.len();
+                        {
+                            let mut vm = self.oom_root_guard(&[eq_handler]);
+                            vm.push_cont(Continuation {
+                                depth,
+                                kind: ContKind::TableMove(cont),
+                            })?;
+                            vm.stage_call(
+                                call_slot,
+                                eq_handler,
+                                &[SlotVal::Table(destination), SlotVal::Table(source)],
+                            )?;
+                        }
                         return Ok(Trampoline::Dispatch {
                             slot: call_slot,
                             count: 2,
@@ -1449,7 +1489,12 @@ impl Vm {
         right: SlotVal,
     ) -> Result<(), LuaError> {
         // The callback may mutate the table and reuse its own argument registers.
-        self.set_stack(call_slot)?;
+        self.reserve_stack_rooted(call_slot, &[left, right])?;
+        if self.stack.len() < call_slot {
+            self.stack.resize(call_slot, SlotVal::Nil);
+        } else {
+            self.stack.truncate(call_slot);
+        }
         self.stack[call_slot - 3] = left;
         self.stack[call_slot - 2] = right;
         Ok(())
@@ -1814,17 +1859,30 @@ impl Vm {
                 }
             }
             new_cap = new_cap.min(self.limits.string_length).max(total);
-            let room = self.heap.room_to_ceiling();
-            let want_delta = new_cap.saturating_sub(cur_charged);
-            if want_delta > room {
-                let min_delta = total.saturating_sub(cur_charged);
-                if min_delta > room {
-                    return Err(LuaError::Limit(Limit::Memory));
+            let target_cap = new_cap;
+            let new_cap = self.retry_oom(|vm| {
+                let room = vm.heap.room_to_ceiling();
+                let want_delta = target_cap.saturating_sub(cur_charged);
+                let chosen = if want_delta > room {
+                    let min_delta = total.saturating_sub(cur_charged);
+                    if min_delta > room {
+                        return Err(LuaError::Limit(Limit::Memory));
+                    }
+                    total
+                } else {
+                    target_cap
+                };
+                let delta = chosen.saturating_sub(cur_charged);
+                if delta > 0 {
+                    vm.heap.charge(delta)?;
+                    if vm.is_current_thread_swept() {
+                        vm.heap.swept_delta = vm.heap.swept_delta.saturating_add(delta);
+                    }
+                    vm.cont_extra = vm.cont_extra.saturating_add(delta);
+                    vm.stack_charged = vm.stack_charged.saturating_add(delta);
                 }
-                new_cap = total;
-            }
-            let delta = new_cap.saturating_sub(cur_charged);
-            self.charge_cont_extra(delta)?;
+                Ok(chosen)
+            })?;
             if let Some(Continuation {
                 kind: ContKind::StringGsub(g),
                 ..
@@ -2128,10 +2186,9 @@ impl Vm {
         results: &[SlotVal],
         want: i32,
     ) -> Result<(), LuaError> {
+        self.reserve_stack_rooted(slot + results.len(), results)?;
         self.stack.truncate(slot);
-        for &v in results {
-            self.push(v)?;
-        }
+        self.stack.extend_from_slice(results);
         self.place_results(slot, results.len(), slot, want)
     }
 
@@ -2213,7 +2270,7 @@ impl Vm {
                         _ => SlotVal::Nil,
                     };
                     if handler.is_nil() {
-                        let written = self.raw_set_checked_retry(t, key, value)?;
+                        let written = self.raw_set_checked(t, key, value)?;
                         return Ok(SetIndexStep::Written(written));
                     }
                     handler

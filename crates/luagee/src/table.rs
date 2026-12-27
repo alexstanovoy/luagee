@@ -122,12 +122,22 @@ pub(crate) enum NextError {
 impl Table {
     /// An empty table with room for `array` array items and `hash` other keys; it holds `planned_bytes(array, hash)`.
     pub(crate) fn with_capacity(array: usize, hash: usize) -> Table {
+        let cap = Self::hash_capacity(hash).expect("a table's planned storage is addressable");
+        let table = Self::with_hash_capacity(array, cap);
+        debug_assert_eq!(
+            table.bytes(),
+            Self::planned_bytes(array, hash).expect("planned bytes")
+        );
+        table
+    }
+
+    /// An empty table with exact power-of-two hash slot count `hash_cap` (0 or power of two >= 4).
+    pub(crate) fn with_hash_capacity(array: usize, hash_cap: usize) -> Table {
         #[cfg(test)]
         tests::note_storage_construction();
-        let cap = Self::hash_capacity(hash).expect("a table's planned storage is addressable");
-        let table = Table {
+        Table {
             array: Vec::with_capacity(array),
-            entries: vec![Entry::EMPTY; cap],
+            entries: vec![Entry::EMPTY; hash_cap],
             metatable: None,
             hash_len: 0,
             next_hint: Cell::new(0),
@@ -135,12 +145,7 @@ impl Table {
             tmcache: Cell::new(0),
             meta_mode: WeakMode::Strong,
             proxy_meta: false,
-        };
-        debug_assert_eq!(
-            table.bytes(),
-            Self::planned_bytes(array, hash).expect("planned bytes")
-        );
-        table
+        }
     }
 
     /// Builds a record table directly from distinct string keys and values (skipping nil values so
@@ -182,6 +187,23 @@ impl Table {
         crate::heap::TABLE_SIZE
             .checked_add(array.checked_mul(SLOT_BYTES)?)?
             .checked_add(cap.checked_mul(ENTRY_BYTES)?)
+    }
+
+    /// The bytes `clone_compact(array_end, live_hash)` will hold, sizing hash capacity with `rehash_hash_capacity`
+    /// so cloning a full `2^k`-entry table leaves 25% free growth slack before the next insert.
+    pub(crate) fn planned_clone_bytes(array_end: usize, live_hash: usize) -> Option<usize> {
+        let cap = Self::clone_hash_capacity(live_hash)?;
+        crate::heap::TABLE_SIZE
+            .checked_add(array_end.checked_mul(SLOT_BYTES)?)?
+            .checked_add(cap.checked_mul(ENTRY_BYTES)?)
+    }
+
+    /// Hash slot count for a cloned table: 0 when empty, otherwise `rehash_hash_capacity(live_hash, 0)`.
+    fn clone_hash_capacity(live_hash: usize) -> Option<usize> {
+        if live_hash == 0 {
+            return Some(0);
+        }
+        luagee_core::table::rehash_hash_capacity(live_hash, 0)
     }
 
     /// The power-of-two entry/bucket capacity reserved for `hash` keys: none for none, else at least 4.
@@ -904,6 +926,28 @@ impl Table {
         self.tmcache.set(0);
     }
 
+    /// Releases oversized hash storage when every populated entry has been scrubbed (`key == Nil && value == Nil`)
+    /// by weak-key collection, preventing weak-key tables from permanently retaining dead tombstone storage.
+    pub(crate) fn release_scrubbed_hash(&mut self) -> usize {
+        if self.entries.len() < 128 {
+            return 0;
+        }
+        let used = self.hash_len as usize;
+        if self.entries[..used]
+            .iter()
+            .any(|e| !e.key.is_nil() || !e.value.is_nil())
+        {
+            return 0;
+        }
+        let freed = self.entries.capacity() * ENTRY_BYTES;
+        self.entries = Vec::new();
+        self.hash_len = 0;
+        self.next_hint.set(0);
+        self.index_slot.set(0);
+        self.tmcache.set(0);
+        freed
+    }
+
     /// How many slots the table holds, set or not: the work of clearing it.
     pub(crate) fn slots(&self) -> usize {
         self.array.len() + self.hash_len as usize
@@ -1083,10 +1127,12 @@ impl Table {
         Some((array_end, live_hash, visited))
     }
 
-    /// Creates a shallow copy with exact planned capacity `(array_end, live_hash)`, preserving insertion order and
+    /// Creates a shallow copy with planned clone capacity (`rehash_hash_capacity`), preserving insertion order and
     /// hashes, without copying the metatable.
     pub(crate) fn clone_compact(&self, array_end: usize, live_hash: usize) -> Table {
-        let mut dst = Table::with_capacity(array_end, live_hash);
+        let cap = Self::clone_hash_capacity(live_hash)
+            .expect("a cloned table's planned storage is addressable");
+        let mut dst = Table::with_hash_capacity(array_end, cap);
         if array_end > 0 {
             dst.array.extend_from_slice(&self.array[..array_end]);
         }

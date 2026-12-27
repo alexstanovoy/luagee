@@ -46,10 +46,9 @@ impl Vm {
         self.charge_fuel(4)?;
         crate::work::visit(crate::work::Work::Steps, 4);
         let slot = self.stack.len();
-        self.push(function)?;
-        for &arg in args {
-            self.push(arg)?;
-        }
+        self.reserve_stack_rooted_pair(slot + 1 + args.len(), function, args)?;
+        self.stack.push(function);
+        self.stack.extend_from_slice(args);
         let count = self.call_value_as(slot, args.len(), site)?;
         let result = if count > 0 {
             self.stack[slot]
@@ -216,7 +215,7 @@ impl Vm {
                 return Err(self.call_error(value));
             }
             self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / VALUES_PER_FUEL as u64))?;
-            self.reserve_stack(self.stack.len() + 1)?;
+            self.reserve_stack_rooted(self.stack.len() + 1, &[handler])?;
             self.stack.insert(slot, handler);
         }
         Err(self.error("loop in __call"))
@@ -563,25 +562,30 @@ impl Vm {
                 }
                 self.stack.truncate(needed);
             } else {
+                self.reserve_stack_rooted(needed, &[fn_root])?;
                 self.stack.truncate(filled);
-                self.retry_oom_rooted(fn_root, |vm| vm.set_stack(needed))?;
+                self.stack.resize(needed, SlotVal::Nil);
             }
             (first, (0, 0))
         } else {
             let base = first + count;
-            self.retry_oom_rooted(fn_root, |vm| vm.set_stack(base + given))?;
+            let needed = base + usize::from(registers).max(given);
+            self.reserve_stack_rooted(needed, &[fn_root])?;
+            self.stack.resize(base + given, SlotVal::Nil);
             for i in 0..given {
                 self.stack[base + i] = self.stack[first + i];
             }
             self.stack.truncate(base + given);
-            self.retry_oom_rooted(fn_root, |vm| vm.set_stack(base + usize::from(registers)))?;
+            self.stack
+                .resize(base + usize::from(registers), SlotVal::Nil);
             (
                 base,
                 (first + params.min(count), count.saturating_sub(params)),
             )
         };
         if self.frames.len() == self.frames.capacity() {
-            self.retry_oom_rooted(fn_root, Vm::reserve_frame)?;
+            let mut vm = self.oom_root_guard(&[fn_root]);
+            vm.reserve_frame()?;
         }
         self.frames.push(Frame {
             function,
@@ -729,7 +733,7 @@ impl Vm {
         match self.protect(|vm| vm.call_meta(handler, &[error])) {
             Ok(Ok(value)) => Ok((value, false)),
             Ok(Err(_)) => Ok((
-                SlotVal::String(self.heap.intern(b"error in error handling")?),
+                SlotVal::String(self.intern_bytes(b"error in error handling")?),
                 true,
             )),
             Err(limit) => Err(limit),
@@ -788,9 +792,10 @@ impl Vm {
 
     /// Puts `false, value` where the protected call sat, as its caller wants, and gives the caller its registers back.
     fn finish_protected(&mut self, slot: usize, value: SlotVal, want: i32) -> Result<(), LuaError> {
+        self.reserve_stack_rooted(slot + 2, &[value])?;
         self.stack.truncate(slot);
-        self.push(SlotVal::Boolean(false))?;
-        self.push(value)?;
+        self.stack.push(SlotVal::Boolean(false));
+        self.stack.push(value);
         self.place_results(slot, 2, slot, want)?;
         let has_waiting_cont = self.conts.len() > self.exec_cont_base
             && self

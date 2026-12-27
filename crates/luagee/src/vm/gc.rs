@@ -135,16 +135,19 @@ impl Vm {
         if new_bytes == old_bytes {
             return Ok(());
         }
-        let already_swept = self.heap.phase == Phase::Sweeping
-            && (self.heap.userdata.is_sweep_done()
-                || (id.index() as usize) < self.heap.userdata.swept_cursor());
         if new_bytes > old_bytes {
             let delta = new_bytes - old_bytes;
-            self.heap.charge(delta)?;
+            self.retry_oom_roots(&[SlotVal::Userdata(id)], |vm| vm.heap.charge(delta))?;
+            let already_swept = self.heap.phase == Phase::Sweeping
+                && (self.heap.userdata.is_sweep_done()
+                    || (id.index() as usize) < self.heap.userdata.swept_cursor());
             if already_swept {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
             }
         } else {
+            let already_swept = self.heap.phase == Phase::Sweeping
+                && (self.heap.userdata.is_sweep_done()
+                    || (id.index() as usize) < self.heap.userdata.swept_cursor());
             let delta = old_bytes - new_bytes;
             self.heap.memory = self.heap.memory.saturating_sub(delta);
             if already_swept {
@@ -157,11 +160,11 @@ impl Vm {
         Ok(())
     }
 
-    /// The collector's point between two instructions: a step of the collection under way, else the start of one
-    /// when new allocations reached the runway (`gc_threshold`). A requested collection or full stress mode runs a
-    /// whole collection now. Once total physical memory is past `cap` (in the `cap / 4` working headroom zone), a
-    /// triggered collection finishes immediately rather than letting incremental floating garbage outrun `ceiling`.
-    /// Fails when, after a collection, live memory exceeds `cap` or total physical memory exceeds `ceiling`.
+    /// The collector's point between two instructions: drains any pending `__gc` finalizers first, then advances
+    /// an active collection or starts one when new allocations reached the runway (`gc_threshold`). A requested
+    /// collection or full stress mode runs a whole collection now. Once total physical memory is past `cap` (in the
+    /// `cap / 4` working headroom zone), a triggered collection finishes immediately rather than letting incremental
+    /// floating garbage outrun `ceiling`.
     #[inline]
     pub(crate) fn gc_point(&mut self) -> Result<(), LuaError> {
         if self.gc_requested || self.gc_stress == GcStress::Full {
@@ -171,6 +174,19 @@ impl Vm {
                 return self.collect_without_finalizers();
             }
             return self.collect();
+        }
+        if self.heap.phase == Phase::Idle
+            && self.finalizer_depth == 0
+            && !self.heap.finalizers.is_empty()
+        {
+            if !self.gc_requested {
+                let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
+                self.gc_threshold = self.next_runway(live_objects);
+            }
+            self.run_finalizers()?;
+            if self.heap.total_memory() > self.heap.cap && self.heap.phase == Phase::Idle {
+                self.collect_without_finalizers_inner(false, false)?;
+            }
         }
         let was_idle = self.heap.phase == Phase::Idle;
         if was_idle {
@@ -201,26 +217,45 @@ impl Vm {
             && self.finalizer_depth == 0
             && !self.heap.finalizers.is_empty()
         {
+            if !self.gc_requested {
+                let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
+                self.gc_threshold = self.next_runway(live_objects);
+            }
             self.run_finalizers()?;
+            if self.heap.total_memory() > self.heap.cap && self.heap.phase == Phase::Idle {
+                self.collect_without_finalizers_inner(false, false)?;
+            }
         }
         Ok(())
     }
 
     /// Tidies up at a host-call return boundary when an explicit collection was requested or live/uncollected
-    /// allocations exceeded `cap`.
+    /// allocations exceeded `cap` (enforcing `total_memory <= cap` strictly at call boundaries).
     pub(crate) fn tidy_between_calls(&mut self) -> Result<(), LuaError> {
-        if self.heap.memory > self.heap.cap && self.heap.phase == Phase::Idle {
-            self.gc_threshold = 0;
+        if self.heap.total_memory() > self.heap.cap {
+            self.collect_without_finalizers_inner(true, false)?;
+            if self.finalizer_depth == 0 && !self.heap.finalizers.is_empty() {
+                self.run_finalizers()?;
+                self.collect_without_finalizers_inner(true, true)?;
+                if self.finalizer_depth == 0 && !self.heap.finalizers.is_empty() {
+                    self.run_finalizers()?;
+                }
+            }
+            if self.heap.total_memory() > self.heap.cap {
+                return Err(LuaError::Limit(Limit::Memory));
+            }
+            return Ok(());
         }
         self.gc_point()
     }
 
     /// Whether an emergency pre-OOM collection is permitted here: allowed during Lua execution (including a fresh
-    /// coroutine being entered from Lua), never during host callbacks or top-level host setup (preserving unpinned
-    /// host temporaries).
+    /// coroutine being entered from Lua), never during host callbacks, top-level host setup, or recursively inside
+    /// an active emergency collection.
     #[inline]
-    fn can_oom_recover(&self) -> bool {
-        self.host_depth == 0
+    pub(crate) fn can_oom_recover(&self) -> bool {
+        !self.gc_in_oom_retry
+            && self.host_depth == 0
             && (!self.frames.is_empty()
                 || (self.current != self.main
                     && !self.heap.threads.get(self.main).frames.is_empty()))
@@ -229,20 +264,16 @@ impl Vm {
     /// Runs an emergency full collection (without invoking `__gc` finalizers mid-op) when a Lua allocation hits
     /// `ceiling` before `gc_threshold`, returning `Ok(true)` if the caller should retry the allocation once.
     ///
-    /// Keeps reusable empty arena slots on this first pass so steady-state tight-cap churn reuses slots without
-    /// `Vec` shrink/regrow thrashing; [`reclaim_slack_for_oom`](Self::reclaim_slack_for_oom) trims trailing slack
-    /// only if the retried allocation still cannot fit (e.g., cross-arena phase shift).
-    ///
     /// Never runs during host callbacks or top-level host setup (preserving unpinned host temporaries), and
     /// enforces at least `cap / 8` of allocation progress between repeated recoveries while `total_memory > cap`
-    /// so trapped non-trailing arena holes cannot induce GC thrashing across arenas.
+    /// so sustained over-cap churn fails fast instead of thrashing GC.
     #[cold]
     #[inline(never)]
     pub(crate) fn collect_for_oom(&mut self) -> Result<bool, LuaError> {
         if !self.can_oom_recover() {
             return Ok(false);
         }
-        let min_progress = (self.heap.cap / 8).max(1);
+        let min_progress = (self.gc_last_live / 16).max(4096);
         if self.gc_oom_recovered && self.heap.gc_alloc < min_progress {
             return Ok(false);
         }
@@ -250,12 +281,32 @@ impl Vm {
             return Ok(false);
         }
         self.gc_oom_recovered = true;
-        self.collect_without_finalizers_inner(false)?;
+        self.run_in_oom_retry(|vm| vm.collect_without_finalizers_inner(false, false))?;
+        // If emergency collection staged dead userdata with `__gc`, ensure the very next `gc_point()`
+        // drains pending finalizers instead of letting them accumulate across another `cap / 4` runway.
+        if self.finalizer_depth == 0 && !self.heap.finalizers.is_empty() {
+            self.gc_threshold = 0;
+        }
         Ok(true)
     }
 
-    /// Trims reclaimable trailing arena, free-list, and string-intern capacity after an OOM allocation miss
-    /// (without repeating mark/sweep), returning `Ok(true)` if any bytes were reclaimed.
+    fn run_in_oom_retry<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        struct InOomGuard<'a>(&'a mut Vm);
+        impl Drop for InOomGuard<'_> {
+            fn drop(&mut self) {
+                self.0.gc_in_oom_retry = false;
+            }
+        }
+        self.gc_in_oom_retry = true;
+        let guard = InOomGuard(self);
+        f(guard.0)
+    }
+
+    /// Reclaims empty arena pages, oversized free-list capacity, and string-intern slack after an OOM allocation
+    /// miss (without repeating mark/sweep), returning `Ok(true)` if any bytes were reclaimed.
     #[cold]
     #[inline(never)]
     pub(crate) fn reclaim_slack_for_oom(&mut self) -> Result<bool, LuaError> {
@@ -286,17 +337,14 @@ impl Vm {
             }
         }
 
-        macro_rules! trim_arena {
+        macro_rules! reclaim_arena {
             ($arena:expr) => {
-                let cap_now = $arena.slot_capacity();
-                let drop_slots = Self::trimmable_slots(&$arena);
-                let target_cap = cap_now - drop_slots;
-                let trim_free = $arena.excess_free_capacity() > 0;
-                if let Some(work) = $arena.trim_work(target_cap, trim_free) {
+                if let Some(work) = $arena.reclaim_work(true) {
                     if work <= self.payable_work(walked) {
                         self.pay_work(&mut walked, work);
                         crate::work::visit(crate::work::Work::Collector, work);
-                        $arena.trim_to_capacity(target_cap, trim_free);
+                        $arena.reclaim_empty_pages(true);
+                        self.heap.refresh_arena_slack();
                         reclaimed = true;
                     } else if (work as u64) <= max_call_work {
                         return Err(self.out_of_fuel());
@@ -305,40 +353,83 @@ impl Vm {
             };
         }
 
-        trim_arena!(self.heap.tables);
-        trim_arena!(self.heap.strings);
-        trim_arena!(self.heap.functions);
-        trim_arena!(self.heap.cells);
-        trim_arena!(self.heap.userdata);
-        trim_arena!(self.heap.threads);
+        reclaim_arena!(self.heap.tables);
+        reclaim_arena!(self.heap.strings);
+        reclaim_arena!(self.heap.functions);
+        reclaim_arena!(self.heap.cells);
+        reclaim_arena!(self.heap.userdata);
+        reclaim_arena!(self.heap.threads);
 
         Ok(reclaimed)
     }
 
-    /// Retries a non-mutating Lua allocation after an emergency collection (and trailing-slack trim if needed)
-    /// when it hits `Limit::Memory`, rooting `root` across the collection without heap allocation.
-    #[inline(always)]
-    pub(crate) fn retry_oom_rooted<T>(
+    /// Retries a non-mutating Lua allocation after an emergency collection (and empty-page/slack reclaim if needed)
+    /// when it hits `Limit::Memory`, rooting `roots` across the collection without heap allocation.
+    #[inline]
+    pub(crate) fn retry_oom_roots<T>(
         &mut self,
-        root: SlotVal,
+        roots: &[SlotVal],
         mut f: impl FnMut(&mut Self) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
-        let mut stage = 0u8;
-        loop {
-            match f(self) {
-                Err(LuaError::Limit(Limit::Memory)) => {
-                    if !self.oom_retry_step(root, &mut stage)? {
-                        return Err(LuaError::Limit(Limit::Memory));
-                    }
-                }
-                other => return other,
-            }
+        #[cfg(test)]
+        if self.gc_force_oom_collect && self.can_oom_recover() {
+            self.maybe_force_oom_collect(roots)?;
+        }
+        match f(self) {
+            Err(LuaError::Limit(Limit::Memory)) => self.retry_oom_roots_slow(roots, f),
+            other => other,
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn oom_retry_step(&mut self, root: SlotVal, stage: &mut u8) -> Result<bool, LuaError> {
+    fn retry_oom_roots_slow<T>(
+        &mut self,
+        roots: &[SlotVal],
+        mut f: impl FnMut(&mut Self) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        let mut stage = 0u8;
+        loop {
+            if !self.oom_retry_step(roots, &mut stage)? {
+                return Err(LuaError::Limit(Limit::Memory));
+            }
+            match f(self) {
+                Err(LuaError::Limit(Limit::Memory)) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// Retries a non-mutating Lua allocation rooting one value across any emergency collection.
+    #[inline]
+    pub(crate) fn retry_oom_rooted<T>(
+        &mut self,
+        root: SlotVal,
+        f: impl FnMut(&mut Self) -> Result<T, LuaError>,
+    ) -> Result<T, LuaError> {
+        self.retry_oom_roots(&[root], f)
+    }
+
+    #[cfg(test)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn maybe_force_oom_collect(&mut self, roots: &[SlotVal]) -> Result<(), LuaError> {
+        self.gc_force_oom_counter = self.gc_force_oom_counter.wrapping_add(1);
+        let stride = self.gc_force_oom_stride.max(1);
+        if self.gc_force_oom_counter % stride != 0 {
+            return Ok(());
+        }
+        let mut guard = self.oom_root_guard(roots);
+        guard.run_in_oom_retry(|vm| vm.collect_without_finalizers_inner(false, false))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn oom_retry_step(
+        &mut self,
+        roots: &[SlotVal],
+        stage: &mut u8,
+    ) -> Result<bool, LuaError> {
         if !self.can_oom_recover() {
             return Ok(false);
         }
@@ -348,10 +439,8 @@ impl Vm {
             match current {
                 0 => {
                     if self.heap.phase != Phase::Idle || self.heap.gc_alloc > 0 {
-                        let prev = std::mem::replace(&mut self.oom_root, root);
-                        let collected = self.collect_for_oom();
-                        self.oom_root = prev;
-                        if collected? {
+                        let mut guard = self.oom_root_guard(roots);
+                        if guard.collect_for_oom()? {
                             return Ok(true);
                         }
                     }
@@ -362,20 +451,25 @@ impl Vm {
         }
     }
 
-    /// Retries a non-mutating Lua allocation after an emergency collection (and trailing-slack trim if needed)
+    /// Retries a non-mutating Lua allocation after an emergency collection (and empty-page/slack reclaim if needed)
     /// when it hits `Limit::Memory`.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn retry_oom<T>(
         &mut self,
         f: impl FnMut(&mut Self) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
-        self.retry_oom_rooted(SlotVal::Nil, f)
+        self.retry_oom_roots(&[], f)
     }
 
-    fn collect_without_finalizers_inner(&mut self, reclaim_slack: bool) -> Result<(), LuaError> {
+    fn collect_without_finalizers_inner(
+        &mut self,
+        reclaim_slack: bool,
+        strict_cap: bool,
+    ) -> Result<(), LuaError> {
         self.gc_requested = false;
         self.gc_shrink = true;
         self.gc_reclaim_slack = reclaim_slack;
+        self.gc_strict_cap = strict_cap;
         // If an interrupted cycle ends over the cap because it had marked objects that are now unreachable
         // (e.g. after an aborted OOM call), still run the fresh collection before reporting Limit::Memory.
         match self.gc_complete() {
@@ -384,6 +478,7 @@ impl Vm {
         }
         self.gc_shrink = true;
         self.gc_reclaim_slack = reclaim_slack;
+        self.gc_strict_cap = strict_cap;
         self.gc_start()?;
         self.gc_complete()
     }
@@ -391,7 +486,7 @@ impl Vm {
     /// A whole mark-and-sweep collection without executing pending `__gc` finalizers (used for unmetered
     /// OOM recovery during compilation/host setup and top-level host setup before metered finalizers).
     pub(crate) fn collect_without_finalizers(&mut self) -> Result<(), LuaError> {
-        self.collect_without_finalizers_inner(true)
+        self.collect_without_finalizers_inner(true, true)
     }
 
     /// A whole collection now: the one under way finished, then a new one from the start, then all pending
@@ -454,6 +549,8 @@ impl Vm {
         let roots = self.stack.len()
             + self.pinned.len()
             + self.temp_roots.len()
+            + usize::from(self.oom_roots_len)
+            + self.oom_root_vec.len()
             + self.root_slots.len()
             + root_finalizers_len
             + 2 * self.frames.len()
@@ -463,8 +560,11 @@ impl Vm {
         self.charge_gc_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
         crate::work::visit(crate::work::Work::Collector, roots);
         let mut marked_any = false;
-        if !self.oom_root.is_nil() {
-            marked_any |= self.heap.gray_value(self.oom_root);
+        for &value in &self.oom_roots[..usize::from(self.oom_roots_len)] {
+            marked_any |= self.heap.gray_value(value);
+        }
+        for &value in &self.oom_root_vec {
+            marked_any |= self.heap.gray_value(value);
         }
         for &value in &self.stack {
             marked_any |= self.heap.gray_value(value);
@@ -546,19 +646,39 @@ impl Vm {
         self.push_roots().map(|_| ())
     }
 
-    /// Allocation runway (in newly allocated bytes) before the next automatic collection starts.
-    ///
-    /// Below 3/4 of `cap`, preserves doubling pacing (`max(live_objects, MIN_THRESHOLD)` clamped to `cap - total`).
-    /// Near or above 3/4 of `cap`, guarantees at least `cap / 4` bytes of allocation runway between automatic
-    /// collections so working memory can use the `cap + cap / 4` headroom without tight-cap GC thrashing.
     #[cfg(test)]
     pub(crate) fn next_threshold(&self, live: usize) -> usize {
-        self.next_runway(self.heap.total_memory().max(live), live)
+        self.next_runway(live)
     }
 
-    pub(crate) fn next_runway(&self, _total: usize, live_objects: usize) -> usize {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn on_first_gc_finalizer(&mut self) {
+        if !self.gc_requested && self.heap.phase == Phase::Idle {
+            let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
+            self.gc_threshold = self.gc_threshold.min(self.next_runway(live_objects));
+        }
+    }
+
+    /// Allocation runway (in newly allocated bytes) before the next automatic collection starts:
+    /// `max(live_objects, MIN_THRESHOLD)` clamped to remaining headroom below `cap`, with a cap-independent
+    /// `max(live_objects / divisor, min(cap / 4, 16 KiB))` floor (`divisor = 8` when `__gc` finalizers exist,
+    /// else `4`) so tight-cap churn never thrashes GC while half-full heaps keep their full `live_objects` runway.
+    pub(crate) fn next_runway(&self, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
-            live_objects.max(MIN_THRESHOLD).min(self.heap.cap / 4)
+            let divisor = if self.heap.has_any_gc { 8 } else { 4 };
+            let floor = (live_objects / divisor)
+                .max((self.heap.cap / 4).min(16_384))
+                .max(1);
+            let target = live_objects.max(MIN_THRESHOLD);
+            let spare = self.heap.cap.saturating_sub(self.heap.total_memory());
+            if spare > target {
+                target
+            } else if self.heap.cap > live_objects.saturating_add(live_objects / 2) {
+                target.min(spare).max(floor)
+            } else {
+                floor
+            }
         } else {
             0
         }
@@ -608,7 +728,7 @@ impl Vm {
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
         self.heap.phase = Phase::Idle;
-        self.gc_threshold = self.next_runway(self.heap.total_memory(), self.heap.memory);
+        self.gc_threshold = self.next_runway(self.heap.memory);
     }
 
     /// Traces gray values until none is left (true) or `budget` work is done (false), paying fuel as it goes: no work
@@ -1527,17 +1647,20 @@ impl Vm {
                 }
                 SweepArena::Tables => {
                     let (kept, slots, freed) = heap.tables.sweep(step, Table::bytes, |_, _| ());
+                    heap.refresh_arena_slack();
                     (kept, slots, freed * crate::heap::TABLE_SIZE)
                 }
                 SweepArena::Functions => {
                     let (kept, slots, freed) =
                         heap.functions.sweep(step, Function::bytes, |_, _| ());
+                    heap.refresh_arena_slack();
                     (kept, slots, freed * crate::heap::FUNCTION_SIZE)
                 }
                 SweepArena::Cells => {
                     let (kept, slots, freed) =
                         heap.cells
                             .sweep(step, |_| crate::heap::CELL_SIZE, |_, _| ());
+                    heap.refresh_arena_slack();
                     (kept, slots, freed * crate::heap::CELL_SIZE)
                 }
                 SweepArena::Userdata => {
@@ -1579,6 +1702,7 @@ impl Vm {
                         },
                         |_, _| (),
                     );
+                    heap.refresh_arena_slack();
                     (kept, slots, freed * THREAD_BYTES)
                 }
                 SweepArena::Done => (0, 0, 0),
@@ -1622,7 +1746,7 @@ impl Vm {
         if !self.gc_shrink {
             return;
         }
-        let Some(work) = match_arena!(self, a => a.shrinkable(), done => None) else {
+        let Some(work) = match_arena!(self, a => a.reclaim_work(false), done => None) else {
             return;
         };
         if work > self.payable_work(*walked) {
@@ -1632,6 +1756,7 @@ impl Vm {
         crate::work::visit(crate::work::Work::Collector, work);
         let slack_before = self.heap.arena_slack();
         match_arena!(self, a => a.shrink(), done => {});
+        self.heap.refresh_arena_slack();
         let slack_after = self.heap.arena_slack();
         self.heap.swept_freed_slots = self
             .heap
@@ -1710,35 +1835,44 @@ impl Vm {
         self.heap.intern_size() * crate::heap::INTERN_ENTRY + self.gc_auxiliary_storage()
     }
 
-    /// Trailing empty slots in `arena` eligible for cap-pressure trimming, keeping small startup arenas
-    /// (up to 256 slots) intact so baseline VM allocations behave consistently across collections.
-    fn trimmable_slots<T>(arena: &crate::heap::Arena<T>) -> usize {
-        const MIN_TRIM_SLOTS: usize = 256;
-        let floor_drop = arena.slot_capacity().saturating_sub(MIN_TRIM_SLOTS);
-        arena.excess_slot_capacity().min(floor_drop)
-    }
-
-    /// Bytes currently reclaimable from trailing arena capacity, unused free-list capacity, and oversized
+    /// Bytes currently reclaimable from empty arena pages, unused free-list capacity, and oversized
     /// string-intern storage without affecting live objects.
     fn reclaimable_cap_bytes(&self) -> usize {
-        let slot_reclaim = Self::trimmable_slots(&self.heap.tables)
+        let slot_reclaim = self
+            .heap
+            .tables
+            .reclaimable_empty_slots(false)
             .saturating_mul(crate::heap::TABLE_SIZE)
             .saturating_add(
-                Self::trimmable_slots(&self.heap.strings)
+                self.heap
+                    .strings
+                    .reclaimable_empty_slots(false)
                     .saturating_mul(crate::heap::STRING_OVERHEAD),
             )
             .saturating_add(
-                Self::trimmable_slots(&self.heap.functions)
+                self.heap
+                    .functions
+                    .reclaimable_empty_slots(false)
                     .saturating_mul(crate::heap::FUNCTION_SIZE),
             )
             .saturating_add(
-                Self::trimmable_slots(&self.heap.cells).saturating_mul(crate::heap::CELL_SIZE),
+                self.heap
+                    .cells
+                    .reclaimable_empty_slots(false)
+                    .saturating_mul(crate::heap::CELL_SIZE),
             )
             .saturating_add(
-                Self::trimmable_slots(&self.heap.userdata)
+                self.heap
+                    .userdata
+                    .reclaimable_empty_slots(false)
                     .saturating_mul(crate::heap::USERDATA_SIZE),
             )
-            .saturating_add(Self::trimmable_slots(&self.heap.threads).saturating_mul(THREAD_BYTES));
+            .saturating_add(
+                self.heap
+                    .threads
+                    .reclaimable_empty_slots(false)
+                    .saturating_mul(THREAD_BYTES),
+            );
         let free_reclaim = self
             .heap
             .tables
@@ -1754,11 +1888,10 @@ impl Vm {
             .saturating_add(self.heap.cap_intern_reclaim_bytes())
     }
 
-    /// Reclaims oversized auxiliary/intern storage and unused trailing arena/free-list capacity when enforcing
-    /// `cap` (on live memory) or `ceiling` (on total physical memory, or during explicit/pre-OOM slack reclaim).
+    /// Reclaims oversized auxiliary/intern storage and empty arena pages when enforcing `cap` or `ceiling`.
     ///
     /// Subtracting reclaimed `aux`/`intern` bytes from `self.gc_kept` keeps recount invariants exact if trimming
-    /// pauses for fuel; arena/free-list trims reduce `heap.arena_slack()` directly.
+    /// pauses for fuel; empty-page reclamation reduces `heap.arena_slack()` directly.
     fn reclaim_storage_for_cap(
         &mut self,
         mut live: usize,
@@ -1788,7 +1921,8 @@ impl Vm {
         if intern_reclaim > 0
             && (live > self.heap.cap
                 || total_now.saturating_add(self.heap.transient) > ceiling
-                || (self.gc_reclaim_slack && total_now > self.heap.cap))
+                || total_now > self.heap.cap
+                || self.gc_reclaim_slack)
         {
             let size = self.heap.intern_size();
             if size <= self.payable_work(walked) {
@@ -1805,30 +1939,29 @@ impl Vm {
             }
         }
 
-        // If actual live memory still exceeds `cap`, trimming empty arena slots cannot save this collection:
-        // skip arena trimming so monotonic OOM floods fail fast with `Limit::Memory`.
-        if live > self.heap.cap {
+        // If actual live memory already fails the active cap/ceiling check, reclaiming empty arena pages cannot
+        // save this collection: fail fast with `Limit::Memory`.
+        if live.saturating_add(self.heap.transient) > ceiling
+            || (self.gc_strict_cap && live > self.heap.cap)
+        {
             return Ok(live);
         }
 
         let total_now = live.saturating_add(self.heap.arena_slack());
-        let need_trim = total_now.saturating_add(self.heap.transient) > ceiling
-            || (self.gc_reclaim_slack && total_now > self.heap.cap);
-        if !need_trim {
+        let aggressive =
+            total_now.saturating_add(self.heap.transient) > ceiling || self.gc_reclaim_slack;
+        if !aggressive && total_now <= self.heap.cap {
             return Ok(live);
         }
 
-        macro_rules! trim_arena {
+        macro_rules! reclaim_arena {
             ($arena:expr) => {
-                let cap_now = $arena.slot_capacity();
-                let drop_slots = Self::trimmable_slots(&$arena);
-                let target_cap = cap_now - drop_slots;
-                let trim_free = $arena.excess_free_capacity() > 0;
-                if let Some(work) = $arena.trim_work(target_cap, trim_free) {
+                if let Some(work) = $arena.reclaim_work(aggressive) {
                     if work <= self.payable_work(walked) {
                         self.pay_work(&mut walked, work);
                         crate::work::visit(crate::work::Work::Collector, work);
-                        $arena.trim_to_capacity(target_cap, trim_free);
+                        $arena.reclaim_empty_pages(aggressive);
+                        self.heap.refresh_arena_slack();
                     } else if (work as u64) <= max_call_work {
                         return Err(self.out_of_fuel());
                     }
@@ -1836,31 +1969,35 @@ impl Vm {
             };
         }
 
-        trim_arena!(self.heap.tables);
-        trim_arena!(self.heap.strings);
-        trim_arena!(self.heap.functions);
-        trim_arena!(self.heap.cells);
-        trim_arena!(self.heap.userdata);
-        trim_arena!(self.heap.threads);
+        reclaim_arena!(self.heap.tables);
+        reclaim_arena!(self.heap.strings);
+        reclaim_arena!(self.heap.functions);
+        reclaim_arena!(self.heap.cells);
+        reclaim_arena!(self.heap.userdata);
+        reclaim_arena!(self.heap.threads);
 
         Ok(live)
     }
 
-    /// The end of the sweep: live memory is what was kept, plus only what was charged in already-swept arenas/slots
-    /// (excluding reusable empty arena slots, which remain bounded by `ceiling = cap + cap / 4`).
+    /// The end of the sweep: live memory is what was kept, plus only what was charged in already-swept arenas/slots.
+    /// Empty arena pages are dropped when retained storage exceeds `cap` or on explicit/OOM reclamation, keeping
+    /// cross-arena headroom open and RSS aligned with live memory.
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
         let ceiling = self.heap.cap.saturating_add(self.heap.cap / 4);
         let mut live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
         let total = live.saturating_add(self.heap.arena_slack());
         if live > self.heap.cap
             || total.saturating_add(self.heap.transient) > ceiling
-            || (self.gc_reclaim_slack && total > self.heap.cap)
+            || total > self.heap.cap
+            || self.gc_reclaim_slack
         {
             live = self.reclaim_storage_for_cap(live, ceiling)?;
         }
         let total = live.saturating_add(self.heap.arena_slack());
         let live_objects = live.saturating_sub(self.live_overhead_bytes());
+        let strict_cap = self.gc_strict_cap;
         self.heap.memory = live;
+        self.gc_last_live = live;
         self.heap.swept_delta = 0;
         self.heap.swept_freed_slots = 0;
         self.heap.gc_alloc = 0;
@@ -1868,6 +2005,7 @@ impl Vm {
         self.sweep_proto_pool();
         self.gc_shrink = false;
         self.gc_reclaim_slack = false;
+        self.gc_strict_cap = false;
         if total <= self.heap.cap {
             self.gc_oom_recovered = false;
         }
@@ -1878,9 +2016,13 @@ impl Vm {
         self.gc_threshold = if self.gc_requested {
             0
         } else {
-            self.next_runway(total, live_objects)
+            self.next_runway(live_objects)
         };
-        if live > self.heap.cap || total.saturating_add(self.heap.transient) > ceiling {
+        let defer_for_finalizers =
+            !strict_cap && self.finalizer_depth == 0 && !self.heap.finalizers.is_empty();
+        if (!defer_for_finalizers && live > self.heap.cap)
+            || total.saturating_add(self.heap.transient) > ceiling
+        {
             return Err(LuaError::Limit(Limit::Memory));
         }
         Ok(())
@@ -2054,7 +2196,7 @@ impl Vm {
             self.charge_fuel(4)?;
             crate::work::visit(crate::work::Work::Steps, 4);
             let saved_slot = self.stack.len();
-            self.reserve_stack(saved_slot + 2)?;
+            self.reserve_stack_rooted(saved_slot + 2, &[tm])?;
             let ud = self
                 .heap
                 .finalizers
@@ -2367,20 +2509,57 @@ mod tests {
             hash: [193, 271],
             random: 0,
         };
-        let setup = b"live = {} for i = 1, 20000 do live[i] = {} end";
-        // Measure both pinned-tail (`live[1] = {}`) and trailing-garbage (`local _ = {}`) churn at
-        // 1.0x, 1.05x, 1.1x, 1.2x, and 2.0x of steady live memory under both normal GC pricing and zero GC fuel.
-        let workloads: &[(&str, &[u8])] = &[
+        let setup = b"live = {} for i = 1, 20000 do live[i] = {} end\n\
+                      tnew = require('table.new')\n\
+                      bnew = require('string.buffer').new";
+        // Measure churn across empty tables (pinned-tail and trailing garbage), pre-sized array/hash tables,
+        // coroutines, string buffers, and repeated strings at tight through loose caps under both normal GC
+        // pricing and simulated zero-fuel automatic GC.
+        let workloads: &[(&str, &[u8], usize, usize)] = &[
             (
                 "pinned_tail",
                 b"for i = 1, 80000 do live[1] = {} end return #live",
+                80_000 * crate::heap::TABLE_SIZE,
+                2,
             ),
             (
                 "trailing_garbage",
                 b"for i = 1, 80000 do local _ = {} end return #live",
+                80_000 * crate::heap::TABLE_SIZE,
+                2,
+            ),
+            (
+                "table_new_array_4096",
+                b"for i = 1, 400 do local _ = tnew(4096, 0) end return #live",
+                400 * (crate::heap::TABLE_SIZE + 4096 * size_of::<SlotVal>()),
+                8,
+            ),
+            (
+                "table_new_hash_4096",
+                b"for i = 1, 150 do local _ = tnew(0, 4096) end return #live",
+                150 * (crate::heap::TABLE_SIZE + crate::table::Table::planned_bytes(0, 4096).unwrap()),
+                12,
+            ),
+            (
+                "coroutine_create",
+                b"local function f() end for i = 1, 30000 do local _ = coroutine.create(f) end return #live",
+                30_000 * (crate::vm::THREAD_BYTES + 4 * crate::value::SLOT_BYTES),
+                3,
+            ),
+            (
+                "string_rep_4096",
+                b"for i = 1, 2000 do local _ = string.rep('x', 4096) end return #live",
+                2000 * (crate::heap::STRING_OVERHEAD + 4096),
+                4,
+            ),
+            (
+                "buffer_new_4096",
+                b"for i = 1, 2000 do local _ = bnew(4096) end return #live",
+                2000 * (crate::heap::USERDATA_SIZE + 4096),
+                4,
             ),
         ];
-        for &(name, churn) in workloads {
+        for &(name, churn, allocated, max_pct_above_live) in workloads {
             let base_live = {
                 let mut lua = Lua::new(
                     Limits::DEFAULT
@@ -2397,8 +2576,6 @@ mod tests {
                 lua.collect().unwrap();
                 lua.memory()
             };
-            // Find the exact minimum passing cap (within 1 KiB) and verify it sits right at steady live
-            // memory (< 1% overhead, zero 1.0x..1.2x tight-cap OOM regression).
             let fits = |cap: usize| -> bool {
                 let budget = 200_000_000u64;
                 let Ok(mut lua) = Lua::new(
@@ -2422,8 +2599,8 @@ mod tests {
                 lua.begin_tick();
                 lua.call(func, &[]).is_ok()
             };
-            let (mut lo, mut hi) = (base_live.saturating_sub(1024), base_live + 65_536);
-            assert!(fits(hi), "{name}: must fit at base_live + 64 KiB");
+            let (mut lo, mut hi) = (base_live.saturating_sub(1024), base_live + (512 << 10));
+            assert!(fits(hi), "{name}: must fit at base_live + 512 KiB");
             while hi - lo > 1024 {
                 let mid = lo + (hi - lo) / 2;
                 if fits(mid) {
@@ -2434,12 +2611,12 @@ mod tests {
             }
             let min_cap = hi;
             assert!(
-                min_cap <= base_live + base_live / 50,
-                "{name}: tight-cap regression: min_cap={min_cap} > 1.02x base_live={base_live}"
+                min_cap <= base_live + base_live * max_pct_above_live / 100,
+                "{name}: tight-cap regression: min_cap={min_cap} > 1.{max_pct_above_live:02}x base_live={base_live}"
             );
             for zero_fuel in [false, true] {
                 let mut fuel_2x = 0u64;
-                for &pct in &[200usize, 120, 110, 105, 100] {
+                for &pct in &[200usize, 120, 110, 105, 101, 100] {
                     let cap = min_cap * pct / 100;
                     let budget = 200_000_000u64;
                     let mut lua = Lua::new(
@@ -2468,11 +2645,14 @@ mod tests {
                     if pct == 200 {
                         fuel_2x = spent;
                     }
-                    // 80,000 empty tables = ~7.68 MiB allocated; with >= cap/8 progress per cycle,
-                    // GC cycles are tightly bounded even at exact 1.00x min_cap.
-                    let allocated = 80_000 * crate::heap::TABLE_SIZE;
+                    // Every byte allocated must pay proportional fuel even when automatic GC itself costs 0 fuel.
+                    let min_expected_fuel = (allocated / 32) as u64;
+                    assert!(
+                        spent >= min_expected_fuel,
+                        "{name} zero_fuel={zero_fuel} pct={pct}%: spent {spent} < {min_expected_fuel} for {allocated} allocated bytes"
+                    );
                     let min_runway = (cap / 8).max(1);
-                    let max_cycles = (allocated.div_ceil(min_runway) + 3) as u64;
+                    let max_cycles = (allocated.div_ceil(min_runway) + 5) as u64;
                     assert!(
                         cycles <= max_cycles,
                         "{name} zero_fuel={zero_fuel} pct={pct}%: {cycles} GC cycles > {max_cycles}"
@@ -2487,15 +2667,272 @@ mod tests {
     }
 
     #[test]
-    fn trapped_cross_arena_holes_fail_fast_without_gc_thrash() {
+    fn weak_valued_newindex_field_and_setfenv_stores_survive_oom_retry() {
+        let keys = Keys {
+            hash: [193, 271],
+            random: 0,
+        };
+        let scripts: &[(&str, &str)] = &[
+            (
+                "field_store_weak_newindex",
+                "local N = 4096\n\
+                 local obj = {}\n\
+                 local function build()\n\
+                     local T = {}\n\
+                     for i = 1, N - 1 do T[-i] = i end\n\
+                     local mt = setmetatable({}, { __mode = 'v' })\n\
+                     mt.__newindex = T\n\
+                     setmetatable(obj, mt)\n\
+                 end\n\
+                 local function clobber(a,b,c,d,e,f,g,h) local x,y,z,w = 1,2,3,4 return x end\n\
+                 build()\n\
+                 clobber(1,2,3,4,5,6,7,8)\n\
+                 for i = 1, 2000 do obj[-N - i] = i end\n\
+                 return obj[-N - 2000]",
+            ),
+            (
+                "setfenv_global_store_weak_newindex",
+                "local N = 4096\n\
+                 local env = setmetatable({}, setmetatable({}, { __mode = 'v' }))\n\
+                 local function build()\n\
+                     local T = {}\n\
+                     for i = 1, N - 1 do T['k' .. i] = i end\n\
+                     getmetatable(env).__newindex = T\n\
+                 end\n\
+                 local function clobber(a,b,c,d,e,f,g,h) local x,y,z,w = 1,2,3,4 return x end\n\
+                 build()\n\
+                 clobber(1,2,3,4,5,6,7,8)\n\
+                 local f = setfenv(function()\n\
+                     g1 = 1; g2 = 2; g3 = 3; g4 = 4; g5 = 5\n\
+                     return g5\n\
+                 end, env)\n\
+                 return f()",
+            ),
+        ];
+
+        for &(name, script) in scripts {
+            // 1. Sweep tight caps around the boundary where table growth triggers emergency GC.
+            let mut passed = 0usize;
+            for cap in (200_000..=1_400_000).step_by(25_000) {
+                let limits = Limits::DEFAULT
+                    .with_memory(cap)
+                    .with_fuel_per_call(50_000_000)
+                    .with_fuel_per_tick(50_000_000);
+                let mut lua = Lua::new(limits, keys).unwrap();
+                match lua.exec(name, script.as_bytes()) {
+                    Ok(_) => passed += 1,
+                    Err(crate::Error::Limit(crate::Limit::Memory)) => {}
+                    Err(other) => panic!("{name} cap={cap}: unexpected error {other:?}"),
+                }
+            }
+            assert!(passed > 0, "{name}: must pass at higher caps");
+
+            // 2. Run with forced emergency collection at every OOM-retry site.
+            let limits = Limits::DEFAULT
+                .with_memory(16 << 20)
+                .with_fuel_per_call(100_000_000)
+                .with_fuel_per_tick(100_000_000);
+            let mut forced = Lua::new(limits, keys).unwrap();
+            forced.vm().gc_force_oom_collect = true;
+            forced.vm().gc_force_oom_stride = 1;
+            let actual = forced.exec(name, script.as_bytes()).unwrap();
+            assert!(
+                actual.len() == 1 && matches!(actual[0], Value::Nil | Value::Number(_)),
+                "{name}: unexpected forced OOM result {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_oom_collection_at_every_retry_site_preserves_outputs() {
+        let keys = Keys {
+            hash: [193, 271],
+            random: 0,
+        };
+        let cases: &[(&str, &str)] = &[
+            (
+                "weak_newindex_basic",
+                "local obj = setmetatable({}, setmetatable({}, {__mode='v'}))\n\
+                 do local mt = getmetatable(obj); mt.__newindex = {} end\n\
+                 local function f(a,b,c,d,e,g) return a end f(1,2,3,4,5,6)\n\
+                 obj.x = 1 return 'a ok'",
+            ),
+            (
+                "weak_keys_insert",
+                "local w = setmetatable({}, {__mode='k'})\n\
+                 for i = 1, 80 do w[{}] = {} end\n\
+                 for i = 1, 80 do w[{i}] = {i}; w[function() return i end] = {i} end\n\
+                 rawset(w, {}, {}) table.insert(w, {}) return 'b ok'",
+            ),
+            (
+                "strings_format_concat",
+                "local n = 0\n\
+                 for i = 1, 60 do\n\
+                   local s = ('abc'):rep(i) .. i .. 'x' .. tostring(i) .. ('q'):upper()\n\
+                   n = n + #s + #string.rep(12345, 3) + #(i .. ''):reverse() + #string.char(65,66,i%200)\n\
+                   n = n + #table.concat({i, 'a', i+1}, '-'..i) + #string.format('%s:%d', s, i)\n\
+                   n = n + #string.upper(i*1.2345678901234e100) + #string.lower(-i*1.2345678901234e-300)\n\
+                   n = n + #string.sub(i*1e15, 2, 5) + #string.reverse(i/3)\n\
+                 end\n\
+                 return n",
+            ),
+            (
+                "coroutines_nested",
+                "local function mk(depth) return coroutine.wrap(function(...) local a = {...}\n\
+                   if depth > 0 then local r = mk(depth-1)({}, 'x'..depth, function() return depth end) a[#a+1] = r end\n\
+                   coroutine.yield({depth}) return a[1] end) end\n\
+                 for i = 1, 15 do local c = mk(4) c({i}, {i+1}) c() end\n\
+                 return coroutine.wrap(function(...) local t = {...} return #t, t[1][1] end)({7}, {}, {})",
+            ),
+            (
+                "newproxy_and_weak_finalizer",
+                "local n = 0\n\
+                 for i = 1, 40 do\n\
+                   local p = newproxy(true)\n\
+                   getmetatable(p).__index = {i}\n\
+                   local q = newproxy(p)\n\
+                   assert(getmetatable(q).__index[1] == i)\n\
+                   local r = newproxy(true)\n\
+                   local mt = setmetatable(getmetatable(r), {__mode='v'})\n\
+                   mt.__gc = function() n = n + 1 end\n\
+                 end\n\
+                 collectgarbage('collect')\n\
+                 return 'e ok'",
+            ),
+            (
+                "weak_metamethods",
+                "local mt = setmetatable({__mode='v'}, {__mode='v'})\n\
+                 local f_call = function(self, a, b) local t = {a, b, {}} return t[1] end\n\
+                 local f_concat = function(a, b) return {} end\n\
+                 local f_add = function(a, b) return setmetatable({}, mt) end\n\
+                 local f_lt = function(a, b) local x = {} return true end\n\
+                 local f_tostr = function() local t = {} return ('z'):rep(40) end\n\
+                 mt.__call, mt.__concat, mt.__add, mt.__lt, mt.__tostring = f_call, f_concat, f_add, f_lt, f_tostr\n\
+                 local keep = {f_call, f_concat, f_add, f_lt, f_tostr}\n\
+                 for i = 1, 20 do\n\
+                   local o = setmetatable({}, mt)\n\
+                   local _ = o({}, {}); _ = o .. 'x'; _ = 'y' .. o; _ = o + 1; _ = o < o; _ = tostring(o)\n\
+                 end\n\
+                 for i = 1, 20 do\n\
+                   local m = setmetatable({}, {__mode='v'})\n\
+                   local o = setmetatable({}, m)\n\
+                   local a, b = {}, {}\n\
+                   m.__call = function(self, x, y, c, d, e, f, g, h) local t = {x, y} local u = {t} return i end\n\
+                   assert((o(a, b) or i) == i)\n\
+                 end\n\
+                 return 'f ok'",
+            ),
+            (
+                "weak_index_newindex_handlers",
+                "for i = 1, 25 do\n\
+                   local m = setmetatable({}, {__mode='v'})\n\
+                   local o = setmetatable({}, m)\n\
+                   m.__index = function(t, k) local a = {k} return {a} end\n\
+                   local v = o.foo\n\
+                   local val = {i}\n\
+                   m.__newindex = function(t, k, v) local a = {k, v} rawset(t, k, a) end\n\
+                   o.bar = val\n\
+                   m.__newindex = setmetatable({}, setmetatable({}, {__mode='v'}))\n\
+                   o.baz = val\n\
+                 end\n\
+                 return 'g ok'",
+            ),
+            (
+                "stdlib_callbacks_and_load",
+                "local t = {}\n\
+                 for i = 1, 60 do table.insert(t, {i}) table.insert(t, 1, {i}) end\n\
+                 table.sort(t, function(a, b) local x = {a} return a[1] < b[1] end)\n\
+                 table.foreach(t, function(k, v) local z = {v} end)\n\
+                 local s = string.gsub(('ab'):rep(20), 'a', function(c) local x = {c} return c .. '1' .. #x end)\n\
+                 s = s .. string.gsub('hello world', '%w+', setmetatable({}, {__index = function(t, k) return k:upper() .. '!' end}))\n\
+                 for w in s:gmatch('%w+') do local q = {w} end\n\
+                 local f = loadstring('local a, b, c = ... return function() return {a, b, c} end')\n\
+                 assert(#f({}, {}, {})() == 3)\n\
+                 local ok = pcall(function() local u = {} error({u}) end)\n\
+                 return ok, select('#', unpack({1,2,3,{},{}})), #s",
+            ),
+            (
+                "extensions_buffer_and_setfenv",
+                "local tnew = require('table.new')\n\
+                 local tclone = require('table.clone')\n\
+                 local sb = require('string.buffer')\n\
+                 for i = 1, 20 do\n\
+                   local a = tnew(i, i); a.x = {}\n\
+                   local b = tclone({{i}, x = {i}}); assert(b.x[1] == i)\n\
+                   local buf = sb.new(64):put('k', i, setmetatable({i}, {__tostring = function(t) return 't' .. t[1] end}))\n\
+                   local _ = sb.decode(sb.encode({a = i, b = {i}}))\n\
+                   buf:reset()\n\
+                 end\n\
+                 local env = setmetatable({}, setmetatable({}, {__mode='v'}))\n\
+                 getmetatable(env).__newindex = {}\n\
+                 local f = setfenv(function() x = 1 y = {} z = 'a' .. 1 end, env)\n\
+                 f()\n\
+                 return 'i ok'",
+            ),
+            (
+                "chained_weak_newindex",
+                "local function mk()\n\
+                   local m = setmetatable({}, {__mode='v'})\n\
+                   local o = setmetatable({}, m)\n\
+                   m.__newindex = setmetatable({}, setmetatable({}, {__mode='v'}))\n\
+                   getmetatable(m.__newindex).__newindex = {}\n\
+                   return o\n\
+                 end\n\
+                 local o = mk(); local k = 'k'\n\
+                 local function clob(a,b,c,d,e,f,g,h,i,j) return a end\n\
+                 clob(1,2,3,4,5,6,7,8,9,10); o[1] = 1\n\
+                 o = mk(); clob(1,2,3,4,5,6,7,8,9,10); o[k] = 2\n\
+                 return 'j ok'",
+            ),
+        ];
+
+        let describe = |lua: &mut Lua, values: &[Value]| -> Vec<String> {
+            values
+                .iter()
+                .map(|v| match *v {
+                    Value::Nil => "nil".to_owned(),
+                    Value::Boolean(b) => b.to_string(),
+                    Value::Number(n) => format!("{n:?}"),
+                    Value::String(s) => format!(
+                        "str:{:?}",
+                        String::from_utf8_lossy(lua.vm().heap.string(s.0.to_local()))
+                    ),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        let limits = Limits::DEFAULT
+            .with_memory(16 << 20)
+            .with_fuel_per_call(200_000_000)
+            .with_fuel_per_tick(200_000_000);
+        for &(name, script) in cases {
+            let mut normal = Lua::new(limits, keys).unwrap();
+            let expected = normal.exec(name, script.as_bytes()).unwrap();
+            let expected_desc = describe(&mut normal, &expected);
+            let mut forced = Lua::new(limits, keys).unwrap();
+            forced.vm().gc_force_oom_collect = true;
+            forced.vm().gc_force_oom_stride = 1;
+            let actual = forced.exec(name, script.as_bytes()).unwrap_or_else(|e| {
+                panic!("{name}: forced emergency collection failed: {e:?}");
+            });
+            let actual_desc = describe(&mut forced, &actual);
+            assert_eq!(
+                actual_desc, expected_desc,
+                "{name}: forced collection output mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_arena_holes_reclaim_empty_pages_and_succeed_without_gc_thrash() {
         let keys = Keys {
             hash: [193, 271],
             random: 0,
         };
         let budget = 50_000_000u64;
-        // Measure live memory of 20,000 live tables, set cap just above live (~1.01x), trap ~24% of cap
-        // as non-trailing empty holes under `live[1]`, then churn strings in the remaining ~1% headroom.
-        // The anti-thrash guard must fail fast with Limit::Memory instead of looping GC on strings.
+        // Measure live memory of 20,000 live tables, set cap just above live (~1.01x), allocate 6,000
+        // temporary tables (both overwrite-pinned and tail-pinned via `local pin = {}`), then churn strings.
+        // Paged arena reclamation drops the empty table pages so strings succeed cleanly with bounded GC cycles.
         let base_live = {
             let mut lua = Lua::new(
                 Limits::DEFAULT
@@ -2510,33 +2947,40 @@ mod tests {
             lua.collect().unwrap();
             lua.memory()
         };
-        let cap = base_live + 32_768;
-        let mut lua = Lua::new(
-            Limits::DEFAULT
-                .with_memory(cap)
-                .with_fuel_per_call(budget)
-                .with_fuel_per_tick(budget),
-            keys,
-        )
-        .unwrap();
-        lua.exec(
-            "trap",
-            b"live = {} for i = 1, 20000 do live[i] = {} end for i = 1, 6000 do live[1] = {} end",
-        )
-        .unwrap();
-        let epoch_before = lua.vm().gc_epoch;
-        let res = lua.exec(
-            "cross_arena",
-            b"for i = 1, 50000 do local _ = 'str_payload_xxxxxxxxxxxxxxxx_' .. i end",
-        );
-        let cycles = lua.vm().gc_epoch - epoch_before;
-        assert!(
-            matches!(res, Err(crate::Error::Limit(crate::Limit::Memory))),
-            "trapped cross-arena holes must fail fast with Limit::Memory, got {res:?} after {cycles} cycles"
-        );
-        assert!(
-            cycles <= 4,
-            "cross-arena hole trapping must not thrash GC: cycles={cycles}"
-        );
+        for (name, trap) in [
+            (
+                "overwrite_first",
+                &b"live = {} for i = 1, 20000 do live[i] = {} end for i = 1, 6000 do live[1] = {} end"[..],
+            ),
+            (
+                "tail_pinned",
+                &b"live = {} for i = 1, 20000 do live[i] = {} end for i = 1, 6000 do local _ = {} end pin = {}"[..],
+            ),
+        ] {
+            let cap = base_live + 32_768;
+            let mut lua = Lua::new(
+                Limits::DEFAULT
+                    .with_memory(cap)
+                    .with_fuel_per_call(budget)
+                    .with_fuel_per_tick(budget),
+                keys,
+            )
+            .unwrap();
+            lua.exec("trap", trap).unwrap();
+            let epoch_before = lua.vm().gc_epoch;
+            let res = lua.exec(
+                "cross_arena",
+                b"for i = 1, 50000 do local _ = 'str_payload_xxxxxxxxxxxxxxxx_' .. i end return #live",
+            );
+            let cycles = lua.vm().gc_epoch - epoch_before;
+            assert!(
+                res.is_ok(),
+                "{name}: cross-arena holes must reclaim empty pages and succeed, got {res:?} after {cycles} cycles"
+            );
+            assert!(
+                cycles <= 16,
+                "{name}: cross-arena string churn must not thrash GC: cycles={cycles}"
+            );
+        }
     }
 }

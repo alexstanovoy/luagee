@@ -26,6 +26,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
                         vm.cont_extra > 0,
                         "substitution has charged continuation storage"
                     );
+                    vm.gc_collect_without_finalizers()?;
                     let memory = vm.memory();
                     let reservation = vm.heap.room_to_ceiling();
                     vm.heap.add_transient(reservation)?;
@@ -64,6 +65,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
             )
             .unwrap();
 
+        lua.collect().unwrap();
         let (outcome, _) = lua.resume_thread(thread, None, &[]);
         let (reservation, memory, stack_charged) = accounting.lock().unwrap().unwrap();
         let vm = lua.vm();
@@ -99,6 +101,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
                 "yield_at_ceiling",
                 Arc::new(move |vm, _| {
                     let produced = vm.yield_results(&[Value::Number(1.0)])?;
+                    vm.gc_collect_without_finalizers()?;
                     let reservation = vm.heap.room_to_ceiling();
                     vm.heap.add_transient(reservation)?;
                     *capture.lock().unwrap() = Some(reservation);
@@ -3121,7 +3124,7 @@ fn resizing_userdata_preserves_memory_during_partial_and_completed_sweeps() {
         lua.pin(value).expect("pin userdata");
     }
     lua.collect().expect("baseline with userdata");
-    let baseline = lua.memory();
+    let baseline = lua.vm().heap.memory;
 
     enter_sweeping(&mut lua);
     sweep_until_arena(&mut lua, super::SweepArena::Userdata);
@@ -3169,7 +3172,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
     lua.collect().expect("baseline collect");
-    let base_mem = lua.memory();
+    let base_mem = lua.vm().heap.memory;
 
     // Allocate a userdata with significant retained_bytes and pin it.
     let ud = lua
@@ -3237,7 +3240,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     let new_temp_cap = vm.temp_roots.capacity();
     assert!(new_temp_cap > old_temp_cap);
     lua.collect().expect("collect after temp_roots growth");
-    let mem_after_temp = lua.memory();
+    let mem_after_temp = lua.vm().heap.memory;
     assert_eq!(
         mem_after_temp - mem_before,
         (new_temp_cap - old_temp_cap) * crate::value::SLOT_BYTES
@@ -3249,7 +3252,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     let new_pinned_cap = vm.pinned.capacity();
     assert!(new_pinned_cap > old_pinned_cap);
     lua.collect().expect("collect after pinned growth");
-    let mem_after_pinned = lua.memory();
+    let mem_after_pinned = lua.vm().heap.memory;
     assert_eq!(
         mem_after_pinned - mem_after_temp,
         (new_pinned_cap - old_pinned_cap) * crate::value::SLOT_BYTES
@@ -3258,7 +3261,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     // Exact differential check for indexed root_slots capacity.
     let root_id = lua.vm().alloc_root(Value::Number(1.0)).expect("alloc root");
     lua.collect().expect("collect with root_slots");
-    let mem_before_roots = lua.memory();
+    let mem_before_roots = lua.vm().heap.memory;
     let old_root_bytes = lua.vm().root_slots.bytes();
     let more_roots = (0..4)
         .map(|_| lua.vm().alloc_root(Value::Nil).expect("grow root slab"))
@@ -3267,7 +3270,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     assert!(new_root_bytes > old_root_bytes);
     lua.collect().expect("collect after root_slots growth");
     assert_eq!(
-        lua.memory() - mem_before_roots,
+        lua.vm().heap.memory - mem_before_roots,
         new_root_bytes - old_root_bytes
     );
     for id in more_roots {
@@ -3318,7 +3321,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
     }
     exact_lua.collect().expect("collect right before rehash");
     assert_eq!(exact_lua.vm().heap.intern_size(), 1024);
-    let mem_before_rehash = exact_lua.memory();
+    let mem_before_rehash = exact_lua.vm().heap.memory;
 
     let trigger_name = format!("r{}", cross_at - 1);
     let trigger = exact_lua
@@ -3331,7 +3334,7 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
         .expect("store trigger");
     exact_lua.collect().expect("collect right after rehash");
     assert_eq!(exact_lua.vm().heap.intern_size(), 2048);
-    let mem_after_rehash = exact_lua.memory();
+    let mem_after_rehash = exact_lua.vm().heap.memory;
     let rehash_delta = mem_after_rehash - mem_before_rehash;
     // The 1-string rehash changes live memory by exactly STRING_OVERHEAD + trigger_name.len() + 1024 * INTERN_ENTRY.
     assert_eq!(
@@ -3355,7 +3358,7 @@ fn gc_shrink_swept_arena_succeeds_at_exact_payable_fuel_boundary() {
         }
         lua.exec(
             "many_tables",
-            b"local t = {} for i = 1, 200 do t[i] = {} end",
+            b"local t = {} for i = 1, 600 do t[i] = {} end",
         )
         .expect("allocate tables");
         enter_sweeping(&mut lua);
@@ -3367,11 +3370,12 @@ fn gc_shrink_swept_arena_succeeds_at_exact_payable_fuel_boundary() {
         vm.heap
             .tables
             .sweep(unswept, crate::table::Table::bytes, |_, _| ());
+        vm.heap.refresh_arena_slack();
         assert!(vm.heap.tables.is_swept());
         let work = vm
             .heap
             .tables
-            .shrinkable()
+            .reclaim_work(false)
             .expect("tables arena shrinkable");
         if work % super::GC_OBJECTS_PER_FUEL != super::GC_OBJECTS_PER_FUEL - 1 {
             continue;
@@ -3382,7 +3386,7 @@ fn gc_shrink_swept_arena_succeeds_at_exact_payable_fuel_boundary() {
         // Budget 0 runs gc_arena_swept(&mut walked) with walked == 0, then stops before sweeping Functions.
         vm.gc_advance(0).expect("gc_advance(0) at exact boundary");
         assert!(
-            vm.heap.tables.shrinkable().is_none(),
+            vm.heap.tables.reclaim_work(false).is_none(),
             "arena must shrink when work == payable_work(0)"
         );
         hit = true;
@@ -3400,7 +3404,7 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
     lua.set_gc_stress(GcStress::Off);
     lua.collect().expect("baseline");
 
-    let run_end_sweep = |lua: &mut Lua, live: usize, transient: usize| {
+    let run_end_sweep = |lua: &mut Lua, live: usize, transient: usize, strict: bool| {
         let vm = lua.vm();
         vm.heap.phase = Phase::Sweeping;
         vm.gc_arena = super::SweepArena::Done;
@@ -3408,6 +3412,7 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
         vm.gc_protos = 0;
         vm.heap.swept_delta = 0;
         vm.heap.transient = transient;
+        vm.gc_strict_cap = strict;
         vm.heap.fuel.left = 10_000;
         let res = vm.gc_advance(1);
         vm.heap.transient = 0;
@@ -3420,23 +3425,29 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
     assert!(quarter > slack + 4);
     let max_transient = quarter - slack;
 
-    // 1) live == cap, transient == 0 -> Ok (kills > -> >= on live > cap).
-    assert!(run_end_sweep(&mut lua, cap, 0).is_ok());
+    // 1) Strict live <= cap enforcement (both explicit and automatic cycles when no finalizers are pending):
+    //    live == cap -> Ok, live == cap + 1 -> Err(Memory).
+    assert!(run_end_sweep(&mut lua, cap, 0, true).is_ok());
+    assert!(run_end_sweep(&mut lua, cap, 0, false).is_ok());
     assert!(matches!(
-        run_end_sweep(&mut lua, cap + 1, 0),
+        run_end_sweep(&mut lua, cap + 1, 0, true),
+        Err(crate::LuaError::Limit(Limit::Memory))
+    ));
+    assert!(matches!(
+        run_end_sweep(&mut lua, cap + 1, 0, false),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
 
     // 2) live <= cap, live + arena_slack + transient == cap + cap / 4 -> Ok.
-    assert!(run_end_sweep(&mut lua, cap, max_transient).is_ok());
+    assert!(run_end_sweep(&mut lua, cap, max_transient, true).is_ok());
 
     // 3) live <= cap, live + arena_slack + transient == cap + cap / 4 + 1 -> Err(Memory).
     assert!(matches!(
-        run_end_sweep(&mut lua, cap, max_transient + 1),
+        run_end_sweep(&mut lua, cap, max_transient + 1, false),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
     assert!(matches!(
-        run_end_sweep(&mut lua, cap, max_transient + 100),
+        run_end_sweep(&mut lua, cap, max_transient + 100, true),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
 }
@@ -3989,7 +4000,7 @@ fn queued_finalizers_wait_for_sweeping_and_then_run_one_at_a_time() {
         lua.pin(value).expect("pin userdata");
     }
     lua.collect().expect("baseline with the same live objects");
-    let memory_before_queue = lua.memory();
+    let memory_before_queue = lua.vm().heap.memory;
     for value in userdata {
         assert!(lua.unpin(value).expect("unpin userdata"));
     }
@@ -4657,8 +4668,11 @@ fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_satur
     .expect("usize::MAX limits");
     let vm = max_lua.vm();
     assert_eq!(vm.next_threshold(usize::MAX), usize::MAX / 4);
-    assert_eq!(vm.next_threshold(usize::MAX - 10), usize::MAX / 4);
-    assert_eq!(vm.next_threshold((usize::MAX / 2) + 100), usize::MAX / 4);
+    assert_eq!(vm.next_threshold(usize::MAX - 10), (usize::MAX - 10) / 4);
+    assert_eq!(
+        vm.next_threshold((usize::MAX / 2) + 100),
+        (usize::MAX / 2) + 100
+    );
 }
 
 #[test]

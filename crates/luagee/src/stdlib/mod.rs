@@ -79,11 +79,14 @@ impl Vm {
         f: Native,
         upvalues: Vec<SlotVal>,
     ) -> Result<SlotVal, LuaError> {
-        let function = Function::Native {
-            function: NativeFn::Builtin(f),
-            upvalues: upvalues.into(),
-        };
-        Ok(SlotVal::Function(self.heap.new_function(function)?))
+        let id = self.retry_oom_roots(&upvalues, |vm| {
+            let function = Function::Native {
+                function: NativeFn::Builtin(f),
+                upvalues: upvalues.as_slice().into(),
+            };
+            vm.heap.new_function(function)
+        })?;
+        Ok(SlotVal::Function(id))
     }
 
     /// Sets `table[name]` to a native function.
@@ -134,8 +137,9 @@ impl Vm {
         name: &str,
         value: SlotVal,
     ) -> Result<(), LuaError> {
-        let key = SlotVal::String(self.heap.intern(name.as_bytes())?);
-        self.raw_set_checked(table, key, value)?;
+        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), value]);
+        let key = SlotVal::String(vm.intern_bytes(name.as_bytes())?);
+        vm.raw_set_checked(table, key, value)?;
         Ok(())
     }
 
@@ -144,8 +148,9 @@ impl Vm {
         table: LocalHandle,
         name: &str,
     ) -> Result<SlotVal, LuaError> {
-        let key = SlotVal::String(self.heap.intern(name.as_bytes())?);
-        Ok(self.heap.raw_get(table, key))
+        let mut vm = self.oom_root_guard(&[SlotVal::Table(table)]);
+        let key = SlotVal::String(vm.intern_bytes(name.as_bytes())?);
+        Ok(vm.heap.raw_get(table, key))
     }
 
     /// A library table in the globals.
@@ -363,9 +368,9 @@ impl Vm {
         if cost > 0 {
             self.charge_fuel(cost)?;
         }
-        for &value in values {
-            self.push(value)?;
-        }
+        let needed = self.stack.len() + values.len();
+        self.reserve_stack_rooted(needed, values)?;
+        self.stack.extend_from_slice(values);
         Ok(values.len())
     }
 
@@ -380,9 +385,17 @@ impl Vm {
             self.validate(value)?;
         }
         let len = self.stack.len();
-        self.set_stack(len + values.len())?;
-        for (i, &value) in values.iter().enumerate() {
-            self.stack[len + i] = SlotVal::from_validated(value);
+        let needed = len + values.len();
+        if needed > self.stack.capacity() {
+            let mut slots = Vec::with_capacity(values.len());
+            for &value in values {
+                slots.push(SlotVal::from_validated(value));
+            }
+            self.push_slot_vec(slots)?;
+        } else {
+            for &value in values {
+                self.stack.push(SlotVal::from_validated(value));
+            }
         }
         Ok(values.len())
     }

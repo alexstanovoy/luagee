@@ -99,7 +99,7 @@ fn load_clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let array = clamp_new_hint(vm.check_integer(args, 0)?);
     let hash = clamp_new_hint(vm.check_integer(args, 1)?);
-    let table = vm.allocate_table_retry(array, hash)?;
+    let table = vm.allocate_table(array, hash)?;
     vm.results_slots(&[SlotVal::Table(table)])
 }
 
@@ -156,10 +156,16 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
+    let planned = crate::table::Table::planned_clone_bytes(array_end, live_hash)
+        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
     let copy_work = array_end.saturating_add(live_hash);
-    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + fuel::table_slots_scan(copy_work))?;
+    let byte_fuel = (extra / fuel::BYTES_PER_FUEL) as u64;
+    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + byte_fuel.max(fuel::table_slots_scan(copy_work)))?;
     crate::work::visit(crate::work::Work::Slots, copy_work);
-    let cloned = vm.retry_oom(|vm| vm.heap.clone_table(t, array_end, live_hash))?;
+    let cloned = vm.retry_oom_rooted(SlotVal::Table(t), |vm| {
+        vm.heap.clone_table(t, array_end, live_hash)
+    })?;
     vm.results_slots(&[SlotVal::Table(cloned)])
 }
 
@@ -228,7 +234,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     vm.heap.weak_dirty = true;
                 }
             } else {
-                vm.raw_set_checked_retry(t, SlotVal::Number((n + 1) as f64), value)?;
+                vm.raw_set_checked(t, SlotVal::Number((n + 1) as f64), value)?;
             }
         }
         3 => {
@@ -374,7 +380,7 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 out.extend(vm, separator)?;
             }
         }
-        vm.push_string_retry(out.as_slice())
+        vm.push_string(out.as_slice())
     })
 }
 

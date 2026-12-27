@@ -81,7 +81,12 @@ fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let (end, keys) = vm.shape(t);
-    let copy = vm.making(|vm| vm.table_made(end, keys))?;
+    let hash_cap = if keys == 0 {
+        0
+    } else {
+        core_table::rehash_hash_capacity(keys, 0).ok_or_else(|| vm.out_of_memory())?
+    };
+    let copy = vm.making(|vm| vm.table_made(end, hash_cap))?;
     if let Ok([from, to]) = vm.tables.get_disjoint_mut([t.at(), copy.at()]) {
         to.arr.extend_from_slice(&from.arr[..end]);
     }

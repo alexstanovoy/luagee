@@ -1979,13 +1979,31 @@ impl Vm {
                 while start > first && stringy(self.stack[start - 1]) {
                     start -= 1;
                 }
-                accumulated = self.with_buf(|vm, buf| {
+                accumulated = {
+                    let mut vm = self.oom_root_guard(&[accumulated]);
+                    let mut hint = match accumulated {
+                        SlotVal::String(s) => vm.heap.string(s).len(),
+                        SlotVal::Number(_) => 24,
+                        _ => 0,
+                    };
                     for j in start..i {
-                        buf.extend_value(vm, vm.stack[j])?;
+                        hint = hint.saturating_add(match vm.stack[j] {
+                            SlotVal::String(s) => vm.heap.string(s).len(),
+                            SlotVal::Number(_) => 24,
+                            _ => 0,
+                        });
                     }
-                    buf.extend_value(vm, accumulated)?;
-                    vm.new_string_slot(buf.as_slice())
-                })?;
+                    vm.with_buf(|vm, buf| {
+                        if hint <= vm.limits.string_length {
+                            buf.reserve_exact(vm, hint)?;
+                        }
+                        for j in start..i {
+                            buf.extend_value(vm, vm.stack[j])?;
+                        }
+                        buf.extend_value(vm, accumulated)?;
+                        vm.new_string_slot(buf.as_slice())
+                    })?
+                };
                 i = start;
             } else {
                 let mut handler = self.metamethod(left, self.names.concat);
@@ -2305,7 +2323,7 @@ impl Vm {
             .is_none_or(|mt| self.heap.table(mt).lacks_tm(crate::table::TM_NEWINDEX));
         if no_newindex {
             let written = self
-                .raw_set_checked_retry(t, key, value)
+                .raw_set_checked(t, key, value)
                 .map_err(|e| self.locate(e, Some(pc)))?;
             if let (Some(slot), Some((proto, site_idx))) = (written, site) {
                 pic_record(&proto.sites[site_idx].pic, slot);
@@ -2412,7 +2430,7 @@ impl Vm {
     fn exec_new_cell(&mut self, base: usize, pc: usize, a: u8) -> Result<(), LuaError> {
         let value = self.stack[base + usize::from(a)];
         let cell = self
-            .retry_oom(|vm| vm.heap.new_cell(value))
+            .retry_oom_rooted(value, |vm| vm.heap.new_cell(value))
             .map_err(|e| self.locate(e, Some(pc)))?;
         self.stack[base + usize::from(a)] = SlotVal::Cell(cell);
         Ok(())
@@ -2428,8 +2446,14 @@ impl Vm {
         hash: u16,
     ) -> Result<(), LuaError> {
         let (array, hash) = (usize::from(array), usize::from(hash));
-        self.charge_fuel(ALLOCATION_FUEL + (hash / VALUES_PER_FUEL) as u64)
+        let planned = crate::table::Table::planned_bytes(array, hash)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))
             .map_err(|e| self.locate(e, Some(pc)))?;
+        let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
+        self.charge_fuel(
+            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64,
+        )
+        .map_err(|e| self.locate(e, Some(pc)))?;
         let t = self
             .retry_oom(|vm| vm.heap.new_table(array, hash))
             .map_err(|e| self.locate(e, Some(pc)))?;
@@ -2448,8 +2472,15 @@ impl Vm {
     ) -> Result<(), LuaError> {
         let keys = &proto.templates[template as usize].keys;
         let k = keys.len();
-        self.charge_fuel(ALLOCATION_FUEL + k as u64)
+        let planned = crate::table::Table::planned_bytes(0, k)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))
             .map_err(|e| self.locate(e, Some(pc)))?;
+        let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
+        self.charge_fuel(
+            ALLOCATION_FUEL
+                + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL).max(k) as u64,
+        )
+        .map_err(|e| self.locate(e, Some(pc)))?;
         let a = base + usize::from(a);
         let index_name = self.names.index;
         let t = self
@@ -2503,8 +2534,10 @@ impl Vm {
             let key = SlotVal::Number((start as usize + i) as f64);
             let value = self.stack[t + 1 + i];
             self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
-            self.retry_oom(|vm| vm.heap.raw_set_budgeted(id, key, value))
-                .map_err(|e| self.locate(e, Some(pc)))?;
+            self.retry_oom_roots(&[SlotVal::Table(id), value], |vm| {
+                vm.heap.raw_set_budgeted(id, key, value)
+            })
+            .map_err(|e| self.locate(e, Some(pc)))?;
         }
         self.restore_frame_top()
             .map_err(|e| self.locate(e, Some(pc)))
@@ -2590,8 +2623,14 @@ impl Vm {
                     _ => {}
                 }
                 self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
-                self.retry_oom(|vm| vm.heap.raw_set_budgeted(t, key, value))
-                    .map_err(|e| self.locate(e, Some(pc)))?;
+                let had_gc = self.heap.has_any_gc;
+                self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
+                    vm.heap.raw_set_budgeted(t, key, value)
+                })
+                .map_err(|e| self.locate(e, Some(pc)))?;
+                if !had_gc && self.heap.has_any_gc {
+                    self.on_first_gc_finalizer();
+                }
                 Ok(CallStep::Done)
             }
             _ => self.set_index_named_cont(proto, pc, object, key, value, table),
@@ -3879,11 +3918,11 @@ impl Vm {
     // Closure construction does not reenter execution; its only caller `exec_closure` is `#[inline(never)]`.
     #[inline]
     fn create_closure(&mut self, base: usize, child: &Arc<Proto>) -> Result<LocalHandle, LuaError> {
-        self.charge_fuel(ALLOCATION_FUEL + (child.captures.len() / VALUES_PER_FUEL) as u64)?;
+        let captures = child.captures.len();
+        self.charge_fuel(ALLOCATION_FUEL + (captures / VALUES_PER_FUEL) as u64)?;
         let env = self.running_env();
         let function = self.frames.last().expect("a running frame").function;
-        let captures = child.captures.len();
-        self.retry_oom(|vm| {
+        self.retry_oom_rooted(SlotVal::Table(env), |vm| {
             let stack = &vm.stack;
             vm.heap.new_lua_function(captures, |functions| {
                 crate::work::visit(crate::work::Work::Cells, captures);
@@ -4194,7 +4233,7 @@ impl Vm {
         rewritten.extend_from_slice(b"' (");
         rewritten.extend_from_slice(&text[article + 1..]);
         rewritten.push(b')');
-        match self.heap.intern(&rewritten) {
+        match self.intern_bytes(&rewritten) {
             Ok(s) => LuaError::runtime(
                 self.to_value(SlotVal::String(s)),
                 Traceback::default(),

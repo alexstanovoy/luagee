@@ -495,3 +495,48 @@ fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
         "total rehash work must stay O(N), got {total_rehash_work}"
     );
 }
+
+#[test]
+fn table_clone_of_power_of_two_hash_table_allows_insert_without_rehash() {
+    let hasher = KeyHasher::new([1, 2]);
+    for n in [4096usize, 65_536] {
+        let mut src = Table::with_capacity(0, n);
+        for i in 1..=n {
+            let key = -(i as f64);
+            src.set(
+                SlotVal::Number(key),
+                || hasher.number(key),
+                SlotVal::Number(key),
+                &hasher,
+                &mut |_, _| Ok(()),
+            )
+            .expect("seed");
+        }
+        let mut cloned = src.clone_compact(0, n);
+        assert_eq!(
+            cloned.entries.len(),
+            n * 2,
+            "clone of {n}-key hash table must leave growth slack"
+        );
+        let mut rehashed = false;
+        let extra = -((n + 1) as f64);
+        cloned
+            .set(
+                SlotVal::Number(extra),
+                || hasher.number(extra),
+                SlotVal::Number(extra),
+                &hasher,
+                &mut |work, _| {
+                    if work > 0 {
+                        rehashed = true;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("insert into clone");
+        assert!(
+            !rehashed,
+            "inserting one key into a cloned {n}-key hash table must not rehash"
+        );
+    }
+}

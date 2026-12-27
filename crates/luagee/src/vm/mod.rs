@@ -634,18 +634,35 @@ pub struct Vm {
     pub(crate) gc_epoch: u64,
     pub(crate) gc_requested: bool,
     pub(crate) gc_shrink: bool,
-    /// Set during explicit `collect()` or emergency pre-OOM recovery so `gc_end_sweep` trims reclaimable
-    /// trailing arena slack when `total_memory > cap`, while leaving reusable `cap / 4` slots intact during
-    /// steady-state automatic churn.
+    /// Set during explicit `collect()` or emergency pre-OOM recovery so `gc_end_sweep` aggressively reclaims
+    /// empty arena pages and free-list slack.
     gc_reclaim_slack: bool,
-    /// Prevents repeated emergency pre-OOM collections within `< cap / 8` of allocation traffic when
-    /// trapped non-trailing arena holes keep `total_memory > cap`.
+    /// Set during explicit `collect()` and host call boundaries so `gc_end_sweep` enforces `live <= cap` strictly.
+    gc_strict_cap: bool,
+    /// Guards against recursive emergency OOM recovery while a collection is already running.
+    gc_in_oom_retry: bool,
+    /// Prevents repeated emergency pre-OOM collections within `< gc_last_live / 8` of allocation traffic when
+    /// retained memory stays above `cap`.
     gc_oom_recovered: bool,
-    /// Single zero-allocation GC root slot used when `collect_for_oom_rooted` protects an in-flight value.
-    oom_root: SlotVal,
+    /// Live bytes measured at the end of the last completed GC cycle (cap-independent OOM runway floor).
+    gc_last_live: usize,
+    /// Zero-allocation inline root stack used by `retry_oom_roots` and `OomRootGuard` to protect in-flight
+    /// handles across emergency collections (supports safe nesting).
+    oom_roots: [SlotVal; 16],
+    oom_roots_len: u8,
+    /// Temporary zero-allocation swap buffer for rooting arbitrary-length result slices across stack growth.
+    pub(crate) oom_root_vec: Vec<SlotVal>,
     /// Test-only switch simulating zero-fuel automatic GC to verify tight-cap churn bounds.
     #[cfg(test)]
     pub(crate) gc_zero_fuel: bool,
+    /// Test-only switch forcing an emergency collection at OOM-retry allocation sites to catch missing roots.
+    #[cfg(test)]
+    pub(crate) gc_force_oom_collect: bool,
+    /// Test-only stride for `gc_force_oom_collect` (`0` or `1` = every site, `N` = every Nth site).
+    #[cfg(test)]
+    pub(crate) gc_force_oom_stride: usize,
+    #[cfg(test)]
+    gc_force_oom_counter: usize,
     /// The arena the sweep is in.
     gc_arena: SweepArena,
     /// The counted bytes the sweep kept so far (live objects plus empty arena storage).
@@ -704,6 +721,7 @@ impl Drop for UnwindScope<'_> {
         if !self.completed {
             self.vm.retired = true;
             self.vm.heap.fuel.left = 0;
+            self.vm.heap.refresh_arena_slack();
         }
     }
 }
@@ -774,6 +792,32 @@ impl std::ops::DerefMut for RootGuard<'_> {
     }
 }
 
+/// Zero-allocation RAII guard that roots a small fixed slice of in-flight values in `Vm::oom_roots`
+/// across nested allocation/OOM-retry operations, automatically popping on drop.
+pub(crate) struct OomRootGuard<'a> {
+    vm: &'a mut Vm,
+    saved_len: u8,
+}
+
+impl Drop for OomRootGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.oom_roots_len = self.saved_len;
+    }
+}
+
+impl std::ops::Deref for OomRootGuard<'_> {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        self.vm
+    }
+}
+
+impl std::ops::DerefMut for OomRootGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Vm {
+        self.vm
+    }
+}
+
 /// Byte buffer that enforces `vm.limits.string_length`, charges copy fuel (1 fuel per 16 bytes),
 /// and reserves transient bytes against the VM memory ceiling BEFORE extending storage.
 pub(crate) struct VmBuf {
@@ -810,17 +854,41 @@ impl VmBuf {
         }
         if total > self.reserved {
             let preferred = self.reserved.saturating_mul(2).max(8);
-            let room = vm.heap.room_to_ceiling();
-            let capacity = preferred
-                .min(vm.limits.string_length)
-                .min(isize::MAX as usize)
-                .min(self.reserved.saturating_add(room))
-                .max(total);
-            vm.heap.add_transient(capacity - self.reserved)?;
+            let old_reserved = self.reserved;
+            let capacity = vm.retry_oom(|vm| {
+                let room = vm.heap.room_to_ceiling();
+                let capacity = preferred
+                    .min(vm.limits.string_length)
+                    .min(isize::MAX as usize)
+                    .min(old_reserved.saturating_add(room))
+                    .max(total);
+                vm.heap.add_transient(capacity - old_reserved)?;
+                Ok(capacity)
+            })?;
             self.bytes.reserve_exact(capacity - self.bytes.len());
             self.reserved = capacity;
         }
         self.uncharged = acc % 16;
+        Ok(())
+    }
+
+    /// Reserves exact byte capacity for a known total concatenation length (avoiding doubling past it).
+    pub(crate) fn reserve_exact(&mut self, vm: &mut Vm, total: usize) -> Result<(), LuaError> {
+        if total > vm.limits.string_length {
+            return Err(vm.string_overflow());
+        }
+        if total > isize::MAX as usize {
+            return Err(LuaError::Limit(Limit::Memory));
+        }
+        if total > self.reserved {
+            let old_reserved = self.reserved;
+            vm.retry_oom(|vm| {
+                vm.heap.add_transient(total - old_reserved)?;
+                Ok(())
+            })?;
+            self.bytes.reserve_exact(total - self.bytes.len());
+            self.reserved = total;
+        }
         Ok(())
     }
 
@@ -863,7 +931,8 @@ impl VmBuf {
         match value {
             SlotVal::String(s) => {
                 let len = vm.heap.string(s).len();
-                self.charge(vm, len)?;
+                let mut vm = vm.oom_root_guard(&[value]);
+                self.charge(&mut vm, len)?;
                 self.bytes.extend_from_slice(vm.heap.string(s));
                 Ok(true)
             }
@@ -896,13 +965,20 @@ impl Vm {
         result
     }
 
+    /// Reserves `bytes` of transient scratch memory against the VM ceiling, retrying after emergency GC
+    /// at GC-safe Lua boundaries.
+    #[inline]
+    pub(crate) fn add_transient(&mut self, bytes: usize) -> Result<(), LuaError> {
+        self.retry_oom(|vm| vm.heap.add_transient(bytes))
+    }
+
     /// Reserves `bytes` of transient scratch memory for the duration of `f`, releasing on return or unwind.
     pub(crate) fn with_transient<T>(
         &mut self,
         bytes: usize,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
-        self.heap.add_transient(bytes)?;
+        self.add_transient(bytes)?;
         struct TransientScope<'a> {
             vm: &'a mut Vm,
             bytes: usize,
@@ -916,25 +992,27 @@ impl Vm {
         f(scope.vm)
     }
 
-    /// As [`with_transient`](Self::with_transient), retrying the initial reservation after an emergency GC when
-    /// called from a GC-safe Lua stdlib boundary.
-    pub(crate) fn with_transient_retry<T>(
-        &mut self,
-        bytes: usize,
-        f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
-    ) -> Result<T, LuaError> {
-        self.retry_oom(|vm| vm.heap.add_transient(bytes))?;
-        struct TransientScope<'a> {
-            vm: &'a mut Vm,
-            bytes: usize,
-        }
-        impl Drop for TransientScope<'_> {
-            fn drop(&mut self) {
-                self.vm.heap.release_transient(self.bytes);
+    /// Pushes non-primitive values from `roots` onto the inline `oom_roots` stack for the lifetime of the guard.
+    #[inline]
+    pub(crate) fn oom_root_guard(&mut self, roots: &[SlotVal]) -> OomRootGuard<'_> {
+        let saved_len = self.oom_roots_len;
+        let mut len = usize::from(saved_len);
+        for &root in roots {
+            if root.is_gc_object() {
+                assert!(
+                    len < self.oom_roots.len(),
+                    "oom_roots stack exceeded {} entries",
+                    self.oom_roots.len()
+                );
+                self.oom_roots[len] = root;
+                len += 1;
             }
         }
-        let scope = TransientScope { vm: self, bytes };
-        f(scope.vm)
+        self.oom_roots_len = len as u8;
+        OomRootGuard {
+            vm: self,
+            saved_len,
+        }
     }
 
     /// Starts an RAII scope for temporary GC roots held across re-entrant native calls.
@@ -1055,27 +1133,20 @@ impl Vm {
         StrId(id.with_owner(self.owner))
     }
 
-    /// Allocation never collects: host temporaries stay valid until explicit reentry/collection.
+    /// Allocates a table pre-sized for `array` array slots and `hash` hash entries, charging fuel in proportion
+    /// to allocated bytes (matching AOT's `BYTES_PER_FUEL`) and retrying after an emergency GC at GC-safe Lua boundaries.
+    /// Host operations have `can_oom_recover() == false`, so host temporaries are never collected.
     pub(crate) fn allocate_table(
         &mut self,
         array: usize,
         hash: usize,
     ) -> Result<LocalHandle, LuaError> {
-        if hash >= VALUES_PER_FUEL {
-            self.charge_fuel((hash / VALUES_PER_FUEL) as u64)?;
-        }
-        self.heap.new_table(array, hash)
-    }
-
-    /// As [`allocate_table`](Self::allocate_table), retrying once after an emergency GC at GC-safe Lua boundaries.
-    pub(crate) fn allocate_table_retry(
-        &mut self,
-        array: usize,
-        hash: usize,
-    ) -> Result<LocalHandle, LuaError> {
-        if hash >= VALUES_PER_FUEL {
-            self.charge_fuel((hash / VALUES_PER_FUEL) as u64)?;
-        }
+        let bytes = crate::table::Table::planned_bytes(array, hash)
+            .ok_or(LuaError::Limit(Limit::Memory))?;
+        let extra = bytes.saturating_sub(crate::heap::TABLE_SIZE);
+        self.charge_fuel(
+            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64,
+        )?;
         self.retry_oom(|vm| vm.heap.new_table(array, hash))
     }
 
@@ -1089,6 +1160,7 @@ impl Vm {
         let globals = heap.new_table(0, 64)?;
         let loaded = heap.new_table(0, 16)?;
         let main = heap.threads.insert(ThreadState::new());
+        heap.refresh_arena_slack();
         heap.threads.get_mut(main).status = ThreadStatus::Running;
         heap.fuel.left = limits.fuel_per_call;
         Ok(Vm {
@@ -1125,10 +1197,21 @@ impl Vm {
             gc_requested: false,
             gc_shrink: false,
             gc_reclaim_slack: false,
+            gc_strict_cap: false,
+            gc_in_oom_retry: false,
             gc_oom_recovered: false,
-            oom_root: SlotVal::Nil,
+            gc_last_live: 0,
+            oom_roots: [SlotVal::Nil; 16],
+            oom_roots_len: 0,
+            oom_root_vec: Vec::new(),
             #[cfg(test)]
             gc_zero_fuel: false,
+            #[cfg(test)]
+            gc_force_oom_collect: false,
+            #[cfg(test)]
+            gc_force_oom_stride: 1,
+            #[cfg(test)]
+            gc_force_oom_counter: 0,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
@@ -1194,10 +1277,21 @@ impl Vm {
             gc_requested: false,
             gc_shrink: false,
             gc_reclaim_slack: false,
+            gc_strict_cap: false,
+            gc_in_oom_retry: false,
             gc_oom_recovered: false,
-            oom_root: SlotVal::Nil,
+            gc_last_live: 0,
+            oom_roots: [SlotVal::Nil; 16],
+            oom_roots_len: 0,
+            oom_root_vec: Vec::new(),
             #[cfg(test)]
             gc_zero_fuel: false,
+            #[cfg(test)]
+            gc_force_oom_collect: false,
+            #[cfg(test)]
+            gc_force_oom_stride: 1,
+            #[cfg(test)]
+            gc_force_oom_counter: 0,
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
@@ -1335,7 +1429,7 @@ impl Vm {
         if self.heap.intern_size() == 0 {
             return LuaError::runtime(Value::Nil, Traceback::default(), true);
         }
-        match self.heap.intern(message.as_ref()) {
+        match self.intern_bytes(message.as_ref()) {
             Ok(s) => LuaError::runtime(
                 self.to_value(SlotVal::String(s)),
                 Traceback::default(),
@@ -1474,7 +1568,7 @@ impl Vm {
         let mut text = position.into_bytes();
         text.extend_from_slice(b": ");
         text.extend_from_slice(self.heap.string(message));
-        self.heap.intern(&text)
+        self.intern_bytes(&text)
     }
 
     /// Prepends the caller position at `level` to a string or number error value (Lua 5.1's `error` / `coroutine.wrap`).
@@ -1871,7 +1965,7 @@ impl Vm {
         if delta == 0 {
             return Ok(());
         }
-        self.heap.charge(delta)?;
+        self.retry_oom(|vm| vm.heap.charge(delta))?;
         if self.is_current_thread_swept() {
             self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
         }
@@ -1902,10 +1996,20 @@ impl Vm {
         if self.conts.len() >= max_conts {
             return Err(self.error("stack overflow"));
         }
-        self.reserve_cont()?;
         let extra = cont.extra_bytes();
-        self.charge_cont_extra(extra)?;
-        for root in cont.gc_roots().into_iter().flatten() {
+        let roots = cont.gc_roots();
+        let mut root_vals = [SlotVal::Nil; 6];
+        let mut root_len = 0usize;
+        for root in roots.into_iter().flatten() {
+            root_vals[root_len] = root;
+            root_len += 1;
+        }
+        {
+            let mut vm = self.oom_root_guard(&root_vals[..root_len]);
+            vm.reserve_cont()?;
+            vm.charge_cont_extra(extra)?;
+        }
+        for &root in &root_vals[..root_len] {
             self.heap.barrier(root);
         }
         self.conts.push(cont);
@@ -1976,7 +2080,7 @@ impl Vm {
     fn charge_stack_to(&mut self, bytes: usize) -> Result<(), LuaError> {
         if bytes > self.stack_charged {
             let delta = bytes - self.stack_charged;
-            self.heap.charge(delta)?;
+            self.retry_oom(|vm| vm.heap.charge(delta))?;
             if self.is_current_thread_swept() {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
             }
@@ -1988,9 +2092,205 @@ impl Vm {
     #[inline]
     pub(crate) fn push(&mut self, value: SlotVal) -> Result<(), LuaError> {
         let len = self.stack.len();
-        self.set_stack(len + 1)?;
-        self.stack[len] = value;
+        #[cfg(test)]
+        if self.gc_force_oom_collect && self.can_oom_recover() && len < self.stack.capacity() {
+            self.maybe_force_oom_collect(&[value])?;
+        }
+        if len >= self.stack.capacity() {
+            return self.push_slow(value);
+        }
+        self.stack.push(value);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, value: SlotVal) -> Result<(), LuaError> {
+        let len = self.stack.len();
+        let mut vm = self.oom_root_guard(&[value]);
+        vm.set_stack(len + 1)?;
+        vm.stack[len] = value;
+        Ok(())
+    }
+
+    /// Reserves stack capacity to at least `needed`, rooting `roots` across any OOM collection.
+    #[inline(always)]
+    pub(crate) fn reserve_stack_rooted(
+        &mut self,
+        needed: usize,
+        roots: &[SlotVal],
+    ) -> Result<(), LuaError> {
+        if needed <= self.stack.capacity() {
+            #[cfg(test)]
+            if self.gc_force_oom_collect && self.can_oom_recover() {
+                self.reserve_stack_rooted_slow(needed, None, roots)?;
+            }
+            return Ok(());
+        }
+        self.reserve_stack_rooted_slow(needed, None, roots)
+    }
+
+    /// Reserves stack capacity to at least `needed`, rooting `first` and `rest` across any OOM collection.
+    #[inline(always)]
+    pub(crate) fn reserve_stack_rooted_pair(
+        &mut self,
+        needed: usize,
+        first: SlotVal,
+        rest: &[SlotVal],
+    ) -> Result<(), LuaError> {
+        if needed <= self.stack.capacity() {
+            #[cfg(test)]
+            if self.gc_force_oom_collect && self.can_oom_recover() {
+                self.reserve_stack_rooted_slow(needed, Some(first), rest)?;
+            }
+            return Ok(());
+        }
+        self.reserve_stack_rooted_slow(needed, Some(first), rest)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_stack_rooted_slow(
+        &mut self,
+        needed: usize,
+        first: Option<SlotVal>,
+        rest: &[SlotVal],
+    ) -> Result<(), LuaError> {
+        struct TruncateGuard<'a> {
+            vm: &'a mut Vm,
+            saved_fixed: u8,
+            saved_vec: usize,
+        }
+        impl Drop for TruncateGuard<'_> {
+            fn drop(&mut self) {
+                self.vm.oom_roots_len = self.saved_fixed;
+                self.vm.oom_root_vec.truncate(self.saved_vec);
+            }
+        }
+        let saved_fixed = self.oom_roots_len;
+        let saved_vec = self.oom_root_vec.len();
+        let push_one = |vm: &mut Vm, root: SlotVal| {
+            if root.is_gc_object() {
+                let len = usize::from(vm.oom_roots_len);
+                if len < vm.oom_roots.len() {
+                    vm.oom_roots[len] = root;
+                    vm.oom_roots_len = (len + 1) as u8;
+                } else {
+                    vm.oom_root_vec.push(root);
+                }
+            }
+        };
+        if let Some(root) = first {
+            push_one(self, root);
+        }
+        for &root in rest {
+            push_one(self, root);
+        }
+        let guard = TruncateGuard {
+            vm: self,
+            saved_fixed,
+            saved_vec,
+        };
+        if needed <= guard.vm.stack.capacity() {
+            #[cfg(test)]
+            if guard.vm.gc_force_oom_collect && guard.vm.can_oom_recover() {
+                guard.vm.maybe_force_oom_collect(&[])?;
+            }
+            return Ok(());
+        }
+        guard.vm.reserve_stack(needed)
+    }
+
+    /// Pushes a `Vec<SlotVal>` onto the stack, rooting all elements across stack growth without allocation.
+    #[inline]
+    pub(crate) fn push_slot_vec(&mut self, values: Vec<SlotVal>) -> Result<(), LuaError> {
+        let count = values.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let needed = self.stack.len() + count;
+        #[cfg(test)]
+        let force = self.gc_force_oom_collect && self.can_oom_recover();
+        #[cfg(not(test))]
+        let force = false;
+        if needed > self.stack.capacity() || force {
+            return self.push_slot_vec_slow(values, needed);
+        }
+        self.stack.extend_from_slice(&values);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slot_vec_slow(
+        &mut self,
+        mut values: Vec<SlotVal>,
+        needed: usize,
+    ) -> Result<(), LuaError> {
+        struct SwapBack<'a> {
+            vm: &'a mut Vm,
+            values: &'a mut Vec<SlotVal>,
+        }
+        impl Drop for SwapBack<'_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.vm.oom_root_vec, self.values);
+            }
+        }
+        debug_assert!(self.oom_root_vec.is_empty());
+        std::mem::swap(&mut self.oom_root_vec, &mut values);
+        let guard = SwapBack {
+            vm: self,
+            values: &mut values,
+        };
+        if needed > guard.vm.stack.capacity() {
+            guard.vm.reserve_stack(needed)?;
+        } else {
+            #[cfg(test)]
+            guard.vm.maybe_force_oom_collect(&[])?;
+        }
+        drop(guard);
+        self.stack.extend_from_slice(&values);
+        Ok(())
+    }
+
+    /// Pushes a `Vec<SlotVal>` of results onto the stack, rooting all elements across stack growth without allocation.
+    pub(crate) fn push_results_vec(&mut self, values: Vec<SlotVal>) -> Result<usize, LuaError> {
+        let count = values.len();
+        let cost = luagee_core::fuel::select_results(count);
+        if cost > 0 {
+            self.charge_fuel(cost)?;
+        }
+        self.push_slot_vec(values)?;
+        Ok(count)
+    }
+
+    /// Pushes `prefix` followed by `values` onto the stack without reallocating `values`, rooting all elements across
+    /// stack growth.
+    pub(crate) fn push_prefixed_results_vec(
+        &mut self,
+        prefix: SlotVal,
+        values: Vec<SlotVal>,
+    ) -> Result<usize, LuaError> {
+        let count = values.len() + 1;
+        let cost = luagee_core::fuel::select_results(count);
+        if cost > 0 {
+            self.charge_fuel(cost)?;
+        }
+        let needed = self.stack.len() + count;
+        #[cfg(test)]
+        let force = self.gc_force_oom_collect && self.can_oom_recover();
+        #[cfg(not(test))]
+        let force = false;
+        if needed > self.stack.capacity() || force {
+            let mut guard = self.oom_root_guard(&[prefix]);
+            guard.push_slot_vec_slow(values, needed)?;
+            let insert_at = guard.stack.len() - (count - 1);
+            guard.stack.insert(insert_at, prefix);
+            return Ok(count);
+        }
+        self.stack.push(prefix);
+        self.stack.extend_from_slice(&values);
+        Ok(count)
     }
 
     /// A zero-based argument as an internal [`SlotVal`].
@@ -2042,6 +2342,12 @@ impl Vm {
         }
     }
 
+    /// Interns raw bytes, retrying after an emergency GC at GC-safe Lua boundaries.
+    #[inline]
+    pub(crate) fn intern_bytes(&mut self, bytes: &[u8]) -> Result<LocalHandle, LuaError> {
+        self.retry_oom(|vm| vm.heap.intern(bytes))
+    }
+
     /// Interns bytes under the string-length, fuel and memory bounds, returning an internal [`SlotVal`].
     pub(crate) fn new_string_slot(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
         if bytes.len() > self.limits.string_length {
@@ -2050,23 +2356,7 @@ impl Vm {
         // Making a string (hashing, interning, collecting it later) costs more than an instruction.
         self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
         crate::work::visit(crate::work::Work::Bytes, bytes.len());
-        Ok(SlotVal::String(self.heap.intern(bytes)?))
-    }
-
-    /// As [`new_string_slot`](Self::new_string_slot), retrying `intern` after an emergency GC without double-charging fuel.
-    pub(crate) fn new_string_slot_retry(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
-        if bytes.len() > self.limits.string_length {
-            return Err(self.string_overflow());
-        }
-        self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
-        crate::work::visit(crate::work::Work::Bytes, bytes.len());
-        Ok(SlotVal::String(self.retry_oom(|vm| vm.heap.intern(bytes))?))
-    }
-
-    /// As [`push_string`](Self::push_string), retrying `intern` after an emergency GC at GC-safe stdlib boundaries.
-    pub(crate) fn push_string_retry(&mut self, bytes: &[u8]) -> Result<usize, LuaError> {
-        let value = self.new_string_slot_retry(bytes)?;
-        self.results_slots(&[value])
+        Ok(SlotVal::String(self.intern_bytes(bytes)?))
     }
 
     /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
@@ -2079,10 +2369,10 @@ impl Vm {
     pub(crate) fn number_string(&mut self, n: f64) -> Result<LocalHandle, LuaError> {
         let mut buf = [0u8; 24];
         if let Some(bytes) = number::format_int_bytes(n, &mut buf) {
-            return self.heap.intern(bytes);
+            return self.intern_bytes(bytes);
         }
         let text = self.format_number(n)?;
-        self.heap.intern(text.as_bytes())
+        self.intern_bytes(text.as_bytes())
     }
 
     /// Render a number only after paying for decimal digit generation.
@@ -2109,6 +2399,8 @@ impl Vm {
         })
     }
 
+    /// Writes `t[key] = value` with nil/NaN validation, retrying after emergency GC at GC-safe Lua boundaries
+    /// while rooting `t`, `key`, and `value` so weak `__newindex` targets cannot be collected mid-write.
     pub(crate) fn raw_set_checked(
         &mut self,
         t: LocalHandle,
@@ -2120,25 +2412,14 @@ impl Vm {
             SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
             _ => {
                 self.charge_fuel(1)?;
-                self.heap.raw_set_budgeted(t, key, value)
-            }
-        }
-    }
-
-    /// As [`raw_set_checked`](Self::raw_set_checked), retrying `raw_set_budgeted` after an emergency GC without
-    /// double-charging fuel at GC-safe Lua boundaries.
-    pub(crate) fn raw_set_checked_retry(
-        &mut self,
-        t: LocalHandle,
-        key: SlotVal,
-        value: SlotVal,
-    ) -> Result<Option<usize>, LuaError> {
-        match key {
-            SlotVal::Nil => Err(self.error("table index is nil")),
-            SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
-            _ => {
-                self.charge_fuel(1)?;
-                self.retry_oom(|vm| vm.heap.raw_set_budgeted(t, key, value))
+                let had_gc = self.heap.has_any_gc;
+                let slot = self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
+                    vm.heap.raw_set_budgeted(t, key, value)
+                })?;
+                if !had_gc && self.heap.has_any_gc {
+                    self.on_first_gc_finalizer();
+                }
+                Ok(slot)
             }
         }
     }

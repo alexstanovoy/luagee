@@ -24,24 +24,30 @@ impl ThreadState {
 
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
-        let total_memory = self.heap.total_memory();
-        let ceiling = self.heap.ceiling();
         let bytes = THREAD_BYTES + INITIAL_STACK_BYTES;
-        let id = alloc_in_arena(
-            &mut self.heap.threads,
-            &mut self.heap.memory,
-            &mut self.heap.gc_alloc,
-            total_memory,
-            ceiling,
-            &mut self.heap.fuel,
-            (self.heap.phase, &mut self.heap.swept_delta),
-            (bytes, bytes, THREAD_BYTES),
-            || {
-                let mut thread = ThreadState::new();
-                thread.seed_stack(function);
-                thread
-            },
+        self.charge_fuel(
+            super::ALLOCATION_FUEL + (bytes / luagee_core::fuel::BYTES_PER_FUEL) as u64,
         )?;
+        let id = self.retry_oom_rooted(function, |vm| {
+            let total_memory = vm.heap.total_memory();
+            let ceiling = vm.heap.ceiling();
+            alloc_in_arena(
+                &mut vm.heap.threads,
+                &mut vm.heap.memory,
+                &mut vm.heap.gc_alloc,
+                &mut vm.heap.arena_slack_bytes,
+                total_memory,
+                ceiling,
+                &mut vm.heap.fuel,
+                (vm.heap.phase, &mut vm.heap.swept_delta),
+                (bytes, bytes, THREAD_BYTES),
+                || {
+                    let mut thread = ThreadState::new();
+                    thread.seed_stack(function);
+                    thread
+                },
+            )
+        })?;
         self.heap.barrier(function);
         Ok(id)
     }
@@ -54,6 +60,7 @@ impl Vm {
             &mut self.heap.threads,
             &mut self.heap.memory,
             &mut self.heap.gc_alloc,
+            &mut self.heap.arena_slack_bytes,
             total_memory,
             ceiling,
             &mut self.heap.fuel,
@@ -172,7 +179,14 @@ impl Vm {
                 .len()
                 .checked_mul(SLOT_BYTES)
                 .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            vm.heap.add_transient(bytes)?;
+            #[cfg(test)]
+            if vm.gc_force_oom_collect && vm.can_oom_recover() {
+                vm.maybe_force_oom_collect(&[SlotVal::Thread(co), SlotVal::Thread(from)])?;
+            }
+            if vm.heap.add_transient(bytes).is_err() {
+                let mut vm = vm.oom_root_guard(&[SlotVal::Thread(co), SlotVal::Thread(from)]);
+                vm.add_transient(bytes)?;
+            }
             let values = vm.stack[range.clone()].to_vec();
             if release {
                 vm.release_dead_stack();
@@ -327,10 +341,8 @@ impl Vm {
         args: Vec<SlotVal>,
     ) -> Result<CoroutineEntry, LuaError> {
         if status == ThreadStatus::Fresh {
-            for arg in &args {
-                self.push(*arg)?;
-            }
             let count = args.len();
+            self.push_slot_vec(args)?;
             let (function, count) = self.callable(0, count)?;
             match self.heap.functions.get(function) {
                 Function::Native {
@@ -350,11 +362,10 @@ impl Vm {
                 .pending
                 .take()
                 .expect("a suspended coroutine has a pending yield");
+            let count = args.len();
             self.stack.truncate(pending.slot);
-            for arg in &args {
-                self.push(*arg)?;
-            }
-            self.place_results(pending.slot, args.len(), pending.slot, pending.want)?;
+            self.push_slot_vec(args)?;
+            self.place_results(pending.slot, count, pending.slot, pending.want)?;
             let has_waiting_cont = self
                 .conts
                 .last()

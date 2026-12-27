@@ -29,7 +29,7 @@ fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     if !matches!(function, SlotVal::Function(_)) {
         return Err(vm.arg_type_error(args, 0, "function"));
     }
-    let thread = vm.retry_oom(|vm| vm.new_thread(function))?;
+    let thread = vm.new_thread(function)?;
     let env = vm.thread_env(vm.current);
     vm.set_thread_env(thread, env);
     Ok(thread)
@@ -50,7 +50,7 @@ fn resume_transfer(
     let bytes = count
         .checked_mul(SLOT_BYTES)
         .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-    vm.heap.add_transient(bytes)?;
+    vm.add_transient(bytes)?;
     let values: Vec<SlotVal> = (first..args.count).map(|i| vm.arg_slot(args, i)).collect();
     let result = vm.resume(co, values);
     vm.heap.release_transient(bytes);
@@ -62,13 +62,7 @@ fn resume(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(vm.arg_error(args, 0, ERR_COROUTINE_EXPECTED));
     };
     match resume_transfer(vm, co, args, 1)? {
-        Ok(results) => {
-            vm.push(SlotVal::Boolean(true))?;
-            for value in &results {
-                vm.push(*value)?;
-            }
-            Ok(results.len() + 1)
-        }
+        Ok(results) => vm.push_prefixed_results_vec(SlotVal::Boolean(true), results),
         Err(error) => vm.results_slots(&[SlotVal::Boolean(false), error]),
     }
 }
@@ -78,7 +72,7 @@ fn wrap_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         unreachable!("wrap keeps its coroutine")
     };
     match resume_transfer(vm, co, args, 0)? {
-        Ok(results) => vm.results_slots(&results),
+        Ok(results) => vm.push_results_vec(results),
         Err(error) => wrap_error(vm, error),
     }
 }

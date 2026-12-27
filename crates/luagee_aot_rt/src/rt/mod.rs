@@ -706,7 +706,13 @@ impl Vm {
     /// An empty table with room for `array` items and `keys` other keys.
     pub fn table_with(&mut self, array: usize, keys: usize) -> R<Value> {
         let items = array.saturating_mul(size_of::<Value>());
-        let entries = keys.saturating_mul(2 * size_of::<table::Entry>());
+        let hash_cap = if keys == 0 {
+            0
+        } else {
+            keys.checked_next_power_of_two()
+                .map_or(usize::MAX, |cap| cap.max(4))
+        };
+        let entries = hash_cap.saturating_mul(size_of::<table::Entry>());
         self.admit(items.saturating_add(entries))?;
         let t = self.new_table(0);
         let table = &mut self.tables[t.at()];

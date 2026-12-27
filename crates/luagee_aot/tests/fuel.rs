@@ -803,3 +803,45 @@ print(hops, cur[1])
         fuels[0]
     );
 }
+
+#[test]
+fn table_clone_of_pow2_hash_table_plus_insert_does_not_rehash_in_aot() {
+    let program = Program {
+        name: "aot_table_clone_pow2_plus_insert".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "aot_table_clone_pow2_plus_insert.lua".to_owned(),
+        text: br#"
+local clone = require('table.clone')
+local t = {}
+for i = 1, 4096 do t[-i] = i end
+local sum = 0
+for i = 1, 200 do
+    local c = clone(t)
+    c[-999999] = i
+    sum = sum + c[-1] + c[-999999]
+end
+print(sum)
+"#
+        .to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let expected = program.interpret();
+    assert_eq!(expected.error, None);
+    let batch = Batch::build(
+        "table_clone_pow2_plus_insert",
+        std::slice::from_ref(&program),
+        &options,
+    );
+    let (ended, spent) = batch.run_counting(&program, PLAIN);
+    assert_eq!(ended.error, None, "{:?}", ended.error);
+    assert_eq!(ended.printed, expected.printed);
+    // Without clone growth slack, each clone+insert rehashes 4096 entries (extra ~820k fuel + double alloc).
+    // With slack, 200 clones of 4096 entries stay well within linear cloning cost (< 5M fuel).
+    assert!(
+        spent < 5_000_000,
+        "table.clone(4096) + 1 insert x200 spent {spent} fuel (expected < 5,000,000)"
+    );
+}

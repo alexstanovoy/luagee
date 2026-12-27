@@ -221,8 +221,8 @@ fn dictionary_charges_for_its_scan_before_allocating_storage() {
     ));
     assert_eq!(vm.heap.memory, memory);
 
-    // Two fuel for the scan, one for hash allocation, and three per retired entry.
-    vm.heap.fuel.left = 27;
+    // Two fuel for the scan, 32 for proportional table allocation (4 base + (512 - 64)/16), and three per retired entry.
+    vm.heap.fuel.left = 58;
     assert!(
         prepare_dict(vm, id.0.to_local(), false)
             .expect("dictionary fits")

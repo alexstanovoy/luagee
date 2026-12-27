@@ -110,6 +110,7 @@ fn load_module(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     let mt = vm.allocate_table(0, 16)?;
     vm.push_root(SlotVal::Table(mt))?;
     let tostring_fn = vm.native("tostring", method_tostring, Vec::new())?;
+    vm.push_root(tostring_fn)?;
     for (name, f) in [
         ("free", method_free as super::Native),
         ("reset", method_reset),
@@ -229,6 +230,9 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
         .checked_add(added)
         .ok_or_else(|| vm.string_overflow())?;
     if required_live > vm.limits.string_length {
+        if required_live > vm.heap.cap && vm.heap.memory > vm.heap.cap {
+            return Err(LuaError::Limit(Limit::Memory));
+        }
         return Err(vm.string_overflow());
     }
     if required_live > isize::MAX as usize {
@@ -278,27 +282,41 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
     }
     new_cap = new_cap.min(vm.limits.string_length).max(required_live);
 
-    // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` so writes near the
-    // memory cap still succeed when the exact size fits.
-    let room = vm.heap.room_to_ceiling();
-    let want_delta = new_cap.saturating_sub(cur_cap);
-    if want_delta > room {
-        let min_delta = required_live.saturating_sub(cur_cap);
-        if min_delta > room {
-            return Err(LuaError::Limit(Limit::Memory));
-        }
-        new_cap = required_live;
-    }
-
     // Pay fuel for relocating live bytes before allocating.
     vm.charge_fuel(fuel::buffer_relocate(live_len))?;
     work::visit(work::Work::Bytes, live_len);
 
-    // Account new capacity in heap memory BEFORE host allocation.
-    let new_total = BUFFER_BASE_BYTES
-        .checked_add(new_cap)
-        .ok_or(LuaError::Limit(Limit::Memory))?;
-    vm.resize_userdata_bytes(id, new_total)?;
+    // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` (retrying after
+    // emergency GC when needed) so writes near the memory cap succeed whenever the exact size fits.
+    let target_cap = new_cap;
+    let new_cap = vm.retry_oom_rooted(SlotVal::Userdata(id), |vm| {
+        let room = vm.heap.room_to_ceiling();
+        let want_delta = target_cap.saturating_sub(cur_cap);
+        let chosen = if want_delta > room {
+            let min_delta = required_live.saturating_sub(cur_cap);
+            if min_delta > room {
+                return Err(LuaError::Limit(Limit::Memory));
+            }
+            required_live
+        } else {
+            target_cap
+        };
+        let new_total = BUFFER_BASE_BYTES
+            .checked_add(chosen)
+            .ok_or(LuaError::Limit(Limit::Memory))?;
+        let delta = new_total.saturating_sub(vm.heap.userdata.get(id).bytes);
+        if delta > 0 {
+            vm.heap.charge(delta)?;
+            let already_swept = vm.heap.phase == crate::heap::Phase::Sweeping
+                && (vm.heap.userdata.is_sweep_done()
+                    || (id.index() as usize) < vm.heap.userdata.swept_cursor());
+            if already_swept {
+                vm.heap.swept_delta = vm.heap.swept_delta.saturating_add(delta);
+            }
+            vm.heap.userdata.get_mut(id).bytes = new_total;
+        }
+        Ok(chosen)
+    })?;
 
     let buf = buf_mut(vm, id);
     let mut next = Vec::with_capacity(new_cap);
@@ -448,12 +466,14 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
     }
 
-    vm.charge_fuel(ALLOCATION_FUEL)?;
-    let ud = vm.heap.new_userdata_charged(
-        Box::new(StringBuffer::new(dict_str, dict_mt)),
-        Some(mt),
-        BUFFER_BASE_BYTES,
-    )?;
+    vm.charge_fuel(ALLOCATION_FUEL + (BUFFER_BASE_BYTES / fuel::BYTES_PER_FUEL) as u64)?;
+    let ud = vm.retry_oom(|vm| {
+        vm.heap.new_userdata_charged(
+            Box::new(StringBuffer::new(dict_str, dict_mt)),
+            Some(mt),
+            BUFFER_BASE_BYTES,
+        )
+    })?;
     if let Some(d) = dict_str {
         vm.heap.barrier(SlotVal::Table(d));
     }
@@ -468,6 +488,7 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         let new_total = BUFFER_BASE_BYTES
             .checked_add(cap)
             .ok_or(LuaError::Limit(Limit::Memory))?;
+        vm.charge_fuel((cap / fuel::BYTES_PER_FUEL) as u64)?;
         vm.resize_userdata_bytes(ud, new_total)?;
         let buf = buf_mut(&mut vm, ud);
         buf.backing = Backing::Owned(Vec::with_capacity(cap));
@@ -1026,8 +1047,11 @@ fn deserialize_table(
     header: TableHeader,
     next_depth: u32,
 ) -> Result<SlotVal, LuaError> {
-    vm.charge_fuel(ALLOCATION_FUEL)?;
-    let table = vm.allocate_table(header.alloc_array, header.alloc_hash)?;
+    let table = {
+        let root = mt.map_or(SlotVal::Nil, SlotVal::Table);
+        let mut vm = vm.oom_root_guard(&[root]);
+        vm.allocate_table(header.alloc_array, header.alloc_hash)?
+    };
     if let Some(mt_table) = mt {
         vm.heap.set_metatable(table, Some(mt_table));
     }
