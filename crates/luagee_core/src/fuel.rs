@@ -23,6 +23,56 @@ pub const CAPTURE_FUEL: u64 = 4;
 /// Bytes of a `goto` label name per unit of fuel when propagating across blocks.
 const GOTO_NAME_BYTES_PER_FUEL: usize = 8;
 
+/// Canonical creation cost of a Lua table (independent of Rust `size_of`).
+pub const TABLE_COST: u64 = 4;
+
+/// Canonical creation cost of a Lua closure (independent of Rust `size_of`).
+pub const CLOSURE_COST: u64 = 4;
+
+/// Canonical creation cost of a coroutine thread and its initial stack (independent of Rust `size_of`).
+pub const THREAD_COST: u64 = 16;
+
+/// Canonical creation cost of a `string.buffer` userdata (independent of Rust `size_of`).
+pub const BUFFER_COST: u64 = 10;
+
+/// Canonical creation cost of a userdata or proxy object (independent of Rust `size_of`).
+pub const USERDATA_COST: u64 = 4;
+
+/// Canonical creation cost of a host-allocated string (`Vm::new_string`).
+pub const STRING_COST: u64 = 4;
+
+/// Byte length above which string `==` / `~=` / `rawequal` comparisons pay `copy_bytes(len)` (even for identical
+/// objects, so interning/pointer identity never leaks through fuel).
+pub const LONG_STRING_THRESHOLD: usize = 38;
+
+/// Incremental byte-copy fuel accumulator (`BYTES_PER_FUEL = 16` bytes per fuel), shared across `VmBuf` and `Text`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ByteFuel {
+    uncharged: usize,
+}
+
+impl ByteFuel {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { uncharged: 0 }
+    }
+
+    /// Accumulates `added` bytes and returns the whole fuel units now due (keeping the remainder `< 16`).
+    #[inline]
+    pub fn add(&mut self, added: usize) -> u64 {
+        let acc = self.uncharged.saturating_add(added);
+        self.uncharged = acc % BYTES_PER_FUEL;
+        (acc / BYTES_PER_FUEL) as u64
+    }
+
+    /// Resets the uncharged remainder to zero.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.uncharged = 0;
+    }
+}
+
 /// The fuel left and which limit runs out with it.
 #[derive(Clone, Copy, Debug)]
 pub struct Fuel {
@@ -270,6 +320,110 @@ pub const fn compile_capture() -> u64 {
     CAPTURE_FUEL
 }
 
+/// Dynamic fuel for copying `captures` upvalue cells when instantiating a closure (`captures / 8`).
+#[inline]
+#[must_use]
+pub const fn closure_captures(captures: usize) -> u64 {
+    copy_values(captures)
+}
+
+/// Fuel for comparing two Lua strings for equality (`==`, `~=`, `rawequal`).
+/// Equal-length strings longer than `LONG_STRING_THRESHOLD` (38 bytes) always pay `copy_bytes(len)`, including
+/// when both operands refer to the exact same object.
+#[inline]
+#[must_use]
+pub const fn string_long_eq(len_a: usize, len_b: usize) -> u64 {
+    if len_a == len_b && len_a > LONG_STRING_THRESHOLD {
+        copy_bytes(len_a)
+    } else {
+        0
+    }
+}
+
+/// Canonical fuel for `table.new(array, hash)` using clamped logical slot hints (zero Rust `size_of` dependence).
+#[inline]
+#[must_use]
+pub fn table_new(array: usize, hash: usize) -> u64 {
+    let hash_cap = if hash == 0 {
+        0
+    } else {
+        hash.next_power_of_two().max(4)
+    };
+    TABLE_COST
+        .saturating_add(array as u64)
+        .saturating_add((hash_cap as u64).saturating_mul(2))
+}
+
+/// Canonical allocation/copy fuel for `table.clone` after scanning slots (zero Rust `size_of` dependence).
+#[inline]
+#[must_use]
+pub fn table_clone(array_end: usize, live_hash: usize) -> u64 {
+    let hash_cap = if live_hash == 0 {
+        0
+    } else {
+        crate::table::rehash_hash_capacity(live_hash, 0).unwrap_or(live_hash)
+    };
+    TABLE_COST
+        .saturating_add(array_end as u64)
+        .saturating_add((hash_cap as u64).saturating_mul(2))
+}
+
+/// Fuel for parsing/coercing a string of `len` bytes as a decimal/hex Lua number (`1 + len / 16`).
+#[inline]
+#[must_use]
+pub const fn coerce_number(len: usize) -> u64 {
+    1 + copy_bytes(len)
+}
+
+/// Fuel for prepending a `chunk:line: ` location prefix onto an error string of `len` bytes (`len / 16`).
+#[inline]
+#[must_use]
+pub const fn error_prefix(len: usize) -> u64 {
+    copy_bytes(len)
+}
+
+/// Fuel for formatting an operand or callee identifier of `name_len` bytes into an error message (`name_len / 16`).
+#[inline]
+#[must_use]
+pub const fn error_name(name_len: usize) -> u64 {
+    copy_bytes(name_len)
+}
+
+/// Per-frame fuel for `debug.traceback`.
+#[inline]
+#[must_use]
+pub const fn debug_traceback_frame() -> u64 {
+    8
+}
+
+/// Canonical fuel for `string.buffer.new` with effective initial capacity `hint` bytes.
+#[inline]
+#[must_use]
+pub const fn buffer_new(hint: usize) -> u64 {
+    BUFFER_COST.saturating_add(copy_bytes(hint))
+}
+
+/// Fuel charged when host code invokes a Lua/native entry point with `argc` arguments (`1 + argc / 8`).
+#[inline]
+#[must_use]
+pub const fn host_call_entry(argc: usize) -> u64 {
+    1 + copy_values(argc)
+}
+
+/// Fuel charged when reentrant host `call` exports `count` results (`1 + count / 8`).
+#[inline]
+#[must_use]
+pub const fn host_call_results(count: usize) -> u64 {
+    1 + copy_values(count)
+}
+
+/// Fuel for transferring `count` values across a coroutine `resume` / `yield` boundary (`count / 8`).
+#[inline]
+#[must_use]
+pub const fn coroutine_transfer(count: usize) -> u64 {
+    copy_values(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -325,5 +479,52 @@ mod tests {
         assert_eq!(base_load_source(100), 25);
         assert_eq!(compile_capture(), 4);
         assert_eq!(compile_goto_propagate(10, 16), 12);
+    }
+
+    #[test]
+    fn canonical_wave5_formulas_and_byte_accumulator() {
+        use super::{
+            BUFFER_COST, ByteFuel, LONG_STRING_THRESHOLD, TABLE_COST, buffer_new, closure_captures,
+            coerce_number, coroutine_transfer, host_call_entry, host_call_results, string_long_eq,
+            table_clone, table_new,
+        };
+
+        assert_eq!(
+            string_long_eq(LONG_STRING_THRESHOLD, LONG_STRING_THRESHOLD),
+            0
+        );
+        assert_eq!(
+            string_long_eq(LONG_STRING_THRESHOLD + 1, LONG_STRING_THRESHOLD + 1),
+            2
+        );
+        assert_eq!(
+            string_long_eq(LONG_STRING_THRESHOLD + 1, LONG_STRING_THRESHOLD + 2),
+            0
+        );
+        assert_eq!(string_long_eq(160, 160), 10);
+
+        let mut acc = ByteFuel::new();
+        assert_eq!(acc.add(10), 0);
+        assert_eq!(acc.add(6), 1);
+        assert_eq!(acc.add(33), 2);
+        assert_eq!(acc.add(15), 1);
+        acc.reset();
+        assert_eq!(acc.add(15), 0);
+
+        assert_eq!(table_new(0, 0), TABLE_COST);
+        assert_eq!(table_new(10, 0), TABLE_COST + 10);
+        assert_eq!(table_new(0, 1), TABLE_COST + 8);
+        assert_eq!(table_new(0, 4096), TABLE_COST + 8192);
+        assert_eq!(table_clone(0, 0), TABLE_COST);
+        assert_eq!(table_clone(10, 4), TABLE_COST + 10 + 8);
+        assert_eq!(buffer_new(0), BUFFER_COST);
+        assert_eq!(buffer_new(4096), BUFFER_COST + 256);
+        assert_eq!(coerce_number(0), 1);
+        assert_eq!(coerce_number(32), 3);
+        assert_eq!(closure_captures(56), 7);
+        assert_eq!(host_call_entry(0), 1);
+        assert_eq!(host_call_entry(16), 3);
+        assert_eq!(host_call_results(16), 3);
+        assert_eq!(coroutine_transfer(16), 2);
     }
 }
