@@ -370,7 +370,14 @@ impl Emit<'_, '_> {
         let text = args.get(1)?.ty.one_string()?.clone();
         match name {
             "find" | "match" => {
-                self.search(name == "find", &text, args, (open, most), site, results)
+                let (done, body) = self
+                    .aside(|p| p.search(name == "find", &text, args, (open, most), site, results));
+                if let Some(done) = done {
+                    self.check_c_depth(site);
+                    self.text.body.push_str(&body);
+                    return Some(done);
+                }
+                None
             }
             "gsub" => self.substitution(&text, args, id, site),
             _ => None,

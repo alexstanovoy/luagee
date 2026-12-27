@@ -33,12 +33,17 @@ pub fn resumable(f: Value) -> Option<async_rt::Entry> {
         ("coroutine", "yield") => {
             Some(|cx, _, a| Box::pin(async move { async_rt::suspend(&cx, a).await }))
         }
-        ("coroutine", "isyieldable") => {
-            Some(|cx, _, a| Box::pin(async move { cx.with(|vm| vm.ret(a, &[TRUE])) }))
-        }
+        ("coroutine", "isyieldable") => Some(|cx, _, a| {
+            Box::pin(async move {
+                cx.with(|vm| {
+                    vm.check_c_depth()?;
+                    vm.ret(a, &[TRUE])
+                })
+            })
+        }),
         ("_G", "pcall") => Some(|cx, _, a| Box::pin(async move { async_rt::pcall(&cx, a).await })),
         ("_G", "xpcall") => Some(xpcall),
-        ("_G", "tostring") => Some(|cx, _, a| Box::pin(tostring(cx, a))),
+        ("_G", "tostring") => Some(|cx, f, a| Box::pin(tostring(cx, f, a))),
         ("table", "foreach") => Some(|cx, _, a| Box::pin(foreach(cx, a, false))),
         ("table", "foreachi") => Some(|cx, _, a| Box::pin(foreach(cx, a, true))),
         ("table", "move") => Some(|cx, _, a| Box::pin(move_(cx, a))),
@@ -82,7 +87,7 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
     })
 }
 
-async fn tostring(cx: Cx, a: Args) -> R<usize> {
+async fn tostring(cx: Cx, me: Value, a: Args) -> R<usize> {
     let value = cx.with(|vm| vm.check_any(a, 0))?;
     // A string is itself, whatever its metatable says.
     let handler = cx.with(|vm| match value.is_str() {
@@ -91,7 +96,7 @@ async fn tostring(cx: Cx, a: Args) -> R<usize> {
     });
     if handler != NIL {
         cx.with(|vm| vm.pay(1_u64))?;
-        let given = async_rt::nested(&cx, handler, Args { n: 1, ..a }).await;
+        let given = async_rt::nested_replacing(&cx, me, handler, Args { n: 1, ..a }).await;
         return given.map_err(|e| cx.with(|vm| vm.nowhere(e)));
     }
     cx.with(|vm| {
@@ -162,21 +167,17 @@ fn check_function(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn create(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let f = check_function(vm, a)?;
-        let co = vm.new_thread(f)?;
-        vm.ret(a, &[co])
-    })
+    let f = check_function(vm, a)?;
+    let co = vm.new_thread(f)?;
+    vm.ret(a, &[co])
 }
 
 fn wrap(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let f = check_function(vm, a)?;
-        let co = vm.new_thread(f)?;
-        vm.pay(luagee_core::fuel::CLOSURE_COST)?;
-        let step = vm.native("", "wrap", [co, NIL, NIL]);
-        vm.ret(a, &[step])
-    })
+    let f = check_function(vm, a)?;
+    let co = vm.new_thread(f)?;
+    vm.pay(luagee_core::fuel::CLOSURE_COST)?;
+    let step = vm.native("", "wrap", [co, NIL, NIL]);
+    vm.ret(a, &[step])
 }
 
 fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
@@ -189,16 +190,13 @@ fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    if vm.x.c_depth >= super::super::MAX_C_DEPTH {
-        return Err(vm.error("C stack overflow"));
-    }
     let co = check_thread(vm, a)?;
     let given = Args {
         base: a.base + 1,
         n: a.n - 1,
     };
     vm.stray_list(PASSED_IN, given)?;
-    match vm.resume(co, given)? {
+    match vm.resume_inner(co, given)? {
         Ok(n) => {
             vm.stack[a.base] = TRUE;
             Ok(n + 1)
@@ -219,7 +217,7 @@ pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
         n: a.n,
     };
     vm.top = resumed.base + resumed.n;
-    match vm.resume(co, resumed)? {
+    match vm.resume_inner(co, resumed)? {
         Ok(n) => {
             vm.stack.copy_within(resumed.base..resumed.base + n, a.base);
             Ok(n)

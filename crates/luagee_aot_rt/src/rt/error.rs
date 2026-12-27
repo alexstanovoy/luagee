@@ -26,6 +26,8 @@ pub(super) enum Kind {
     Raised,
     /// An error still this many call sites away from the one that locates it.
     Pending(u64),
+    /// An explicit `error(val, level)` / `coroutine.wrap` error still `level` Lua call sites away.
+    ErrorLevel(u64),
     /// The called value, which is what was thrown until then, leads to no function; the call site may know a name for it.
     NotCallable,
     /// The values `__call` leads to lead to each other.
@@ -81,7 +83,7 @@ impl Site {
         }
     }
 
-    pub(super) fn unnamed(&self) -> Site {
+    pub(crate) fn unnamed(&self) -> Site {
         Site {
             names: (0, 0),
             ..*self
@@ -297,13 +299,14 @@ impl Vm {
                 }
                 self.x.deep = kind == Kind::Overflow;
             }
-            Kind::Pending(1) => {
+            Kind::Pending(1) | Kind::ErrorLevel(1) => {
                 self.finish_message(site);
                 if self.is_spent() {
                     return Thrown;
                 }
             }
             Kind::Pending(level) => return self.thrown(Kind::Pending(level - 1)),
+            Kind::ErrorLevel(level) => return self.thrown(Kind::ErrorLevel(level - 1)),
         }
         if self.x.program.traced && site.line != 0 {
             self.trace_here(site);
@@ -399,10 +402,12 @@ impl Vm {
     pub fn nowhere(&mut self, thrown: Thrown) -> Thrown {
         match self.x.thrown {
             Kind::Raised | Kind::Limit(_) | Kind::Left => thrown,
-            Kind::Overflow | Kind::NotCallable | Kind::CallsLoop | Kind::Pending(1) => {
-                self.at(thrown, Site::NONE)
-            }
-            Kind::Pending(_) => {
+            Kind::Overflow
+            | Kind::NotCallable
+            | Kind::CallsLoop
+            | Kind::Pending(1)
+            | Kind::ErrorLevel(1) => self.at(thrown, Site::NONE),
+            Kind::Pending(_) | Kind::ErrorLevel(_) => {
                 if self.x.err.is_num() {
                     let fmt_cost = super::num::number::default_format_fuel(self.x.err.f());
                     if fmt_cost > 0 && self.pay(fmt_cost).is_err() {
@@ -414,6 +419,60 @@ impl Vm {
                 }
                 self.thrown(Kind::Raised)
             }
+        }
+    }
+
+    /// Normalizes an error raised by a native callee invoked from another native (`require` -> searcher,
+    /// `module` -> option, `print`/`format`/`buffer:put` -> `__tostring`), keeping unlocated runtime errors
+    /// `Pending(1)` so the enclosing builtin's Lua call site prepends `file:line:` (matching the interpreter).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish_native_error(&mut self, thrown: Thrown) -> Thrown {
+        match self.x.thrown {
+            Kind::Raised | Kind::Limit(_) | Kind::Left => thrown,
+            Kind::Overflow | Kind::NotCallable | Kind::CallsLoop => {
+                let kind = self.x.thrown;
+                let message = match kind {
+                    Kind::Overflow => b"stack overflow".to_vec(),
+                    Kind::CallsLoop => b"loop in __call".to_vec(),
+                    _ => self.not_called(Site::NONE),
+                };
+                if self.is_spent() {
+                    return Thrown;
+                }
+                let thrown = self.error(message);
+                if !self.is_spent() {
+                    self.x.deep = kind == Kind::Overflow;
+                }
+                thrown
+            }
+            Kind::Pending(1) => {
+                self.finish_message(Site::NONE);
+                thrown
+            }
+            Kind::ErrorLevel(1) => self.nowhere(thrown),
+            Kind::ErrorLevel(level) => self.thrown(Kind::ErrorLevel(level - 1)),
+            Kind::Pending(_) => self.nowhere(thrown),
+        }
+    }
+
+    /// Locates an error raised inside a host callback's [`crate::host::Vm::call`] at the active Lua caller's
+    /// unnamed `site` (matching the interpreter's `call_callback` `self.locate(error, None)`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn locate_host_call(&mut self, thrown: Thrown, site: &Site) -> Thrown {
+        match self.x.thrown {
+            Kind::Raised | Kind::Limit(_) | Kind::Left => thrown,
+            Kind::Overflow | Kind::NotCallable | Kind::CallsLoop | Kind::Pending(1) => {
+                self.at(thrown, site)
+            }
+            Kind::ErrorLevel(1) => self.nowhere(thrown),
+            Kind::ErrorLevel(2) => {
+                self.x.thrown = Kind::ErrorLevel(1);
+                self.at(thrown, site)
+            }
+            Kind::ErrorLevel(level) => self.thrown(Kind::ErrorLevel(level - 1)),
+            Kind::Pending(_) => self.nowhere(thrown),
         }
     }
 

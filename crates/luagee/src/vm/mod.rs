@@ -625,6 +625,8 @@ pub struct Vm {
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
     pub(crate) host_depth: u32,
+    /// Cumulative logical Lua call depth of caller threads waiting on active coroutine resumes.
+    pub(crate) resumed_depth: usize,
     /// Depth of active `__gc` finalizer invocations (prevents automatic GC steps from preempting a running finalizer).
     pub(crate) finalizer_depth: u32,
     /// Depth of active `Vm::unmetered` scopes (guards finalizer/Lua execution from ever running with `u64::MAX` fuel).
@@ -1211,6 +1213,7 @@ impl Vm {
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,
             host_depth: 0,
+            resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
             unmetered_saved_fuel: (limits.fuel_per_call, Limit::FuelPerCall),
@@ -1291,6 +1294,7 @@ impl Vm {
             tick_fuel: 0,
             native_depth: 0,
             host_depth: 0,
+            resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
             unmetered_saved_fuel: (0, Limit::FuelPerCall),

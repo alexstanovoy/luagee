@@ -210,7 +210,7 @@ impl Part {
             )
             .ok();
             if has_d {
-                writeln!(out, "d = vm.sync_resumed_depth(d, d0_part);").ok();
+                writeln!(out, "d = vm.sync_resumed_depth(d0_part);").ok();
             }
             writeln!(out, "({back_list}) = r{fails};").ok();
         } else {

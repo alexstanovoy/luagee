@@ -291,7 +291,7 @@ impl Emit<'_, '_> {
     }
 
     /// `coroutine.yield` where the function can be suspended: what the next resume brings takes the values' place.
-    fn pause(&mut self, args: Values, results: &Many) -> Values {
+    fn pause(&mut self, args: Values, site: &str, results: &Many) -> Values {
         self.text.depth = true;
         let known = if let Values::List(vals) = &args {
             Some(vals.len().to_string())
@@ -299,6 +299,7 @@ impl Emit<'_, '_> {
             None
         };
         let (base, n) = self.on_top(args);
+        self.check_c_depth(site);
         let (at, count, d0) = (self.temp(), self.temp(), self.temp());
         let sent = known.unwrap_or(n);
         if self.options.fuel {
@@ -306,7 +307,7 @@ impl Emit<'_, '_> {
             self.line(&format!("vm.pay_transfer({sent}){fails};"));
         }
         self.line(&format!(
-            "let {d0} = vm.resume_offset(d);\nvm.stack_depth = (d >> 32) as u32;\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\nlet {count} = vm.passed();"
+            "let {d0} = vm.resume_offset(d);\nvm.set_depth(d);\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\nlet {count} = vm.passed();"
         ));
         self.given(&at, &count, results)
     }
@@ -529,7 +530,7 @@ impl Emit<'_, '_> {
                 .map(|val| format!("{}, ", self.value(val)))
                 .collect();
             let (code, result) = (self.value(f), self.temp());
-            self.stop_at_guard();
+            self.stop_at_guard(id);
             let (made, r) = trusted(
                 &trust,
                 end,
@@ -547,14 +548,14 @@ impl Emit<'_, '_> {
         let (base, n) = self.on_top(args);
         let (a, count) = (self.temp(), self.temp());
         let code = self.value(f);
-        self.stop_at_guard();
+        self.stop_at_guard(id);
         self.line(&format!(
             "let {a} = Args {{ base: {base}, n: {n} }};\nvm.set_depth(d);"
         ));
         let outcome = match suspends {
             true => {
                 let d0 = self.temp();
-                self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\n{end}"));
+                self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\n{end}"));
                 "r".to_owned()
             }
             false => {
@@ -734,6 +735,7 @@ impl Emit<'_, '_> {
             let code = self.value(f);
             let recorded = self.records(id);
             self.enter_any(f, id, site, recorded);
+            self.trace_host_site(f, id, site, &code, recorded);
             self.pass_depth(&code);
             self.clear_dynamic_tail(f, id, &code);
             let fails = self.fails_at(site);
@@ -756,7 +758,7 @@ impl Emit<'_, '_> {
                 .and_then(|f| f.checked_sub(BUILTIN))
                 .and_then(|f| lib::describe(Value::func(f)));
         if suspends && library == Some(("coroutine", "yield")) {
-            return self.pause(args, results);
+            return self.pause(args, site, results);
         }
         let (base, n) = self.on_top(args);
         let a = self.temp();
@@ -766,6 +768,7 @@ impl Emit<'_, '_> {
         let recorded = self.records(id) && (named.is_none() || self.flow.is_untold(id));
         self.enter_any(f, id, site, recorded);
         let code = self.value(f);
+        self.trace_host_site(f, id, site, &code, recorded);
         self.pass_depth(&code);
         self.clear_dynamic_tail(f, id, &code);
         let count = self.temp();
@@ -782,14 +785,18 @@ impl Emit<'_, '_> {
                 Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
                 _ => format!("call{any}(&cx, {code}, {a})"),
             };
-            self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});\n{end}let {count} = r{fails};"));
+            self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\n{end}let {count} = r{fails};"));
         } else if self.twin && library == Some(("", "wrap")) {
             self.line(&format!("{trust}drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};\nvm.top = {a}.base;"));
         } else if let (Some(function), true) = (
             f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
             f.ty.only(FUNC),
         ) {
-            let call = format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})");
+            let call = if lib::is_resumable(Value::func(function)) {
+                format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})")
+            } else {
+                format!("vm.with_c(|vm| (const {{ lib::entry({function}) }})(vm, {code}, {a}))")
+            };
             let (made, r) = trusted(&trust, end, &call);
             self.line(&format!(
                 "vm.top = {a}.base + {a}.n;\n{made}let {count} = {r}{fails};\nvm.top = {a}.base;"
@@ -885,9 +892,32 @@ impl Emit<'_, '_> {
     }
 
     /// The same for the function a protected call hands to the runtime.
-    fn stop_at_guard(&mut self) {
-        if let (true, Some(site)) = (self.traced(), self.protecting.clone()) {
+    fn stop_at_guard(&mut self, id: usize) {
+        if let (true, Some(site)) = (
+            self.traced() || self.flow.host_calls.contains(&id),
+            self.protecting.clone(),
+        ) {
+            self.text.vm = true;
             self.line(&format!("vm.trace_here({site});"));
+        }
+    }
+
+    /// Records the call site for host callbacks (`Vm::call` error prefixes) when call tracing is off,
+    /// skipping tail calls whose callee replaces the caller frame (such as tail `pcall`).
+    fn trace_host_site(&mut self, f: &Val, id: usize, site: &str, code: &str, recorded: bool) {
+        if recorded || !self.flow.host_calls.contains(&id) {
+            return;
+        }
+        if !self.in_tail {
+            self.line(&format!("vm.trace_here({site});"));
+            return;
+        }
+        match self.tail_release(&f.ty, id) {
+            TailRelease::Never => self.line(&format!("vm.trace_here({site});")),
+            TailRelease::Always => {}
+            TailRelease::Ask => self.line(&format!(
+                "if !vm.releases_tail({code}) {{ vm.trace_here({site}); }}"
+            )),
         }
     }
 
@@ -1181,9 +1211,8 @@ impl Emit<'_, '_> {
         let call = format!("{MARK}a{f}{END}{})", names.concat());
         let site = if self.in_tail { "" } else { site };
         let d0 = self.temp();
-        let given_back = format!(
-            "cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth(d, {d0});"
-        );
+        let given_back =
+            format!("cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});");
         self.line(&format!("let {d0} = vm.resume_offset(d);"));
         if self.plan.funcs[f].recursive {
             // On a cycle of calls no code can be a part of its caller's.
@@ -1279,32 +1308,68 @@ impl Emit<'_, '_> {
                         f.code, message.code
                     ));
                     let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                    return Some(self.call_dynamic(
-                        &f,
-                        Values::List(Vec::new()),
-                        e.id,
-                        site,
-                        Wanted::default(),
-                        &results,
+                    let (base, count) = (self.temp(), self.temp());
+                    self.text.depth = true;
+                    self.in_tail = wanted.tail;
+                    let fails = self.fails_at(site);
+                    self.in_tail = false;
+                    self.line(&format!(
+                        "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, 0){fails};",
+                        f.code
                     ));
+                    return Some(self.given(&base, &count, &results));
                 };
                 args.iter().for_each(|a| self.effect(a));
-                if self.options.fuel {
+                let compile_fuel = if self.options.fuel {
                     let file_name = &files[0].0;
                     let chunk_fuel =
                         self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
-                    let total = luagee_core::fuel::base_module_name(file_name.len())
-                        .saturating_add(chunk_fuel);
-                    self.burn(total as u32);
+                    luagee_core::fuel::base_module_name(file_name.len()).saturating_add(chunk_fuel)
+                } else {
+                    0
+                };
+                if name == "loadfile" {
+                    self.in_tail = wanted.tail;
+                    self.check_c_depth(site);
+                    self.in_tail = false;
+                    if compile_fuel > 0 {
+                        self.burn(compile_fuel as u32);
+                    }
+                    let ty = Ty::obj(FUNCTION + f as u32);
+                    let function = match self.plan.constant(&ty) {
+                        Some(value) => self.constant(value, &ty),
+                        None => self.closure_of(f),
+                    };
+                    return Some(Values::List(vec![function]));
+                }
+                if self.can_nest_c_depth {
+                    self.by_value.insert(f);
+                    let ty = Ty::obj(FUNCTION + f as u32);
+                    let function = match self.plan.constant(&ty) {
+                        Some(value) => self.constant(value, &ty),
+                        None => self.closure_of(f),
+                    };
+                    let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+                    let (base, count) = (self.temp(), self.temp());
+                    self.text.vm = true;
+                    self.text.depth = true;
+                    self.in_tail = wanted.tail;
+                    let fails = self.fails_at(site);
+                    self.in_tail = false;
+                    self.line(&format!(
+                        "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, {compile_fuel}){fails};",
+                        self.value(&function)
+                    ));
+                    return Some(self.given(&base, &count, &results));
+                }
+                if compile_fuel > 0 {
+                    self.burn(compile_fuel as u32);
                 }
                 let ty = Ty::obj(FUNCTION + f as u32);
                 let function = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
                     None => self.closure_of(f),
                 };
-                if name == "loadfile" {
-                    return Some(Values::List(vec![function]));
-                }
                 let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
                 let step = Some(Step::Value(e.id));
                 let none = Values::List(Vec::new());
@@ -1312,6 +1377,9 @@ impl Emit<'_, '_> {
             }
             "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
+                self.in_tail = wanted.tail;
+                self.check_c_depth(site);
+                self.in_tail = false;
                 self.text.vm = true;
                 self.tell_class(e.id, &Ty::BOTTOM);
                 let (ty, fails) = (self.ty(e).clone(), self.fails());
@@ -1324,34 +1392,25 @@ impl Emit<'_, '_> {
             "module" => {
                 let vals = self.exprs(args);
                 self.text.vm = true;
-                let (made, fails) = (self.temp(), self.fails_at(site));
+                self.text.depth = true;
+                self.in_tail = wanted.tail;
+                let fails = self.fails_at(site);
+                self.in_tail = false;
                 let name = vals
                     .first()
                     .map_or("NIL".to_owned(), |name| self.value(name));
-                self.line(&format!("let {made} = vm.module({name}, {site}){fails};\nvm.funcs[me.at()].env = {made}.at() as u32;"));
-                for option in vals.iter().skip(1) {
-                    if self.options.fuel {
-                        self.burn(1);
-                    }
-                    let site = self.site(e.line, &[]);
-                    let table = Val {
-                        code: made.clone(),
-                        repr: Repr::Value,
-                        ty: Ty::BOTTOM,
-                    };
-                    self.call_dynamic(
-                        option,
-                        Values::List(vec![table]),
-                        e.id,
-                        &site,
-                        Wanted::default(),
-                        &Many::none(),
-                    );
-                }
+                let options: Vec<String> = vals.iter().skip(1).map(|o| self.value(o)).collect();
+                let opts = options.join(", ");
+                self.line(&format!(
+                    "vm.set_depth(d);\nvm.run_compiled_module(me, {name}, &[{opts}], {site}){fails};"
+                ));
                 Some(Values::List(Vec::new()))
             }
             "setfenv" => {
                 let vals = self.exprs(args);
+                self.in_tail = wanted.tail;
+                self.check_c_depth(site);
+                self.in_tail = false;
                 self.text.vm = true;
                 let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
                 let fails = self.fails_at(site);
@@ -1365,6 +1424,9 @@ impl Emit<'_, '_> {
             }
             _ => {
                 args.iter().for_each(|a| self.effect(a));
+                self.in_tail = wanted.tail;
+                self.check_c_depth(site);
+                self.in_tail = false;
                 let ty = self.ty(e).clone();
                 let val = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
@@ -1399,11 +1461,14 @@ impl Emit<'_, '_> {
         let key = self.key(&name);
         let ty = self.ty(e).clone();
         self.text.vm = true;
+        let site = self.site_of(e.line, &[]);
+        self.in_tail = in_tail;
+        self.check_c_depth(&site);
+        self.in_tail = false;
         if self.options.fuel {
             let name_fuel = luagee_core::fuel::base_module_name(name.len());
             self.burn(name_fuel as u32);
         }
-        let site = self.site_of(e.line, &[]);
         let loaded = self
             .bind(
                 &format!("vm.get(lib::LOADED, {key})"),
@@ -1415,21 +1480,19 @@ impl Emit<'_, '_> {
         self.in_tail = in_tail;
         let (function, fails) = (Value::func(index).0, self.fails_at(&site));
         self.in_tail = false;
-        let load_burn = if self.options.fuel {
+        let load_fuel = if self.options.fuel {
             let chunk_fuel = self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
             let name_fuel = luagee_core::fuel::base_module_name(name.len());
             let miss_len = luagee_core::base::format_no_preload(&name).len();
             let miss_fuel = luagee_core::fuel::copy_bytes(miss_len);
-            let total = 2u64
-                .saturating_add(name_fuel.saturating_mul(2))
+            1u64.saturating_add(name_fuel.saturating_mul(2))
                 .saturating_add(miss_fuel)
-                .saturating_add(chunk_fuel);
-            format!("if {loaded} != lib::LOADING {{ vm.burn({total})?; }}\n")
+                .saturating_add(chunk_fuel)
         } else {
-            String::new()
+            0
         };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x})){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\nvm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x}), {load_fuel}){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
@@ -1455,6 +1518,9 @@ impl Emit<'_, '_> {
         let known: Vec<_> = texts.iter().map(|text| self.made_of(args, text)).collect();
         if let ([Some(known)], true) = (&known[..], source.only(STR) || source.only(NUM)) {
             args.iter().for_each(|a| self.effect(a));
+            self.in_tail = wanted.tail;
+            self.check_c_depth(site);
+            self.in_tail = false;
             if self.options.fuel {
                 let fmt_fuel = if source.only(NUM) {
                     source
@@ -1534,6 +1600,9 @@ impl Emit<'_, '_> {
         files: Option<bool>,
     ) -> [Val; 2] {
         let vals = self.exprs(args);
+        self.in_tail = wanted.tail;
+        self.check_c_depth(site);
+        self.in_tail = false;
         let given = self.value(&vals[0]);
         let given = self.bind(&given, Repr::Value, vals[0].ty.clone()).code;
         self.text.vm = true;

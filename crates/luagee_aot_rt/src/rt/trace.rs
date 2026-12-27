@@ -20,7 +20,7 @@ const TAKEN: usize = 16;
 
 /// A call under way: of what, and from where. The site's first name is what its caller calls it.
 #[derive(Clone, Copy, Debug)]
-struct Call {
+pub(super) struct Call {
     function: Value,
     site: Site,
     /// The function whose last call this is, for one that no other called.
@@ -127,7 +127,10 @@ impl Vm {
         } else {
             self.function_of(called)
         };
-        match target == NIL || coroutine::waits(target) {
+        let keeps_caller = target == NIL
+            || coroutine::waits(target)
+            || self.funcs[target.at()].proto == super::HOSTED;
+        match keeps_caller {
             true => self.trace_here(site),
             false => self.trace_tail(target),
         }
@@ -157,12 +160,22 @@ impl Vm {
     }
 
     /// Where the code under way is, as far as that was noted. What a library function does is done where it was called.
-    pub(super) fn traced_at(&self) -> Site {
+    pub(crate) fn traced_at(&self) -> Site {
         let is_library = |f: Value| f.is_func() && self.funcs[f.at()].proto >= NATIVE;
         match self.x.trace.calls.last() {
-            Some(call) if is_library(call.function) => call.site,
+            Some(call) if is_library(call.function) => call.site.unnamed(),
             _ => self.x.trace.here,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn save_here(&self) -> Site {
+        self.x.trace.here
+    }
+
+    #[inline(always)]
+    pub(crate) fn restore_here(&mut self, site: Site) {
+        self.x.trace.here = site;
     }
 
     /// How many calls are under way.
@@ -207,7 +220,7 @@ impl Vm {
     #[inline]
     pub(super) fn entered(&mut self, called: Value) {
         if self.is_traced() {
-            let site = self.x.trace.here;
+            let site = self.traced_at();
             self.trace_call(called, &site);
         }
     }
@@ -215,6 +228,59 @@ impl Vm {
     #[inline]
     pub(super) fn left<T>(&mut self, outcome: &Result<T, super::Thrown>) {
         if self.is_traced() && outcome.is_ok() {
+            self.trace_return();
+        }
+    }
+
+    /// Like [`Vm::entered`], but when the top trace entry is `wrapper` (such as tail-called `tostring`),
+    /// replaces it in place so tail-recursive `tostring` keeps `trace.calls` O(1).
+    pub(super) fn entered_replacing(&mut self, wrapper: Value, called: Value) -> Option<Call> {
+        if !self.is_traced() {
+            return None;
+        }
+        if self
+            .x
+            .trace
+            .calls
+            .last()
+            .is_some_and(|c| c.function == wrapper)
+        {
+            let prev = self.x.trace.calls.pop().expect("checked");
+            let popped_idx = self.x.trace.calls.len() as u32;
+            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
+                self.x.trace.lua_calls.pop();
+            }
+            self.trace_call(called, &prev.site.unnamed());
+            Some(prev)
+        } else {
+            self.entered(called);
+            None
+        }
+    }
+
+    /// Restores the entry replaced by [`Vm::entered_replacing`] on normal return.
+    pub(super) fn left_replacing<T>(
+        &mut self,
+        prev: Option<Call>,
+        outcome: &Result<T, super::Thrown>,
+    ) {
+        if !self.is_traced() || outcome.is_err() {
+            return;
+        }
+        if let Some(prev) = prev {
+            if self.x.trace.calls.pop().is_some() {
+                let popped_idx = self.x.trace.calls.len() as u32;
+                if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
+                    self.x.trace.lua_calls.pop();
+                }
+            }
+            let idx = self.x.trace.calls.len() as u32;
+            let is_lua = prev.function.is_func() && self.funcs[prev.function.at()].proto < NATIVE;
+            self.x.trace.calls.push(prev);
+            if is_lua {
+                self.x.trace.lua_calls.push(idx);
+            }
+        } else {
             self.trace_return();
         }
     }

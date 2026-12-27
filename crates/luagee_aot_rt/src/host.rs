@@ -153,7 +153,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let at = vm.funcs[me.at()].up[0].f() as usize;
     let function = vm.x.hosted.get(at);
     let (depth, stack_depth) = (vm.depth, vm.stack_depth);
-    if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+    if stack_depth >= STACK_LIMIT {
         return Err(rt::Thrown);
     }
     vm.enter_c()?;
@@ -162,8 +162,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
         vm.leave_c();
         return Err(thrown);
     }
-    vm.depth = depth + CALL;
-    vm.stack_depth = stack_depth + CALL;
+    let prev_here = vm.save_here();
     vm.x.hosting += 1;
     let calls = vm.trace_depth();
     let n = function(
@@ -176,6 +175,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     vm.x.hosting -= 1;
     vm.depth = depth;
     vm.stack_depth = stack_depth;
+    vm.restore_here(prev_here);
     vm.leave_c();
     match n {
         Ok(_) => {
@@ -552,9 +552,12 @@ impl Vm<'_> {
             base: a.base + 1,
             n: args.len(),
         };
+        let call_site = self.vm.traced_at().unnamed();
+        let prev_here = self.vm.save_here();
         let called = self.vm.native_nested(f, a);
+        self.vm.restore_here(prev_here);
         self.vm.top = top;
-        let called = called.map_err(|e| self.vm.nowhere(e));
+        let called = called.map_err(|e| self.vm.locate_host_call(e, &call_site));
         let n = self.spent(called)?;
         let result_fuel = luagee_core::fuel::host_call_results(n);
         let paid_out = self.vm.pay(result_fuel);
@@ -998,7 +1001,7 @@ impl Lua {
         self.vm.depth = base_depth;
         self.vm.stack_depth = base_depth;
         self.vm.x.base_depth = base_depth;
-        self.vm.x.resume_base = base_depth;
+        self.vm.x.resume_base = u64::from(base_depth) | (u64::from(base_depth) << 32);
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
         let result = f(&mut self.vm());

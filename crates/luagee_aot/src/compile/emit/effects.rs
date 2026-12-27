@@ -176,6 +176,9 @@ impl Emit<'_, '_> {
         if function < BUILTIN {
             return self.pure[texts as usize].contains(&((function - FUNCTION) as FuncId));
         }
+        if self.can_nest_c_depth && !lib::is_resumable(Value::func(function - BUILTIN)) {
+            return false;
+        }
         let all = |tags| args.iter().all(|a| is_only(a, tags));
         let first = |tags| args.first().is_some_and(|a| is_only(a, tags));
         match lib::describe(Value::func(function - BUILTIN)) {

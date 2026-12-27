@@ -397,8 +397,8 @@ pub struct Cold {
     nesting: u32,
     /// Starting logical call depth for newly started coroutines (0 under default `call_depth`).
     pub(crate) base_depth: u32,
-    /// Cumulative native stack depth at the entry of the active coroutine resume (or `base_depth` on main).
-    pub(crate) resume_base: u32,
+    /// Packed `(resume_lua_base, resume_stack_base)` at the entry of the active coroutine resume.
+    pub(crate) resume_base: u64,
     /// Current native-reentry / coroutine-resume nesting depth (checked against `MAX_C_DEPTH`).
     pub(crate) c_depth: u32,
     /// The values a yield or a resume passes, on the coroutine's stack.
@@ -683,9 +683,18 @@ impl Vm {
         }
     }
 
+    /// Checks that one more native/builtin call fits inside [`MAX_C_DEPTH`], raising `"C stack overflow"` past it.
+    #[inline(always)]
+    pub fn check_c_depth(&mut self) -> R<()> {
+        if self.x.c_depth >= MAX_C_DEPTH {
+            return Err(self.error("C stack overflow"));
+        }
+        Ok(())
+    }
+
     /// Enters one native-reentry level, raising `"C stack overflow"` past [`MAX_C_DEPTH`].
     #[inline(always)]
-    pub(crate) fn enter_c(&mut self) -> R<()> {
+    pub fn enter_c(&mut self) -> R<()> {
         if self.x.c_depth >= MAX_C_DEPTH {
             return Err(self.error("C stack overflow"));
         }
@@ -695,13 +704,13 @@ impl Vm {
 
     /// Leaves one native-reentry level entered with [`Self::enter_c`].
     #[inline(always)]
-    pub(crate) fn leave_c(&mut self) {
+    pub fn leave_c(&mut self) {
         self.x.c_depth -= 1;
     }
 
     /// Runs `f` inside one native-reentry level guarded against [`MAX_C_DEPTH`].
     #[inline]
-    pub(crate) fn with_c<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub fn with_c<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.enter_c()?;
         let res = f(self);
         self.leave_c();
@@ -721,36 +730,40 @@ impl Vm {
         self.stack_depth = (d >> 32) as u32;
     }
 
-    /// Stores packed `(lua_depth, stack_depth)` before a dynamic tail call: reduces logical depth only when
-    /// `called` eliminates the caller's logical frame (matching the interpreter), while bounding native stack growth.
+    /// Stores packed `(lua_depth, stack_depth)` before a dynamic tail call: reduces logical depth and native frame
+    /// cost whenever `called` (after resolving `__call`) eliminates the caller's logical frame, while charging `price`
+    /// native units for the retained Rust frame.
     #[inline(always)]
     pub fn set_tail_depth(&mut self, called: Value, d: u64, price: u32) {
         let lua_depth = d as u32;
         let native_depth = (d >> 32) as u32;
-        self.depth = if self.tail_reduces_depth(called) {
+        let reduces = self.tail_reduces_depth(called);
+        self.depth = if reduces {
             lua_depth.saturating_sub(CALL)
         } else {
             lua_depth
         };
-        self.stack_depth = if self.is_lua_func(called) {
-            native_depth
-                .saturating_sub(CALL)
-                .saturating_add(price.clamp(8, CALL))
+        self.stack_depth = if reduces {
+            native_depth.saturating_sub(CALL).saturating_add(price)
         } else {
             native_depth
         };
     }
 
-    /// Offset of `d`'s native stack depth above the current coroutine resume base.
+    /// Packed `(lua_offset, stack_offset)` of `d` above the current coroutine resume base.
     #[inline(always)]
-    pub fn resume_offset(&self, d: u64) -> u32 {
-        ((d >> 32) as u32).saturating_sub(self.x.resume_base)
+    pub fn resume_offset(&self, d: u64) -> u64 {
+        let lua_off = (d as u32).saturating_sub(self.x.resume_base as u32);
+        let stack_off = ((d >> 32) as u32).saturating_sub((self.x.resume_base >> 32) as u32);
+        u64::from(lua_off) | (u64::from(stack_off) << 32)
     }
 
-    /// Recomputes `d`'s native stack depth relative to the active coroutine resume base after an `.await`.
+    /// Recomputes packed `(lua_depth, stack_depth)` from `offset` relative to the active coroutine resume base.
     #[inline(always)]
-    pub fn sync_resumed_depth(&self, d: u64, offset: u32) -> u64 {
-        (d & 0xffff_ffff) | (u64::from(self.x.resume_base.saturating_add(offset)) << 32)
+    pub fn sync_resumed_depth(&self, offset: u64) -> u64 {
+        let lua = (self.x.resume_base as u32).saturating_add(offset as u32);
+        let stack = ((self.x.resume_base >> 32) as u32).saturating_add((offset >> 32) as u32);
+        u64::from(lua) | (u64::from(stack) << 32)
     }
 
     #[inline(always)]

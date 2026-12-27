@@ -406,7 +406,7 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     vm.depth = base_depth;
     vm.stack_depth = base_depth;
     vm.x.base_depth = base_depth;
-    vm.x.resume_base = base_depth;
+    vm.x.resume_base = u64::from(base_depth) | (u64::from(base_depth) << 32);
     vm.x.c_depth = 1;
     let values: Vec<Value> = args.iter().map(|arg| vm.str(arg)).collect();
     let main = Value::func(program.main_index);

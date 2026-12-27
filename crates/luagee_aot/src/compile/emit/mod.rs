@@ -208,6 +208,8 @@ pub struct Emit<'a, 'f> {
     asked: Option<Step>,
     /// The functions as the evaluator has them.
     units: Vec<Code>,
+    /// Whether this program can grow `c_depth` past leaf calls (coroutines, `xpcall`, loaders, host, `__tostring`, `__gc`, or open mode).
+    can_nest_c_depth: bool,
 }
 
 /// A read whose place among the hash entries of a table the same statement writes to.
@@ -315,6 +317,16 @@ impl<'a, 'f> Emit<'a, 'f> {
             step: None,
             asked: None,
             units: vec![Code::default(); flow.hir.funcs.len()],
+            can_nest_c_depth: can_nest_c_depth(flow),
+        }
+    }
+
+    /// Emits a `MAX_C_DEPTH` guard before an inlined non-resumable builtin when `c_depth` can grow.
+    pub(super) fn check_c_depth(&mut self, site: &str) {
+        if self.can_nest_c_depth {
+            self.text.vm = true;
+            let fails = self.fails_at(site);
+            self.line(&format!("vm.check_c_depth(){fails};"));
         }
     }
 
@@ -2668,6 +2680,39 @@ fn negative(literal: String) -> String {
 
 fn bytes(s: &[u8]) -> String {
     format!("b\"{}\"", s.escape_ascii())
+}
+
+/// Whether the program can ever push `c_depth` recursively (so inlined leaf builtins must check `MAX_C_DEPTH`).
+fn can_nest_c_depth(flow: &Flow<'_>) -> bool {
+    if flow.loads_more() || flow.outside.is_some() || !flow.bodies.is_empty() {
+        return true;
+    }
+    let has_tostring_meta = flow
+        .classes
+        .iter()
+        .any(|c| c.dynamic || c.fields.iter().any(|(name, _)| &name[..] == b"__tostring"));
+    let is_reentering = |f: u32| {
+        let Some(index) = f.checked_sub(ty::BUILTIN) else {
+            return false;
+        };
+        match lib::describe(Value::func(index)) {
+            Some((
+                "_G",
+                "xpcall" | "require" | "load" | "loadstring" | "dofile" | "module" | "newproxy"
+                | "collectgarbage",
+            ))
+            | Some(("coroutine", "create" | "wrap" | "resume"))
+            | Some(("", "wrap")) => true,
+            Some(("_G", "print"))
+            | Some(("string", "format"))
+            | Some(("string.buffer", "put" | "putf")) => has_tostring_meta,
+            _ => false,
+        }
+    };
+    flow.types
+        .iter()
+        .chain(flow.callees.values())
+        .any(|t| t.functions().iter().copied().any(is_reentering))
 }
 
 /// The value a library global has before the program runs.

@@ -507,7 +507,10 @@ impl Vm {
             .conts
             .last()
             .map_or(0, |c| c.depth_cont_prefix as usize);
-        let depth = self.frames.len() + cont_depth;
+        let depth = self
+            .resumed_depth
+            .saturating_add(self.frames.len())
+            .saturating_add(cont_depth);
         if depth >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));
         }

@@ -722,10 +722,8 @@ fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 // --- format --------------------------------------------------------------------------------------------------
 
 fn format(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let text = vm.built(|vm, out| format_into(vm, a, 0, out))?;
-        vm.ret(a, &[text])
-    })
+    let text = vm.built(|vm, out| format_into(vm, a, 0, out))?;
+    vm.ret(a, &[text])
 }
 
 /// Formats as `string.format` whose template is argument `at`.

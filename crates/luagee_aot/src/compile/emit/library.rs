@@ -243,28 +243,38 @@ impl Emit<'_, '_> {
             // It may be one of the program's own, where the value may not belong.
             return None;
         }
-        let special = match library {
-            "math" => self.math_call(name, args, site, results),
-            "bit" => self.bit_call(name, args, site),
-            "_G" => self.base_call(name, args, site, results),
-            "string" if name == "format" => self.format_call(args, site, results),
-            "string" if name == "sub" => self.char_call(args, open, site, results),
-            "table" if name == "concat" && args.len() > 4 => return None,
-            _ => None,
-        };
-        special.or_else(|| {
-            let fits = |arity: &[Arg]| {
-                let least = arity
-                    .iter()
-                    .take_while(|a| !matches!(a, IntOr(_) | WordOr(_) | StrOr(_) | AnyOr(_)))
-                    .count();
-                (least..=arity.len()).contains(&args.len())
+        let (done, body) = self.aside(|p| {
+            let special = match library {
+                "math" => p.math_call(name, args, site, results),
+                "bit" => p.bit_call(name, args, site),
+                "_G" => p.base_call(name, args, site, results),
+                "string" if name == "format" => p.format_call(args, site, results),
+                "string" if name == "sub" => p.char_call(args, open, site, results),
+                "table" if name == "concat" && args.len() > 4 => return None,
+                _ => None,
             };
-            let typed = TYPED
-                .iter()
-                .find(|(l, n, arity, ..)| *l == library && *n == name && fits(arity))?;
-            self.typed_call(typed.2, typed.3, typed.4, args, open, site, results)
-        })
+            special.or_else(|| {
+                let fits = |arity: &[Arg]| {
+                    let least = arity
+                        .iter()
+                        .take_while(|a| !matches!(a, IntOr(_) | WordOr(_) | StrOr(_) | AnyOr(_)))
+                        .count();
+                    (least..=arity.len()).contains(&args.len())
+                };
+                let typed = TYPED
+                    .iter()
+                    .find(|(l, n, arity, ..)| *l == library && *n == name && fits(arity))?;
+                p.typed_call(typed.2, typed.3, typed.4, args, open, site, results)
+            })
+        });
+        if let Some(done) = done {
+            if !crate::rt::lib::function(library, name).is_some_and(crate::rt::lib::is_resumable) {
+                self.check_c_depth(site);
+            }
+            self.text.body.push_str(&body);
+            return Some(done);
+        }
+        None
     }
 
     #[allow(
@@ -423,6 +433,7 @@ impl Emit<'_, '_> {
             return None;
         }
         self.text.vm = true;
+        self.check_c_depth(site);
         let (t, fails, name) = (self.value(t), self.fails_at(site), self.temp());
         self.line(&format!(
             "let {name}: [Value; {used}] = vm.unpacked({t}){fails};"
@@ -769,6 +780,7 @@ impl Emit<'_, '_> {
         self.effect(callee);
         if counts {
             self.effect(which);
+            self.check_c_depth(site);
             if self.options.fuel {
                 let fails = self.fails();
                 self.line(&format!("vm.pay_copy_values(va.n){fails};"));
@@ -780,6 +792,7 @@ impl Emit<'_, '_> {
             );
         }
         let n = self.expr(which);
+        self.check_c_depth(site);
         let n = self.argument(Word, Some(&n), 0, site);
         if self.options.fuel {
             let fails = self.fails();

@@ -147,6 +147,13 @@ impl Vm {
             return Ok(Err(self.intern_string_value(message.as_bytes())?));
         }
         let from = self.current;
+        let caller_depth = self.frames.len()
+            + self
+                .conts
+                .last()
+                .map_or(0, |c| c.depth_cont_prefix as usize);
+        let prev_resumed = self.resumed_depth;
+        self.resumed_depth = prev_resumed.saturating_add(caller_depth);
         self.heap.threads.get_mut(from).status = ThreadStatus::Normal;
         self.switch(co);
         let depth = self.native_depth;
@@ -156,6 +163,7 @@ impl Vm {
             thread.depth = depth;
         }
         let outcome = self.run_coroutine(status, args);
+        self.resumed_depth = prev_resumed;
         self.finish_resume(co, from, outcome)
     }
 
@@ -355,6 +363,17 @@ impl Vm {
                 }
             }
         } else {
+            let co_depth = self.frames.len()
+                + self
+                    .conts
+                    .last()
+                    .map_or(0, |c| c.depth_cont_prefix as usize);
+            if self.resumed_depth > 0
+                && self.resumed_depth.saturating_add(co_depth) > self.limits.call_depth as usize
+            {
+                let err = self.error("stack overflow");
+                return Err(self.locate_nowhere(err));
+            }
             let pending = self
                 .heap
                 .threads

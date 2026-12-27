@@ -66,24 +66,20 @@ pub const HIDDEN: &[(&str, Entry)] = &[
 /// `load`: a program that knows all its code only gets here with what is neither text nor a function, as the compiler
 /// turns the others into calls.
 fn load(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let source = vm.arg(a, 0);
-        if let Some(loaded) = vm.load_with(Loader::Load, a) {
-            loaded
-        } else if source.is_str() || source.is_func() {
-            Err(unknown(vm, a))
-        } else {
-            Err(vm.type_error(a, 0, "function"))
-        }
-    })
+    let source = vm.arg(a, 0);
+    if let Some(loaded) = vm.load_with(Loader::Load, a) {
+        loaded
+    } else if source.is_str() || source.is_func() {
+        Err(unknown(vm, a))
+    } else {
+        Err(vm.type_error(a, 0, "function"))
+    }
 }
 
 /// The same for what takes a name.
 fn dofile(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let loaded = vm.load_with(Loader::DoFile, a);
-        loaded.unwrap_or_else(|| Err(unknown(vm, a)))
-    })
+    let loaded = vm.load_with(Loader::DoFile, a);
+    loaded.unwrap_or_else(|| Err(unknown(vm, a)))
 }
 
 fn loadfile(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
@@ -92,10 +88,8 @@ fn loadfile(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn module(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        let loaded = vm.load_with(Loader::Module, a);
-        loaded.unwrap_or_else(|| Err(unknown(vm, a)))
-    })
+    let loaded = vm.load_with(Loader::Module, a);
+    loaded.unwrap_or_else(|| Err(unknown(vm, a)))
 }
 
 /// The error of a call that would load what the compiler does not know of.
@@ -112,90 +106,89 @@ fn unknown(vm: &mut Vm, a: Args) -> Thrown {
 /// `require`: a program that knows all its code only gets here with a module already loaded or preloaded, or one of
 /// several.
 fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        if let Some(loaded) = vm.load_with(Loader::Require, a) {
-            return loaded;
-        }
-        let name = vm.check_str(a, 0)?;
-        let name_fuel = fuel::base_module_name(vm.str_len(name));
+    if let Some(loaded) = vm.load_with(Loader::Require, a) {
+        return loaded;
+    }
+    let name = vm.check_str(a, 0)?;
+    let name_fuel = fuel::base_module_name(vm.str_len(name));
+    vm.pay(name_fuel)?;
+    let loaded = vm.get(LOADED, name);
+    if loaded == super::LOADING {
+        let _ = vm.load_module(name, NIL)?;
+        return Ok(0);
+    }
+    if loaded.truthy() {
+        return vm.ret(a, &[loaded]);
+    }
+    let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
+    if !preload.is_table() {
+        vm.pay(1u64)?;
+        vm.check_c_depth()?;
         vm.pay(name_fuel)?;
-        let loaded = vm.get(LOADED, name);
-        if loaded == super::LOADING {
-            let _ = vm.load_module(name, NIL)?;
-            return Ok(0);
-        }
-        if loaded.truthy() {
-            return vm.ret(a, &[loaded]);
-        }
-        let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
-        if !preload.is_table() {
-            vm.pay(1u64)?;
-            vm.enter_c()?;
-            vm.leave_c();
-            vm.pay(name_fuel)?;
-            return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
-        }
-        let loader = vm.get(preload, name);
-        if loader != NIL {
-            vm.pay(1u64)?;
-            vm.enter_c()?;
-            vm.leave_c();
-            vm.pay(name_fuel)?;
-            let module = vm.load_module(name, loader)?;
-            return vm.ret(a, &[module]);
-        }
-        let builtin = vm.library_module(name)?;
-        if builtin != NIL {
-            vm.pay(1u64)?;
-            vm.enter_c()?;
-            vm.leave_c();
-            vm.pay(name_fuel)?;
-            vm.put_any(LOADED, name, builtin)?;
-            return vm.ret(a, &[builtin]);
-        }
-        let name_bytes = vm.str_bytes(name);
-        let own =
-            vm.x.program
-                .modules
-                .iter()
-                .find(|(module, _, _)| *module == &name_bytes[..])
-                .copied();
-        if let Some((_, f, compile_fuel)) = own {
-            let miss1_len = core_base::format_no_preload(&name_bytes).len();
-            let cost = 2u64
-                .saturating_add(name_fuel.saturating_mul(2))
-                .saturating_add(fuel::copy_bytes(miss1_len))
-                .saturating_add(compile_fuel);
-            vm.pay(cost)?;
-            let module = vm.load_module(name, Value::func(f))?;
-            return vm.ret(a, &[module]);
-        }
-        let miss1 = core_base::format_no_preload(&name_bytes);
-        let miss2 = if name_bytes.len() > ModuleName::MAX_LENGTH
-            && let Err(why) = module_name(&name_bytes)
-        {
-            format!("\n\t{why}")
-        } else {
-            let path = core_base::module_path(&name_bytes);
-            match module_name(&path) {
-                Ok(_) => format!("\n\tno module '{}'", shown(&path)),
-                Err(why) => format!("\n\t{why}"),
-            }
-        };
-        let mut acc = fuel::ByteFuel::new();
-        let detail_fuel = acc.add(miss1.len()).saturating_add(acc.add(miss2.len()));
-        let prefix = core_base::format_module_not_found_header(&name_bytes);
-        let total = prefix
-            .len()
-            .saturating_add(miss1.len())
-            .saturating_add(miss2.len());
-        let cost = 3u64
+        return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
+    }
+    let loader = vm.get(preload, name);
+    if loader != NIL {
+        vm.pay(1u64)?;
+        vm.check_c_depth()?;
+        vm.pay(name_fuel)?;
+        let module = vm.load_module(name, loader)?;
+        return vm.ret(a, &[module]);
+    }
+    let builtin = vm.library_module(name)?;
+    if builtin != NIL {
+        vm.pay(1u64)?;
+        vm.check_c_depth()?;
+        vm.pay(name_fuel)?;
+        vm.put_any(LOADED, name, builtin)?;
+        return vm.ret(a, &[builtin]);
+    }
+    let name_bytes = vm.str_bytes(name);
+    let own =
+        vm.x.program
+            .modules
+            .iter()
+            .find(|(module, _, _)| *module == &name_bytes[..])
+            .copied();
+    if let Some((_, f, compile_fuel)) = own {
+        vm.pay(1u64)?;
+        vm.check_c_depth()?;
+        let miss1_len = core_base::format_no_preload(&name_bytes).len();
+        let cost = 1u64
             .saturating_add(name_fuel.saturating_mul(2))
-            .saturating_add(detail_fuel)
-            .saturating_add(fuel::copy_bytes(total));
+            .saturating_add(fuel::copy_bytes(miss1_len))
+            .saturating_add(compile_fuel);
         vm.pay(cost)?;
-        Err(vm.error(format!("{prefix}{miss1}{miss2}")))
-    })
+        let module = vm.load_module(name, Value::func(f))?;
+        return vm.ret(a, &[module]);
+    }
+    vm.pay(1u64)?;
+    vm.check_c_depth()?;
+    let miss1 = core_base::format_no_preload(&name_bytes);
+    let miss2 = if name_bytes.len() > ModuleName::MAX_LENGTH
+        && let Err(why) = module_name(&name_bytes)
+    {
+        format!("\n\t{why}")
+    } else {
+        let path = core_base::module_path(&name_bytes);
+        match module_name(&path) {
+            Ok(_) => format!("\n\tno module '{}'", shown(&path)),
+            Err(why) => format!("\n\t{why}"),
+        }
+    };
+    let mut acc = fuel::ByteFuel::new();
+    let detail_fuel = acc.add(miss1.len()).saturating_add(acc.add(miss2.len()));
+    let prefix = core_base::format_module_not_found_header(&name_bytes);
+    let total = prefix
+        .len()
+        .saturating_add(miss1.len())
+        .saturating_add(miss2.len());
+    let cost = 2u64
+        .saturating_add(name_fuel.saturating_mul(2))
+        .saturating_add(detail_fuel)
+        .saturating_add(fuel::copy_bytes(total));
+    vm.pay(cost)?;
+    Err(vm.error(format!("{prefix}{miss1}{miss2}")))
 }
 
 impl Vm {
@@ -256,8 +249,68 @@ impl Vm {
     /// Compile-time `require` entry for a statically known module: enters one `require` C-stack frame then loads it.
     #[cold]
     #[inline(never)]
-    pub fn require_own_module(&mut self, name: Value, loader: Value) -> R<Value> {
-        self.with_c(|vm| vm.load_module(name, loader))
+    pub fn require_own_module(&mut self, name: Value, loader: Value, load_fuel: u64) -> R<Value> {
+        self.with_c(|vm| {
+            if vm.get(LOADED, name) != super::LOADING {
+                if load_fuel > 0 {
+                    vm.pay(1u64)?;
+                }
+                vm.check_c_depth()?;
+                if load_fuel > 0 {
+                    vm.pay(load_fuel)?;
+                }
+            }
+            vm.load_module(name, loader)
+        })
+    }
+
+    /// Compile-time `dofile` entry when `c_depth` can grow: enforces `dofile` + `call_value` C-depth identically.
+    #[cold]
+    #[inline(never)]
+    pub fn run_compiled_dofile(&mut self, f: Value, base: usize, compile_fuel: u64) -> R<usize> {
+        self.with_c(|vm| {
+            if compile_fuel > 0 {
+                vm.pay(compile_fuel)?;
+            }
+            let needs_c = vm.needs_caller_c_depth(f);
+            if needs_c {
+                vm.enter_c()?;
+            }
+            let res = vm.nested(f, Args { base, n: 0 });
+            if needs_c {
+                vm.leave_c();
+            }
+            res.map_err(|e| vm.nowhere(e))
+        })
+    }
+
+    /// Compile-time `module(name, ...)` entry: enforces `MAX_C_DEPTH` for `module` and each option callback.
+    #[cold]
+    #[inline(never)]
+    pub fn run_compiled_module(
+        &mut self,
+        me: Value,
+        name: Value,
+        options: &[Value],
+        site: &super::super::Site,
+    ) -> R<()> {
+        self.with_c(|vm| {
+            let mut keep = Vec::with_capacity(options.len() + 2);
+            keep.push(me);
+            keep.push(NIL);
+            keep.extend_from_slice(options);
+            vm.holding(&keep, |vm, held| {
+                let made = vm.module(name, site)?;
+                vm.stack[held + 1] = made;
+                vm.funcs[me.at()].env = made.at() as u32;
+                for i in 0..options.len() {
+                    vm.pay(1_u64)?;
+                    let option = vm.stack[held + 2 + i];
+                    vm.native_invoke(option, &[made])?;
+                }
+                Ok(())
+            })
+        })
     }
 }
 
@@ -356,7 +409,7 @@ impl Vm {
             return thrown;
         }
         self.x.err = value;
-        self.thrown(Kind::Pending(level as u64))
+        self.thrown(Kind::ErrorLevel(level as u64))
     }
 
     /// The error of a failed `assert` with a message: a string gets the position of the caller.
@@ -565,23 +618,21 @@ fn pairs(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    vm.with_c(|vm| {
-        vm.with_text(|vm, line| {
-            for i in 0..a.n {
-                if i > 0 {
-                    vm.add_byte(line, b'\t')?;
-                }
-                let shown = vm.tostring(vm.arg(a, i))?;
-                vm.pay(1_u64)?;
-                if !vm.add_value(line, shown)? {
-                    return Err(vm.error(core_base::ERR_PRINT_TOSTRING));
-                }
+    vm.with_text(|vm, line| {
+        for i in 0..a.n {
+            if i > 0 {
+                vm.add_byte(line, b'\t')?;
             }
-            vm.add_raw_unpaid(line, b"\n")?;
-            vm.burn(0)?;
-            vm.write(&line[..]);
-            Ok(0)
-        })
+            let shown = vm.tostring(vm.arg(a, i))?;
+            vm.pay(1_u64)?;
+            if !vm.add_value(line, shown)? {
+                return Err(vm.error(core_base::ERR_PRINT_TOSTRING));
+            }
+        }
+        vm.add_raw_unpaid(line, b"\n")?;
+        vm.burn(0)?;
+        vm.write(&line[..]);
+        Ok(0)
     })
 }
 
@@ -801,7 +852,17 @@ impl Vm {
         if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
             return Ok(self.str(core_base::ERR_ERROR_IN_ERROR_HANDLING.as_bytes()));
         }
-        match self.nested_quick(handler, &[error]) {
+        let needs_c = self.needs_caller_c_depth(handler);
+        let called = if needs_c {
+            self.enter_c().and_then(|()| {
+                let r = self.nested_quick(handler, &[error]);
+                self.leave_c();
+                r
+            })
+        } else {
+            self.nested_quick(handler, &[error])
+        };
+        match called {
             Err(thrown) if self.is_spent() => Err(thrown),
             Err(thrown) => {
                 _ = self.caught(thrown)?;
@@ -854,7 +915,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 /// `tostring` as a function: everything `__tostring` returns, which nobody asks for a string.
-fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+fn tostring(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     let value = vm.check_any(a, 0)?;
     if value.is_str() {
         return vm.ret(a, &[value]);
@@ -870,7 +931,7 @@ fn tostring(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         }
         handler => {
             vm.pay(1_u64)?;
-            vm.nested(handler, Args { n: 1, ..a })
+            vm.nested_replacing(me, handler, Args { n: 1, ..a })
                 .map_err(|e| vm.nowhere(e))
         }
     }

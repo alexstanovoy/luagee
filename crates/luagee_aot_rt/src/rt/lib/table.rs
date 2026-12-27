@@ -309,7 +309,7 @@ impl Vm {
         quick: impl Fn(&mut Vm, Value, Value, Value, Value, u32) -> R<Value>,
     ) -> R<()> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
-        let is_lua = self.is_lua_func(less);
+        let is_lua = self.resolves_to_lua(less);
         let call_depth = if is_lua { depth } else { depth + CALL };
         let call_stack_depth = if is_lua {
             stack_depth

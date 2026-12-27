@@ -8,9 +8,9 @@ use super::super::async_rt::{self, Body, Cx};
 use super::super::call::{Args, spill};
 use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
-use super::super::lib::{LOADED as MODULES, LOADING};
+use super::super::lib::{self, LOADED as MODULES, LOADING};
 use super::super::share::Shared;
-use super::super::{CALL, CALL_DEPTH, Func, NIL, STACK_LIMIT, Step, Value, Vm, num};
+use super::super::{CALL, CALL_DEPTH, Func, NATIVE, NIL, STACK_LIMIT, Step, Tm, Value, Vm, num};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
 use super::{LOADED, Rest, unit_of};
 
@@ -56,8 +56,8 @@ struct Activation {
     rest: Args,
     depth: u32,
     stack_depth: u32,
-    /// Offset of `stack_depth` above `vm.x.resume_base` (for resyncing across coroutine yields).
-    stack_offset: u32,
+    /// Packed `(lua_offset, stack_offset)` above `vm.x.resume_base` (for resyncing across coroutine yields).
+    depth_offset: u64,
     after: After,
     /// Of one of the program's own functions: the variables there is one of in the program are others here.
     fresh: bool,
@@ -144,14 +144,18 @@ impl Activation {
                 Next::Call(f, a) => {
                     let given = async_rt::call_any(&cx, f, a).await;
                     cx.with(|vm| {
-                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        let synced = vm.sync_resumed_depth(self.depth_offset);
+                        self.depth = synced as u32;
+                        self.stack_depth = (synced >> 32) as u32;
                         self.returned(vm, given)
                     })?
                 }
                 Next::Compiled(f, a) => {
                     let given = async_rt::call(&cx, f, a).await;
                     cx.with(|vm| {
-                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        let synced = vm.sync_resumed_depth(self.depth_offset);
+                        self.depth = synced as u32;
+                        self.stack_depth = (synced >> 32) as u32;
                         self.returned(vm, given)
                     })?
                 }
@@ -159,7 +163,9 @@ impl Activation {
                     let site = self.site();
                     let value = async_rt::finish(&cx, step, &site).await?;
                     cx.with(|vm| {
-                        self.stack_depth = vm.x.resume_base.saturating_add(self.stack_offset);
+                        let synced = vm.sync_resumed_depth(self.depth_offset);
+                        self.depth = synced as u32;
+                        self.stack_depth = (synced >> 32) as u32;
                         self.told(vm, value)
                     })?
                 }
@@ -238,7 +244,7 @@ impl Activation {
         vm.adjust(base, params)?;
         // It lives as long as it runs, whoever else lets it go.
         vm.push(me)?;
-        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
+        let depth_offset = vm.resume_offset(u64::from(depth) | (u64::from(stack_depth) << 32));
         Ok(Activation {
             unit,
             function,
@@ -248,7 +254,7 @@ impl Activation {
             rest,
             depth,
             stack_depth,
-            stack_offset,
+            depth_offset,
             after: After::Nothing,
             fresh: way == Way::Afresh,
             odd: false,
@@ -262,7 +268,7 @@ impl Activation {
     fn go_on(vm: &mut Vm, rest: Rest) -> R<Activation> {
         let depth = rest.depth as u32;
         let stack_depth = (rest.depth >> 32) as u32;
-        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
+        let depth_offset = vm.resume_offset(rest.depth);
         let activation = Activation {
             unit: vm.own_unit(rest.function)?,
             function: 0,
@@ -272,7 +278,7 @@ impl Activation {
             rest: rest.extra,
             depth,
             stack_depth,
-            stack_offset,
+            depth_offset,
             after: After::Nothing,
             fresh: false,
             odd: false,
@@ -534,6 +540,7 @@ impl Activation {
                 }
             }
             Op::Module(name, function) => {
+                vm.check_c_depth().map_err(|e| vm.at(e, &self.site()))?;
                 let (name, function) = (self.text(name), Value::func(function));
                 let loaded = vm.get(MODULES, name);
                 let module = match loaded.truthy() && loaded != LOADING {
@@ -541,7 +548,7 @@ impl Activation {
                     false => {
                         vm.depth = self.depth;
                         vm.stack_depth = self.stack_depth;
-                        let made = vm.require_own_module(name, function);
+                        let made = vm.require_own_module(name, function, 0);
                         made.map_err(|e| vm.at(e, &self.site()))?
                     }
                 };
@@ -718,28 +725,57 @@ impl Activation {
             vm.trace_last(f, &self.site());
         }
         self.after = After::Return(at);
-        if !f.is_func() {
-            let a = match vm.releases_tail(f) {
-                true => self.clear_frame(vm, a),
-                false => a,
-            };
-            let packed = u64::from(self.depth) | (u64::from(self.stack_depth) << 32);
-            vm.set_tail_depth(f, packed, CALL);
-            return Ok(Some(Next::Call(f, a)));
+        let (f, a) = if f.is_func() {
+            (f, a)
+        } else {
+            vm.callable(f, a).map_err(|e| vm.in_tail(e, &self.site()))?
+        };
+        let proto = vm.funcs[f.at()].proto;
+        if proto >= NATIVE
+            && a.n >= 1
+            && lib::describe(Value::func(proto - NATIVE)) == Some(("_G", "tostring"))
+        {
+            let value = vm.stack[a.base];
+            if !value.is_str() {
+                let handler = vm.metamethod(value, Tm::ToString);
+                if handler.is_func() && vm.funcs[handler.at()].proto < NATIVE {
+                    let own = vm.funcs[handler.at()].proto < LOADED;
+                    let way = match own {
+                        true => vm.way(handler, Args { n: 1, ..a }, self.suspends)?,
+                        false => Way::Evaluated,
+                    };
+                    if way != Way::Compiled {
+                        vm.pay(1_u64)?;
+                        if vm.x.program.traced {
+                            let _ = vm.entered_replacing(f, handler);
+                        }
+                        vm.stack[self.home] = value;
+                        let a = Args {
+                            base: self.home,
+                            n: 1,
+                        };
+                        let suspends = self.suspends;
+                        *self =
+                            Activation::begin(vm, handler, a, self.depth, self.stack_depth, way)?;
+                        self.suspends = suspends;
+                        return Ok(None);
+                    }
+                }
+            }
         }
-        let own = vm.funcs[f.at()].proto < LOADED;
+        let own = proto < LOADED;
         let way = match own {
             true => vm.way(f, a, self.suspends)?,
             false => Way::Evaluated,
         };
-        if way == Way::Compiled || !own && !super::is_loaded(vm.funcs[f.at()].proto) {
+        if way == Way::Compiled || !own && !super::is_loaded(proto) {
             vm.x.maker = std::mem::take(&mut vm.x.told);
             let a = match vm.releases_tail(f) {
                 true => self.clear_frame(vm, a),
                 false => a,
             };
             let packed = u64::from(self.depth) | (u64::from(self.stack_depth) << 32);
-            vm.set_tail_depth(f, packed, CALL);
+            vm.set_tail_depth(f, packed, 4);
             return Ok(Some(Next::Compiled(f, a)));
         }
         vm.stack.copy_within(a.base..a.base + a.n, self.home);

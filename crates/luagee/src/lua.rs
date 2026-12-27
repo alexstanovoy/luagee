@@ -45,6 +45,7 @@ impl Drop for CallScope<'_> {
         self.vm.unwind_conts_on_error(0);
         self.vm.native_depth = 0;
         self.vm.host_depth = 0;
+        self.vm.resumed_depth = 0;
         self.vm.finalizer_depth = 0;
         self.vm.active_serial = 0;
         self.vm.call_site = crate::vm::CallSite::None;

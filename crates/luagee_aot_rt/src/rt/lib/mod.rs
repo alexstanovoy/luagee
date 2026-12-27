@@ -120,8 +120,10 @@ const TAIL_REDUCES_DEPTH: [bool; FUNCTIONS] = {
     flags
 };
 
-/// Whether each fixed library function (1-indexed) accounts for its own `c_depth` entry via `enter_c`.
-const MANAGES_OWN_C_DEPTH: [bool; FUNCTIONS] = {
+/// Whether each fixed library function (1-indexed) is one of the 8 resumable builtins (`ResumableBuiltin` in the
+/// interpreter: `pcall`, `xpcall`, `tostring`, `table.sort`, `table.foreach`, `table.foreachi`, `table.move`,
+/// `string.gsub`). Every other library function enters `c_depth` centrally on entry, matching `enter_native`.
+const IS_RESUMABLE: [bool; FUNCTIONS] = {
     let mut flags = [false; FUNCTIONS];
     let (mut at, mut i) = (0, 0);
     while i < LIBRARIES.len() {
@@ -130,17 +132,13 @@ const MANAGES_OWN_C_DEPTH: [bool; FUNCTIONS] = {
         while j < functions.len() {
             let name = functions[j].0;
             flags[at] = (same(lib, "_G")
-                && (same(name, "print")
-                    || same(name, "require")
-                    || same(name, "module")
-                    || same(name, "dofile")
-                    || same(name, "load")
-                    || same(name, "loadstring")))
-                || (same(lib, "string") && same(name, "format"))
-                || (same(lib, "string.buffer") && (same(name, "put") || same(name, "putf")))
-                || (same(lib, "coroutine")
-                    && (same(name, "create") || same(name, "wrap") || same(name, "resume")))
-                || (same(lib, "") && same(name, "wrap"));
+                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring")))
+                || (same(lib, "table")
+                    && (same(name, "sort")
+                        || same(name, "foreach")
+                        || same(name, "foreachi")
+                        || same(name, "move")))
+                || (same(lib, "string") && same(name, "gsub"));
             at += 1;
             j += 1;
         }
@@ -235,13 +233,13 @@ pub fn tail_reduces_depth(function: Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a library function manages its own `c_depth` guard on entry.
+/// Whether a library function is one of the 8 resumable builtins (which do not enter `c_depth` when called from Lua).
 #[inline(always)]
-pub fn manages_own_c_depth(function: Value) -> bool {
+pub fn is_resumable(function: Value) -> bool {
     function
         .at()
         .checked_sub(1)
-        .and_then(|at| MANAGES_OWN_C_DEPTH.get(at).copied())
+        .and_then(|at| IS_RESUMABLE.get(at).copied())
         .unwrap_or(false)
 }
 

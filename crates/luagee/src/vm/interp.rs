@@ -3020,7 +3020,8 @@ impl Vm {
                         mode_name: self.names.mode,
                         ipairs_fn: self.ipairs_fn,
                         next_fn: self.next_fn,
-                        call_depth: self.limits.call_depth as usize,
+                        call_depth: (self.limits.call_depth as usize)
+                            .saturating_sub(self.resumed_depth),
                         conts_len: self.conts.len(),
                         math_mode: self.limits.math_mode,
                         can_fast_builtin: self.native_depth < super::MAX_NATIVE_DEPTH,
@@ -4599,7 +4600,7 @@ mod tests {
             mode_name: vm.names.mode,
             ipairs_fn: vm.ipairs_fn,
             next_fn: vm.next_fn,
-            call_depth: vm.limits.call_depth as usize,
+            call_depth: (vm.limits.call_depth as usize).saturating_sub(vm.resumed_depth),
             conts_len: vm.conts.len(),
             math_mode: vm.limits.math_mode,
             can_fast_builtin: vm.native_depth < crate::vm::MAX_NATIVE_DEPTH,

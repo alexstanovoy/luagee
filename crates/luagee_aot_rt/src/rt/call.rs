@@ -63,6 +63,19 @@ impl Vm {
         })
     }
 
+    /// Calls `f`'s entry, enforcing the shared `MAX_C_DEPTH` guard centrally on every non-resumable library function.
+    #[inline(always)]
+    fn call_entry(&mut self, f: Value, a: Args) -> R<usize> {
+        let func = &self.funcs[f.at()];
+        let entry = func.entry;
+        let proto = func.proto;
+        if proto > super::HOSTED && !super::lib::is_resumable(Value::func(proto - NATIVE)) {
+            self.with_c(|vm| entry(vm, f, a))
+        } else {
+            entry(self, f, a)
+        }
+    }
+
     /// Calls a value with arguments at the top of the stack.
     #[inline(always)]
     pub fn call(&mut self, f: Value, a: Args) -> R<usize> {
@@ -70,7 +83,7 @@ impl Vm {
             return self.call_value(f, a);
         }
         self.top = a.base + a.n;
-        let n = (self.funcs[f.at()].entry)(self, f, a);
+        let n = self.call_entry(f, a);
         self.top = a.base;
         n
     }
@@ -94,7 +107,7 @@ impl Vm {
         let trust = std::mem::take(&mut self.x.trust);
         self.x.maker = std::mem::take(&mut self.x.told);
         let n = match self.way(f, a, false)? {
-            Way::Compiled => (self.funcs[f.at()].entry)(self, f, a),
+            Way::Compiled => self.call_entry(f, a),
             way => self.evaluate(f, a, way),
         };
         self.x.trust = trust;
@@ -196,9 +209,9 @@ impl Vm {
         proto < super::NATIVE || super::lib::tail_reduces_depth(Value::func(proto - super::NATIVE))
     }
 
-    /// Whether calling `called` from a non-resumable native needs the caller to increment `c_depth`
-    /// (true for Lua functions, resumable builtins, and plain natives without their own `enter_c`;
-    /// false for host functions and natives that call `enter_c` on entry, and for non-callable values).
+    /// Whether calling `called` from a non-resumable native, host callback, or `xpcall` handler needs the caller to
+    /// increment `c_depth` (true for Lua functions and the 8 resumable builtins; false for host functions and
+    /// non-resumable library functions, which enforce `enter_c` centrally on entry, and for non-callable values).
     #[inline]
     pub(crate) fn needs_caller_c_depth(&self, called: Value) -> bool {
         let f = if called.is_func() {
@@ -216,20 +229,28 @@ impl Vm {
         if proto == super::HOSTED {
             return false;
         }
-        !super::lib::manages_own_c_depth(Value::func(proto - super::NATIVE))
+        super::lib::is_resumable(Value::func(proto - super::NATIVE))
     }
 
-    /// Invokes `f` from a non-resumable native, enforcing the shared `MAX_C_DEPTH` reentry bound.
+    /// Invokes `f` from a non-resumable native, enforcing `MAX_C_DEPTH` and preserving unlocated native errors
+    /// so the enclosing builtin's Lua call site prepends `file:line:` (matching `call_meta` in the interpreter).
     pub(crate) fn native_invoke(&mut self, f: Value, values: &[Value]) -> R<Value> {
+        let is_lua = self.resolves_to_lua(f);
         let needs_c = self.needs_caller_c_depth(f);
         if needs_c {
             self.enter_c()?;
         }
-        let res = self.invoke(f, values);
+        let res = self.nested_quick(f, values);
         if needs_c {
             self.leave_c();
         }
-        res
+        res.map_err(|e| {
+            if is_lua {
+                self.nowhere(e)
+            } else {
+                self.finish_native_error(e)
+            }
+        })
     }
 
     /// Calls `f` with `a` from a non-resumable native or host entry, enforcing `MAX_C_DEPTH`.
@@ -238,7 +259,7 @@ impl Vm {
         if needs_c {
             self.enter_c()?;
         }
-        let res = self.nested(f, a);
+        let res = self.nested_inner(f, a, false, None);
         if needs_c {
             self.leave_c();
         }
@@ -288,14 +309,22 @@ impl Vm {
         f.is_func() && self.funcs[f.at()].proto < NATIVE
     }
 
+    /// Whether `f` (after resolving any `__call` metamethod chain) is a Lua function.
+    #[inline(always)]
+    pub(super) fn resolves_to_lua(&self, f: Value) -> bool {
+        let f = if f.is_func() { f } else { self.function_of(f) };
+        f.is_func() && self.funcs[f.at()].proto < NATIVE
+    }
+
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
         if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
+        let is_lua = self.resolves_to_lua(f);
         self.depth = depth + CALL;
-        self.stack_depth = if self.is_lua_func(f) {
+        self.stack_depth = if is_lua {
             stack_depth
         } else {
             stack_depth + CALL
@@ -317,18 +346,39 @@ impl Vm {
 
     /// A call from the runtime itself, one level deeper (without double-counting Lua functions whose entries add `CALL`).
     pub fn nested(&mut self, f: Value, a: Args) -> R<usize> {
+        self.nested_inner(f, a, true, None)
+    }
+
+    /// Like [`Vm::nested`], replacing a top-of-stack `wrapper` trace entry in place.
+    pub(super) fn nested_replacing(&mut self, wrapper: Value, f: Value, a: Args) -> R<usize> {
+        self.nested_inner(f, a, true, Some(wrapper))
+    }
+
+    fn nested_inner(
+        &mut self,
+        f: Value,
+        a: Args,
+        count_native_stack: bool,
+        replace: Option<Value>,
+    ) -> R<usize> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
-        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+        let is_lua = self.resolves_to_lua(f);
+        if (is_lua && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
-        let is_lua = self.is_lua_func(f);
-        self.depth = if is_lua { depth } else { depth + CALL };
-        self.stack_depth = if is_lua {
+        self.depth = depth;
+        self.stack_depth = if is_lua || !count_native_stack {
             stack_depth
         } else {
             stack_depth + CALL
         };
-        self.entered(f);
+        let replaced = match replace {
+            Some(wrapper) => self.entered_replacing(wrapper, f),
+            None => {
+                self.entered(f);
+                None
+            }
+        };
         let n = if self.is_vouched() {
             let trust = std::mem::take(&mut self.x.trust);
             let n = self.call(f, a);
@@ -337,7 +387,10 @@ impl Vm {
         } else {
             self.call_any(f, a)
         };
-        self.left(&n);
+        match replace {
+            Some(_) => self.left_replacing(replaced, &n),
+            None => self.left(&n),
+        }
         self.depth = depth;
         self.stack_depth = stack_depth;
         n
@@ -356,8 +409,9 @@ impl Vm {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
+        let is_lua = self.resolves_to_lua(f);
         self.depth = depth + CALL;
-        self.stack_depth = if self.is_lua_func(f) {
+        self.stack_depth = if is_lua {
             stack_depth
         } else {
             stack_depth + CALL
@@ -382,12 +436,12 @@ impl Vm {
     #[inline]
     pub fn nested_quick(&mut self, f: Value, values: &[Value]) -> R<Value> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
-        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+        let is_lua = self.resolves_to_lua(f);
+        if (is_lua && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
-        let is_lua = self.is_lua_func(f);
-        self.depth = if is_lua { depth } else { depth + CALL };
+        self.depth = depth;
         self.stack_depth = if is_lua {
             stack_depth
         } else {

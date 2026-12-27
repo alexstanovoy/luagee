@@ -62,26 +62,28 @@ pub enum Status {
 
 #[repr(align(64))]
 pub struct Thread {
-    pub status: Status,
-    pub(super) mark: u8,
-    /// The collection its code was counted in, by what the compiler takes that to need.
-    round: u16,
-    /// The bytes its code takes.
-    code: u32,
-    /// What to call, until the first resume.
-    function: Value,
     /// Its code, when it was resumed and did not end.
     body: Option<Body>,
     /// Its values; while it is active, those of the one that resumed it.
     stack: Box<[Value]>,
-    top: usize,
+    /// What to call, until the first resume.
+    function: Value,
+    /// The bytes its code takes.
+    code: u32,
+    top: u32,
     /// Where the next resume puts its values; in a free place, the next one.
     at: u32,
+    /// Native stack units above this coroutine's resume base when suspended.
+    yield_stack: u32,
+    /// The collection its code was counted in, by what the compiler takes that to need.
+    round: u16,
+    /// Logical Lua call frames above this coroutine's resume base when suspended.
+    yield_lua: u16,
+    pub status: Status,
+    pub(super) mark: u8,
     /// What the code that made it knows: `Called`: whom it calls; `All`: also that nobody asks for the calls in it, nor
     /// does it keep any while it waits.
     trust: Trust,
-    /// Native stack frames (in units of `CALL`) above this coroutine's resume base when suspended.
-    yield_frames: u16,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -101,10 +103,11 @@ impl Thread {
             function,
             body: None,
             stack: Box::default(),
-            top: BOTTOM,
+            top: BOTTOM as u32,
             at: BOTTOM as u32,
             trust: Trust::None,
-            yield_frames: 0,
+            yield_lua: 0,
+            yield_stack: 0,
             mark: 0,
             round: 0,
             code: 0,
@@ -115,7 +118,7 @@ impl Thread {
         if self.status == Status::Suspended && self.body.is_none() {
             gray.push(self.function);
         }
-        gray.extend_from_slice(&self.stack[..self.top.min(self.stack.len())]);
+        gray.extend_from_slice(&self.stack[..(self.top as usize).min(self.stack.len())]);
     }
 
     /// The bytes it holds elsewhere.
@@ -168,6 +171,7 @@ pub fn pause() -> impl Future<Output = ()> {
 /// `coroutine.yield` of the values at `a`; those of the next resume take their place.
 pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
     cx.with(|vm| {
+        vm.check_c_depth()?;
         let xfer = luagee_core::fuel::coroutine_transfer(a.n);
         if xfer > 0 {
             vm.pay(xfer)?;
@@ -258,6 +262,14 @@ pub async fn nested(cx: &Cx, f: Value, a: Args) -> R<usize> {
     outcome
 }
 
+/// [`Vm::nested_replacing`] of a function that may yield.
+pub async fn nested_replacing(cx: &Cx, wrapper: Value, f: Value, a: Args) -> R<usize> {
+    let (replaced, vouched) = cx.with(|vm| (vm.entered_replacing(wrapper, f), vm.is_vouched()));
+    let outcome = enter(cx, f, a, (true, false, vouched)).await;
+    cx.with(|vm| vm.left_replacing(replaced, &outcome));
+    outcome
+}
+
 /// A call into `f`. `check`: enforce `CALL_DEPTH`; `protect`: add one frame for `pcall`/`xpcall`; `vouched`: compiled
 /// code knows whom it calls with what.
 async fn enter(
@@ -268,20 +280,19 @@ async fn enter(
 ) -> R<usize> {
     enum Entered {
         Done(usize),
-        Running(Body, Code, Args, u32, u32, Trust),
+        Running(Body, Code, Args, u64, Trust),
     }
     let entered = cx.with(|vm| {
         let (depth, stack_depth) = (vm.depth, vm.stack_depth);
-        if check && (depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT) {
+        if check && ((protect && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT) {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
         let is_lua = vm.is_lua_func(f);
-        let deeper = if protect || (check && !is_lua) {
-            CALL
-        } else {
-            0
-        };
+        if check && is_lua && depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
+        let deeper = if protect { CALL } else { 0 };
         let stack_deeper = if check && !is_lua { CALL } else { 0 };
         let trust = std::mem::take(&mut vm.x.trust);
         let way = if vouched {
@@ -298,19 +309,20 @@ async fn enter(
             return n.map(Entered::Done);
         };
         let code = vm.count_code(vm.funcs[f.at()].proto, size_of_val(&*body))?;
-        let stack_offset = stack_depth.saturating_sub(vm.x.resume_base);
+        let depth_offset = vm.resume_offset(u64::from(depth) | (u64::from(stack_depth) << 32));
         (vm.top, vm.depth, vm.stack_depth) =
             (a.base + a.n, depth + deeper, stack_depth + stack_deeper);
-        Ok(Entered::Running(body, code, a, depth, stack_offset, trust))
+        Ok(Entered::Running(body, code, a, depth_offset, trust))
     })?;
     match entered {
         Entered::Done(n) => Ok(n),
-        Entered::Running(body, code, a, depth, stack_offset, trust) => {
+        Entered::Running(body, code, a, depth_offset, trust) => {
             let n = body.await;
             cx.with(|vm| {
                 vm.drop_code(code);
-                let restored_stack = vm.x.resume_base.saturating_add(stack_offset);
-                (vm.top, vm.depth, vm.stack_depth) = (a.base, depth, restored_stack);
+                let restored = vm.sync_resumed_depth(depth_offset);
+                vm.top = a.base;
+                vm.set_depth(restored);
                 vm.x.trust = trust;
             });
             n
@@ -408,8 +420,8 @@ struct Run {
     from: u32,
     depth: u32,
     stack_depth: u32,
-    prev_resume_base: u32,
-    new_resume_base: u32,
+    prev_resume_base: u64,
+    new_resume_base: u64,
     trust: Trust,
     /// Its calls are the ones under way as long as it runs.
     traced: bool,
@@ -485,37 +497,40 @@ impl Vm {
         self.x.transfer.n
     }
 
-    /// Runs a coroutine until it yields or ends. The values at `a` go in, those it gives take their place; an error
-    /// it ends with is the inner `Err`.
+    /// Runs a coroutine until it yields or ends, entering `c_depth` for direct compiled `coroutine.resume` calls.
     pub fn resume(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
-        self.with_c(|vm| {
-            vm.pay(1_u64)?;
-            let mut run = match vm.begin(co, a)? {
-                Ok(run) => run,
-                Err(refused) => return Ok(Err(refused)),
-            };
-            // The place's own cell is free unless this code was itself called by a coroutine, which holds it.
-            let polled = match vm.x.home.take() {
-                Some(cell) => {
-                    let polled = vm.lend(&cell, &mut run.body);
-                    vm.x.home = Some(cell);
-                    polled
-                }
-                None => {
-                    let place = vm.shared_place();
-                    let cell =
-                        vm.x.cells
-                            .pop()
-                            .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
-                    let outer = place.0.replace(cell.clone());
-                    let polled = vm.lend(&cell, &mut run.body);
-                    place.0.replace(outer);
-                    vm.x.cells.push(cell);
-                    polled
-                }
-            };
-            vm.settle(run, polled)
-        })
+        self.with_c(|vm| vm.resume_inner(co, a))
+    }
+
+    /// Runs a coroutine until it yields or ends when the caller has already entered `c_depth` (e.g. via `call_entry`).
+    pub(crate) fn resume_inner(&mut self, co: Value, a: Args) -> R<Result<usize, Value>> {
+        self.pay(1_u64)?;
+        let mut run = match self.begin(co, a)? {
+            Ok(run) => run,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        // The place's own cell is free unless this code was itself called by a coroutine, which holds it.
+        let polled = match self.x.home.take() {
+            Some(cell) => {
+                let polled = self.lend(&cell, &mut run.body);
+                self.x.home = Some(cell);
+                polled
+            }
+            None => {
+                let place = self.shared_place();
+                let cell = self
+                    .x
+                    .cells
+                    .pop()
+                    .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
+                let outer = place.0.replace(cell.clone());
+                let polled = self.lend(&cell, &mut run.body);
+                place.0.replace(outer);
+                self.x.cells.push(cell);
+                polled
+            }
+        };
+        self.settle(run, polled)
     }
 
     /// Runs a coroutine's code with the state in a cell. What stays the same for long is swapped, and what was written
@@ -534,7 +549,8 @@ impl Vm {
         let polled = advance(body);
         let mut inner = cell.borrow_mut();
         exchange(self, &mut inner);
-        (self.debt, self.top, self.stack_depth) = (inner.debt, inner.top, inner.stack_depth);
+        (self.debt, self.top, self.depth, self.stack_depth) =
+            (inner.debt, inner.top, inner.depth, inner.stack_depth);
         self.fuel.fill(inner.fuel.left());
         std::mem::swap(&mut inner.stack, &mut self.stack);
         polled
@@ -585,14 +601,28 @@ impl Vm {
             &self.stack[a.base..a.base + a.n],
         );
         let (mut body, depth, stack_depth) = (None, self.depth, self.stack_depth);
-        let yield_frames = thread.yield_frames;
-        let next_stack_depth = stack_depth.saturating_add(CALL);
-        let needed_stack = if thread.body.is_none() {
-            next_stack_depth
+        let (yield_lua, yield_stack, is_fresh, entry_fn) = (
+            thread.yield_lua,
+            thread.yield_stack,
+            thread.body.is_none(),
+            thread.function,
+        );
+        let new_resume_base = u64::from(depth) | (u64::from(stack_depth) << 32);
+        let overflow = if is_fresh {
+            let is_lua = self.is_lua_func(entry_fn);
+            let needed_lua = if is_lua {
+                depth.saturating_add(CALL)
+            } else {
+                depth
+            };
+            let needed_stack = stack_depth.saturating_add(CALL);
+            needed_lua > CALL_DEPTH || needed_stack > STACK_LIMIT
         } else {
-            next_stack_depth.saturating_add(u32::from(yield_frames).saturating_mul(CALL))
+            let needed_lua = depth.saturating_add(u32::from(yield_lua).saturating_mul(CALL));
+            let needed_stack = stack_depth.saturating_add(yield_stack);
+            (depth > self.x.base_depth && needed_lua > CALL_DEPTH) || needed_stack > STACK_LIMIT
         };
-        if needed_stack > STACK_LIMIT {
+        if overflow {
             self.x.threads[co.at()].status = Status::Dead;
             self.empty_thread(co);
             return Ok(Err(self.str(b"stack overflow")));
@@ -601,14 +631,15 @@ impl Vm {
         std::mem::swap(&mut body, &mut thread.body);
         let mut started = NIL;
         if body.is_none() {
-            let (f, created) = self.start(co, given, a, next_stack_depth)?;
+            let (f, created) = self.start(co, given, a, depth, stack_depth)?;
             started = f;
             body = Some(created);
         } else {
-            self.stack_depth = needed_stack;
+            self.depth = depth.saturating_add(u32::from(yield_lua).saturating_mul(CALL));
+            self.stack_depth = stack_depth.saturating_add(yield_stack);
         }
         let x = &mut *self.x;
-        let prev_resume_base = std::mem::replace(&mut x.resume_base, next_stack_depth);
+        let prev_resume_base = std::mem::replace(&mut x.resume_base, new_resume_base);
         (x.nesting, x.transfer) = (x.nesting + 1, given);
         let from = std::mem::replace(&mut x.current, co.at() as u32);
         let trust = std::mem::take(&mut x.trust);
@@ -616,7 +647,7 @@ impl Vm {
         thread.status = Status::Active;
         // Once something is not as compiled code takes it to be, anybody may be called in it.
         let traced = x.program.traced && (thread.trust != Trust::All || x.broken);
-        self.top = std::mem::replace(&mut thread.top, a.base + a.n);
+        self.top = std::mem::replace(&mut thread.top, (a.base + a.n) as u32) as usize;
         std::mem::swap(&mut self.stack, &mut thread.stack);
         if traced {
             Vm::exchange_traces(x, co);
@@ -631,7 +662,7 @@ impl Vm {
             depth,
             stack_depth,
             prev_resume_base,
-            new_resume_base: next_stack_depth,
+            new_resume_base,
             trust,
             traced,
             at: a,
@@ -690,15 +721,17 @@ impl Vm {
         co: Value,
         given: Args,
         a: Args,
-        next_stack_depth: u32,
+        caller_depth: u32,
+        caller_stack_depth: u32,
     ) -> R<(Value, Body)> {
         let place = self.shared_place();
         let f = self.x.threads[co.at()].function;
+        let is_lua = self.is_lua_func(f);
         let guessed = self.guessed_code_of(f);
         let root = if self.releases_tail(f) { NIL } else { f };
         let thread = &mut self.x.threads[co.at()];
         thread.stack[0] = root;
-        thread.top = given.base + given.n;
+        thread.top = (given.base + given.n) as u32;
         // Compiled code made it of a function it knows, and other such code resumes it with what it knows.
         let way = match thread.trust != Trust::None && self.is_vouched() {
             true => Way::Compiled,
@@ -713,8 +746,13 @@ impl Vm {
             body.unwrap_or_else(|| Box::pin(async move { place.with(|vm| vm.call(f, given)) }));
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
-        self.depth = self.x.base_depth;
-        self.stack_depth = next_stack_depth;
+        self.depth = caller_depth;
+        // Lua bodies add `CALL` on entry themselves; native bodies add `CALL` here to bound native stack.
+        self.stack_depth = if is_lua {
+            caller_stack_depth
+        } else {
+            caller_stack_depth.saturating_add(CALL)
+        };
         let thread = &mut self.x.threads[co.at()];
         // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
         thread.function = Value(guessed as u64);
@@ -727,11 +765,15 @@ impl Vm {
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
-        let yield_frames = if polled.is_pending() {
-            (self.stack_depth.saturating_sub(run.new_resume_base) / CALL).min(u32::from(u16::MAX))
-                as u16
+        let (yield_lua, yield_stack) = if polled.is_pending() {
+            let lua = (self.depth.saturating_sub(run.new_resume_base as u32) / CALL)
+                .min(u32::from(u16::MAX)) as u16;
+            let stack = self
+                .stack_depth
+                .saturating_sub((run.new_resume_base >> 32) as u32);
+            (lua, stack)
         } else {
-            0
+            (0, 0)
         };
         self.depth = run.depth;
         self.stack_depth = run.stack_depth;
@@ -766,8 +808,12 @@ impl Vm {
             &thread.stack[out.base..out.base + out.n],
         );
         if polled.is_pending() {
-            (thread.status, thread.at, thread.yield_frames) =
-                (Status::Suspended, out.base as u32, yield_frames);
+            (
+                thread.status,
+                thread.at,
+                thread.yield_lua,
+                thread.yield_stack,
+            ) = (Status::Suspended, out.base as u32, yield_lua, yield_stack);
             std::mem::swap(&mut thread.body, &mut run.body);
         } else {
             thread.status = Status::Dead;
@@ -858,7 +904,7 @@ fn go_back<'t>(
         false => Vm::keep_place(x, run.co),
     }
     let thread = &mut x.threads[run.co.at()];
-    std::mem::swap(top, &mut thread.top);
+    thread.top = *top as u32;
     *top = run.at.base;
     std::mem::swap(stack, &mut thread.stack);
     thread
