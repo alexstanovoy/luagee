@@ -6,7 +6,7 @@
 //! checks). Short-circuit `and`/`or` right-hand sides that cost fuel are charged as separate segments only when
 //! evaluated.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use luagee_core::fuel::{CLOSURE_COST, TABLE_COST, VALUES_PER_FUEL};
 
@@ -192,7 +192,7 @@ pub const fn numeric_for_body_burn(entry_weight: u32) -> u32 {
 /// nested `if` trees).
 #[derive(Default)]
 pub struct FuelAnalyzer {
-    entry_weights: HashMap<*const Block, u32>,
+    entry_weights: BTreeMap<*const Block, u32>,
 }
 
 impl FuelAnalyzer {
@@ -292,7 +292,7 @@ impl FuelAnalyzer {
         }
 
         self.entry_weights
-            .insert(std::ptr::from_ref(block), entry_weight);
+            .insert(block as *const Block, entry_weight);
 
         BlockPlan {
             entry_weight,
@@ -330,7 +330,7 @@ impl FuelAnalyzer {
 
     /// Returns the memoized initial segment weight of `block`.
     pub fn block_entry_weight(&mut self, block: &Block) -> u32 {
-        let key = std::ptr::from_ref(block);
+        let key: *const Block = block;
         if let Some(&cached) = self.entry_weights.get(&key) {
             return cached;
         }
