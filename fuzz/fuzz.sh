@@ -12,10 +12,11 @@
 #                                           artifacts/; an input slower than FUZZ_TIMEOUT seconds (default 30) is a hang
 #   fuzz/fuzz.sh replay                     every corpus and artifact input once through its target (no fuzzing)
 #
-# Targets: parse, run_bytes, run_structured, stdlib, differential, determinism, host_api, pattern_fuel (see each fuzz_targets/*.rs). Each keeps
+# Targets: parse, run_bytes, run_structured, stdlib, differential, determinism, host_api, pattern_fuel, fuel_parity (see each fuzz_targets/*.rs). Each keeps
 # its corpus in fuzz/corpus/<target>, seeded from the test corpora, and writes what it finds to fuzz/artifacts/<target>.
 # The byte-input targets use the Lua token dictionary lua.dict. `differential` runs the reference interpreter that
-# tools/ref/build.sh builds (or $LUAGEE_REFERENCE).
+# tools/ref/build.sh builds (or $LUAGEE_REFERENCE). `fuel_parity` compares against the AOT `--fuel --open` launcher
+# built into fuzz/target/aot-fuel-launcher (or $LUAGEE_AOT_FUEL_LAUNCHER).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 export RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
@@ -26,7 +27,7 @@ triple=$(rustc -vV | sed -n 's/^host: //p')
 build() {
     cargo build --manifest-path "$here/Cargo.toml" --release --bins --target "$triple"
 }
-targets=(parse run_bytes run_structured stdlib differential determinism host_api pattern_fuel)
+targets=(parse run_bytes run_structured stdlib differential determinism host_api pattern_fuel fuel_parity)
 dictionary() { # target
     case $1 in parse | run_bytes | determinism | host_api) echo "-dict=$here/lua.dict" ;; esac
 }
@@ -45,6 +46,21 @@ reference() {
         export LUAGEE_REFERENCE
     fi
 }
+aot_launcher() {
+    if [ -z "${LUAGEE_AOT_FUEL_LAUNCHER:-}" ]; then
+        local target_dir="${CARGO_TARGET_DIR:-$here/target}"
+        local launcher="$target_dir/aot-fuel-launcher"
+        local proj="$target_dir/aot-fuel-launcher-proj"
+        local src="$target_dir/aot-fuel-launcher.lua"
+        mkdir -p "$target_dir"
+        printf '%s\n' 'return assert(loadstring((...), "stdin"))()' > "$src"
+        env -u RUSTFLAGS cargo run --locked --release --manifest-path "$here/../Cargo.toml" \
+            -p luagee_aot --bin luagee-aot -- \
+            --fuel --open --memory 8388608 -O 1 --project "$proj" -o "$launcher" "$src" >/dev/null
+        LUAGEE_AOT_FUEL_LAUNCHER="$launcher"
+        export LUAGEE_AOT_FUEL_LAUNCHER
+    fi
+}
 binary() { # target
     echo "${CARGO_TARGET_DIR:-$here/target}/$triple/release/$1"
 }
@@ -56,6 +72,9 @@ run)
     shift 2
     build
     reference
+    if [ "$target" = fuel_parity ]; then
+        aot_launcher
+    fi
     seed "$target"
     # shellcheck disable=SC2046
     exec "$(binary "$target")" -artifact_prefix="$here/artifacts/$target/" $(dictionary "$target") \
@@ -65,6 +84,7 @@ smoke)
     seconds=${2:-20}
     build
     reference
+    aot_launcher
     logs=$(mktemp -d)
     pids=()
     for target in "${targets[@]}"; do
@@ -94,6 +114,7 @@ campaign)
     jobs=${3:-1}
     build
     reference
+    aot_launcher
     for target in "${targets[@]}"; do
         seed "$target"
         # shellcheck disable=SC2046
@@ -108,6 +129,7 @@ campaign)
 replay)
     build
     reference
+    aot_launcher
     for target in "${targets[@]}"; do
         seed "$target"
         inputs=("$here/corpus/$target")

@@ -6,27 +6,24 @@
 //! 3. `luagee_aot` open mode (`--fuel --open`, default + second hash seed, unmasked, plus `LUAGEE_AOT_STRESS=1` on
 //!    non-benchmarks);
 //! 4. `luagee_aot` left-everywhere build (`--fuel --open`, `exits_everywhere: true`) run across three controls on the
-//!    same compiled executable to separate the three effects:
-//!    - `aot_left_unmasked`: `LUAGEE_AOT_LEAVE` unset (`is_compared() == false`, zero leaving — isolates build changes);
-//!    - `aot_left_never`: `LUAGEE_AOT_LEAVE=4294967295` (`u32::MAX`, `is_compared() == true`, zero leaving — isolates
-//!      runtime comparison masks);
-//!    - `aot_left` / `aot_left_seed_b`: `LUAGEE_AOT_LEAVE=1` across both hash seeds (`is_compared() == true` + actual
-//!      deopt exits into the evaluator — isolates leaving).
+//!    same compiled executable to separate build vs leaving effects:
+//!    - `aot_left_unmasked`: `LUAGEE_AOT_LEAVE` unset (zero leaving — isolates `exits_everywhere` build);
+//!    - `aot_left_never`: `LUAGEE_AOT_LEAVE=4294967295` (`u32::MAX`, zero leaving — verifies `leave_every` never alters
+//!      fuel accounting);
+//!    - `aot_left` / `aot_left_seed_b`: `LUAGEE_AOT_LEAVE=1` across both hash seeds (actual deopt exits into the
+//!      evaluator).
 //! 5. A Rust-hosted callback probe (`probe/host_callback_fuel_left`) recording mid-segment `vm.fuel_left()` checkpoints
 //!    across closed/open modes, two hash seeds, and `GcStress::Incremental`.
 //!
-//! Note on runtime comparison masks (`is_compared()` / `priced()` in `src/rt/facts.rs`):
-//! `is_compared()` is enabled only when `FUEL && self.x.leave_every != 0`, i.e., when `LUAGEE_AOT_LEAVE` is set.
-//! Child runs scrub ambient `LUAGEE_AOT_*` variables before applying explicit per-run settings, so `aot_closed`,
-//! `aot_open`, and `aot_left_unmasked` always record genuine unmasked `--fuel` consumption. Comparing `aot_open` vs
-//! `aot_left_unmasked` isolates `exits_everywhere` codegen effects (such as compiled patterns), `aot_left_unmasked` vs
-//! `aot_left_never` isolates `is_compared()` masks, and `aot_left_never` vs `aot_left` isolates actual leaving.
+//! Child runs scrub ambient `LUAGEE_AOT_*` variables before applying explicit per-run settings, so every mode records
+//! genuine unmasked `--fuel` consumption.
 //!
 //! Environment variables:
 //! - `LUAGEE_FUEL_DRIFT_REPORT=PATH`: writes the deterministic TSV drift table (including checkpoint rows and summary
 //!   footer) to `PATH`. Relative paths are resolved against the workspace root (not `crates/luagee_aot/`).
-//! - `LUAGEE_FUEL_PARITY_STRICT=1`: fails if any `in_contract` program has an unallowlisted missing mode or non-zero
-//!   fuel drift across seeds, modes, left controls, GC stress, or host-callback checkpoints (default `0`).
+//! - `LUAGEE_FUEL_PARITY_STRICT`: mandatory strict zero-drift parity is ON by default (`1`); fails if any
+//!   `in_contract` program has an unallowlisted missing mode or non-zero fuel drift across seeds, modes, left
+//!   controls, GC stress, or host-callback checkpoints.
 #![forbid(unsafe_code)]
 
 #[allow(dead_code, reason = "each test uses a subset of shared helpers")]
@@ -52,7 +49,7 @@ use report::{
 };
 use support::{Batch, INTERP_SEEDS, PLAIN, Program, SEEDS, STRESS};
 
-/// `u32::MAX` (`4294967295`): enables `is_compared()` (`leave_every != 0`) without triggering deopt exits.
+/// `u32::MAX` (`4294967295`): sets `leave_every` non-zero without triggering deopt exits.
 const NEVER_LEAVE: &str = "4294967295";
 const ENV_SCRUB_CHILD_VAR: &str = "LUAGEE_FUEL_PARITY_ENV_SCRUB_CHILD";
 
@@ -993,8 +990,8 @@ fn summary_separates_cross_engine_from_gc_stress_when_gc_stress_dominates() {
 
 #[test]
 fn strict_toggle_parser_validates_explicit_values() {
-    assert_eq!(parse_strict_toggle(None), Ok(false));
-    assert_eq!(parse_strict_toggle(Some("")), Ok(false));
+    assert_eq!(parse_strict_toggle(None), Ok(true));
+    assert_eq!(parse_strict_toggle(Some("")), Ok(true));
     assert_eq!(parse_strict_toggle(Some("0")), Ok(false));
     assert_eq!(parse_strict_toggle(Some("false")), Ok(false));
     assert_eq!(parse_strict_toggle(Some("off")), Ok(false));

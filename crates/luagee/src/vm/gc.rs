@@ -170,10 +170,21 @@ impl Vm {
         if self.gc_requested || self.gc_stress == GcStress::Full {
             // Inside a running finalizer, stress collections still verify roots/barriers without preempting
             // the current finalizer with other queued finalizers (keeping execution order identical across stress modes).
+            // Test-only `GcStress::Full` forces a whole collection at every instruction and meters that synthetic
+            // O(N^2) work so fuzzing/tests stay bounded under `fuel_per_call`; automatic `Off`/`Incremental` GC is zero-fuel.
+            let meter_stress = self.gc_stress == GcStress::Full;
             if self.finalizer_depth > 0 && !self.gc_requested {
-                return self.collect_without_finalizers();
+                return if meter_stress {
+                    self.collect_without_finalizers_explicit()
+                } else {
+                    self.collect_without_finalizers()
+                };
             }
-            return self.collect();
+            return if meter_stress {
+                self.collect_explicit()
+            } else {
+                self.collect()
+            };
         }
         if self.heap.phase == Phase::Idle
             && self.finalizer_depth == 0
@@ -513,14 +524,18 @@ impl Vm {
         self.run_finalizers()
     }
 
-    /// Explicit script-requested collection (`collectgarbage("collect"|"step")`): meters collector mark/sweep work
-    /// in fuel while keeping automatic GC zero-fuel (per §3.7 Option B).
-    pub(crate) fn collect_explicit(&mut self) -> Result<(), LuaError> {
+    /// Explicit script-requested collection (`collectgarbage("collect"|"step")`) and test-only `GcStress::Full`:
+    /// meters collector mark/sweep work in fuel while keeping automatic `Off`/`Incremental` GC zero-fuel (per §3.7 Option B).
+    pub(crate) fn collect_without_finalizers_explicit(&mut self) -> Result<(), LuaError> {
         let prev = self.gc_charge_fuel;
         self.gc_charge_fuel = true;
         let res = self.collect_without_finalizers();
         self.gc_charge_fuel = prev;
-        res?;
+        res
+    }
+
+    pub(crate) fn collect_explicit(&mut self) -> Result<(), LuaError> {
+        self.collect_without_finalizers_explicit()?;
         self.run_finalizers()
     }
 

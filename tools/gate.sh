@@ -314,6 +314,19 @@ for cls in ("in_contract", "observes_gc"):
         f"interp_gc={fmt_pct(s['interp_gc_median_pct'])}/{fmt_pct(s['interp_gc_max_pct'])} "
         f"aot_gc={fmt_pct(s['aot_gc_median_pct'])}/{fmt_pct(s['aot_gc_max_pct'])}"
     )
+
+ic = summaries["in_contract"]
+if (
+    int(ic["exact"]) != int(ic["programs"])
+    or int(ic["checkpoints_exact"]) != int(ic["checkpoints"])
+    or int(ic["interp_seed_drift"]) != 0
+    or int(ic["aot_seed_drift"]) != 0
+):
+    fail(
+        f"in_contract fuel parity drift detected: exact={ic['exact']}/{ic['programs']}, "
+        f"checkpoints_exact={ic['checkpoints_exact']}/{ic['checkpoints']}, "
+        f"interp_seed_drift={ic['interp_seed_drift']}, aot_seed_drift={ic['aot_seed_drift']}"
+    )
 PY
 }
 

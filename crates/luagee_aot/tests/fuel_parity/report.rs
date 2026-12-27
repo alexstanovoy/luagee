@@ -954,10 +954,11 @@ impl DriftReport {
 }
 
 /// Parses `LUAGEE_FUEL_PARITY_STRICT` with explicit validation so typos fail fast.
+/// Strict zero-drift parity is enabled by default (`None` / `""`).
 pub fn parse_strict_toggle(value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
-        None | Some("" | "0" | "false" | "off") => Ok(false),
-        Some("1" | "true" | "on") => Ok(true),
+        None | Some("" | "1" | "true" | "on") => Ok(true),
+        Some("0" | "false" | "off") => Ok(false),
         Some(other) => Err(format!(
             "invalid LUAGEE_FUEL_PARITY_STRICT value {other:?} (expected 0/1/false/true/off/on)"
         )),

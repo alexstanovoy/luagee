@@ -79,3 +79,10 @@ path = "fuzz_targets/pattern_fuel.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuel_parity"
+path = "fuzz_targets/fuel_parity.rs"
+test = false
+doc = false
+bench = false
