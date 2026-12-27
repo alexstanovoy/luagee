@@ -449,10 +449,17 @@ impl Emit<'_, '_> {
         // The call itself is printed as `match CALL { Ok(r) => r, Err(e) => { .. break .. } }`.
         let made = self.temp();
         let error = match handler {
-            Some(handler) => format!(
-                "vm.set_depth(d);\nlet e = vm.handled({}, e)?;",
-                self.value(handler)
-            ),
+            Some(handler) => {
+                let note = if known.is_some() {
+                    "vm.note_err_depth(d + CALL as u64);\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "{note}vm.set_depth(d);\nlet e = vm.handled({}, e)?;",
+                    self.value(handler)
+                )
+            }
             None => "let e = vm.caught(e)?;".to_owned(),
         };
         // An error that goes up from one protected call to the next may be longer text each time.
@@ -496,10 +503,20 @@ impl Emit<'_, '_> {
                 list(&failure)
             ),
         );
+        let outer_d0 = if self.twin && known.is_some() {
+            let d0 = self.temp();
+            self.line(&format!("let {d0} = vm.resume_offset(d);"));
+            Some(d0)
+        } else {
+            None
+        };
         self.line(&format!(
             "let {made} = '{made}: {{\n{printed}({})\n}};",
             list(&codes)
         ));
+        if let Some(d0) = outer_d0 {
+            self.line(&format!("d = vm.sync_resumed_depth({d0});"));
+        }
         let vals = types
             .into_iter()
             .zip(reprs)
@@ -771,6 +788,9 @@ impl Emit<'_, '_> {
         self.trace_host_site(f, id, site, &code, recorded);
         self.pass_depth(&code);
         self.clear_dynamic_tail(f, id, &code);
+        if self.flow.host_calls.contains(&id) {
+            self.text.pending = true;
+        }
         let count = self.temp();
         let fails = self.fails_at(site);
         let any = if self.is_strange(id) { "_any" } else { "" };
@@ -865,8 +885,11 @@ impl Emit<'_, '_> {
     /// The same for a value of which only the runtime may know what it calls. Where a function ends in that call, it
     /// matters whether it is one of `coroutine.yield`.
     fn enter_any(&mut self, f: &Val, id: usize, site: &str, recorded: bool) {
-        let ends = self.in_tail && self.flow.yields.contains(&id);
-        let known = f.ty.single().is_some_and(|function| function >= FUNCTION);
+        let ends =
+            self.in_tail && (self.flow.yields.contains(&id) || self.flow.host_calls.contains(&id));
+        let known =
+            f.ty.single()
+                .is_some_and(|function| (FUNCTION..ty::HOST).contains(&function));
         if recorded && ends && !known {
             let f = self.value(f);
             self.line(&format!("vm.trace_last({f}, {site});"));
@@ -908,6 +931,7 @@ impl Emit<'_, '_> {
         if recorded || !self.flow.host_calls.contains(&id) {
             return;
         }
+        self.text.pending = true;
         if !self.in_tail {
             self.line(&format!("vm.trace_here({site});"));
             return;
@@ -1114,14 +1138,18 @@ impl Emit<'_, '_> {
             self.await_function(f, &codes, site, &name, step, base.as_deref());
         } else {
             self.text.calls.push(f);
-            let (kind, site) = if self.in_tail { ('t', "") } else { ('c', site) };
+            let (kind, q, site) = if self.in_tail {
+                ('t', 'Q', "")
+            } else {
+                ('c', 'q', site)
+            };
             match self.protecting.is_some() {
                 true => self.line(&format!("let {name} = match {MARK}r{f}{END}{MARK}{kind}{f}{END}{args}){MARK}e{f}{END} {{ Ok(r) => r, {PROTECTED} }};")),
                 false if step.is_some() => {
                     self.line(&format!("let r = {MARK}{kind}{f}{END}{args});"));
                     self.take_or_leave(f, &name, site, (step, recorded), base.as_deref());
                 }
-                false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}q{f},{site}{END};")),
+                false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}{q}{f},{site}{END};")),
             }
         }
         self.leave(recorded);
@@ -1178,8 +1206,13 @@ impl Emit<'_, '_> {
             }
             _ => "vm.args(&[])".to_owned(),
         };
+        let note = if self.has_xpcall {
+            "vm.note_err_depth(d + CALL as u64); "
+        } else {
+            ""
+        };
         let given = format!(
-            "match r {{ Ok(r) => {results}, Err(e) => vm.given(e).map_err(|e| vm.at(e, {site})) }}"
+            "match r {{ Ok(r) => {results}, Err(e) => {{ {note}vm.given(e).map_err(|e| vm.at(e, {site})) }} }}"
         );
         let left = self.leave_with(step, &given, recorded);
         self.line(&format!(
@@ -1208,7 +1241,8 @@ impl Emit<'_, '_> {
             .collect();
         self.text.depth = true;
         self.text.throws = true;
-        let call = format!("{MARK}a{f}{END}{})", names.concat());
+        let kind = if self.in_tail { 'A' } else { 'a' };
+        let call = format!("{MARK}{kind}{f}{END}{})", names.concat());
         let site = if self.in_tail { "" } else { site };
         let d0 = self.temp();
         let given_back =
@@ -1223,12 +1257,13 @@ impl Emit<'_, '_> {
         } else {
             self.line(&format!("drop(vm);\nlet r = {call}.await;\n{given_back}"));
         }
+        let w = if self.in_tail { 'W' } else { 'w' };
         match self.protecting.is_some() {
             true => self.line(&format!(
                 "let {name} = match {MARK}R{f}{END}r{MARK}E{f}{END} {{ Ok(r) => r, {PROTECTED} }};"
             )),
             false if step.is_some() => self.take_or_leave(f, name, site, (step, recorded), base),
-            false => self.line(&format!("let {name} = r{MARK}w{f},{site}{END};")),
+            false => self.line(&format!("let {name} = r{MARK}{w}{f},{site}{END};")),
         }
     }
 

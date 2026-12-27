@@ -176,7 +176,10 @@ impl Emit<'_, '_> {
         if function < BUILTIN {
             return self.pure[texts as usize].contains(&((function - FUNCTION) as FuncId));
         }
-        if self.can_nest_c_depth && !lib::is_resumable(Value::func(function - BUILTIN)) {
+        if self.options.fuel
+            && self.can_nest_c_depth
+            && !lib::is_resumable(Value::func(function - BUILTIN))
+        {
             return false;
         }
         let all = |tags| args.iter().all(|a| is_only(a, tags));
@@ -410,5 +413,68 @@ print(new(1).x, new(2).x, loadstring(tostring(1)))
         let new = functions[0] + 1;
         assert!(emit.pure.iter().all(|pure| pure.contains(&new)));
         assert_eq!(emit.looks.functions(), [new].into());
+    }
+
+    #[test]
+    fn non_fuel_keeps_type_folding_and_skips_leaf_c_depth_checks() {
+        let text = "\
+local co = coroutine.create(function() coroutine.yield(1) end)
+local function pure_type(x)
+  local _ = type(x)
+  return x
+end
+local function work(s, x)
+  local acc = 0
+  for i = 1, #s do
+    local _ = type(x)
+    acc = acc + string.byte(s, i)
+  end
+  return acc
+end
+print(coroutine.resume(co), pure_type(1), work('abcd', 1))
+";
+        let source = Source {
+            name: b"@main.lua".to_vec(),
+            text: text.as_bytes().to_vec(),
+        };
+        let plain = Options {
+            closed: true,
+            ..Options::default()
+        };
+        let plain_out = super::super::super::compile(&source, &mut Folders(Vec::new()), &plain)
+            .expect("plain compile");
+        assert!(
+            !plain_out.text.contains("check_c_depth"),
+            "non-fuel AOT must not emit check_c_depth on leaf builtins"
+        );
+        assert!(
+            !plain_out.text.contains("type_name"),
+            "non-fuel AOT must fold away unused type(x) even with coroutines"
+        );
+        let fueled = Options {
+            fuel: true,
+            closed: true,
+            ..Options::default()
+        };
+        let fueled_out = super::super::super::compile(&source, &mut Folders(Vec::new()), &fueled)
+            .expect("fueled compile");
+        assert!(
+            fueled_out.text.contains("check_c_depth"),
+            "fuel AOT must guard leaf builtins when c_depth can grow"
+        );
+
+        let (hir, functions) = read(&[&source], luagee_core::Limits::default()).expect("Lua");
+        let mut folders = Folders(Vec::new());
+        let mut flow = Flow::new(hir, functions[0], &mut folders);
+        meet(&mut flow, false, &plain);
+        flow.run();
+        let plan = Plan::new(&flow);
+        let mut emit = Emit::new(&flow, &plan, &plain);
+        emit.find_pure();
+        let pure_type = functions[0] + 2;
+        assert!(
+            emit.pure.iter().all(|pure| pure.contains(&pure_type)),
+            "non-fuel AOT must keep type(x) pure even when the program uses coroutines"
+        );
     }
 }

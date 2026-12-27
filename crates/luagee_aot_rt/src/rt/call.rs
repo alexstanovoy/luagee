@@ -255,6 +255,7 @@ impl Vm {
 
     /// Calls `f` with `a` from a non-resumable native or host entry, enforcing `MAX_C_DEPTH`.
     pub(crate) fn native_nested(&mut self, f: Value, a: Args) -> R<usize> {
+        let is_lua = self.resolves_to_lua(f);
         let needs_c = self.needs_caller_c_depth(f);
         if needs_c {
             self.enter_c()?;
@@ -263,7 +264,11 @@ impl Vm {
         if needs_c {
             self.leave_c();
         }
-        res
+        if is_lua {
+            res.map_err(|e| self.finish_host_lua_error(e))
+        } else {
+            res
+        }
     }
 
     /// From here on compiled code knows whom the operation under way calls, and with what; not whom those call.
@@ -311,9 +316,41 @@ impl Vm {
 
     /// Whether `f` (after resolving any `__call` metamethod chain) is a Lua function.
     #[inline(always)]
-    pub(super) fn resolves_to_lua(&self, f: Value) -> bool {
+    pub(crate) fn resolves_to_lua(&self, f: Value) -> bool {
         let f = if f.is_func() { f } else { self.function_of(f) };
         f.is_func() && self.funcs[f.at()].proto < NATIVE
+    }
+
+    /// Extra native stack units charged by `nested*` / `async_rt::enter` when calling `called` without adding a
+    /// logical Lua frame: Lua functions add `CALL` on entry themselves, `pcall`/`xpcall` add `CALL` in
+    /// `nested_protected`, and non-resumable natives (including `coroutine.wrap`, `coroutine.resume`, and host
+    /// callbacks) are bounded by `MAX_C_DEPTH` and their Lua callees. Only the remaining resumable builtins can
+    /// recurse natively without entering Lua or `c_depth`, so charge a small frame fee for them.
+    #[inline]
+    pub(super) fn nested_stack_cost(&self, called: Value) -> u32 {
+        let f = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if !f.is_func() {
+            return 0;
+        }
+        let proto = self.funcs[f.at()].proto;
+        if proto < NATIVE || proto == super::HOSTED {
+            return 0;
+        }
+        let builtin = Value::func(proto - NATIVE);
+        if super::lib::is_resumable(builtin)
+            && !matches!(
+                super::lib::describe(builtin),
+                Some(("_G", "pcall" | "xpcall"))
+            )
+        {
+            4
+        } else {
+            0
+        }
     }
 
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
@@ -338,6 +375,9 @@ impl Vm {
         } else {
             self.call_any(f, a)
         };
+        if n.is_err() {
+            self.note_err_depth(u64::from(self.depth));
+        }
         self.left(&n);
         self.depth = depth;
         self.stack_depth = stack_depth;
@@ -367,10 +407,10 @@ impl Vm {
             return Err(Thrown);
         }
         self.depth = depth;
-        self.stack_depth = if is_lua || !count_native_stack {
+        self.stack_depth = if !count_native_stack {
             stack_depth
         } else {
-            stack_depth + CALL
+            stack_depth + self.nested_stack_cost(f)
         };
         let replaced = match replace {
             Some(wrapper) => self.entered_replacing(wrapper, f),
@@ -426,6 +466,9 @@ impl Vm {
         } else {
             self.quick_any(f, x, y, z, n)
         };
+        if result.is_err() {
+            self.note_err_depth(u64::from(self.depth));
+        }
         self.left(&result);
         self.depth = depth;
         self.stack_depth = stack_depth;
@@ -442,11 +485,7 @@ impl Vm {
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
         self.depth = depth;
-        self.stack_depth = if is_lua {
-            stack_depth
-        } else {
-            stack_depth + CALL
-        };
+        self.stack_depth = stack_depth + self.nested_stack_cost(f);
         self.entered(f);
         let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
         let result = if self.is_vouched() {

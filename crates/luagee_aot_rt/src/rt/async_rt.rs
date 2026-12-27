@@ -280,7 +280,7 @@ async fn enter(
 ) -> R<usize> {
     enum Entered {
         Done(usize),
-        Running(Body, Code, Args, u64, Trust),
+        Running(Body, Code, Args, u64, u32, Trust),
     }
     let entered = cx.with(|vm| {
         let (depth, stack_depth) = (vm.depth, vm.stack_depth);
@@ -293,7 +293,13 @@ async fn enter(
             return Err(Thrown);
         }
         let deeper = if protect { CALL } else { 0 };
-        let stack_deeper = if check && !is_lua { CALL } else { 0 };
+        let stack_deeper = if !check || is_lua {
+            0
+        } else if protect {
+            CALL
+        } else {
+            vm.nested_stack_cost(f)
+        };
         let trust = std::mem::take(&mut vm.x.trust);
         let way = if vouched {
             Way::Compiled
@@ -305,6 +311,9 @@ async fn enter(
             vm.depth = depth + deeper;
             vm.stack_depth = stack_depth + stack_deeper;
             let n = vm.call(f, a);
+            if protect && n.is_err() {
+                vm.note_err_depth(u64::from(vm.depth));
+            }
             (vm.depth, vm.stack_depth, vm.x.trust) = (depth, stack_depth, trust);
             return n.map(Entered::Done);
         };
@@ -312,15 +321,18 @@ async fn enter(
         let depth_offset = vm.resume_offset(u64::from(depth) | (u64::from(stack_depth) << 32));
         (vm.top, vm.depth, vm.stack_depth) =
             (a.base + a.n, depth + deeper, stack_depth + stack_deeper);
-        Ok(Entered::Running(body, code, a, depth_offset, trust))
+        Ok(Entered::Running(body, code, a, depth_offset, deeper, trust))
     })?;
     match entered {
         Entered::Done(n) => Ok(n),
-        Entered::Running(body, code, a, depth_offset, trust) => {
+        Entered::Running(body, code, a, depth_offset, deeper, trust) => {
             let n = body.await;
             cx.with(|vm| {
                 vm.drop_code(code);
                 let restored = vm.sync_resumed_depth(depth_offset);
+                if protect && n.is_err() {
+                    vm.note_err_depth(u64::from((restored as u32).saturating_add(deeper)));
+                }
                 vm.top = a.base;
                 vm.set_depth(restored);
                 vm.x.trust = trust;
@@ -387,9 +399,10 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
     match step {
         Step::Value(value) => Ok(value),
         Step::Call(handler, args, n, event) => {
-            cx.with(|vm| vm.handles(event, site));
+            let prev_here = cx.with(|vm| vm.handles(event, site));
             let a = cx.with(|vm| vm.args(&args[..n]))?;
             let n = nested(cx, handler, a).await;
+            cx.with(|vm| vm.unhandle(prev_here));
             let n = n.map_err(|e| cx.with(|vm| vm.at(e, &site.of_event(event))))?;
             Ok(cx.with(|vm| vm.result(a, n)))
         }
@@ -425,6 +438,9 @@ struct Run {
     trust: Trust,
     /// Its calls are the ones under way as long as it runs.
     traced: bool,
+    /// Caller's `trace.here` when `!traced`, cleared while the coroutine runs so host callbacks inside a
+    /// coroutine never inherit the resumer's Lua call site.
+    prev_here: Site,
     /// Where the resumer's values are, and those the coroutine gives go.
     at: Args,
 }
@@ -615,7 +631,11 @@ impl Vm {
             } else {
                 depth
             };
-            let needed_stack = stack_depth.saturating_add(CALL);
+            let needed_stack = if is_lua {
+                stack_depth.saturating_add(CALL)
+            } else {
+                stack_depth.saturating_add(self.nested_stack_cost(entry_fn))
+            };
             needed_lua > CALL_DEPTH || needed_stack > STACK_LIMIT
         } else {
             let needed_lua = depth.saturating_add(u32::from(yield_lua).saturating_mul(CALL));
@@ -649,9 +669,12 @@ impl Vm {
         let traced = x.program.traced && (thread.trust != Trust::All || x.broken);
         self.top = std::mem::replace(&mut thread.top, (a.base + a.n) as u32) as usize;
         std::mem::swap(&mut self.stack, &mut thread.stack);
-        if traced {
+        let prev_here = if traced {
             Vm::exchange_traces(x, co);
-        }
+            *Site::NONE
+        } else {
+            std::mem::replace(&mut x.trace.here, *Site::NONE)
+        };
         if started != NIL && x.program.traced {
             self.trace_start(co, started, traced);
         }
@@ -665,6 +688,7 @@ impl Vm {
             new_resume_base,
             trust,
             traced,
+            prev_here,
             at: a,
         }))
     }
@@ -747,11 +771,11 @@ impl Vm {
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
         self.depth = caller_depth;
-        // Lua bodies add `CALL` on entry themselves; native bodies add `CALL` here to bound native stack.
+        // Lua bodies add `CALL` on entry themselves; resumable builtins add their small native fee.
         self.stack_depth = if is_lua {
             caller_stack_depth
         } else {
-            caller_stack_depth.saturating_add(CALL)
+            caller_stack_depth.saturating_add(self.nested_stack_cost(f))
         };
         let thread = &mut self.x.threads[co.at()];
         // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
@@ -901,7 +925,10 @@ fn go_back<'t>(
     (x.current, x.nesting) = (run.from, x.nesting - 1);
     match run.traced {
         true => Vm::exchange_traces(x, run.co),
-        false => Vm::keep_place(x, run.co),
+        false => {
+            Vm::keep_place(x, run.co);
+            x.trace.here = run.prev_here;
+        }
     }
     let thread = &mut x.threads[run.co.at()];
     thread.top = *top as u32;

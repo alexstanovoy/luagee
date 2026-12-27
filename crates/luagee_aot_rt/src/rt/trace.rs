@@ -33,7 +33,7 @@ pub struct Trace {
     calls: Vec<Call>,
     /// Indices into `calls` whose `function` is a Lua function (enables O(1) `getinfo`/`traceback` indexing).
     lua_calls: Vec<u32>,
-    here: Site,
+    pub(super) here: Site,
 }
 
 impl Trace {
@@ -285,11 +285,19 @@ impl Vm {
         }
     }
 
-    /// Where the next call of the runtime comes from, and by which event.
+    /// Records where the next metamethod call comes from and by which event, returning the prior `here` site.
     #[inline]
-    pub(super) fn handles(&mut self, event: Tm, site: &Site) {
-        if self.is_traced() {
-            self.x.trace.here = site.of_event(event);
+    pub(super) fn handles(&mut self, event: Tm, site: &Site) -> Site {
+        let prev = self.x.trace.here;
+        self.x.trace.here = site.of_event(event);
+        prev
+    }
+
+    /// Restores the prior `here` site after a metamethod call when call tracing is off.
+    #[inline]
+    pub(super) fn unhandle(&mut self, prev: Site) {
+        if !self.is_traced() {
+            self.x.trace.here = prev;
         }
     }
 

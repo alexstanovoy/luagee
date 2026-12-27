@@ -423,11 +423,15 @@ fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Setti
     if let Err(thrown) = outcome {
         let message = match (vm.caught(thrown), vm.ended()) {
             (Ok(error), _) => {
-                if error.is_str() {
-                    let export_cost = luagee_core::fuel::copy_bytes(vm.str_len(error));
-                    if export_cost > 0 {
-                        let _ = vm.pay(export_cost);
-                    }
+                let export_cost = if error.is_str() {
+                    luagee_core::fuel::copy_bytes(vm.str_len(error))
+                } else if error.is_num() {
+                    luagee_core::number::default_format_fuel(error.f())
+                } else {
+                    0
+                };
+                if export_cost > 0 {
+                    let _ = vm.pay(export_cost);
                 }
                 match vm.ended() {
                     Some(Limit::FuelPerCall | Limit::FuelPerTick) => "out of fuel".to_owned(),

@@ -201,7 +201,9 @@ impl Emit<'_, '_> {
         if suspends || self.plan.calls.contains_key(&id) {
             // The metamethod counts its depth from here.
             self.text.depth = true;
-            self.line("vm.set_depth(d);");
+            if !suspends {
+                self.line("vm.set_depth(d);");
+            }
         }
         let (trust, end) = match vouches {
             true => (format!("{} ", self.vouching(id)), " vm.doubt();"),
@@ -218,24 +220,30 @@ impl Emit<'_, '_> {
         if !suspends {
             return format!("vm.{name}({args}, {site})?");
         }
-        let given_back = format!("cell = cx.cell();\nvm = cell.borrow_mut();{end}");
+        let d0 = self.temp();
+        let given_back = format!(
+            "cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});{end}"
+        );
         if name == "concat" {
             return format!(
-                "{{ {trust}drop(vm); let r = async_rt::concat(&cx, {args}, {site}).await; {given_back} r? }}"
+                "{{ vm.set_depth(d); let {d0} = vm.resume_offset(d); {trust}drop(vm); let r = async_rt::concat(&cx, {args}, {site}).await; {given_back} r? }}"
             );
         }
-        let wait =
-            format!("drop(vm); let r = async_rt::finish(&cx, s, {site}).await; {given_back}");
+        let wait = format!(
+            "let {d0} = vm.resume_offset(d); drop(vm); let r = async_rt::finish(&cx, s, {site}).await; {given_back}"
+        );
         match name {
-            "eq" => format!("{{ {trust}let s = vm.eq_step({args}){fails}; {wait} r?.truthy() }}"),
+            "eq" => format!(
+                "{{ vm.set_depth(d); {trust}let s = vm.eq_step({args}){fails}; {wait} r?.truthy() }}"
+            ),
             "lt" => format!(
-                "{{ {trust}let s = vm.lt_step({args}, {site}){fails}; {wait} r?.truthy() }}"
+                "{{ vm.set_depth(d); {trust}let s = vm.lt_step({args}, {site}){fails}; {wait} r?.truthy() }}"
             ),
             "le" => format!(
-                "{{ {trust}let (s, not) = vm.le_step({args}, {site}){fails}; {wait} r?.truthy() != not }}"
+                "{{ vm.set_depth(d); {trust}let (s, not) = vm.le_step({args}, {site}){fails}; {wait} r?.truthy() != not }}"
             ),
             _ => format!(
-                "{{ {trust}let s = vm.{}_step({args}, {site}){fails}; {wait} r? }}",
+                "{{ vm.set_depth(d); {trust}let s = vm.{}_step({args}, {site}){fails}; {wait} r? }}",
                 name.trim_end_matches("_slow")
             ),
         }

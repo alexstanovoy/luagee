@@ -55,11 +55,11 @@ pub const CALL: u32 = 64;
 
 /// The deepest nesting of calls, as the interpreter's default limit.
 pub const CALL_DEPTH: u32 = 10_000 * CALL;
-/// Native Rust stack ceiling: allows a small fixed slack above `CALL_DEPTH` (well within the `+100`
-/// frame margin reserved by `host::stack_size`) so normal coroutine resumes and left-everywhere tail
-/// calls hit logical `CALL_DEPTH` first for exact cross-engine parity while unbounded native growth
-/// still overflows cleanly.
-pub const STACK_LIMIT: u32 = CALL_DEPTH + 32 * CALL;
+/// Native Rust stack ceiling: allows a fixed slack above `CALL_DEPTH` (well within the `+100`
+/// frame margin reserved by `host::stack_size`) so normal coroutine resumes and resumable-builtin
+/// transitions hit logical `CALL_DEPTH` first for exact cross-engine parity while unbounded native
+/// growth still overflows cleanly.
+pub const STACK_LIMIT: u32 = CALL_DEPTH + 64 * CALL;
 
 /// How deeply native functions and coroutine resumes may nest Lua calls ("C stack overflow" past it),
 /// matching the interpreter's `MAX_NATIVE_DEPTH`.
@@ -382,6 +382,9 @@ pub struct Cold {
     thrown: error::Kind,
     /// It was calls nested too deep: there is no room to call a message handler written in Lua either.
     deep: bool,
+    /// Logical call depth (`depth`) at the point where the active error was originally raised
+    /// (`u32::MAX` when unset), so `xpcall` handlers run at the error-raise depth matching the interpreter.
+    err_depth: u32,
     pub string_meta: Value,
     /// The function that calls one which asks for its caller.
     pub caller: Value,
@@ -605,6 +608,7 @@ impl Vm {
             pending: error::Pending::None,
             thrown: error::Kind::Overflow,
             deep: false,
+            err_depth: u32::MAX,
             string_meta: NIL,
             caller: NIL,
             roots: Vec::new(),
@@ -748,6 +752,25 @@ impl Vm {
         } else {
             native_depth
         };
+    }
+
+    /// Records the innermost logical call depth where a Lua runtime error was raised (for `xpcall` handlers).
+    #[cold]
+    #[inline(always)]
+    pub fn note_err_depth(&mut self, d: u64) {
+        if self.x.err_depth == u32::MAX
+            && !matches!(self.x.thrown, error::Kind::Left | error::Kind::Limit(_))
+        {
+            self.x.err_depth = d as u32;
+        }
+    }
+
+    /// Records `d` as the error-raise logical depth and returns `e` unchanged (cold error-path helper).
+    #[cold]
+    #[inline(always)]
+    pub fn err_at_depth(&mut self, e: Thrown, d: u64) -> Thrown {
+        self.note_err_depth(d);
+        e
     }
 
     /// Packed `(lua_offset, stack_offset)` of `d` above the current coroutine resume base.

@@ -27,7 +27,9 @@ pub(super) enum Kind {
     /// An error still this many call sites away from the one that locates it.
     Pending(u64),
     /// An explicit `error(val, level)` / `coroutine.wrap` error still `level` Lua call sites away.
-    ErrorLevel(u64),
+    /// `from_host` is true when escaping a host callback's `Vm::call` so its immediate tail-caller
+    /// (which remains on the interpreter's frame stack) consumes one level.
+    ErrorLevel(u64, bool),
     /// The called value, which is what was thrown until then, leads to no function; the call site may know a name for it.
     NotCallable,
     /// The values `__call` leads to lead to each other.
@@ -53,6 +55,7 @@ pub(crate) struct Fault {
     pub(crate) value: Value,
     pending: Pending,
     deep: bool,
+    err_depth: u32,
 }
 
 /// Where an operation that can fail is, and how its operands are written. A program has tens of thousands of these, so
@@ -299,14 +302,14 @@ impl Vm {
                 }
                 self.x.deep = kind == Kind::Overflow;
             }
-            Kind::Pending(1) | Kind::ErrorLevel(1) => {
+            Kind::Pending(1) | Kind::ErrorLevel(1, _) => {
                 self.finish_message(site);
                 if self.is_spent() {
                     return Thrown;
                 }
             }
             Kind::Pending(level) => return self.thrown(Kind::Pending(level - 1)),
-            Kind::ErrorLevel(level) => return self.thrown(Kind::ErrorLevel(level - 1)),
+            Kind::ErrorLevel(level, _) => return self.thrown(Kind::ErrorLevel(level - 1, false)),
         }
         if self.x.program.traced && site.line != 0 {
             self.trace_here(site);
@@ -394,6 +397,8 @@ impl Vm {
     pub fn in_tail(&mut self, thrown: Thrown, site: &Site) -> Thrown {
         match self.x.thrown {
             Kind::NotCallable | Kind::CallsLoop => self.at(thrown, site),
+            Kind::ErrorLevel(1, true) => self.at(thrown, site),
+            Kind::ErrorLevel(level, true) => self.thrown(Kind::ErrorLevel(level - 1, false)),
             _ => thrown,
         }
     }
@@ -406,8 +411,8 @@ impl Vm {
             | Kind::NotCallable
             | Kind::CallsLoop
             | Kind::Pending(1)
-            | Kind::ErrorLevel(1) => self.at(thrown, Site::NONE),
-            Kind::Pending(_) | Kind::ErrorLevel(_) => {
+            | Kind::ErrorLevel(1, _) => self.at(thrown, Site::NONE),
+            Kind::Pending(_) | Kind::ErrorLevel(_, _) => {
                 if self.x.err.is_num() {
                     let fmt_cost = super::num::number::default_format_fuel(self.x.err.f());
                     if fmt_cost > 0 && self.pay(fmt_cost).is_err() {
@@ -450,9 +455,19 @@ impl Vm {
                 self.finish_message(Site::NONE);
                 thrown
             }
-            Kind::ErrorLevel(1) => self.nowhere(thrown),
-            Kind::ErrorLevel(level) => self.thrown(Kind::ErrorLevel(level - 1)),
+            Kind::ErrorLevel(1, _) => self.nowhere(thrown),
+            Kind::ErrorLevel(level, _) => self.thrown(Kind::ErrorLevel(level - 1, false)),
             Kind::Pending(_) => self.nowhere(thrown),
+        }
+    }
+
+    /// Strips any pending/unlocated native error escaping a Lua function entered across a C/host boundary
+    /// (matching the interpreter's `locate_tail` seeing `FRAME_BOUNDARY` -> `locate_nowhere`).
+    #[cold]
+    pub(crate) fn finish_host_lua_error(&mut self, thrown: Thrown) -> Thrown {
+        match self.x.thrown {
+            Kind::Pending(_) | Kind::ErrorLevel(_, _) => self.nowhere(thrown),
+            _ => thrown,
         }
     }
 
@@ -466,12 +481,12 @@ impl Vm {
             Kind::Overflow | Kind::NotCallable | Kind::CallsLoop | Kind::Pending(1) => {
                 self.at(thrown, site)
             }
-            Kind::ErrorLevel(1) => self.nowhere(thrown),
-            Kind::ErrorLevel(2) => {
-                self.x.thrown = Kind::ErrorLevel(1);
+            Kind::ErrorLevel(1, _) => self.nowhere(thrown),
+            Kind::ErrorLevel(2, _) => {
+                self.x.thrown = Kind::ErrorLevel(1, false);
                 self.at(thrown, site)
             }
-            Kind::ErrorLevel(level) => self.thrown(Kind::ErrorLevel(level - 1)),
+            Kind::ErrorLevel(level, _) => self.thrown(Kind::ErrorLevel(level - 1, true)),
             Kind::Pending(_) => self.nowhere(thrown),
         }
     }
@@ -488,6 +503,7 @@ impl Vm {
         }
         // The next error may be one that says nothing.
         self.x.thrown = Kind::Overflow;
+        self.x.err_depth = u32::MAX;
         Ok(std::mem::replace(&mut self.x.err, NIL))
     }
 
@@ -499,6 +515,7 @@ impl Vm {
             value: std::mem::replace(&mut self.x.err, NIL),
             pending: std::mem::replace(&mut self.x.pending, Pending::None),
             deep: std::mem::take(&mut self.x.deep),
+            err_depth: std::mem::replace(&mut self.x.err_depth, u32::MAX),
         }
     }
 
@@ -506,7 +523,10 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn forget_error(&mut self) {
         // Nearly always there was none.
-        if !matches!(self.x.thrown, Kind::Overflow) || self.x.err != NIL {
+        if !matches!(self.x.thrown, Kind::Overflow)
+            || self.x.err != NIL
+            || self.x.err_depth != u32::MAX
+        {
             _ = self.set_aside();
         }
     }
@@ -517,6 +537,7 @@ impl Vm {
         self.x.err = fault.value;
         self.x.pending = fault.pending;
         self.x.deep = fault.deep;
+        self.x.err_depth = fault.err_depth;
     }
 
     /// What an error that ends the program says: its text, or what it is when it is none.

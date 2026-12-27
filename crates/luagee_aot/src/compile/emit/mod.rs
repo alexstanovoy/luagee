@@ -210,6 +210,8 @@ pub struct Emit<'a, 'f> {
     units: Vec<Code>,
     /// Whether this program can grow `c_depth` past leaf calls (coroutines, `xpcall`, loaders, host, `__tostring`, `__gc`, or open mode).
     can_nest_c_depth: bool,
+    /// Whether this program may invoke `xpcall` (so throwing functions record their error-raise call depth).
+    has_xpcall: bool,
 }
 
 /// A read whose place among the hash entries of a table the same statement writes to.
@@ -318,12 +320,13 @@ impl<'a, 'f> Emit<'a, 'f> {
             asked: None,
             units: vec![Code::default(); flow.hir.funcs.len()],
             can_nest_c_depth: can_nest_c_depth(flow),
+            has_xpcall: has_xpcall(flow),
         }
     }
 
-    /// Emits a `MAX_C_DEPTH` guard before an inlined non-resumable builtin when `c_depth` can grow.
+    /// Emits a `MAX_C_DEPTH` guard before an inlined non-resumable builtin under `--fuel` when `c_depth` can grow.
     pub(super) fn check_c_depth(&mut self, site: &str) {
-        if self.can_nest_c_depth {
+        if self.options.fuel && self.can_nest_c_depth {
             self.text.vm = true;
             let fails = self.fails_at(site);
             self.line(&format!("vm.check_c_depth(){fails};"));
@@ -488,9 +491,6 @@ impl Emit<'_, '_> {
         if recursive {
             text.depth = true;
             text.throws = true;
-            head.push_str(
-                "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { return Err(Thrown); }\n",
-            );
         }
         let framed = self.most_slots > 0;
         if framed || plan.funcs[f].ret == Some(Ret::Stack) {
@@ -1995,6 +1995,10 @@ impl Emit<'_, '_> {
                     throws |= callee.throws;
                     pending |= callee.pending;
                 }
+                if self.has_xpcall && throws {
+                    vm = true;
+                    depth = true;
+                }
                 let text = texts.get_mut(&key).expect("a key of the map");
                 if (vm, depth, throws, pending) != (text.vm, text.depth, text.throws, text.pending)
                 {
@@ -2028,14 +2032,18 @@ impl Emit<'_, '_> {
         let mut left: Vec<FuncId> = reached.to_vec();
         left.retain(|f| texts.contains_key(&(*f, true)));
         let mark = format!("{MARK}a");
+        let tail_mark = format!("{MARK}A");
         while !left.is_empty() {
             let before = left.len();
             left.retain(|f| {
                 let body = &texts[&(*f, true)].body;
-                let awaited = body.match_indices(&mark).filter_map(|(at, _)| {
-                    let name = body[at + 2..].split([END, ',']).next()?;
-                    name.parse::<FuncId>().ok()
-                });
+                let awaited = body
+                    .match_indices(&mark)
+                    .chain(body.match_indices(&tail_mark))
+                    .filter_map(|(at, _)| {
+                        let name = body[at + 2..].split([END, ',']).next()?;
+                        name.parse::<FuncId>().ok()
+                    });
                 let parts = awaited.filter(|g| !self.plan.funcs[*g].recursive);
                 let most = parts
                     .map(|g| frames.get(&g).copied())
@@ -2114,6 +2122,17 @@ impl Emit<'_, '_> {
                     writeln!(out, "let d = d.saturating_add(({extra}u64) << 32);").ok();
                 }
             }
+            if self.plan.funcs[f].recursive {
+                if self.has_xpcall && text.vm {
+                    out.push_str(
+                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { vm.note_err_depth(if (d as u32) > CALL_DEPTH { CALL_DEPTH as u64 } else { d }); return Err(Thrown); }\n",
+                    );
+                } else {
+                    out.push_str(
+                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { return Err(Thrown); }\n",
+                    );
+                }
+            }
             if unrolls && copy == 0 {
                 for kind in ["c", "t"] {
                     body = body.replace(
@@ -2180,7 +2199,11 @@ impl Emit<'_, '_> {
             args.push_str("va, ");
         }
         body.push_str("let d = vm.depth_pack();\n");
+        let note = self.has_xpcall && text.throws;
         if text.is_async {
+            if note {
+                body.push_str("let d0 = vm.resume_offset(d);\n");
+            }
             body.push_str("drop(vm);\n");
         }
         let kind = if text.is_async { 'a' } else { 'c' };
@@ -2191,16 +2214,45 @@ impl Emit<'_, '_> {
         )
         .ok();
         let exits = self.plan.funcs[f].exits && text.throws;
-        body.push_str(if text.throws && !exits { "?;\n" } else { ";\n" });
         if text.is_async {
-            body.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
-        }
-        if exits {
-            writeln!(
-                body,
-                "let r = match r {{ Ok(r) => r, Err(e) => return {left} }};"
-            )
-            .ok();
+            body.push_str(";\nlet mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
+            if note {
+                body.push_str(
+                    "let d = vm.sync_resumed_depth(d0);\nif r.is_err() { vm.note_err_depth(d + CALL as u64); }\n",
+                );
+            }
+            if exits {
+                writeln!(
+                    body,
+                    "let r = match r {{ Ok(r) => r, Err(e) => return {left} }};"
+                )
+                .ok();
+            } else if text.throws {
+                body.push_str("let r = r?;\n");
+            }
+        } else if exits {
+            body.push_str(";\n");
+            if note {
+                writeln!(
+                    body,
+                    "let r = match r {{ Ok(r) => r, Err(e) => {{ vm.note_err_depth(d + CALL as u64); return {left}; }} }};"
+                )
+                .ok();
+            } else {
+                writeln!(
+                    body,
+                    "let r = match r {{ Ok(r) => r, Err(e) => return {left} }};"
+                )
+                .ok();
+            }
+        } else if text.throws {
+            if note {
+                body.push_str(".map_err(|e| vm.err_at_depth(e, d + CALL as u64))?;\n");
+            } else {
+                body.push_str("?;\n");
+            }
+        } else {
+            body.push_str(";\n");
         }
     }
 
@@ -2533,13 +2585,16 @@ impl Emit<'_, '_> {
             let (kind, what) = mark.split_at(1);
             let (f, site) = what.split_once(',').unwrap_or((what, ""));
             let callee = |twin| texts.get(&(f.parse().unwrap_or(0), twin));
-            match (kind, callee(matches!(kind, "a" | "w" | "R" | "E"))) {
-                // A call: name, state, depth. `t` is in tail position.
-                ("c" | "t" | "a", Some(callee)) => {
+            match (
+                kind,
+                callee(matches!(kind, "a" | "A" | "w" | "W" | "R" | "E")),
+            ) {
+                // A call: name, state, depth. `t` / `A` are in tail position.
+                ("c" | "t" | "a" | "A", Some(callee)) => {
                     write!(
                         out,
                         "{}{f}(",
-                        if kind == "a" {
+                        if matches!(kind, "a" | "A") {
                             "a"
                         } else if site == "g" {
                             "g"
@@ -2548,7 +2603,7 @@ impl Emit<'_, '_> {
                         }
                     )
                     .ok();
-                    if kind == "a" {
+                    if matches!(kind, "a" | "A") {
                         out.push_str("&cx, ");
                     } else if callee.vm {
                         out.push_str("&mut *vm, ");
@@ -2556,22 +2611,40 @@ impl Emit<'_, '_> {
                     if callee.depth {
                         if kind == "t" {
                             write!(out, "d + (({price}u64) << 32), ").ok()
+                        } else if kind == "A" {
+                            write!(out, "d + ((CALL as u64) << 32), ").ok()
                         } else {
                             write!(out, "d + (((CALL as u64) << 32) | CALL as u64), ").ok()
                         };
                     }
                 }
-                // How its result is taken.
-                ("q" | "w", Some(callee)) if callee.throws => {
+                // How its result is taken. `Q` / `W` are in tail position.
+                ("q" | "Q" | "w" | "W", Some(callee)) if callee.throws => {
                     let deep = self.plan.funcs[f.parse().unwrap_or(0)].recursive && own.vm;
                     let site = if callee.vm {
                         site
                     } else {
                         callee.recursion.as_deref().unwrap_or(site)
                     };
-                    match (callee.pending || deep) && !site.is_empty() {
-                        true => _ = write!(out, ".map_err(|e| vm.at(e, {site}))?"),
-                        false => out.push('?'),
+                    let needs_at = (callee.pending || deep) && !site.is_empty();
+                    let note = self.has_xpcall && own.vm && own.depth;
+                    let callee_d = if matches!(kind, "Q" | "W") {
+                        "d"
+                    } else {
+                        "d + CALL as u64"
+                    };
+                    match (note, needs_at) {
+                        (true, true) => {
+                            _ = write!(
+                                out,
+                                ".map_err(|e| {{ vm.note_err_depth({callee_d}); vm.at(e, {site}) }})?"
+                            )
+                        }
+                        (true, false) => {
+                            _ = write!(out, ".map_err(|e| vm.err_at_depth(e, {callee_d}))?")
+                        }
+                        (false, true) => _ = write!(out, ".map_err(|e| vm.at(e, {site}))?"),
+                        (false, false) => out.push('?'),
                     }
                 }
                 // Its error, if that is one it could not say the place of.
@@ -2713,6 +2786,21 @@ fn can_nest_c_depth(flow: &Flow<'_>) -> bool {
         .iter()
         .chain(flow.callees.values())
         .any(|t| t.functions().iter().copied().any(is_reentering))
+}
+
+/// Whether this program may invoke `xpcall` (so throwing functions track exact error-raise call depth).
+fn has_xpcall(flow: &Flow<'_>) -> bool {
+    if flow.loads_more() || flow.outside.is_some() {
+        return true;
+    }
+    let Some(xpcall) = lib::function("_G", "xpcall") else {
+        return false;
+    };
+    let target = ty::BUILTIN + xpcall.at() as u32;
+    flow.types
+        .iter()
+        .chain(flow.callees.values())
+        .any(|t| t.functions().contains(&target))
 }
 
 /// The value a library global has before the program runs.

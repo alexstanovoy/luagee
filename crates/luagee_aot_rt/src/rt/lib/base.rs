@@ -409,7 +409,7 @@ impl Vm {
             return thrown;
         }
         self.x.err = value;
-        self.thrown(Kind::ErrorLevel(level as u64))
+        self.thrown(Kind::ErrorLevel(level as u64, false))
     }
 
     /// The error of a failed `assert` with a message: a string gets the position of the caller.
@@ -847,10 +847,15 @@ impl Vm {
 
     /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
     pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
+        let err_depth = self.x.err_depth;
         let error = self.caught(thrown)?;
         // There is no room for the handler's own call either; the library's functions need none.
         if self.x.deep && !(handler.is_func() && self.funcs[handler.at()].proto >= NATIVE) {
             return Ok(self.str(core_base::ERR_ERROR_IN_ERROR_HANDLING.as_bytes()));
+        }
+        let prev_depth = self.depth;
+        if err_depth != u32::MAX {
+            self.depth = err_depth;
         }
         let needs_c = self.needs_caller_c_depth(handler);
         let called = if needs_c {
@@ -862,6 +867,7 @@ impl Vm {
         } else {
             self.nested_quick(handler, &[error])
         };
+        self.depth = prev_depth;
         match called {
             Err(thrown) if self.is_spent() => Err(thrown),
             Err(thrown) => {

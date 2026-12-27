@@ -440,8 +440,9 @@ impl Vm {
         match step {
             Step::Value(value) => Ok(value),
             Step::Call(handler, args, n, event) => {
-                self.handles(event, site);
+                let prev_here = self.handles(event, site);
                 let result = self.nested_quick(handler, &args[..n]);
+                self.unhandle(prev_here);
                 result.map_err(|e| self.at(e, &site.of_event(event)))
             }
         }

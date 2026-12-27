@@ -311,11 +311,7 @@ impl Vm {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
         let is_lua = self.resolves_to_lua(less);
         let call_depth = if is_lua { depth } else { depth + CALL };
-        let call_stack_depth = if is_lua {
-            stack_depth
-        } else {
-            stack_depth + CALL
-        };
+        let call_stack_depth = stack_depth + self.nested_stack_cost(less);
         let sorted = self.sort_with(t, less, |vm, x, y| {
             vm.pay(1_u64)?;
             if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {

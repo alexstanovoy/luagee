@@ -114,6 +114,14 @@ pub(super) fn go_on_suspendable(cx: Cx, rest: Rest) -> Body {
 impl Activation {
     /// Runs to the end, with all that is called on the way.
     fn finish_all(mut self, vm: &mut Vm) -> R<usize> {
+        let res = self.finish_all_inner(vm);
+        if res.is_err() {
+            vm.note_err_depth(u64::from(self.depth));
+        }
+        res
+    }
+
+    fn finish_all_inner(&mut self, vm: &mut Vm) -> R<usize> {
         let mut next = self.run(vm)?;
         loop {
             next = match next {
@@ -136,13 +144,24 @@ impl Activation {
 
     /// The same where the coroutine may be suspended in what is called.
     async fn finish_all_suspendable(mut self, cx: Cx) -> R<usize> {
+        let res = self.finish_all_suspendable_inner(&cx).await;
+        if res.is_err() {
+            cx.with(|vm| {
+                let synced = vm.sync_resumed_depth(self.depth_offset);
+                vm.note_err_depth(synced);
+            });
+        }
+        res
+    }
+
+    async fn finish_all_suspendable_inner(&mut self, cx: &Cx) -> R<usize> {
         self.suspends = true;
         let mut next = cx.with(|vm| self.run(vm))?;
         loop {
             next = match next {
                 Next::Returned(n) => return Ok(n),
                 Next::Call(f, a) => {
-                    let given = async_rt::call_any(&cx, f, a).await;
+                    let given = async_rt::call_any(cx, f, a).await;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;
@@ -151,7 +170,7 @@ impl Activation {
                     })?
                 }
                 Next::Compiled(f, a) => {
-                    let given = async_rt::call(&cx, f, a).await;
+                    let given = async_rt::call(cx, f, a).await;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;
@@ -161,7 +180,7 @@ impl Activation {
                 }
                 Next::Metamethod(step) => {
                     let site = self.site();
-                    let value = async_rt::finish(&cx, step, &site).await?;
+                    let value = async_rt::finish(cx, step, &site).await?;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;

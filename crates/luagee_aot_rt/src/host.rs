@@ -1007,15 +1007,54 @@ impl Lua {
         let result = f(&mut self.vm());
         self.vm.top = top;
         self.vm.x.c_depth = 0;
+        let result = result.map_err(|error| self.taken_metered(error, limit));
         let spent = if self.vm.x.program.counts {
             budget - self.vm.fuel.left().max(0)
         } else {
             0
         };
-        let result = result.map_err(|error| self.taken(error, limit));
         self.vm.trace_end();
         self.vm.fuel.fill(rt::ENDLESS);
         (result, spent.unsigned_abs())
+    }
+
+    /// Converts an error into [`Error`] while the call's fuel tank is still active, charging canonical export fuel
+    /// for uncaught string/number errors (matching the interpreter's `run_with_budget`).
+    fn taken_metered(&mut self, error: LuaError, limit: Limit) -> Error {
+        let caught = match error {
+            LuaError::Limit(end) => Err(end),
+            // To place it may take more memory or fuel than there is.
+            LuaError::Runtime => self
+                .vm
+                .caught(rt::Thrown)
+                .map_err(|_| self.vm.ended().unwrap_or(Limit::Memory)),
+        };
+        let caught = caught.and_then(|error| {
+            let price = if error.is_str() {
+                luagee_core::fuel::copy_bytes(self.vm.str_len(error))
+            } else if error.is_num() {
+                luagee_core::number::default_format_fuel(error.f())
+            } else {
+                0
+            };
+            if price > 0 && self.vm.pay(price).is_err() {
+                return Err(limit);
+            }
+            Ok(error)
+        });
+        let fuel_left = self.vm.fuel.left();
+        self.vm.fuel.fill(rt::ENDLESS);
+        self.vm.forget_error();
+        let out = match caught {
+            Ok(error) => Error::Runtime {
+                message: self.vm.uncaught(error),
+                traceback: self.vm.trace_taken(),
+            },
+            Err(Limit::FuelPerCall | Limit::FuelPerTick) => Error::Limit(limit),
+            Err(end) => Error::Limit(end),
+        };
+        self.vm.fuel.fill(fuel_left);
+        out
     }
 
     /// The error as the host gets it. The state has nothing of it any more.
