@@ -10,7 +10,7 @@ use crate::heap::KeyHasher;
 use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
 use crate::{Limit, LuaError};
 
-pub(crate) type WriteBudget<'a> = dyn FnMut(u64, usize) -> Result<(), LuaError> + 'a;
+pub(crate) type WriteBudget<'a> = dyn FnMut(usize) -> Result<(), LuaError> + 'a;
 
 #[cfg(test)]
 mod tests;
@@ -581,24 +581,18 @@ impl Table {
         let bytes = (capacity - self.array.capacity())
             .checked_mul(SLOT_BYTES)
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        budget(1 + self.array.len() as u64 / 8, bytes)?;
+        budget(bytes)?;
         self.array.reserve_exact(capacity - self.array.len());
         Ok(())
     }
 
-    /// Plans all migration before mutation: fuel exhaustion cannot leave a partial contiguous array prefix.
-    fn migration_count(
-        &self,
-        hasher: &KeyHasher,
-        budget: &mut WriteBudget<'_>,
-    ) -> Result<usize, LuaError> {
+    /// Counts how many consecutive numeric hash entries can migrate into the array part.
+    fn migration_count(&self, hasher: &KeyHasher) -> Result<usize, LuaError> {
         let hlen = self.hash_len as usize;
         if hlen == 0 {
-            budget(1, 0)?;
             return Ok(0);
         }
         for count in 0..=hlen {
-            budget(1, 0)?;
             let next = self
                 .array
                 .len()
@@ -624,15 +618,11 @@ impl Table {
         budget: &mut WriteBudget<'_>,
     ) -> Result<Option<usize>, LuaError> {
         let array_len = self.array.len();
-        budget(1 + array_len as u64 / 8, 0)?;
         let live_array = self.array.iter().filter(|v| !v.is_nil()).count();
         if live_array.saturating_mul(2) > array_len {
             return Ok(None);
         }
         let old_hash_len = self.hash_len as usize;
-        if old_hash_len > 0 {
-            budget(1 + old_hash_len as u64 / 8, 0)?;
-        }
         let live_hash = self.entries[..old_hash_len]
             .iter()
             .filter(|e| !e.value.is_nil())
@@ -647,11 +637,7 @@ impl Table {
         let bytes = growth
             .checked_mul(ENTRY_BYTES)
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        let work = array_len
-            .saturating_add(old_hash_len)
-            .saturating_add(new_len)
-            .saturating_add(total_live.saturating_mul(2));
-        budget(1 + work as u64 / 8, bytes)?;
+        budget(bytes)?;
         if growth > 0 {
             self.entries.reserve_exact(new_len - self.entries.len());
         }
@@ -731,11 +717,7 @@ impl Table {
         {
             return Ok(freed);
         }
-        let count = self.migration_count(hasher, budget)?;
-        // Moving a planned key looks it up again: paid before anything moves.
-        if count > 0 {
-            budget(count as u64, 0)?;
-        }
+        let count = self.migration_count(hasher)?;
         let required = self
             .array
             .len()
@@ -758,7 +740,6 @@ impl Table {
 
     fn rehash(&mut self, budget: &mut WriteBudget<'_>) -> Result<(), LuaError> {
         let old_len = self.hash_len as usize;
-        budget(1 + old_len as u64 / 8, 0)?;
         crate::work::visit(crate::work::Work::Slots, old_len);
         let live = self.entries[..old_len]
             .iter()
@@ -774,7 +755,7 @@ impl Table {
         let work = old_len
             .saturating_add(new_len)
             .saturating_add(live.saturating_mul(2));
-        budget(1 + work as u64 / 8, bytes)?;
+        budget(bytes)?;
         crate::work::visit(crate::work::Work::Slots, work);
         if growth > 0 {
             self.entries.reserve_exact(new_len - self.entries.len());

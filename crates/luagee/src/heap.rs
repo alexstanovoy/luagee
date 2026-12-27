@@ -703,9 +703,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     ///
     /// Small arenas grow geometrically inside `flat` up to `FLAT_MAX`; once an arena exceeds `FLAT_MAX` or doubling
     /// would not fit remaining ceiling headroom, it transitions to fixed-size `PAGE_SIZE` pages with zero future
-    /// relocation of existing pages. Any capped relocation or flat-to-paged split pays its copy fuel first:
-    /// `1 + copied / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not fit, or fuel does not pay,
-    /// nothing is allocated, counted or spent beyond the fuel.
+    /// relocation of existing pages. When even one slot does not fit, nothing is allocated or counted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve(
         &mut self,
@@ -715,7 +713,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         ceiling: usize,
         reserve_bytes: usize,
         slot: usize,
-        fuel: &mut Fuel,
     ) -> Result<(), LuaError> {
         let extra = reserve_bytes.saturating_sub(slot);
         let room = ceiling
@@ -766,7 +763,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                     if growth == 0 {
                         return Err(LuaError::Limit(crate::Limit::Memory));
                     }
-                    let _ = fuel;
                     self.grow_flat(growth);
                 } else {
                     let flat_wanted = if len < Self::FLAT_MAX {
@@ -809,14 +805,14 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                     }
                 }
             } else {
-                let (partial, existing_len, wanted, header_extra) = {
+                let (partial, wanted, header_extra) = {
                     let paged = self.paged.as_deref().expect("paged mode active");
                     if let Some(p) = paged.partial_page {
                         let p = p as usize;
                         let len = paged.tail_page.len();
-                        (Some(p), len, len.min(PAGE_SIZE - len), 0usize)
+                        (Some(p), len.min(PAGE_SIZE - len), 0usize)
                     } else if !paged.free_pages.is_empty() {
-                        (None, 0, PAGE_SIZE, 0usize)
+                        (None, PAGE_SIZE, 0usize)
                     } else {
                         let first = paged.meta.is_empty();
                         let wanted = if first { 4 } else { PAGE_SIZE };
@@ -831,7 +827,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                         } else {
                             0
                         };
-                        (None, 0, wanted, header_extra)
+                        (None, wanted, header_extra)
                     }
                 };
                 let room_after_hdr = room
@@ -841,7 +837,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                 if growth == 0 {
                     return Err(LuaError::Limit(crate::Limit::Memory));
                 }
-                let _ = existing_len;
                 let target_page = if let Some(p) = partial {
                     p
                 } else if let Some(p) = self.paged.as_deref_mut().expect("paged").free_pages.pop() {
@@ -2870,7 +2865,6 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize>(
     arena_slack: &mut usize,
     total_memory: usize,
     ceiling: usize,
-    fuel: &mut Fuel,
     (phase, swept_delta): (Phase, &mut usize),
     (reserve_bytes, object_bytes, slot_bytes): (usize, usize, usize),
     build: impl FnOnce() -> T,
@@ -2894,7 +2888,6 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize>(
             ceiling,
             reserve_bytes,
             slot_bytes,
-            fuel,
         )?;
         let id = arena.insert(build());
         *arena_slack = arena_slack
@@ -3417,7 +3410,6 @@ impl Heap {
             &mut self.arena_slack_bytes,
             total_memory,
             ceiling,
-            &mut self.fuel,
             (self.phase, &mut self.swept_delta),
             (object, STRING_OVERHEAD + bytes.len(), STRING_OVERHEAD),
             || {
@@ -3958,7 +3950,6 @@ impl Heap {
             &mut self.arena_slack_bytes,
             total_memory,
             ceiling,
-            &mut self.fuel,
             (self.phase, &mut self.swept_delta),
             (bytes, bytes, TABLE_SIZE),
             || {
@@ -4056,7 +4047,6 @@ impl Heap {
                 ceiling,
                 bytes,
                 TABLE_SIZE,
-                &mut self.fuel,
             )?;
             let strings = &self.strings;
             let table = Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash);
@@ -4161,7 +4151,6 @@ impl Heap {
                 ceiling,
                 bytes,
                 TABLE_SIZE,
-                &mut self.fuel,
             )?;
             let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
             debug_assert_eq!(
@@ -4256,7 +4245,6 @@ impl Heap {
             ceiling,
             size,
             FUNCTION_SIZE,
-            &mut self.fuel,
         )?;
         self.arena_slack_bytes = self
             .arena_slack_bytes
@@ -4315,7 +4303,6 @@ impl Heap {
             &mut self.arena_slack_bytes,
             total_memory,
             ceiling,
-            &mut self.fuel,
             (self.phase, &mut self.swept_delta),
             (CELL_SIZE, CELL_SIZE, CELL_SIZE),
             || value,
@@ -4359,7 +4346,6 @@ impl Heap {
             &mut self.arena_slack_bytes,
             total_memory,
             ceiling,
-            &mut self.fuel,
             (self.phase, &mut self.swept_delta),
             (size, size, USERDATA_SIZE),
             || Userdata {
@@ -4577,7 +4563,7 @@ impl Heap {
         let memory = &mut self.memory;
         let gc_alloc = &mut self.gc_alloc;
         let swept_delta = &mut self.swept_delta;
-        let mut budget = |_work, bytes| {
+        let mut budget = |bytes| {
             if bytes > 0 {
                 let total = memory
                     .checked_add(bytes)

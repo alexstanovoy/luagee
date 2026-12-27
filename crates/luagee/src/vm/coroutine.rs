@@ -36,7 +36,6 @@ impl Vm {
                 &mut vm.heap.arena_slack_bytes,
                 total_memory,
                 ceiling,
-                &mut vm.heap.fuel,
                 (vm.heap.phase, &mut vm.heap.swept_delta),
                 (bytes, bytes, THREAD_BYTES),
                 || {
@@ -61,7 +60,6 @@ impl Vm {
             &mut self.heap.arena_slack_bytes,
             total_memory,
             ceiling,
-            &mut self.heap.fuel,
             (self.heap.phase, &mut self.heap.swept_delta),
             (THREAD_BYTES, THREAD_BYTES, THREAD_BYTES),
             ThreadState::new,

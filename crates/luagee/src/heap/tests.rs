@@ -510,10 +510,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
     let mut gc_alloc = 0usize;
     let mut slack = 0usize;
     let ceiling = 1 << 20;
-    let mut fuel = luagee_core::Fuel {
-        left: 10_000,
-        limit: crate::Limit::FuelPerCall,
-    };
     let mut swept_delta = 0usize;
     let slot_bytes = 32usize;
     let object_bytes = 64usize;
@@ -528,7 +524,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
             &mut slack,
             total,
             ceiling,
-            &mut fuel,
             (phase, &mut swept_delta),
             (object_bytes, object_bytes, slot_bytes),
             || 1,
@@ -547,7 +542,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
             &mut slack,
             total,
             ceiling,
-            &mut fuel,
             (Phase::Idle, &mut swept_delta),
             (object_bytes, object_bytes, slot_bytes),
             || 1,
@@ -569,7 +563,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut slack,
         total,
         ceiling,
-        &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
         (object_bytes, object_bytes, slot_bytes),
         || 2,
@@ -587,7 +580,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut slack,
         total,
         ceiling,
-        &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
         (object_bytes, object_bytes, slot_bytes),
         || 3,
@@ -604,7 +596,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut slack,
         total,
         ceiling,
-        &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
         (object_bytes, object_bytes, slot_bytes),
         || 4,
@@ -627,7 +618,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut fresh_slack,
         total,
         ceiling,
-        &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
         (object_bytes, object_bytes, slot_bytes),
         || 5,
@@ -651,7 +641,6 @@ fn alloc_in_arena_and_record_swept_delta_track_sweeping_allocations() {
         &mut slack,
         total,
         ceiling,
-        &mut fuel,
         (Phase::Sweeping, &mut swept_delta),
         (object_bytes, object_bytes, slot_bytes),
         || 6,

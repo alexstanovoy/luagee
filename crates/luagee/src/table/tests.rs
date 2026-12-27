@@ -33,7 +33,7 @@ fn extension_scans_respect_exact_slot_budgets_and_skip_tombstones() {
                 || hasher.number(key),
                 value,
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("table write");
     }
@@ -86,7 +86,7 @@ fn dense_array_writes_do_not_evaluate_the_hash() {
                 },
                 SlotVal::Number(value),
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("array write");
     }
@@ -110,7 +110,7 @@ fn sparse_numeric_writes_hash_once_and_still_migrate() {
                 },
                 SlotVal::Number(key * 10.0),
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("write");
     }
@@ -136,7 +136,7 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
                 || hasher.number(key),
                 SlotVal::Number(key),
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("write");
     }
@@ -146,7 +146,7 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
             || hasher.number(2.0),
             SlotVal::Nil,
             &hasher,
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
         )
         .expect("nil gap write");
     assert_eq!(table.get_int(2, &hasher), SlotVal::Nil);
@@ -157,7 +157,7 @@ fn nil_at_the_next_array_key_keeps_the_array_hash_gap_empty() {
             || hasher.number(2.0),
             SlotVal::Number(2.0),
             &hasher,
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
         )
         .expect("fill gap and migrate");
     assert_eq!(
@@ -215,7 +215,7 @@ fn next_can_return_a_live_hash_entry_after_exactly_as_many_holes_as_fuel_left() 
                 || hasher.number(key),
                 value,
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("write");
     }
@@ -250,7 +250,7 @@ fn nil_gap_write_detects_a_broken_storage_invariant() {
         || hasher.number(1.0),
         SlotVal::Nil,
         &hasher,
-        &mut |_, _| Ok(()),
+        &mut |_| Ok(()),
     );
 }
 
@@ -354,7 +354,7 @@ fn sparse_array_demotion_reuses_reserved_hash_storage() {
                 || hasher.number(key),
                 value,
                 &hasher,
-                &mut |_, bytes| {
+                &mut |bytes| {
                     assert_eq!(bytes, 0, "all storage is already reserved");
                     Ok(())
                 },
@@ -443,12 +443,12 @@ fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
                 || hasher.number(key),
                 SlotVal::Number(i as f64),
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("initial fill");
     }
     let mut rehashes = 0usize;
-    let mut total_rehash_work = 0u64;
+    let mut total_rehash_bytes = 0usize;
     for step in 0..16_384i64 {
         let del = -((step + 1) as f64);
         let ins = -((65_536 + step) as f64);
@@ -458,7 +458,7 @@ fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
                 || hasher.number(del),
                 SlotVal::Nil,
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("delete");
         let mut step_rehashed = false;
@@ -468,11 +468,9 @@ fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
                 || hasher.number(ins),
                 SlotVal::Number(ins),
                 &hasher,
-                &mut |work, _| {
-                    if work > 0 {
-                        step_rehashed = true;
-                        total_rehash_work += work;
-                    }
+                &mut |bytes| {
+                    step_rehashed = true;
+                    total_rehash_bytes += bytes;
                     Ok(())
                 },
             )
@@ -491,8 +489,8 @@ fn pow2_minus_one_delete_insert_triggers_at_most_one_rehash() {
         table.entries.len()
     );
     assert!(
-        total_rehash_work <= 262_144,
-        "total rehash work must stay O(N), got {total_rehash_work}"
+        total_rehash_bytes <= 131_072 * super::ENTRY_BYTES,
+        "total rehash growth must stay O(N), got {total_rehash_bytes}"
     );
 }
 
@@ -508,7 +506,7 @@ fn table_clone_of_power_of_two_hash_table_allows_insert_without_rehash() {
                 || hasher.number(key),
                 SlotVal::Number(key),
                 &hasher,
-                &mut |_, _| Ok(()),
+                &mut |_| Ok(()),
             )
             .expect("seed");
         }
@@ -526,10 +524,8 @@ fn table_clone_of_power_of_two_hash_table_allows_insert_without_rehash() {
                 || hasher.number(extra),
                 SlotVal::Number(extra),
                 &hasher,
-                &mut |work, _| {
-                    if work > 0 {
-                        rehashed = true;
-                    }
+                &mut |_| {
+                    rehashed = true;
                     Ok(())
                 },
             )
