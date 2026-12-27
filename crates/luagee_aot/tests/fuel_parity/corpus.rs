@@ -856,6 +856,139 @@ print(pcall(debug.traceback, "m", "x"))
             ClosedCapable,
         ),
         inline_probe(
+            "probe/tail_call_600k_callable",
+            "tail_call_600k_callable.lua",
+            r#"
+local t
+t = setmetatable({}, { __call = function(s, k)
+    if k == 0 then return "end" end
+    return t(k - 1)
+end })
+print(pcall(t, 600000))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/tail_call_600k_tostring",
+            "tail_call_600k_tostring.lua",
+            r#"
+local k = 600000
+local t
+t = setmetatable({}, { __tostring = function()
+    if k == 0 then return "end" end
+    k = k - 1
+    return tostring(t)
+end })
+print(pcall(tostring, t))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/tail_call_600k_event_table",
+            "tail_call_600k_event_table.lua",
+            r#"
+local H = {}
+function H.a(s, n)
+    if n == 0 then return s end
+    return H["b"](s + 1, n - 1)
+end
+function H.b(s, n)
+    if n == 0 then return s end
+    return H["a"](s + 1, n - 1)
+end
+print(pcall(H.a, 0, 600000))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/cumulative_call_depth_coro",
+            "cumulative_call_depth_coro.lua",
+            r#"
+local function down(n, f)
+    if n == 0 then return f() end
+    return 1 + down(n - 1, f)
+end
+local ok1, v1 = pcall(down, 5000, function()
+    return coroutine.wrap(function() return down(4000, function() return 0 end) end)()
+end)
+local ok2, v2 = pcall(down, 5000, function()
+    return coroutine.wrap(function() return down(6000, function() return 0 end) end)()
+end)
+print(ok1, v1)
+print(ok2, v2)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/c_depth_parity_closed",
+            "c_depth_parity_closed.lua",
+            r#"
+package.preload.zz_local = function()
+    package.loaded.zz_local = nil
+    local x = require("zz_local")
+    return x
+end
+local ok_req_local, e_req_local = pcall(require, "zz_local")
+print(ok_req_local, e_req_local)
+
+package.preload.zz_paren = function()
+    package.loaded.zz_paren = nil
+    return (require("zz_paren"))
+end
+local ok_req_paren, e_req_paren = pcall(require, "zz_paren")
+print(ok_req_paren, e_req_paren)
+
+local xp_n = 0
+local function xp_h()
+    xp_n = xp_n + 1
+    return xpcall(error, xp_h)
+end
+print(xpcall(error, xp_h))
+print(xp_n)
+
+local function coro_nest(k, f)
+    if k == 0 then return pcall(f) end
+    return coroutine.wrap(function() return coro_nest(k - 1, f) end)()
+end
+print(coro_nest(199, function() return type(1) end))
+print(coro_nest(199, function() return math.abs(-1) end))
+
+local function alt_pw(n)
+    if n % 2 == 0 then
+        local ok, v = pcall(alt_pw, n + 1)
+        if not ok then error(v, 0) end
+        return v
+    else
+        return coroutine.wrap(alt_pw)(n + 1)
+    end
+end
+print(pcall(alt_pw, 0))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/c_depth_load_reader",
+            "c_depth_load_reader.lua",
+            r#"
+local n = 0
+local function rd()
+    n = n + 1
+    local f, e = load(rd)
+    if not f then return nil end
+    return ""
+end
+local f, e = load(rd)
+print(type(f), e, n)
+"#,
+            InContract,
+            OpenOnly,
+        ),
+        inline_probe(
             "probe/gc_finalizers_weak",
             "gc_finalizers_weak.lua",
             r#"

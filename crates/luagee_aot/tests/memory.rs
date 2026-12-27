@@ -52,18 +52,11 @@ fn told(program: &Program, ended: &Ended) -> String {
 // --- the interpreter's hostile corpus -----------------------------------------------------------------------
 
 /// Scripts that end otherwise than on the interpreter once they are loaded at run time.
-const LOADED_OTHERWISE: [(&str, &str, &str); 2] = [
-    (
-        "gc_finalizer_reentrant_recursion",
-        "error stack overflow",
-        "no native call has a limit of its own",
-    ),
-    (
-        "tostring_recursion",
-        "error stack overflow",
-        "the library's functions make no calls in tail position",
-    ),
-];
+const LOADED_OTHERWISE: [(&str, &str, &str); 1] = [(
+    "gc_finalizer_reentrant_recursion",
+    "error stack overflow",
+    "no native call has a limit of its own",
+)];
 
 /// Scripts that end otherwise once they are compiled: with what, and why that is as good.
 const OTHERWISE: [(&str, &str, &str); 3] = [

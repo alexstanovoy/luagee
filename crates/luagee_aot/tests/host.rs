@@ -221,7 +221,7 @@ fn a_host_that_does_not_ask_for_it_gets_no_program_that_loads_more() {
     );
 }
 
-const STACK_SAFETY_SCRIPTS: [(&str, &str); 9] = [
+const STACK_SAFETY_SCRIPTS: [(&str, &str); 20] = [
     (
         "tostring_tail",
         "local t\nt = setmetatable({}, { __tostring = function() return tostring(t) end })\nreturn pcall(tostring, t)\n",
@@ -241,6 +241,47 @@ const STACK_SAFETY_SCRIPTS: [(&str, &str); 9] = [
     (
         "mutual_tail",
         "local a, b\nfunction a() return b() end\nfunction b() return a() end\nreturn pcall(a)\n",
+    ),
+    (
+        "callable_table_tail",
+        "local t\nt = setmetatable({}, { __call = function(s) return t() end })\nreturn pcall(t)\n",
+    ),
+    (
+        "event_table_tail",
+        "local H = {}\nfunction H.a() return H[\"b\"]() end\nfunction H.b() return H[\"a\"]() end\nreturn pcall(H.a)\n",
+    ),
+    (
+        "callable_table_1000",
+        "local t\nt = setmetatable({}, { __call = function(s, k) if k == 0 then return \"end\" end return t(k - 1) end })\nreturn pcall(t, 1000)\n",
+    ),
+    (
+        "event_table_5000",
+        "local H = {}\nfunction H.a(s, n) if n == 0 then return tostring(s) end return H[\"b\"](s + 1, n - 1) end\nfunction H.b(s, n) if n == 0 then return tostring(s) end return H[\"a\"](s + 1, n - 1) end\nreturn pcall(H.a, 0, 5000)\n",
+    ),
+    (
+        "main_plus_coro_90",
+        "local function down(n, f) if n == 0 then return f() end return 1 + down(n - 1, f) end\nlocal ok, v = pcall(down, 90, function() return coroutine.wrap(function() return down(90, function() return 0 end) end)() end)\nreturn ok, tostring(v)\n",
+    ),
+    (
+        "main_plus_coro_120",
+        "local function down(n, f) if n == 0 then return f() end return 1 + down(n - 1, f) end\nreturn pcall(down, 120, function() return coroutine.wrap(function() return down(120, function() return 0 end) end)() end)\n",
+    ),
+    (
+        "nested_coro_120",
+        "local function nest(k) if k == 0 then return 0 end return 1 + coroutine.wrap(function() return nest(k - 1) end)() end\nlocal ok, v = pcall(nest, 120)\nreturn ok, tostring(v)\n",
+    ),
+    (
+        "host_callback_gsub",
+        "local levels = 0\nlocal function cb() levels = levels + 1 return HostCall(function() return (\"x\"):gsub(\"x\", cb) end) end\nlocal ok, err = pcall(cb)\nreturn ok, tostring(levels) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "host_callback_gsub_direct",
+        "local levels = 0\nlocal function cb() levels = levels + 1 return HostCall(string.gsub, \"x\", \"x\", cb) end\nlocal ok, err = pcall(cb)\nreturn ok, tostring(levels) .. \":\" .. tostring(err)\n",
+    ),
+    ("host_vm_call_num", "return pcall(HostCall, 5)\n"),
+    (
+        "host_vm_call_error",
+        "local ok1, e1 = pcall(HostCall, 5)\nlocal ok2, e2 = pcall(HostCall, nil)\nlocal ok3, e3 = pcall(HostCall, function() error(\"boom\") end)\nlocal ok4, e4 = pcall(HostCall, function() return (nil).x end)\nreturn ok1 or ok2 or ok3 or ok4, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4) }, \"|\")\n",
     ),
     (
         "nested_coro_490",
@@ -266,6 +307,8 @@ const STACK_SAFETY_RUNNER: &str = r#"
 mod closed_prog;
 mod open_prog;
 
+use std::sync::Arc;
+
 const HASH: [u64; 2] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -278,6 +321,17 @@ macro_rules! run_engine {
     ($engine:path, $make_lua:expr, $name:expr, $src:expr, $budget:expr) => {{
         use $engine as engine;
         let mut lua = $make_lua;
+        let host_call: engine::HostFunction = Arc::new(|vm, args| {
+            let func = vm.arg(args, 0);
+            let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+            for i in 1..args.len() {
+                rest.push(vm.arg(args, i));
+            }
+            let out = vm.call(func, &rest)?;
+            vm.results(&out)
+        });
+        let host_call = lua.function("HostCall", host_call).expect("host function");
+        lua.set_global("HostCall", host_call).expect("set global");
         let chunk = lua.load($name, $src.as_bytes()).expect("load chunk");
         let (res, spent) =
             lua.call_with_budget(chunk, &[], $budget, engine::Limit::FuelPerCall, false);
@@ -378,6 +432,17 @@ fn assert_caught_overflow(label: &str, outcome: &Outcome, expect_ok: bool) {
     }
 }
 
+fn assert_exact_parity(
+    label: &str,
+    ((io, ifuel), (co, cfuel), (oo, ofuel)): ((Outcome, u64), (Outcome, u64), (Outcome, u64)),
+) -> (Outcome, u64) {
+    assert_eq!(co, io, "{label}: closed outcome mismatch");
+    assert_eq!(oo, io, "{label}: open outcome mismatch");
+    assert_eq!(cfuel, ifuel, "{label}: closed fuel mismatch (closed={cfuel}, interp={ifuel})");
+    assert_eq!(ofuel, ifuel, "{label}: open fuel mismatch (open={ofuel}, interp={ifuel})");
+    (io, ifuel)
+}
+
 fn main() {
     let scripts: &[(&str, &str)] = &[
         ("tostring_tail", include_str!("scripts/tostring_tail.lua")),
@@ -385,6 +450,17 @@ fn main() {
         ("format_tail", include_str!("scripts/format_tail.lua")),
         ("require_self", include_str!("scripts/require_self.lua")),
         ("mutual_tail", include_str!("scripts/mutual_tail.lua")),
+        ("callable_table_tail", include_str!("scripts/callable_table_tail.lua")),
+        ("event_table_tail", include_str!("scripts/event_table_tail.lua")),
+        ("callable_table_1000", include_str!("scripts/callable_table_1000.lua")),
+        ("event_table_5000", include_str!("scripts/event_table_5000.lua")),
+        ("main_plus_coro_90", include_str!("scripts/main_plus_coro_90.lua")),
+        ("main_plus_coro_120", include_str!("scripts/main_plus_coro_120.lua")),
+        ("nested_coro_120", include_str!("scripts/nested_coro_120.lua")),
+        ("host_callback_gsub", include_str!("scripts/host_callback_gsub.lua")),
+        ("host_callback_gsub_direct", include_str!("scripts/host_callback_gsub_direct.lua")),
+        ("host_vm_call_num", include_str!("scripts/host_vm_call_num.lua")),
+        ("host_vm_call_error", include_str!("scripts/host_vm_call_error.lua")),
         ("nested_coro_490", include_str!("scripts/nested_coro_490.lua")),
         ("nested_coro_wrap_490", include_str!("scripts/nested_coro_wrap_490.lua")),
         ("nested_coro_990", include_str!("scripts/nested_coro_990.lua")),
@@ -398,12 +474,52 @@ fn main() {
             .1
     };
 
-    // 1. Small call_depth = 200 (stack_size(&limits)) with runtime tail recursion & C reentry.
+    // 1. Small call_depth = 60 (-O0 stack_size(&limits)) stack safety & exact parity.
     let s_tostring = script("tostring_tail");
     let s_foreachi = script("foreachi_tail");
     let s_format = script("format_tail");
     let s_require = script("require_self");
     let s_mutual = script("mutual_tail");
+    let s_callable_tail = script("callable_table_tail");
+    let s_event_tail = script("event_table_tail");
+    let s_coro_490 = script("nested_coro_490");
+    let s_coro_wrap_490 = script("nested_coro_wrap_490");
+    let s_yield_deep_500 = script("yield_resume_deep_500");
+    run_on_sized_stack(60, move || {
+        for (name, src, expect_ok) in [
+            ("foreachi_tail", s_foreachi, false),
+            ("format_tail", s_format, false),
+            ("require_self", s_require, false),
+            ("nested_coro_490", s_coro_490, true),
+            ("nested_coro_wrap_490", s_coro_wrap_490, false),
+        ] {
+            let (io, _) = assert_exact_parity(&format!("{name}@60"), run_case(name, src, 60, 500_000));
+            assert_caught_overflow(&format!("{name}@60"), &io, expect_ok);
+        }
+        for (name, src) in [
+            ("tostring_tail", s_tostring),
+            ("mutual_tail", s_mutual),
+            ("callable_table_tail", s_callable_tail),
+            ("event_table_tail", s_event_tail),
+        ] {
+            let ((io, _), (co, _), (oo, _)) = run_case(name, src, 60, 500_000);
+            assert_eq!(io, Outcome::FuelLimit, "{name}@60/interp");
+            assert_caught_overflow(&format!("{name}@60/closed"), &co, false);
+            assert_caught_overflow(&format!("{name}@60/open"), &oo, false);
+        }
+    });
+
+    // 2. Small call_depth = 200 (-O0 stack_size(&limits)): stack safety, tail-call parity,
+    // cumulative coroutine/host depth parity, and Vm::call host error prefix + fuel parity.
+    let s_callable_1000 = script("callable_table_1000");
+    let s_event_5000 = script("event_table_5000");
+    let s_main_coro_90 = script("main_plus_coro_90");
+    let s_main_coro_120 = script("main_plus_coro_120");
+    let s_coro_120 = script("nested_coro_120");
+    let s_host_gsub = script("host_callback_gsub");
+    let s_host_gsub_direct = script("host_callback_gsub_direct");
+    let s_host_num = script("host_vm_call_num");
+    let s_host_err = script("host_vm_call_error");
     run_on_sized_stack(200, move || {
         // Native recursion with exact parity across all three engines.
         for (name, src) in [
@@ -411,67 +527,141 @@ fn main() {
             ("format_tail", s_format),
             ("require_self", s_require),
         ] {
-            let ((io, ifuel), (co, cfuel), (oo, ofuel)) = run_case(name, src, 200, 500_000);
-            assert_caught_overflow(&format!("{name}/interp"), &io, false);
-            assert_caught_overflow(&format!("{name}/closed"), &co, false);
-            assert_caught_overflow(&format!("{name}/open"), &oo, false);
-            assert_eq!(co, io, "{name}: closed outcome mismatch");
-            assert_eq!(oo, io, "{name}: open outcome mismatch");
-            assert_eq!(cfuel, ifuel, "{name}: closed fuel mismatch");
-            assert_eq!(ofuel, ifuel, "{name}: open fuel mismatch");
+            let (io, _) = assert_exact_parity(&format!("{name}@200"), run_case(name, src, 200, 500_000));
+            assert_caught_overflow(&format!("{name}@200"), &io, false);
         }
         // Runtime tail calls whose interpreter path is O(1) Rust stack: AOT must catch
         // stack overflow on stack_size(&limits) (never SIGABRT); interpreter hits FuelPerCall cleanly.
-        for (name, src) in [("tostring_tail", s_tostring), ("mutual_tail", s_mutual)] {
+        for (name, src) in [
+            ("tostring_tail", s_tostring),
+            ("mutual_tail", s_mutual),
+            ("callable_table_tail", s_callable_tail),
+            ("event_table_tail", s_event_tail),
+        ] {
             let ((io, _), (co, _), (oo, _)) = run_case(name, src, 200, 500_000);
-            assert_eq!(io, Outcome::FuelLimit, "{name}/interp");
-            assert_caught_overflow(&format!("{name}/closed"), &co, false);
-            assert_caught_overflow(&format!("{name}/open"), &oo, false);
+            assert_eq!(io, Outcome::FuelLimit, "{name}@200/interp");
+            assert_caught_overflow(&format!("{name}@200/closed"), &co, false);
+            assert_caught_overflow(&format!("{name}@200/open"), &oo, false);
+        }
+        // Bounded tail calls at call_depth = 200: exact outcome + exact u64 fuel parity.
+        let (io, _) = assert_exact_parity(
+            "callable_table_1000@200",
+            run_case("callable_table_1000", s_callable_1000, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "end".to_owned()));
+
+        let (io, _) = assert_exact_parity(
+            "event_table_5000@200",
+            run_case("event_table_5000", s_event_5000, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "5000".to_owned()));
+
+        // Unified cumulative call_depth across coroutines & host callbacks at call_depth = 200.
+        let (io, _) = assert_exact_parity(
+            "main_plus_coro_90@200",
+            run_case("main_plus_coro_90", s_main_coro_90, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "180".to_owned()));
+
+        let (io, _) = assert_exact_parity(
+            "main_plus_coro_120@200",
+            run_case("main_plus_coro_120", s_main_coro_120, 200, 500_000),
+        );
+        assert_caught_overflow("main_plus_coro_120@200", &io, false);
+
+        let (io, _) = assert_exact_parity(
+            "nested_coro_120@200",
+            run_case("nested_coro_120", s_coro_120, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "120".to_owned()));
+
+        let (io, _) = assert_exact_parity(
+            "host_callback_gsub@200",
+            run_case("host_callback_gsub", s_host_gsub, 200, 500_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => {
+                assert!(
+                    msg.starts_with("99:") && msg.contains("stack overflow"),
+                    "host_callback_gsub@200 expected 99 levels + stack overflow, got {msg:?}"
+                );
+            }
+            other => panic!("host_callback_gsub@200 unexpected outcome: {other:?}"),
+        }
+
+        let (io, _) = assert_exact_parity(
+            "host_callback_gsub_direct@200",
+            run_case("host_callback_gsub_direct", s_host_gsub_direct, 200, 500_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => {
+                assert!(
+                    msg.starts_with("100:") && msg.contains("C stack overflow"),
+                    "host_callback_gsub_direct@200 expected 100 levels + C stack overflow, got {msg:?}"
+                );
+            }
+            other => panic!("host_callback_gsub_direct@200 unexpected outcome: {other:?}"),
+        }
+
+        // Vm::call host callback error file:line: prefix & exact u64 fuel parity
+        // (both top-level tail `return pcall(HostCall, 5)` and non-tail `local ok, e = pcall(HostCall, ...)`).
+        let (io, _) = assert_exact_parity(
+            "host_vm_call_num@200",
+            run_case("host_vm_call_num", s_host_num, 200, 500_000),
+        );
+        assert_eq!(
+            io,
+            Outcome::Caught(false, "attempt to call a number value".to_owned())
+        );
+
+        let (io, _) = assert_exact_parity(
+            "host_vm_call_error@200",
+            run_case("host_vm_call_error", s_host_err, 200, 500_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => {
+                assert!(
+                    msg.contains("host_vm_call_error:1: attempt to call a number value")
+                        && msg.contains("host_vm_call_error:2: attempt to call a nil value")
+                        && msg.contains("host_vm_call_error:3: boom")
+                        && msg.contains("host_vm_call_error:4: attempt to index a nil value"),
+                    "host_vm_call_error@200 unexpected message: {msg:?}"
+                );
+            }
+            other => panic!("host_vm_call_error@200 unexpected outcome: {other:?}"),
         }
     });
 
-    // 2. Nested coroutines & deep resume at call_depth = 500 (stack_size(&limits)), 2M fuel.
-    let s_coro_490 = script("nested_coro_490");
-    let s_coro_wrap_490 = script("nested_coro_wrap_490");
-    let s_yield_deep_500 = script("yield_resume_deep_500");
+    // 3. Nested coroutines & deep resume at call_depth = 500 (stack_size(&limits)), 2M fuel.
+    // Exact outcome AND exact u64 fuel parity across interpreter, closed, and open.
     run_on_sized_stack(500, move || {
-        let ((io, _), (co, _), (oo, _)) = run_case("nested_coro_490", s_coro_490, 500, 2_000_000);
-        assert!(
-            matches!(io, Outcome::Caught(_, _) | Outcome::FuelLimit),
-            "nested_coro_490/interp: {io:?}"
+        let (io, _) = assert_exact_parity(
+            "nested_coro_490@500",
+            run_case("nested_coro_490", s_coro_490, 500, 2_000_000),
         );
-        assert_caught_overflow("nested_coro_490/closed", &co, true);
-        assert_caught_overflow("nested_coro_490/open", &oo, true);
+        assert_caught_overflow("nested_coro_490@500", &io, true);
 
-        let ((io, _), (co, _), (oo, _)) =
-            run_case("nested_coro_wrap_490", s_coro_wrap_490, 500, 2_000_000);
-        assert!(
-            matches!(io, Outcome::Caught(false, _) | Outcome::FuelLimit),
-            "nested_coro_wrap_490/interp: {io:?}"
+        let (io, _) = assert_exact_parity(
+            "nested_coro_wrap_490@500",
+            run_case("nested_coro_wrap_490", s_coro_wrap_490, 500, 2_000_000),
         );
-        assert_caught_overflow("nested_coro_wrap_490/closed", &co, false);
-        assert_caught_overflow("nested_coro_wrap_490/open", &oo, false);
+        assert_caught_overflow("nested_coro_wrap_490@500", &io, false);
 
-        let ((io, _), (co, _), (oo, _)) =
-            run_case("yield_resume_deep_500", s_yield_deep_500, 500, 2_000_000);
-        assert!(
-            matches!(io, Outcome::Caught(_, _) | Outcome::FuelLimit),
-            "yield_resume_deep_500/interp: {io:?}"
+        let (io, _) = assert_exact_parity(
+            "yield_resume_deep_500@500",
+            run_case("yield_resume_deep_500", s_yield_deep_500, 500, 2_000_000),
         );
-        assert_caught_overflow("yield_resume_deep_500/closed", &co, false);
-        assert_caught_overflow("yield_resume_deep_500/open", &oo, false);
+        assert_caught_overflow("yield_resume_deep_500@500", &io, false);
     });
 
-    // 3. Nested coroutines at call_depth = 1000 (stack_size(&limits)), 3M fuel.
+    // 4. Nested coroutines at call_depth = 1000 (stack_size(&limits)), 3M fuel.
     let s_coro_990 = script("nested_coro_990");
     run_on_sized_stack(1000, move || {
-        let ((io, _), (co, _), (oo, _)) = run_case("nested_coro_990", s_coro_990, 1000, 3_000_000);
-        assert!(
-            matches!(io, Outcome::Caught(_, _) | Outcome::FuelLimit),
-            "nested_coro_990/interp: {io:?}"
+        let (io, _) = assert_exact_parity(
+            "nested_coro_990@1000",
+            run_case("nested_coro_990", s_coro_990, 1000, 3_000_000),
         );
-        assert_caught_overflow("nested_coro_990/closed", &co, true);
-        assert_caught_overflow("nested_coro_990/open", &oo, true);
+        assert_caught_overflow("nested_coro_990@1000", &io, true);
     });
 
     println!("STACK_SAFETY_OK");
@@ -483,6 +673,9 @@ fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
     let translate = |loads_more: bool| {
         let host = Host {
             loads_more,
+            gives: [("HostCall".to_owned(), Given::Function)]
+                .into_iter()
+                .collect(),
             ..Host::default()
         };
         let entries: Vec<Entry> = STACK_SAFETY_SCRIPTS
