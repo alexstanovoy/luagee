@@ -114,8 +114,15 @@ impl Vm {
     }
 
     /// Stores values on the stack in a new table after its first `count` items (open trailing multi-result).
-    pub fn extend(&mut self, t: Value, count: usize, base: usize, n: usize) -> R<()> {
-        let copy = luagee_core::fuel::copy_values((count % 50).saturating_add(n));
+    pub fn extend(
+        &mut self,
+        t: Value,
+        count: usize,
+        pending: usize,
+        base: usize,
+        n: usize,
+    ) -> R<()> {
+        let copy = luagee_core::fuel::open_table_extend(pending.saturating_add(n));
         if copy > 0 {
             self.pay(copy)?;
         }
@@ -223,16 +230,17 @@ impl Vm {
         if !t.is_table() {
             // `a.b.c` is a field of a field of a global; tables on the way are made.
             t = self.environment();
-            for part in self.text(name)?.split(|b| *b == b'.') {
+            let text = self.str_bytes(name);
+            for part in text.split(|b| *b == b'.') {
                 let key = self.str(part);
                 let mut next = self.get(t, key);
                 if next == NIL {
-                    self.pay(luagee_core::fuel::table_new(0, 1))?;
+                    self.pay(luagee_core::fuel::TABLE_COST)?;
                     next = self.table_with(0, 1)?;
                     self.put_any(t, key, next)?;
                 }
                 if !next.is_table() {
-                    let shown = shown(self.bytes(name, &mut [0; 8]));
+                    let shown = shown(&text);
                     return Err(self.error(format!("name conflict for module '{shown}'")));
                 }
                 t = next;
@@ -241,7 +249,7 @@ impl Vm {
         }
         let key = self.str(b"_NAME");
         if self.index(t, key, site)? == NIL {
-            let text = self.text(name)?;
+            let text = self.str_bytes(name);
             let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
             let package = self.str(&text[..package]);
             for (field, value) in [("_M", t), ("_NAME", name), ("_PACKAGE", package)] {
@@ -269,7 +277,8 @@ impl Vm {
 
     /// What `dofile` and `loadfile` say of a name that is none of the program's files.
     #[cold]
-    pub fn no_file(&mut self, given: Value, opening: bool) -> Value {
+    pub fn no_file(&mut self, given: Value, opening: bool) -> R<Value> {
+        self.pay(luagee_core::fuel::base_module_name(self.str_len(given)))?;
         let mut scratch = [0; 8];
         let name = self.bytes(given, &mut scratch);
         let shown = shown(name);
@@ -280,7 +289,7 @@ impl Vm {
         } else {
             why
         };
-        self.str(text.as_bytes())
+        Ok(self.str(text.as_bytes()))
     }
 
     /// The error of a `for` over integers that went on for days, up to the last one it counts to.

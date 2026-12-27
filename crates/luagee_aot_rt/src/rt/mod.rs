@@ -352,8 +352,10 @@ pub struct Vm {
     /// Bytes allocated since the last collection, less the threshold of the next: positive asks for one.
     pub debt: isize,
     pub top: usize,
-    /// The depth of the function making a dynamic call.
+    /// The logical Lua call depth of the function making a dynamic call.
     pub depth: u32,
+    /// Native Rust stack frame counter for non-self tail calls (kept separate from Lua logical call depth).
+    pub tail_depth: u32,
     /// Last: it takes no room in a runtime that does not count.
     pub(crate) fuel: fuel::Tank,
 }
@@ -384,6 +386,8 @@ pub struct Cold {
     pub current: u32,
     /// How many coroutines are resuming one another.
     nesting: u32,
+    /// Starting logical call depth for newly started coroutines (0 under default `call_depth`).
+    pub(crate) base_depth: u32,
     /// The values a yield or a resume passes, on the coroutine's stack.
     transfer: Args,
     /// Where coroutines find the state, the cell it names while no coroutine runs, and others.
@@ -597,6 +601,7 @@ impl Vm {
             spare: table::Spare::default(),
             current: 0,
             nesting: 0,
+            base_depth: 0,
             transfer: Args { base: 0, n: 0 },
             place: None,
             home: None,
@@ -658,8 +663,30 @@ impl Vm {
             n: Box::default(),
             seed: Seed(0),
             depth: 0,
+            tail_depth: 0,
             x: Box::new(cold),
         }
+    }
+
+    /// Packs logical call depth (low 32 bits) and native tail-call depth (high 32 bits) into one register value.
+    #[inline(always)]
+    pub fn depth_pack(&self) -> u64 {
+        u64::from(self.depth) | (u64::from(self.tail_depth) << 32)
+    }
+
+    /// Stores packed `(lua_depth, tail_depth)` back to `self` before a dynamic call or runtime helper.
+    #[inline(always)]
+    pub fn set_depth(&mut self, d: u64) {
+        self.depth = d as u32;
+        self.tail_depth = (d >> 32) as u32;
+    }
+
+    /// Stores packed `(lua_depth, tail_depth)` before a dynamic tail call: the callee's entry adds `CALL` back to
+    /// `depth`, leaving logical call depth unchanged while accounting for the native tail frame.
+    #[inline(always)]
+    pub fn set_tail_depth(&mut self, d: u64, price: u32) {
+        self.depth = (d as u32).saturating_sub(CALL);
+        self.tail_depth = ((d >> 32) as u32).saturating_add(price);
     }
 
     #[inline(always)]

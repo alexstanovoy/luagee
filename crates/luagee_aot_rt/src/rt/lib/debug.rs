@@ -45,7 +45,7 @@ fn getinfo(vm: &mut Vm, this: Value, a: Args) -> R<usize> {
 
 impl Vm {
     pub fn function_info(&mut self, f: Value, line: i64) -> R<Value> {
-        self.pay(luagee_core::fuel::TABLE_COST)?;
+        self.pay(luagee_core::fuel::DEBUG_GETINFO_COST)?;
         let info = self.making(|vm| vm.table_made(0, 7))?;
         let (short, defined) = match self.about(f) {
             None => (C_SHORT_SRC.to_owned(), None),

@@ -353,6 +353,22 @@ const TABLES: &[Case<'static>] = &[
          local del, ins = 1, 65536",
         "t[-del] = nil; t[-ins] = ins; del = del + 1; ins = ins + 1; return t[-ins + 1]",
     ),
+    extended(
+        "table.long_string_key_lookup",
+        "local s = string.rep('k', 262144)\n\
+         local t = { [s] = 1 }",
+        "return t[s]",
+    ),
+    extended_capped(
+        "table.open_vararg_churn_near_cap",
+        "local live = {}\n\
+         for i = 1, 60000 do live[i] = {} end\n\
+         local args = {}\n\
+         for i = 1, 1000 do args[i] = i end\n\
+         local function pack(...) return { ... } end",
+        "return #pack(unpack(args))",
+        7_000_000,
+    ),
 ];
 
 const NUMERIC: &[Case<'static>] = &[
@@ -419,6 +435,30 @@ const RUNTIME: &[Case<'static>] = &[
         "return coroutine.resume(coroutine.create(function() coroutine.yield(42) end))",
     ),
     call("debug.getinfo", "return debug.getinfo(1)"),
+    extended_capped(
+        "debug.getinfo.churn_near_cap",
+        "local live = {}\n\
+         for i = 1, 60000 do live[i] = {} end",
+        "local last; for i = 1, 256 do last = debug.getinfo(1) end; return last",
+        7_000_000,
+    ),
+    extended(
+        "string.buffer.decode_1b",
+        "local buffer = require('string.buffer')\n\
+         local s = string.rep('\\0', 262144)\n\
+         local b = buffer.new():set(s)\n\
+         local decode = buffer.decode",
+        "local ok = pcall(decode, s); local c = b:decode(); return ok, c",
+    ),
+    extended_capped(
+        "string.buffer.put_relocate_near_cap",
+        "local buffer = require('string.buffer')\n\
+         local b = buffer.new()\n\
+         local chunk = string.rep('x', 1024)\n\
+         for i = 1, 1024 do b:put(chunk) end",
+        "b:skip(262144); b:put('y'); b:put(string.rep('z', 262143)); return #b",
+        3_145_728,
+    ),
     prepared(
         "debug.traceback",
         "local function trace(n) if n == 0 then return debug.traceback() end local s = trace(n - 1); return s end",

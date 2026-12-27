@@ -142,7 +142,7 @@ impl Emit<'_, '_> {
             false => "Args { base: 0, n: 0 }",
         };
         let place = format!(
-            "({}, {at}, d), {extra}, &[{}], given",
+            "({}, {at}, d as u32), {extra}, &[{}], given",
             self.cur,
             frame.join(", ")
         );

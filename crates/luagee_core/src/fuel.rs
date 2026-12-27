@@ -41,6 +41,12 @@ pub const USERDATA_COST: u64 = 8;
 /// Canonical creation cost of a host-allocated string (`Vm::new_string`).
 pub const STRING_COST: u64 = 4;
 
+/// Canonical call cost of `error(value [, level])`.
+pub const ERROR_COST: u64 = 4;
+
+/// Canonical cost of `debug.getinfo` (frame/function inspection plus 7-key result table).
+pub const DEBUG_GETINFO_COST: u64 = 16;
+
 /// Byte length above which string `==` / `~=` / `rawequal` comparisons pay `copy_bytes(len)` (even for identical
 /// objects, so interning/pointer identity never leaks through fuel).
 pub const LONG_STRING_THRESHOLD: usize = 38;
@@ -121,6 +127,13 @@ pub const fn copy_bytes(bytes: usize) -> u64 {
 #[must_use]
 pub const fn copy_values(count: usize) -> u64 {
     (count / VALUES_PER_FUEL) as u64
+}
+
+/// Fuel for extending a table constructor with an open trailing multi-result (`count / 2`).
+#[inline]
+#[must_use]
+pub const fn open_table_extend(count: usize) -> u64 {
+    (count / 2) as u64
 }
 
 /// Fuel for looping over `count` variadic native arguments (`count / 4`).

@@ -983,7 +983,10 @@ impl Lua {
         // Whatever the last call ended with, this one begins with nothing wrong.
         self.vm.forget_error();
         self.vm.fuel.fill(budget);
-        self.vm.depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
+        let base_depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
+        self.vm.depth = base_depth;
+        self.vm.tail_depth = 0;
+        self.vm.x.base_depth = base_depth;
         let top = self.vm.top;
         let result = f(&mut self.vm());
         self.vm.top = top;

@@ -198,11 +198,13 @@ fn coroutine_lookup_fuel_failure_reports_the_pending_missing_read() {
 #[test]
 fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
     for stress in [GcStress::Off, GcStress::Full, GcStress::Incremental] {
+        let wide_limits = Limits::DEFAULT
+            .with_call_depth(80)
+            .with_fuel_per_call(10_000_000)
+            .with_fuel_per_tick(10_000_000);
+        let tight_limits = wide_limits.with_call_depth(8);
         let mut lua = Lua::new(
-            Limits::DEFAULT
-                .with_call_depth(8)
-                .with_fuel_per_call(10_000_000)
-                .with_fuel_per_tick(10_000_000),
+            wide_limits,
             Keys {
                 hash: [17, 19],
                 random: 23,
@@ -221,27 +223,68 @@ fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
                 })),
             )
             .unwrap();
+        // Prepare a coroutine whose 72 continuation slots (pcall + 71 tail table.foreachi) are filled
+        // under call_depth=80, then pause right before the watched global lookup so lowering call_depth
+        // to 8 (max_conts = 8 + 64 = 72) causes push_cont itself to fail on Lua/Resumable/Native dispatch.
+        let prep = lua
+            .exec(
+                "=lookup_prep",
+                br#"
+                return function(which, handler)
+                    setmetatable(_G, {__index = handler})
+                    local one, remaining = {true}, 71
+                    local function descend()
+                        if remaining == 0 then
+                            coroutine.yield("ready")
+                            if which == 1 then return LuaBlocked
+                            elseif which == 2 then return BuiltinBlocked
+                            else return NativeBlocked end
+                        end
+                        remaining = remaining - 1
+                        return table.foreachi(one, descend)
+                    end
+                    return coroutine.create(function() return pcall(descend) end)
+                end
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("lookup prep under {stress:?}: {error}"))[0];
+        lua.pin(prep).unwrap();
+        let handlers = lua
+            .exec(
+                "=lookup_handlers",
+                br#"return function() error("handler ran") end, tostring, coroutine.yield"#,
+            )
+            .unwrap();
+        for &h in &handlers {
+            lua.pin(h).unwrap();
+        }
+        let resume = lua
+            .exec("=lookup_resume", br#"return coroutine.resume"#)
+            .unwrap()[0];
+        lua.pin(resume).unwrap();
+        for (idx, handler) in handlers.into_iter().enumerate() {
+            lua.set_limits(wide_limits).unwrap();
+            let thread = lua
+                .call(prep, &[Value::Number((idx + 1) as f64), handler])
+                .unwrap()[0];
+            lua.pin(thread).unwrap();
+            let yielded = lua.call(resume, &[thread]).unwrap();
+            assert_eq!(yielded[0], Value::Boolean(true));
+            lua.set_limits(tight_limits).unwrap();
+            let results = lua.call(resume, &[thread]).unwrap();
+            assert_eq!(results[0], Value::Boolean(true));
+            assert_eq!(results[results.len() - 2], Value::Boolean(false));
+            let err_bytes = lua.bytes(*results.last().unwrap()).unwrap();
+            assert!(
+                String::from_utf8_lossy(err_bytes).contains("stack overflow"),
+                "expected stack overflow under {stress:?}, got {}",
+                String::from_utf8_lossy(err_bytes)
+            );
+        }
+        lua.set_limits(tight_limits).unwrap();
         lua.exec(
             "=lookup_unwind",
             br#"
-            local function at_limit(read, handler)
-                setmetatable(_G, {__index = handler})
-                -- Fill the 8 + 64 continuation slots while keeping Lua and protected-call depth shallow.
-                local one, remaining = {true}, 71
-                local function descend()
-                    if remaining == 0 then return read() end
-                    remaining = remaining - 1
-                    return table.foreachi(one, descend)
-                end
-                local thread = coroutine.create(function() return pcall(descend) end)
-                local results = {coroutine.resume(thread)}
-                assert(results[1] and results[#results - 1] == false)
-                assert(results[#results]:find("stack overflow", 1, true))
-            end
-            at_limit(function() return LuaBlocked end, function() error("handler ran") end)
-            at_limit(function() return BuiltinBlocked end, tostring)
-            at_limit(function() return NativeBlocked end, coroutine.yield)
-
             setmetatable(_G, {__index = setmetatable({}, {__index = function(_, key)
                 coroutine.yield(key)
                 error("lookup failed", 0)

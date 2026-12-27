@@ -490,7 +490,7 @@ impl Emit<'_, '_> {
         let fails = self.fails_at(site);
         self.text.depth = true;
         self.line(&format!(
-            "vm.depth = d;\nvm.sort_by({t}, {less}, q{f}){fails};"
+            "vm.set_depth(d);\nvm.sort_by({t}, {less}, q{f}){fails};"
         ));
         Some(Values::List(Vec::new()))
     }
@@ -696,6 +696,9 @@ impl Emit<'_, '_> {
                     format!("vm.at(e, {site})")
                 };
                 self.text.pending |= level > 1 || self.in_tail;
+                if self.options.fuel {
+                    self.burn(luagee_core::fuel::ERROR_COST as u32);
+                }
                 self.line(&format!(
                     "let e = vm.error_value({code}, {level});\nreturn Err({level_up});"
                 ));

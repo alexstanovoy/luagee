@@ -2601,7 +2601,7 @@ impl Vm {
             unreachable!("a table constructor's table")
         };
         if raw_count == 0 {
-            self.charge_fuel(luagee_core::fuel::copy_values(count))
+            self.charge_fuel(luagee_core::fuel::open_table_extend(count))
                 .map_err(|e| self.locate(e, Some(pc)))?;
         }
         let mut done = 0usize;

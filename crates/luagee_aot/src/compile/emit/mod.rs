@@ -476,7 +476,9 @@ impl Emit<'_, '_> {
         if recursive {
             text.depth = true;
             text.throws = true;
-            head.push_str("if d > CALL_DEPTH { return Err(Thrown); }\n");
+            head.push_str(
+                "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > CALL_DEPTH { return Err(Thrown); }\n",
+            );
         }
         let framed = self.most_slots > 0;
         if framed || plan.funcs[f].ret == Some(Ret::Stack) {
@@ -2079,7 +2081,7 @@ impl Emit<'_, '_> {
                 out.push_str("vm: &mut Vm, ");
             }
             if text.depth {
-                out.push_str("d: u32, ");
+                out.push_str("d: u64, ");
             }
             writeln!(out, "{}) -> {ret} {{", text.head).ok();
             if text.is_async {
@@ -2090,7 +2092,7 @@ impl Emit<'_, '_> {
             let extra =
                 (body.matches("let ").count() as u32 / FRAME).saturating_sub(crate::rt::CALL);
             if text.depth && extra > 0 {
-                writeln!(out, "let d = d + {extra};").ok();
+                writeln!(out, "let d = d + {extra}u64;").ok();
             }
             if unrolls && copy == 0 {
                 for kind in ["c", "t"] {
@@ -2157,7 +2159,7 @@ impl Emit<'_, '_> {
         if func.vararg {
             args.push_str("va, ");
         }
-        body.push_str("let d = vm.depth;\n");
+        body.push_str("let d = vm.depth_pack();\n");
         if text.is_async {
             body.push_str("drop(vm);\n");
         }
@@ -2533,9 +2535,9 @@ impl Emit<'_, '_> {
                     }
                     if callee.depth {
                         if kind == "t" {
-                            write!(out, "d + {price}, ").ok()
+                            write!(out, "d + (({price}u64) << 32), ").ok()
                         } else {
-                            write!(out, "d + CALL, ").ok()
+                            write!(out, "d + CALL as u64, ").ok()
                         };
                     }
                 }

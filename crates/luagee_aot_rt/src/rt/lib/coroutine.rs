@@ -64,7 +64,7 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
             n: a.n - 2,
         };
         let calls = cx.with(|vm| vm.trace_depth());
-        let outcome = async_rt::nested(&cx, f, inner).await;
+        let outcome = async_rt::nested_protected(&cx, f, inner).await;
         cx.with(|vm| {
             let (n, ok) = match outcome {
                 Ok(n) => (n, TRUE),

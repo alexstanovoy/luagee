@@ -541,11 +541,14 @@ impl Activation {
             Op::Items(place, first, open) => {
                 let place = self.place(place);
                 let table = vm.stack[place];
+                let n = vm.top - place - 1;
                 if open {
-                    vm.extend(table, first as usize - 1, place + 1, vm.top - place - 1)?;
-                } else {
-                    vm.extend_fixed(table, first as usize - 1, place + 1, vm.top - place - 1)?;
+                    let copy = luagee_core::fuel::open_table_extend(n);
+                    if copy > 0 {
+                        vm.pay(copy)?;
+                    }
                 }
+                vm.extend_fixed(table, first as usize - 1, place + 1, n)?;
                 vm.top = place + 1;
             }
             Op::Field(place) => {

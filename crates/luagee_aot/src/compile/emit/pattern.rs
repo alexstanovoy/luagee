@@ -554,7 +554,7 @@ impl Emit<'_, '_> {
             None if kind.only(STR | NUM) => format!("vm.expand(out, {s}, {by}, f)"),
             None => {
                 self.text.depth = true;
-                self.line("vm.depth = d;");
+                self.line("vm.set_depth(d);");
                 self.string_function(&kind, &s, &pattern)
                     .unwrap_or_else(|| format!("vm.ask(out, {s}, {by}, f)"))
             }

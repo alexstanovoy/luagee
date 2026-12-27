@@ -201,7 +201,7 @@ impl Emit<'_, '_> {
         if suspends || self.plan.calls.contains_key(&id) {
             // The metamethod counts its depth from here.
             self.text.depth = true;
-            self.line("vm.depth = d;");
+            self.line("vm.set_depth(d);");
         }
         let (trust, end) = match vouches {
             true => (format!("{} ", self.vouching(id)), " vm.doubt();"),

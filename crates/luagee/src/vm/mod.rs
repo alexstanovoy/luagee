@@ -2316,10 +2316,6 @@ impl Vm {
     /// Pushes a `Vec<SlotVal>` of results onto the stack, rooting all elements across stack growth without allocation.
     pub(crate) fn push_results_vec(&mut self, values: Vec<SlotVal>) -> Result<usize, LuaError> {
         let count = values.len();
-        let cost = luagee_core::fuel::select_results(count);
-        if cost > 0 {
-            self.charge_fuel(cost)?;
-        }
         self.push_slot_vec(values)?;
         Ok(count)
     }
@@ -2332,10 +2328,6 @@ impl Vm {
         values: Vec<SlotVal>,
     ) -> Result<usize, LuaError> {
         let count = values.len() + 1;
-        let cost = luagee_core::fuel::select_results(count);
-        if cost > 0 {
-            self.charge_fuel(cost)?;
-        }
         let needed = self.stack.len() + count;
         #[cfg(test)]
         let force = self.gc_force_oom_collect && self.can_oom_recover();

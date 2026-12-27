@@ -110,6 +110,8 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         return loaded;
     }
     let name = vm.check_str(a, 0)?;
+    let name_fuel = fuel::base_module_name(vm.str_len(name));
+    vm.pay(name_fuel)?;
     let loaded = vm.get(LOADED, name);
     if loaded == super::LOADING {
         let _ = vm.load_module(name, NIL)?;
@@ -120,55 +122,70 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     let preload = vm.get_field(super::library("package").unwrap_or(NIL), "preload");
     if !preload.is_table() {
+        vm.pay(1u64.saturating_add(name_fuel))?;
         return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
     }
-    let mut loader = vm.get(preload, name);
-    if loader == NIL {
-        let module = vm.library_module(name)?;
-        if module != NIL {
-            vm.put_any(LOADED, name, module)?;
-            return vm.ret(a, &[module]);
+    let loader = vm.get(preload, name);
+    if loader != NIL {
+        vm.pay(1u64.saturating_add(name_fuel))?;
+        let module = vm.load_module(name, loader)?;
+        return vm.ret(a, &[module]);
+    }
+    let builtin = vm.library_module(name)?;
+    if builtin != NIL {
+        vm.pay(1u64.saturating_add(name_fuel))?;
+        vm.put_any(LOADED, name, builtin)?;
+        return vm.ret(a, &[builtin]);
+    }
+    let name_bytes = vm.str_bytes(name);
+    let own =
+        vm.x.program
+            .modules
+            .iter()
+            .find(|(module, _, _)| *module == &name_bytes[..])
+            .copied();
+    if let Some((_, f, compile_fuel)) = own {
+        let miss1_len = core_base::format_no_preload(&name_bytes).len();
+        let cost = 2u64
+            .saturating_add(name_fuel.saturating_mul(2))
+            .saturating_add(fuel::copy_bytes(miss1_len))
+            .saturating_add(compile_fuel);
+        vm.pay(cost)?;
+        let module = vm.load_module(name, Value::func(f))?;
+        return vm.ret(a, &[module]);
+    }
+    let miss1 = core_base::format_no_preload(&name_bytes);
+    let miss2 = if name_bytes.len() > ModuleName::MAX_LENGTH
+        && let Err(why) = module_name(&name_bytes)
+    {
+        format!("\n\t{why}")
+    } else {
+        let path = core_base::module_path(&name_bytes);
+        match module_name(&path) {
+            Ok(_) => format!("\n\tno module '{}'", shown(&path)),
+            Err(why) => format!("\n\t{why}"),
         }
-        let text = vm.bytes(name, &mut [0; 8]).to_vec();
-        let own =
-            vm.x.program
-                .modules
-                .iter()
-                .find(|(module, _, _)| *module == &text[..])
-                .copied();
-        loader = if let Some((_, f, compile_fuel)) = own {
-            if compile_fuel > 0 {
-                vm.pay(compile_fuel)?;
-            }
-            Value::func(f)
-        } else {
-            NIL
-        };
-    }
-    if loader == NIL {
-        let text = vm.text(name)?;
-        let too_long = text.len() > ModuleName::MAX_LENGTH;
-        let dot = if too_long { b'.' } else { b'/' };
-        let path = text.iter().map(|b| if *b == b'.' { dot } else { *b });
-        let path: Vec<u8> = path.collect();
-        let missing = match module_name(&path) {
-            Ok(_) => format!("no module '{}'", shown(&path)),
-            Err(why) => why,
-        };
-        let shown = shown(&text);
-        return Err(vm.error(format!(
-            "module '{shown}' not found:\n\tno field package.preload['{shown}']\n\t{missing}"
-        )));
-    }
-    let module = vm.load_module(name, loader)?;
-    vm.ret(a, &[module])
+    };
+    let mut acc = fuel::ByteFuel::new();
+    let detail_fuel = acc.add(miss1.len()).saturating_add(acc.add(miss2.len()));
+    let prefix = core_base::format_module_not_found_header(&name_bytes);
+    let total = prefix
+        .len()
+        .saturating_add(miss1.len())
+        .saturating_add(miss2.len());
+    let cost = 3u64
+        .saturating_add(name_fuel.saturating_mul(2))
+        .saturating_add(detail_fuel)
+        .saturating_add(fuel::copy_bytes(total));
+    vm.pay(cost)?;
+    Err(vm.error(format!("{prefix}{miss1}{miss2}")))
 }
 
 impl Vm {
     /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
     pub(in super::super) fn library_module(&mut self, name: Value) -> R<Value> {
-        let text = self.text(name)?;
-        if text == b"string.buffer" {
+        let text = self.str_bytes(name);
+        if &text[..] == b"string.buffer" {
             return Ok(super::BUFFER);
         }
         let extension = std::str::from_utf8(&text)
@@ -297,6 +314,7 @@ fn gcinfo(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn error(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let level = vm.opt_int(a, 1, 1)?;
     let value = vm.arg(a, 0);
+    vm.pay(luagee_core::fuel::ERROR_COST)?;
     Err(vm.error_value(value, level))
 }
 
@@ -458,7 +476,6 @@ impl Vm {
     fn tostring_slow(&mut self, v: Value) -> R<Value> {
         let handler = self.metamethod(v, Tm::ToString);
         if handler != NIL {
-            self.pay(1_u64)?;
             return self.invoke(handler, &[v]);
         }
         Ok(self.tostring_raw(v))
@@ -734,7 +751,7 @@ fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     };
     vm.top = inner.base;
     let calls = vm.trace_depth();
-    let outcome = vm.nested(f, inner);
+    let outcome = vm.nested_protected(f, inner);
     let given = vm.protected(a, outcome);
     vm.trace_cut(calls);
     given
@@ -796,7 +813,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     };
     vm.top = inner.base;
     let calls = vm.trace_depth();
-    let outcome = vm.nested(f, inner);
+    let outcome = vm.nested_protected(f, inner);
     let n = match outcome {
         Ok(n) => {
             vm.stack[a.base] = TRUE;
@@ -842,6 +859,7 @@ fn seeall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let module = vm.check_table(a, 0)?;
     let mut meta = Value::table(vm.t(module).meta);
     if meta.at() == 0 {
+        vm.pay(fuel::TABLE_COST)?;
         meta = vm.table_with(0, 1)?;
         vm.set_any_meta(module, meta)?;
     }

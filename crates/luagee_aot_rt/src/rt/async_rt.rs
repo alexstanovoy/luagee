@@ -214,37 +214,59 @@ pub fn call_wrapped(cx: &Cx, f: Value, a: Args) -> R<usize> {
 
 /// [`Vm::call`] of a function that may yield.
 pub async fn call(cx: &Cx, f: Value, a: Args) -> R<usize> {
-    enter(cx, f, a, (0, true)).await
+    enter(cx, f, a, (false, false, true)).await
 }
 
 /// [`Vm::call_any`] of a function that may yield.
 pub async fn call_any(cx: &Cx, f: Value, a: Args) -> R<usize> {
-    enter(cx, f, a, (0, false)).await
+    enter(cx, f, a, (false, false, false)).await
 }
 
-/// [`Vm::nested`] of a function that may yield.
+/// [`Vm::nested_protected`] of a function that may yield (`pcall` / `xpcall`).
+pub async fn nested_protected(cx: &Cx, f: Value, a: Args) -> R<usize> {
+    let vouched = cx.with(|vm| {
+        vm.entered(f);
+        vm.is_vouched()
+    });
+    let outcome = enter(cx, f, a, (true, true, vouched)).await;
+    cx.with(|vm| vm.left(&outcome));
+    outcome
+}
+
+/// [`Vm::nested`] of a function that may yield (without double-counting Lua entries).
 pub async fn nested(cx: &Cx, f: Value, a: Args) -> R<usize> {
     let vouched = cx.with(|vm| {
         vm.entered(f);
         vm.is_vouched()
     });
-    let outcome = enter(cx, f, a, (CALL, vouched)).await;
+    let outcome = enter(cx, f, a, (true, false, vouched)).await;
     cx.with(|vm| vm.left(&outcome));
     outcome
 }
 
-/// A call `deeper` than the running code. `vouched`: compiled code knows whom it calls with what.
-async fn enter(cx: &Cx, f: Value, a: Args, (deeper, vouched): (u32, bool)) -> R<usize> {
+/// A call into `f`. `check`: enforce `CALL_DEPTH`; `protect`: add one frame for `pcall`/`xpcall`; `vouched`: compiled
+/// code knows whom it calls with what.
+async fn enter(
+    cx: &Cx,
+    f: Value,
+    a: Args,
+    (check, protect, vouched): (bool, bool, bool),
+) -> R<usize> {
     enum Entered {
         Done(usize),
         Running(Body, Code, Args, u32, Trust),
     }
     let entered = cx.with(|vm| {
         let depth = vm.depth;
-        if deeper > 0 && depth >= CALL_DEPTH {
+        if check && depth >= CALL_DEPTH {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
+        let deeper = if protect || (check && !vm.is_lua_func(f)) {
+            CALL
+        } else {
+            0
+        };
         let trust = std::mem::take(&mut vm.x.trust);
         let way = if vouched {
             Way::Compiled
@@ -291,7 +313,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
         n: a.n - 1,
     };
     let calls = cx.with(|vm| vm.trace_depth());
-    let outcome = nested(cx, f, inner).await;
+    let outcome = nested_protected(cx, f, inner).await;
     cx.with(|vm| {
         vm.top = a.base;
         let given = vm.protected(a, outcome);
@@ -365,6 +387,7 @@ struct Run {
     body: Option<Body>,
     from: u32,
     depth: u32,
+    tail_depth: u32,
     trust: Trust,
     /// Its calls are the ones under way as long as it runs.
     traced: bool,
@@ -482,7 +505,7 @@ impl Vm {
             exchange(self, &mut inner);
             (inner.seed, inner.debt) = (self.seed, self.debt);
             inner.fuel.fill(self.fuel.left());
-            (inner.top, inner.depth) = (self.top, self.depth);
+            (inner.top, inner.depth, inner.tail_depth) = (self.top, self.depth, self.tail_depth);
             std::mem::swap(&mut inner.stack, &mut self.stack);
         }
         let polled = advance(body);
@@ -538,7 +561,7 @@ impl Vm {
             given.base,
             &self.stack[a.base..a.base + a.n],
         );
-        let (mut body, depth) = (None, self.depth);
+        let (mut body, depth, tail_depth) = (None, self.depth, self.tail_depth);
         std::mem::swap(&mut body, &mut thread.body);
         let mut started = NIL;
         if body.is_none() {
@@ -567,6 +590,7 @@ impl Vm {
             body,
             from,
             depth,
+            tail_depth,
             trust,
             traced,
             at: a,
@@ -642,7 +666,8 @@ impl Vm {
             body.unwrap_or_else(|| Box::pin(async move { place.with(|vm| vm.call(f, given)) }));
         let bytes = size_of_val(&*body);
         self.admit(bytes)?;
-        self.depth += CALL;
+        self.depth = self.x.base_depth;
+        self.tail_depth = self.tail_depth.saturating_add(1);
         let thread = &mut self.x.threads[co.at()];
         // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
         thread.function = Value(guessed as u64);
@@ -656,6 +681,7 @@ impl Vm {
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
         self.depth = run.depth;
+        self.tail_depth = run.tail_depth;
         let ended = match polled {
             Poll::Pending => Ok(self.x.transfer),
             Poll::Ready(Ok(n)) => {

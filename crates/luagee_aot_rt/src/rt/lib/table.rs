@@ -312,9 +312,14 @@ impl Vm {
         if depth >= CALL_DEPTH {
             return Err(Thrown);
         }
+        let call_depth = if self.is_lua_func(less) {
+            depth
+        } else {
+            depth + CALL
+        };
         let sorted = self.sort_with(t, less, |vm, x, y| {
             vm.pay(1_u64)?;
-            vm.depth = depth + CALL;
+            vm.depth = call_depth;
             let result = quick(vm, less, x, y, NIL, 2);
             result.map(Value::truthy).map_err(|e| vm.nowhere(e))
         });

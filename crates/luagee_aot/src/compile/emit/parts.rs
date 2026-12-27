@@ -22,7 +22,7 @@ const STORES: usize = 4;
 /// What a part takes besides variables.
 const CONTEXT: [(&str, &str, &str); 5] = [
     ("vm", "&mut Vm", "&mut *vm"),
-    ("d", "u32", "d"),
+    ("d", "u64", "d"),
     ("me", "Value", "me"),
     ("va", "Args", "va"),
     ("fp", "usize", "fp"),

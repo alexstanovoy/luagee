@@ -330,7 +330,7 @@ impl Emit<'_, '_> {
         let (a, ran) = (self.temp(), self.temp());
         self.text.depth = true;
         self.line(&format!(
-            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.depth = d;"
+            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.set_depth(d);"
         ));
         let fails = self.fails_at(site);
         let (trust, end) = self.trust(id);
@@ -425,7 +425,10 @@ impl Emit<'_, '_> {
             let args = Values::List(given.to_vec());
             p.protecting = Some(site.to_owned());
             let given = match known {
-                Some(g) => p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM), None),
+                Some(g) => {
+                    p.line("let d = d + CALL as u64;");
+                    p.call_function(g, f, args, "", &Many::any(Ty::BOTTOM), None)
+                }
                 None => p.call_protected(f, args, id, suspends, count <= 2),
             };
             p.protecting = None;
@@ -441,7 +444,7 @@ impl Emit<'_, '_> {
         let made = self.temp();
         let error = match handler {
             Some(handler) => format!(
-                "vm.depth = d;\nlet e = vm.handled({}, e)?;",
+                "vm.set_depth(d);\nlet e = vm.handled({}, e)?;",
                 self.value(handler)
             ),
             None => "let e = vm.caught(e)?;".to_owned(),
@@ -522,9 +525,13 @@ impl Emit<'_, '_> {
                 .collect();
             let (code, result) = (self.value(f), self.temp());
             self.stop_at_guard();
-            let (made, r) = trusted(&trust, end, &format!("vm.nested_quick({code}, &[{codes}])"));
+            let (made, r) = trusted(
+                &trust,
+                end,
+                &format!("vm.nested_quick_protected({code}, &[{codes}])"),
+            );
             self.line(&format!(
-                "vm.depth = d;\n{made}let {result} = match {r} {{ Ok(r) => r, {PROTECTED} }};"
+                "vm.set_depth(d);\n{made}let {result} = match {r} {{ Ok(r) => r, {PROTECTED} }};"
             ));
             return Values::List(vec![Val {
                 code: result,
@@ -537,15 +544,15 @@ impl Emit<'_, '_> {
         let code = self.value(f);
         self.stop_at_guard();
         self.line(&format!(
-            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.depth = d;"
+            "let {a} = Args {{ base: {base}, n: {n} }};\nvm.set_depth(d);"
         ));
         let outcome = match suspends {
             true => {
-                self.line(&format!("{trust}drop(vm);\nlet r = async_rt::nested(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"));
+                self.line(&format!("{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"));
                 "r".to_owned()
             }
             false => {
-                let (made, r) = trusted(&trust, end, &format!("vm.nested({code}, {a})"));
+                let (made, r) = trusted(&trust, end, &format!("vm.nested_protected({code}, {a})"));
                 self.text.body.push_str(&made);
                 r
             }
@@ -919,9 +926,9 @@ impl Emit<'_, '_> {
     /// Tells a function called through its value how deep it is: its entry adds a call, too much for a tail call.
     fn pass_depth(&mut self) {
         self.line(&if self.in_tail {
-            format!("vm.depth = d - CALL + {MARK}d{END};")
+            format!("vm.set_tail_depth(d, {MARK}d{END});")
         } else {
-            "vm.depth = d;".to_owned()
+            "vm.set_depth(d);".to_owned()
         });
     }
 
@@ -1255,7 +1262,11 @@ impl Emit<'_, '_> {
                     }
                     let [f, message] = choice;
                     self.text.throws = true;
-                    self.line(&format!("if {} == NIL {{\nlet message = vm.text({})?;\nreturn Err(vm.fail({site}, message));\n}}", f.code, message.code));
+                    let tail = wanted.tail;
+                    self.line(&format!(
+                        "if {} == NIL {{\nreturn Err(vm.fail_value({site}, {}, {tail}));\n}}",
+                        f.code, message.code
+                    ));
                     let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
                     return Some(self.call_dynamic(
                         &f,
@@ -1308,6 +1319,9 @@ impl Emit<'_, '_> {
                     .map_or("NIL".to_owned(), |name| self.value(name));
                 self.line(&format!("let {made} = vm.module({name}, {site}){fails};\nvm.funcs[me.at()].env = {made}.at() as u32;"));
                 for option in vals.iter().skip(1) {
+                    if self.options.fuel {
+                        self.burn(1);
+                    }
                     let site = self.site(e.line, &[]);
                     let table = Val {
                         code: made.clone(),
@@ -1404,7 +1418,7 @@ impl Emit<'_, '_> {
             String::new()
         };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.depth = d;\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{load_burn}vm.set_depth(d);\nvm.load_module({key}, Value({function:#x})){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
@@ -1563,8 +1577,11 @@ impl Emit<'_, '_> {
             self.line(&format!("{choice} = {made};\n}}"));
         }
         if let Some(opening) = files {
+            self.in_tail = wanted.tail;
+            let fails = self.fails_at(site);
+            self.in_tail = false;
             self.line(&format!(
-                "if {choice} == [NIL; 2] {{ {choice}[1] = vm.no_file({given}, {opening}); }}"
+                "if {choice} == [NIL; 2] {{ {choice}[1] = vm.no_file({given}, {opening}){fails}; }}"
             ));
         }
         let functions = known

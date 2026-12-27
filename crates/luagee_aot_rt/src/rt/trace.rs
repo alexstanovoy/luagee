@@ -246,22 +246,27 @@ impl Vm {
     }
 
     /// The Lua functions under way, the innermost first.
-    fn active<'a>(&'a self, trace: &'a Trace) -> impl Iterator<Item = Active<'a>> + 'a {
-        let outer = trace.calls.iter().skip(1).map(|call| call.site);
-        let places: Vec<Site> = outer.chain([trace.here]).collect();
-        let calls = trace.calls.iter().zip(places).rev();
-        calls
-            .filter(|(call, _)| {
-                call.function.is_func() && self.funcs[call.function.at()].proto < NATIVE
+    fn active<'a>(&'a self, trace: &'a Trace) -> impl DoubleEndedIterator<Item = Active<'a>> + 'a {
+        let calls = &trace.calls;
+        let here = trace.here;
+        (0..calls.len())
+            .rev()
+            .filter(move |&i| {
+                let f = calls[i].function;
+                f.is_func() && self.funcs[f.at()].proto < NATIVE
             })
-            .map(|(call, at)| Active {
-                function: call.function,
-                line: at.line,
-                name: if call.site.names.1 == 0 {
-                    b""
-                } else {
-                    self.callee(&call.site).1
-                },
+            .map(move |i| {
+                let call = &calls[i];
+                let at = calls.get(i + 1).map_or(here, |next| next.site);
+                Active {
+                    function: call.function,
+                    line: at.line,
+                    name: if call.site.names.1 == 0 {
+                        b""
+                    } else {
+                        self.callee(&call.site).1
+                    },
+                }
             })
     }
 
@@ -305,34 +310,54 @@ impl Vm {
     pub(super) fn traceback(&mut self, co: Option<Value>, skip: usize) -> R<Vec<u8>> {
         let mut text = b"stack traceback:".to_vec();
         let trace = co.map_or(Some(&self.x.trace), |co| self.x.traces.get(co.at()));
-        let frames: Vec<(Value, u32, Vec<u8>)> = trace
-            .into_iter()
-            .flat_map(|trace| self.active(trace))
-            .skip(skip)
-            .map(|call| (call.function, call.line, call.name.to_vec()))
-            .collect();
-        let hidden = if frames.len() > FIRST + LAST {
-            FIRST..frames.len() - LAST
-        } else {
-            0..0
-        };
-        for (i, (function, line, name)) in frames.iter().enumerate() {
-            if hidden.contains(&i) {
-                text.extend_from_slice(if i == hidden.start { b"\n\t..." } else { b"" });
-                continue;
-            }
-            let Some(about) = self.about(*function) else {
-                continue;
-            };
-            self.pay(luagee_core::fuel::debug_traceback_frame())?;
-            let chunk = about.chunk;
-            text.extend_from_slice(format!("\n\t{chunk}:{line}: ").as_bytes());
-            match (name.as_slice(), about.line) {
-                (b"", 0) => text.extend_from_slice(b"in main chunk"),
-                (b"", def_line) => {
-                    text.extend_from_slice(format!("in function <{chunk}:{def_line}>").as_bytes())
+        // Collect at most FIRST + LAST frames (O(1) memory even on max-depth stacks).
+        let (head, tail, truncated) = match trace {
+            None => (Vec::new(), Vec::new(), false),
+            Some(trace) => {
+                let mut iter = self.active(trace).skip(skip);
+                let mut head = Vec::with_capacity(FIRST + LAST);
+                for call in iter.by_ref().take(FIRST + LAST) {
+                    head.push((call.function, call.line, call.name.to_vec()));
                 }
-                (name, _) => text.extend_from_slice(&[b"in function '", name, b"'"].concat()),
+                if iter.next().is_none() {
+                    (head, Vec::new(), false)
+                } else {
+                    // More than FIRST + LAST frames: keep FIRST from head and LAST from the end.
+                    head.truncate(FIRST);
+                    let mut tail: Vec<(Value, u32, Vec<u8>)> = self
+                        .active(trace)
+                        .rev()
+                        .take(LAST)
+                        .map(|call| (call.function, call.line, call.name.to_vec()))
+                        .collect();
+                    tail.reverse();
+                    (head, tail, true)
+                }
+            }
+        };
+        let append_frame =
+            |vm: &mut Self, text: &mut Vec<u8>, function: Value, line: u32, name: &[u8]| -> R<()> {
+                let Some(about) = vm.about(function) else {
+                    return Ok(());
+                };
+                vm.pay(luagee_core::fuel::debug_traceback_frame())?;
+                let chunk = about.chunk;
+                text.extend_from_slice(format!("\n\t{chunk}:{line}: ").as_bytes());
+                match (name, about.line) {
+                    (b"", 0) => text.extend_from_slice(b"in main chunk"),
+                    (b"", def_line) => text
+                        .extend_from_slice(format!("in function <{chunk}:{def_line}>").as_bytes()),
+                    (name, _) => text.extend_from_slice(&[b"in function '", name, b"'"].concat()),
+                }
+                Ok(())
+            };
+        for (function, line, name) in &head {
+            append_frame(self, &mut text, *function, *line, name)?;
+        }
+        if truncated {
+            text.extend_from_slice(b"\n\t...");
+            for (function, line, name) in &tail {
+                append_frame(self, &mut text, *function, *line, name)?;
             }
         }
         Ok(text)

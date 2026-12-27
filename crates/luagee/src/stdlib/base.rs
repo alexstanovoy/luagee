@@ -227,6 +227,7 @@ fn gcinfo(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
 fn error(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let value = vm.arg_slot(args, 0);
     let level = vm.opt_integer(args, 1, 1)?;
+    vm.charge_fuel(fuel::ERROR_COST)?;
     let value = vm.prefix_error_value(value, level)?;
     Err(LuaError::runtime(vm.to_value(value), vm.traceback(), true))
 }

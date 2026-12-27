@@ -501,7 +501,14 @@ impl Vm {
     fn protect_cont_count(&self) -> usize {
         self.conts
             .iter()
-            .filter(|c| matches!(c.kind, ContKind::Protect { .. }))
+            .filter(|c| match &c.kind {
+                ContKind::Protect { .. } => true,
+                ContKind::StringGsub(g) => g.from_tail,
+                ContKind::TableForeach(f) => f.from_tail,
+                ContKind::TableForeachi(f) => f.from_tail,
+                ContKind::TableSort(s) => s.from_tail,
+                _ => false,
+            })
             .count()
     }
 

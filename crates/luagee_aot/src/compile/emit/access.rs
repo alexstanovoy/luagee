@@ -745,18 +745,33 @@ impl Emit<'_, '_> {
                 }
             }
         }
+        let last_keyed_before = keyed.last().map_or(0, |(.., before)| *before);
+        let open_pending = (items.len() - last_keyed_before) % 50;
         if let Some(Values::List(vals)) = tail {
+            if self.options.fuel {
+                let copy =
+                    luagee_core::fuel::open_table_extend(open_pending.saturating_add(vals.len()));
+                if copy > 0 {
+                    self.burn(copy as u32);
+                }
+            }
             items.extend(vals);
             tail = None;
         }
+        // Positional items after a potentially-numeric key must not be written before it,
+        // so that numeric keys land in the hash or array part identically to the interpreter.
+        let before_numbered = keyed
+            .iter()
+            .find(|(k, ..)| k.ty.has(NUM))
+            .map_or(items.len(), |(.., before)| *before);
         // Items are stored one by one: what follows a nil is no longer the array's.
-        let whole = items
+        let whole = items[..before_numbered]
             .iter()
             .position(|v| v.ty.has(NIL) || v.ty.is_bottom())
-            .unwrap_or(items.len());
+            .unwrap_or(before_numbered);
         let rest = items.split_off(whole);
         let made = self.make_table(&ty, &items, keyed.len());
-        if items.is_empty() && self.is_loose(&ty) {
+        if items.is_empty() && rest.is_empty() && self.is_loose(&ty) {
             self.line(&format!("vm.loosen({});", made.code));
         }
         let (open_slotted, class_layout) = if self.flow.strangers.is_some() {
@@ -831,7 +846,8 @@ impl Emit<'_, '_> {
                 keyed.len()
             ));
         }
-        for (i, item) in rest.iter().enumerate() {
+        let pre_rest = before_numbered - whole;
+        for (i, item) in rest[..pre_rest].iter().enumerate() {
             let (v, fails) = (self.value(item), self.fails());
             self.line(&format!(
                 "vm.put_int({}, {}, {v}){fails};",
@@ -868,7 +884,7 @@ impl Emit<'_, '_> {
         if let Some(Values::Stack { base, n } | Values::Varargs { base, n }) = tail {
             let fails = self.fails();
             self.line(&format!(
-                "vm.extend({}, {}, {base}, {n}){fails};",
+                "vm.extend({}, {}, {open_pending}, {base}, {n}){fails};",
                 made.code,
                 items.len()
             ));

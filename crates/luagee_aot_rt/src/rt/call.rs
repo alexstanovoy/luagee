@@ -3,7 +3,7 @@
 use super::error::{Kind, R, Thrown};
 use super::facts::Way;
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, Tm, Vm};
+use super::{CALL, CALL_DEPTH, NATIVE, Tm, Vm};
 
 /// `n` values at `stack[base..]`: a call's arguments, then its results.
 #[derive(Clone, Copy, Debug)]
@@ -218,8 +218,14 @@ impl Vm {
         self.x.trust != Trust::None && !self.x.broken
     }
 
-    /// A call from the runtime itself, one level deeper.
-    pub fn nested(&mut self, f: Value, a: Args) -> R<usize> {
+    /// Whether `f` is a Lua function (whose entry adds `CALL` to `depth` itself).
+    #[inline(always)]
+    pub(super) fn is_lua_func(&self, f: Value) -> bool {
+        f.is_func() && self.funcs[f.at()].proto < NATIVE
+    }
+
+    /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
+    pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
         let depth = self.depth;
         if depth >= CALL_DEPTH {
             return Err(Thrown);
@@ -239,12 +245,61 @@ impl Vm {
         n
     }
 
+    /// A call from the runtime itself, one level deeper (without double-counting Lua functions whose entries add `CALL`).
+    pub fn nested(&mut self, f: Value, a: Args) -> R<usize> {
+        let depth = self.depth;
+        if depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
+        self.depth = if self.is_lua_func(f) {
+            depth
+        } else {
+            depth + CALL
+        };
+        self.entered(f);
+        let n = if self.is_vouched() {
+            let trust = std::mem::take(&mut self.x.trust);
+            let n = self.call(f, a);
+            self.x.trust = trust;
+            n
+        } else {
+            self.call_any(f, a)
+        };
+        self.left(&n);
+        self.depth = depth;
+        n
+    }
+
     /// The first result of a nested call; its errors get no position.
     pub fn invoke(&mut self, f: Value, values: &[Value]) -> R<Value> {
         self.nested_quick(f, values).map_err(|e| self.nowhere(e))
     }
 
-    /// The first result of a call with at most three arguments, one level deeper.
+    /// The first result of a protected call (`pcall`/`xpcall`) with at most three arguments.
+    #[inline]
+    pub fn nested_quick_protected(&mut self, f: Value, values: &[Value]) -> R<Value> {
+        let depth = self.depth;
+        if depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
+        let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
+        self.depth = depth + CALL;
+        self.entered(f);
+        let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
+        let result = if self.is_vouched() {
+            let trust = std::mem::take(&mut self.x.trust);
+            let result = self.quick(f, x, y, z, n);
+            self.x.trust = trust;
+            result
+        } else {
+            self.quick_any(f, x, y, z, n)
+        };
+        self.left(&result);
+        self.depth = depth;
+        result
+    }
+
+    /// The first result of a call with at most three arguments, one level deeper (without double-counting Lua entries).
     #[inline]
     pub fn nested_quick(&mut self, f: Value, values: &[Value]) -> R<Value> {
         let depth = self.depth;
@@ -252,7 +307,11 @@ impl Vm {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
-        self.depth = depth + CALL;
+        self.depth = if self.is_lua_func(f) {
+            depth
+        } else {
+            depth + CALL
+        };
         self.entered(f);
         let (x, y, z, n) = (value(0), value(1), value(2), values.len() as u32);
         let result = if self.is_vouched() {

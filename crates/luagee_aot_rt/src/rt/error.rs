@@ -239,6 +239,17 @@ impl Vm {
         }
     }
 
+    /// Raises an already-built Lua string message at a site (or as a tail-call error when `tail` is true).
+    #[cold]
+    pub fn fail_value(&mut self, site: &Site, message: Value, tail: bool) -> Thrown {
+        let bytes = self.str_bytes(message);
+        if tail {
+            self.error(&*bytes)
+        } else {
+            self.fail(site, &*bytes)
+        }
+    }
+
     /// `verb a nil value`, naming operand `i` as the site writes it: `verb local 'x' (a nil value)`.
     #[cold]
     pub fn fail_on(&mut self, site: &Site, i: usize, verb: &str, value: Value) -> Thrown {
@@ -272,7 +283,13 @@ impl Vm {
                 let message = match kind {
                     Kind::Overflow => b"stack overflow".to_vec(),
                     Kind::CallsLoop => b"loop in __call".to_vec(),
-                    _ => self.not_called(site),
+                    _ => {
+                        let msg = self.not_called(site);
+                        if self.is_spent() {
+                            return Thrown;
+                        }
+                        msg
+                    }
                 };
                 let thrown = self.error(message);
                 if self.is_spent() {
@@ -322,15 +339,23 @@ impl Vm {
     }
 
     /// `attempt to call a nil value`, with the name the site has for the value.
-    fn not_called(&self, site: &Site) -> Vec<u8> {
+    fn not_called(&mut self, site: &Site) -> Vec<u8> {
         let kind = self.x.err.type_name();
         let name = self.operand(site, 0);
         let mut text = b"attempt to call ".to_vec();
         if name.is_empty() || name.starts_with(b"metamethod ") {
             text.extend_from_slice(format!("a {kind} value").as_bytes());
         } else {
+            // Charge canonical `error_name(ident.len())` matching `fail_on` and the interpreter's `name_error_with`.
+            let cost = name.iter().position(|&b| b == b' ').map_or(0, |space| {
+                let raw = &name[space + 2..name.len().saturating_sub(1)];
+                luagee_core::fuel::error_name(raw.len())
+            });
             text.extend_from_slice(name);
             text.extend_from_slice(format!(" (a {kind} value)").as_bytes());
+            if cost > 0 {
+                let _ = self.pay(cost);
+            }
         }
         text
     }

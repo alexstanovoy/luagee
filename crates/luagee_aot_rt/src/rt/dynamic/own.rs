@@ -125,6 +125,7 @@ impl Vm {
             }
             at += 1;
         }
+        let fixed_items = items.len();
         if form.open {
             // Where the list is as long as expected, its values are items like any other.
             let expected = (form.whole as usize).saturating_sub(items.len());
@@ -133,7 +134,11 @@ impl Vm {
             at = at.max(end);
         }
         let t = self.start_form(form, (class, index), &items);
-        for (i, at) in items.iter().enumerate() {
+        let before_numbered = keyed
+            .iter()
+            .find(|(at, _)| self.stack[*at].is_num())
+            .map_or(items.len(), |(_, before)| *before);
+        for (i, at) in items[..before_numbered].iter().enumerate() {
             self.put_item(t, i + 1, self.stack[*at])?;
         }
         let mut numbered = false;
@@ -152,7 +157,9 @@ impl Vm {
             for i in 0..more {
                 self.stray(t, Value::int(1), self.stack[at + i])?;
             }
-            self.extend(t, items.len(), at, more)?;
+            let last_keyed_before = keyed.last().map_or(0, |(_, before)| *before);
+            let pending = (fixed_items - last_keyed_before) % 50 + (items.len() - fixed_items);
+            self.extend(t, items.len(), pending, at, more)?;
         }
         Ok(t)
     }

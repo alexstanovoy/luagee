@@ -132,6 +132,7 @@ pub(crate) struct TableMoveCont {
 pub(crate) struct ForeachCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
+    pub(crate) from_tail: bool,
     pub(crate) site: CallSite,
     pub(crate) table: LocalHandle,
     pub(crate) func: SlotVal,
@@ -143,6 +144,7 @@ pub(crate) struct ForeachCont {
 pub(crate) struct ForeachiCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
+    pub(crate) from_tail: bool,
     pub(crate) table: LocalHandle,
     pub(crate) func: SlotVal,
     pub(crate) index: i64,
@@ -164,6 +166,7 @@ pub(crate) enum SortPhase {
 pub(crate) struct SortCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
+    pub(crate) from_tail: bool,
     pub(crate) site: CallSite,
     pub(crate) table: LocalHandle,
     pub(crate) comparator: SlotVal,
@@ -182,6 +185,7 @@ pub(crate) struct SortCont {
 pub(crate) struct GsubCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
+    pub(crate) from_tail: bool,
     pub(crate) site: CallSite,
     pub(crate) source_id: LocalHandle,
     pub(crate) pattern_id: LocalHandle,
@@ -666,26 +670,64 @@ impl Vm {
                 self.charge_fuel(luagee_core::fuel::STRING_COST)?;
                 accumulated = {
                     let mut vm = self.oom_root_guard(&[accumulated]);
-                    let mut hint = match accumulated {
-                        SlotVal::String(s) => vm.heap.string(s).len(),
-                        SlotVal::Number(_) => 24,
-                        _ => 0,
-                    };
+                    let mut total_len = 0usize;
+                    let mut num_buf = [0u8; 24];
                     for j in start_slot..end_slot {
-                        hint = hint.saturating_add(match vm.stack[j] {
-                            SlotVal::String(s) => vm.heap.string(s).len(),
-                            SlotVal::Number(_) => 24,
-                            _ => 0,
-                        });
+                        match vm.stack[j] {
+                            SlotVal::String(s) => {
+                                total_len = total_len.saturating_add(vm.heap.string(s).len());
+                            }
+                            SlotVal::Number(n) => {
+                                if let Some(digits) = number::format_int_bytes(n, &mut num_buf) {
+                                    total_len = total_len.saturating_add(digits.len());
+                                } else {
+                                    let text = vm.format_number(n)?;
+                                    total_len = total_len.saturating_add(text.len());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match accumulated {
+                        SlotVal::String(s) => {
+                            total_len = total_len.saturating_add(vm.heap.string(s).len());
+                        }
+                        SlotVal::Number(n) => {
+                            if let Some(digits) = number::format_int_bytes(n, &mut num_buf) {
+                                total_len = total_len.saturating_add(digits.len());
+                            } else {
+                                let text = vm.format_number(n)?;
+                                total_len = total_len.saturating_add(text.len());
+                            }
+                        }
+                        _ => {}
+                    }
+                    if total_len > vm.limits.string_length {
+                        return Err(vm.string_overflow());
                     }
                     vm.with_buf(|vm, buf| {
-                        if hint <= vm.limits.string_length {
-                            buf.reserve_exact(vm, hint)?;
-                        }
+                        buf.reserve_exact(vm, total_len)?;
+                        let append = |vm: &mut Vm, buf: &mut crate::vm::VmBuf, v: SlotVal| match v {
+                            SlotVal::String(_) => {
+                                let _ = buf.extend_value(vm, v)?;
+                                Ok(())
+                            }
+                            SlotVal::Number(n) => {
+                                let mut digits_buf = [0u8; 24];
+                                if let Some(digits) = number::format_int_bytes(n, &mut digits_buf) {
+                                    buf.extend(vm, digits)
+                                } else {
+                                    let text = number::format(n);
+                                    buf.extend(vm, text.as_bytes())
+                                }
+                            }
+                            _ => Ok(()),
+                        };
                         for j in start_slot..end_slot {
-                            buf.extend_value(vm, vm.stack[j])?;
+                            let v = vm.stack[j];
+                            append(vm, buf, v)?;
                         }
-                        buf.extend_value(vm, accumulated)?;
+                        append(vm, buf, accumulated)?;
                         vm.intern_string_value(buf.as_slice())
                     })?
                 };
@@ -753,7 +795,7 @@ impl Vm {
         want: i32,
         site: CallSite,
     ) -> Result<CallStep, LuaError> {
-        let next = self.begin_resumable_builtin(builtin, slot, count, want, site)?;
+        let next = self.begin_resumable_builtin(builtin, slot, count, want, site, false)?;
         Ok(self.run_trampoline(next)?.into_call_step())
     }
 
@@ -768,7 +810,7 @@ impl Vm {
         want: i32,
         site: CallSite,
     ) -> Result<ReturnStep, LuaError> {
-        let next = self.begin_resumable_builtin(builtin, slot, count, want, site)?;
+        let next = self.begin_resumable_builtin(builtin, slot, count, want, site, true)?;
         Ok(self.run_trampoline(next)?.into_return_step())
     }
 
@@ -780,6 +822,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         self.stack.truncate(slot + 1 + count);
         match builtin {
@@ -787,10 +830,18 @@ impl Vm {
             ResumableBuiltin::Xpcall => self.start_protected(slot, count, want, site, true),
             ResumableBuiltin::Tostring => self.start_tostring(slot, count, want, site),
             ResumableBuiltin::TableMove => self.start_table_move(slot, count, want, site),
-            ResumableBuiltin::TableForeach => self.start_table_foreach(slot, count, want, site),
-            ResumableBuiltin::TableForeachi => self.start_table_foreachi(slot, count, want, site),
-            ResumableBuiltin::TableSort => self.start_table_sort(slot, count, want, site),
-            ResumableBuiltin::StringGsub => self.start_string_gsub(slot, count, want, site),
+            ResumableBuiltin::TableForeach => {
+                self.start_table_foreach(slot, count, want, site, from_tail)
+            }
+            ResumableBuiltin::TableForeachi => {
+                self.start_table_foreachi(slot, count, want, site, from_tail)
+            }
+            ResumableBuiltin::TableSort => {
+                self.start_table_sort(slot, count, want, site, from_tail)
+            }
+            ResumableBuiltin::StringGsub => {
+                self.start_string_gsub(slot, count, want, site, from_tail)
+            }
         }
     }
 
@@ -987,6 +1038,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -997,6 +1049,7 @@ impl Vm {
         let cont = Box::new(ForeachCont {
             slot,
             want,
+            from_tail,
             site,
             table,
             func,
@@ -1063,6 +1116,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -1078,6 +1132,7 @@ impl Vm {
         let cont = Box::new(ForeachiCont {
             slot,
             want,
+            from_tail,
             table,
             func,
             index: 1,
@@ -1142,6 +1197,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         let (table, comparator) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -1159,7 +1215,8 @@ impl Vm {
         // Fast path: default `<` comparator with no metamethods stays completely allocation-free,
         // spilling seamlessly to `SortCont` only if an element triggers `__lt`.
         if comparator.is_nil() {
-            if let Some(spilled) = self.sort_default_fast(slot, want, site, table, n)? {
+            if let Some(mut spilled) = self.sort_default_fast(slot, want, site, table, n)? {
+                spilled.cont.from_tail = from_tail;
                 let scan_left = match spilled.cont.phase {
                     SortPhase::AfterScanRight => tbl_get(self, table, spilled.cont.i),
                     _ => SlotVal::Nil,
@@ -1192,6 +1249,7 @@ impl Vm {
         let cont = Box::new(SortCont {
             slot,
             want,
+            from_tail,
             site,
             table,
             comparator,
@@ -1272,6 +1330,7 @@ impl Vm {
                 cont: Box::new(SortCont {
                     slot,
                     want,
+                    from_tail: false,
                     site,
                     table,
                     comparator: SlotVal::Nil,
@@ -1767,6 +1826,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         let (source_id, pattern_id, replacement, max) =
             self.with_builtin_args(slot, count, site, |vm, args| {
@@ -1830,6 +1890,7 @@ impl Vm {
         let cont = Box::new(GsubCont {
             slot,
             want,
+            from_tail,
             site,
             source_id,
             pattern_id,
@@ -1981,13 +2042,38 @@ impl Vm {
 
     #[inline(never)]
     fn finish_gsub_cont(&mut self) -> Result<Trampoline, LuaError> {
-        let (site, source, pos) = match self.conts.last() {
+        let (site, source_id, source, pos, count) = match self.conts.last() {
             Some(Continuation {
                 kind: ContKind::StringGsub(g),
                 ..
-            }) => (g.site, self.heap.string_arc(g.source_id), g.pos),
+            }) => (
+                g.site,
+                g.source_id,
+                self.heap.string_arc(g.source_id),
+                g.pos,
+                g.count,
+            ),
             _ => unreachable!("expected StringGsub continuation"),
         };
+        if count == 0 {
+            if source.len() > self.limits.string_length {
+                let err = self.string_overflow();
+                return Err(self.locate_for_site(err, site));
+            }
+            let Some(Continuation {
+                kind: ContKind::StringGsub(g),
+                ..
+            }) = self.pop_cont()
+            else {
+                unreachable!("expected StringGsub continuation")
+            };
+            self.finish_builtin_results(
+                g.slot,
+                &[SlotVal::String(source_id), SlotVal::Number(0.0)],
+                g.want,
+            )?;
+            return Ok(Trampoline::Drive);
+        }
         let tail_start = pos.min(source.len());
         self.gsub_append_bytes(&source[tail_start..])
             .map_err(|e| self.locate_for_site(e, site))?;
@@ -2376,7 +2462,7 @@ impl Vm {
                         } => {
                             let builtin = *builtin;
                             state = self
-                                .begin_resumable_builtin(builtin, slot, count, want, site)
+                                .begin_resumable_builtin(builtin, slot, count, want, site, false)
                                 .map_err(|e| self.locate_for_site(e, site))?;
                         }
                         Function::Native { .. } => {
