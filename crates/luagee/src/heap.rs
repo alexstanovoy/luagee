@@ -161,40 +161,52 @@ struct PageMeta {
     min_generation: u32,
 }
 
-/// Objects of one kind, addressed by index across fixed-size pages (`PAGE_SIZE` slots per page)
-/// so empty interior pages can be returned to the OS allocator instead of being pinned by a single live tail slot.
-///
-/// Page 0 is stored inline so lookups of indices `0..PAGE_SIZE` execute a single pointer dereference;
-/// full pages `1..` live behind thin 8-byte `Option<Box<[Slot<T>; PAGE_SIZE]>>` pointers with zero inner bounds check.
+/// Cold paged-mode metadata boxed out of [`Arena`] so the inline `Arena` stays compact while keeping
+/// full `PAGE_SIZE` page pointers directly on `Arena` for single-indirection, zero-inner-bounds-check lookups.
 #[derive(Debug)]
-pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128> {
-    owner: u64,
-    /// Inline page 0 (`0..=PAGE_SIZE` slots; empty `Box<[]>` when reclaimed).
-    page0: Box<[Slot<T>]>,
-    /// Full pages `1..` stored as thin 8-byte pointers (`None` when empty or currently in `tail_page`).
-    full_pages: Vec<Option<Box<[Slot<T>; PAGE_SIZE]>>>,
-    /// At most one partially-grown page `p >= 1` (`0 < len < PAGE_SIZE`) when ceiling capped growth.
-    tail_page: Option<(u32, Box<[Slot<T>]>)>,
-    /// Cold per-page occupancy and generation-floor metadata (`meta.len()` is the logical page count).
+struct PagedArena<T, const PAGE_SIZE: usize> {
+    /// Per-page occupancy and generation-floor metadata (parallel to `Arena::full_pages`).
     meta: Vec<PageMeta>,
     /// Indices of deallocated interior pages (descending so lowest empty page is reused first).
     free_pages: Vec<u32>,
+    /// At most one partially-allocated active page (`0 < tail_page.len() < PAGE_SIZE`).
+    partial_page: Option<u32>,
+    /// Backing storage for `partial_page` (empty when `partial_page.is_none()`).
+    tail_page: Box<[Slot<T>]>,
+    /// Exact sum of slot counts across all live full and partial pages.
+    total_slots: usize,
+}
+
+/// Objects of one kind, addressed by index.
+///
+/// Arenas start in a contiguous flat `Vec<Slot<T>>` (up to `FLAT_MAX` slots while headroom allows) so hot VM
+/// lookups execute a single bounds check with zero indirection or branch misprediction. When an arena grows past
+/// `FLAT_MAX`, hits a tight memory ceiling where geometric doubling does not fit, or needs to reclaim an empty
+/// interior `PAGE_SIZE` page pinned by a later live object, it transitions in-place to fixed-size `PAGE_SIZE`
+/// pages (`full_pages`) so empty interior pages return to the OS allocator immediately.
+#[derive(Debug)]
+pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128> {
+    owner: u64,
+    /// Contiguous slot storage used in flat mode (`len == 0` once paged mode is active).
+    flat: Vec<Slot<T>>,
+    /// Direct fixed-size page directory used in paged mode (`len == 0` in flat mode; `None` for reclaimed or partial pages).
+    full_pages: Vec<Option<Box<[Slot<T>; PAGE_SIZE]>>>,
     /// Free slot indices ready to pop in `insert` (descending within each batch so lowest slot is reused first).
     free: Vec<u32>,
-    /// At most one partially-allocated active page (`0 < len < PAGE_SIZE`).
-    partial_page: Option<u32>,
-    /// Exact sum of `page.len()` across all live pages.
-    total_slots: usize,
+    /// Out-of-line paged metadata (`None` in flat mode, `Some` once transitioned to paged mode).
+    paged: Option<Box<PagedArena<T, PAGE_SIZE>>>,
     /// The objects held.
     objects: usize,
-    /// Highest generation seen in any truncated tail page; newly appended pages start above it.
-    min_generation: u32,
     /// How far a collection's sweep got in logical slot space: an object made below it is born unmarked, at or above
     /// it (all of the arena while marking, or before the sweep reaches the arena) born marked, so that the sweep
     /// spares it. `usize::MAX` when no collection runs.
     swept: usize,
     /// Exact count of allocated slots remaining at or past `swept` during a collection.
     unswept_slots: usize,
+    /// Highest generation seen in any truncated tail slot or dropped tail page; newly appended slots start at/above it.
+    min_generation: u32,
+    /// Retired (exhausted-generation) slots while in flat mode.
+    flat_retired: u32,
 }
 
 impl<T, const PAGE_SIZE: usize> Default for Arena<T, PAGE_SIZE> {
@@ -206,7 +218,12 @@ impl<T, const PAGE_SIZE: usize> Default for Arena<T, PAGE_SIZE> {
 impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     pub(crate) const SHIFT: u32 = PAGE_SIZE.trailing_zeros();
     pub(crate) const PAGE_MASK: usize = PAGE_SIZE - 1;
-    const PAGE_HEADER_BYTES: usize = 24;
+    const PAGE_HEADER_BYTES: usize = 16;
+    const FLAT_MAX: usize = if PAGE_SIZE >= 128 {
+        PAGE_SIZE * 64
+    } else {
+        PAGE_SIZE * 8
+    };
 
     pub(crate) fn new(owner: u64) -> Self {
         const {
@@ -214,153 +231,140 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         }
         Arena {
             owner,
-            page0: Box::new([]),
+            flat: Vec::new(),
             full_pages: Vec::new(),
-            tail_page: None,
-            meta: Vec::new(),
-            free_pages: Vec::new(),
             free: Vec::new(),
-            partial_page: None,
-            total_slots: 0,
+            paged: None,
             objects: 0,
-            min_generation: 0,
             swept: usize::MAX,
             unswept_slots: 0,
+            min_generation: 0,
+            flat_retired: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_flat(&self) -> bool {
+        self.paged.is_none()
+    }
+
+    #[inline(always)]
+    fn total_slots(&self) -> usize {
+        match self.paged.as_deref() {
+            None => self.flat.len(),
+            Some(p) => p.total_slots,
+        }
+    }
+
+    #[inline(always)]
+    fn page_len(&self, p: usize) -> usize {
+        if self.full_pages[p].is_some() {
+            PAGE_SIZE
+        } else if let Some(paged) = self.paged.as_deref()
+            && paged.partial_page == Some(p as u32)
+        {
+            paged.tail_page.len()
+        } else {
+            0
         }
     }
 
     #[inline(always)]
     fn slot_ref(&self, idx: usize) -> &Slot<T> {
-        if idx < PAGE_SIZE {
-            &self.page0[idx]
+        if let Some(slot) = self.flat.get(idx) {
+            slot
+        } else if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
+            &page[idx & Self::PAGE_MASK]
         } else {
-            self.slot_ref_extra(idx)
+            self.slot_ref_tail(idx)
         }
     }
 
     #[inline(always)]
-    fn slot_ref_extra(&self, idx: usize) -> &Slot<T> {
-        let p = (idx >> Self::SHIFT) - 1;
-        let o = idx & Self::PAGE_MASK;
-        if let Some(page) = self.full_pages[p].as_deref() {
-            &page[o]
+    fn slot_ref_paged_first(&self, idx: usize) -> &Slot<T> {
+        if let Some(Some(page)) = self.full_pages.get(idx >> Self::SHIFT) {
+            &page[idx & Self::PAGE_MASK]
+        } else if let Some(slot) = self.flat.get(idx) {
+            slot
         } else {
-            self.slot_ref_tail(o)
+            self.slot_ref_tail(idx)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn slot_ref_tail(&self, o: usize) -> &Slot<T> {
-        &self.tail_page.as_ref().expect("live tail page").1[o]
+    fn slot_ref_tail(&self, idx: usize) -> &Slot<T> {
+        let paged = self.paged.as_deref().expect("live paged arena");
+        debug_assert_eq!(paged.partial_page, Some((idx >> Self::SHIFT) as u32));
+        &paged.tail_page[idx & Self::PAGE_MASK]
     }
 
     #[inline(always)]
     fn slot_mut(&mut self, idx: usize) -> &mut Slot<T> {
-        if idx < PAGE_SIZE {
-            &mut self.page0[idx]
+        if idx < self.flat.len() {
+            &mut self.flat[idx]
+        } else if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
+            &mut page[idx & Self::PAGE_MASK]
         } else {
-            self.slot_mut_extra(idx)
+            Self::slot_mut_tail(&mut self.paged, idx)
         }
     }
 
     #[inline(always)]
-    fn slot_mut_extra(&mut self, idx: usize) -> &mut Slot<T> {
-        let p = (idx >> Self::SHIFT) - 1;
-        let o = idx & Self::PAGE_MASK;
-        if let Some(page) = self.full_pages[p].as_deref_mut() {
-            &mut page[o]
+    fn slot_mut_paged_first(&mut self, idx: usize) -> &mut Slot<T> {
+        if let Some(Some(page)) = self.full_pages.get_mut(idx >> Self::SHIFT) {
+            &mut page[idx & Self::PAGE_MASK]
+        } else if idx < self.flat.len() {
+            &mut self.flat[idx]
         } else {
-            Self::slot_mut_tail(&mut self.tail_page, o)
+            Self::slot_mut_tail(&mut self.paged, idx)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn slot_mut_tail(tail_page: &mut Option<(u32, Box<[Slot<T>]>)>, o: usize) -> &mut Slot<T> {
-        &mut tail_page.as_mut().expect("live tail page").1[o]
+    fn slot_mut_tail(
+        paged: &mut Option<Box<PagedArena<T, PAGE_SIZE>>>,
+        idx: usize,
+    ) -> &mut Slot<T> {
+        let paged = paged.as_deref_mut().expect("live paged arena");
+        debug_assert_eq!(paged.partial_page, Some((idx >> Self::SHIFT) as u32));
+        &mut paged.tail_page[idx & Self::PAGE_MASK]
     }
 
     #[inline(always)]
     fn try_slot_ref(&self, idx: usize) -> Option<&Slot<T>> {
-        if idx < PAGE_SIZE {
-            self.page0.get(idx)
+        if self.paged.is_none() {
+            self.flat.get(idx)
         } else {
             let p = idx >> Self::SHIFT;
             let o = idx & Self::PAGE_MASK;
-            if let Some(Some(page)) = self.full_pages.get(p - 1) {
+            if let Some(Some(page)) = self.full_pages.get(p) {
                 Some(&page[o])
-            } else if let Some((tp, ref slice)) = self.tail_page
-                && tp as usize == p
-            {
-                slice.get(o)
             } else {
-                None
+                let paged = self.paged.as_deref()?;
+                (paged.partial_page == Some(p as u32))
+                    .then(|| paged.tail_page.get(o))
+                    .flatten()
             }
         }
     }
 
     #[inline(always)]
     fn try_slot_mut(&mut self, idx: usize) -> Option<&mut Slot<T>> {
-        if idx < PAGE_SIZE {
-            self.page0.get_mut(idx)
+        if self.paged.is_none() {
+            self.flat.get_mut(idx)
         } else {
             let p = idx >> Self::SHIFT;
             let o = idx & Self::PAGE_MASK;
-            if let Some(Some(page)) = self.full_pages.get_mut(p - 1) {
+            if let Some(Some(page)) = self.full_pages.get_mut(p) {
                 Some(&mut page[o])
-            } else if let Some((tp, ref mut slice)) = self.tail_page
-                && tp as usize == p
-            {
-                slice.get_mut(o)
             } else {
-                None
+                let paged = self.paged.as_deref_mut()?;
+                (paged.partial_page == Some(p as u32))
+                    .then(|| paged.tail_page.get_mut(o))
+                    .flatten()
             }
-        }
-    }
-
-    #[inline]
-    fn page_len(&self, p: usize) -> usize {
-        if p == 0 {
-            self.page0.len()
-        } else if self.full_pages[p - 1].is_some() {
-            PAGE_SIZE
-        } else if let Some((tp, ref slice)) = self.tail_page
-            && tp as usize == p
-        {
-            slice.len()
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    fn page_slice(&self, p: usize) -> &[Slot<T>] {
-        if p == 0 {
-            &self.page0
-        } else if let Some(page) = self.full_pages[p - 1].as_deref() {
-            page
-        } else if let Some((tp, ref slice)) = self.tail_page
-            && tp as usize == p
-        {
-            slice
-        } else {
-            &[]
-        }
-    }
-
-    #[inline]
-    fn page_slice_mut(&mut self, p: usize) -> &mut [Slot<T>] {
-        if p == 0 {
-            &mut self.page0
-        } else if let Some(page) = self.full_pages[p - 1].as_deref_mut() {
-            page
-        } else if let Some((tp, ref mut slice)) = self.tail_page
-            && tp as usize == p
-        {
-            slice
-        } else {
-            &mut []
         }
     }
 
@@ -380,43 +384,107 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         Self::make_empty_slots(PAGE_SIZE, min_generation)
             .try_into()
             .ok()
-            .expect("full page has exact PAGE_SIZE slots")
+            .expect("exact PAGE_SIZE slice converts to fixed array")
+    }
+
+    fn grow_flat(&mut self, growth: usize) {
+        let old_len = self.flat.len();
+        let new_len = old_len + growth;
+        let min_gen = self.min_generation;
+        self.flat.reserve_exact(growth);
+        for _ in 0..growth {
+            self.flat.push(Slot {
+                object: None,
+                color: Color::White,
+                generation: min_gen,
+            });
+        }
+        if self.swept != usize::MAX && old_len >= self.swept {
+            self.unswept_slots += growth;
+        }
+        if self.free.capacity() < self.free.len() + growth {
+            self.free.reserve_exact(growth);
+        }
+        for idx in (old_len..new_len).rev() {
+            self.free
+                .push(u32::try_from(idx).expect("an arena holds fewer than 2^32 objects"));
+        }
+    }
+
+    fn split_flat_to_pages_with_cap(&mut self, cap: usize) {
+        debug_assert!(self.paged.is_none());
+        let flat = std::mem::take(&mut self.flat);
+        let total = flat.len();
+        let num_pages = total.div_ceil(PAGE_SIZE);
+        let cap = cap.max(num_pages);
+        let mut full_pages = Vec::with_capacity(cap);
+        let mut meta = Vec::with_capacity(cap);
+        let mut partial_page = None;
+        let mut tail_page: Box<[Slot<T>]> = Box::new([]);
+        let mut iter = flat.into_iter();
+        for p in 0..num_pages {
+            let chunk_len = (total - (p << Self::SHIFT)).min(PAGE_SIZE);
+            let mut page_vec = Vec::with_capacity(chunk_len);
+            let mut objs = 0u16;
+            let mut ret = 0u16;
+            for _ in 0..chunk_len {
+                let slot = iter.next().expect("exact chunk count");
+                if slot.object.is_some() {
+                    objs += 1;
+                } else if slot.generation == u32::MAX {
+                    ret += 1;
+                }
+                page_vec.push(slot);
+            }
+            if chunk_len == PAGE_SIZE {
+                let arr: Box<[Slot<T>; PAGE_SIZE]> = page_vec
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .expect("exact PAGE_SIZE chunk");
+                full_pages.push(Some(arr));
+            } else {
+                full_pages.push(None);
+                partial_page = Some(p as u32);
+                tail_page = page_vec.into_boxed_slice();
+            }
+            meta.push(PageMeta {
+                objects: objs,
+                retired: ret,
+                min_generation: self.min_generation,
+            });
+        }
+        self.flat_retired = 0;
+        self.full_pages = full_pages;
+        self.paged = Some(Box::new(PagedArena {
+            meta,
+            free_pages: Vec::new(),
+            partial_page,
+            tail_page,
+            total_slots: total,
+        }));
     }
 
     fn grow_page(&mut self, p: usize, growth: usize) {
         let base = p << Self::SHIFT;
-        let old_len = self.page_len(p);
+        let paged = self.paged.as_deref_mut().expect("paged mode active");
+        let old_len = if paged.partial_page == Some(p as u32) {
+            paged.tail_page.len()
+        } else {
+            debug_assert!(self.full_pages[p].is_none());
+            0
+        };
         let new_len = old_len + growth;
-        let min_gen = self.meta[p].min_generation;
-        if p == 0 {
-            if old_len == 0 {
-                self.page0 = Self::make_empty_slots(new_len, min_gen);
-            } else {
-                let old = std::mem::replace(&mut self.page0, Box::new([]));
-                let mut vec = old.into_vec();
-                vec.reserve_exact(growth);
-                for _ in 0..growth {
-                    vec.push(Slot {
-                        object: None,
-                        color: Color::White,
-                        generation: min_gen,
-                    });
-                }
-                self.page0 = vec.into_boxed_slice();
-            }
-        } else if old_len == 0 {
+        let min_gen = paged.meta[p].min_generation;
+        if old_len == 0 {
             if new_len == PAGE_SIZE {
-                self.full_pages[p - 1] = Some(Self::make_full_page(min_gen));
+                self.full_pages[p] = Some(Self::make_full_page(min_gen));
             } else {
-                debug_assert!(self.tail_page.is_none());
-                self.tail_page = Some((p as u32, Self::make_empty_slots(new_len, min_gen)));
+                paged.tail_page = Self::make_empty_slots(new_len, min_gen);
+                paged.partial_page = Some(p as u32);
             }
         } else {
-            let (tp, old) = self
-                .tail_page
-                .take()
-                .expect("partial page lives in tail_page");
-            debug_assert_eq!(tp as usize, p);
+            let old = std::mem::replace(&mut paged.tail_page, Box::new([]));
             let mut vec = old.into_vec();
             vec.reserve_exact(growth);
             for _ in 0..growth {
@@ -426,20 +494,20 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                     generation: min_gen,
                 });
             }
-            let boxed = vec.into_boxed_slice();
             if new_len == PAGE_SIZE {
-                self.full_pages[p - 1] = Some(
-                    boxed
-                        .try_into()
-                        .ok()
-                        .expect("promoted tail page has exact PAGE_SIZE slots"),
-                );
+                let arr: Box<[Slot<T>; PAGE_SIZE]> = vec
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .expect("exact PAGE_SIZE promotion");
+                self.full_pages[p] = Some(arr);
+                paged.partial_page = None;
             } else {
-                self.tail_page = Some((tp, boxed));
+                paged.tail_page = vec.into_boxed_slice();
+                paged.partial_page = Some(p as u32);
             }
         }
-        self.total_slots += growth;
-        self.partial_page = (new_len < PAGE_SIZE).then_some(p as u32);
+        paged.total_slots += growth;
         if self.swept != usize::MAX && base + old_len >= self.swept {
             self.unswept_slots += growth;
         }
@@ -453,18 +521,19 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     }
 
     fn append_page_slot(&mut self) -> usize {
-        if self.meta.is_empty() {
-            self.meta.reserve_exact(1);
+        let min_gen = self.min_generation;
+        let paged = self.paged.as_deref_mut().expect("paged mode active");
+        if paged.meta.is_empty() {
+            paged.meta.reserve_exact(1);
+            self.full_pages.reserve_exact(1);
         }
-        let p = self.meta.len();
-        self.meta.push(PageMeta {
+        let p = paged.meta.len();
+        paged.meta.push(PageMeta {
             objects: 0,
             retired: 0,
-            min_generation: self.min_generation,
+            min_generation: min_gen,
         });
-        if p >= 1 {
-            self.full_pages.push(None);
-        }
+        self.full_pages.push(None);
         p
     }
 
@@ -472,18 +541,42 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     #[cold]
     #[inline(never)]
     fn alloc_fallback_slot(&mut self) -> u32 {
-        if let Some(p) = self.partial_page {
-            let p = p as usize;
-            let old_len = self.page_len(p);
-            let growth = old_len.min(PAGE_SIZE - old_len).max(1);
-            self.grow_page(p, growth);
-        } else if let Some(p) = self.free_pages.pop() {
-            self.grow_page(p as usize, PAGE_SIZE);
+        if self.is_flat() {
+            let len = self.flat.len();
+            if len < Self::FLAT_MAX {
+                let growth = if len == 0 {
+                    4
+                } else {
+                    len.min(Self::FLAT_MAX - len)
+                };
+                self.grow_flat(growth);
+            } else {
+                let num_pages = len.div_ceil(PAGE_SIZE);
+                self.split_flat_to_pages_with_cap(num_pages + 1);
+                let p = self.append_page_slot();
+                self.grow_page(p, PAGE_SIZE);
+            }
         } else {
-            let first = self.meta.is_empty();
-            let p = self.append_page_slot();
-            let growth = if first { 4 } else { PAGE_SIZE };
-            self.grow_page(p, growth);
+            let (partial, free_p, first) = {
+                let paged = self.paged.as_deref_mut().expect("paged mode active");
+                (
+                    paged.partial_page,
+                    paged.free_pages.pop(),
+                    paged.meta.is_empty(),
+                )
+            };
+            if let Some(p) = partial {
+                let p = p as usize;
+                let old_len = self.page_len(p);
+                let growth = old_len.min(PAGE_SIZE - old_len).max(1);
+                self.grow_page(p, growth);
+            } else if let Some(p) = free_p {
+                self.grow_page(p as usize, PAGE_SIZE);
+            } else {
+                let p = self.append_page_slot();
+                let growth = if first { 4 } else { PAGE_SIZE };
+                self.grow_page(p, growth);
+            }
         }
         self.free.pop().expect("fallback growth pushed free slots")
     }
@@ -497,9 +590,38 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             None => self.alloc_fallback_slot(),
         };
         let i = idx as usize;
-        let p = i >> Self::SHIFT;
         let swept = self.swept;
-        let slot = self.slot_mut(i);
+        if i < self.flat.len() {
+            let slot = &mut self.flat[i];
+            let generation = slot.generation + 1;
+            *slot = Slot {
+                object: Some(object),
+                color: if i >= swept {
+                    Color::Black
+                } else {
+                    Color::White
+                },
+                generation,
+            };
+            LocalHandle::new(generation, idx)
+        } else {
+            self.insert_paged(idx, object)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_paged(&mut self, idx: u32, object: T) -> LocalHandle {
+        let i = idx as usize;
+        let p = i >> Self::SHIFT;
+        let o = i & Self::PAGE_MASK;
+        let swept = self.swept;
+        let paged = self.paged.as_deref_mut().expect("paged mode active");
+        let slot = if let Some(page) = self.full_pages[p].as_deref_mut() {
+            &mut page[o]
+        } else {
+            &mut paged.tail_page[o]
+        };
         let generation = slot.generation + 1;
         *slot = Slot {
             object: Some(object),
@@ -510,7 +632,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             },
             generation,
         };
-        self.meta[p].objects += 1;
+        paged.meta[p].objects += 1;
         LocalHandle::new(generation, idx)
     }
 
@@ -524,10 +646,10 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// `reserve_bytes` in `memory` and `gc_alloc`, and checks only the true physical increase (`extra + growth * slot`)
     /// against `ceiling - total_memory` so already-counted empty arena slots are never double-counted.
     ///
-    /// Page 0 grows geometrically (`4 -> 8 -> ... -> PAGE_SIZE`); subsequent pages allocate one `PAGE_SIZE` chunk at a
-    /// time (or fewer slots near `ceiling`) with zero relocation of existing pages. When a partial page's growth is
-    /// capped below doubling, the copy of its existing slots is paid first:
-    /// `1 + copied / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not fit, or the fuel does not pay,
+    /// Small arenas grow geometrically inside `flat` up to `FLAT_MAX`; once an arena exceeds `FLAT_MAX` or doubling
+    /// would not fit remaining ceiling headroom, it transitions to fixed-size `PAGE_SIZE` pages with zero future
+    /// relocation of existing pages. Any capped relocation or flat-to-paged split pays its copy fuel first:
+    /// `1 + copied / (SLOT_BYTES * VALUES_PER_FUEL)`. When even one slot does not fit, or fuel does not pay,
     /// nothing is allocated, counted or spent beyond the fuel.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve(
@@ -546,76 +668,155 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             .and_then(|room| room.checked_sub(extra))
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         if self.free.is_empty() {
-            let (partial, existing_len, wanted, header_extra) = if let Some(p) = self.partial_page {
-                let p = p as usize;
-                let len = self.page_len(p);
-                (Some(p), len, len.min(PAGE_SIZE - len), 0usize)
-            } else if !self.free_pages.is_empty() {
-                (None, 0, PAGE_SIZE, 0usize)
-            } else {
-                let first = self.meta.is_empty();
-                let wanted = if first { 4 } else { PAGE_SIZE };
-                let header_extra = if first {
-                    Self::PAGE_HEADER_BYTES
-                } else if self.meta.len() == self.meta.capacity() {
-                    self.meta
-                        .capacity()
-                        .max(1)
-                        .saturating_mul(Self::PAGE_HEADER_BYTES)
-                } else {
-                    0
-                };
-                (None, 0, wanted, header_extra)
-            };
-            let room_after_hdr = room
-                .checked_sub(header_extra)
-                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
             let free_cap = self.free.capacity();
             let cost_for = |n: usize| -> usize {
                 let free_add = n.saturating_sub(free_cap).saturating_mul(4);
                 n.saturating_mul(slot).saturating_add(free_add)
             };
-            let max_fit = if cost_for(1) > room_after_hdr {
-                0
-            } else {
-                let mut hi = wanted.min(room_after_hdr / slot);
-                while hi > 0 && cost_for(hi) > room_after_hdr {
-                    hi -= 1;
-                }
-                hi
-            };
-            let growth = if max_fit >= wanted {
-                wanted
-            } else if max_fit == 0 {
-                0
-            } else {
-                // Leave half the remaining headroom for sibling arenas so multi-arena workloads
-                // do not starve another arena near the ceiling.
-                let shared = (room_after_hdr / 2) / (slot + 4);
-                if shared > 0 {
-                    shared.min(max_fit)
+            let pick_growth = |wanted: usize, room_avail: usize| -> usize {
+                let max_fit = if cost_for(1) > room_avail {
+                    0
                 } else {
-                    max_fit
+                    let mut hi = wanted.min(room_avail / slot);
+                    while hi > 0 && cost_for(hi) > room_avail {
+                        hi -= 1;
+                    }
+                    hi
+                };
+                if max_fit >= wanted {
+                    wanted
+                } else if max_fit == 0 {
+                    0
+                } else {
+                    // Leave half the remaining headroom for sibling arenas so multi-arena workloads
+                    // do not starve another arena near the ceiling.
+                    let shared = (room_avail / 2) / (slot + 4);
+                    if shared > 0 {
+                        shared.min(max_fit)
+                    } else {
+                        max_fit
+                    }
                 }
             };
-            if growth == 0 {
-                return Err(LuaError::Limit(crate::Limit::Memory));
-            }
-            if existing_len > 0 && growth < wanted {
-                let copied = existing_len
-                    .checked_mul(slot)
-                    .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-                fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
-                    .map_err(LuaError::Limit)?;
-            }
-            let target_page = if let Some(p) = partial {
-                p
-            } else if let Some(p) = self.free_pages.pop() {
-                p as usize
+
+            if self.is_flat() {
+                let len = self.flat.len();
+                if len < PAGE_SIZE {
+                    let wanted = if len == 0 {
+                        4
+                    } else {
+                        len.min(PAGE_SIZE - len)
+                    };
+                    let growth = pick_growth(wanted, room);
+                    if growth == 0 {
+                        return Err(LuaError::Limit(crate::Limit::Memory));
+                    }
+                    if len > 0 && growth < wanted {
+                        let copied = len
+                            .checked_mul(slot)
+                            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                        fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
+                            .map_err(LuaError::Limit)?;
+                    }
+                    self.grow_flat(growth);
+                } else {
+                    let flat_wanted = if len < Self::FLAT_MAX {
+                        let step = if len < 1024 {
+                            len
+                        } else {
+                            (len / 4).next_multiple_of(PAGE_SIZE).max(PAGE_SIZE)
+                        };
+                        step.min(Self::FLAT_MAX - len)
+                    } else {
+                        0
+                    };
+                    if flat_wanted > 0 && cost_for(flat_wanted) <= room / 4 {
+                        self.grow_flat(flat_wanted);
+                    } else {
+                        let num_pages = len.div_ceil(PAGE_SIZE);
+                        let partial_rem = len & Self::PAGE_MASK;
+                        let need_new_page = partial_rem == 0;
+                        let total_pages = num_pages + usize::from(need_new_page);
+                        let header_extra = total_pages.saturating_mul(Self::PAGE_HEADER_BYTES);
+                        let room_after_hdr = room
+                            .checked_sub(header_extra)
+                            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                        let wanted = if need_new_page {
+                            PAGE_SIZE
+                        } else {
+                            PAGE_SIZE - partial_rem
+                        };
+                        let growth = pick_growth(wanted, room_after_hdr);
+                        if growth == 0 {
+                            return Err(LuaError::Limit(crate::Limit::Memory));
+                        }
+                        if growth < wanted {
+                            let copied = len
+                                .checked_mul(slot)
+                                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                            fuel.spend(
+                                1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64,
+                            )
+                            .map_err(LuaError::Limit)?;
+                        }
+                        self.split_flat_to_pages_with_cap(total_pages);
+                        let target_page = if need_new_page {
+                            self.append_page_slot()
+                        } else {
+                            num_pages - 1
+                        };
+                        self.grow_page(target_page, growth);
+                    }
+                }
             } else {
-                self.append_page_slot()
-            };
-            self.grow_page(target_page, growth);
+                let (partial, existing_len, wanted, header_extra) = {
+                    let paged = self.paged.as_deref().expect("paged mode active");
+                    if let Some(p) = paged.partial_page {
+                        let p = p as usize;
+                        let len = paged.tail_page.len();
+                        (Some(p), len, len.min(PAGE_SIZE - len), 0usize)
+                    } else if !paged.free_pages.is_empty() {
+                        (None, 0, PAGE_SIZE, 0usize)
+                    } else {
+                        let first = paged.meta.is_empty();
+                        let wanted = if first { 4 } else { PAGE_SIZE };
+                        let header_extra = if first {
+                            Self::PAGE_HEADER_BYTES
+                        } else if paged.meta.len() == paged.meta.capacity() {
+                            paged
+                                .meta
+                                .capacity()
+                                .max(1)
+                                .saturating_mul(Self::PAGE_HEADER_BYTES)
+                        } else {
+                            0
+                        };
+                        (None, 0, wanted, header_extra)
+                    }
+                };
+                let room_after_hdr = room
+                    .checked_sub(header_extra)
+                    .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                let growth = pick_growth(wanted, room_after_hdr);
+                if growth == 0 {
+                    return Err(LuaError::Limit(crate::Limit::Memory));
+                }
+                if existing_len > 0 && growth < wanted {
+                    let copied = existing_len
+                        .checked_mul(slot)
+                        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+                    fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
+                        .map_err(LuaError::Limit)?;
+                }
+                let target_page = if let Some(p) = partial {
+                    p
+                } else if let Some(p) = self.paged.as_deref_mut().expect("paged").free_pages.pop() {
+                    p as usize
+                } else {
+                    self.append_page_slot()
+                };
+                self.grow_page(target_page, growth);
+            }
         }
         *memory = memory.saturating_add(reserve_bytes);
         *gc_alloc = gc_alloc.saturating_add(reserve_bytes);
@@ -648,7 +849,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// evicted object. Sweep will later visit the empty `White` slot as a no-op.
     pub(crate) fn evict_condemned(&mut self, id: LocalHandle) -> T {
         let index = id.index() as usize;
-        let p = index >> Self::SHIFT;
         debug_assert!(index >= self.swept);
         let (object, gen_val) = {
             let slot = self.slot_mut(index);
@@ -660,11 +860,23 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             )
         };
         self.objects -= 1;
-        self.meta[p].objects -= 1;
-        if gen_val < u32::MAX {
-            self.free.push(index as u32);
-        } else {
-            self.meta[p].retired += 1;
+        match self.paged.as_deref_mut() {
+            None => {
+                if gen_val < u32::MAX {
+                    self.free.push(index as u32);
+                } else {
+                    self.flat_retired += 1;
+                }
+            }
+            Some(paged) => {
+                let p = index >> Self::SHIFT;
+                paged.meta[p].objects -= 1;
+                if gen_val < u32::MAX {
+                    self.free.push(index as u32);
+                } else {
+                    paged.meta[p].retired += 1;
+                }
+            }
         }
         object
     }
@@ -690,6 +902,67 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             return None;
         }
         slot.object.as_mut()
+    }
+
+    /// Direct flat-mode read for leaf VM hot loops that already verified `is_flat()`.
+    /// Contains zero returning slow-path calls so LLVM keeps hot interpreter state in registers.
+    #[inline(always)]
+    pub(crate) fn get_flat(&self, id: LocalHandle) -> &T {
+        let slot = &self.flat[id.index() as usize];
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
+        match slot.object.as_ref() {
+            Some(object) => object,
+            None => stale_internal_handle(),
+        }
+    }
+
+    /// Direct flat-mode write for leaf VM hot loops that already verified `is_flat()`.
+    #[inline(always)]
+    pub(crate) fn get_flat_mut(&mut self, id: LocalHandle) -> &mut T {
+        let slot = &mut self.flat[id.index() as usize];
+        if slot.generation != id.generation() {
+            stale_internal_handle();
+        }
+        match slot.object.as_mut() {
+            Some(object) => object,
+            None => stale_internal_handle(),
+        }
+    }
+
+    /// Const-specialized read for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: paged-first lookup).
+    #[inline(always)]
+    pub(crate) fn get_mode<const FLAT: bool>(&self, id: LocalHandle) -> &T {
+        if FLAT {
+            self.get_flat(id)
+        } else {
+            let slot = self.slot_ref_paged_first(id.index() as usize);
+            if slot.generation != id.generation() {
+                stale_internal_handle();
+            }
+            match slot.object.as_ref() {
+                Some(object) => object,
+                None => stale_internal_handle(),
+            }
+        }
+    }
+
+    /// Const-specialized write for `run_hot_loop::<FLAT>` (`true`: direct flat slice, `false`: paged-first lookup).
+    #[inline(always)]
+    pub(crate) fn get_mode_mut<const FLAT: bool>(&mut self, id: LocalHandle) -> &mut T {
+        if FLAT {
+            self.get_flat_mut(id)
+        } else {
+            let slot = self.slot_mut_paged_first(id.index() as usize);
+            if slot.generation != id.generation() {
+                stale_internal_handle();
+            }
+            match slot.object.as_mut() {
+                Some(object) => object,
+                None => stale_internal_handle(),
+            }
+        }
     }
 
     #[inline(always)]
@@ -783,12 +1056,12 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// A collection starts: from now on, objects are born marked until the sweep passes them.
     pub(crate) fn begin_collection(&mut self) {
         self.swept = 0;
-        self.unswept_slots = self.total_slots;
+        self.unswept_slots = self.total_slots();
     }
 
     /// Aborts an in-progress `Phase::Marking` cycle without sweeping any objects, resetting all marks to `White`.
     pub(crate) fn abort_marking(&mut self) {
-        for slot in self.page0.iter_mut() {
+        for slot in &mut self.flat {
             slot.color = Color::White;
         }
         for page in self.full_pages.iter_mut().flatten() {
@@ -796,8 +1069,8 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                 slot.color = Color::White;
             }
         }
-        if let Some((_, ref mut slice)) = self.tail_page {
-            for slot in slice.iter_mut() {
+        if let Some(paged) = self.paged.as_deref_mut() {
+            for slot in paged.tail_page.iter_mut() {
                 slot.color = Color::White;
             }
         }
@@ -829,18 +1102,59 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             usize::MAX,
             "a sweep runs only during a collection"
         );
+        if self.is_flat() {
+            let start = self.swept.min(self.flat.len());
+            let end = self.flat.len().min(start.saturating_add(budget));
+            let mut kept = 0usize;
+            let mut freed_count = 0usize;
+            let free_start = self.free.len();
+            for (delta, slot) in self.flat[start..end].iter_mut().enumerate() {
+                let idx = start + delta;
+                debug_assert_ne!(
+                    slot.color,
+                    Color::Gray,
+                    "marking finishes with no gray objects before sweeping"
+                );
+                if std::mem::replace(&mut slot.color, Color::White) != Color::White {
+                    kept += slot.object.as_ref().map_or(0, |object| size(idx, object));
+                } else if let Some(object) = slot.object.take() {
+                    self.objects -= 1;
+                    freed_count += 1;
+                    if slot.generation < u32::MAX {
+                        self.free.push(idx as u32);
+                    } else {
+                        self.flat_retired += 1;
+                    }
+                    freed(idx as u32, object);
+                }
+            }
+            self.free[free_start..].reverse();
+            let walked = end - start;
+            self.swept = end;
+            self.unswept_slots = self.unswept_slots.saturating_sub(walked);
+            return (kept, walked, freed_count);
+        }
         let mut cursor = self.swept;
         let mut walked = 0usize;
         let mut kept = 0usize;
         let mut freed_count = 0usize;
         let free_start = self.free.len();
-        let total_pages = self.meta.len();
+        let paged = self.paged.as_deref_mut().expect("paged mode active");
+        let total_pages = self.full_pages.len();
         while walked < budget {
             let p = cursor >> Self::SHIFT;
             if p >= total_pages {
                 break;
             }
-            let page_len = self.page_len(p);
+            let page: &mut [Slot<T>] = if let Some(full) = self.full_pages[p].as_deref_mut() {
+                &mut full[..]
+            } else if paged.partial_page == Some(p as u32) {
+                &mut paged.tail_page[..]
+            } else {
+                cursor = (p + 1) << Self::SHIFT;
+                continue;
+            };
+            let page_len = page.len();
             let o = cursor & Self::PAGE_MASK;
             if o >= page_len {
                 cursor = (p + 1) << Self::SHIFT;
@@ -849,13 +1163,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             let end_o = page_len.min(o.saturating_add(budget - walked));
             let mut page_freed = 0u16;
             let mut page_retired = 0u16;
-            let page: &mut [Slot<T>] = if p == 0 {
-                &mut self.page0
-            } else if let Some(full) = self.full_pages[p - 1].as_deref_mut() {
-                full
-            } else {
-                &mut self.tail_page.as_mut().expect("tail page").1
-            };
             for (delta_o, slot) in page[o..end_o].iter_mut().enumerate() {
                 let idx = (p << Self::SHIFT) | (o + delta_o);
                 debug_assert_ne!(
@@ -878,8 +1185,8 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                     freed(idx as u32, object);
                 }
             }
-            self.meta[p].objects -= page_freed;
-            self.meta[p].retired += page_retired;
+            paged.meta[p].objects -= page_freed;
+            paged.meta[p].retired += page_retired;
             let step = end_o - o;
             walked += step;
             cursor = if end_o == page_len {
@@ -904,7 +1211,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Total allocated slot count across all live pages.
     #[cfg(test)]
     pub(crate) fn slot_capacity(&self) -> usize {
-        self.total_slots
+        self.total_slots()
     }
 
     /// The allocated slots the sweep has yet to walk.
@@ -929,11 +1236,17 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         self.swept
     }
 
-    fn page0_trim_target(&self) -> Option<usize> {
-        if self.meta.len() != 1 {
+    fn page0_trim_target(&self, paged: &PagedArena<T, PAGE_SIZE>) -> Option<usize> {
+        if self.full_pages.len() != 1 {
             return None;
         }
-        let page = &self.page0;
+        let page: &[Slot<T>] = if let Some(full) = self.full_pages[0].as_deref() {
+            &full[..]
+        } else if paged.partial_page == Some(0) {
+            &paged.tail_page[..]
+        } else {
+            return None;
+        };
         if page.len() <= 4 {
             return None;
         }
@@ -945,12 +1258,88 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         (target < page.len()).then_some(target)
     }
 
+    /// Inspects flat storage for empty interior `PAGE_SIZE` pages pinned by a later live/retired slot.
+    /// Returns `(total_empty_page_slots, has_interior_empty_page)`.
+    fn flat_empty_page_stats(&self, keep_first_small: bool) -> (usize, bool) {
+        let len = self.flat.len();
+        if len <= PAGE_SIZE || (self.objects == 0 && self.flat_retired == 0) {
+            return (0, false);
+        }
+        let num_pages = len.div_ceil(PAGE_SIZE);
+        let mut last_non_empty = None;
+        let mut empty_slots = 0usize;
+        let mut interior_empty = false;
+        for p in (0..num_pages).rev() {
+            let start = p << Self::SHIFT;
+            let end = (start + PAGE_SIZE).min(len);
+            let page_len = end - start;
+            let occupied = self.flat[start..end]
+                .iter()
+                .any(|s| s.object.is_some() || s.generation == u32::MAX);
+            if occupied {
+                if last_non_empty.is_none() {
+                    last_non_empty = Some(p);
+                }
+            } else if !(keep_first_small && p == 0 && page_len <= 64) {
+                empty_slots += page_len;
+                if last_non_empty.is_some() {
+                    interior_empty = true;
+                }
+            }
+        }
+        if interior_empty && empty_slots > num_pages {
+            (empty_slots, true)
+        } else {
+            (0, false)
+        }
+    }
+
+    fn flat_trim_target(&self, keep_first_small: bool) -> Option<usize> {
+        let len = self.flat.len();
+        if len == 0 {
+            return None;
+        }
+        if self.objects == 0 && self.flat_retired == 0 {
+            return (!keep_first_small || len > 64).then_some(0);
+        }
+        if len <= 4 {
+            return None;
+        }
+        let used = self
+            .flat
+            .iter()
+            .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
+            .map_or(0, |i| i + 1);
+        let target = if used <= PAGE_SIZE {
+            used.next_power_of_two().max(4)
+        } else {
+            used.next_multiple_of(PAGE_SIZE)
+        };
+        if keep_first_small {
+            (len > 64 && target.saturating_add(PAGE_SIZE) <= len).then_some(target)
+        } else {
+            (target < len).then_some(target)
+        }
+    }
+
     /// Count of slots across empty pages eligible for reclamation (keeping a small page 0 when `keep_first_small`).
     pub(crate) fn reclaimable_empty_slots(&self, keep_first_small: bool) -> usize {
+        if self.unswept_slots != 0 {
+            return 0;
+        }
+        let Some(paged) = self.paged.as_deref() else {
+            let (empty_slots, interior) = self.flat_empty_page_stats(keep_first_small);
+            if interior {
+                return empty_slots;
+            }
+            return self
+                .flat_trim_target(keep_first_small)
+                .map_or(0, |target| self.flat.len() - target);
+        };
         let mut slots = 0usize;
-        for p in 0..self.meta.len() {
+        for (p, meta) in paged.meta.iter().enumerate() {
             let len = self.page_len(p);
-            if len == 0 || self.meta[p].objects != 0 || self.meta[p].retired != 0 {
+            if len == 0 || meta.objects != 0 || meta.retired != 0 {
                 continue;
             }
             if keep_first_small && p == 0 && len <= 64 {
@@ -960,28 +1349,36 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         }
         if !keep_first_small
             && slots == 0
-            && let Some(target) = self.page0_trim_target()
+            && let Some(target) = self.page0_trim_target(paged)
         {
-            slots += self.page0.len() - target;
+            slots += self.page_len(0) - target;
         }
         slots
     }
 
     /// Count of unused capacity entries in the free list beyond the arena's current slot count.
     pub(crate) fn excess_free_capacity(&self) -> usize {
-        self.free.capacity().saturating_sub(self.total_slots)
+        self.free.capacity().saturating_sub(self.total_slots())
     }
 
     /// Work required to reclaim empty pages and oversized free/page vectors, or `None` if nothing can be reclaimed.
     pub(crate) fn reclaim_work(&self, aggressive: bool) -> Option<usize> {
+        if self.unswept_slots != 0 {
+            return None;
+        }
         let empty_slots = self.reclaimable_empty_slots(!aggressive);
+        let total = self.total_slots();
         let free_reclaim = if aggressive {
-            self.free.capacity() > self.total_slots
+            self.free.capacity() > total
         } else {
             self.free.capacity() > 64 && self.free.len().saturating_mul(4) <= self.free.capacity()
         };
         if empty_slots > 0 {
-            Some(self.meta.len().saturating_add(self.free.len()).max(1))
+            let scan = match self.paged.as_deref() {
+                None => self.flat.len(),
+                Some(paged) => paged.meta.len(),
+            };
+            Some(scan.saturating_add(self.free.len()).max(1))
         } else if free_reclaim {
             Some(self.free.len().max(1))
         } else {
@@ -991,105 +1388,173 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
 
     /// Drops empty pages (both interior and trailing) back to the OS allocator and compacts `free`/`meta`,
     /// preserving handle generation safety across future re-allocations.
+    ///
+    /// Must only be called when no sweep slots remain (`unswept_slots == 0`) so page drops can never desynchronize
+    /// an active collector cycle.
     pub(crate) fn reclaim_empty_pages(&mut self, aggressive: bool) {
+        debug_assert_eq!(
+            self.unswept_slots, 0,
+            "cannot drop arena pages while sweep slots remain"
+        );
+        if self.unswept_slots != 0 {
+            return;
+        }
         let keep_first_small = !aggressive;
-        let mut dropped_any = false;
-        for p in 0..self.meta.len() {
-            let len = self.page_len(p);
-            if len == 0 || self.meta[p].objects != 0 || self.meta[p].retired != 0 {
-                continue;
-            }
-            if keep_first_small && p == 0 && len <= 64 {
-                continue;
-            }
-            let mut max_gen = self.meta[p].min_generation;
-            for slot in self.page_slice(p) {
-                max_gen = max_gen.max(slot.generation);
-            }
-            self.meta[p].min_generation = max_gen;
-            self.total_slots -= len;
-            if p == 0 {
-                self.page0 = Box::new([]);
-            } else if self.full_pages[p - 1].is_some() {
-                self.full_pages[p - 1] = None;
-            } else {
-                debug_assert!(matches!(self.tail_page, Some((tp, _)) if tp as usize == p));
-                self.tail_page = None;
-            }
-            if self.partial_page == Some(p as u32) {
-                self.partial_page = None;
-            }
-            dropped_any = true;
-        }
-        if dropped_any {
-            let page0_empty = self.page0.is_empty();
-            let full_pages = &self.full_pages;
-            let tail_p = self.tail_page.as_ref().map(|(tp, _)| *tp as usize);
-            self.free.retain(|&idx| {
-                let p = (idx as usize) >> Self::SHIFT;
-                if p == 0 {
-                    !page0_empty
+        if self.is_flat() {
+            let (_, interior) = self.flat_empty_page_stats(keep_first_small);
+            if interior {
+                let num_pages = self.flat.len().div_ceil(PAGE_SIZE);
+                self.split_flat_to_pages_with_cap(num_pages);
+            } else if let Some(target) = self.flat_trim_target(keep_first_small) {
+                let mut max_gen = self.min_generation;
+                for slot in &self.flat[target..] {
+                    max_gen = max_gen.max(slot.generation);
+                }
+                self.min_generation = max_gen;
+                if target == 0 {
+                    self.flat = Vec::new();
+                    self.free.clear();
                 } else {
-                    full_pages[p - 1].is_some() || tail_p == Some(p)
+                    self.flat.truncate(target);
+                    let mut compact = Vec::with_capacity(target);
+                    compact.append(&mut self.flat);
+                    self.flat = compact;
+                    self.free.retain(|&idx| (idx as usize) < target);
                 }
-            });
-            while !self.meta.is_empty() && self.page_len(self.meta.len() - 1) == 0 {
-                let p = self.meta.len() - 1;
-                let meta = self.meta.pop().expect("non-empty meta");
-                self.min_generation = self.min_generation.max(meta.min_generation);
-                if p >= 1 {
-                    self.full_pages.pop();
-                }
-            }
-            self.free_pages.clear();
-            for p in (0..self.meta.len()).rev() {
-                if self.page_len(p) == 0 {
-                    self.free_pages.push(p as u32);
-                }
-            }
-            if self.meta.capacity() > 64
-                && self.meta.len().saturating_mul(4) <= self.meta.capacity()
-            {
-                let target = compact_capacity(self.meta.len());
-                let mut compact_meta = Vec::with_capacity(target);
-                compact_meta.append(&mut self.meta);
-                self.meta = compact_meta;
-                let mut compact_full = Vec::with_capacity(target.saturating_sub(1));
-                compact_full.append(&mut self.full_pages);
-                self.full_pages = compact_full;
-            }
-            if self.free_pages.capacity() > 64
-                && self.free_pages.len().saturating_mul(4) <= self.free_pages.capacity()
-            {
-                let mut compact = Vec::with_capacity(compact_capacity(self.free_pages.len()));
-                compact.extend_from_slice(&self.free_pages);
-                self.free_pages = compact;
             }
         }
-        if aggressive && let Some(target) = self.page0_trim_target() {
-            let old_len = self.page0.len();
-            let mut max_gen = self.meta[0].min_generation;
-            for slot in &self.page0[target..] {
-                max_gen = max_gen.max(slot.generation);
+        let mut drop_paged = false;
+        let full_pages = &mut self.full_pages;
+        if let Some(paged) = self.paged.as_deref_mut() {
+            let mut dropped_any = false;
+            for p in 0..paged.meta.len() {
+                let is_partial = paged.partial_page == Some(p as u32);
+                let len = if full_pages[p].is_some() {
+                    PAGE_SIZE
+                } else if is_partial {
+                    paged.tail_page.len()
+                } else {
+                    0
+                };
+                if len == 0 || paged.meta[p].objects != 0 || paged.meta[p].retired != 0 {
+                    continue;
+                }
+                if keep_first_small && p == 0 && len <= 64 {
+                    continue;
+                }
+                let mut max_gen = paged.meta[p].min_generation;
+                if let Some(full) = full_pages[p].take() {
+                    for slot in full.iter() {
+                        max_gen = max_gen.max(slot.generation);
+                    }
+                } else if is_partial {
+                    for slot in paged.tail_page.iter() {
+                        max_gen = max_gen.max(slot.generation);
+                    }
+                    paged.tail_page = Box::new([]);
+                    paged.partial_page = None;
+                }
+                paged.meta[p].min_generation = max_gen;
+                paged.total_slots -= len;
+                dropped_any = true;
             }
-            self.meta[0].min_generation = max_gen;
-            let old = std::mem::replace(&mut self.page0, Box::new([]));
-            let mut vec = old.into_vec();
-            vec.truncate(target);
-            vec.shrink_to_fit();
-            self.page0 = vec.into_boxed_slice();
-            self.total_slots -= old_len - target;
-            self.partial_page = (target < PAGE_SIZE).then_some(0);
-            self.free.retain(|&idx| (idx as usize) < target);
+            if dropped_any {
+                let partial = paged.partial_page;
+                self.free.retain(|&idx| {
+                    let p = (idx as usize) >> Self::SHIFT;
+                    full_pages[p].is_some() || partial == Some(p as u32)
+                });
+                while !paged.meta.is_empty() {
+                    let last = paged.meta.len() - 1;
+                    if full_pages[last].is_some() || paged.partial_page == Some(last as u32) {
+                        break;
+                    }
+                    let meta = paged.meta.pop().expect("non-empty meta");
+                    full_pages.pop();
+                    self.min_generation = self.min_generation.max(meta.min_generation);
+                }
+                paged.free_pages.clear();
+                if paged.meta.is_empty() {
+                    drop_paged = true;
+                } else {
+                    for p in (0..paged.meta.len()).rev() {
+                        if full_pages[p].is_none() && paged.partial_page != Some(p as u32) {
+                            paged.free_pages.push(p as u32);
+                        }
+                    }
+                    if paged.meta.capacity() > 64
+                        && paged.meta.len().saturating_mul(4) <= paged.meta.capacity()
+                    {
+                        let target = compact_capacity(paged.meta.len());
+                        let mut compact_meta = Vec::with_capacity(target);
+                        compact_meta.append(&mut paged.meta);
+                        paged.meta = compact_meta;
+                        let mut compact_pages = Vec::with_capacity(target);
+                        compact_pages.append(full_pages);
+                        *full_pages = compact_pages;
+                    }
+                    if paged.free_pages.capacity() > 64
+                        && paged.free_pages.len().saturating_mul(4) <= paged.free_pages.capacity()
+                    {
+                        let mut compact =
+                            Vec::with_capacity(compact_capacity(paged.free_pages.len()));
+                        compact.extend_from_slice(&paged.free_pages);
+                        paged.free_pages = compact;
+                    }
+                }
+            }
+            if !drop_paged && aggressive && full_pages.len() == 1 {
+                let page_slice: Option<&[Slot<T>]> = if let Some(full) = full_pages[0].as_deref() {
+                    Some(&full[..])
+                } else if paged.partial_page == Some(0) {
+                    Some(&paged.tail_page[..])
+                } else {
+                    None
+                };
+                if let Some(page) = page_slice
+                    && page.len() > 4
+                {
+                    let used = page
+                        .iter()
+                        .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
+                        .map_or(0, |i| i + 1);
+                    let target = used.next_power_of_two().max(4);
+                    if target < page.len() {
+                        let old_len = page.len();
+                        let mut max_gen = paged.meta[0].min_generation;
+                        for slot in &page[target..] {
+                            max_gen = max_gen.max(slot.generation);
+                        }
+                        paged.meta[0].min_generation = max_gen;
+                        let mut vec = if let Some(full) = full_pages[0].take() {
+                            let boxed: Box<[Slot<T>]> = full;
+                            boxed.into_vec()
+                        } else {
+                            std::mem::replace(&mut paged.tail_page, Box::new([])).into_vec()
+                        };
+                        vec.truncate(target);
+                        vec.shrink_to_fit();
+                        paged.tail_page = vec.into_boxed_slice();
+                        paged.total_slots -= old_len - target;
+                        paged.partial_page = Some(0);
+                        self.free.retain(|&idx| (idx as usize) < target);
+                    }
+                }
+            }
         }
+        if drop_paged {
+            self.full_pages = Vec::new();
+            self.paged = None;
+        }
+        let total = self.total_slots();
         let shrink_free = if aggressive {
-            self.free.capacity() > self.total_slots
+            self.free.capacity() > total
         } else {
             self.free.capacity() > 64 && self.free.len().saturating_mul(4) <= self.free.capacity()
         };
         if shrink_free {
             let target = if aggressive {
-                self.total_slots.max(self.free.len())
+                total.max(self.free.len())
             } else {
                 compact_capacity(self.free.len())
             };
@@ -1123,34 +1588,43 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
 
     #[inline]
     pub(crate) fn storage_bytes(&self, empty_slot: usize) -> usize {
-        (self.total_slots - self.objects) * empty_slot
-            + self.free.capacity() * 4
-            + self.meta.capacity() * Self::PAGE_HEADER_BYTES
-            + self.free_pages.capacity() * 4
+        match self.paged.as_deref() {
+            None => (self.flat.len() - self.objects) * empty_slot + self.free.capacity() * 4,
+            Some(p) => {
+                (p.total_slots - self.objects) * empty_slot
+                    + self.free.capacity() * 4
+                    + p.meta.capacity() * Self::PAGE_HEADER_BYTES
+                    + p.free_pages.capacity() * 4
+            }
+        }
     }
 
     /// Visits every occupied slot with its arena index (used when re-keying hashes).
     pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(u32, &mut T)) {
-        for (o, slot) in self.page0.iter_mut().enumerate() {
-            if let Some(object) = slot.object.as_mut() {
-                f(o as u32, object);
-            }
-        }
-        for (i, full) in self.full_pages.iter_mut().enumerate() {
-            if let Some(page) = full.as_deref_mut() {
-                let base = (i + 1) << Self::SHIFT;
-                for (o, slot) in page.iter_mut().enumerate() {
+        match self.paged.as_deref_mut() {
+            None => {
+                for (idx, slot) in self.flat.iter_mut().enumerate() {
                     if let Some(object) = slot.object.as_mut() {
-                        f((base | o) as u32, object);
+                        f(idx as u32, object);
                     }
                 }
             }
-        }
-        if let Some((tp, ref mut slice)) = self.tail_page {
-            let base = (tp as usize) << Self::SHIFT;
-            for (o, slot) in slice.iter_mut().enumerate() {
-                if let Some(object) = slot.object.as_mut() {
-                    f((base | o) as u32, object);
+            Some(paged) => {
+                for (p, page) in self.full_pages.iter_mut().enumerate() {
+                    let base = p << Self::SHIFT;
+                    if let Some(full) = page.as_deref_mut() {
+                        for (o, slot) in full.iter_mut().enumerate() {
+                            if let Some(object) = slot.object.as_mut() {
+                                f((base | o) as u32, object);
+                            }
+                        }
+                    } else if paged.partial_page == Some(p as u32) {
+                        for (o, slot) in paged.tail_page.iter_mut().enumerate() {
+                            if let Some(object) = slot.object.as_mut() {
+                                f((base | o) as u32, object);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1386,6 +1860,8 @@ pub(crate) struct Heap {
     /// Allows GC cycles and `Lua::close` to skip `udata_head` walks completely (zero fuel, zero pointer chasing)
     /// when host/script userdata do not use `__gc` finalizers.
     pub(crate) has_any_gc: bool,
+    /// Whether any table in this heap has ever had a weak-value `"__mode"` (`'v'`) written to it.
+    pub(crate) has_any_weak_values: bool,
     /// Whether any table's `"__gc"` field or a userdata's metatable was attached during `Phase::Marking`
     /// (requires re-checking `udata_head` if `gc_end_marking` paused past `AtomicStage::Mark`).
     pub(crate) gc_finalizers_dirty: bool,
@@ -1407,6 +1883,8 @@ pub(crate) struct Heap {
     pub(crate) partial: Option<Partial>,
     /// Bytes charged during `Phase::Sweeping` in already-swept arenas or slots that the sweep will not recount.
     pub(crate) swept_delta: usize,
+    /// Bytes refunded during `Phase::Sweeping` from already-swept tables (e.g. sparse-array demotion or hash shrink).
+    pub(crate) swept_refund: usize,
 }
 
 /// RAII guard that refunds a transient scratch reservation on drop.
@@ -1705,6 +2183,10 @@ impl StagedWeakClears {
             );
         }
         self.items.push(clear);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -2316,6 +2798,7 @@ const _: () = {
 /// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has
 /// already passed the slot. `reserve_bytes` is charged upfront (including any side-index growth); `object_bytes` is
 /// the slot's own size.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize>(
     arena: &mut Arena<T, PAGE_SIZE>,
@@ -2329,29 +2812,33 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize>(
     (reserve_bytes, object_bytes, slot_bytes): (usize, usize, usize),
     build: impl FnOnce() -> T,
 ) -> Result<LocalHandle, LuaError> {
-    let had_free = arena.has_free_slot();
-    let slack_before = if had_free {
-        0
-    } else {
-        arena.storage_bytes(slot_bytes)
-    };
-    arena.reserve(
-        memory,
-        gc_alloc,
-        total_memory,
-        ceiling,
-        reserve_bytes,
-        slot_bytes,
-        fuel,
-    )?;
-    let id = arena.insert(build());
-    if had_free {
+    let id = if arena.has_free_slot() {
+        let extra = reserve_bytes.saturating_sub(slot_bytes);
+        if total_memory.checked_add(extra).is_none_or(|t| t > ceiling) {
+            return Err(LuaError::Limit(crate::Limit::Memory));
+        }
+        *memory = memory.saturating_add(reserve_bytes);
+        *gc_alloc = gc_alloc.saturating_add(reserve_bytes);
+        let id = arena.insert(build());
         *arena_slack = arena_slack.saturating_sub(slot_bytes);
+        id
     } else {
+        let slack_before = arena.storage_bytes(slot_bytes);
+        arena.reserve(
+            memory,
+            gc_alloc,
+            total_memory,
+            ceiling,
+            reserve_bytes,
+            slot_bytes,
+            fuel,
+        )?;
+        let id = arena.insert(build());
         *arena_slack = arena_slack
             .saturating_sub(slack_before)
             .saturating_add(arena.storage_bytes(slot_bytes));
-    }
+        id
+    };
     if phase == Phase::Sweeping {
         if arena.is_sweep_done() {
             *swept_delta = swept_delta.saturating_add(reserve_bytes);
@@ -2412,6 +2899,7 @@ impl Heap {
             gc_name: None,
             empty_string: None,
             has_any_gc: false,
+            has_any_weak_values: false,
             gc_finalizers_dirty: false,
             udata_head: None,
             udata_seq: 0,
@@ -2425,6 +2913,7 @@ impl Heap {
             },
             partial: None,
             swept_delta: 0,
+            swept_refund: 0,
         }
     }
 
@@ -2456,6 +2945,7 @@ impl Heap {
             gc_name: None,
             empty_string: None,
             has_any_gc: false,
+            has_any_weak_values: false,
             gc_finalizers_dirty: false,
             udata_head: None,
             udata_seq: 0,
@@ -2469,7 +2959,18 @@ impl Heap {
             },
             partial: None,
             swept_delta: 0,
+            swept_refund: 0,
         }
+    }
+
+    /// Whether all arenas accessed by `run_hot_loop` are in flat contiguous mode.
+    #[inline(always)]
+    pub(crate) fn hot_arenas_flat(&self) -> bool {
+        self.tables.is_flat()
+            && self.functions.is_flat()
+            && self.cells.is_flat()
+            && self.strings.is_flat()
+            && self.userdata.is_flat()
     }
 
     /// Exact sum of empty arena slots and free-list/page-directory storage across all six arenas.
@@ -2489,9 +2990,20 @@ impl Heap {
     }
 
     /// Reusable empty arena slots and free-list storage across all arenas (cached O(1)).
+    #[cfg(debug_assertions)]
+    #[inline(never)]
+    fn assert_arena_slack(&self) {
+        assert_eq!(
+            self.arena_slack_bytes,
+            self.compute_arena_slack(),
+            "cached arena_slack_bytes out of sync"
+        );
+    }
+
     #[inline(always)]
     pub(crate) fn arena_slack(&self) -> usize {
-        debug_assert_eq!(self.arena_slack_bytes, self.compute_arena_slack());
+        #[cfg(debug_assertions)]
+        self.assert_arena_slack();
         self.arena_slack_bytes
     }
 
@@ -2868,12 +3380,61 @@ impl Heap {
             usize::MAX,
             "a sweep runs only during a collection"
         );
+        if self.userdata.is_flat() {
+            let start = self.userdata.swept.min(self.userdata.flat.len());
+            let end = self.userdata.flat.len().min(start.saturating_add(budget));
+            let mut kept = 0usize;
+            let mut freed_count = 0usize;
+            let free_start = self.userdata.free.len();
+            for idx in start..end {
+                let freed = {
+                    let slot = &mut self.userdata.flat[idx];
+                    debug_assert_ne!(
+                        slot.color,
+                        Color::Gray,
+                        "marking finishes with no gray objects before sweeping"
+                    );
+                    if std::mem::replace(&mut slot.color, Color::White) != Color::White {
+                        kept += slot
+                            .object
+                            .as_ref()
+                            .map_or(0, |ud| USERDATA_SIZE + ud.bytes);
+                        None
+                    } else if let Some(ud) = slot.object.take() {
+                        let gen_val = slot.generation;
+                        self.userdata.objects -= 1;
+                        freed_count += 1;
+                        if gen_val < u32::MAX {
+                            self.userdata.free.push(idx as u32);
+                        } else {
+                            self.userdata.flat_retired += 1;
+                        }
+                        Some(ud)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ud) = freed {
+                    if !ud.is_finalized(idx as u32) {
+                        self.unlink_freed_userdata_links(idx as u32, ud.prev, ud.next);
+                    }
+                    self.refresh_arena_slack();
+                    drop(ud);
+                }
+            }
+            self.userdata.free[free_start..].reverse();
+            let walked = end - start;
+            self.userdata.swept = end;
+            self.userdata.unswept_slots = self.userdata.unswept_slots.saturating_sub(walked);
+            self.refresh_arena_slack();
+            return (kept, walked, freed_count);
+        }
         let mut cursor = self.userdata.swept;
         let mut walked = 0usize;
         let mut kept = 0usize;
         let mut freed_count = 0usize;
         let free_start = self.userdata.free.len();
-        let total_pages = self.userdata.meta.len();
+        let total_pages = self.userdata.full_pages.len();
         let shift = Arena::<Userdata>::SHIFT;
         let mask = Arena::<Userdata>::PAGE_MASK;
         while walked < budget {
@@ -2891,7 +3452,12 @@ impl Heap {
             for slot_o in o..end_o {
                 let idx = (p << shift) | slot_o;
                 let freed = {
-                    let slot = &mut self.userdata.page_slice_mut(p)[slot_o];
+                    let paged = self.userdata.paged.as_deref_mut().expect("paged");
+                    let slot = if let Some(full) = self.userdata.full_pages[p].as_deref_mut() {
+                        &mut full[slot_o]
+                    } else {
+                        &mut paged.tail_page[slot_o]
+                    };
                     debug_assert_ne!(
                         slot.color,
                         Color::Gray,
@@ -2906,12 +3472,12 @@ impl Heap {
                     } else if let Some(ud) = slot.object.take() {
                         let gen_val = slot.generation;
                         self.userdata.objects -= 1;
-                        self.userdata.meta[p].objects -= 1;
+                        paged.meta[p].objects -= 1;
                         freed_count += 1;
                         if gen_val < u32::MAX {
                             self.userdata.free.push(idx as u32);
                         } else {
-                            self.userdata.meta[p].retired += 1;
+                            paged.meta[p].retired += 1;
                         }
                         Some(ud)
                     } else {
@@ -3255,18 +3821,24 @@ impl Heap {
     /// A new table with room for `array` array items and `hash` other keys, counted before its storage exists.
     #[inline]
     pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
-        if array == 0
-            && hash == 0
-            && self.phase == Phase::Idle
-            && !self.ceiling_dirty
-            && self.transient == 0
-            && self.memory <= self.cap
-            && self.tables.has_free_slot()
-        {
-            self.memory = self.memory.saturating_add(TABLE_SIZE);
-            self.gc_alloc = self.gc_alloc.saturating_add(TABLE_SIZE);
-            self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-            return Ok(self.tables.insert(Table::default()));
+        if hash == 0 && array <= 16 && self.phase == Phase::Idle && self.tables.has_free_slot() {
+            let extra = array * SLOT_BYTES;
+            let bytes = TABLE_SIZE + extra;
+            if self
+                .total_memory()
+                .checked_add(extra)
+                .is_some_and(|t| t <= self.ceiling())
+            {
+                self.memory = self.memory.saturating_add(bytes);
+                self.gc_alloc = self.gc_alloc.saturating_add(bytes);
+                self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
+                let table = if array == 0 {
+                    Table::default()
+                } else {
+                    Table::with_capacity(array, 0)
+                };
+                return Ok(self.tables.insert(table));
+            }
         }
         self.new_table_slow(array, hash)
     }
@@ -3310,27 +3882,57 @@ impl Heap {
             Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
-        let strings = &self.strings;
-        let id = alloc_in_arena(
-            &mut self.tables,
-            &mut self.memory,
-            &mut self.gc_alloc,
-            &mut self.arena_slack_bytes,
-            total_memory,
-            ceiling,
-            &mut self.fuel,
-            (self.phase, &mut self.swept_delta),
-            (bytes, bytes, TABLE_SIZE),
-            || {
-                let table = Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash);
-                debug_assert_eq!(
-                    table.bytes(),
-                    bytes,
-                    "a new record table holds the storage planned for it"
-                );
-                table
-            },
-        )?;
+        let id = if self.tables.has_free_slot() {
+            let extra = bytes.saturating_sub(TABLE_SIZE);
+            if total_memory.checked_add(extra).is_none_or(|t| t > ceiling) {
+                return Err(LuaError::Limit(crate::Limit::Memory));
+            }
+            self.memory = self.memory.saturating_add(bytes);
+            self.gc_alloc = self.gc_alloc.saturating_add(bytes);
+            let strings = &self.strings;
+            let table = if strings.is_flat() {
+                Table::from_record(keys, values, index_name, |ks| strings.get_flat(ks).hash)
+            } else {
+                Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash)
+            };
+            debug_assert_eq!(
+                table.bytes(),
+                bytes,
+                "a new record table holds the storage planned for it"
+            );
+            let id = self.tables.insert(table);
+            self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
+            id
+        } else {
+            let slack_before = self.tables.storage_bytes(TABLE_SIZE);
+            self.tables.reserve(
+                &mut self.memory,
+                &mut self.gc_alloc,
+                total_memory,
+                ceiling,
+                bytes,
+                TABLE_SIZE,
+                &mut self.fuel,
+            )?;
+            let strings = &self.strings;
+            let table = Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash);
+            debug_assert_eq!(
+                table.bytes(),
+                bytes,
+                "a new record table holds the storage planned for it"
+            );
+            let id = self.tables.insert(table);
+            self.arena_slack_bytes = self
+                .arena_slack_bytes
+                .saturating_sub(slack_before)
+                .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
+            id
+        };
+        if self.phase == Phase::Sweeping
+            && (self.tables.is_sweep_done() || (id.index() as usize) < self.tables.swept_cursor())
+        {
+            self.swept_delta = self.swept_delta.saturating_add(bytes);
+        }
         if self.phase == Phase::Marking {
             for &val in values {
                 if !val.is_nil() {
@@ -3356,27 +3958,46 @@ impl Heap {
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
-        let slack_before = self.tables.storage_bytes(TABLE_SIZE);
-        self.tables.reserve(
-            &mut self.memory,
-            &mut self.gc_alloc,
-            total_memory,
-            ceiling,
-            bytes,
-            TABLE_SIZE,
-            &mut self.fuel,
-        )?;
-        let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
-        debug_assert_eq!(
-            cloned.bytes(),
-            bytes,
-            "a cloned table holds the storage planned for it"
-        );
-        let id = self.tables.insert(cloned);
-        self.arena_slack_bytes = self
-            .arena_slack_bytes
-            .saturating_sub(slack_before)
-            .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
+        let id = if self.tables.has_free_slot() {
+            let extra = bytes.saturating_sub(TABLE_SIZE);
+            if total_memory.checked_add(extra).is_none_or(|t| t > ceiling) {
+                return Err(LuaError::Limit(crate::Limit::Memory));
+            }
+            self.memory = self.memory.saturating_add(bytes);
+            self.gc_alloc = self.gc_alloc.saturating_add(bytes);
+            let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+            debug_assert_eq!(
+                cloned.bytes(),
+                bytes,
+                "a cloned table holds the storage planned for it"
+            );
+            let id = self.tables.insert(cloned);
+            self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
+            id
+        } else {
+            let slack_before = self.tables.storage_bytes(TABLE_SIZE);
+            self.tables.reserve(
+                &mut self.memory,
+                &mut self.gc_alloc,
+                total_memory,
+                ceiling,
+                bytes,
+                TABLE_SIZE,
+                &mut self.fuel,
+            )?;
+            let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+            debug_assert_eq!(
+                cloned.bytes(),
+                bytes,
+                "a cloned table holds the storage planned for it"
+            );
+            let id = self.tables.insert(cloned);
+            self.arena_slack_bytes = self
+                .arena_slack_bytes
+                .saturating_sub(slack_before)
+                .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
+            id
+        };
         if self.phase == Phase::Sweeping
             && (self.tables.is_sweep_done() || (id.index() as usize) < self.tables.swept_cursor())
         {
@@ -3595,7 +4216,7 @@ impl Heap {
             .ok()
             .filter(|&n| n < u32::MAX)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        let work = self.userdata.total_slots as u64
+        let work = self.userdata.total_slots() as u64
             + u64::from(count) * u64::from(1 + u32::BITS - count.leading_zeros());
         self.fuel
             .spend(1 + work / crate::vm::GC_OBJECTS_PER_FUEL as u64)
@@ -3605,11 +4226,30 @@ impl Heap {
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
         let guard = self.reserve_transient(bytes)?;
         let mut order = Vec::with_capacity(live);
-        for p in 0..guard.heap.userdata.meta.len() {
-            let base = p << Arena::<Userdata>::SHIFT;
-            for (o, slot) in guard.heap.userdata.page_slice(p).iter().enumerate() {
-                if let Some(ud) = &slot.object {
-                    order.push((ud.created_seq, (base | o) as u32));
+        match guard.heap.userdata.paged.as_deref() {
+            None => {
+                for (idx, slot) in guard.heap.userdata.flat.iter().enumerate() {
+                    if let Some(ud) = &slot.object {
+                        order.push((ud.created_seq, idx as u32));
+                    }
+                }
+            }
+            Some(paged) => {
+                for (p, page) in guard.heap.userdata.full_pages.iter().enumerate() {
+                    let base = p << Arena::<Userdata>::SHIFT;
+                    if let Some(full) = page.as_deref() {
+                        for (o, slot) in full.iter().enumerate() {
+                            if let Some(ud) = &slot.object {
+                                order.push((ud.created_seq, (base | o) as u32));
+                            }
+                        }
+                    } else if paged.partial_page == Some(p as u32) {
+                        for (o, slot) in paged.tail_page.iter().enumerate() {
+                            if let Some(ud) = &slot.object {
+                                order.push((ud.created_seq, (base | o) as u32));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3741,16 +4381,12 @@ impl Heap {
             && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
         self.barrier(key);
         self.barrier(value);
-        let tables_slack = self.tables.storage_bytes(TABLE_SIZE);
-        let cap_ceiling = self.ceiling();
-        let swept_freed_slots = self.swept_freed_slots;
+        let ceiling = self
+            .ceiling()
+            .saturating_sub(self.arena_slack().saturating_sub(self.swept_freed_slots));
         let count_swept =
             self.phase == Phase::Sweeping && (t.index() as usize) < self.tables.swept_cursor();
-        let strings = &self.strings;
-        let functions = &self.functions;
-        let cells = &self.cells;
-        let userdata = &self.userdata;
-        let threads = &self.threads;
+        let allow_shrink = self.total_memory() > self.cap / 2;
         let memory = &mut self.memory;
         let gc_alloc = &mut self.gc_alloc;
         let swept_delta = &mut self.swept_delta;
@@ -3758,13 +4394,6 @@ impl Heap {
         let mut budget = |work, bytes| {
             fuel.spend(work).map_err(LuaError::Limit)?;
             if bytes > 0 {
-                let slack = tables_slack
-                    + strings.storage_bytes(STRING_OVERHEAD)
-                    + functions.storage_bytes(FUNCTION_SIZE)
-                    + cells.storage_bytes(CELL_SIZE)
-                    + userdata.storage_bytes(USERDATA_SIZE)
-                    + threads.storage_bytes(crate::vm::THREAD_BYTES);
-                let ceiling = cap_ceiling.saturating_sub(slack.saturating_sub(swept_freed_slots));
                 let total = memory
                     .checked_add(bytes)
                     .ok_or(LuaError::Limit(crate::Limit::Memory))?;
@@ -3780,7 +4409,7 @@ impl Heap {
             Ok(())
         };
         let old_array_len = self.tables.get(t).array().len();
-        let slot = self.tables.get_mut(t).set(
+        let (slot, freed) = self.tables.get_mut(t).set_with_refund(
             key,
             || match hash {
                 WriteHash::Number(number) => hasher.number(number),
@@ -3789,7 +4418,14 @@ impl Heap {
             value,
             &hasher,
             &mut budget,
+            allow_shrink,
         )?;
+        if freed > 0 {
+            self.memory = self.memory.saturating_sub(freed);
+            if count_swept {
+                self.swept_refund = self.swept_refund.saturating_add(freed);
+            }
+        }
         if self.phase == Phase::Marking {
             let new_array_len = self.tables.get(t).array().len();
             if new_array_len > old_array_len + 1 {
@@ -3822,6 +4458,9 @@ impl Heap {
         }
         if updating_mode {
             self.tables.get_mut(t).meta_mode = new_meta_mode;
+            if matches!(new_meta_mode, WeakMode::Values | WeakMode::Both) {
+                self.has_any_weak_values = true;
+            }
             if self.phase == Phase::Marking {
                 self.weak_modes_dirty = true;
             }

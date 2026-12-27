@@ -620,6 +620,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                         if let Some((arc, read)) = cow {
                             buf_append_bytes(&mut vm, id, &arc[read..read + other_len])?;
                         } else {
+                            let mut vm = vm.oom_root_guard(&[SlotVal::Userdata(other_id)]);
                             vm.charge_fuel(fuel::copy_bytes(other_len))?;
                             work::visit(work::Work::Bytes, other_len);
                             buf_prepare_write(&mut vm, id, other_len)?;
@@ -931,6 +932,7 @@ fn serialize_put(
             if depth == 0 {
                 return Err(vm.error(wire::ERR_TOO_DEEP));
             }
+            let mut vm = vm.oom_root_guard(&[SlotVal::Table(t)]);
             let next_depth = depth - 1;
             let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
             let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable)
@@ -943,18 +945,18 @@ fn serialize_put(
             if let (Some(dmt), Some(mt)) = (dict_mt, vm.heap.table(t).metatable) {
                 if let SlotVal::Number(idx) = vm.heap.raw_get(dmt, SlotVal::Table(mt)) {
                     let (ref_bytes, count) = encode_dict_ref(wire::TAG_DICT_META, idx as u32);
-                    sink.write_bytes(vm, &ref_bytes[..count])?;
+                    sink.write_bytes(&mut vm, &ref_bytes[..count])?;
                 }
             }
 
             let (hdr, hdr_len) =
                 encode_table_header(array_end, live_hash).ok_or_else(|| vm.string_overflow())?;
-            sink.write_bytes(vm, &hdr[..hdr_len])?;
+            sink.write_bytes(&mut vm, &hdr[..hdr_len])?;
 
             // Array part in deterministic index order `1..=array_end`.
             for i in 0..array_end {
                 let elem = vm.heap.table(t).array()[i];
-                serialize_put(vm, sink, elem, dict_str, dict_mt, next_depth)?;
+                serialize_put(&mut vm, sink, elem, dict_str, dict_mt, next_depth)?;
             }
 
             // Hash part in deterministic insertion order (independent of `Keys::hash`).
@@ -965,18 +967,22 @@ fn serialize_put(
                     if v.is_nil() {
                         continue;
                     }
-                    if let (Some(dstr), SlotVal::String(ks)) = (dict_str, k) {
-                        if let SlotVal::Number(idx) = vm.heap.raw_get(dstr, SlotVal::String(ks)) {
-                            let (ref_bytes, count) =
-                                encode_dict_ref(wire::TAG_DICT_STR, idx as u32);
-                            sink.write_bytes(vm, &ref_bytes[..count])?;
+                    {
+                        let mut vm = vm.oom_root_guard(&[v]);
+                        if let (Some(dstr), SlotVal::String(ks)) = (dict_str, k) {
+                            if let SlotVal::Number(idx) = vm.heap.raw_get(dstr, SlotVal::String(ks))
+                            {
+                                let (ref_bytes, count) =
+                                    encode_dict_ref(wire::TAG_DICT_STR, idx as u32);
+                                sink.write_bytes(&mut vm, &ref_bytes[..count])?;
+                            } else {
+                                write_string(&mut vm, sink, ks)?;
+                            }
                         } else {
-                            write_string(vm, sink, ks)?;
+                            serialize_put(&mut vm, sink, k, dict_str, dict_mt, next_depth)?;
                         }
-                    } else {
-                        serialize_put(vm, sink, k, dict_str, dict_mt, next_depth)?;
                     }
-                    serialize_put(vm, sink, v, dict_str, dict_mt, next_depth)?;
+                    serialize_put(&mut vm, sink, v, dict_str, dict_mt, next_depth)?;
                 }
             }
             Ok(())

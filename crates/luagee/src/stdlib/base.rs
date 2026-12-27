@@ -913,11 +913,17 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             // Find or make the nested tables of `a.b.c` in the current thread's globals.
             let mut table = vm.thread_env(vm.current);
             for part in name_bytes.split(|&c| c == b'.') {
-                let key = vm.new_string_slot(part)?;
+                let key = {
+                    let mut vm = vm.oom_root_guard(&[SlotVal::Table(table)]);
+                    vm.new_string_slot(part)?
+                };
                 table = match vm.heap.raw_get(table, key) {
                     SlotVal::Table(t) => t,
                     SlotVal::Nil => {
-                        let t = vm.allocate_table(0, 4)?;
+                        let t = {
+                            let mut vm = vm.oom_root_guard(&[SlotVal::Table(table), key]);
+                            vm.allocate_table(0, 4)?
+                        };
                         vm.raw_set_checked(table, key, SlotVal::Table(t))?;
                         t
                     }
@@ -928,6 +934,8 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             table
         }
     };
+    let mut vm = vm.root_guard();
+    vm.push_root(SlotVal::Table(table))?;
     if vm.get_field(table, "_NAME")? == SlotVal::Nil {
         vm.set_field(table, "_M", SlotVal::Table(table))?;
         vm.set_field(table, "_NAME", SlotVal::String(name))?;
@@ -938,8 +946,6 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         let f = frame.function;
         vm.set_function_env(f, table);
     }
-    let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Table(table))?;
     for i in 1..args.count {
         let option = vm.stack[args.base + i];
         vm.call_meta(option, &[SlotVal::Table(table)])?;

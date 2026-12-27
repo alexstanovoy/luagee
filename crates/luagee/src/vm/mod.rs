@@ -12,6 +12,8 @@ mod gc;
 mod interp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_gc;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -641,8 +643,11 @@ pub struct Vm {
     gc_strict_cap: bool,
     /// Guards against recursive emergency OOM recovery while a collection is already running.
     gc_in_oom_retry: bool,
-    /// Prevents repeated emergency pre-OOM collections within `< gc_last_live / 8` of allocation traffic when
-    /// retained memory stays above `cap`.
+    /// Set during `gc_end_marking` when the active cycle cleared at least one weak-table entry,
+    /// so a tight-cap follow-up collection can immediately reclaim now-unreachable keys of weak-valued entries.
+    gc_cleared_weak: bool,
+    /// Prevents repeated emergency pre-OOM collections within `< max(gc_last_live / 16, 4096)` of allocation traffic
+    /// when retained memory stays above `cap`.
     gc_oom_recovered: bool,
     /// Live bytes measured at the end of the last completed GC cycle (cap-independent OOM runway floor).
     gc_last_live: usize,
@@ -792,16 +797,25 @@ impl std::ops::DerefMut for RootGuard<'_> {
     }
 }
 
-/// Zero-allocation RAII guard that roots a small fixed slice of in-flight values in `Vm::oom_roots`
-/// across nested allocation/OOM-retry operations, automatically popping on drop.
+/// RAII guard that roots in-flight values in the inline `Vm::oom_roots` stack (spilling to `Vm::oom_root_vec`
+/// only when nesting exceeds 16 live GC objects) across nested allocation/OOM-retry operations, automatically
+/// popping and releasing any overflow buffer on drop.
 pub(crate) struct OomRootGuard<'a> {
     vm: &'a mut Vm,
     saved_len: u8,
+    saved_vec: usize,
 }
 
 impl Drop for OomRootGuard<'_> {
     fn drop(&mut self) {
         self.vm.oom_roots_len = self.saved_len;
+        if self.saved_vec == 0 {
+            if self.vm.oom_root_vec.capacity() > 0 {
+                self.vm.oom_root_vec = Vec::new();
+            }
+        } else {
+            self.vm.oom_root_vec.truncate(self.saved_vec);
+        }
     }
 }
 
@@ -992,26 +1006,28 @@ impl Vm {
         f(scope.vm)
     }
 
-    /// Pushes non-primitive values from `roots` onto the inline `oom_roots` stack for the lifetime of the guard.
+    /// Pushes non-primitive values from `roots` onto the inline `oom_roots` stack (spilling to `oom_root_vec`
+    /// only past 16 live entries) for the lifetime of the guard.
     #[inline]
     pub(crate) fn oom_root_guard(&mut self, roots: &[SlotVal]) -> OomRootGuard<'_> {
         let saved_len = self.oom_roots_len;
+        let saved_vec = self.oom_root_vec.len();
         let mut len = usize::from(saved_len);
         for &root in roots {
             if root.is_gc_object() {
-                assert!(
-                    len < self.oom_roots.len(),
-                    "oom_roots stack exceeded {} entries",
-                    self.oom_roots.len()
-                );
-                self.oom_roots[len] = root;
-                len += 1;
+                if len < self.oom_roots.len() {
+                    self.oom_roots[len] = root;
+                    len += 1;
+                } else {
+                    self.oom_root_vec.push(root);
+                }
             }
         }
         self.oom_roots_len = len as u8;
         OomRootGuard {
             vm: self,
             saved_len,
+            saved_vec,
         }
     }
 
@@ -1199,6 +1215,7 @@ impl Vm {
             gc_reclaim_slack: false,
             gc_strict_cap: false,
             gc_in_oom_retry: false,
+            gc_cleared_weak: false,
             gc_oom_recovered: false,
             gc_last_live: 0,
             oom_roots: [SlotVal::Nil; 16],
@@ -1279,6 +1296,7 @@ impl Vm {
             gc_reclaim_slack: false,
             gc_strict_cap: false,
             gc_in_oom_retry: false,
+            gc_cleared_weak: false,
             gc_oom_recovered: false,
             gc_last_live: 0,
             oom_roots: [SlotVal::Nil; 16],
@@ -1991,12 +2009,32 @@ impl Vm {
     }
 
     /// Pushes a continuation onto the running thread, enforcing depth and memory limits before storing it.
+    #[inline]
     pub(super) fn push_cont(&mut self, cont: Continuation) -> Result<(), LuaError> {
         let max_conts = (self.limits.call_depth as usize).saturating_add(64);
         if self.conts.len() >= max_conts {
             return Err(self.error("stack overflow"));
         }
         let extra = cont.extra_bytes();
+        if extra == 0 && self.conts.len() < self.conts.capacity() {
+            #[cfg(test)]
+            if self.gc_force_oom_collect && self.can_oom_recover() {
+                return self.push_cont_slow(cont, extra);
+            }
+            if self.heap.phase == Phase::Marking && cont.kind.has_gc_roots() {
+                for root in cont.gc_roots().into_iter().flatten() {
+                    self.heap.barrier(root);
+                }
+            }
+            self.conts.push(cont);
+            return Ok(());
+        }
+        self.push_cont_slow(cont, extra)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_cont_slow(&mut self, cont: Continuation, extra: usize) -> Result<(), LuaError> {
         let roots = cont.gc_roots();
         let mut root_vals = [SlotVal::Nil; 6];
         let mut root_len = 0usize;
@@ -2164,7 +2202,13 @@ impl Vm {
         impl Drop for TruncateGuard<'_> {
             fn drop(&mut self) {
                 self.vm.oom_roots_len = self.saved_fixed;
-                self.vm.oom_root_vec.truncate(self.saved_vec);
+                if self.saved_vec == 0 {
+                    if self.vm.oom_root_vec.capacity() > 0 {
+                        self.vm.oom_root_vec = Vec::new();
+                    }
+                } else {
+                    self.vm.oom_root_vec.truncate(self.saved_vec);
+                }
             }
         }
         let saved_fixed = self.oom_roots_len;
@@ -2227,21 +2271,32 @@ impl Vm {
         mut values: Vec<SlotVal>,
         needed: usize,
     ) -> Result<(), LuaError> {
-        struct SwapBack<'a> {
-            vm: &'a mut Vm,
-            values: &'a mut Vec<SlotVal>,
-        }
-        impl Drop for SwapBack<'_> {
-            fn drop(&mut self) {
-                std::mem::swap(&mut self.vm.oom_root_vec, self.values);
+        if self.oom_root_vec.is_empty() {
+            struct SwapBack<'a> {
+                vm: &'a mut Vm,
+                values: &'a mut Vec<SlotVal>,
             }
+            impl Drop for SwapBack<'_> {
+                fn drop(&mut self) {
+                    std::mem::swap(&mut self.vm.oom_root_vec, self.values);
+                }
+            }
+            std::mem::swap(&mut self.oom_root_vec, &mut values);
+            let guard = SwapBack {
+                vm: self,
+                values: &mut values,
+            };
+            if needed > guard.vm.stack.capacity() {
+                guard.vm.reserve_stack(needed)?;
+            } else {
+                #[cfg(test)]
+                guard.vm.maybe_force_oom_collect(&[])?;
+            }
+            drop(guard);
+            self.stack.extend_from_slice(&values);
+            return Ok(());
         }
-        debug_assert!(self.oom_root_vec.is_empty());
-        std::mem::swap(&mut self.oom_root_vec, &mut values);
-        let guard = SwapBack {
-            vm: self,
-            values: &mut values,
-        };
+        let guard = self.oom_root_guard(&values);
         if needed > guard.vm.stack.capacity() {
             guard.vm.reserve_stack(needed)?;
         } else {
@@ -2413,10 +2468,13 @@ impl Vm {
             _ => {
                 self.charge_fuel(1)?;
                 let had_gc = self.heap.has_any_gc;
+                let had_weak_v = self.heap.has_any_weak_values;
                 let slot = self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
                     vm.heap.raw_set_budgeted(t, key, value)
                 })?;
-                if !had_gc && self.heap.has_any_gc {
+                if (!had_gc && self.heap.has_any_gc)
+                    || (!had_weak_v && self.heap.has_any_weak_values)
+                {
                     self.on_first_gc_finalizer();
                 }
                 Ok(slot)

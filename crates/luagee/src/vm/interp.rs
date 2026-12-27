@@ -404,7 +404,7 @@ fn pic_set_entry(
 }
 
 #[inline(always)]
-fn hot_field_lookup(
+fn hot_field_lookup<const FLAT: bool>(
     heap: &crate::heap::Heap,
     object: SlotVal,
     ks: LocalHandle,
@@ -415,7 +415,7 @@ fn hot_field_lookup(
     let s0 = (packed & 0xffff) as usize;
     match object {
         SlotVal::Table(t) => {
-            let tbl = heap.tables.get(t);
+            let tbl = heap.tables.get_mode::<FLAT>(t);
             if let Some(entry) = tbl.entries_get(s0) {
                 if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                     return Some(entry.value);
@@ -431,12 +431,15 @@ fn hot_field_lookup(
             if *fuel < 2 {
                 return None;
             }
-            let k_hash = heap.strings.get(ks).hash;
+            let k_hash = heap.strings.get_mode::<FLAT>(ks).hash;
             if !tbl.lacks_string_fast(ks, k_hash) {
                 return None;
             }
-            let methods = heap.tables.get(mt).get_index_table_fast(index_name)?;
-            let mtbl = heap.tables.get(methods);
+            let methods = heap
+                .tables
+                .get_mode::<FLAT>(mt)
+                .get_index_table_fast(index_name)?;
+            let mtbl = heap.tables.get_mode::<FLAT>(methods);
             if let Some(entry) = mtbl.entries_get(s0) {
                 if matches!(entry.key, SlotVal::String(ek) if ek == ks) && !entry.value.is_nil() {
                     *fuel -= 1;
@@ -453,17 +456,23 @@ fn hot_field_lookup(
             if *fuel < 3 || !mtbl.lacks_string_fast(ks, k_hash) {
                 return None;
             }
-            let base = heap.tables.get(mt2).get_index_table_fast(index_name)?;
-            if let Some(val) = pic_get_entry(heap.tables.get(base), ks, packed) {
+            let base = heap
+                .tables
+                .get_mode::<FLAT>(mt2)
+                .get_index_table_fast(index_name)?;
+            if let Some(val) = pic_get_entry(heap.tables.get_mode::<FLAT>(base), ks, packed) {
                 *fuel -= 2;
                 return Some(val);
             }
             None
         }
         SlotVal::Userdata(u) if *fuel >= 2 => {
-            let mt = heap.userdata.get(u).metatable?;
-            let methods = heap.tables.get(mt).get_index_table_fast(index_name)?;
-            if let Some(val) = pic_get_entry(heap.tables.get(methods), ks, packed) {
+            let mt = heap.userdata.get_mode::<FLAT>(u).metatable?;
+            let methods = heap
+                .tables
+                .get_mode::<FLAT>(mt)
+                .get_index_table_fast(index_name)?;
+            if let Some(val) = pic_get_entry(heap.tables.get_mode::<FLAT>(methods), ks, packed) {
                 *fuel -= 1;
                 return Some(val);
             }
@@ -490,6 +499,26 @@ fn fill_uv_inline(
 }
 
 #[inline(always)]
+fn fill_uv_inline_mode<const FLAT: bool>(
+    dst: &mut [SlotVal; 4],
+    uv: &LuaUpvalues,
+    proto: &Proto,
+    heap: &crate::heap::Heap,
+) {
+    for ((slot, &value), capture) in dst.iter_mut().zip(uv.as_slice()).zip(&proto.captures) {
+        *slot = match capture {
+            Capture::ValueReg(_) | Capture::ValueUpval(_) => {
+                let SlotVal::Cell(cell) = value else {
+                    unreachable!("a captured local lives in a cell");
+                };
+                *heap.cells.get_mode::<FLAT>(cell)
+            }
+            Capture::CellReg(_) | Capture::CellUpval(_) => value,
+        };
+    }
+}
+
+#[inline(always)]
 fn captured_value(heap: &crate::heap::Heap, value: SlotVal) -> SlotVal {
     let SlotVal::Cell(cell) = value else {
         unreachable!("a captured local lives in a cell");
@@ -503,7 +532,7 @@ fn captured_value(heap: &crate::heap::Heap, value: SlotVal) -> SlotVal {
 /// with `hot` updated for `Vm::run`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_hot_loop(
+fn run_hot_loop<const FLAT: bool>(
     protos: &[Option<Arc<Proto>>],
     heap: &mut crate::heap::Heap,
     stack: &mut Vec<SlotVal>,
@@ -530,7 +559,7 @@ fn run_hot_loop(
                 match $key {
                     SlotVal::Number(n) => {
                         if let Some(idx) = number::to_array_index(n) {
-                            if let Some(&val) = heap.tables.get(t).array().get(idx) {
+                            if let Some(&val) = heap.tables.get_mode::<FLAT>(t).array().get(idx) {
                                 if !val.is_nil() {
                                     regs[usize::from($a)] = val;
                                     pc += 1;
@@ -542,8 +571,8 @@ fn run_hot_loop(
                         break 'hot_frame;
                     }
                     SlotVal::String(s) => {
-                        let tbl = heap.tables.get(t);
-                        let hash = heap.strings.get(s).hash;
+                        let tbl = heap.tables.get_mode::<FLAT>(t);
+                        let hash = heap.strings.get_mode::<FLAT>(s).hash;
                         if let Some(val) = tbl.get_string_direct(s, hash) {
                             regs[usize::from($a)] = val;
                             pc += 1;
@@ -568,12 +597,12 @@ fn run_hot_loop(
                     break 'hot_frame;
                 };
                 let val = $val;
-                let no_newindex = heap
-                    .tables
-                    .get(t)
-                    .metatable
-                    .is_none_or(|mt| heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX));
-                let tbl = heap.tables.get_mut(t);
+                let no_newindex = heap.tables.get_mode::<FLAT>(t).metatable.is_none_or(|mt| {
+                    heap.tables
+                        .get_mode::<FLAT>(mt)
+                        .lacks_tm(crate::table::TM_NEWINDEX)
+                });
+                let tbl = heap.tables.get_mode_mut::<FLAT>(t);
                 if let Some(slot) = tbl.array_mut().get_mut(idx) {
                     if fuel >= 2 && (no_newindex || !slot.is_nil()) {
                         *slot = val;
@@ -618,7 +647,7 @@ fn run_hot_loop(
                     let SlotVal::Cell(cell) = regs[usize::from(op.b())] else {
                         unreachable!("a cell register")
                     };
-                    regs[usize::from(op.a())] = *heap.cells.get(cell);
+                    regs[usize::from(op.a())] = *heap.cells.get_mode::<FLAT>(cell);
                     pc += 1;
                     fuel -= 1;
                 }
@@ -626,7 +655,7 @@ fn run_hot_loop(
                     let SlotVal::Cell(cell) = regs[usize::from(op.a())] else {
                         unreachable!("a cell register")
                     };
-                    *heap.cells.get_mut(cell) = regs[usize::from(op.b())];
+                    *heap.cells.get_mode_mut::<FLAT>(cell) = regs[usize::from(op.b())];
                     pc += 1;
                     fuel -= 1;
                 }
@@ -638,7 +667,7 @@ fn run_hot_loop(
                     let SlotVal::Cell(cell) = uv_inline[usize::from(upvalue)] else {
                         unreachable!("a cell upvalue")
                     };
-                    regs[usize::from(op.a())] = *heap.cells.get(cell);
+                    regs[usize::from(op.a())] = *heap.cells.get_mode::<FLAT>(cell);
                     pc += 1;
                     fuel -= 1;
                 }
@@ -659,14 +688,14 @@ fn run_hot_loop(
                     let SlotVal::Cell(cell) = uv_inline[usize::from(upvalue)] else {
                         unreachable!("a cell upvalue")
                     };
-                    *heap.cells.get_mut(cell) = regs[usize::from(op.b())];
+                    *heap.cells.get_mode_mut::<FLAT>(cell) = regs[usize::from(op.b())];
                     pc += 1;
                     fuel -= 1;
                 }
                 OP_GETGLOBAL => {
                     let site = &sites[usize::from(op.d())];
                     let ks = site.key;
-                    let tbl = heap.tables.get(frame_env);
+                    let tbl = heap.tables.get_mode::<FLAT>(frame_env);
                     let hint = (site.pic.load(Ordering::Relaxed) & 0xffff) as usize;
                     if let Some(entry) = tbl.entries_get(hint) {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
@@ -690,7 +719,11 @@ fn run_hot_loop(
                         break;
                     }
                     let hint = (site.pic.load(Ordering::Relaxed) & 0xffff) as usize;
-                    if let Some(entry) = heap.tables.get_mut(frame_env).entries_get_mut(hint) {
+                    if let Some(entry) = heap
+                        .tables
+                        .get_mode_mut::<FLAT>(frame_env)
+                        .entries_get_mut(hint)
+                    {
                         if matches!(entry.key, SlotVal::String(ek) if ek == ks)
                             && !entry.value.is_nil()
                         {
@@ -711,7 +744,7 @@ fn run_hot_loop(
                         break;
                     };
                     let site = &sites[usize::from(op.c())];
-                    let tbl = heap.tables.get(t);
+                    let tbl = heap.tables.get_mode::<FLAT>(t);
                     let packed = site.pic.load(Ordering::Relaxed);
                     if let Some(val) = pic_get_entry(tbl, site.key, packed) {
                         regs[usize::from(op.a())] = val;
@@ -724,7 +757,7 @@ fn run_hot_loop(
                 OP_GETFIELD => {
                     let site = &sites[usize::from(op.c())];
                     let packed = site.pic.load(Ordering::Relaxed);
-                    if let Some(val) = hot_field_lookup(
+                    if let Some(val) = hot_field_lookup::<FLAT>(
                         heap,
                         regs[usize::from(op.b())],
                         site.key,
@@ -752,12 +785,13 @@ fn run_hot_loop(
                         break;
                     }
                     let packed = site.pic.load(Ordering::Relaxed);
-                    let no_newindex =
-                        heap.tables.get(t).metatable.is_none_or(|mt| {
-                            heap.tables.get(mt).lacks_tm(crate::table::TM_NEWINDEX)
-                        });
+                    let no_newindex = heap.tables.get_mode::<FLAT>(t).metatable.is_none_or(|mt| {
+                        heap.tables
+                            .get_mode::<FLAT>(mt)
+                            .lacks_tm(crate::table::TM_NEWINDEX)
+                    });
                     if pic_set_entry(
-                        heap.tables.get_mut(t),
+                        heap.tables.get_mode_mut::<FLAT>(t),
                         ks,
                         packed,
                         regs[usize::from(op.b())],
@@ -773,7 +807,7 @@ fn run_hot_loop(
                     let receiver = regs[usize::from(op.b())];
                     let site = &sites[usize::from(op.c())];
                     let packed = site.pic.load(Ordering::Relaxed);
-                    if let Some(val) = hot_field_lookup(
+                    if let Some(val) = hot_field_lookup::<FLAT>(
                         heap,
                         receiver,
                         site.key,
@@ -976,12 +1010,14 @@ fn run_hot_loop(
                 }
                 OP_LEN => match regs[usize::from(op.b())] {
                     SlotVal::Table(t) => {
-                        regs[usize::from(op.a())] = SlotVal::Number(heap.table(t).border() as f64);
+                        regs[usize::from(op.a())] =
+                            SlotVal::Number(heap.tables.get_mode::<FLAT>(t).border() as f64);
                         pc += 1;
                         fuel -= 1;
                     }
                     SlotVal::String(s) => {
-                        regs[usize::from(op.a())] = SlotVal::Number(heap.string(s).len() as f64);
+                        regs[usize::from(op.a())] =
+                            SlotVal::Number(heap.strings.get_mode::<FLAT>(s).bytes.len() as f64);
                         pc += 1;
                         fuel -= 1;
                     }
@@ -1002,12 +1038,16 @@ fn run_hot_loop(
                     } else {
                         match (x, y) {
                             (SlotVal::Table(t1), SlotVal::Table(t2)) => {
-                                let mt1 = heap.tables.get(t1).metatable;
-                                let mt2 = heap.tables.get(t2).metatable;
+                                let mt1 = heap.tables.get_mode::<FLAT>(t1).metatable;
+                                let mt2 = heap.tables.get_mode::<FLAT>(t2).metatable;
                                 if mt1.is_none_or(|m| {
-                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                    heap.tables
+                                        .get_mode::<FLAT>(m)
+                                        .lacks_tm(crate::table::TM_EQ)
                                 }) || mt2.is_none_or(|m| {
-                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                    heap.tables
+                                        .get_mode::<FLAT>(m)
+                                        .lacks_tm(crate::table::TM_EQ)
                                 }) {
                                     false
                                 } else {
@@ -1015,12 +1055,16 @@ fn run_hot_loop(
                                 }
                             }
                             (SlotVal::Userdata(u1), SlotVal::Userdata(u2)) => {
-                                let mt1 = heap.userdata.get(u1).metatable;
-                                let mt2 = heap.userdata.get(u2).metatable;
+                                let mt1 = heap.userdata.get_mode::<FLAT>(u1).metatable;
+                                let mt2 = heap.userdata.get_mode::<FLAT>(u2).metatable;
                                 if mt1.is_none_or(|m| {
-                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                    heap.tables
+                                        .get_mode::<FLAT>(m)
+                                        .lacks_tm(crate::table::TM_EQ)
                                 }) || mt2.is_none_or(|m| {
-                                    heap.tables.get(m).lacks_tm(crate::table::TM_EQ)
+                                    heap.tables
+                                        .get_mode::<FLAT>(m)
+                                        .lacks_tm(crate::table::TM_EQ)
                                 }) {
                                     false
                                 } else {
@@ -1215,7 +1259,7 @@ fn run_hot_loop(
                         break;
                     };
                     let control = regs[slot + 2];
-                    let tbl = heap.tables.get(table);
+                    let tbl = heap.tables.get_mode::<FLAT>(table);
                     let next = if Some(function) == ctx.ipairs_fn {
                         let SlotVal::Number(n) = control else {
                             break;
@@ -1291,7 +1335,41 @@ fn run_hot_loop(
                     let SlotVal::Function(callee) = regs[f_idx] else {
                         break;
                     };
-                    match heap.functions.get(callee) {
+                    if callee == hot.func {
+                        if frames.len().saturating_add(ctx.conts_len) >= ctx.call_depth
+                            || frames.len() >= frames.capacity()
+                            || proto.vararg
+                        {
+                            break;
+                        }
+                        let slot = hot.base + f_idx;
+                        let first = slot + 1;
+                        let params = usize::from(proto.params);
+                        let registers = proto.registers;
+                        let needed = first + usize::from(registers);
+                        if needed > stack.capacity() {
+                            break;
+                        }
+                        let given = (usize::from(args) - 1).min(params);
+                        hot_fill_stack(stack, first + given, needed);
+                        frames.last_mut().expect("a running frame").pc = pc + 1;
+                        frames.push(Frame {
+                            function: callee,
+                            pc: 0,
+                            base: first,
+                            slot,
+                            want: i32::from(results) - 1,
+                            registers,
+                            flags: 0,
+                            varargs: (0, 0),
+                            metamethod: None,
+                        });
+                        hot.base = first;
+                        pc = 0;
+                        fuel -= 1;
+                        continue 'hot_frame;
+                    }
+                    match heap.functions.get_mode::<FLAT>(callee) {
                         Function::Lua {
                             proto: next_proto,
                             upvalues: next_upvalues,
@@ -1311,22 +1389,20 @@ fn run_hot_loop(
                             if needed > stack.capacity() {
                                 break;
                             }
-                            let next_proto_id = if callee == hot.func {
-                                hot.proto_id
-                            } else {
-                                let id = next_proto.pool_id.load(Ordering::Relaxed);
-                                if id == u32::MAX {
-                                    break;
-                                }
-                                id
-                            };
-                            let next_env = *next_env;
-                            if callee != hot.func {
-                                fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
-                                hot.frame_env = next_env;
-                                hot.proto_id = next_proto_id;
-                                hot.func = callee;
+                            let next_proto_id = next_proto.pool_id.load(Ordering::Relaxed);
+                            if next_proto_id == u32::MAX {
+                                break;
                             }
+                            let next_env = *next_env;
+                            fill_uv_inline_mode::<FLAT>(
+                                &mut hot.uv_inline,
+                                next_upvalues,
+                                next_proto,
+                                heap,
+                            );
+                            hot.frame_env = next_env;
+                            hot.proto_id = next_proto_id;
+                            hot.func = callee;
                             let given = (usize::from(args) - 1).min(params);
                             hot_fill_stack(stack, first + given, needed);
                             frames.last_mut().expect("a running frame").pc = pc + 1;
@@ -1390,7 +1466,7 @@ fn run_hot_loop(
                         proto: next_proto,
                         upvalues: next_upvalues,
                         env: next_env,
-                    } = heap.functions.get(callee)
+                    } = heap.functions.get_mode::<FLAT>(callee)
                     else {
                         break;
                     };
@@ -1416,7 +1492,12 @@ fn run_hot_loop(
                     };
                     let next_env = *next_env;
                     if callee != hot.func {
-                        fill_uv_inline(&mut hot.uv_inline, next_upvalues, next_proto, heap);
+                        fill_uv_inline_mode::<FLAT>(
+                            &mut hot.uv_inline,
+                            next_upvalues,
+                            next_proto,
+                            heap,
+                        );
                         hot.frame_env = next_env;
                         hot.proto_id = next_proto_id;
                         hot.func = callee;
@@ -1465,7 +1546,7 @@ fn run_hot_loop(
                             proto: cp,
                             upvalues: cuv,
                             env: cenv,
-                        } = heap.functions.get(caller.function)
+                        } = heap.functions.get_mode::<FLAT>(caller.function)
                         else {
                             break;
                         };
@@ -1473,7 +1554,7 @@ fn run_hot_loop(
                         if pid == u32::MAX {
                             break;
                         }
-                        fill_uv_inline(&mut hot.uv_inline, cuv, cp, heap);
+                        fill_uv_inline_mode::<FLAT>(&mut hot.uv_inline, cuv, cp, heap);
                         hot.frame_env = *cenv;
                         hot.proto_id = pid;
                         hot.func = caller.function;
@@ -1541,9 +1622,10 @@ impl Vm {
                     return Ok(SlotVal::Nil);
                 }
                 SlotVal::Function(_) => {
-                    let result = self.call_metamethod(handler, &[object, key], "__index");
+                    let mut vm = self.oom_root_guard(&[key]);
+                    let result = vm.call_metamethod(handler, &[object, key], "__index");
                     if !matches!(result, Ok(value) if !value.is_nil()) {
-                        self.report_missing(watched, key);
+                        vm.report_missing(watched, key);
                     }
                     return result;
                 }
@@ -2446,14 +2528,17 @@ impl Vm {
         hash: u16,
     ) -> Result<(), LuaError> {
         let (array, hash) = (usize::from(array), usize::from(hash));
-        let planned = crate::table::Table::planned_bytes(array, hash)
-            .ok_or(LuaError::Limit(crate::Limit::Memory))
+        let fuel_cost = if array == 0 && hash == 0 {
+            ALLOCATION_FUEL
+        } else {
+            let planned = crate::table::Table::planned_bytes(array, hash)
+                .ok_or(LuaError::Limit(crate::Limit::Memory))
+                .map_err(|e| self.locate(e, Some(pc)))?;
+            let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
+            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64
+        };
+        self.charge_fuel(fuel_cost)
             .map_err(|e| self.locate(e, Some(pc)))?;
-        let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
-        self.charge_fuel(
-            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64,
-        )
-        .map_err(|e| self.locate(e, Some(pc)))?;
         let t = self
             .retry_oom(|vm| vm.heap.new_table(array, hash))
             .map_err(|e| self.locate(e, Some(pc)))?;
@@ -2530,7 +2615,26 @@ impl Vm {
         };
         self.charge_fuel((count / VALUES_PER_FUEL) as u64)
             .map_err(|e| self.locate(e, Some(pc)))?;
-        for i in 0..count {
+        let mut done = 0usize;
+        if start >= 1 && count > 0 && self.heap.fuel.left >= (count as u64).saturating_mul(2) {
+            let idx0 = (start - 1) as usize;
+            let marking = self.heap.phase == crate::heap::Phase::Marking;
+            let (written, fuel_cost) = self
+                .heap
+                .tables
+                .get_mut(id)
+                .fast_set_dense_array(idx0, &self.stack[t + 1..t + 1 + count]);
+            done = written;
+            if done > 0 {
+                self.heap.fuel.left -= fuel_cost;
+                if marking {
+                    for i in 0..done {
+                        self.heap.barrier(self.stack[t + 1 + i]);
+                    }
+                }
+            }
+        }
+        for i in done..count {
             let key = SlotVal::Number((start as usize + i) as f64);
             let value = self.stack[t + 1 + i];
             self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
@@ -2624,11 +2728,14 @@ impl Vm {
                 }
                 self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
                 let had_gc = self.heap.has_any_gc;
+                let had_weak_v = self.heap.has_any_weak_values;
                 self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
                     vm.heap.raw_set_budgeted(t, key, value)
                 })
                 .map_err(|e| self.locate(e, Some(pc)))?;
-                if !had_gc && self.heap.has_any_gc {
+                if (!had_gc && self.heap.has_any_gc)
+                    || (!had_weak_v && self.heap.has_any_weak_values)
+                {
                     self.on_first_gc_finalizer();
                 }
                 Ok(CallStep::Done)
@@ -2752,9 +2859,11 @@ impl Vm {
                 self.stack.copy_within(slot..slot + 1 + count, frame_slot);
                 self.stack.truncate(frame_slot + 1 + count);
                 let caller = self.frames.pop().expect("a running frame");
-                if let Err(error) =
-                    self.push_frame(function, frame_slot, count, caller.want, caller.flags)
-                {
+                let push_res = {
+                    let mut vm = self.oom_root_guard(&[SlotVal::Function(caller.function)]);
+                    vm.push_frame(function, frame_slot, count, caller.want, caller.flags)
+                };
+                if let Err(error) = push_res {
                     self.frames.push(caller);
                     return Err(self.locate(error, Some(pc)));
                 }
@@ -2918,15 +3027,27 @@ impl Vm {
                         math_mode: self.limits.math_mode,
                         can_fast_builtin: self.native_depth < super::MAX_NATIVE_DEPTH,
                     };
-                    run_hot_loop(
-                        &self.proto_pool,
-                        &mut self.heap,
-                        &mut self.stack,
-                        &mut self.frames,
-                        &mut self.top,
-                        ctx,
-                        &mut hot,
-                    );
+                    if self.heap.hot_arenas_flat() {
+                        run_hot_loop::<true>(
+                            &self.proto_pool,
+                            &mut self.heap,
+                            &mut self.stack,
+                            &mut self.frames,
+                            &mut self.top,
+                            ctx,
+                            &mut hot,
+                        );
+                    } else {
+                        run_hot_loop::<false>(
+                            &self.proto_pool,
+                            &mut self.heap,
+                            &mut self.stack,
+                            &mut self.frames,
+                            &mut self.top,
+                            ctx,
+                            &mut hot,
+                        );
+                    }
                     pc = hot.pc;
                     fuel = hot.fuel;
                     if hot.base != base || hot.func != frame_func {
@@ -4446,15 +4567,27 @@ mod tests {
             math_mode: vm.limits.math_mode,
             can_fast_builtin: vm.native_depth < crate::vm::MAX_NATIVE_DEPTH,
         };
-        run_hot_loop(
-            &vm.proto_pool,
-            &mut vm.heap,
-            &mut vm.stack,
-            &mut vm.frames,
-            &mut vm.top,
-            ctx,
-            &mut hot,
-        );
+        if vm.heap.hot_arenas_flat() {
+            run_hot_loop::<true>(
+                &vm.proto_pool,
+                &mut vm.heap,
+                &mut vm.stack,
+                &mut vm.frames,
+                &mut vm.top,
+                ctx,
+                &mut hot,
+            );
+        } else {
+            run_hot_loop::<false>(
+                &vm.proto_pool,
+                &mut vm.heap,
+                &mut vm.stack,
+                &mut vm.frames,
+                &mut vm.top,
+                ctx,
+                &mut hot,
+            );
+        }
         assert_eq!(hot.pc, pc + 2);
         assert_eq!(
             vm.stack[slot + 4],

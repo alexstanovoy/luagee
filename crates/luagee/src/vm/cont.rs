@@ -240,6 +240,17 @@ impl Continuation {
 }
 
 impl ContKind {
+    #[inline(always)]
+    pub(crate) fn has_gc_roots(&self) -> bool {
+        match self {
+            ContKind::MetaAssign { missing, .. } => missing.is_some(),
+            ContKind::MetaDiscard { .. }
+            | ContKind::MetaCompare { .. }
+            | ContKind::MetaConcat { .. } => false,
+            _ => true,
+        }
+    }
+
     #[inline]
     pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 4] {
         match self {
@@ -432,16 +443,19 @@ impl Vm {
     ) -> Result<CallStep, LuaError> {
         let call_slot = self.meta_call_slot();
         let site = CallSite::Meta { event };
-        let mut cont_roots = [SlotVal::Nil; 4];
-        let mut cont_roots_len = 0usize;
-        for root in cont_kind.gc_roots().into_iter().flatten() {
-            cont_roots[cont_roots_len] = root;
-            cont_roots_len += 1;
-        }
-        let stage_res = {
+        let stage_res = if cont_kind.has_gc_roots() {
+            let mut cont_roots = [SlotVal::Nil; 4];
+            let mut cont_roots_len = 0usize;
+            for root in cont_kind.gc_roots().into_iter().flatten() {
+                cont_roots[cont_roots_len] = root;
+                cont_roots_len += 1;
+            }
             let mut vm = self.oom_root_guard(&cont_roots[..cont_roots_len]);
             vm.stage_call(call_slot, handler, args)
                 .and_then(|()| vm.callable(call_slot, args.len()))
+        } else {
+            self.stage_call(call_slot, handler, args)
+                .and_then(|()| self.callable(call_slot, args.len()))
         };
         let (function, count) = match stage_res {
             Ok(resolved) => resolved,
@@ -1148,19 +1162,21 @@ impl Vm {
                     SortPhase::AfterScanRight => tbl_get(self, table, spilled.cont.i),
                     _ => SlotVal::Nil,
                 };
-                self.push_cont(Continuation {
-                    depth: self.frames.len(),
+                let call_slot = spilled.call_slot;
+                let handler = spilled.handler;
+                let lhs = spilled.lhs;
+                let rhs = spilled.rhs;
+                let mut vm = self.oom_root_guard(&[handler, lhs, rhs, scan_left]);
+                let depth = vm.frames.len();
+                vm.push_cont(Continuation {
+                    depth,
                     kind: ContKind::TableSort(spilled.cont),
                 })?;
-                self.save_sort_operands(spilled.call_slot, spilled.lhs, spilled.rhs)?;
-                self.stack[spilled.call_slot - 1] = scan_left;
-                self.stage_call(
-                    spilled.call_slot,
-                    spilled.handler,
-                    &[spilled.lhs, spilled.rhs],
-                )?;
+                vm.save_sort_operands(call_slot, lhs, rhs)?;
+                vm.stack[call_slot - 1] = scan_left;
+                vm.stage_call(call_slot, handler, &[lhs, rhs])?;
                 return Ok(Trampoline::Dispatch {
-                    slot: spilled.call_slot,
+                    slot: call_slot,
                     count: 2,
                     want: 1,
                     site: CallSite::Native,
@@ -1358,20 +1374,21 @@ impl Vm {
                 continue;
             }
             let pivot = tbl_get(self, table, middle);
-            tbl_swap(self, table, middle, high - 1)?;
+            let mut vm = self.oom_root_guard(&[pivot]);
+            tbl_swap(&mut vm, table, middle, high - 1)?;
             let (mut i, mut j) = (low, high - 1);
             loop {
                 i += 1;
                 loop {
-                    let v = tbl_get(self, table, i);
-                    match self
+                    let v = tbl_get(&vm, table, i);
+                    match vm
                         .sort_primitive_lt(v, pivot)
-                        .map_err(|e| self.locate_for_site(e, site))?
+                        .map_err(|e| vm.locate_for_site(e, site))?
                     {
                         Ok(true) => {
                             if i >= high {
-                                let err = self.error("invalid order function for sorting");
-                                return Err(self.locate_for_site(err, site));
+                                let err = vm.error("invalid order function for sorting");
+                                return Err(vm.locate_for_site(err, site));
                             }
                             i += 1;
                         }
@@ -1394,15 +1411,15 @@ impl Vm {
                 }
                 j -= 1;
                 loop {
-                    let v = tbl_get(self, table, j);
-                    match self
+                    let v = tbl_get(&vm, table, j);
+                    match vm
                         .sort_primitive_lt(pivot, v)
-                        .map_err(|e| self.locate_for_site(e, site))?
+                        .map_err(|e| vm.locate_for_site(e, site))?
                     {
                         Ok(true) => {
                             if j <= low {
-                                let err = self.error("invalid order function for sorting");
-                                return Err(self.locate_for_site(err, site));
+                                let err = vm.error("invalid order function for sorting");
+                                return Err(vm.locate_for_site(err, site));
                             }
                             j -= 1;
                         }
@@ -1426,9 +1443,9 @@ impl Vm {
                 if j < i {
                     break;
                 }
-                tbl_swap(self, table, i, j)?;
+                tbl_swap(&mut vm, table, i, j)?;
             }
-            tbl_swap(self, table, high - 1, i)?;
+            tbl_swap(&mut vm, table, high - 1, i)?;
             if i - low < high - i {
                 ranges.push((i + 1, high));
                 high = i - 1;
@@ -1571,8 +1588,9 @@ impl Vm {
                 }
                 SortPhase::AfterLowHigh => {
                     if cmp_res {
-                        tbl_set(self, table, low, left)?;
-                        tbl_set(self, table, high, right)?;
+                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        tbl_set(&mut vm, table, low, left)?;
+                        tbl_set(&mut vm, table, high, right)?;
                     }
                     if high - low == 1 {
                         low = high;
@@ -1586,8 +1604,9 @@ impl Vm {
                 SortPhase::AfterMidLow => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        tbl_set(self, table, middle, right)?;
-                        tbl_set(self, table, low, left)?;
+                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        tbl_set(&mut vm, table, middle, right)?;
+                        tbl_set(&mut vm, table, low, left)?;
                         enter_partition = true;
                         None
                     } else {
@@ -1597,8 +1616,9 @@ impl Vm {
                 SortPhase::AfterHighMid => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        tbl_set(self, table, middle, left)?;
-                        tbl_set(self, table, high, right)?;
+                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        tbl_set(&mut vm, table, middle, left)?;
+                        tbl_set(&mut vm, table, high, right)?;
                     }
                     enter_partition = true;
                     None
@@ -1642,8 +1662,12 @@ impl Vm {
                     } else {
                         let scanned_left = self.stack[call_slot - 1];
                         self.stack[call_slot - 1] = SlotVal::Nil;
-                        tbl_set(self, table, i, right)?;
-                        tbl_set(self, table, j, scanned_left)?;
+                        {
+                            let mut vm =
+                                self.oom_root_guard(&[SlotVal::Table(table), right, scanned_left]);
+                            tbl_set(&mut vm, table, i, right)?;
+                            tbl_set(&mut vm, table, j, scanned_left)?;
+                        }
                         i += 1;
                         let v = tbl_get(self, table, i);
                         Some((SortPhase::AfterScanLeft, v, pivot))
@@ -1659,7 +1683,10 @@ impl Vm {
                     let middle = (low + high) / 2;
                     pivot = tbl_get(self, table, middle);
                     self.heap.barrier(pivot);
-                    tbl_swap(self, table, middle, high - 1)?;
+                    {
+                        let mut vm = self.oom_root_guard(&[pivot]);
+                        tbl_swap(&mut vm, table, middle, high - 1)?;
+                    }
                     i = low + 1;
                     j = high - 1;
                     let v = tbl_get(self, table, i);

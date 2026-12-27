@@ -446,8 +446,37 @@ impl Table {
             .map_or(SlotVal::Nil, |e| self.entries[e].value)
     }
 
+    /// Fast dense array population for `Op::SetList` into a freshly preallocated table with no hash keys.
+    /// Writes as many contiguous non-nil leading elements as fit without reallocating, returning `(written, fuel_cost)`
+    /// (`1` fuel for an existing slot overwrite, `2` fuel for an append — matching `raw_set_budgeted` + `migration_count`).
+    #[inline]
+    pub(crate) fn fast_set_dense_array(&mut self, idx0: usize, values: &[SlotVal]) -> (usize, u64) {
+        if self.metatable.is_some()
+            || self.hash_len != 0
+            || idx0 > self.array.len()
+            || idx0.saturating_add(values.len()) > self.array.capacity()
+        {
+            return (0, 0);
+        }
+        let mut fuel_cost = 0u64;
+        for (i, &val) in values.iter().enumerate() {
+            let slot = idx0 + i;
+            if slot < self.array.len() {
+                self.array[slot] = val;
+                fuel_cost += 1;
+            } else if val.is_nil() {
+                return (i, fuel_cost);
+            } else {
+                self.array.push(val);
+                fuel_cost += 2;
+            }
+        }
+        (values.len(), fuel_cost)
+    }
+
     /// Writes a value, funding copying, migration, rehashing and allocation before structural changes.
     /// Returns `Some(slot)` when written into `entries[slot]`.
+    #[cfg(test)]
     pub(crate) fn set(
         &mut self,
         key: SlotVal,
@@ -456,10 +485,25 @@ impl Table {
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
     ) -> Result<Option<usize>, LuaError> {
+        self.set_with_refund(key, hash, value, hasher, budget, true)
+            .map(|(slot, _)| slot)
+    }
+
+    /// Writes a value, returning `(hash_slot, refunded_bytes)` when structural demotion or hash compaction
+    /// released oversized storage.
+    pub(crate) fn set_with_refund(
+        &mut self,
+        key: SlotVal,
+        hash: impl FnOnce() -> u64,
+        value: SlotVal,
+        hasher: &KeyHasher,
+        budget: &mut WriteBudget<'_>,
+        allow_shrink: bool,
+    ) -> Result<(Option<usize>, usize), LuaError> {
         if let Some(i) = self.array_slot(key) {
             if i < self.array.len() {
                 self.array[i] = value;
-                return Ok(None);
+                return Ok((None, 0));
             }
             if value == SlotVal::Nil {
                 debug_assert!(
@@ -467,22 +511,23 @@ impl Table {
                         .is_none_or(|entry| self.entries[entry].value == SlotVal::Nil),
                     "the next array key has no live hash entry"
                 );
-                return Ok(None);
+                return Ok((None, 0));
             }
-            self.append(value, hasher, budget)?;
-            return Ok(None);
+            let freed = self.append(value, hasher, budget)?;
+            return Ok((None, freed));
         }
         let hash = hash();
         if let Some(e) = self.find(key, hash) {
             self.entries[e].value = value;
             self.tmcache.set(0);
-            return Ok(Some(e));
+            return Ok((Some(e), 0));
         }
         if value == SlotVal::Nil {
-            return Ok(None);
+            return Ok((None, 0));
         }
+        let mut freed = 0usize;
         if self.hash_len as usize == self.entries.len() {
-            self.rehash(budget)?;
+            freed = self.rehash(budget, allow_shrink)?;
         }
         let key = if key == SlotVal::Number(0.0) {
             SlotVal::Number(0.0)
@@ -501,7 +546,7 @@ impl Table {
         self.entries[bucket].head = slot as u32 + 1;
         self.hash_len = slot as u32 + 1;
         self.tmcache.set(0);
-        Ok(Some(slot))
+        Ok((Some(slot), freed))
     }
 
     /// Rollback of an existing entry cannot allocate, migrate or rebuild, and must work with exhausted fuel.
@@ -573,17 +618,18 @@ impl Table {
 
     /// Demotes a sparse leading-nil array (e.g. a sliding-window queue) into the hash part on growth, preserving
     /// exact insertion order (`1..=len` before existing hash entries) so `next`/`pairs` never scans dead prefixes.
+    /// Returns `Ok(Some(freed_bytes))` when demoted, or `Ok(None)` when dense enough to stay an array.
     fn try_demote_sparse_array(
         &mut self,
         append_value: SlotVal,
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
-    ) -> Result<bool, LuaError> {
+    ) -> Result<Option<usize>, LuaError> {
         let array_len = self.array.len();
         budget(1 + array_len as u64 / 8, 0)?;
         let live_array = self.array.iter().filter(|v| !v.is_nil()).count();
         if live_array.saturating_mul(2) > array_len {
-            return Ok(false);
+            return Ok(None);
         }
         let old_hash_len = self.hash_len as usize;
         if old_hash_len > 0 {
@@ -658,13 +704,20 @@ impl Table {
         for slot in write..self.entries.len() {
             self.entries[slot] = Entry::EMPTY;
         }
-        self.array.clear();
+        let freed = if self.array.capacity() >= 128 {
+            let old_bytes = self.array.capacity() * SLOT_BYTES;
+            self.array = Vec::new();
+            old_bytes
+        } else {
+            self.array.clear();
+            0
+        };
         self.hash_len = write as u32;
         self.rebuild_buckets();
         self.next_hint.set(0);
         self.index_slot.set(0);
         self.tmcache.set(0);
-        Ok(true)
+        Ok(Some(freed))
     }
 
     fn append(
@@ -672,13 +725,13 @@ impl Table {
         value: SlotVal,
         hasher: &KeyHasher,
         budget: &mut WriteBudget<'_>,
-    ) -> Result<(), LuaError> {
+    ) -> Result<usize, LuaError> {
         if self.array.len() == self.array.capacity()
             && self.array.len() >= 16
             && self.array[0].is_nil()
-            && self.try_demote_sparse_array(value, hasher, budget)?
+            && let Some(freed) = self.try_demote_sparse_array(value, hasher, budget)?
         {
-            return Ok(());
+            return Ok(freed);
         }
         let count = self.migration_count(hasher, budget)?;
         // Moving a planned key looks it up again: paid before anything moves.
@@ -702,10 +755,14 @@ impl Table {
             self.array.push(self.entries[entry].value);
             self.entries[entry].value = SlotVal::Nil;
         }
-        Ok(())
+        Ok(0)
     }
 
-    fn rehash(&mut self, budget: &mut WriteBudget<'_>) -> Result<(), LuaError> {
+    fn rehash(
+        &mut self,
+        budget: &mut WriteBudget<'_>,
+        allow_shrink: bool,
+    ) -> Result<usize, LuaError> {
         let old_len = self.hash_len as usize;
         budget(1 + old_len as u64 / 8, 0)?;
         crate::work::visit(crate::work::Work::Slots, old_len);
@@ -714,9 +771,22 @@ impl Table {
             .filter(|e| !e.value.is_nil())
             .count();
         let needed = live.checked_add(1).ok_or(LuaError::Limit(Limit::Memory))?;
-        let new_len = luagee_core::table::rehash_hash_capacity(needed, self.entries.len())
-            .ok_or(LuaError::Limit(Limit::Memory))?;
-        let growth = new_len.saturating_sub(self.entries.capacity());
+        let current_cap = self.entries.len();
+        let new_len = if allow_shrink && current_cap >= 128 {
+            let compact_cap = luagee_core::table::rehash_hash_capacity(needed, 0)
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            if compact_cap.saturating_mul(4) <= current_cap {
+                compact_cap
+            } else {
+                luagee_core::table::rehash_hash_capacity(needed, current_cap)
+                    .ok_or(LuaError::Limit(Limit::Memory))?
+            }
+        } else {
+            luagee_core::table::rehash_hash_capacity(needed, current_cap)
+                .ok_or(LuaError::Limit(Limit::Memory))?
+        };
+        let old_cap = self.entries.capacity();
+        let growth = new_len.saturating_sub(old_cap);
         let bytes = growth
             .checked_mul(ENTRY_BYTES)
             .ok_or(LuaError::Limit(Limit::Memory))?;
@@ -725,36 +795,57 @@ impl Table {
             .saturating_add(live.saturating_mul(2));
         budget(1 + work as u64 / 8, bytes)?;
         crate::work::visit(crate::work::Work::Slots, work);
-        if growth > 0 {
-            self.entries.reserve_exact(new_len - self.entries.len());
-        }
-        let mut write = 0usize;
-        for read in 0..old_len {
-            let e = self.entries[read];
-            if !e.value.is_nil() {
-                self.entries[write] = Entry {
-                    key: e.key,
-                    value: e.value,
-                    hash: e.hash,
-                    head: 0,
-                    next: 0,
-                };
-                write += 1;
+        let freed = if new_len < old_cap {
+            let mut fresh = Vec::with_capacity(new_len);
+            for &e in &self.entries[..old_len] {
+                if !e.value.is_nil() {
+                    fresh.push(Entry {
+                        key: e.key,
+                        value: e.value,
+                        hash: e.hash,
+                        head: 0,
+                        next: 0,
+                    });
+                }
             }
-        }
-        debug_assert_eq!(write, live);
-        for slot in write..self.entries.len() {
-            self.entries[slot] = Entry::EMPTY;
-        }
-        if new_len > self.entries.len() {
-            self.entries.resize(new_len, Entry::EMPTY);
-        }
-        self.hash_len = write as u32;
+            debug_assert_eq!(fresh.len(), live);
+            fresh.resize(new_len, Entry::EMPTY);
+            self.entries = fresh;
+            self.hash_len = live as u32;
+            (old_cap - self.entries.capacity()) * ENTRY_BYTES
+        } else {
+            if growth > 0 {
+                self.entries.reserve_exact(new_len - self.entries.len());
+            }
+            let mut write = 0usize;
+            for read in 0..old_len {
+                let e = self.entries[read];
+                if !e.value.is_nil() {
+                    self.entries[write] = Entry {
+                        key: e.key,
+                        value: e.value,
+                        hash: e.hash,
+                        head: 0,
+                        next: 0,
+                    };
+                    write += 1;
+                }
+            }
+            debug_assert_eq!(write, live);
+            for slot in write..self.entries.len() {
+                self.entries[slot] = Entry::EMPTY;
+            }
+            if new_len > self.entries.len() {
+                self.entries.resize(new_len, Entry::EMPTY);
+            }
+            self.hash_len = write as u32;
+            0
+        };
         self.rebuild_buckets();
         self.next_hint.set(0);
         self.index_slot.set(0);
         self.tmcache.set(0);
-        Ok(())
+        Ok(freed)
     }
 
     fn rebuild_buckets(&mut self) {

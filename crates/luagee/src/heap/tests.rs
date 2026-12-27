@@ -914,6 +914,55 @@ fn charge_rejects_overflowing_memory_reservation() {
     assert_eq!(heap.memory, before);
 }
 
+#[test]
+fn reclaim_empty_pages_guards_active_sweep_cycle() {
+    let mut arena: Arena<usize> = Arena::new(1);
+    let mut handles = Vec::new();
+    for i in 0..300 {
+        handles.push(arena.insert(i));
+    }
+    let keep_tail = *handles.last().unwrap();
+    arena.begin_collection();
+    arena.keep(keep_tail);
+    // Partial sweep frees page 0 while page 1+ still have unswept slots.
+    let (_, walked, freed) = arena.sweep(128, |_| 8, |_, _| {});
+    assert_eq!(walked, 128);
+    assert_eq!(freed, 128);
+    assert!(arena.unswept() > 0, "sweep cycle is still open");
+    assert_eq!(
+        arena.reclaimable_empty_slots(false),
+        0,
+        "must report zero reclaimable slots while unswept_slots > 0"
+    );
+    assert_eq!(
+        arena.reclaim_work(true),
+        None,
+        "must report no reclaim work while unswept_slots > 0"
+    );
+
+    // Once the sweep finishes, empty pages become reclaimable again.
+    arena.sweep(usize::MAX, |_| 8, |_, _| {});
+    arena.finish_sweep();
+    assert_eq!(arena.unswept(), 0);
+    assert!(arena.reclaimable_empty_slots(false) >= 128);
+    arena.reclaim_empty_pages(true);
+    assert!(arena.slot_capacity() < 300);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "cannot drop arena pages while sweep slots remain")]
+fn reclaim_empty_pages_debug_asserts_during_open_sweep() {
+    let mut arena: Arena<usize> = Arena::new(1);
+    for i in 0..300 {
+        arena.insert(i);
+    }
+    arena.begin_collection();
+    arena.sweep(128, |_| 8, |_, _| {});
+    assert!(arena.unswept() > 0);
+    arena.reclaim_empty_pages(true);
+}
+
 #[cfg(target_arch = "wasm32")]
 #[test]
 fn userdata_slot_preserves_wasm_layout() {

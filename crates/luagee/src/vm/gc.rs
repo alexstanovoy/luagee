@@ -202,7 +202,7 @@ impl Vm {
             self.gc_shrink = true;
             match self.gc_complete() {
                 Ok(()) => {}
-                Err(LuaError::Limit(Limit::Memory)) if !was_idle => {
+                Err(LuaError::Limit(Limit::Memory)) if !was_idle || self.gc_cleared_weak => {
                     self.gc_shrink = true;
                     self.gc_reclaim_slack = true;
                     self.gc_start()?;
@@ -265,8 +265,8 @@ impl Vm {
     /// `ceiling` before `gc_threshold`, returning `Ok(true)` if the caller should retry the allocation once.
     ///
     /// Never runs during host callbacks or top-level host setup (preserving unpinned host temporaries), and
-    /// enforces at least `cap / 8` of allocation progress between repeated recoveries while `total_memory > cap`
-    /// so sustained over-cap churn fails fast instead of thrashing GC.
+    /// enforces at least `max(gc_last_live / 16, 4096)` of allocation progress between repeated recoveries while
+    /// `total_memory > cap` so sustained over-cap churn fails fast instead of thrashing GC.
     #[cold]
     #[inline(never)]
     pub(crate) fn collect_for_oom(&mut self) -> Result<bool, LuaError> {
@@ -307,10 +307,16 @@ impl Vm {
 
     /// Reclaims empty arena pages, oversized free-list capacity, and string-intern slack after an OOM allocation
     /// miss (without repeating mark/sweep), returning `Ok(true)` if any bytes were reclaimed.
+    ///
+    /// Never runs while a GC cycle is open (`phase != Phase::Idle`), because dropping arena pages or shrinking the
+    /// intern table mid-cycle would desynchronize `unswept_slots` and swept recount state.
     #[cold]
     #[inline(never)]
     pub(crate) fn reclaim_slack_for_oom(&mut self) -> Result<bool, LuaError> {
-        if !self.can_oom_recover() || self.reclaimable_cap_bytes() == 0 {
+        if self.heap.phase != Phase::Idle
+            || !self.can_oom_recover()
+            || self.reclaimable_cap_bytes() == 0
+        {
             return Ok(false);
         }
         let mut walked = 0usize;
@@ -365,7 +371,7 @@ impl Vm {
 
     /// Retries a non-mutating Lua allocation after an emergency collection (and empty-page/slack reclaim if needed)
     /// when it hits `Limit::Memory`, rooting `roots` across the collection without heap allocation.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn retry_oom_roots<T>(
         &mut self,
         roots: &[SlotVal],
@@ -401,7 +407,7 @@ impl Vm {
     }
 
     /// Retries a non-mutating Lua allocation rooting one value across any emergency collection.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn retry_oom_rooted<T>(
         &mut self,
         root: SlotVal,
@@ -453,7 +459,7 @@ impl Vm {
 
     /// Retries a non-mutating Lua allocation after an emergency collection (and empty-page/slack reclaim if needed)
     /// when it hits `Limit::Memory`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn retry_oom<T>(
         &mut self,
         f: impl FnMut(&mut Self) -> Result<T, LuaError>,
@@ -480,7 +486,17 @@ impl Vm {
         self.gc_reclaim_slack = reclaim_slack;
         self.gc_strict_cap = strict_cap;
         self.gc_start()?;
-        self.gc_complete()
+        match self.gc_complete() {
+            Ok(()) => Ok(()),
+            Err(LuaError::Limit(Limit::Memory)) if self.gc_cleared_weak => {
+                self.gc_shrink = true;
+                self.gc_reclaim_slack = true;
+                self.gc_strict_cap = strict_cap;
+                self.gc_start()?;
+                self.gc_complete()
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// A whole mark-and-sweep collection without executing pending `__gc` finalizers (used for unmetered
@@ -621,6 +637,7 @@ impl Vm {
         self.gc_protos = 0;
         self.gc_threshold = 0;
         self.gc_atomic_stage = AtomicStage::Mark;
+        self.gc_cleared_weak = false;
         self.reset_ephemerons();
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
@@ -666,7 +683,11 @@ impl Vm {
     /// else `4`) so tight-cap churn never thrashes GC while half-full heaps keep their full `live_objects` runway.
     pub(crate) fn next_runway(&self, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
-            let divisor = if self.heap.has_any_gc { 8 } else { 4 };
+            let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values {
+                8
+            } else {
+                4
+            };
             let floor = (live_objects / divisor)
                 .max((self.heap.cap / 4).min(16_384))
                 .max(1);
@@ -721,9 +742,11 @@ impl Vm {
         self.heap.weak_modes_dirty = false;
         self.heap.gc_finalizers_dirty = false;
         self.heap.swept_delta = 0;
+        self.heap.swept_refund = 0;
         self.heap.swept_freed_slots = 0;
         self.heap.gc_alloc = 0;
         self.gc_atomic_stage = AtomicStage::Mark;
+        self.gc_cleared_weak = false;
         self.reset_ephemerons();
         self.gc_weak_clear = None;
         self.gc_commit_base = None;
@@ -1112,6 +1135,7 @@ impl Vm {
 
         debug_assert_eq!(self.gc_atomic_stage, AtomicStage::ClearWeak);
         self.clear_weak_tables()?;
+        self.gc_cleared_weak = !self.heap.staged_weak_clears.is_empty();
         self.heap.apply_staged_weak_clears();
         // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
         self.gc_atomic_stage = AtomicStage::Mark;
@@ -1131,6 +1155,7 @@ impl Vm {
         self.gc_arena = SweepArena::Strings;
         self.gc_kept = 0;
         self.heap.swept_delta = 0;
+        self.heap.swept_refund = 0;
         self.heap.swept_freed_slots = 0;
         Ok(())
     }
@@ -1564,8 +1589,15 @@ impl Vm {
                     }
                     WeakMode::Values => {
                         for idx in cursor.slot_index..end {
-                            let (_, value) = self.heap.tables.get(table_id).entry(idx);
+                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
                             if value.is_nil() {
+                                if !key.is_nil() && !self.heap.is_value_marked(key) {
+                                    self.heap.staged_weak_clears.push(StagedWeakClear {
+                                        table: table_id,
+                                        index: idx as u32,
+                                        flags: 1 | 2,
+                                    });
+                                }
                                 continue;
                             }
                             if !self.heap.is_weak_value_alive(value) {
@@ -1984,7 +2016,8 @@ impl Vm {
     /// cross-arena headroom open and RSS aligned with live memory.
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
         let ceiling = self.heap.cap.saturating_add(self.heap.cap / 4);
-        let mut live = self.gc_kept + self.gc_protos + self.heap.swept_delta;
+        let mut live = (self.gc_kept + self.gc_protos + self.heap.swept_delta)
+            .saturating_sub(self.heap.swept_refund);
         let total = live.saturating_add(self.heap.arena_slack());
         if live > self.heap.cap
             || total.saturating_add(self.heap.transient) > ceiling
@@ -1999,6 +2032,7 @@ impl Vm {
         self.heap.memory = live;
         self.gc_last_live = live;
         self.heap.swept_delta = 0;
+        self.heap.swept_refund = 0;
         self.heap.swept_freed_slots = 0;
         self.heap.gc_alloc = 0;
         self.heap.phase = Phase::Idle;

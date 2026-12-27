@@ -171,17 +171,20 @@ impl Vm {
         resumable: &[(&'static str, ResumableBuiltin)],
     ) -> Result<LocalHandle, LuaError> {
         let table = self.allocate_table(0, functions.len() + fast.len() + resumable.len())?;
+        let mut vm = self.oom_root_guard(&[SlotVal::Table(table)]);
         for &(field, f) in functions {
-            self.register(table, field, f)?;
+            vm.register(table, field, f)?;
         }
         for &(field, kind, f) in fast {
-            self.register_fast(table, field, kind, f)?;
+            vm.register_fast(table, field, kind, f)?;
         }
         for &(field, builtin) in resumable {
-            self.register_resumable(table, field, builtin)?;
+            vm.register_resumable(table, field, builtin)?;
         }
-        self.set_field(self.globals, name, SlotVal::Table(table))?;
-        self.set_field(self.loaded, name, SlotVal::Table(table))?;
+        let globals = vm.globals;
+        let loaded = vm.loaded;
+        vm.set_field(globals, name, SlotVal::Table(table))?;
+        vm.set_field(loaded, name, SlotVal::Table(table))?;
         Ok(table)
     }
 

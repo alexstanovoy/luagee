@@ -330,14 +330,15 @@ pub(crate) fn move_copy_range(
 ) -> Result<(), LuaError> {
     let plan = plan_move(first, last, target, backward);
     vm.charge_fuel(plan.work)?;
+    let mut vm = vm.oom_root_guard(&[SlotVal::Table(source), SlotVal::Table(destination)]);
     let mut index = plan.start;
     for _ in 0..plan.work {
         if (plan.backward && index < first) || (!plan.backward && index > last) {
             break;
         }
-        let value = get(vm, source, move_key(index));
+        let value = get(&vm, source, move_key(index));
         set(
-            vm,
+            &mut vm,
             destination,
             move_key(crate::number::add(index, plan.difference)),
             value,
@@ -386,8 +387,9 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 pub(crate) fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), LuaError> {
     let (a, b) = (get(vm, t, i), get(vm, t, j));
-    set(vm, t, i, b)?;
-    set(vm, t, j, a)
+    let mut vm = vm.oom_root_guard(&[SlotVal::Table(t), a, b]);
+    set(&mut vm, t, i, b)?;
+    set(&mut vm, t, j, a)
 }
 
 #[cfg(test)]

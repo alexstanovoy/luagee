@@ -66,6 +66,7 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
     };
     let info = vm.allocate_table(0, 7)?;
+    let mut vm = vm.oom_root_guard(&[SlotVal::Table(info)]);
     let (source, short, defined) = match function.map(|f| vm.heap.functions.get(f)) {
         Some(Function::Lua { proto, .. }) => (
             SlotVal::String(proto.source),

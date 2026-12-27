@@ -912,7 +912,7 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
         lua.exec("cap_monotonic", script).map(|_| ())
     };
 
-    // Dense monotonicity sweep (min_passing through 2x) across table and string arenas.
+    // Dense cap-sweep check across the tested table and string churn workloads.
     let sweep_workloads: &[(&str, &str, usize, usize)] = &[
         (
             "20k_live_tables_overwrite_first",
@@ -1122,6 +1122,21 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
             "local l={} for i=1,8000 do l[i]={} end \
              for i=1,400 do local f=loadstring('local a='..i..' return {a,function() return a end,\"'..('z'):rep(200)..'\"}') f() end return #l",
         ),
+        (
+            "weakval_int",
+            "local l={} for i=1,6000 do l[i]={} end local w=setmetatable({},{__mode='v'}) \
+             for i=1,6000 do w[i]={i} end return #l",
+        ),
+        (
+            "weakval_str",
+            "local l={} for i=1,6000 do l[i]={} end local w=setmetatable({},{__mode='v'}) \
+             for i=1,6000 do w['k'..i]={i} end return #l",
+        ),
+        (
+            "growspike",
+            "local l={} for i=1,8000 do l[i]={} end \
+             for r=1,12 do local h={} for i=1,r*400 do h['k'..i]=i end end return #l",
+        ),
     ];
 
     for &(name, script) in dense_workloads {
@@ -1206,4 +1221,244 @@ fn memory_cap_is_monotonic_under_live_heap_and_churn() {
         }
     }
     assert!(hash_passed, "hash zoom must pass within 3.50..3.70 MB");
+}
+
+#[test]
+fn midcycle_oom_reclaim_never_wedges_collector() {
+    // Reproduces the exact public-API sequence that previously desynchronized Arena::unswept_slots:
+    // 1. A script with fragmented pages runs out of memory.
+    // 2. Host raises the memory limit via `set_limits`.
+    // 3. Host steps the collector (`gc_step_without_finalizers`) leaving a cycle open mid-mark or mid-sweep.
+    // 4. Script attempts an allocation that does not fit (triggering OOM retry / slack reclaim).
+    // 5. Host calls `Lua::collect()` and metered `collectgarbage()`; neither may wedge or burn unbounded fuel.
+    let setup = b"\
+        live = {}\n\
+        for i = 1, 2400 do live[i] = {} end\n\
+        for i = 1, 2200 do live[i] = nil end\n\
+        pin = {}\n\
+        local junk = {}\n\
+        for i = 1, 20000 do junk[i] = { i, 'x' .. i } end\n";
+
+    let mut sequences = 0usize;
+    let mut hit_oom_setup = 0usize;
+    let mut hit_midcycle_oom = 0usize;
+    let caps = [
+        420_000usize,
+        460_000,
+        500_000,
+        540_000,
+        580_000,
+        620_000,
+        660_000,
+        700_000,
+        760_000,
+        820_000,
+    ];
+    let raises = [4_096usize, 16_384, 32_768, 65_536];
+    let step_budgets = [1usize, 8, 32, 128, 256, 512, 1_024, 2_048, 4_096, 8_192];
+
+    for &cap in &caps {
+        for &raise in &raises {
+            for &steps in &step_budgets {
+                sequences += 1;
+                let base_limits = Limits::DEFAULT
+                    .with_memory(cap)
+                    .with_fuel_per_call(20_000_000)
+                    .with_fuel_per_tick(20_000_000);
+                let mut lua = Lua::new(base_limits, KEYS).expect("valid limits");
+                if matches!(
+                    lua.exec("fragment_oom", setup),
+                    Err(Error::Limit(Limit::Memory))
+                ) {
+                    hit_oom_setup += 1;
+                }
+                let raised = base_limits.with_memory(cap + raise);
+                lua.set_limits(raised).expect("raised limits");
+                let _ = lua.vm().gc_step_without_finalizers(steps);
+
+                // Attempt an allocation that does not fit under the raised cap while the GC cycle may be open.
+                let over = cap + raise + 65_536;
+                let probe = format!("local s = string.rep('a', {over}) return #s");
+                if matches!(
+                    lua.exec("midcycle_alloc", probe.as_bytes()),
+                    Err(Error::Limit(Limit::Memory))
+                ) {
+                    hit_midcycle_oom += 1;
+                }
+
+                // Both unmetered `Lua::collect()` and metered `collectgarbage()` must finish promptly.
+                lua.set_limits(
+                    raised
+                        .with_memory(cap + raise + 512_000)
+                        .with_fuel_per_call(2_000_000)
+                        .with_fuel_per_tick(2_000_000),
+                )
+                .expect("post-probe limits");
+                lua.collect().unwrap_or_else(|err| {
+                    panic!("midcycle Lua::collect failed (cap={cap}, raise={raise}, steps={steps}): {err:?}")
+                });
+                let before = lua.tick_fuel_left();
+                lua.exec("metered_gc", b"collectgarbage('collect')")
+                    .unwrap_or_else(|err| {
+                        panic!("midcycle collectgarbage failed (cap={cap}, raise={raise}, steps={steps}): {err:?}")
+                    });
+                let spent = before - lua.tick_fuel_left();
+                assert!(
+                    spent < 500_000,
+                    "midcycle collectgarbage burned excessive fuel ({spent}) at cap={cap}, raise={raise}, steps={steps}"
+                );
+            }
+        }
+    }
+    assert_eq!(sequences, 400);
+    assert!(hit_oom_setup > 0, "must exercise fragmented OOM setup");
+    assert!(
+        hit_midcycle_oom > 0,
+        "must exercise failing allocation during open GC cycle"
+    );
+}
+
+#[test]
+fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
+    // 1. Exact `module()` loop repro (including cap=745_712) across 61 tight caps.
+    let module_script = b"\
+        local p, g = print, _G\n\
+        local l = {} for i = 1, 6000 do l[i] = {} end\n\
+        for i = 1, 500 do\n\
+          local f = loadstring('module(...)') f('m' .. i .. '.a')\n\
+          g['m' .. i] = nil  g.package.loaded['m' .. i .. '.a'] = nil\n\
+        end\n\
+        return #l";
+    let mut mod_passes = 0usize;
+    let mut mod_ooms = 0usize;
+    let mut mod_caps = vec![745_712usize];
+    mod_caps.extend((0..60).map(|i| 650_000 + i * 12_500));
+    for cap in mod_caps {
+        let limits = Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        match lua.exec("module_tight", module_script) {
+            Ok(_) => mod_passes += 1,
+            Err(Error::Limit(Limit::Memory)) => mod_ooms += 1,
+            Err(other) => panic!("module tight cap={cap}: unexpected error {other:?}"),
+        }
+    }
+    assert!(
+        mod_passes > 0 && mod_ooms > 0,
+        "module sweep must cross OOM boundary"
+    );
+
+    // 2. `debug.getinfo` parked right near the ceiling across 60 tight caps.
+    let getinfo_script = b"\
+        local live = {}\n\
+        for i = 1, 4000 do live[i] = {} end\n\
+        local function target(a, b) return a + b end\n\
+        for i = 1, 1500 do\n\
+          local info = debug.getinfo(target, 'nSlufL')\n\
+          assert(info.what == 'Lua')\n\
+        end\n\
+        return #live";
+    let mut dbg_passes = 0usize;
+    let mut dbg_ooms = 0usize;
+    for i in 0..60 {
+        let cap = 480_000 + i * 5_000;
+        let limits = Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        match lua.exec("getinfo_tight", getinfo_script) {
+            Ok(_) => dbg_passes += 1,
+            Err(Error::Limit(Limit::Memory)) => dbg_ooms += 1,
+            Err(other) => panic!("debug.getinfo tight cap={cap}: unexpected error {other:?}"),
+        }
+    }
+    assert!(
+        dbg_passes > 0 && dbg_ooms > 0,
+        "debug.getinfo sweep must cross OOM boundary"
+    );
+
+    // 3. `table.sort` tight-cap sweep across 60 caps.
+    let sort_script = b"\
+        local live = {}\n\
+        for i = 1, 4000 do live[i] = {} end\n\
+        for r = 1, 15 do\n\
+          local t = {}\n\
+          for i = 1, 160 do t[i] = { k = (i * 37 + r) % 160 } end\n\
+          table.sort(t, function(a, b) return a.k < b.k end)\n\
+        end\n\
+        return #live";
+    let mut sort_passes = 0usize;
+    let mut sort_ooms = 0usize;
+    for i in 0..60 {
+        let cap = 480_000 + i * 5_000;
+        let limits = Limits::DEFAULT
+            .with_memory(cap)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000);
+        let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+        match lua.exec("sort_tight", sort_script) {
+            Ok(_) => sort_passes += 1,
+            Err(Error::Limit(Limit::Memory)) => sort_ooms += 1,
+            Err(other) => panic!("table.sort tight cap={cap}: unexpected error {other:?}"),
+        }
+    }
+    assert!(
+        sort_passes > 0 && sort_ooms > 0,
+        "table.sort sweep must cross OOM boundary"
+    );
+
+    // 4. Surgical near-ceiling parking (matching `collectgarbage("count")` parking right under `ceiling = 1.25 * cap`):
+    // 60 fine offsets for both `module()` and `debug.getinfo()`.
+    let park_module = b"\
+        local pad = {}\n\
+        local cap = ...\n\
+        local ceiling_kb = (cap * 5) / (4 * 1024)\n\
+        local i = 0\n\
+        while collectgarbage('count') < ceiling_kb - 2 do\n\
+          i = i + 1\n\
+          pad[i] = {}\n\
+        end\n\
+        local f = loadstring('module(...)')\n\
+        f('park.sub.leaf')\n\
+        return #pad";
+    let park_getinfo = b"\
+        local pad = {}\n\
+        local cap = ...\n\
+        local ceiling_kb = (cap * 5) / (4 * 1024)\n\
+        local i = 0\n\
+        while collectgarbage('count') < ceiling_kb - 2 do\n\
+          i = i + 1\n\
+          pad[i] = {}\n\
+        end\n\
+        local function target(x) return x + 1 end\n\
+        local info = debug.getinfo(target, 'nSlufL')\n\
+        assert(info.what == 'Lua')\n\
+        return #pad";
+    for (name, script) in [
+        ("park_module", &park_module[..]),
+        ("park_getinfo", &park_getinfo[..]),
+    ] {
+        for offset in 0..60usize {
+            let cap = 262_144 + offset * 256;
+            let limits = Limits::DEFAULT
+                .with_memory(cap)
+                .with_fuel_per_call(20_000_000)
+                .with_fuel_per_tick(20_000_000);
+            let mut lua = Lua::new(limits, KEYS).expect("valid limits");
+            let chunk = lua.load(name, script);
+            let res = match chunk {
+                Ok(func) => lua
+                    .call(func, &[luagee::Value::Number(cap as f64)])
+                    .map(|_| ()),
+                Err(err) => Err(err),
+            };
+            match res {
+                Ok(()) | Err(Error::Limit(Limit::Memory)) => {}
+                Err(other) => panic!("{name} cap={cap}: unexpected error {other:?}"),
+            }
+        }
+    }
 }
