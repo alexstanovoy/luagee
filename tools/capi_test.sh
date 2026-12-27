@@ -61,7 +61,7 @@ required_symbols=(
 
 missing=0
 for sym in "${required_symbols[@]}"; do
-    if ! printf '%s\n' "$exported" | grep -qx "$sym"; then
+    if ! grep -qx "$sym" <<<"$exported"; then
         echo "capi_test: missing exported symbol: $sym" >&2
         missing=1
     fi
