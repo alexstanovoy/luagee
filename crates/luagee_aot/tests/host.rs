@@ -221,7 +221,7 @@ fn a_host_that_does_not_ask_for_it_gets_no_program_that_loads_more() {
     );
 }
 
-const STACK_SAFETY_SCRIPTS: [(&str, &str); 20] = [
+const STACK_SAFETY_SCRIPTS: &[(&str, &str)] = &[
     (
         "tostring_tail",
         "local t\nt = setmetatable({}, { __tostring = function() return tostring(t) end })\nreturn pcall(tostring, t)\n",
@@ -299,6 +299,124 @@ const STACK_SAFETY_SCRIPTS: [(&str, &str); 20] = [
         "yield_resume_deep_500",
         "local function sub(k)\n  if k == 0 then coroutine.yield(\"ready\") return \"done\" end\n  local r = sub(k - 1)\n  return r\nend\nlocal co = coroutine.create(function() return sub(250) end)\nassert(coroutine.resume(co))\nlocal function outer(k)\n  if k == 0 then local ok, v = coroutine.resume(co) if not ok then error(v, 0) end return v end\n  local r = outer(k - 1)\n  return r\nend\nreturn pcall(outer, 300)\n",
     ),
+    // Stale depth after yield in metamethods / pcall / xpcall (stack safety & exact parity).
+    (
+        "yield_index_chain",
+        "local N = ... or 180\nlocal Y = setmetatable({}, {__index = function() coroutine.yield(1) return 1 end})\nlocal K, cos, down = 150, {}\ndown = function(n, k)\n  if n == 0 then if k < K then cos[k + 1]() end return \"\" end\n  local s = (\"x\"):gsub(\"(x)\", function() return down(n - 1, k) end)\n  return s\nend\nfor k = 1, K do\n  cos[k] = coroutine.wrap(function() local _ = Y.x local v = down(N, k) return v end)\n  cos[k]()\nend\nreturn pcall(cos[1])\n",
+    ),
+    (
+        "yield_pcall_chain",
+        "local N = ... or 40\nlocal K, cos, down = 150, {}\ndown = function(n, k)\n  if n == 0 then if k < K then cos[k + 1]() end return \"\" end\n  local s = (\"x\"):gsub(\"(x)\", function() return down(n - 1, k) end)\n  return s\nend\nlocal function y() coroutine.yield(1) return 1 end\nfor k = 1, K do\n  cos[k] = coroutine.wrap(function() local _ = pcall(y) local v = down(N, k) return v end)\n  cos[k]()\nend\nreturn pcall(cos[1])\n",
+    ),
+    (
+        "yield_pcall_resume_depth",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal function y_ok() coroutine.yield(1) return 1 end\nlocal function y_err() coroutine.yield(1) error(\"e\") end\nlocal co1 = coroutine.wrap(function() local ok, v = pcall(y_ok) return down(inner_n) + (ok and v or 0) end)\nco1()\nlocal co2 = coroutine.wrap(function() local ok, v = pcall(y_err) return down(inner_n) + (ok and 1 or 0) end)\nco2()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok1, r1 = pcall(enter, outer_n, co1)\nlocal ok2, r2 = pcall(enter, outer_n, co2)\nreturn ok1 or ok2, tostring(ok1) .. \":\" .. tostring(r1) .. \"|\" .. tostring(ok2) .. \":\" .. tostring(r2)\n",
+    ),
+    (
+        "yield_xpcall_resume_depth",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal function y_ok() coroutine.yield(1) return 1 end\nlocal function y_err() coroutine.yield(1) error(\"e\") end\nlocal function h(e) return \"H\" end\nlocal co1 = coroutine.wrap(function() local ok, v = xpcall(y_ok, h) return down(inner_n) + (ok and v or 0) end)\nco1()\nlocal co2 = coroutine.wrap(function() local ok, v = xpcall(y_err, h) return down(inner_n) + (ok and 1 or 0) end)\nco2()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok1, r1 = pcall(enter, outer_n, co1)\nlocal ok2, r2 = pcall(enter, outer_n, co2)\nreturn ok1 or ok2, tostring(ok1) .. \":\" .. tostring(r1) .. \"|\" .. tostring(ok2) .. \":\" .. tostring(r2)\n",
+    ),
+    (
+        "yield_meta_index",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal T = setmetatable({}, { __index = function() coroutine.yield(1) return 1 end })\nlocal co = coroutine.wrap(function() local v = T.k return v + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_newindex",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal T = setmetatable({}, { __newindex = function() coroutine.yield(1) end })\nlocal co = coroutine.wrap(function() T.k = 1 return down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_eq",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal mt = { __eq = function() coroutine.yield(1) return true end }\nlocal A, B = setmetatable({}, mt), setmetatable({}, mt)\nlocal co = coroutine.wrap(function() local b = (A == B) return (b and 1 or 0) + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_lt",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal mt = { __lt = function() coroutine.yield(1) return true end }\nlocal A, B = setmetatable({}, mt), setmetatable({}, mt)\nlocal co = coroutine.wrap(function() local b = (A < B) return (b and 1 or 0) + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_add",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal mt = { __add = function() coroutine.yield(1) return 1 end }\nlocal A = setmetatable({}, mt)\nlocal co = coroutine.wrap(function() local x = A + 1 return x + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_concat",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal mt = { __concat = function() coroutine.yield(1) return \"z\" end }\nlocal A = setmetatable({}, mt)\nlocal co = coroutine.wrap(function() local s = A .. \"b\" return #s + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    (
+        "yield_meta_unm",
+        "local outer_n, inner_n = ...\nlocal function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end\nlocal mt = { __unm = function() coroutine.yield(1) return 1 end }\nlocal A = setmetatable({}, mt)\nlocal co = coroutine.wrap(function() local x = -A return x + down(inner_n) end)\nco()\nlocal function enter(n, f) if n == 0 then return f() end return 1 + enter(n - 1, f) end\nlocal ok, r = pcall(enter, outer_n, co)\nreturn ok, tostring(r)\n",
+    ),
+    // Native callback + coroutine.wrap double-counting parity.
+    (
+        "wrap_in_gsub",
+        "local n = 0\nlocal function r() n = n + 1 return ((\"x\"):gsub(\"x\", coroutine.wrap(r))) end\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "wrap_in_sort",
+        "local n = 0\nlocal function r() n = n + 1 table.sort({ 1, 2 }, coroutine.wrap(r)) return false end\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "wrap_in_foreach",
+        "local n = 0\nlocal function r() n = n + 1 return table.foreach({ 1 }, coroutine.wrap(r)) end\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "wrap_in_index",
+        "local n = 0\nlocal function r()\n  n = n + 1\n  local t = setmetatable({}, { __index = coroutine.wrap(r) })\n  return t.x\nend\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "wrap_mixed_500",
+        "local n = 0\nlocal r\nlocal function f2() return (\"x\"):gsub(\"x\", coroutine.wrap(r)) end\nlocal function f1() return 1 + f2() end\nlocal function f0() return 1 + f1() end\nr = function() n = n + 1 return 1 + f0() end\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    // xpcall handler error-raise call depth parity.
+    (
+        "xpcall_error_in_handler",
+        "local n = 0\nlocal function h()\n  n = n + 1\n  local _, e = xpcall(error, h)\n  return e\nend\nlocal ok, err = xpcall(error, h)\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "xpcall_deep_error_handler_recurse",
+        "local err_d, h_d = ...\nlocal function down(k) if k == 0 then error(\"boom\") end return 1 + down(k - 1) end\nlocal function hrec(k) if k == 0 then return h_d end return 1 + hrec(k - 1) end\nlocal ok, res = xpcall(function() return down(err_d) end, function() return hrec(h_d) end)\nreturn ok, tostring(res)\n",
+    ),
+    (
+        "xpcall_levels_left",
+        "local err_d = ...\nlocal function down(k) if k == 0 then error(\"boom\") end return 1 + down(k - 1) end\nlocal max_n = 0\nlocal function probe() max_n = max_n + 1 return 1 + probe() end\nlocal ok, res = xpcall(function() return down(err_d) end, function() pcall(probe) return max_n end)\nreturn ok, tostring(res)\n",
+    ),
+    // Remaining host-callback error edge cases (closed & open).
+    (
+        "host_err_index",
+        "local t1 = setmetatable({}, { __index = HostCall5 })\nlocal t2 = setmetatable({}, { __index = HostErr })\nlocal ok1, e1 = pcall(function() return t1.x end)\nlocal ok2, e2 = pcall(function() return t2.x end)\nreturn ok1 or ok2, tostring(e1) .. \"|\" .. tostring(e2)\n",
+    ),
+    (
+        "host_err_wrap",
+        "local w1 = coroutine.wrap(HostCall5)\nlocal w2 = coroutine.wrap(HostErr)\nlocal w3 = coroutine.wrap(HostCall5)\nlocal w4 = coroutine.wrap(HostErr)\nlocal ok1, e1 = pcall(w1)\nlocal ok2, e2 = pcall(w2)\nlocal ok3, e3 = pcall(function() return w3() end)\nlocal ok4, e4 = pcall(function() return w4() end)\nreturn ok1 or ok2 or ok3 or ok4, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4) }, \"|\")\n",
+    ),
+    (
+        "host_err_format_cstack",
+        "local t1\nt1 = setmetatable({}, { __tostring = function() return (\"%s\"):format(t1) end })\nlocal ok1, e1 = pcall(HostCall, string.format, \"%s\", t1)\nlocal t2\nt2 = setmetatable({}, { __tostring = function() return HostCall(string.format, \"%s\", t2) end })\nlocal ok2, e2 = pcall(HostCall, string.format, \"%s\", t2)\nlocal ok3, e3 = pcall(tostring, t2)\nlocal function rec(k) if k == 0 then return HostCall(string.format, \"%s\", 1) end return HostCall(rec, k - 1) end\nlocal ok4, e4 = pcall(rec, 199)\nlocal ok5, e5 = pcall(HostCall, function() return (\"%s\"):format(t1) end)\nreturn ok1 or ok2 or ok3 or ok4 or ok5, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4), tostring(e5) }, \"|\")\n",
+    ),
+    (
+        "host_err_call_meta_tail",
+        "local t1 = setmetatable({}, { __call = HostCall5 })\nlocal function f1() return t1() end\nlocal ok1, e1 = pcall(f1)\nlocal t2 = setmetatable({}, { __call = HostErr })\nlocal function f2() return t2() end\nlocal ok2, e2 = pcall(f2)\nlocal t3 = setmetatable({}, { __call = function() return HostCall5() end })\nlocal ok3, e3 = pcall(t3)\nlocal t4 = setmetatable({}, { __call = function() return HostErr() end })\nlocal ok4, e4 = pcall(t4)\nlocal t5 = setmetatable({}, { __call = HostCall })\nlocal function f5() return t5(function() return 7 end) end\nlocal ok5, e5 = pcall(f5)\nlocal ok6, e6 = pcall(function() return t3() end)\nlocal ok7, e7 = pcall(function() local x = t3() return x end)\nlocal ok8, e8 = pcall(function() return t4() end)\nlocal ok9, e9 = pcall(function() local x = t4() return x end)\nlocal ok10, e10 = pcall(t1)\nreturn ok1 or ok2 or ok3 or ok4 or ok5 or ok6 or ok7 or ok8 or ok9 or ok10, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4), tostring(e5), tostring(e6), tostring(e7), tostring(e8), tostring(e9), tostring(e10) }, \"|\")\n",
+    ),
+    (
+        "host_err_error_level3",
+        "local ok1, e1 = pcall(HostCall, error, \"m\", 3)\nlocal ok2, e2 = pcall(function() return HostCall(error, \"m\", 3) end)\nlocal ok3, e3 = pcall(function() return HostCall(function() error(\"m\", 3) end) end)\nlocal function a1() return HostCall(error, \"m\", 3) end\nlocal function b1() local r = a1() return r end\nlocal ok4, e4 = pcall(b1)\nlocal function a2() local r = HostCall(error, \"m\", 3) return r end\nlocal function b2() local r = a2() return r end\nlocal ok5, e5 = pcall(b2)\nlocal function a3() return HostCall(function() error(\"m\", 3) end) end\nlocal function b3() local r = a3() return r end\nlocal ok6, e6 = pcall(b3)\nreturn ok1 or ok2 or ok3 or ok4 or ok5 or ok6, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4), tostring(e5), tostring(e6) }, \"|\")\n",
+    ),
+    // Uncaught runtime error fuel at host API.
+    ("t", "local x = nil x.y = 1\n"),
+    ("uncaught_nil_index", "local x = nil x.y = 1\n"),
+    ("uncaught_num_error", "error(1.5, 0)\n"),
+    (
+        "uncaught_long_str_error",
+        "error(string.rep(\"a\", 80), 0)\n",
+    ),
+    // Async early return + yield + error inside xpcall (verifies compilation and exact error-raise depth).
+    (
+        "xpcall_async_early_return",
+        "local outer_n, inner_n, early = ...\nlocal function down(k) if k == 0 then error(\"boom\") end return 1 + down(k - 1) end\nlocal function work(flag)\n  if flag then return 42 end\n  coroutine.yield(1)\n  return down(inner_n)\nend\nlocal co = coroutine.wrap(work)\nif early == 1 then\n  local ok, v = xpcall(function() return co(true) end, function(e) return e end)\n  return ok, tostring(v)\nend\nco(false)\nlocal function enter(k, f) if k == 0 then return f() end return 1 + enter(k - 1, f) end\nlocal max_n = 0\nlocal function probe() max_n = max_n + 1 return 1 + probe() end\nlocal ok, r = xpcall(function() return enter(outer_n, co) end, function() pcall(probe) return max_n end)\nreturn ok, tostring(r)\n",
+    ),
+    // Deterministic matrix covering yield inside pcall/xpcall/all 7 yielding metamethods across varied depths & exits.
+    (
+        "yield_matrix",
+        "local site, pre_d, res_d, post_d, fail_after = ...\nlocal function down(k) if k == 0 then if fail_after == 1 then error(\"m_boom\", 0) end return 7 end return 1 + down(k - 1) end\nlocal Y = setmetatable({}, {\n  __index = function() coroutine.yield(1) return 3 end,\n  __newindex = function() coroutine.yield(1) end,\n  __eq = function() coroutine.yield(1) return true end,\n  __lt = function() coroutine.yield(1) return true end,\n  __add = function() coroutine.yield(1) return 5 end,\n  __concat = function() coroutine.yield(1) return \"ab\" end,\n  __unm = function() coroutine.yield(1) return 9 end,\n})\nlocal Y2 = setmetatable({}, getmetatable(Y))\nlocal function step_yield()\n  if site == 0 then local ok, v = pcall(function() coroutine.yield(1) return 11 end) return ok and v or 0\n  elseif site == 1 then local ok, v = xpcall(function() coroutine.yield(1) return 13 end, function(e) return e end) return ok and v or 0\n  elseif site == 2 then return Y.k\n  elseif site == 3 then Y.k = 1 return 4\n  elseif site == 4 then return (Y == Y2) and 6 or 0\n  elseif site == 5 then return (Y < Y2) and 8 or 0\n  elseif site == 6 then return Y + 1\n  elseif site == 7 then return #(Y .. \"c\")\n  else return -Y end\nend\nlocal function pre(k) if k == 0 then local v = step_yield() return v + down(post_d) end return 1 + pre(k - 1) end\nlocal co = coroutine.wrap(function() return pre(pre_d) end)\nco()\nlocal function enter(k, f) if k == 0 then return f() end return 1 + enter(k - 1, f) end\nlocal ok, res = pcall(enter, res_d, co)\nreturn ok, tostring(res)\n",
+    ),
 ];
 
 const STACK_SAFETY_RUNNER: &str = r#"
@@ -314,11 +432,12 @@ const HASH: [u64; 2] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210];
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Caught(bool, String),
+    Uncaught(String),
     FuelLimit,
 }
 
 macro_rules! run_engine {
-    ($engine:path, $make_lua:expr, $name:expr, $src:expr, $budget:expr) => {{
+    ($engine:path, $make_lua:expr, $name:expr, $src:expr, $args:expr, $budget:expr) => {{
         use $engine as engine;
         let mut lua = $make_lua;
         let host_call: engine::HostFunction = Arc::new(|vm, args| {
@@ -332,9 +451,24 @@ macro_rules! run_engine {
         });
         let host_call = lua.function("HostCall", host_call).expect("host function");
         lua.set_global("HostCall", host_call).expect("set global");
+        let host_call5: engine::HostFunction = Arc::new(|vm, _args| {
+            let out = vm.call(engine::Value::Number(5.0), &[])?;
+            vm.results(&out)
+        });
+        let host_call5 = lua.function("HostCall5", host_call5).expect("host function");
+        lua.set_global("HostCall5", host_call5).expect("set global");
+        let host_err: engine::HostFunction =
+            Arc::new(|vm, _args| Err(vm.error("a long host error message")));
+        let host_err = lua.function("HostErr", host_err).expect("host function");
+        lua.set_global("HostErr", host_err).expect("set global");
         let chunk = lua.load($name, $src.as_bytes()).expect("load chunk");
+        let lua_args: Vec<engine::Value> = $args
+            .iter()
+            .copied()
+            .map(|n: i64| engine::Value::Number(n as f64))
+            .collect();
         let (res, spent) =
-            lua.call_with_budget(chunk, &[], $budget, engine::Limit::FuelPerCall, false);
+            lua.call_with_budget(chunk, &lua_args, $budget, engine::Limit::FuelPerCall, false);
         let outcome = match res {
             Ok(values) => {
                 assert!(
@@ -352,6 +486,7 @@ macro_rules! run_engine {
                     .unwrap_or_else(|| format!("{:?}", values[1]));
                 Outcome::Caught(ok, msg)
             }
+            Err(engine::Error::Runtime { message, .. }) => Outcome::Uncaught(message),
             Err(engine::Error::Limit(engine::Limit::FuelPerCall)) => Outcome::FuelLimit,
             Err(other) => panic!("{}: unexpected error {other:?}", $name),
         };
@@ -373,9 +508,10 @@ where
         .expect("join sized thread");
 }
 
-fn run_case(
+fn run_case_args(
     name: &'static str,
     src: &'static str,
+    args: &[i64],
     call_depth: u32,
     budget: u64,
 ) -> ((Outcome, u64), (Outcome, u64), (Outcome, u64)) {
@@ -392,6 +528,7 @@ fn run_case(
         luagee::Lua::new(i_limits, luagee::Keys { hash: HASH, random: 0 }).expect("interp"),
         name,
         src,
+        args,
         budget
     );
     let closed = run_engine!(
@@ -403,6 +540,7 @@ fn run_case(
         ),
         name,
         src,
+        args,
         budget
     );
     let open = run_engine!(
@@ -414,9 +552,19 @@ fn run_case(
         ),
         name,
         src,
+        args,
         budget
     );
     (interp, closed, open)
+}
+
+fn run_case(
+    name: &'static str,
+    src: &'static str,
+    call_depth: u32,
+    budget: u64,
+) -> ((Outcome, u64), (Outcome, u64), (Outcome, u64)) {
+    run_case_args(name, src, &[], call_depth, budget)
 }
 
 fn assert_caught_overflow(label: &str, outcome: &Outcome, expect_ok: bool) {
@@ -465,6 +613,36 @@ fn main() {
         ("nested_coro_wrap_490", include_str!("scripts/nested_coro_wrap_490.lua")),
         ("nested_coro_990", include_str!("scripts/nested_coro_990.lua")),
         ("yield_resume_deep_500", include_str!("scripts/yield_resume_deep_500.lua")),
+        ("yield_index_chain", include_str!("scripts/yield_index_chain.lua")),
+        ("yield_pcall_chain", include_str!("scripts/yield_pcall_chain.lua")),
+        ("yield_pcall_resume_depth", include_str!("scripts/yield_pcall_resume_depth.lua")),
+        ("yield_xpcall_resume_depth", include_str!("scripts/yield_xpcall_resume_depth.lua")),
+        ("yield_meta_index", include_str!("scripts/yield_meta_index.lua")),
+        ("yield_meta_newindex", include_str!("scripts/yield_meta_newindex.lua")),
+        ("yield_meta_eq", include_str!("scripts/yield_meta_eq.lua")),
+        ("yield_meta_lt", include_str!("scripts/yield_meta_lt.lua")),
+        ("yield_meta_add", include_str!("scripts/yield_meta_add.lua")),
+        ("yield_meta_concat", include_str!("scripts/yield_meta_concat.lua")),
+        ("yield_meta_unm", include_str!("scripts/yield_meta_unm.lua")),
+        ("wrap_in_gsub", include_str!("scripts/wrap_in_gsub.lua")),
+        ("wrap_in_sort", include_str!("scripts/wrap_in_sort.lua")),
+        ("wrap_in_foreach", include_str!("scripts/wrap_in_foreach.lua")),
+        ("wrap_in_index", include_str!("scripts/wrap_in_index.lua")),
+        ("wrap_mixed_500", include_str!("scripts/wrap_mixed_500.lua")),
+        ("xpcall_error_in_handler", include_str!("scripts/xpcall_error_in_handler.lua")),
+        ("xpcall_deep_error_handler_recurse", include_str!("scripts/xpcall_deep_error_handler_recurse.lua")),
+        ("xpcall_levels_left", include_str!("scripts/xpcall_levels_left.lua")),
+        ("host_err_index", include_str!("scripts/host_err_index.lua")),
+        ("host_err_wrap", include_str!("scripts/host_err_wrap.lua")),
+        ("host_err_format_cstack", include_str!("scripts/host_err_format_cstack.lua")),
+        ("host_err_call_meta_tail", include_str!("scripts/host_err_call_meta_tail.lua")),
+        ("host_err_error_level3", include_str!("scripts/host_err_error_level3.lua")),
+        ("t", include_str!("scripts/t.lua")),
+        ("uncaught_nil_index", include_str!("scripts/uncaught_nil_index.lua")),
+        ("uncaught_num_error", include_str!("scripts/uncaught_num_error.lua")),
+        ("uncaught_long_str_error", include_str!("scripts/uncaught_long_str_error.lua")),
+        ("xpcall_async_early_return", include_str!("scripts/xpcall_async_early_return.lua")),
+        ("yield_matrix", include_str!("scripts/yield_matrix.lua")),
     ];
     let script = |name: &str| {
         scripts
@@ -474,7 +652,6 @@ fn main() {
             .1
     };
 
-    // 1. Small call_depth = 60 (-O0 stack_size(&limits)) stack safety & exact parity.
     let s_tostring = script("tostring_tail");
     let s_foreachi = script("foreachi_tail");
     let s_format = script("format_tail");
@@ -485,6 +662,31 @@ fn main() {
     let s_coro_490 = script("nested_coro_490");
     let s_coro_wrap_490 = script("nested_coro_wrap_490");
     let s_yield_deep_500 = script("yield_resume_deep_500");
+    let s_yield_index_chain = script("yield_index_chain");
+    let s_yield_pcall_chain = script("yield_pcall_chain");
+    let s_yield_pcall_rd = script("yield_pcall_resume_depth");
+    let s_yield_xpcall_rd = script("yield_xpcall_resume_depth");
+    let s_yield_metas: [(&'static str, &'static str); 7] = [
+        ("yield_meta_index", script("yield_meta_index")),
+        ("yield_meta_newindex", script("yield_meta_newindex")),
+        ("yield_meta_eq", script("yield_meta_eq")),
+        ("yield_meta_lt", script("yield_meta_lt")),
+        ("yield_meta_add", script("yield_meta_add")),
+        ("yield_meta_concat", script("yield_meta_concat")),
+        ("yield_meta_unm", script("yield_meta_unm")),
+    ];
+    let s_wrap_gsub = script("wrap_in_gsub");
+    let s_wrap_sort = script("wrap_in_sort");
+    let s_wrap_foreach = script("wrap_in_foreach");
+    let s_wrap_index = script("wrap_in_index");
+    let s_wrap_mixed = script("wrap_mixed_500");
+    let s_xpcall_h = script("xpcall_error_in_handler");
+    let s_xpcall_deep = script("xpcall_deep_error_handler_recurse");
+    let s_xpcall_left = script("xpcall_levels_left");
+    let s_xpcall_async = script("xpcall_async_early_return");
+    let s_yield_matrix = script("yield_matrix");
+
+    // 1. Small call_depth = 60 (-O0 stack_size(&limits)) stack safety & exact parity.
     run_on_sized_stack(60, move || {
         for (name, src, expect_ok) in [
             ("foreachi_tail", s_foreachi, false),
@@ -507,10 +709,83 @@ fn main() {
             assert_caught_overflow(&format!("{name}@60/closed"), &co, false);
             assert_caught_overflow(&format!("{name}@60/open"), &oo, false);
         }
+        // Yield inside pcall/xpcall/metamethods resumed at different depths (call_depth = 60).
+        let (io, _) = assert_exact_parity(
+            "yield_index_chain@60",
+            run_case_args("yield_index_chain", s_yield_index_chain, &[40], 60, 500_000),
+        );
+        assert_caught_overflow("yield_index_chain@60", &io, false);
+        let (io, _) = assert_exact_parity(
+            "yield_pcall_chain@60",
+            run_case_args("yield_pcall_chain", s_yield_pcall_chain, &[40], 60, 500_000),
+        );
+        assert_caught_overflow("yield_pcall_chain@60", &io, false);
+        for (outer_n, inner_n) in [(20, 20), (35, 35), (45, 45)] {
+            assert_exact_parity(
+                &format!("yield_pcall_rd({outer_n},{inner_n})@60"),
+                run_case_args("yield_pcall_resume_depth", s_yield_pcall_rd, &[outer_n, inner_n], 60, 500_000),
+            );
+            assert_exact_parity(
+                &format!("yield_xpcall_rd({outer_n},{inner_n})@60"),
+                run_case_args("yield_xpcall_resume_depth", s_yield_xpcall_rd, &[outer_n, inner_n], 60, 500_000),
+            );
+            for (mname, msrc) in s_yield_metas {
+                assert_exact_parity(
+                    &format!("{mname}({outer_n},{inner_n})@60"),
+                    run_case_args(mname, msrc, &[outer_n, inner_n], 60, 500_000),
+                );
+            }
+        }
+        // Native callback + coroutine.wrap at call_depth = 60.
+        let (io, fuel) = assert_exact_parity(
+            "wrap_in_gsub@60",
+            run_case("wrap_in_gsub", s_wrap_gsub, 60, 500_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => assert!(
+                msg.starts_with("58:") && msg.contains("stack overflow"),
+                "wrap_in_gsub@60 expected 58 levels, got {msg:?}"
+            ),
+            other => panic!("wrap_in_gsub@60 unexpected: {other:?}"),
+        }
+        assert!(fuel >= 1_700, "wrap_in_gsub@60 fuel={fuel}");
+        for (name, src) in [
+            ("wrap_in_sort", s_wrap_sort),
+            ("wrap_in_foreach", s_wrap_foreach),
+            ("wrap_in_index", s_wrap_index),
+        ] {
+            let (io, _) = assert_exact_parity(&format!("{name}@60"), run_case(name, src, 60, 500_000));
+            assert_caught_overflow(&format!("{name}@60"), &io, false);
+        }
+        // xpcall handler error-raise depth at call_depth = 60.
+        let (io, _) = assert_exact_parity(
+            "xpcall_error_in_handler@60",
+            run_case("xpcall_error_in_handler", s_xpcall_h, 60, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(false, "29:error in error handling".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "xpcall_deep_error_handler_recurse@60",
+            run_case_args("xpcall_deep_error_handler_recurse", s_xpcall_deep, &[40, 25], 60, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(false, "error in error handling".to_owned()));
+        // Deterministic randomized/matrix sweep across all 9 yield sites at call_depth = 60.
+        let mut rng60: u64 = 0x9e37_79b9_7f4a_7c15;
+        for case_idx in 0..18_u32 {
+            rng60 = rng60.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let site = (case_idx % 9) as i64;
+            let pre_d = ((rng60 >> 16) % 10) as i64;
+            let res_d = ((rng60 >> 24) % 45) as i64;
+            let post_d = ((rng60 >> 36) % 45) as i64;
+            let fail_after = ((rng60 >> 48) & 1) as i64;
+            assert_exact_parity(
+                &format!("yield_matrix60[{case_idx}](s={site},pre={pre_d},res={res_d},post={post_d},err={fail_after})@60"),
+                run_case_args("yield_matrix", s_yield_matrix, &[site, pre_d, res_d, post_d, fail_after], 60, 500_000),
+            );
+        }
     });
 
     // 2. Small call_depth = 200 (-O0 stack_size(&limits)): stack safety, tail-call parity,
-    // cumulative coroutine/host depth parity, and Vm::call host error prefix + fuel parity.
+    // cumulative coroutine/host depth parity, xpcall depth, and host error + uncaught fuel parity.
     let s_callable_1000 = script("callable_table_1000");
     let s_event_5000 = script("event_table_5000");
     let s_main_coro_90 = script("main_plus_coro_90");
@@ -520,6 +795,15 @@ fn main() {
     let s_host_gsub_direct = script("host_callback_gsub_direct");
     let s_host_num = script("host_vm_call_num");
     let s_host_err = script("host_vm_call_error");
+    let s_host_err_index = script("host_err_index");
+    let s_host_err_wrap = script("host_err_wrap");
+    let s_host_err_fmt = script("host_err_format_cstack");
+    let s_host_err_call_meta = script("host_err_call_meta_tail");
+    let s_host_err_lvl3 = script("host_err_error_level3");
+    let s_t = script("t");
+    let s_uncaught_nil = script("uncaught_nil_index");
+    let s_uncaught_num = script("uncaught_num_error");
+    let s_uncaught_long = script("uncaught_long_str_error");
     run_on_sized_stack(200, move || {
         // Native recursion with exact parity across all three engines.
         for (name, src) in [
@@ -603,8 +887,7 @@ fn main() {
             other => panic!("host_callback_gsub_direct@200 unexpected outcome: {other:?}"),
         }
 
-        // Vm::call host callback error file:line: prefix & exact u64 fuel parity
-        // (both top-level tail `return pcall(HostCall, 5)` and non-tail `local ok, e = pcall(HostCall, ...)`).
+        // Vm::call host callback error file:line: prefix & exact u64 fuel parity.
         let (io, _) = assert_exact_parity(
             "host_vm_call_num@200",
             run_case("host_vm_call_num", s_host_num, 200, 500_000),
@@ -630,10 +913,150 @@ fn main() {
             }
             other => panic!("host_vm_call_error@200 unexpected outcome: {other:?}"),
         }
+
+        // Yield inside pcall/xpcall/metamethods resumed at different depths (call_depth = 200).
+        let (io, _) = assert_exact_parity(
+            "yield_index_chain@200",
+            run_case_args("yield_index_chain", s_yield_index_chain, &[180], 200, 500_000),
+        );
+        assert_caught_overflow("yield_index_chain@200", &io, false);
+        let (io, _) = assert_exact_parity(
+            "yield_pcall_chain@200",
+            run_case_args("yield_pcall_chain", s_yield_pcall_chain, &[180], 200, 500_000),
+        );
+        assert_caught_overflow("yield_pcall_chain@200", &io, false);
+        for (outer_n, inner_n) in [(50, 50), (120, 120), (180, 180)] {
+            assert_exact_parity(
+                &format!("yield_pcall_rd({outer_n},{inner_n})@200"),
+                run_case_args("yield_pcall_resume_depth", s_yield_pcall_rd, &[outer_n, inner_n], 200, 500_000),
+            );
+            assert_exact_parity(
+                &format!("yield_xpcall_rd({outer_n},{inner_n})@200"),
+                run_case_args("yield_xpcall_resume_depth", s_yield_xpcall_rd, &[outer_n, inner_n], 200, 500_000),
+            );
+            for (mname, msrc) in s_yield_metas {
+                assert_exact_parity(
+                    &format!("{mname}({outer_n},{inner_n})@200"),
+                    run_case_args(mname, msrc, &[outer_n, inner_n], 200, 500_000),
+                );
+            }
+        }
+
+        // Native callback + coroutine.wrap at call_depth = 200.
+        let (io, fuel) = assert_exact_parity(
+            "wrap_in_gsub@200",
+            run_case("wrap_in_gsub", s_wrap_gsub, 200, 500_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => assert!(
+                msg.starts_with("198:") && msg.contains("stack overflow"),
+                "wrap_in_gsub@200 expected 198 levels, got {msg:?}"
+            ),
+            other => panic!("wrap_in_gsub@200 unexpected: {other:?}"),
+        }
+        assert!(fuel >= 5_900, "wrap_in_gsub@200 fuel={fuel}");
+        for (name, src) in [
+            ("wrap_in_sort", s_wrap_sort),
+            ("wrap_in_foreach", s_wrap_foreach),
+            ("wrap_in_index", s_wrap_index),
+        ] {
+            let (io, _) = assert_exact_parity(&format!("{name}@200"), run_case(name, src, 200, 500_000));
+            assert_caught_overflow(&format!("{name}@200"), &io, false);
+        }
+
+        // xpcall handler error-raise call depth at call_depth = 200.
+        let (io, fuel) = assert_exact_parity(
+            "xpcall_error_in_handler@200",
+            run_case("xpcall_error_in_handler", s_xpcall_h, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(false, "99:error in error handling".to_owned()));
+        assert!(fuel >= 900, "xpcall_error_in_handler@200 fuel={fuel}");
+        let (io, _) = assert_exact_parity(
+            "xpcall_deep_error_handler_recurse@200",
+            run_case_args("xpcall_deep_error_handler_recurse", s_xpcall_deep, &[150, 60], 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(false, "error in error handling".to_owned()));
+
+        // Remaining 5 host-callback error edge cases (closed & open).
+        assert_exact_parity("host_err_index@200", run_case("host_err_index", s_host_err_index, 200, 500_000));
+        assert_exact_parity("host_err_wrap@200", run_case("host_err_wrap", s_host_err_wrap, 200, 500_000));
+        assert_exact_parity("host_err_format_cstack@200", run_case("host_err_format_cstack", s_host_err_fmt, 200, 500_000));
+        assert_exact_parity("host_err_call_meta_tail@200", run_case("host_err_call_meta_tail", s_host_err_call_meta, 200, 500_000));
+        assert_exact_parity("host_err_error_level3@200", run_case("host_err_error_level3", s_host_err_lvl3, 200, 500_000));
+
+        // Async early return + yield + error inside xpcall.
+        let (io, _) = assert_exact_parity(
+            "xpcall_async_early_return(early)@200",
+            run_case_args("xpcall_async_early_return", s_xpcall_async, &[10, 10, 1], 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "42".to_owned()));
+        assert_exact_parity(
+            "xpcall_async_early_return(yield_err)@200",
+            run_case_args("xpcall_async_early_return", s_xpcall_async, &[40, 30, 0], 200, 500_000),
+        );
+
+        // Deterministic randomized/matrix sweep across all 9 yield sites, depths, and ok/error outcomes.
+        let mut rng: u64 = 0x51a7_c0de_f00d_2026;
+        for case_idx in 0..36_u32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let site = (case_idx % 9) as i64;
+            let pre_d = ((rng >> 16) % 25) as i64;
+            let res_d = ((rng >> 24) % 140) as i64;
+            let post_d = ((rng >> 36) % 140) as i64;
+            let fail_after = ((rng >> 48) & 1) as i64;
+            assert_exact_parity(
+                &format!("yield_matrix[{case_idx}](s={site},pre={pre_d},res={res_d},post={post_d},err={fail_after})@200"),
+                run_case_args("yield_matrix", s_yield_matrix, &[site, pre_d, res_d, post_d, fail_after], 200, 500_000),
+            );
+        }
+
+        // Uncaught runtime error fuel at host API (including boundary budget = spent - 1).
+        let (io_t, fuel_t) = assert_exact_parity(
+            "t@200",
+            run_case("t", s_t, 200, 500_000),
+        );
+        assert!(matches!(io_t, Outcome::Uncaught(ref m) if m.contains("attempt to index local 'x'")), "{io_t:?}");
+        assert_eq!(fuel_t, 8, "short-chunk uncaught nil index exact fuel");
+        let (io_tb, _) = assert_exact_parity(
+            "t_boundary@200",
+            run_case("t", s_t, 200, fuel_t - 1),
+        );
+        assert_eq!(io_tb, Outcome::FuelLimit);
+
+        let (io, fuel) = assert_exact_parity(
+            "uncaught_nil_index@200",
+            run_case("uncaught_nil_index", s_uncaught_nil, 200, 500_000),
+        );
+        assert!(matches!(io, Outcome::Uncaught(ref m) if m.contains("attempt to index local 'x'")), "{io:?}");
+        assert_eq!(fuel, 9, "uncaught_nil_index exact fuel");
+        let (io_b, _) = assert_exact_parity(
+            "uncaught_nil_index_boundary@200",
+            run_case("uncaught_nil_index", s_uncaught_nil, 200, fuel - 1),
+        );
+        assert_eq!(io_b, Outcome::FuelLimit);
+
+        let (_, fuel_num) = assert_exact_parity(
+            "uncaught_num_error@200",
+            run_case("uncaught_num_error", s_uncaught_num, 200, 500_000),
+        );
+        let (io_nb, _) = assert_exact_parity(
+            "uncaught_num_error_boundary@200",
+            run_case("uncaught_num_error", s_uncaught_num, 200, fuel_num - 1),
+        );
+        assert_eq!(io_nb, Outcome::FuelLimit);
+
+        let (_, fuel_long) = assert_exact_parity(
+            "uncaught_long_str_error@200",
+            run_case("uncaught_long_str_error", s_uncaught_long, 200, 500_000),
+        );
+        let (io_lb, _) = assert_exact_parity(
+            "uncaught_long_str_error_boundary@200",
+            run_case("uncaught_long_str_error", s_uncaught_long, 200, fuel_long - 1),
+        );
+        assert_eq!(io_lb, Outcome::FuelLimit);
     });
 
-    // 3. Nested coroutines & deep resume at call_depth = 500 (stack_size(&limits)), 2M fuel.
-    // Exact outcome AND exact u64 fuel parity across interpreter, closed, and open.
+    // 3. Nested coroutines, wrap mixed case, & deep resume at call_depth = 500 (stack_size(&limits)), 2M fuel.
     run_on_sized_stack(500, move || {
         let (io, _) = assert_exact_parity(
             "nested_coro_490@500",
@@ -652,9 +1075,29 @@ fn main() {
             run_case("yield_resume_deep_500", s_yield_deep_500, 500, 2_000_000),
         );
         assert_caught_overflow("yield_resume_deep_500@500", &io, false);
+
+        let (io, _) = assert_exact_parity(
+            "wrap_mixed_500@500",
+            run_case("wrap_mixed_500", s_wrap_mixed, 500, 2_000_000),
+        );
+        match &io {
+            Outcome::Caught(false, msg) => assert!(
+                msg.starts_with("125:") && msg.contains("stack overflow"),
+                "wrap_mixed_500@500 expected 125 levels, got {msg:?}"
+            ),
+            other => panic!("wrap_mixed_500@500 unexpected: {other:?}"),
+        }
+        for (name, src) in [
+            ("wrap_in_gsub", s_wrap_gsub),
+            ("wrap_in_sort", s_wrap_sort),
+            ("wrap_in_foreach", s_wrap_foreach),
+            ("wrap_in_index", s_wrap_index),
+        ] {
+            assert_exact_parity(&format!("{name}@500"), run_case(name, src, 500, 2_000_000));
+        }
     });
 
-    // 4. Nested coroutines at call_depth = 1000 (stack_size(&limits)), 3M fuel.
+    // 4. Nested coroutines & yield-resume depth sync at call_depth = 1000 (stack_size(&limits)), 3M fuel.
     let s_coro_990 = script("nested_coro_990");
     run_on_sized_stack(1000, move || {
         let (io, _) = assert_exact_parity(
@@ -662,6 +1105,42 @@ fn main() {
             run_case("nested_coro_990", s_coro_990, 1000, 3_000_000),
         );
         assert_caught_overflow("nested_coro_990@1000", &io, true);
+
+        let (io, _) = assert_exact_parity(
+            "yield_index_chain@1000",
+            run_case_args("yield_index_chain", s_yield_index_chain, &[900], 1000, 3_000_000),
+        );
+        assert_caught_overflow("yield_index_chain@1000", &io, false);
+
+        let (io, _) = assert_exact_parity(
+            "yield_pcall_chain@1000",
+            run_case_args("yield_pcall_chain", s_yield_pcall_chain, &[900], 1000, 3_000_000),
+        );
+        assert_caught_overflow("yield_pcall_chain@1000", &io, false);
+
+        assert_exact_parity(
+            "yield_pcall_rd(600,600)@1000",
+            run_case_args("yield_pcall_resume_depth", s_yield_pcall_rd, &[600, 600], 1000, 3_000_000),
+        );
+        assert_exact_parity(
+            "yield_xpcall_rd(600,600)@1000",
+            run_case_args("yield_xpcall_resume_depth", s_yield_xpcall_rd, &[600, 600], 1000, 3_000_000),
+        );
+        for (mname, msrc) in s_yield_metas {
+            assert_exact_parity(
+                &format!("{mname}(600,600)@1000"),
+                run_case_args(mname, msrc, &[600, 600], 1000, 3_000_000),
+            );
+        }
+    });
+
+    // 5. Default call_depth = 10,000: xpcall levels left after error 30 deep.
+    run_on_sized_stack(10_000, move || {
+        let (io, _) = assert_exact_parity(
+            "xpcall_levels_left(30)@10000",
+            run_case_args("xpcall_levels_left", s_xpcall_left, &[30], 10_000, 5_000_000),
+        );
+        assert_eq!(io, Outcome::Caught(false, "9965".to_owned()));
     });
 
     println!("STACK_SAFETY_OK");
@@ -673,9 +1152,13 @@ fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
     let translate = |loads_more: bool| {
         let host = Host {
             loads_more,
-            gives: [("HostCall".to_owned(), Given::Function)]
-                .into_iter()
-                .collect(),
+            gives: [
+                ("HostCall".to_owned(), Given::Function),
+                ("HostCall5".to_owned(), Given::Function),
+                ("HostErr".to_owned(), Given::Function),
+            ]
+            .into_iter()
+            .collect(),
             ..Host::default()
         };
         let entries: Vec<Entry> = STACK_SAFETY_SCRIPTS

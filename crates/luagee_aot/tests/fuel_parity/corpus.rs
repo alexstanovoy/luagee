@@ -972,6 +972,127 @@ print(pcall(alt_pw, 0))
             ClosedCapable,
         ),
         inline_probe(
+            "probe/yield_resume_depth_sync",
+            "yield_resume_depth_sync.lua",
+            r#"
+local function down(n)
+    if n == 0 then return 0 end
+    return 1 + down(n - 1)
+end
+local function enter(n, f)
+    if n == 0 then return f() end
+    return 1 + enter(n - 1, f)
+end
+local Y = setmetatable({}, {
+    __index = function() coroutine.yield(1) return 1 end,
+    __newindex = function() coroutine.yield(1) end,
+    __eq = function() coroutine.yield(1) return true end,
+    __lt = function() coroutine.yield(1) return true end,
+    __add = function() coroutine.yield(1) return 1 end,
+    __concat = function() coroutine.yield(1) return "a" end,
+    __unm = function() coroutine.yield(1) return 1 end,
+})
+local Y2 = setmetatable({}, getmetatable(Y))
+local sites = {
+    function(n) local ok, v = pcall(function() coroutine.yield(1) return 1 end) return (ok and v or 0) + down(n) end,
+    function(n) local ok, v = xpcall(function() coroutine.yield(1) return 1 end, function(e) return e end) return (ok and v or 0) + down(n) end,
+    function(n) local v = Y.x return v + down(n) end,
+    function(n) Y.x = 1 return down(n) end,
+    function(n) local b = (Y == Y2) return (b and 1 or 0) + down(n) end,
+    function(n) local b = (Y < Y2) return (b and 1 or 0) + down(n) end,
+    function(n) local v = Y + 1 return v + down(n) end,
+    function(n) local s = Y .. "b" return #s + down(n) end,
+    function(n) local v = -Y return v + down(n) end,
+}
+for i = 1, #sites do
+    local co1 = coroutine.wrap(sites[i])
+    co1(3000)
+    local ok1, v1 = pcall(enter, 6000, co1)
+    local co2 = coroutine.wrap(sites[i])
+    co2(4500)
+    local ok2, v2 = pcall(enter, 6000, co2)
+    print(i, ok1, v1, ok2, v2)
+end
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/wrap_native_callback_depth",
+            "wrap_native_callback_depth.lua",
+            r#"
+local n1 = 0
+local function r1() n1 = n1 + 1 return (("x"):gsub("x", coroutine.wrap(r1))) end
+local ok1, e1 = pcall(r1)
+
+local n2 = 0
+local function r2() n2 = n2 + 1 table.sort({ 1, 2 }, coroutine.wrap(r2)) return false end
+local ok2, e2 = pcall(r2)
+
+local n3 = 0
+local function r3() n3 = n3 + 1 return table.foreach({ 1 }, coroutine.wrap(r3)) end
+local ok3, e3 = pcall(r3)
+
+local n4 = 0
+local function r4()
+    n4 = n4 + 1
+    local t = setmetatable({}, { __index = coroutine.wrap(r4) })
+    return t.x
+end
+local ok4, e4 = pcall(r4)
+
+print(ok1, n1, e1)
+print(ok2, n2, e2)
+print(ok3, n3, e3)
+print(ok4, n4, e4)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/xpcall_handler_error_depth",
+            "xpcall_handler_error_depth.lua",
+            r#"
+local function down(k)
+    if k == 0 then error("boom") end
+    return 1 + down(k - 1)
+end
+local max_n = 0
+local function probe()
+    max_n = max_n + 1
+    return 1 + probe()
+end
+local ok1, r1 = xpcall(function() return down(30) end, function() pcall(probe) return max_n end)
+print(ok1, r1)
+
+local function hrec(k)
+    if k == 0 then return 123 end
+    return 1 + hrec(k - 1)
+end
+local ok2, r2 = xpcall(function() return down(6000) end, function() return hrec(4500) end)
+local ok3, r3 = xpcall(function() return down(6000) end, function() return hrec(3000) end)
+print(ok2, r2, ok3, r3)
+
+local function work(flag, k)
+    if flag then return 42 end
+    coroutine.yield(1)
+    return down(k)
+end
+local co1 = coroutine.wrap(work)
+print(xpcall(function() return co1(true, 10) end, function(e) return e end))
+local co2 = coroutine.wrap(work)
+co2(false, 200)
+local function enter(k, f)
+    if k == 0 then return f() end
+    return 1 + enter(k - 1, f)
+end
+max_n = 0
+print(xpcall(function() return enter(500, co2) end, function() pcall(probe) return max_n end))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/c_depth_load_reader",
             "c_depth_load_reader.lua",
             r#"
