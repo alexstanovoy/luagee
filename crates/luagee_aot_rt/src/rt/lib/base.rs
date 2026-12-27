@@ -15,7 +15,7 @@ use super::super::error::{Kind, R, Thrown};
 use super::super::facts::USER_METAS;
 use super::super::table::PROXY;
 use super::super::value::{FALSE, NIL, TRUE, Value};
-use super::super::{NATIVE, Tm, UserData, Vm, num};
+use super::super::{CALL_DEPTH, NATIVE, STACK_LIMIT, Tm, UserData, Vm, num};
 use super::LOADED;
 
 /// The most values a library function returns or unpacks at once (Lua 5.1's C stack limit).
@@ -815,6 +815,9 @@ impl Vm {
 fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.check_any(a, 0)?;
     vm.pay(1_u64)?;
+    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+        return Err(Thrown);
+    }
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
     }
@@ -893,6 +896,9 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         return Err(vm.type_error(a, 1, "function"));
     }
     vm.pay(1 + fuel::copy_values(a.n.saturating_sub(2)))?;
+    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+        return Err(Thrown);
+    }
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
     }

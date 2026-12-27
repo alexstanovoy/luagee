@@ -2019,14 +2019,23 @@ impl Vm {
     /// Pushes a continuation onto the running thread, enforcing depth and memory limits before storing it.
     #[inline]
     pub(super) fn push_cont(&mut self, mut cont: Continuation) -> Result<(), LuaError> {
-        let max_conts = (self.limits.call_depth as usize).saturating_add(64);
-        if self.conts.len() >= max_conts {
-            return Err(self.error("stack overflow"));
-        }
         let (prev_c, prev_depth) = self
             .conts
             .last()
             .map_or((0, 0), |c| (c.c_cont_prefix, c.depth_cont_prefix));
+        if cont.kind.counts_call_depth() {
+            let total_depth = self
+                .resumed_depth
+                .saturating_add(self.frames.len())
+                .saturating_add(prev_depth as usize);
+            if total_depth > self.limits.call_depth as usize {
+                return Err(self.error("stack overflow"));
+            }
+        }
+        let max_conts = (self.limits.call_depth as usize).saturating_add(64);
+        if self.conts.len() >= max_conts {
+            return Err(self.error("stack overflow"));
+        }
         cont.c_cont_prefix = prev_c + u32::from(cont.kind.is_c_cont());
         cont.depth_cont_prefix = prev_depth + u32::from(cont.kind.counts_call_depth());
         let extra = cont.extra_bytes();

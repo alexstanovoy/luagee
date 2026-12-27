@@ -284,7 +284,7 @@ async fn enter(
     }
     let entered = cx.with(|vm| {
         let (depth, stack_depth) = (vm.depth, vm.stack_depth);
-        if check && ((protect && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT) {
+        if check && ((protect && depth > CALL_DEPTH) || stack_depth >= STACK_LIMIT) {
             return Err(Thrown);
         }
         let (f, a) = vm.callable(f, a)?;
@@ -347,6 +347,9 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
     let f = cx.with(|vm| -> R<Value> {
         let f = vm.check_any(a, 0)?;
         vm.pay(1_u64)?;
+        if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+            return Err(Thrown);
+        }
         if vm.releases_tail(f) {
             vm.stack[a.base] = NIL;
         }

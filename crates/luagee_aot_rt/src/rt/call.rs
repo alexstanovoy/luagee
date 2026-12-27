@@ -235,7 +235,32 @@ impl Vm {
     /// Invokes `f` from a non-resumable native, enforcing `MAX_C_DEPTH` and preserving unlocated native errors
     /// so the enclosing builtin's Lua call site prepends `file:line:` (matching `call_meta` in the interpreter).
     pub(crate) fn native_invoke(&mut self, f: Value, values: &[Value]) -> R<Value> {
-        let is_lua = self.resolves_to_lua(f);
+        if !f.is_func() {
+            let a = self.args(values)?;
+            let prev_top = self.top;
+            self.top = a.base;
+            let resolved = self.callable(f, a);
+            self.top = prev_top;
+            let (f, a) = match resolved {
+                Ok(pair) => pair,
+                Err(e) => return Err(self.finish_native_error(e)),
+            };
+            let is_lua = self.is_lua_func(f);
+            let needs_c = self.needs_caller_c_depth(f);
+            if needs_c {
+                self.enter_c()?;
+            }
+            let res = self.nested_inner(f, a, true, None);
+            if needs_c {
+                self.leave_c();
+            }
+            return match res {
+                Ok(n) => Ok(self.result(a, n)),
+                Err(e) if is_lua => Err(self.nowhere(e)),
+                Err(e) => Err(self.finish_native_error(e)),
+            };
+        }
+        let is_lua = self.is_lua_func(f);
         let needs_c = self.needs_caller_c_depth(f);
         if needs_c {
             self.enter_c()?;
@@ -255,7 +280,12 @@ impl Vm {
 
     /// Calls `f` with `a` from a non-resumable native or host entry, enforcing `MAX_C_DEPTH`.
     pub(crate) fn native_nested(&mut self, f: Value, a: Args) -> R<usize> {
-        let is_lua = self.resolves_to_lua(f);
+        let (f, a) = if f.is_func() {
+            (f, a)
+        } else {
+            self.callable(f, a)?
+        };
+        let is_lua = self.is_lua_func(f);
         let needs_c = self.needs_caller_c_depth(f);
         if needs_c {
             self.enter_c()?;
@@ -356,10 +386,19 @@ impl Vm {
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
-        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+        if depth > CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
-        let is_lua = self.resolves_to_lua(f);
+        let (f, a) = if f.is_func() {
+            (f, a)
+        } else {
+            self.top = a.base;
+            self.callable(f, a)?
+        };
+        let is_lua = self.is_lua_func(f);
+        if is_lua && depth >= CALL_DEPTH {
+            return Err(Thrown);
+        }
         self.depth = depth + CALL;
         self.stack_depth = if is_lua {
             stack_depth
@@ -444,12 +483,17 @@ impl Vm {
     /// The first result of a protected call (`pcall`/`xpcall`) with at most three arguments.
     #[inline]
     pub fn nested_quick_protected(&mut self, f: Value, values: &[Value]) -> R<Value> {
+        if !f.is_func() {
+            let a = self.args(values)?;
+            let n = self.nested_protected(f, a)?;
+            return Ok(self.result(a, n));
+        }
         let (depth, stack_depth) = (self.depth, self.stack_depth);
-        if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+        let is_lua = self.is_lua_func(f);
+        if (is_lua && depth >= CALL_DEPTH) || depth > CALL_DEPTH || stack_depth >= STACK_LIMIT {
             return Err(Thrown);
         }
         let value = |i: usize| values.get(i).copied().unwrap_or(NIL);
-        let is_lua = self.resolves_to_lua(f);
         self.depth = depth + CALL;
         self.stack_depth = if is_lua {
             stack_depth

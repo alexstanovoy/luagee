@@ -1130,7 +1130,7 @@ impl Emit<'_, '_> {
         let name = self.temp();
         self.enter(callee, site, recorded);
         self.clear_tail(None);
-        if self.plan.funcs[f].recursive && self.text.recursion.is_none() && !site.is_empty() {
+        if self.checks_depth(f) && self.text.recursion.is_none() && !site.is_empty() {
             self.text.recursion = Some(site.to_owned());
         }
         if self.twin && self.plan.funcs[f].twin {

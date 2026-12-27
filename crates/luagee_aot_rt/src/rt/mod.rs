@@ -55,11 +55,29 @@ pub const CALL: u32 = 64;
 
 /// The deepest nesting of calls, as the interpreter's default limit.
 pub const CALL_DEPTH: u32 = 10_000 * CALL;
-/// Native Rust stack ceiling: allows a fixed slack above `CALL_DEPTH` (well within the `+100`
-/// frame margin reserved by `host::stack_size`) so normal coroutine resumes and resumable-builtin
-/// transitions hit logical `CALL_DEPTH` first for exact cross-engine parity while unbounded native
-/// growth still overflows cleanly.
-pub const STACK_LIMIT: u32 = CALL_DEPTH + 64 * CALL;
+
+/// Base native stack frame slack above logical `call_depth` (for small host `call_depth` limits).
+const STACK_SLACK_BASE: u32 = 64;
+/// Proportional native stack slack divisor: adds `call_depth / 4` (+25%, i.e., +16 native units per
+/// logical level) so cycles mixing tail calls or resumable-builtin callbacks hit logical `CALL_DEPTH` first.
+const STACK_SLACK_DIV: u32 = 4;
+
+/// Total native stack budget (in units of `1/CALL` frame) for a given logical `call_depth` limit.
+#[must_use]
+pub(crate) const fn native_stack_budget(call_depth: u32) -> u32 {
+    let capped = if call_depth > CALL_DEPTH / CALL {
+        CALL_DEPTH / CALL
+    } else {
+        call_depth
+    };
+    (capped + STACK_SLACK_BASE + capped / STACK_SLACK_DIV) * CALL
+}
+
+/// Native Rust stack ceiling at default `CALL_DEPTH` (backed by `host::stack_size`), allowing
+/// proportional slack above `CALL_DEPTH` so normal coroutine resumes, tail-call bridges, and
+/// resumable-builtin transitions hit logical `CALL_DEPTH` first for exact cross-engine parity
+/// while unbounded native growth still overflows cleanly.
+pub const STACK_LIMIT: u32 = native_stack_budget(CALL_DEPTH / CALL);
 
 /// How deeply native functions and coroutine resumes may nest Lua calls ("C stack overflow" past it),
 /// matching the interpreter's `MAX_NATIVE_DEPTH`.
@@ -771,6 +789,16 @@ impl Vm {
     pub fn err_at_depth(&mut self, e: Thrown, d: u64) -> Thrown {
         self.note_err_depth(d);
         e
+    }
+
+    /// Clears recorded error-raise depth and overflow-deep state when an error leaves a host callback,
+    /// matching the interpreter's frame truncation at `call_callback` so outer `xpcall` handlers run
+    /// at the enclosing Lua caller's depth.
+    #[cold]
+    #[inline(always)]
+    pub(crate) fn clear_err_depth(&mut self) {
+        self.x.err_depth = u32::MAX;
+        self.x.deep = false;
     }
 
     /// Packed `(lua_offset, stack_offset)` of `d` above the current coroutine resume base.

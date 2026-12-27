@@ -31,8 +31,10 @@ use crate::rt::dynamic::own::{self, Code};
 use crate::rt::{SHORT_MAX, Value, lib};
 use exits::{Exits, Step};
 
-/// The values of a native frame that takes the stack room of one unit of depth.
-const FRAME: u32 = 100;
+/// Weighted frame size covered by a single tail-call stack unit (small dispatchers cost 1 unit).
+const TAIL_BASE_WEIGHT: u32 = 30;
+/// Weighted frame size per additional native stack unit (`1/CALL` of a full call frame).
+const FRAME_UNIT_WEIGHT: u32 = 8;
 
 /// What the code of a function that may be suspended takes besides its variables, about.
 const SUSPENDED: u32 = 64;
@@ -488,7 +490,7 @@ impl Emit<'_, '_> {
         }
         let mut text = std::mem::take(&mut self.text);
         let mut head = String::new();
-        if recursive {
+        if self.checks_depth(f) {
             text.depth = true;
             text.throws = true;
         }
@@ -507,6 +509,13 @@ impl Emit<'_, '_> {
         text.body.insert_str(0, &head);
         text.head = params;
         text
+    }
+
+    /// Whether function `f` enforces `CALL_DEPTH` / `STACK_LIMIT` on entry: always for recursive
+    /// functions, and for every Lua function under `--fuel` so non-recursive helpers overflow at
+    /// the exact same depth and fuel as the interpreter.
+    pub(super) fn checks_depth(&self, f: FuncId) -> bool {
+        self.plan.funcs[f].recursive || self.options.fuel
     }
 
     /// Whether a function takes its own object because its body uses its captures, environment, name, or exit state.
@@ -2087,6 +2096,11 @@ impl Emit<'_, '_> {
         .ok();
         // A small function that calls itself contains a copy of itself: half of its calls are none.
         let unrolls = !text.is_async && text.calls.contains(&f) && text.body.len() < UNROLLED;
+        let weight = frame_weight(&text.body, unrolls);
+        let tail_price =
+            (1 + weight.saturating_sub(TAIL_BASE_WEIGHT) / FRAME_UNIT_WEIGHT).min(crate::rt::CALL);
+        // A frame too large for the stack a call is given counts as several native frames (without distorting logical depth).
+        let extra = (weight / FRAME_UNIT_WEIGHT).saturating_sub(crate::rt::CALL);
         for copy in 0..=usize::from(unrolls) {
             let (attribute, name) = match copy {
                 1 => ("#[inline(always)]\n", "g"),
@@ -2112,9 +2126,6 @@ impl Emit<'_, '_> {
                 out.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
             }
             let mut body = text.body.clone();
-            // A frame too large for the stack a call is given counts as several native frames (without distorting logical depth).
-            let extra =
-                (body.matches("let ").count() as u32 / FRAME).saturating_sub(crate::rt::CALL);
             if text.depth && extra > 0 {
                 if text.is_async {
                     writeln!(out, "d = d.saturating_add(({extra}u64) << 32);").ok();
@@ -2122,7 +2133,7 @@ impl Emit<'_, '_> {
                     writeln!(out, "let d = d.saturating_add(({extra}u64) << 32);").ok();
                 }
             }
-            if self.plan.funcs[f].recursive {
+            if self.checks_depth(f) {
                 if self.has_xpcall && text.vm {
                     out.push_str(
                         "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { vm.note_err_depth(if (d as u32) > CALL_DEPTH { CALL_DEPTH as u64 } else { d }); return Err(Thrown); }\n",
@@ -2145,7 +2156,7 @@ impl Emit<'_, '_> {
                 .split(CUT)
                 .map(|part| {
                     let mut filled = String::new();
-                    self.fill(&mut filled, part, text, texts);
+                    self.fill(&mut filled, part, text, texts, tail_price);
                     filled
                 })
                 .collect();
@@ -2288,7 +2299,7 @@ impl Emit<'_, '_> {
             "fn q{f}(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, _: u32) -> R<Value> {{"
         )
         .ok();
-        self.fill(out, &body, text, texts);
+        self.fill(out, &body, text, texts, 1);
         writeln!(out, "Ok({first})\n}}").ok();
     }
 
@@ -2344,7 +2355,7 @@ impl Emit<'_, '_> {
         }
         if text.is_async {
             writeln!(out, "fn b{f}(cx: Cx, me: Value, a: Args) -> Body {{\nBox::pin(async move {{\nlet mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();").ok();
-            self.fill(out, &body, text, texts);
+            self.fill(out, &body, text, texts, 1);
             out.push_str("})\n}\n");
         } else {
             writeln!(
@@ -2352,7 +2363,7 @@ impl Emit<'_, '_> {
                 "fn e{f}(vm: &mut Vm, me: Value, a: Args) -> R<usize> {{"
             )
             .ok();
-            self.fill(out, &body, text, texts);
+            self.fill(out, &body, text, texts, 1);
             out.push_str("}\n");
         }
     }
@@ -2573,9 +2584,8 @@ impl Emit<'_, '_> {
         body: &str,
         own: &Text,
         texts: &HashMap<(FuncId, bool), Text>,
+        price: u32,
     ) {
-        // A call in tail position leaves this function's native frame where it is: the larger, the fewer.
-        let price = (1 + body.matches("let ").count() as u32 / 16).min(crate::rt::CALL);
         let mut rest = body;
         while let Some(at) = rest.find(MARK) {
             out.push_str(&rest[..at]);
@@ -2620,7 +2630,7 @@ impl Emit<'_, '_> {
                 }
                 // How its result is taken. `Q` / `W` are in tail position.
                 ("q" | "Q" | "w" | "W", Some(callee)) if callee.throws => {
-                    let deep = self.plan.funcs[f.parse().unwrap_or(0)].recursive && own.vm;
+                    let deep = self.checks_depth(f.parse().unwrap_or(0)) && own.vm;
                     let site = if callee.vm {
                         site
                     } else {
@@ -2801,6 +2811,39 @@ fn has_xpcall(flow: &Flow<'_>) -> bool {
         .iter()
         .chain(flow.callees.values())
         .any(|t| t.functions().contains(&target))
+}
+
+/// Estimates the unoptimized native stack frame weight of a generated function body: counts explicit
+/// `let` bindings, statement temporaries (`;`), inline slice literals (`&[`) and their elements,
+/// table constructors, and overall expression volume, doubled when an `#[inline(always)]` self-copy
+/// is unrolled into the frame.
+fn frame_weight(body: &str, unrolls: bool) -> u32 {
+    let lets = body.matches("let ").count() as u32;
+    let stmts = body.matches(';').count() as u32;
+    let slices = body.matches("&[").count() as u32;
+    let mut slice_elems = 0u32;
+    let mut rest = body;
+    while let Some(at) = rest.find("&[") {
+        rest = &rest[at + 2..];
+        if let Some(end) = rest.find(']') {
+            slice_elems = slice_elems.saturating_add(rest[..end].matches(',').count() as u32);
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    let tables = (body.matches("new_table(").count()
+        + body.matches("table_of(").count()
+        + body.matches("table_in(").count()
+        + body.matches("table_with(").count()) as u32;
+    let expr_vol = (body.len() / 128) as u32;
+    let raw = lets
+        .saturating_add(stmts / 2)
+        .saturating_add(slices)
+        .saturating_add(slice_elems)
+        .saturating_add(tables.saturating_mul(4))
+        .saturating_add(expr_vol);
+    if unrolls { raw.saturating_mul(2) } else { raw }
 }
 
 /// The value a library global has before the program runs.

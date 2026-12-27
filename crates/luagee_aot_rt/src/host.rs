@@ -27,13 +27,14 @@ use crate::rt::{
 
 pub use crate::rt::{Args, PrintSink};
 
-/// The most stack one call of a compiled function takes.
-const CALL_STACK: usize = 100 << 10;
+/// The most native stack one call of a compiled function takes (including unoptimized `-O0` frames).
+const CALL_STACK: usize = 256 << 10;
 
 /// The stack a thread needs to run programs under some limits. Pages it never reaches cost nothing.
 #[must_use]
 pub fn stack_size(limits: &Limits) -> usize {
-    (limits.call_depth.min(CALL_DEPTH / CALL) as usize + 100) * CALL_STACK
+    let budget_calls = (rt::native_stack_budget(limits.call_depth) / CALL) as usize;
+    (budget_calls + 36) * CALL_STACK
 }
 
 /// An object of one interpreter, by its value.
@@ -557,7 +558,11 @@ impl Vm<'_> {
         let called = self.vm.native_nested(f, a);
         self.vm.restore_here(prev_here);
         self.vm.top = top;
-        let called = called.map_err(|e| self.vm.locate_host_call(e, &call_site));
+        let called = called.map_err(|e| {
+            let e = self.vm.locate_host_call(e, &call_site);
+            self.vm.clear_err_depth();
+            e
+        });
         let n = self.spent(called)?;
         let result_fuel = luagee_core::fuel::host_call_results(n);
         let paid_out = self.vm.pay(result_fuel);
@@ -997,11 +1002,13 @@ impl Lua {
         // Whatever the last call ended with, this one begins with nothing wrong.
         self.vm.forget_error();
         self.vm.fuel.fill(budget);
-        let base_depth = (CALL_DEPTH / CALL).saturating_sub(self.limits.call_depth) * CALL;
-        self.vm.depth = base_depth;
-        self.vm.stack_depth = base_depth;
-        self.vm.x.base_depth = base_depth;
-        self.vm.x.resume_base = u64::from(base_depth) | (u64::from(base_depth) << 32);
+        let depth_limit = self.limits.call_depth.min(CALL_DEPTH / CALL);
+        let lua_base = (CALL_DEPTH / CALL - depth_limit) * CALL;
+        let stack_base = STACK_LIMIT - rt::native_stack_budget(depth_limit);
+        self.vm.depth = lua_base;
+        self.vm.stack_depth = stack_base;
+        self.vm.x.base_depth = lua_base;
+        self.vm.x.resume_base = u64::from(lua_base) | (u64::from(stack_base) << 32);
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
         let result = f(&mut self.vm());
