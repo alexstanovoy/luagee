@@ -146,7 +146,9 @@ print(i, j, m, g1, n1, g2, n2, cnt)
 local ok1, v1 = pcall(function(x) return x + 5 end, 7)
 local ok2, e2 = pcall(function() return 1 + nil end)
 local ok3, e3 = xpcall(function() error("boom") end, function(e) return "handled:" .. tostring(e) end)
-print(ok1, v1, ok2, type(e2), ok3, e3:find("boom") ~= nil)
+local ok4, e4 = pcall(function() error(0.5) end)
+local ok5, e5 = pcall(function() error(1.23456789012345e-100) end)
+print(ok1, v1, ok2, type(e2), ok3, e3:find("boom") ~= nil, ok4, e4:find("0.5") ~= nil, ok5, type(e5))
 "#,
     },
     SweepCase {

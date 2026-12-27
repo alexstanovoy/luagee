@@ -291,6 +291,12 @@ impl Vm {
         if self.x.program.traced && site.line != 0 {
             self.trace_here(site);
         }
+        if self.x.err.is_num() {
+            let fmt_cost = super::num::number::default_format_fuel(self.x.err.f());
+            if fmt_cost > 0 && self.pay(fmt_cost).is_err() {
+                return Thrown;
+            }
+        }
         if site.line != 0 && (self.x.err.is_str() || self.x.err.is_num()) {
             let mut text = self.position(site);
             let length = if self.x.err.is_str() {
@@ -305,6 +311,10 @@ impl Vm {
             if let Err(thrown) = self.admit(length.saturating_mul(2)) {
                 return thrown;
             }
+            self.append(&mut text, self.x.err);
+            self.x.err = self.str(&text);
+        } else if self.x.err.is_num() {
+            let mut text = Vec::new();
             self.append(&mut text, self.x.err);
             self.x.err = self.str(&text);
         }
@@ -367,7 +377,18 @@ impl Vm {
             Kind::Overflow | Kind::NotCallable | Kind::CallsLoop | Kind::Pending(1) => {
                 self.at(thrown, Site::NONE)
             }
-            Kind::Pending(_) => self.thrown(Kind::Raised),
+            Kind::Pending(_) => {
+                if self.x.err.is_num() {
+                    let fmt_cost = super::num::number::default_format_fuel(self.x.err.f());
+                    if fmt_cost > 0 && self.pay(fmt_cost).is_err() {
+                        return Thrown;
+                    }
+                    let mut text = Vec::new();
+                    self.append(&mut text, self.x.err);
+                    self.x.err = self.str(&text);
+                }
+                self.thrown(Kind::Raised)
+            }
         }
     }
 
