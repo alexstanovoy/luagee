@@ -513,6 +513,17 @@ impl Vm {
         self.run_finalizers()
     }
 
+    /// Explicit script-requested collection (`collectgarbage("collect"|"step")`): meters collector mark/sweep work
+    /// in fuel while keeping automatic GC zero-fuel (per §3.7 Option B).
+    pub(crate) fn collect_explicit(&mut self) -> Result<(), LuaError> {
+        let prev = self.gc_charge_fuel;
+        self.gc_charge_fuel = true;
+        let res = self.collect_without_finalizers();
+        self.gc_charge_fuel = prev;
+        res?;
+        self.run_finalizers()
+    }
+
     /// Runs the collection under way to its end.
     pub(crate) fn gc_complete(&mut self) -> Result<(), LuaError> {
         // Each advance with no bound ends its phase (or runs out of fuel): marking, then sweeping.
@@ -983,8 +994,7 @@ impl Vm {
 
     #[inline]
     fn charge_gc_fuel(&mut self, cost: u64) -> Result<(), LuaError> {
-        #[cfg(test)]
-        if self.gc_zero_fuel {
+        if !self.gc_charge_fuel {
             return Ok(());
         }
         self.charge_fuel(cost)
@@ -992,8 +1002,7 @@ impl Vm {
 
     /// The collector work the fuel left pays for.
     fn affordable_work(&self) -> usize {
-        #[cfg(test)]
-        if self.gc_zero_fuel {
+        if !self.gc_charge_fuel {
             return usize::MAX / 8;
         }
         self.heap.fuel.affordable(GC_OBJECTS_PER_FUEL)
@@ -1754,8 +1763,7 @@ impl Vm {
     /// The collector's units of work (4 a fuel, rounded down over a run of them) the fuel left pays for, after a run
     /// that already did `done` units and paid for them.
     fn payable_work(&self, done: usize) -> usize {
-        #[cfg(test)]
-        if self.gc_zero_fuel {
+        if !self.gc_charge_fuel {
             return usize::MAX / 8;
         }
         let paid = done / GC_OBJECTS_PER_FUEL;
@@ -1768,8 +1776,7 @@ impl Vm {
 
     /// Pays for `units` more of a run that did `done` units: never fails for `units` up to `payable_work(done)`.
     fn pay_work(&mut self, done: &mut usize, units: usize) {
-        #[cfg(test)]
-        if self.gc_zero_fuel {
+        if !self.gc_charge_fuel {
             *done += units;
             return;
         }
@@ -2672,7 +2679,7 @@ mod tests {
                     lua.pin(func).unwrap();
                     lua.collect().unwrap();
                     lua.begin_tick();
-                    lua.vm().gc_zero_fuel = zero_fuel;
+                    lua.vm().gc_charge_fuel = !zero_fuel;
                     let epoch_before = lua.vm().gc_epoch;
                     let fuel_before = lua.tick_fuel_left();
                     let res = lua.call(func, &[]);

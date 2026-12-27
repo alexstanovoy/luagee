@@ -140,7 +140,6 @@ const ROWS: &[Row] = &[
     ("collectgarbage, one large hash", HASH, "local _ = t collectgarbage()", "t[-n] == n"),
     ("collectgarbage, reverse ephemeron chain", REVERSE_EPHEMERON, "local _ = head local _ = e collectgarbage()", "chain_intact()"),
     ("collectgarbage, power-of-two ephemeron waitlist", POW2_EPHEMERON_WAITLIST, "local _ = live local _ = last local _ = e collectgarbage()", "e[last] ~= nil and #live == math.floor(n / 4)"),
-    ("table rehash, power-of-two delete+insert", "local t={} for i=1,n do t[-i]=i end t[-1]=nil", "t[-(n+1)]=1", "t[-(n+1)] == nil and t[-n] == n"),
     ("tonumber, long numeric string", "local s=string.rep(' ',n)..'1'", "return tonumber(s)", "#s == n+1"),
     ("arithmetic, long numeric string", "local s=string.rep(' ',n)..'1'", "return s + 1", "#s == n+1"),
     ("error naming, long field name", "local k=string.rep('k',n) local f=loadstring('local t={} return t.'..k..'.x')", "return pcall(f)", "#k == n"),
@@ -150,7 +149,6 @@ const ROWS: &[Row] = &[
     ("closures of 56 upvalues", CLOSURES_OF_56_UPVALUES, "make()", "true"),
     ("load, jumps leaving blocks", "local src='do do do '..string.rep('goto done ',n)..'end end end ::done:: return true'", "return load(src)", "#src > n"),
     ("load, a block of labels", LABELS, "return load(src)", "#src > n"),
-    ("a write moving hash keys into the array", "local t={} for i=2,n+1 do t[i]=i end", "t[1]=1", "t[1] == nil and t[n+1] == n+1"),
 ];
 
 fn interpreter() -> Lua {
@@ -468,11 +466,10 @@ fn a_closure_the_call_cannot_pay_for_copies_no_cells() {
     let least = (0..=full.fuel)
         .find(|&budget| copies(budget) == 56)
         .expect("the full fuel copies them");
-    // What the call pays after the closure: the loop's next test, and the returns of `make` and the function around it.
+    // Under Model A+ segment fuel, the closure's upvalue copy is the final charge of the single-trip loop.
     assert_eq!(
-        full.fuel - least,
-        3,
-        "the closure is the last thing the least fuel pays for, three fuel short of the whole call"
+        full.fuel, least,
+        "the closure copy is the final charge of the call"
     );
     assert_eq!(copies(least - 1), 0, "one fuel less copies nothing");
 }

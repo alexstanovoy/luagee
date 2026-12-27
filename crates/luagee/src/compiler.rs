@@ -21,20 +21,21 @@ use crate::proto::{
     OP_ADD_RK, OP_ADD_RR, OP_ARITH_AUX, OP_CALL, OP_CLOSURE, OP_CLOSURE_LONG, OP_CMP_AUX,
     OP_CONCAT, OP_DIV_KR, OP_DIV_RK, OP_DIV_RR, OP_DUPTABLE, OP_DUPTABLE_LONG, OP_EQ_RK, OP_EQ_RR,
     OP_FOREACH_CALL, OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, OP_FORLOOP, OP_FORLOOP_LONG,
-    OP_FORLOOP1, OP_FORLOOP1_LONG, OP_FORPREP, OP_GETCELL, OP_GETFIELD, OP_GETFIELD_LONG,
-    OP_GETGLOBAL, OP_GETGLOBAL_LONG, OP_GETTABLE_AUX, OP_GETTABLE_K, OP_GETTABLE_R, OP_GETUPVAL,
-    OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG, OP_GETUPVAL_VAL, OP_JUMP, OP_LE_KR, OP_LE_RK,
-    OP_LE_RR, OP_LEN, OP_LOADBOOL, OP_LOADK, OP_LOADK_LONG, OP_LOADNIL, OP_LT_KR, OP_LT_RK,
-    OP_LT_RR, OP_MOD_RK, OP_MOD_RR, OP_MOVE, OP_MUL_KR, OP_MUL_RK, OP_MUL_RR, OP_NEG, OP_NEWCELL,
-    OP_NEWTABLE, OP_NEWTABLE_LONG, OP_NOT, OP_RETURN, OP_SELFFIELD, OP_SELFFIELD_LONG,
-    OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD, OP_SETFIELD_LONG, OP_SETGLOBAL, OP_SETGLOBAL_LONG,
-    OP_SETLIST, OP_SETLIST_LONG, OP_SETTABLE_AUX, OP_SETTABLE_KR, OP_SETTABLE_RK, OP_SETTABLE_RR,
-    OP_SETUPVAL, OP_SUB_KR, OP_SUB_RK, OP_SUB_RR, OP_TAILCALL, OP_TEST, OP_VARARG, Op, PIC_EMPTY,
-    Proto, Rk, TableTemplate, cmp_flags, test_flags,
+    OP_FORLOOP1, OP_FORLOOP1_LONG, OP_FORPREP, OP_FUEL_LONG, OP_GETCELL, OP_GETFIELD,
+    OP_GETFIELD_LONG, OP_GETGLOBAL, OP_GETGLOBAL_LONG, OP_GETTABLE_AUX, OP_GETTABLE_K,
+    OP_GETTABLE_R, OP_GETUPVAL, OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG, OP_GETUPVAL_VAL,
+    OP_JUMP, OP_LE_KR, OP_LE_RK, OP_LE_RR, OP_LEN, OP_LOADBOOL, OP_LOADK, OP_LOADK_LONG,
+    OP_LOADNIL, OP_LT_KR, OP_LT_RK, OP_LT_RR, OP_MOD_RK, OP_MOD_RR, OP_MOVE, OP_MUL_KR, OP_MUL_RK,
+    OP_MUL_RR, OP_NEG, OP_NEWCELL, OP_NEWTABLE, OP_NEWTABLE_LONG, OP_NOT, OP_RETURN, OP_SELFFIELD,
+    OP_SELFFIELD_LONG, OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD, OP_SETFIELD_LONG, OP_SETGLOBAL,
+    OP_SETGLOBAL_LONG, OP_SETLIST, OP_SETLIST_LONG, OP_SETTABLE_AUX, OP_SETTABLE_KR,
+    OP_SETTABLE_RK, OP_SETTABLE_RR, OP_SETUPVAL, OP_SUB_KR, OP_SUB_RK, OP_SUB_RR, OP_TAILCALL,
+    OP_TEST, OP_VARARG, Op, PIC_EMPTY, Proto, Rk, TableTemplate, cmp_flags, test_flags,
 };
 use crate::value::{LocalHandle, SlotVal};
 use crate::vm::LuaError;
 use crate::work::{self, Work, WorkRecorder};
+use luagee_syntax::fuel::{self as ast_fuel, BlockPlan, FuelAnalyzer};
 use luagee_syntax::{
     BinOp, Block, CaptureMode, Expr, ExprKind, Field, FunctionBody, MAX_LOCALS, MAX_REGISTERS,
     Name, ParseError, ParsedChunk, ScopeIndex, Statement, SyntaxError, UnOp,
@@ -79,6 +80,7 @@ pub(crate) fn compile(
         max_depth,
         max_upvalues: usize::from(max_upvalues),
         charged_protos: 0,
+        fuel_analyzer: FuelAnalyzer::new(),
     };
     match compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line) {
         Ok(proto) => {
@@ -221,6 +223,8 @@ struct Compiler<'h> {
     max_upvalues: usize,
     /// Total `Proto` bytes charged against `heap.memory` during this compilation, refunded on failure.
     charged_protos: usize,
+    /// Canonical AST-segment static fuel analyzer (shared with `luagee_aot`).
+    fuel_analyzer: FuelAnalyzer,
 }
 
 /// The names of a function's upvalues, by index.
@@ -295,6 +299,17 @@ impl Compiler<'_> {
         f.code.push(Op::aux(aux));
         f.lines.push(line | AUX_LINE_BIT);
         pc
+    }
+
+    fn emit_fuel(&mut self, cost: u32) {
+        if cost == 0 {
+            return;
+        }
+        if cost <= 0x00ff_ffff {
+            self.emit(Op::fuel(cost));
+        } else {
+            self.emit_aux(Op::a_only(OP_FUEL_LONG, 0), cost);
+        }
     }
 
     fn emit_load_k(&mut self, a: u8, k: u32) {
@@ -649,11 +664,14 @@ impl Compiler<'_> {
         if params.len() > MAX_LOCALS {
             return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
         }
+        let plan = self.fuel_analyzer.block_plan(body);
+        let entry_burn = ast_fuel::function_entry_burn(params.len(), plan.entry_weight);
+        self.emit_fuel(entry_burn);
         let first = self.alloc(params.len() as u32)?;
         for (i, param) in params.iter().enumerate() {
             self.declare_local(param.clone(), first + i as u8)?;
         }
-        self.block(body, false, false)?;
+        self.block_with_plan(body, &plan, None, false, false)?;
         self.f().line = if line == 0 { 0 } else { end_line };
         self.emit(Op::ab(OP_RETURN, 0, 1));
         // The parameters are in no block: they end with the function.
@@ -697,9 +715,16 @@ impl Compiler<'_> {
         Ok(Arc::new(proto))
     }
 
-    fn block(&mut self, block: &Block, is_loop: bool, is_repeat: bool) -> Compile<()> {
+    fn block_with_plan(
+        &mut self,
+        block: &Block,
+        plan: &BlockPlan,
+        entry_burn: Option<u32>,
+        is_loop: bool,
+        is_repeat: bool,
+    ) -> Compile<()> {
         self.begin_block(is_loop, is_repeat);
-        self.statements(block)?;
+        self.statements_with_plan(block, plan, entry_burn)?;
         self.end_block()
     }
 
@@ -717,8 +742,16 @@ impl Compiler<'_> {
         f.blocks.push(state);
     }
 
-    fn statements(&mut self, block: &Block) -> Compile<()> {
+    fn statements_with_plan(
+        &mut self,
+        block: &Block,
+        plan: &BlockPlan,
+        entry_burn: Option<u32>,
+    ) -> Compile<()> {
         self.enter()?;
+        if let Some(burn) = entry_burn {
+            self.emit_fuel(burn);
+        }
         // Where the labels that end the block begin; looked for once, since looking from each statement is quadratic
         // in a block of labels.
         let trailing_labels = block
@@ -728,6 +761,7 @@ impl Compiler<'_> {
             .map_or(0, |last| last + 1);
         work::visit(Work::Steps, block.statements.len() - trailing_labels + 1);
         for (i, statement) in block.statements.iter().enumerate() {
+            self.emit_fuel(plan.before_stmt[i]);
             let at_end = block.ret.is_none() && i + 1 >= trailing_labels;
             self.statement(statement, at_end)?;
             let block_free = self.f().blocks.last().expect("a block").free;
@@ -740,6 +774,7 @@ impl Compiler<'_> {
         }
         if let Some((values, line)) = &block.ret {
             self.f().line = *line;
+            self.emit_fuel(plan.before_ret);
             self.ret(values)?;
         }
         self.leave();
@@ -852,12 +887,18 @@ impl Compiler<'_> {
                 self.f().line = *line;
                 self.assign(targets, values)
             }
-            Statement::Do(block) => self.block(block, false, false),
+            Statement::Do(block) => {
+                let plan = self.fuel_analyzer.block_plan(block);
+                self.block_with_plan(block, &plan, Some(plan.entry_weight), false, false)
+            }
             Statement::While { condition, body } => {
                 let start = self.pc();
+                self.f().line = condition.line;
+                self.emit_fuel(ast_fuel::while_header_burn(condition));
                 let exits = self.jump_if(condition, false)?;
                 self.begin_block(true, false);
-                self.statements(body)?;
+                let plan = self.fuel_analyzer.block_plan(body);
+                self.statements_with_plan(body, &plan, Some(plan.entry_weight))?;
                 let back = self.jump();
                 self.patch(back, start);
                 self.patch_here(exits);
@@ -867,7 +908,14 @@ impl Compiler<'_> {
                 let start = self.pc();
                 self.begin_block(true, true);
                 self.begin_block(false, true);
-                self.statements(body)?;
+                let plan = self.fuel_analyzer.block_plan(body);
+                self.statements_with_plan(
+                    body,
+                    &plan,
+                    Some(ast_fuel::repeat_body_burn(plan.entry_weight)),
+                )?;
+                self.f().line = condition.line;
+                self.emit_fuel(ast_fuel::expr_cost(condition));
                 let again = self.jump_if(condition, false)?;
                 for jump in again {
                     self.patch(jump, start);
@@ -876,17 +924,24 @@ impl Compiler<'_> {
                 self.end_block()
             }
             Statement::If { arms, otherwise } => {
+                let if_plan = self.fuel_analyzer.if_plan(arms, otherwise.as_ref());
                 let mut escapes = Vec::new();
                 for (i, (condition, block)) in arms.iter().enumerate() {
+                    let (then_diff, else_diff) = if_plan.arms[i];
                     let skip = self.jump_if(condition, false)?;
-                    self.block(block, false, false)?;
-                    if i + 1 < arms.len() || otherwise.is_some() {
+                    let plan = self.fuel_analyzer.block_plan(block);
+                    self.block_with_plan(block, &plan, Some(then_diff), false, false)?;
+                    if i + 1 < arms.len() || otherwise.is_some() || else_diff > 0 {
                         escapes.push(self.jump());
                     }
                     self.patch_here(skip);
+                    if else_diff > 0 {
+                        self.emit_fuel(else_diff);
+                    }
                 }
                 if let Some(block) = otherwise {
-                    self.block(block, false, false)?;
+                    let plan = self.fuel_analyzer.block_plan(block);
+                    self.block_with_plan(block, &plan, None, false, false)?;
                 }
                 self.patch_here(escapes);
                 Ok(())
@@ -1046,9 +1101,11 @@ impl Compiler<'_> {
         let prep = self.emit_aux(Op::a_only(OP_FORPREP, base), 0);
         self.begin_block(true, false);
         let body_start = self.pc();
+        let plan = self.fuel_analyzer.block_plan(body);
+        self.emit_fuel(ast_fuel::numeric_for_body_burn(plan.entry_weight));
         let register = self.alloc(1)?;
         self.declare_local(var.clone(), register)?;
-        self.block(body, false, false)?;
+        self.block_with_plan(body, &plan, None, false, false)?;
         self.f().line = line;
         if step.is_none() {
             self.emit_loop_back(OP_FORLOOP1, OP_FORLOOP1_LONG, base, body_start);
@@ -1076,11 +1133,13 @@ impl Compiler<'_> {
         let to_call = self.jump();
         self.begin_block(true, false);
         let body_start = self.pc();
+        let plan = self.fuel_analyzer.block_plan(body);
+        self.emit_fuel(plan.entry_weight);
         let first = self.alloc(names.len() as u32)?;
         for (i, name) in names.iter().enumerate() {
             self.declare_local(name.clone(), first + i as u8)?;
         }
-        self.block(body, false, false)?;
+        self.block_with_plan(body, &plan, None, false, false)?;
         let call = self.pc();
         // The loop's names end with its body: the iterator call after it is not theirs.
         let f = self.f();
@@ -1089,6 +1148,7 @@ impl Compiler<'_> {
         }
         self.patch(to_call, call);
         self.f().line = call_line;
+        self.emit_fuel(ast_fuel::GENERIC_FOR_STEP_COST);
         let f = self.alloc(3)?;
         self.set_free(u32::from(f));
         self.emit(Op::ab(OP_FOREACH_CALL, base, names.len() as u8));
@@ -1719,6 +1779,8 @@ impl Compiler<'_> {
             // `and` stops at the first false value, `or` at the first true one.
             self.emit(Op::ab(OP_TEST, target, test_flags(op == BinOp::Or, false)));
             ends.push(self.jump());
+            self.f().line = right.line;
+            self.emit_fuel(ast_fuel::expr_cost(right));
             self.expr_to_reg(right, target)?;
         }
         self.patch_here(ends);
@@ -1758,7 +1820,15 @@ impl Compiler<'_> {
                 let (last, mid) = rights.split_last().expect("two operands at least");
                 let mut out = Vec::new();
                 let mut past = Vec::new();
-                for operand in std::iter::once(first).chain(mid.iter().copied()) {
+                let jumps = self.jump_if(first, decisive)?;
+                if decisive == when {
+                    out.extend(jumps);
+                } else {
+                    past.extend(jumps);
+                }
+                for &operand in mid {
+                    self.f().line = operand.line;
+                    self.emit_fuel(ast_fuel::expr_cost(operand));
                     let jumps = self.jump_if(operand, decisive)?;
                     if decisive == when {
                         out.extend(jumps);
@@ -1766,6 +1836,8 @@ impl Compiler<'_> {
                         past.extend(jumps);
                     }
                 }
+                self.f().line = last.line;
+                self.emit_fuel(ast_fuel::expr_cost(last));
                 out.extend(self.jump_if(last, when)?);
                 self.patch_here(past);
                 out
@@ -2009,6 +2081,7 @@ mod tests {
             max_depth: 100,
             max_upvalues: 60,
             charged_protos: 0,
+            fuel_analyzer: FuelAnalyzer::new(),
         };
         let last_cached = u32::from(u16::MAX);
         let long = last_cached + 1;

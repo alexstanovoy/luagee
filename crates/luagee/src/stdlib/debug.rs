@@ -65,7 +65,7 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
     };
-    let info = vm.allocate_table(0, 7)?;
+    let info = vm.allocate_table_priced(0, 7, luagee_core::fuel::TABLE_COST)?;
     let mut vm = vm.oom_root_guard(&[SlotVal::Table(info)]);
     let (source, short, defined) = match function.map(|f| vm.heap.functions.get(f)) {
         Some(Function::Lua { proto, .. }) => (
@@ -73,13 +73,13 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             Some(proto.chunk.clone()),
             Some((proto.line, proto.end_line)),
         ),
-        _ => (vm.new_string_slot(C_SOURCE)?, None, None),
+        _ => (vm.intern_string_value(C_SOURCE)?, None, None),
     };
     let (what, linedefined, lastlinedefined) = function_summary(defined);
     vm.set_field(info, "source", source)?;
-    let short = vm.new_string_slot(short.as_deref().unwrap_or(C_SHORT_SRC).as_bytes())?;
+    let short = vm.intern_string_value(short.as_deref().unwrap_or(C_SHORT_SRC).as_bytes())?;
     vm.set_field(info, "short_src", short)?;
-    let what = vm.new_string_slot(what.as_bytes())?;
+    let what = vm.intern_string_value(what.as_bytes())?;
     vm.set_field(info, "what", what)?;
     vm.set_field(info, "linedefined", SlotVal::Number(linedefined as f64))?;
     vm.set_field(

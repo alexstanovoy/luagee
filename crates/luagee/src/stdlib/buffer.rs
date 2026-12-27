@@ -17,7 +17,7 @@ use super::wire::{
 };
 use crate::number;
 use crate::value::{LocalHandle, SlotVal};
-use crate::vm::{ALLOCATION_FUEL, Args, LuaError, Vm, VmBuf};
+use crate::vm::{Args, LuaError, Vm, VmBuf};
 use crate::{Limit, work};
 use luagee_core::fuel;
 
@@ -249,7 +249,6 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
         }
         // Compact in-place when unread slack is at least 1/8 of capacity (matches `lj_buf_more2`).
         if required_live <= cur_cap && read_pos >= (cur_cap >> 3) {
-            vm.charge_fuel(fuel::buffer_relocate(live_len))?;
             work::visit(work::Work::Bytes, live_len);
             let buf = buf_mut(vm, id);
             if let Backing::Owned(vec) = &mut buf.backing {
@@ -280,10 +279,11 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
             break;
         }
     }
-    new_cap = new_cap.min(vm.limits.string_length).max(required_live);
+    new_cap = new_cap
+        .min(vm.limits.string_length)
+        .min(isize::MAX as usize)
+        .max(required_live);
 
-    // Pay fuel for relocating live bytes before allocating.
-    vm.charge_fuel(fuel::buffer_relocate(live_len))?;
     work::visit(work::Work::Bytes, live_len);
 
     // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` (retrying after
@@ -366,16 +366,18 @@ fn buf_slice_to_string(
     len: usize,
 ) -> Result<SlotVal, LuaError> {
     if len == 0 {
-        return vm.new_string_slot(b"");
+        return vm.intern_string_value(b"");
     }
+    vm.charge_fuel(fuel::copy_bytes(len))?;
+    work::visit(work::Work::Bytes, len);
     let cow = match &buf_ref(vm, id).backing {
         Backing::Cow { bytes, .. } => Some((bytes.clone(), buf_ref(vm, id).read)),
         Backing::Owned(_) => None,
     };
     if let Some((arc, read)) = cow {
-        return vm.new_string_slot(&arc[read + offset..read + offset + len]);
+        return vm.intern_string_value(&arc[read + offset..read + offset + len]);
     }
-    // Temporarily move the Vec out of the userdata so `new_string_slot` can borrow `&mut Vm` without copying;
+    // Temporarily move the Vec out of the userdata so `intern_string_value` can borrow `&mut Vm` without copying;
     // unconditionally restore it before returning (even on error).
     let (vec, read) = {
         let buf = buf_mut(vm, id);
@@ -385,7 +387,7 @@ fn buf_slice_to_string(
         };
         (std::mem::take(v), read)
     };
-    let result = vm.new_string_slot(&vec[read + offset..read + offset + len]);
+    let result = vm.intern_string_value(&vec[read + offset..read + offset + len]);
     {
         let buf = buf_mut(vm, id);
         let Backing::Owned(v) = &mut buf.backing else {
@@ -410,7 +412,7 @@ fn prepare_dict(
     }
     vm.charge_fuel(fuel::buffer_dict_header(len))?;
     let mut vm = vm.root_guard();
-    let dst = vm.allocate_table(len, len)?;
+    let dst = vm.allocate_table_priced(len, len, 0)?;
     vm.push_root(SlotVal::Table(dst))?;
     for i in 1..=len {
         vm.charge_fuel(1)?;
@@ -466,7 +468,13 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
     }
 
-    vm.charge_fuel(ALLOCATION_FUEL + (BUFFER_BASE_BYTES / fuel::BYTES_PER_FUEL) as u64)?;
+    let hint = size.min(MAX_INITIAL_HINT).min(vm.limits.string_length);
+    let cap = if hint > 0 {
+        hint.max(MIN_BUFFER_CAP).min(vm.limits.string_length)
+    } else {
+        0
+    };
+    vm.charge_fuel(fuel::buffer_new(cap))?;
     let ud = vm.retry_oom(|vm| {
         vm.heap.new_userdata_charged(
             Box::new(StringBuffer::new(dict_str, dict_mt)),
@@ -482,13 +490,10 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     vm.push_root(SlotVal::Userdata(ud))?;
 
-    let hint = size.min(MAX_INITIAL_HINT).min(vm.limits.string_length);
-    if hint > 0 {
-        let cap = hint.max(MIN_BUFFER_CAP).min(vm.limits.string_length);
+    if cap > 0 {
         let new_total = BUFFER_BASE_BYTES
             .checked_add(cap)
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        vm.charge_fuel((cap / fuel::BYTES_PER_FUEL) as u64)?;
         vm.resize_userdata_bytes(ud, new_total)?;
         let buf = buf_mut(&mut vm, ud);
         buf.backing = Backing::Owned(Vec::with_capacity(cap));
@@ -562,9 +567,10 @@ fn method_skip(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn method_set(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     let str_id = check_strict_string(vm, args, 1)?;
+    let len = vm.heap.string(str_id).len();
+    vm.charge_fuel(fuel::copy_bytes(len))?;
     buf_free_backing(vm, id)?;
     let bytes = vm.heap.string_arc(str_id);
-    let len = bytes.len();
     {
         let buf = buf_mut(vm, id);
         buf.backing = Backing::Cow {
@@ -785,7 +791,7 @@ fn method_concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                 let _ = out.extend_value(vm, operand)?;
             }
         }
-        vm.new_string_slot(out.as_slice())
+        vm.intern_string_value(out.as_slice())
     })?;
     vm.results_slots(&[result])
 }
@@ -1005,7 +1011,11 @@ fn serialize_get(
         WireToken::False => Ok(SlotVal::Boolean(false)),
         WireToken::True => Ok(SlotVal::Boolean(true)),
         WireToken::Number(n) => Ok(SlotVal::Number(n)),
-        WireToken::String(slice) => vm.new_string_slot(slice),
+        WireToken::String(slice) => {
+            vm.charge_fuel(fuel::copy_bytes(slice.len()))?;
+            work::visit(work::Work::Bytes, slice.len());
+            vm.intern_string_value(slice)
+        }
         WireToken::DictStr(one_based) => {
             if let Some(dstr) = dict_str {
                 let val = vm.heap.tables.get(dstr).get_int(one_based, &vm.heap.hasher);

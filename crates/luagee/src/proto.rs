@@ -105,37 +105,39 @@ pub(crate) const OP_FOREACH_LOOP: u8 = 51;
 pub(crate) const OP_CALL: u8 = 52;
 pub(crate) const OP_TAILCALL: u8 = 53;
 pub(crate) const OP_RETURN: u8 = 54;
+pub(crate) const OP_FUEL: u8 = 55;
 
 /// Exclusive upper bound of opcodes dispatched inside `run_hot_loop`.
-pub(crate) const OP_HOT_END: u8 = 55;
+pub(crate) const OP_HOT_END: u8 = 56;
 
 // Cold, allocating, and long-operand fallback opcodes (`>= OP_HOT_END`).
-pub(crate) const OP_NEWCELL: u8 = 55;
-pub(crate) const OP_NEWTABLE: u8 = 56;
-pub(crate) const OP_NEWTABLE_LONG: u8 = 57;
-pub(crate) const OP_DUPTABLE: u8 = 58;
-pub(crate) const OP_DUPTABLE_LONG: u8 = 59;
-pub(crate) const OP_CONCAT: u8 = 60;
-pub(crate) const OP_SETLIST: u8 = 61;
-pub(crate) const OP_SETLIST_LONG: u8 = 62;
-pub(crate) const OP_CLOSURE: u8 = 63;
-pub(crate) const OP_CLOSURE_LONG: u8 = 64;
-pub(crate) const OP_VARARG: u8 = 65;
-pub(crate) const OP_LOADK_LONG: u8 = 66;
-pub(crate) const OP_GETGLOBAL_LONG: u8 = 67;
-pub(crate) const OP_SETGLOBAL_LONG: u8 = 68;
-pub(crate) const OP_GETUPVAL_FIELD_LONG: u8 = 69;
-pub(crate) const OP_GETFIELD_LONG: u8 = 70;
-pub(crate) const OP_SETFIELD_LONG: u8 = 71;
-pub(crate) const OP_SELFFIELD_LONG: u8 = 72;
-pub(crate) const OP_GETTABLE_AUX: u8 = 73;
-pub(crate) const OP_SETTABLE_AUX: u8 = 74;
-pub(crate) const OP_SELFMETHOD_AUX: u8 = 75;
-pub(crate) const OP_ARITH_AUX: u8 = 76;
-pub(crate) const OP_CMP_AUX: u8 = 77;
-pub(crate) const OP_FORLOOP_LONG: u8 = 78;
-pub(crate) const OP_FORLOOP1_LONG: u8 = 79;
-pub(crate) const OP_FOREACH_LOOP_LONG: u8 = 80;
+pub(crate) const OP_NEWCELL: u8 = 56;
+pub(crate) const OP_NEWTABLE: u8 = 57;
+pub(crate) const OP_NEWTABLE_LONG: u8 = 58;
+pub(crate) const OP_DUPTABLE: u8 = 59;
+pub(crate) const OP_DUPTABLE_LONG: u8 = 60;
+pub(crate) const OP_CONCAT: u8 = 61;
+pub(crate) const OP_SETLIST: u8 = 62;
+pub(crate) const OP_SETLIST_LONG: u8 = 63;
+pub(crate) const OP_CLOSURE: u8 = 64;
+pub(crate) const OP_CLOSURE_LONG: u8 = 65;
+pub(crate) const OP_VARARG: u8 = 66;
+pub(crate) const OP_LOADK_LONG: u8 = 67;
+pub(crate) const OP_GETGLOBAL_LONG: u8 = 68;
+pub(crate) const OP_SETGLOBAL_LONG: u8 = 69;
+pub(crate) const OP_GETUPVAL_FIELD_LONG: u8 = 70;
+pub(crate) const OP_GETFIELD_LONG: u8 = 71;
+pub(crate) const OP_SETFIELD_LONG: u8 = 72;
+pub(crate) const OP_SELFFIELD_LONG: u8 = 73;
+pub(crate) const OP_GETTABLE_AUX: u8 = 74;
+pub(crate) const OP_SETTABLE_AUX: u8 = 75;
+pub(crate) const OP_SELFMETHOD_AUX: u8 = 76;
+pub(crate) const OP_ARITH_AUX: u8 = 77;
+pub(crate) const OP_CMP_AUX: u8 = 78;
+pub(crate) const OP_FORLOOP_LONG: u8 = 79;
+pub(crate) const OP_FORLOOP1_LONG: u8 = 80;
+pub(crate) const OP_FOREACH_LOOP_LONG: u8 = 81;
+pub(crate) const OP_FUEL_LONG: u8 = 82;
 
 /// One compact 4-byte instruction word (or 32-bit `AUX` payload word for wide operands).
 ///
@@ -173,6 +175,12 @@ impl Op {
     }
 
     #[inline(always)]
+    pub(crate) const fn fuel(cost: u32) -> Op {
+        debug_assert!(cost <= 0x00ff_ffff);
+        Op((OP_FUEL as u32) | (cost << 8))
+    }
+
+    #[inline(always)]
     pub(crate) const fn aux(raw: u32) -> Op {
         Op(raw)
     }
@@ -205,6 +213,11 @@ impl Op {
     #[inline(always)]
     pub(crate) const fn sbx24(self) -> i32 {
         (self.0 as i32) >> 8
+    }
+
+    #[inline(always)]
+    pub(crate) const fn u24(self) -> u32 {
+        self.0 >> 8
     }
 
     #[inline(always)]

@@ -250,9 +250,9 @@ fn closure_price(captured: usize) -> u64 {
 
 #[test]
 fn a_closure_costs_its_instruction_an_allocation_and_one_fuel_for_every_eight_upvalues_it_copies() {
-    // The loop's own instructions (the closure's and the loop's) and ALLOCATION_FUEL (4) are the price of any closure.
+    // Loop iteration (1) + CLOSURE_COST (4) = 5 for 1..7 upvalues, plus 1 per 8 captures.
     let plain = closure_price(1);
-    assert_eq!(plain, 6, "a closure of one upvalue, loop included");
+    assert_eq!(plain, 5, "a closure of one upvalue, loop included");
     assert_eq!(closure_price(7), plain, "under eight upvalues are free");
     assert_eq!(closure_price(8), plain + 1);
     assert_eq!(closure_price(60), plain + 7);

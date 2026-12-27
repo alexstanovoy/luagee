@@ -575,10 +575,10 @@ fn call_with_budget_tracks_fuel_tick_charging_and_memory_cap() {
     assert!(mem_spent > 0);
     assert_eq!(mem_lua.tick_fuel_left(), tick_before_mem - mem_spent);
 
-    // With insufficient budget to finish the cap-exceeded GC, reports the fuel limit and full budget spent.
+    // Automatic cap-exceeded GC is zero-fuel under Model A+, so even a tight budget reports the true memory limit.
     let (res, short_spent) = mem_lua.call_with_budget(noop, &[], 10, Limit::FuelPerTick, false);
-    assert_eq!(res, Err(Error::Limit(Limit::FuelPerTick)));
-    assert_eq!(short_spent, 10);
+    assert_eq!(res, Err(Error::Limit(Limit::Memory)));
+    assert!(short_spent > 0 && short_spent <= 10);
 }
 
 #[cfg_attr(test, test)]

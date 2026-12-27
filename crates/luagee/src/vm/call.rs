@@ -4,10 +4,7 @@ use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal};
 
 use super::cont::{CallStep, ContKind, ReturnStep};
-use super::{
-    Args, CallSite, Exec, FRAME_BOUNDARY, Frame, LuaError, MAX_NATIVE_DEPTH, Thrown,
-    VALUES_PER_FUEL, Vm,
-};
+use super::{Args, CallSite, Exec, FRAME_BOUNDARY, Frame, LuaError, MAX_NATIVE_DEPTH, Thrown, Vm};
 
 impl Vm {
     /// Calls a metamethod (or any function) from inside an instruction with these arguments; its first result.
@@ -42,9 +39,6 @@ impl Vm {
         args: &[SlotVal],
         site: CallSite,
     ) -> Result<SlotVal, LuaError> {
-        // A synchronous callback crosses a native boundary as well as running its own code.
-        self.charge_fuel(4)?;
-        crate::work::visit(crate::work::Work::Steps, 4);
         let slot = self.stack.len();
         self.reserve_stack_rooted_pair(slot + 1 + args.len(), function, args)?;
         self.stack.push(function);
@@ -82,15 +76,7 @@ impl Vm {
                 function: NativeFn::Resumable(builtin),
                 ..
             } => self.call_resumable_value(*builtin, slot, count, site),
-            Function::Native { .. } => {
-                // A native calling a native pays as a call instruction would: the callee may do no paid work at all,
-                // so a native looping over callbacks (`table.foreachi(t, type)`) would otherwise run for free.
-                if site == CallSite::Native {
-                    self.charge_fuel(1)?;
-                    crate::work::visit(crate::work::Work::Steps, 1);
-                }
-                self.call_native(function, slot, count, site)
-            }
+            Function::Native { .. } => self.call_native(function, slot, count, site),
             Function::Lua { .. } => {
                 let previous_native_depth = self.native_depth;
                 self.enter_native()?;
@@ -146,10 +132,6 @@ impl Vm {
         count: usize,
         site: CallSite,
     ) -> Result<usize, LuaError> {
-        if site == CallSite::Native {
-            self.charge_fuel(1)?;
-            crate::work::visit(crate::work::Work::Steps, 1);
-        }
         let previous_native_depth = self.native_depth;
         self.enter_native()?;
         let frame_base = self.frames.len();
@@ -214,7 +196,7 @@ impl Vm {
             if handler.is_nil() {
                 return Err(self.call_error(value));
             }
-            self.charge_fuel(1 + ((self.stack.len() - slot) as u64 / VALUES_PER_FUEL as u64))?;
+            self.charge_fuel(1 + luagee_core::fuel::copy_values(count))?;
             self.reserve_stack_rooted(self.stack.len() + 1, &[handler])?;
             self.stack.insert(slot, handler);
         }
@@ -363,9 +345,6 @@ impl Vm {
             self.stack.truncate(slot + produced);
             self.top = slot + produced;
             return Ok(true);
-        }
-        if produced >= VALUES_PER_FUEL {
-            self.charge_fuel((produced / VALUES_PER_FUEL) as u64)?;
         }
         let kept = if want < 0 {
             produced
@@ -610,10 +589,6 @@ impl Vm {
         slot: usize,
         want: i32,
     ) -> Result<(), LuaError> {
-        // Moving many values is work one instruction must not get for free.
-        if count >= VALUES_PER_FUEL {
-            self.charge_fuel((count / VALUES_PER_FUEL) as u64)?;
-        }
         if from != slot {
             self.stack.copy_within(from..from + count, slot);
         }

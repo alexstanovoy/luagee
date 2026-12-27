@@ -25,9 +25,7 @@ impl ThreadState {
 impl Vm {
     pub(crate) fn new_thread(&mut self, function: SlotVal) -> Result<LocalHandle, LuaError> {
         let bytes = THREAD_BYTES + INITIAL_STACK_BYTES;
-        self.charge_fuel(
-            super::ALLOCATION_FUEL + (bytes / luagee_core::fuel::BYTES_PER_FUEL) as u64,
-        )?;
+        self.charge_fuel(luagee_core::fuel::THREAD_COST)?;
         let id = self.retry_oom_rooted(function, |vm| {
             let total_memory = vm.heap.total_memory();
             let ceiling = vm.heap.ceiling();
@@ -340,6 +338,10 @@ impl Vm {
         status: ThreadStatus,
         args: Vec<SlotVal>,
     ) -> Result<CoroutineEntry, LuaError> {
+        let transfer_fuel = luagee_core::fuel::coroutine_transfer(args.len());
+        if transfer_fuel > 0 {
+            self.charge_fuel(transfer_fuel)?;
+        }
         if status == ThreadStatus::Fresh {
             let count = args.len();
             self.push_slot_vec(args)?;

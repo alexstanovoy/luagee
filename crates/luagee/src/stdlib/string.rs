@@ -244,7 +244,7 @@ fn search(vm: &mut Vm, haystack: &[u8], needle: &[u8]) -> Result<Option<usize>, 
 
 // --- patterns ------------------------------------------------------------------------------------------------
 
-/// Interns a slice of an existing heap string without cloning its `Arc` when short.
+/// Interns a slice of an existing heap string without cloning its `Arc` when short, charging canonical byte-copy fuel.
 fn slice_string_slot(
     vm: &mut Vm,
     source_id: LocalHandle,
@@ -252,15 +252,16 @@ fn slice_string_slot(
     len: usize,
 ) -> Result<SlotVal, LuaError> {
     if len == 0 {
-        return vm.new_string_slot(b"");
+        return vm.intern_string_value(b"");
     }
+    charge_copy(vm, len)?;
     if len <= 64 {
         let mut buf = [0u8; 64];
         buf[..len].copy_from_slice(&vm.heap.string(source_id)[start..start + len]);
-        return vm.new_string_slot(&buf[..len]);
+        return vm.intern_string_value(&buf[..len]);
     }
     let arc = vm.heap.string_arc(source_id);
-    vm.new_string_slot(&arc[start..start + len])
+    vm.intern_string_value(&arc[start..start + len])
 }
 
 /// The value of capture `i` (or the whole match when the pattern has none).
@@ -273,7 +274,10 @@ pub(crate) fn capture_value(
     end: usize,
 ) -> Result<SlotVal, LuaError> {
     match resolve_capture(captures, i, start, end).map_err(|msg| vm.error(msg))? {
-        ResolvedCapture::Span(s, e) => vm.new_string_slot(&source[s..e]),
+        ResolvedCapture::Span(s, e) => {
+            charge_copy(vm, e - s)?;
+            vm.intern_string_value(&source[s..e])
+        }
         ResolvedCapture::Position(p) => Ok(SlotVal::Number((p + 1) as f64)),
     }
 }
@@ -612,7 +616,7 @@ pub(crate) fn gsub_sync(
         if last_copied < source.len() {
             out.extend(vm, &source[last_copied..])?;
         }
-        let result = vm.new_string_slot(out.as_slice())?;
+        let result = vm.intern_string_value(out.as_slice())?;
         Ok((result, count))
     })
 }

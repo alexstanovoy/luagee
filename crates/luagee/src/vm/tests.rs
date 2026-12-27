@@ -1197,6 +1197,8 @@ fn fresh_gc_lua() -> Lua {
     .expect("state");
     lua.set_gc_stress(GcStress::Off);
     lua.collect().expect("baseline collect");
+    // Explicit-GC unit tests advance the collector directly and verify fuel-sliced resumability.
+    lua.vm().gc_charge_fuel = true;
     lua
 }
 

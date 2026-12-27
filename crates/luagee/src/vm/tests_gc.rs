@@ -295,6 +295,7 @@ fn forced_oom_collection_across_entire_lua_corpus() {
                             lua.set_print(Box::new(|_| {}));
                             lua.vm().gc_force_oom_collect = true;
                             lua.vm().gc_force_oom_stride = stride;
+                            lua.vm().gc_charge_fuel = true;
                             lua.exec(&chunk, &source)
                         }));
                         match res {

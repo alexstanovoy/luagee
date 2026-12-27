@@ -396,11 +396,11 @@ fn module_loaders_charge_fuel_for_each_sixteen_bytes_of_the_name() {
     let long = lua.string(long.as_bytes()).expect("long module name");
 
     let cases = [
-        ("loadfile", 29),
-        ("preload searcher", 3),
-        ("host searcher", 29),
-        ("cached require", 3),
-        ("dofile", 31),
+        ("loadfile", 28),
+        ("preload searcher", 2),
+        ("host searcher", 28),
+        ("cached require", 2),
+        ("dofile", 29),
     ];
     assert_eq!(functions.len(), cases.len());
     for ((label, base_fuel), function) in cases.into_iter().zip(functions) {
@@ -427,7 +427,7 @@ fn require_charges_fuel_for_the_complete_not_found_diagnostic() {
         panic!("expected module-not-found error, got {result:?}");
     };
     assert_eq!(message, "module 'missing' not found:");
-    assert_eq!(spent, 6);
+    assert_eq!(spent, 5);
 }
 
 #[test]
@@ -708,8 +708,8 @@ fn cross_platform_pinned_determinism_for_all_extensions() {
         let fuel = Limits::DEFAULT.fuel_per_tick - lua.tick_fuel_left();
         let mem = lua.memory();
         assert_eq!(out, expected_out, "hash={hash:?}");
-        assert_eq!(fuel, 1568, "pinned cross-platform fuel for hash={hash:?}");
-        assert_eq!(mem, 52158, "pinned cross-platform memory for hash={hash:?}");
+        assert_eq!(fuel, 832, "pinned cross-platform fuel for hash={hash:?}");
+        assert_eq!(mem, 52198, "pinned cross-platform memory for hash={hash:?}");
         if let Some((ref_fuel, ref_mem)) = reference {
             assert_eq!((fuel, mem), (ref_fuel, ref_mem));
         } else {

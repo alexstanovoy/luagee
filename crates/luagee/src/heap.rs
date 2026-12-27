@@ -766,13 +766,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                     if growth == 0 {
                         return Err(LuaError::Limit(crate::Limit::Memory));
                     }
-                    if len > 0 && growth < wanted {
-                        let copied = len
-                            .checked_mul(slot)
-                            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-                        fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
-                            .map_err(LuaError::Limit)?;
-                    }
+                    let _ = fuel;
                     self.grow_flat(growth);
                 } else {
                     let flat_wanted = if len < Self::FLAT_MAX {
@@ -804,15 +798,6 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                         let growth = pick_growth(wanted, room_after_hdr);
                         if growth == 0 {
                             return Err(LuaError::Limit(crate::Limit::Memory));
-                        }
-                        if growth < wanted {
-                            let copied = len
-                                .checked_mul(slot)
-                                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-                            fuel.spend(
-                                1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64,
-                            )
-                            .map_err(LuaError::Limit)?;
                         }
                         self.split_flat_to_pages_with_cap(total_pages);
                         let target_page = if need_new_page {
@@ -856,13 +841,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                 if growth == 0 {
                     return Err(LuaError::Limit(crate::Limit::Memory));
                 }
-                if existing_len > 0 && growth < wanted {
-                    let copied = existing_len
-                        .checked_mul(slot)
-                        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-                    fuel.spend(1 + (copied / (SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64)
-                        .map_err(LuaError::Limit)?;
-                }
+                let _ = existing_len;
                 let target_page = if let Some(p) = partial {
                     p
                 } else if let Some(p) = self.paged.as_deref_mut().expect("paged").free_pages.pop() {
@@ -3419,12 +3398,8 @@ impl Heap {
         }
         let grow = (self.interned + 1) * 2 > self.intern.len();
         let index_growth = if grow {
-            // Growth can be the first operation of a call. Fund the rebuild with this call's fuel.
-            let slots = self.intern.len();
-            let price = slots / 8;
-            self.fuel.spend(price as u64).map_err(LuaError::Limit)?;
-            crate::work::visit(crate::work::Work::Steps, price);
-            slots * INTERN_ENTRY
+            // Index capacity doubles, amortizing rebuild cost across newly interned strings.
+            self.intern.len() * INTERN_ENTRY
         } else {
             0
         };
@@ -4602,9 +4577,7 @@ impl Heap {
         let memory = &mut self.memory;
         let gc_alloc = &mut self.gc_alloc;
         let swept_delta = &mut self.swept_delta;
-        let fuel = &mut self.fuel;
-        let mut budget = |work, bytes| {
-            fuel.spend(work).map_err(LuaError::Limit)?;
+        let mut budget = |_work, bytes| {
             if bytes > 0 {
                 let total = memory
                     .checked_add(bytes)

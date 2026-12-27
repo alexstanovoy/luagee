@@ -657,9 +657,8 @@ pub struct Vm {
     oom_roots_len: u8,
     /// Temporary zero-allocation swap buffer for rooting arbitrary-length result slices across stack growth.
     pub(crate) oom_root_vec: Vec<SlotVal>,
-    /// Test-only switch simulating zero-fuel automatic GC to verify tight-cap churn bounds.
-    #[cfg(test)]
-    pub(crate) gc_zero_fuel: bool,
+    /// True only while executing explicit `collectgarbage("collect"|"step")`; automatic GC is zero-fuel.
+    pub(crate) gc_charge_fuel: bool,
     /// Test-only switch forcing an emergency collection at OOM-retry allocation sites to catch missing roots.
     #[cfg(test)]
     pub(crate) gc_force_oom_collect: bool,
@@ -836,7 +835,7 @@ impl std::ops::DerefMut for OomRootGuard<'_> {
 /// and reserves transient bytes against the VM memory ceiling BEFORE extending storage.
 pub(crate) struct VmBuf {
     bytes: Vec<u8>,
-    uncharged: usize,
+    fuel: luagee_core::fuel::ByteFuel,
     reserved: usize,
 }
 
@@ -844,7 +843,7 @@ impl VmBuf {
     fn new() -> Self {
         Self {
             bytes: Vec::new(),
-            uncharged: 0,
+            fuel: luagee_core::fuel::ByteFuel::new(),
             reserved: 0,
         }
     }
@@ -861,8 +860,8 @@ impl VmBuf {
         if total > isize::MAX as usize {
             return Err(LuaError::Limit(Limit::Memory));
         }
-        let acc = self.uncharged.saturating_add(added);
-        let fuel = (acc / 16) as u64;
+        let mut next_fuel = self.fuel;
+        let fuel = next_fuel.add(added);
         if fuel > 0 {
             vm.charge_fuel(fuel)?;
         }
@@ -882,7 +881,7 @@ impl VmBuf {
             self.bytes.reserve_exact(capacity - self.bytes.len());
             self.reserved = capacity;
         }
-        self.uncharged = acc % 16;
+        self.fuel = next_fuel;
         Ok(())
     }
 
@@ -1149,20 +1148,27 @@ impl Vm {
         StrId(id.with_owner(self.owner))
     }
 
-    /// Allocates a table pre-sized for `array` array slots and `hash` hash entries, charging fuel in proportion
-    /// to allocated bytes (matching AOT's `BYTES_PER_FUEL`) and retrying after an emergency GC at GC-safe Lua boundaries.
-    /// Host operations have `can_oom_recover() == false`, so host temporaries are never collected.
+    /// Allocates a table pre-sized for `array` array slots and `hash` hash entries, charging canonical fuel
+    /// (`luagee_core::fuel::table_new`) independent of Rust `size_of` and retrying after an emergency GC.
     pub(crate) fn allocate_table(
         &mut self,
         array: usize,
         hash: usize,
     ) -> Result<LocalHandle, LuaError> {
-        let bytes = crate::table::Table::planned_bytes(array, hash)
-            .ok_or(LuaError::Limit(Limit::Memory))?;
-        let extra = bytes.saturating_sub(crate::heap::TABLE_SIZE);
-        self.charge_fuel(
-            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64,
-        )?;
+        self.allocate_table_priced(array, hash, luagee_core::fuel::table_new(array, hash))
+    }
+
+    /// Allocates a table with an explicit canonical fuel charge (e.g. `TABLE_COST` for `debug.getinfo`,
+    /// `0` when already priced by a parent formula such as `buffer_dict_header`).
+    pub(crate) fn allocate_table_priced(
+        &mut self,
+        array: usize,
+        hash: usize,
+        fuel_cost: u64,
+    ) -> Result<LocalHandle, LuaError> {
+        if fuel_cost > 0 {
+            self.charge_fuel(fuel_cost)?;
+        }
         self.retry_oom(|vm| vm.heap.new_table(array, hash))
     }
 
@@ -1221,8 +1227,7 @@ impl Vm {
             oom_roots: [SlotVal::Nil; 16],
             oom_roots_len: 0,
             oom_root_vec: Vec::new(),
-            #[cfg(test)]
-            gc_zero_fuel: false,
+            gc_charge_fuel: false,
             #[cfg(test)]
             gc_force_oom_collect: false,
             #[cfg(test)]
@@ -1302,8 +1307,7 @@ impl Vm {
             oom_roots: [SlotVal::Nil; 16],
             oom_roots_len: 0,
             oom_root_vec: Vec::new(),
-            #[cfg(test)]
-            gc_zero_fuel: false,
+            gc_charge_fuel: false,
             #[cfg(test)]
             gc_force_oom_collect: false,
             #[cfg(test)]
@@ -1581,8 +1585,8 @@ impl Vm {
         message: LocalHandle,
     ) -> Result<LocalHandle, LuaError> {
         let length = self.heap.string(message).len();
-        self.charge_fuel(2 * (length / 16) as u64)?;
-        crate::work::visit(crate::work::Work::Bytes, 2 * length);
+        self.charge_fuel(luagee_core::fuel::error_prefix(length))?;
+        crate::work::visit(crate::work::Work::Bytes, length);
         let mut text = position.into_bytes();
         text.extend_from_slice(b": ");
         text.extend_from_slice(self.heap.string(message));
@@ -1603,16 +1607,16 @@ impl Vm {
             SlotVal::String(_) if position.is_empty() => Ok(value),
             SlotVal::String(s) => {
                 let length = self.heap.string(s).len();
-                self.charge_fuel(length as u64 / 16)?;
+                self.charge_fuel(luagee_core::fuel::error_prefix(length))?;
                 crate::work::visit(crate::work::Work::Bytes, length);
                 let mut text = position;
                 text.extend_from_slice(self.heap.string(s));
-                self.new_string_slot(&text)
+                self.intern_string_value(&text)
             }
             SlotVal::Number(n) => {
                 let mut text = position;
                 text.extend_from_slice(self.format_number(n)?.as_bytes());
-                self.new_string_slot(&text)
+                self.intern_string_value(&text)
             }
             _ => unreachable!("a string or a number"),
         }
@@ -1827,8 +1831,9 @@ impl Vm {
         k: usize,
         text: &mut VmBuf,
     ) -> Result<(), LuaError> {
-        self.charge_fuel(8)?;
-        crate::work::visit(crate::work::Work::Steps, 8);
+        let frame_fuel = luagee_core::fuel::debug_traceback_frame();
+        self.charge_fuel(frame_fuel)?;
+        crate::work::visit(crate::work::Work::Steps, frame_fuel as usize);
         let frame = match thread {
             Some(co) => self.heap.threads.get(co).frames[k],
             None => self.frames[k],
@@ -1837,8 +1842,6 @@ impl Vm {
         let at = Self::position(&proto, frame.pc.saturating_sub(1));
         text.extend(self, format!("\n\t{at}: ").as_bytes())?;
         let name = self.frame_name_for(thread, k);
-        // Name lookup stops at exhaustion and returns no name.
-        self.charge_fuel(1)?;
         match name {
             Some(name) => {
                 text.extend(self, b"in function '")?;
@@ -1890,6 +1893,8 @@ impl Vm {
             return None;
         }
         self.describe_register(&proto, call, function)
+            .ok()
+            .flatten()
             .map(|(_, name)| name)
     }
 
@@ -2403,13 +2408,24 @@ impl Vm {
         self.retry_oom(|vm| vm.heap.intern(bytes))
     }
 
-    /// Interns bytes under the string-length, fuel and memory bounds, returning an internal [`SlotVal`].
+    /// Interns bytes under string-length and memory bounds without extra fuel (for callers that already paid
+    /// canonical byte-copy fuel).
+    pub(crate) fn intern_string_value(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
+        if bytes.len() > self.limits.string_length {
+            return Err(self.string_overflow());
+        }
+        Ok(SlotVal::String(self.intern_bytes(bytes)?))
+    }
+
+    /// Interns bytes under the string-length, fuel and memory bounds, returning an internal [`SlotVal`] (used by
+    /// host API methods such as `Vm::new_string`).
     pub(crate) fn new_string_slot(&mut self, bytes: &[u8]) -> Result<SlotVal, LuaError> {
         if bytes.len() > self.limits.string_length {
             return Err(self.string_overflow());
         }
-        // Making a string (hashing, interning, collecting it later) costs more than an instruction.
-        self.charge_fuel(ALLOCATION_FUEL + (bytes.len() / 16) as u64)?;
+        self.charge_fuel(
+            luagee_core::fuel::STRING_COST + luagee_core::fuel::copy_bytes(bytes.len()),
+        )?;
         crate::work::visit(crate::work::Work::Bytes, bytes.len());
         Ok(SlotVal::String(self.intern_bytes(bytes)?))
     }
@@ -2446,7 +2462,7 @@ impl Vm {
             SlotVal::String(s) => {
                 // Reading a numeric string is work in its length: paid before it is read.
                 let length = self.heap.string(s).len();
-                self.charge_fuel(1 + length as u64 / 16)?;
+                self.charge_fuel(luagee_core::fuel::coerce_number(length))?;
                 crate::work::visit(crate::work::Work::Bytes, length);
                 number::parse(self.heap.string(s))
             }
@@ -2466,7 +2482,6 @@ impl Vm {
             SlotVal::Nil => Err(self.error("table index is nil")),
             SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
             _ => {
-                self.charge_fuel(1)?;
                 let had_gc = self.heap.has_any_gc;
                 let had_weak_v = self.heap.has_any_weak_values;
                 let slot = self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {

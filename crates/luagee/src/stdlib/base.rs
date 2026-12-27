@@ -171,11 +171,11 @@ fn require_sentinel(_vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
 
 fn newproxy(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.check_args(args)?;
-    vm.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
+    vm.charge_fuel(fuel::USERDATA_COST)?;
     let metatable = match vm.arg_slot(args, 0) {
         SlotVal::Nil | SlotVal::Boolean(false) => None,
         SlotVal::Boolean(true) => {
-            let mt = vm.allocate_table(0, 0)?;
+            let mt = vm.allocate_table_priced(0, 0, fuel::TABLE_COST)?;
             vm.heap.tables.get_mut(mt).proxy_meta = true;
             Some(mt)
         }
@@ -201,11 +201,11 @@ fn collectgarbage(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let option = vm.opt_string_arc(args, 0)?;
     match parse_gc_option(option.as_deref()) {
         Ok(GcOption::Collect) => {
-            vm.collect()?;
+            vm.collect_explicit()?;
             vm.results_slots(&[SlotVal::Number(0.0)])
         }
         Ok(GcOption::Step) => {
-            vm.collect()?;
+            vm.collect_explicit()?;
             vm.results_slots(&[SlotVal::Boolean(true)])
         }
         Ok(GcOption::Count) => {
@@ -376,7 +376,8 @@ fn print(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn rawequal(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_any_slot(args, 0)?;
     let b = vm.check_any_slot(args, 1)?;
-    vm.results_slots(&[SlotVal::Boolean(Vm::raw_equal(a, b))])
+    let eq = vm.raw_equal_metered(a, b)?;
+    vm.results_slots(&[SlotVal::Boolean(eq)])
 }
 
 fn rawget(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -408,7 +409,12 @@ fn select(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.check_number(args, 0)?,
     ));
     let skipped = select_skip(n, rest).map_err(|msg| vm.arg_error(args, 0, msg))?;
-    vm.return_top(rest - skipped)
+    let kept = rest - skipped;
+    let cost = fuel::select_results(kept);
+    if cost > 0 {
+        vm.charge_fuel(cost)?;
+    }
+    vm.return_top(kept)
 }
 
 fn tonumber(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -488,7 +494,7 @@ fn loaded_result(vm: &mut Vm, compiled: Result<SlotVal, (u32, String)>) -> Resul
     match compiled {
         Ok(function) => vm.results_slots(&[function]),
         Err((_, message)) => {
-            let message = vm.new_string_slot(message.as_bytes())?;
+            let message = vm.intern_string_value(message.as_bytes())?;
             vm.results_slots(&[SlotVal::Nil, message])
         }
     }
@@ -511,6 +517,7 @@ fn read_from_reader(
     }
     let mut uncharged = 0usize;
     loop {
+        vm.charge_fuel(1)?;
         // An error in the reader is load's failure, as in LuaJIT: nil and the error.
         let piece = match vm.protect(|vm| vm.call_meta(chunk, &[]))? {
             Ok(piece) => piece,
@@ -541,7 +548,7 @@ fn read_from_reader(
             _ => {
                 let mut message = vm.where_(1);
                 message.extend_from_slice(core_base::ERR_READER_MUST_RETURN_STRING.as_bytes());
-                let message = vm.new_string_slot(&message)?;
+                let message = vm.intern_string_value(&message)?;
                 return Ok(Some(message));
             }
         };
@@ -709,7 +716,7 @@ fn module_argument(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
 
 fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let Some(name) = vm.opt_string_local(args, 0)? else {
-        let message = vm.new_string_slot(core_base::ERR_NO_STDIN.as_bytes())?;
+        let message = vm.intern_string_value(core_base::ERR_NO_STDIN.as_bytes())?;
         return vm.results_slots(&[SlotVal::Nil, message]);
     };
     let name_bytes = vm.heap.string_arc(name);
@@ -718,7 +725,7 @@ fn loadfile(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         Ok(source) => source,
         Err(reason) => {
             let message = format_cannot_open(&name_bytes, &reason);
-            let message = vm.new_string_slot(message.as_bytes())?;
+            let message = vm.intern_string_value(message.as_bytes())?;
             return vm.results_slots(&[SlotVal::Nil, message]);
         }
     };
@@ -915,14 +922,14 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             for part in name_bytes.split(|&c| c == b'.') {
                 let key = {
                     let mut vm = vm.oom_root_guard(&[SlotVal::Table(table)]);
-                    vm.new_string_slot(part)?
+                    vm.intern_string_value(part)?
                 };
                 table = match vm.heap.raw_get(table, key) {
                     SlotVal::Table(t) => t,
                     SlotVal::Nil => {
                         let t = {
                             let mut vm = vm.oom_root_guard(&[SlotVal::Table(table), key]);
-                            vm.allocate_table(0, 4)?
+                            vm.allocate_table_priced(0, 4, fuel::TABLE_COST)?
                         };
                         vm.raw_set_checked(table, key, SlotVal::Table(t))?;
                         t
@@ -939,7 +946,7 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if vm.get_field(table, "_NAME")? == SlotVal::Nil {
         vm.set_field(table, "_M", SlotVal::Table(table))?;
         vm.set_field(table, "_NAME", SlotVal::String(name))?;
-        let package = vm.new_string_slot(module_package_prefix(&name_bytes))?;
+        let package = vm.intern_string_value(module_package_prefix(&name_bytes))?;
         vm.set_field(table, "_PACKAGE", package)?;
     }
     if let Some(frame) = vm.frames.last() {
@@ -947,6 +954,7 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         vm.set_function_env(f, table);
     }
     for i in 1..args.count {
+        vm.charge_fuel(1)?;
         let option = vm.stack[args.base + i];
         vm.call_meta(option, &[SlotVal::Table(table)])?;
     }
@@ -958,7 +966,7 @@ fn seeall(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let meta = match vm.heap.table(table).metatable {
         Some(mt) => mt,
         None => {
-            let mt = vm.allocate_table(0, 1)?;
+            let mt = vm.allocate_table_priced(0, 1, fuel::TABLE_COST)?;
             vm.heap.set_metatable(table, Some(mt));
             mt
         }

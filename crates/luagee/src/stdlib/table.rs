@@ -156,12 +156,8 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
-    let planned = crate::table::Table::planned_clone_bytes(array_end, live_hash)
-        .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-    let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
     let copy_work = array_end.saturating_add(live_hash);
-    let byte_fuel = (extra / fuel::BYTES_PER_FUEL) as u64;
-    vm.charge_fuel(crate::vm::ALLOCATION_FUEL + byte_fuel.max(fuel::table_slots_scan(copy_work)))?;
+    vm.charge_fuel(fuel::table_clone(array_end, live_hash))?;
     crate::work::visit(crate::work::Work::Slots, copy_work);
     let cloned = vm.retry_oom_rooted(SlotVal::Table(t), |vm| {
         vm.heap.clone_table(t, array_end, live_hash)
@@ -216,7 +212,6 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let n_idx = n as usize;
             let tbl = vm.heap.tables.get_mut(t);
             if n_idx < tbl.array().len() {
-                vm.charge_fuel(1)?;
                 vm.heap.barrier(value);
                 if vm.heap.phase == crate::heap::Phase::Marking
                     && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
@@ -224,9 +219,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     vm.heap.weak_dirty = true;
                 }
                 vm.heap.tables.get_mut(t).array_mut()[n_idx] = value;
-            } else if !value.is_nil() && vm.heap.fuel.left >= 2 && tbl.try_append_fast(n_idx, value)
-            {
-                vm.heap.fuel.left -= 2;
+            } else if !value.is_nil() && tbl.try_append_fast(n_idx, value) {
                 vm.heap.barrier(value);
                 if vm.heap.phase == crate::heap::Phase::Marking
                     && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
@@ -254,7 +247,6 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     let remaining = moves - 1;
                     if remaining > 0 {
                         if n_idx <= vm.heap.tables.get(t).array().len() {
-                            vm.charge_fuel(remaining)?;
                             if vm.heap.phase == crate::heap::Phase::Marking {
                                 if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
                                     vm.heap.weak_dirty = true;

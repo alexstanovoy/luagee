@@ -20,105 +20,53 @@ fn four_slot_heap(cap: usize) -> Heap {
 
 #[test]
 fn capped_table_arena_growth_prepays_its_exact_relocation_budget() {
-    let price =
-        1 + (4 * TABLE_SIZE / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL)) as u64;
     // Cap = 500 -> ceiling = 625. Four live tables take 4 * 96 = 384 bytes plus 40 bytes of directory/free
     // metadata (424 total), leaving room = 201 bytes: capped growth shares half the room with sibling arenas,
-    // fitting (201 / 2) / 100 = 1 slot (4 -> 5).
+    // fitting (201 / 2) / 100 = 1 slot (4 -> 5) without charging layout-dependent relocation fuel.
     let cap = 500;
-    for initial in [price - 1, price] {
-        let mut heap = four_slot_heap(cap);
-        let before = heap.memory;
-        heap.fuel.left = initial;
-        let result = heap.new_table(0, 0);
-        assert_eq!(
-            heap.fuel.left, 0,
-            "exact fallback charge, including refusal"
-        );
-        if initial == price {
-            result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.tables.slot_capacity(), 5);
-            assert_eq!(heap.memory, before + TABLE_SIZE);
-        } else {
-            assert!(matches!(
-                result,
-                Err(crate::LuaError::Limit(Limit::FuelPerCall))
-            ));
-            assert_eq!(
-                heap.memory, before,
-                "refused work cannot allocate or charge memory"
-            );
-            assert_eq!(heap.tables.slot_capacity(), 4);
-        }
-    }
+    let mut heap = four_slot_heap(cap);
+    let before = heap.memory;
+    heap.fuel.left = 0;
+    heap.new_table(0, 0)
+        .expect("capped table arena growth fits memory ceiling");
+    assert_eq!(heap.fuel.left, 0);
+    assert_eq!(heap.tables.slot_capacity(), 5);
+    assert_eq!(heap.memory, before + TABLE_SIZE);
 }
 
-/// The string arena grows through the same reservation: a growth capped by the ceiling pays for its relocation from
-/// the running call's fuel, exactly, and refuses without counting memory when that fuel is short.
+/// The string arena grows through the same reservation without charging internal relocation fuel.
 #[test]
 fn capped_string_arena_growth_prepays_its_relocation_from_the_call_fuel() {
-    let price = 1
-        + (4 * super::STRING_OVERHEAD / (crate::value::SLOT_BYTES * crate::vm::VALUES_PER_FUEL))
-            as u64;
-    for initial in [price - 1, price] {
-        let mut heap = Heap::new(1 << 20, [1, 2], 1);
-        heap.fuel.left = 1_000;
-        for name in [b"a", b"b", b"c", b"d"] {
-            heap.intern(name).expect("four strings fit");
-        }
-        assert_eq!(
-            heap.fuel.left, 1_000,
-            "geometric growth has no fallback charge"
-        );
-        // Room under the ceiling for the next string's byte and one shared capped slot (capacity 4 -> 5),
-        // not the four a doubling wants.
-        let target = heap.total_memory() + 1 + 2 * (super::STRING_OVERHEAD + 4) + 8;
-        heap.cap = (0..target)
-            .find(|cap| cap + cap / 4 >= target)
-            .expect("a cap");
-        let before = heap.memory;
-        heap.fuel.left = initial;
-        let result = heap.intern(b"e");
-        assert_eq!(
-            heap.fuel.left, 0,
-            "exact fallback charge, including refusal"
-        );
-        if initial == price {
-            result.expect("minimum prepaid growth succeeds");
-            assert_eq!(heap.strings.slot_capacity(), 5);
-        } else {
-            assert!(matches!(
-                result,
-                Err(crate::LuaError::Limit(Limit::FuelPerCall))
-            ));
-            assert_eq!(heap.memory, before, "refused work counts no memory");
-            assert_eq!(heap.strings.slot_capacity(), 4);
-        }
+    let mut heap = Heap::new(1 << 20, [1, 2], 1);
+    heap.fuel.left = 1_000;
+    for name in [b"a", b"b", b"c", b"d"] {
+        heap.intern(name).expect("four strings fit");
     }
+    assert_eq!(heap.fuel.left, 1_000);
+    // Room under the ceiling for the next string's byte and one shared capped slot (capacity 4 -> 5),
+    // not the four a doubling wants.
+    let target = heap.total_memory() + 1 + 2 * (super::STRING_OVERHEAD + 4) + 8;
+    heap.cap = (0..target)
+        .find(|cap| cap + cap / 4 >= target)
+        .expect("a cap");
+    heap.fuel.left = 0;
+    heap.intern(b"e")
+        .expect("capped string arena growth fits memory ceiling");
+    assert_eq!(heap.fuel.left, 0);
+    assert_eq!(heap.strings.slot_capacity(), 5);
 }
 
 #[test]
 fn string_index_growth_requires_fuel_before_mutation() {
     for hash in [[0, 0], [1, 2], [u64::MAX; 2]] {
         let mut heap = Heap::new(1 << 20, hash, 1);
-        heap.fuel.left = 1_000;
+        heap.fuel.left = 0;
         let capacity = heap.intern.len();
         let initial: Vec<_> = (0..capacity / 2)
             .map(|i| heap.intern(&i.to_le_bytes()).expect("the index has room"))
             .collect();
-        let memory = heap.memory;
-        let price = (capacity / 8) as u64;
-        heap.fuel.left = price - 1;
-        assert!(matches!(
-            heap.intern(b"new string"),
-            Err(crate::LuaError::Limit(Limit::FuelPerCall))
-        ));
-        assert_eq!(heap.fuel.left, 0);
-        assert_eq!(heap.memory, memory);
-        assert_eq!(heap.intern.len(), capacity);
-        assert_eq!(heap.interned, initial.len());
-        heap.fuel.left = price;
-        heap.intern(b"new string").expect("exact rebuild fuel");
+        heap.intern(b"new string")
+            .expect("intern index grows with zero layout fuel");
         assert_eq!(heap.fuel.left, 0);
         assert_eq!(heap.intern.len(), capacity * 2);
         for (i, id) in initial.into_iter().enumerate() {

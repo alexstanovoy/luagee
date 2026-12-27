@@ -10,22 +10,23 @@ use crate::proto::{
     OP_CLOSURE, OP_CLOSURE_LONG, OP_CMP_AUX, OP_CONCAT, OP_DIV_KR, OP_DIV_RK, OP_DIV_RR,
     OP_DUPTABLE, OP_DUPTABLE_LONG, OP_EQ_RK, OP_EQ_RR, OP_FOREACH_CALL, OP_FOREACH_LOOP,
     OP_FOREACH_LOOP_LONG, OP_FORLOOP, OP_FORLOOP_LONG, OP_FORLOOP1, OP_FORLOOP1_LONG, OP_FORPREP,
-    OP_GETCELL, OP_GETFIELD, OP_GETFIELD_LONG, OP_GETGLOBAL, OP_GETGLOBAL_LONG, OP_GETTABLE_AUX,
-    OP_GETTABLE_K, OP_GETTABLE_R, OP_GETUPVAL, OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG,
-    OP_GETUPVAL_VAL, OP_HOT_END, OP_JUMP, OP_LE_KR, OP_LE_RK, OP_LE_RR, OP_LEN, OP_LOADBOOL,
-    OP_LOADK, OP_LOADK_LONG, OP_LOADNIL, OP_LT_KR, OP_LT_RK, OP_LT_RR, OP_MOD_RK, OP_MOD_RR,
-    OP_MOVE, OP_MUL_KR, OP_MUL_RK, OP_MUL_RR, OP_NEG, OP_NEWCELL, OP_NEWTABLE, OP_NEWTABLE_LONG,
-    OP_NOT, OP_RETURN, OP_SELFFIELD, OP_SELFFIELD_LONG, OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD,
-    OP_SETFIELD_LONG, OP_SETGLOBAL, OP_SETGLOBAL_LONG, OP_SETLIST, OP_SETLIST_LONG,
-    OP_SETTABLE_AUX, OP_SETTABLE_KR, OP_SETTABLE_RK, OP_SETTABLE_RR, OP_SETUPVAL, OP_SUB_KR,
-    OP_SUB_RK, OP_SUB_RR, OP_TAILCALL, OP_TEST, OP_VARARG, Op, Proto, Rk, pic_record,
+    OP_FUEL, OP_FUEL_LONG, OP_GETCELL, OP_GETFIELD, OP_GETFIELD_LONG, OP_GETGLOBAL,
+    OP_GETGLOBAL_LONG, OP_GETTABLE_AUX, OP_GETTABLE_K, OP_GETTABLE_R, OP_GETUPVAL,
+    OP_GETUPVAL_FIELD, OP_GETUPVAL_FIELD_LONG, OP_GETUPVAL_VAL, OP_HOT_END, OP_JUMP, OP_LE_KR,
+    OP_LE_RK, OP_LE_RR, OP_LEN, OP_LOADBOOL, OP_LOADK, OP_LOADK_LONG, OP_LOADNIL, OP_LT_KR,
+    OP_LT_RK, OP_LT_RR, OP_MOD_RK, OP_MOD_RR, OP_MOVE, OP_MUL_KR, OP_MUL_RK, OP_MUL_RR, OP_NEG,
+    OP_NEWCELL, OP_NEWTABLE, OP_NEWTABLE_LONG, OP_NOT, OP_RETURN, OP_SELFFIELD, OP_SELFFIELD_LONG,
+    OP_SELFMETHOD_AUX, OP_SETCELL, OP_SETFIELD, OP_SETFIELD_LONG, OP_SETGLOBAL, OP_SETGLOBAL_LONG,
+    OP_SETLIST, OP_SETLIST_LONG, OP_SETTABLE_AUX, OP_SETTABLE_KR, OP_SETTABLE_RK, OP_SETTABLE_RR,
+    OP_SETUPVAL, OP_SUB_KR, OP_SUB_RK, OP_SUB_RR, OP_TAILCALL, OP_TEST, OP_VARARG, Op, Proto, Rk,
+    pic_record,
 };
 use crate::value::{LocalHandle, SlotVal, Value};
 
 use super::cont::{CallStep, ContKind, IndexStep, ReturnStep, SetIndexStep};
 use super::{
-    ALLOCATION_FUEL, CallSite, Exec, Frame, LuaError, PROTO_CACHE_LEN, Pending, RunCache,
-    Traceback, VALUES_PER_FUEL, Vm,
+    CallSite, Exec, Frame, LuaError, PROTO_CACHE_LEN, Pending, RunCache, Traceback,
+    VALUES_PER_FUEL, Vm,
 };
 
 /// Saves the running frame's position before an instruction's slow path, which may run a metamethod: what that
@@ -112,13 +113,13 @@ fn eval_fast_builtin(
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(f64::from(number::to_bit(x)))), 1))
+            Some((Some(SlotVal::Number(f64::from(number::to_bit(x)))), 0))
         }
         FastBuiltin::BitBnot => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(f64::from(!number::to_bit(x)))), 1))
+            Some((Some(SlotVal::Number(f64::from(!number::to_bit(x)))), 0))
         }
         FastBuiltin::BitBswap => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
@@ -126,14 +127,14 @@ fn eval_fast_builtin(
             };
             Some((
                 Some(SlotVal::Number(f64::from(number::to_bit(x).swap_bytes()))),
-                1,
+                0,
             ))
         }
         FastBuiltin::BitBand | FastBuiltin::BitBor | FastBuiltin::BitBxor => {
             let Some(&SlotVal::Number(first)) = call_args.first() else {
                 return None;
             };
-            let total_fuel = 1 + luagee_core::fuel::arg_loop(call_args.len());
+            let total_fuel = luagee_core::fuel::arg_loop(call_args.len());
             if fuel < total_fuel {
                 return None;
             }
@@ -186,7 +187,7 @@ fn eval_fast_builtin(
                 FastBuiltin::BitRol => luagee_core::bit::rol(x, n),
                 _ => luagee_core::bit::ror(x, n),
             };
-            Some((Some(SlotVal::Number(f64::from(res))), 1))
+            Some((Some(SlotVal::Number(f64::from(res))), 0))
         }
         FastBuiltin::StringByte => {
             let Some(&SlotVal::String(s)) = call_args.first() else {
@@ -202,9 +203,9 @@ fn eval_fast_builtin(
             };
             let bytes = heap.string(s);
             let Some(pos) = luagee_core::string::byte_at(bytes.len(), idx) else {
-                return Some((None, 1));
+                return Some((None, 0));
             };
-            let cost = 1 + luagee_core::fuel::string_byte(1);
+            let cost = luagee_core::fuel::string_byte(1);
             if fuel < cost {
                 None
             } else {
@@ -215,43 +216,43 @@ fn eval_fast_builtin(
             let Some(&SlotVal::String(s)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(heap.string(s).len() as f64)), 1))
+            Some((Some(SlotVal::Number(heap.string(s).len() as f64)), 0))
         }
         FastBuiltin::MathAbs => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::abs(x))), 1))
+            Some((Some(SlotVal::Number(number::math::abs(x))), 0))
         }
         FastBuiltin::MathFloor => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::floor(x))), 1))
+            Some((Some(SlotVal::Number(number::math::floor(x))), 0))
         }
         FastBuiltin::MathCeil => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::ceil(x))), 1))
+            Some((Some(SlotVal::Number(number::math::ceil(x))), 0))
         }
         FastBuiltin::MathSqrt => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::sqrt(x))), 1))
+            Some((Some(SlotVal::Number(number::math::sqrt(x))), 0))
         }
         FastBuiltin::MathRad => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::rad(x))), 1))
+            Some((Some(SlotVal::Number(number::math::rad(x))), 0))
         }
         FastBuiltin::MathDeg => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
                 return None;
             };
-            Some((Some(SlotVal::Number(number::math::deg(x))), 1))
+            Some((Some(SlotVal::Number(number::math::deg(x))), 0))
         }
         FastBuiltin::MathSin => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
@@ -262,7 +263,7 @@ fn eval_fast_builtin(
             } else {
                 number::math::sin(x)
             };
-            Some((Some(SlotVal::Number(res)), 1))
+            Some((Some(SlotVal::Number(res)), 0))
         }
         FastBuiltin::MathCos => {
             let Some(&SlotVal::Number(x)) = call_args.first() else {
@@ -273,13 +274,13 @@ fn eval_fast_builtin(
             } else {
                 number::math::cos(x)
             };
-            Some((Some(SlotVal::Number(res)), 1))
+            Some((Some(SlotVal::Number(res)), 0))
         }
         FastBuiltin::MathMin | FastBuiltin::MathMax => {
             let Some(&SlotVal::Number(mut best)) = call_args.first() else {
                 return None;
             };
-            let total_fuel = 1 + luagee_core::fuel::arg_loop(call_args.len());
+            let total_fuel = luagee_core::fuel::arg_loop(call_args.len());
             if fuel < total_fuel {
                 return None;
             }
@@ -428,7 +429,7 @@ fn hot_field_lookup<const FLAT: bool>(
                 }
             }
             let mt = tbl.metatable?;
-            if *fuel < 2 {
+            if *fuel < 1 {
                 return None;
             }
             let k_hash = heap.strings.get_mode::<FLAT>(ks).hash;
@@ -453,7 +454,7 @@ fn hot_field_lookup<const FLAT: bool>(
                 }
             }
             let mt2 = mtbl.metatable?;
-            if *fuel < 3 || !mtbl.lacks_string_fast(ks, k_hash) {
+            if *fuel < 2 || !mtbl.lacks_string_fast(ks, k_hash) {
                 return None;
             }
             let base = heap
@@ -466,7 +467,7 @@ fn hot_field_lookup<const FLAT: bool>(
             }
             None
         }
-        SlotVal::Userdata(u) if *fuel >= 2 => {
+        SlotVal::Userdata(u) if *fuel >= 1 => {
             let mt = heap.userdata.get_mode::<FLAT>(u).metatable?;
             let methods = heap
                 .tables
@@ -563,7 +564,6 @@ fn run_hot_loop<const FLAT: bool>(
                                 if !val.is_nil() {
                                     regs[usize::from($a)] = val;
                                     pc += 1;
-                                    fuel -= 1;
                                     continue;
                                 }
                             }
@@ -576,7 +576,6 @@ fn run_hot_loop<const FLAT: bool>(
                         if let Some(val) = tbl.get_string_direct(s, hash) {
                             regs[usize::from($a)] = val;
                             pc += 1;
-                            fuel -= 1;
                             continue;
                         }
                         break 'hot_frame;
@@ -600,30 +599,25 @@ fn run_hot_loop<const FLAT: bool>(
                 let tbl = heap.tables.get_mode_mut::<FLAT>(t);
                 let mt = tbl.metatable;
                 if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                    if fuel >= 2 {
-                        if !slot.is_nil() || mt.is_none() {
-                            *slot = val;
-                            pc += 1;
-                            fuel -= 2;
-                            continue;
-                        }
-                        if let Some(mt) = mt
-                            && heap
-                                .tables
-                                .get_mode::<FLAT>(mt)
-                                .lacks_tm(crate::table::TM_NEWINDEX)
-                        {
-                            heap.tables.get_mode_mut::<FLAT>(t).array_mut()[idx] = val;
-                            pc += 1;
-                            fuel -= 2;
-                            continue;
-                        }
+                    if !slot.is_nil() || mt.is_none() {
+                        *slot = val;
+                        pc += 1;
+                        continue;
                     }
-                } else if !val.is_nil() && fuel >= 3 {
+                    if let Some(mt) = mt
+                        && heap
+                            .tables
+                            .get_mode::<FLAT>(mt)
+                            .lacks_tm(crate::table::TM_NEWINDEX)
+                    {
+                        heap.tables.get_mode_mut::<FLAT>(t).array_mut()[idx] = val;
+                        pc += 1;
+                        continue;
+                    }
+                } else if !val.is_nil() {
                     if mt.is_none() {
                         if tbl.try_append_fast(idx, val) {
                             pc += 1;
-                            fuel -= 3;
                             continue;
                         }
                     } else if let Some(mt) = mt
@@ -637,36 +631,39 @@ fn run_hot_loop<const FLAT: bool>(
                             .try_append_fast(idx, val)
                     {
                         pc += 1;
-                        fuel -= 3;
                         continue;
                     }
                 }
                 break 'hot_frame;
             }};
         }
-        while fuel > 0 {
+        loop {
             let op = code[pc];
             match op.op() {
+                OP_FUEL => {
+                    let cost = u64::from(op.u24());
+                    if fuel < cost {
+                        break;
+                    }
+                    fuel -= cost;
+                    pc += 1;
+                }
                 OP_MOVE => {
                     regs[usize::from(op.a())] = regs[usize::from(op.b())];
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_LOADK => {
                     regs[usize::from(op.a())] = consts[usize::from(op.d())];
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_LOADBOOL => {
                     regs[usize::from(op.a())] = SlotVal::Boolean(op.b() != 0);
                     pc += 1 + usize::from(op.c() != 0);
-                    fuel -= 1;
                 }
                 OP_LOADNIL => {
                     let a = usize::from(op.a());
                     regs[a..=a + usize::from(op.b())].fill(SlotVal::Nil);
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_GETCELL => {
                     let SlotVal::Cell(cell) = regs[usize::from(op.b())] else {
@@ -674,7 +671,6 @@ fn run_hot_loop<const FLAT: bool>(
                     };
                     regs[usize::from(op.a())] = *heap.cells.get_mode::<FLAT>(cell);
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_SETCELL => {
                     let SlotVal::Cell(cell) = regs[usize::from(op.a())] else {
@@ -682,7 +678,6 @@ fn run_hot_loop<const FLAT: bool>(
                     };
                     *heap.cells.get_mode_mut::<FLAT>(cell) = regs[usize::from(op.b())];
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_GETUPVAL => {
                     let upvalue = op.b();
@@ -694,7 +689,6 @@ fn run_hot_loop<const FLAT: bool>(
                     };
                     regs[usize::from(op.a())] = *heap.cells.get_mode::<FLAT>(cell);
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_GETUPVAL_VAL => {
                     let upvalue = op.b();
@@ -703,7 +697,6 @@ fn run_hot_loop<const FLAT: bool>(
                     }
                     regs[usize::from(op.a())] = uv_inline[usize::from(upvalue)];
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_SETUPVAL => {
                     let upvalue = op.a();
@@ -715,7 +708,6 @@ fn run_hot_loop<const FLAT: bool>(
                     };
                     *heap.cells.get_mode_mut::<FLAT>(cell) = regs[usize::from(op.b())];
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_GETGLOBAL => {
                     let site = &sites[usize::from(op.d())];
@@ -728,16 +720,12 @@ fn run_hot_loop<const FLAT: bool>(
                         {
                             regs[usize::from(op.a())] = entry.value;
                             pc += 1;
-                            fuel -= 1;
                             continue;
                         }
                     }
                     break;
                 }
                 OP_SETGLOBAL => {
-                    if fuel < 2 {
-                        break;
-                    }
                     let site = &sites[usize::from(op.d())];
                     let ks = site.key;
                     if ks == ctx.mode_name {
@@ -754,7 +742,6 @@ fn run_hot_loop<const FLAT: bool>(
                         {
                             entry.value = regs[usize::from(op.a())];
                             pc += 1;
-                            fuel -= 2;
                             continue;
                         }
                     }
@@ -774,7 +761,6 @@ fn run_hot_loop<const FLAT: bool>(
                     if let Some(val) = pic_get_entry(tbl, site.key, packed) {
                         regs[usize::from(op.a())] = val;
                         pc += 1;
-                        fuel -= 1;
                         continue;
                     }
                     break;
@@ -792,15 +778,11 @@ fn run_hot_loop<const FLAT: bool>(
                     ) {
                         regs[usize::from(op.a())] = val;
                         pc += 1;
-                        fuel -= 1;
                         continue;
                     }
                     break;
                 }
                 OP_SETFIELD => {
-                    if fuel < 2 {
-                        break;
-                    }
                     let SlotVal::Table(t) = regs[usize::from(op.a())] else {
                         break;
                     };
@@ -815,7 +797,6 @@ fn run_hot_loop<const FLAT: bool>(
                     let mt = tbl.metatable;
                     if pic_set_entry(tbl, ks, packed, val, mt.is_none()) {
                         pc += 1;
-                        fuel -= 2;
                         continue;
                     }
                     if let Some(mt) = mt
@@ -826,7 +807,6 @@ fn run_hot_loop<const FLAT: bool>(
                         && pic_set_entry(heap.tables.get_mode_mut::<FLAT>(t), ks, packed, val, true)
                     {
                         pc += 1;
-                        fuel -= 2;
                         continue;
                     }
                     break;
@@ -847,7 +827,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[a + 1] = receiver;
                         regs[a] = val;
                         pc += 1;
-                        fuel -= 1;
                         continue;
                     }
                     break;
@@ -873,7 +852,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -884,7 +862,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -895,7 +872,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::add(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -906,7 +882,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -917,7 +892,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -928,7 +902,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::sub(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -939,7 +912,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -950,7 +922,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -961,7 +932,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::mul(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -972,7 +942,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -983,7 +952,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -994,7 +962,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::div(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -1005,7 +972,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::modulo(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -1016,7 +982,6 @@ fn run_hot_loop<const FLAT: bool>(
                     {
                         regs[usize::from(op.a())] = SlotVal::Number(number::modulo(x, y));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -1025,7 +990,6 @@ fn run_hot_loop<const FLAT: bool>(
                     if let SlotVal::Number(x) = regs[usize::from(op.b())] {
                         regs[usize::from(op.a())] = SlotVal::Number(number::neg(x));
                         pc += 1;
-                        fuel -= 1;
                     } else {
                         break;
                     }
@@ -1034,26 +998,22 @@ fn run_hot_loop<const FLAT: bool>(
                     regs[usize::from(op.a())] =
                         SlotVal::Boolean(!regs[usize::from(op.b())].is_truthy());
                     pc += 1;
-                    fuel -= 1;
                 }
                 OP_LEN => match regs[usize::from(op.b())] {
                     SlotVal::Table(t) => {
                         regs[usize::from(op.a())] =
                             SlotVal::Number(heap.tables.get_mode::<FLAT>(t).border() as f64);
                         pc += 1;
-                        fuel -= 1;
                     }
                     SlotVal::String(s) => {
                         regs[usize::from(op.a())] =
                             SlotVal::Number(heap.strings.get_mode::<FLAT>(s).bytes.len() as f64);
                         pc += 1;
-                        fuel -= 1;
                     }
                     _ => break,
                 },
                 OP_JUMP => {
                     pc = (pc + 1).wrapping_add_signed(op.sbx24() as isize);
-                    fuel -= 1;
                 }
                 OP_EQ_RR => {
                     let flags = op.a();
@@ -1061,6 +1021,17 @@ fn run_hot_loop<const FLAT: bool>(
                     let c = op.c();
                     let x = regs[usize::from(b)];
                     let y = regs[usize::from(c)];
+                    if let (SlotVal::String(sa), SlotVal::String(sb)) = (x, y) {
+                        let la = heap.strings.get_mode::<FLAT>(sa).bytes.len();
+                        let lb = heap.strings.get_mode::<FLAT>(sb).bytes.len();
+                        let cost = luagee_core::fuel::string_long_eq(la, lb);
+                        if cost > 0 {
+                            if fuel < cost {
+                                break;
+                            }
+                            fuel -= cost;
+                        }
+                    }
                     let result = if x == y {
                         true
                     } else {
@@ -1109,18 +1080,29 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(c)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_EQ_RK => {
                     // Constants are never tables/userdata, so `==` cannot invoke `__eq`.
                     let flags = op.a();
                     let b = op.b();
-                    let result = regs[usize::from(b)] == consts[usize::from(op.c())];
+                    let x = regs[usize::from(b)];
+                    let y = consts[usize::from(op.c())];
+                    if let (SlotVal::String(sa), SlotVal::String(sb)) = (x, y) {
+                        let la = heap.strings.get_mode::<FLAT>(sa).bytes.len();
+                        let lb = heap.strings.get_mode::<FLAT>(sb).bytes.len();
+                        let cost = luagee_core::fuel::string_long_eq(la, lb);
+                        if cost > 0 {
+                            if fuel < cost {
+                                break;
+                            }
+                            fuel -= cost;
+                        }
+                    }
+                    let result = x == y;
                     if flags & 2 != 0 {
                         regs[usize::from(b)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LT_RR => {
                     let flags = op.a();
@@ -1138,7 +1120,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(c)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LT_RK => {
                     let flags = op.a();
@@ -1152,7 +1133,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(b)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LT_KR => {
                     let flags = op.a();
@@ -1166,7 +1146,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(c)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x < y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LE_RR => {
                     let flags = op.a();
@@ -1184,7 +1163,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(c)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LE_RK => {
                     let flags = op.a();
@@ -1198,7 +1176,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(b)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_LE_KR => {
                     let flags = op.a();
@@ -1212,7 +1189,6 @@ fn run_hot_loop<const FLAT: bool>(
                         regs[usize::from(c)] = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, (x <= y) == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_TEST => {
                     let flags = op.b();
@@ -1222,7 +1198,6 @@ fn run_hot_loop<const FLAT: bool>(
                         *slot = SlotVal::Nil;
                     }
                     pc = Vm::follow_jump(code, pc + 1, truthy == ((flags & 1) != 0));
-                    fuel -= 1;
                 }
                 OP_FORPREP => {
                     let a = usize::from(op.a());
@@ -1239,7 +1214,6 @@ fn run_hot_loop<const FLAT: bool>(
                     } else {
                         pc = (pc + 2).wrapping_add_signed(offset as isize);
                     }
-                    fuel -= 1;
                 }
                 OP_FORLOOP => {
                     let a = usize::from(op.a());
@@ -1257,7 +1231,6 @@ fn run_hot_loop<const FLAT: bool>(
                     } else {
                         pc += 1;
                     }
-                    fuel -= 1;
                 }
                 OP_FORLOOP1 => {
                     let a = usize::from(op.a());
@@ -1273,12 +1246,8 @@ fn run_hot_loop<const FLAT: bool>(
                     } else {
                         pc += 1;
                     }
-                    fuel -= 1;
                 }
                 OP_FOREACH_CALL => {
-                    if fuel < 2 {
-                        break;
-                    }
                     let slot = usize::from(op.a());
                     let res_n = usize::from(op.b());
                     let (SlotVal::Function(function), SlotVal::Table(table)) =
@@ -1306,7 +1275,7 @@ fn run_hot_loop<const FLAT: bool>(
                         };
                         (!value.is_nil()).then_some((SlotVal::Number(next as f64), value))
                     } else if Some(function) == ctx.next_fn {
-                        let affordable = usize::try_from(fuel - 2).unwrap_or(usize::MAX);
+                        let affordable = usize::try_from(fuel).unwrap_or(usize::MAX);
                         let Some((found, skipped)) = tbl.next_fast(control, affordable) else {
                             break;
                         };
@@ -1339,7 +1308,6 @@ fn run_hot_loop<const FLAT: bool>(
                             3
                         };
                     }
-                    fuel -= 2;
                 }
                 OP_FOREACH_LOOP => {
                     let a = usize::from(op.a());
@@ -1350,7 +1318,6 @@ fn run_hot_loop<const FLAT: bool>(
                     } else {
                         pc += 1;
                     }
-                    fuel -= 1;
                 }
                 OP_CALL => {
                     let func = op.a();
@@ -1394,7 +1361,6 @@ fn run_hot_loop<const FLAT: bool>(
                         });
                         hot.base = first;
                         pc = 0;
-                        fuel -= 1;
                         continue 'hot_frame;
                     }
                     match heap.functions.get_mode::<FLAT>(callee) {
@@ -1447,7 +1413,6 @@ fn run_hot_loop<const FLAT: bool>(
                             });
                             hot.base = first;
                             pc = 0;
-                            fuel -= 1;
                             continue 'hot_frame;
                         }
                         Function::Native {
@@ -1544,7 +1509,6 @@ fn run_hot_loop<const FLAT: bool>(
                     frame.varargs = (0, 0);
                     hot.base = first;
                     pc = 0;
-                    fuel -= 1;
                     continue 'hot_frame;
                 }
                 OP_RETURN => {
@@ -1554,7 +1518,7 @@ fn run_hot_loop<const FLAT: bool>(
                         break;
                     }
                     let n = usize::from(count) - 1;
-                    if n >= VALUES_PER_FUEL || frames.len() < 2 {
+                    if frames.len() < 2 {
                         break;
                     }
                     let frame = *frames.last().expect("a running frame");
@@ -1597,7 +1561,6 @@ fn run_hot_loop<const FLAT: bool>(
                     *top = result_top;
                     hot.base = caller.base;
                     pc = caller.pc;
-                    fuel -= 1;
                     continue 'hot_frame;
                 }
                 _ => break,
@@ -1894,13 +1857,31 @@ impl Vm {
         }
     }
 
-    /// Raw equality: numbers by value, everything else by identity (strings are interned).
+    /// Raw equality (`rawequal`) charging canonical long-string equality fuel for equal-length `> 38`-byte strings.
     #[inline]
-    pub(crate) fn raw_equal(a: SlotVal, b: SlotVal) -> bool {
-        a == b
+    pub(crate) fn raw_equal_metered(&mut self, a: SlotVal, b: SlotVal) -> Result<bool, LuaError> {
+        if let (SlotVal::String(sa), SlotVal::String(sb)) = (a, b) {
+            let cost = luagee_core::fuel::string_long_eq(
+                self.heap.string(sa).len(),
+                self.heap.string(sb).len(),
+            );
+            if cost > 0 {
+                self.charge_fuel(cost)?;
+            }
+        }
+        Ok(a == b)
     }
 
     pub(crate) fn equal(&mut self, a: SlotVal, b: SlotVal) -> Result<bool, LuaError> {
+        if let (SlotVal::String(sa), SlotVal::String(sb)) = (a, b) {
+            let cost = luagee_core::fuel::string_long_eq(
+                self.heap.string(sa).len(),
+                self.heap.string(sb).len(),
+            );
+            if cost > 0 {
+                self.charge_fuel(cost)?;
+            }
+        }
         if a == b {
             return Ok(true);
         }
@@ -2111,7 +2092,7 @@ impl Vm {
                             buf.extend_value(vm, vm.stack[j])?;
                         }
                         buf.extend_value(vm, accumulated)?;
-                        vm.new_string_slot(buf.as_slice())
+                        vm.intern_string_value(buf.as_slice())
                     })?
                 };
                 i = start;
@@ -2556,17 +2537,6 @@ impl Vm {
         hash: u16,
     ) -> Result<(), LuaError> {
         let (array, hash) = (usize::from(array), usize::from(hash));
-        let fuel_cost = if array == 0 && hash == 0 {
-            ALLOCATION_FUEL
-        } else {
-            let planned = crate::table::Table::planned_bytes(array, hash)
-                .ok_or(LuaError::Limit(crate::Limit::Memory))
-                .map_err(|e| self.locate(e, Some(pc)))?;
-            let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
-            ALLOCATION_FUEL + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL) as u64
-        };
-        self.charge_fuel(fuel_cost)
-            .map_err(|e| self.locate(e, Some(pc)))?;
         let t = self
             .retry_oom(|vm| vm.heap.new_table(array, hash))
             .map_err(|e| self.locate(e, Some(pc)))?;
@@ -2585,15 +2555,6 @@ impl Vm {
     ) -> Result<(), LuaError> {
         let keys = &proto.templates[template as usize].keys;
         let k = keys.len();
-        let planned = crate::table::Table::planned_bytes(0, k)
-            .ok_or(LuaError::Limit(crate::Limit::Memory))
-            .map_err(|e| self.locate(e, Some(pc)))?;
-        let extra = planned.saturating_sub(crate::heap::TABLE_SIZE);
-        self.charge_fuel(
-            ALLOCATION_FUEL
-                + (extra.saturating_sub(64) / luagee_core::fuel::BYTES_PER_FUEL).max(k) as u64,
-        )
-        .map_err(|e| self.locate(e, Some(pc)))?;
         let a = base + usize::from(a);
         let index_name = self.names.index;
         let t = self
@@ -2629,43 +2590,41 @@ impl Vm {
         base: usize,
         pc: usize,
         table: u8,
-        count: u8,
+        raw_count: u8,
         start: u32,
     ) -> Result<(), LuaError> {
         let t = base + usize::from(table);
-        let count = if count == 0 {
+        let count = if raw_count == 0 {
             self.top - t - 1
         } else {
-            usize::from(count) - 1
+            usize::from(raw_count) - 1
         };
         let SlotVal::Table(id) = self.stack[t] else {
             unreachable!("a table constructor's table")
         };
-        self.charge_fuel((count / VALUES_PER_FUEL) as u64)
-            .map_err(|e| self.locate(e, Some(pc)))?;
+        if raw_count == 0 {
+            self.charge_fuel(luagee_core::fuel::copy_values(count))
+                .map_err(|e| self.locate(e, Some(pc)))?;
+        }
         let mut done = 0usize;
-        if start >= 1 && count > 0 && self.heap.fuel.left >= (count as u64).saturating_mul(2) {
+        if start >= 1 && count > 0 {
             let idx0 = (start - 1) as usize;
             let marking = self.heap.phase == crate::heap::Phase::Marking;
-            let (written, fuel_cost) = self
+            let (written, _fuel_cost) = self
                 .heap
                 .tables
                 .get_mut(id)
                 .fast_set_dense_array(idx0, &self.stack[t + 1..t + 1 + count]);
             done = written;
-            if done > 0 {
-                self.heap.fuel.left -= fuel_cost;
-                if marking {
-                    for i in 0..done {
-                        self.heap.barrier(self.stack[t + 1 + i]);
-                    }
+            if done > 0 && marking {
+                for i in 0..done {
+                    self.heap.barrier(self.stack[t + 1 + i]);
                 }
             }
         }
         for i in done..count {
             let key = SlotVal::Number((start as usize + i) as f64);
             let value = self.stack[t + 1 + i];
-            self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
             self.retry_oom_roots(&[SlotVal::Table(id), value], |vm| {
                 vm.heap.raw_set_budgeted(id, key, value)
             })
@@ -2754,7 +2713,6 @@ impl Vm {
                     }
                     _ => {}
                 }
-                self.charge_fuel(1).map_err(|e| self.locate(e, Some(pc)))?;
                 let had_gc = self.heap.has_any_gc;
                 let had_weak_v = self.heap.has_any_weak_values;
                 self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
@@ -3042,7 +3000,6 @@ impl Vm {
                     && self.gc_stress == super::GcStress::Off
                     && self.heap.phase == crate::heap::Phase::Idle
                     && hot_mode != crate::heap::HotArenaMode::HasTail
-                    && fuel > 0
                     && code[pc].op() < OP_HOT_END;
                 if can_hot {
                     hot.pc = pc;
@@ -3108,10 +3065,6 @@ impl Vm {
                     };
                     code = &proto.code[..];
                 }
-                if fuel == 0 {
-                    return Err(self.out_of_fuel_at(pc));
-                }
-                fuel -= 1;
                 if need_gc {
                     self.heap.fuel.left = fuel;
                     need_gc = self.check_gc_point(code, pc)?;
@@ -3133,6 +3086,21 @@ impl Vm {
                 let op = code[pc];
                 pc += 1;
                 match op.op() {
+                    OP_FUEL => {
+                        let cost = u64::from(op.u24());
+                        if fuel < cost {
+                            return Err(self.out_of_fuel_at(pc - 1));
+                        }
+                        fuel -= cost;
+                    }
+                    OP_FUEL_LONG => {
+                        let cost = u64::from(code[pc].raw());
+                        pc += 1;
+                        if fuel < cost {
+                            return Err(self.out_of_fuel_at(pc - 2));
+                        }
+                        fuel -= cost;
+                    }
                     OP_MOVE => {
                         self.stack[base + usize::from(op.a())] =
                             self.stack[base + usize::from(op.b())]
@@ -3237,10 +3205,7 @@ impl Vm {
                         let site_idx = usize::from(op.d());
                         let key = SlotVal::String(proto.sites[site_idx].key);
                         let value = self.stack[base + usize::from(op.a())];
-                        if self.try_set_field_fast(proto, hot.frame_env, value, site_idx, fuel > 0)
-                        {
-                            fuel -= 1;
-                        } else {
+                        if !self.try_set_field_fast(proto, hot.frame_env, value, site_idx, true) {
                             meta_step!(self.set_table_slow_cont(
                                 hot.frame_env,
                                 key,
@@ -3345,9 +3310,7 @@ impl Vm {
                         let key = SlotVal::String(proto.sites[site_idx].key);
                         let value = self.stack[base + usize::from(val_reg)];
                         if let SlotVal::Table(t) = object {
-                            if self.try_set_field_fast(proto, t, value, site_idx, fuel > 0) {
-                                fuel -= 1;
-                            } else {
+                            if !self.try_set_field_fast(proto, t, value, site_idx, true) {
                                 meta_step!(self.set_table_slow_cont(
                                     t,
                                     key,
@@ -3485,32 +3448,27 @@ impl Vm {
                         let object = self.stack[base + usize::from(table)];
                         if let (SlotVal::Table(t), SlotVal::Number(n)) = (object, key) {
                             if let Some(idx) = number::to_array_index(n) {
-                                if fuel > 0 {
-                                    let tbl = self.heap.tables.get_mut(t);
-                                    let has_meta = tbl.metatable.is_some();
-                                    if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                                        if !has_meta || !slot.is_nil() {
-                                            *slot = value;
-                                            fuel -= 1;
-                                            self.heap.barrier(value);
-                                            if self.heap.phase == crate::heap::Phase::Marking
-                                                && has_meta
-                                                && self.heap.weak_mode(t)
-                                                    != crate::table::WeakMode::Strong
-                                            {
-                                                self.heap.weak_dirty = true;
-                                            }
-                                            continue;
-                                        }
-                                    } else if !has_meta
-                                        && !value.is_nil()
-                                        && fuel >= 2
-                                        && tbl.try_append_fast(idx, value)
-                                    {
-                                        fuel -= 2;
+                                let tbl = self.heap.tables.get_mut(t);
+                                let has_meta = tbl.metatable.is_some();
+                                if let Some(slot) = tbl.array_mut().get_mut(idx) {
+                                    if !has_meta || !slot.is_nil() {
+                                        *slot = value;
                                         self.heap.barrier(value);
+                                        if self.heap.phase == crate::heap::Phase::Marking
+                                            && has_meta
+                                            && self.heap.weak_mode(t)
+                                                != crate::table::WeakMode::Strong
+                                        {
+                                            self.heap.weak_dirty = true;
+                                        }
                                         continue;
                                     }
+                                } else if !has_meta
+                                    && !value.is_nil()
+                                    && tbl.try_append_fast(idx, value)
+                                {
+                                    self.heap.barrier(value);
+                                    continue;
                                 }
                             }
                         }
@@ -3725,6 +3683,18 @@ impl Vm {
                         let y = self.rk(proto, base, c);
                         let result = match kind {
                             CMP_EQ => {
+                                if let (SlotVal::String(sa), SlotVal::String(sb)) = (x, y) {
+                                    let cost = luagee_core::fuel::string_long_eq(
+                                        self.heap.string(sa).len(),
+                                        self.heap.string(sb).len(),
+                                    );
+                                    if cost > 0 {
+                                        if fuel < cost {
+                                            return Err(self.out_of_fuel_at(pc - 1));
+                                        }
+                                        fuel -= cost;
+                                    }
+                                }
                                 if x == y {
                                     true
                                 } else if matches!(
@@ -4070,7 +4040,10 @@ impl Vm {
     #[inline]
     fn create_closure(&mut self, base: usize, child: &Arc<Proto>) -> Result<LocalHandle, LuaError> {
         let captures = child.captures.len();
-        self.charge_fuel(ALLOCATION_FUEL + (captures / VALUES_PER_FUEL) as u64)?;
+        let cap_fuel = luagee_core::fuel::closure_captures(captures);
+        if cap_fuel > 0 {
+            self.charge_fuel(cap_fuel)?;
+        }
         let env = self.running_env();
         let function = self.frames.last().expect("a running frame").function;
         self.retry_oom_rooted(SlotVal::Table(env), |vm| {
@@ -4147,30 +4120,39 @@ impl Vm {
         proto: &Proto,
         pc: usize,
         register: u8,
-    ) -> Option<(&'static str, Vec<u8>)> {
-        let limit = self.heap.fuel.affordable(VALUES_PER_FUEL);
-        let units = std::cell::Cell::new(1usize);
-        let afford = |more: usize| {
-            units.set(units.get().saturating_add(more));
-            crate::work::visit(crate::work::Work::Slots, more);
-            units.get() <= limit
+    ) -> Result<Option<(&'static str, Vec<u8>)>, LuaError> {
+        const MAX_SCAN_STEPS: usize = 4096;
+        let steps = std::cell::Cell::new(0usize);
+        let afford_step = |more: usize| {
+            steps.set(steps.get().saturating_add(more));
+            steps.get() <= MAX_SCAN_STEPS
         };
-        let named = self.scan_register(proto, pc, register, &afford);
-        if units.get() > limit {
-            let _ = self.heap.fuel.exhaust();
-            return None;
+        let byte_limit = self.heap.fuel.affordable(luagee_core::fuel::BYTES_PER_FUEL);
+        let name_too_costly = std::cell::Cell::new(false);
+        let afford_name = |len: usize| {
+            if len > byte_limit {
+                name_too_costly.set(true);
+                false
+            } else {
+                true
+            }
+        };
+        let found = self.scan_register(proto, pc, register, &afford_step, &afford_name);
+        if name_too_costly.get() {
+            return Err(LuaError::Limit(self.heap.fuel.exhaust()));
         }
-        self.heap.fuel.left -= (units.get() / VALUES_PER_FUEL) as u64;
-        named
+        Ok(found)
     }
 
-    /// `describe_register`'s scan; `afford(units)` counts work about to be done, false when it is not paid for.
+    /// `describe_register`'s scan; `afford_step` bounds instruction/local inspection and `afford_name` ensures
+    /// long field/local names are only copied when `name_error_with`/`arg_error` can pay `error_name(len)`.
     fn scan_register(
         &self,
         proto: &Proto,
         pc: usize,
         register: u8,
         afford: &dyn Fn(usize) -> bool,
+        afford_name: &dyn Fn(usize) -> bool,
     ) -> Option<(&'static str, Vec<u8>)> {
         let local_name = |register: u8| {
             if !afford(proto.locals.len()) {
@@ -4181,12 +4163,12 @@ impl Vm {
                 .iter()
                 .rev()
                 .find(|l| l.register == register && l.start <= pc && pc < l.end)
-                .filter(|l| afford(l.name.len()))
+                .filter(|l| afford_name(l.name.len()))
                 .map(|l| l.name.clone())
         };
         let string_name = |s: LocalHandle| {
             let bytes = self.heap.string(s);
-            afford(bytes.len()).then(|| bytes.to_vec())
+            afford_name(bytes.len()).then(|| bytes.to_vec())
         };
         let constant = |k: usize| match proto.constants[k] {
             SlotVal::String(s) => string_name(s),
@@ -4263,7 +4245,7 @@ impl Vm {
                         return proto
                             .upvalue_names
                             .get(usize::from(op.b()))
-                            .filter(|n| afford(n.len()))
+                            .filter(|n| afford_name(n.len()))
                             .map(|n| ("upvalue", n.to_vec()));
                     }
                     OP_GETCELL if a == register => {
@@ -4308,37 +4290,45 @@ impl Vm {
 
     /// The running native as its caller named it (`("global", "f")`, `("method", "rep")`, `("metamethod",
     /// "__index")`), or None when the caller gave it no name ('?' in messages), as LuaJIT names it.
-    pub(crate) fn callee(&mut self) -> Option<(&'static str, Vec<u8>)> {
-        let frame = *self.frames.last()?;
+    pub(crate) fn callee(&mut self) -> Result<Option<(&'static str, Vec<u8>)>, LuaError> {
+        let Some(frame) = self.frames.last().copied() else {
+            return Ok(None);
+        };
         match self.call_site {
             CallSite::Call { register } => {
-                let (proto, pc) = (
+                let (proto, Some(pc)) = (
                     self.frame_proto(frame.function).clone(),
-                    frame.pc.checked_sub(1)?,
-                );
+                    frame.pc.checked_sub(1),
+                ) else {
+                    return Ok(None);
+                };
                 self.describe_register(&proto, pc, register)
             }
             CallSite::Tail => {
                 if let Some(event) = frame.metamethod {
-                    return Some(("metamethod", event.as_bytes().to_vec()));
+                    return Ok(Some(("metamethod", event.as_bytes().to_vec())));
                 }
                 if frame.is_boundary() || frame.is_native_caller() || self.frames.len() < 2 {
-                    return None;
+                    return Ok(None);
                 }
                 let caller = self.frames[self.frames.len() - 2];
-                let (proto, pc) = (
+                let (proto, Some(pc)) = (
                     self.frame_proto(caller.function).clone(),
-                    caller.pc.checked_sub(1)?,
-                );
-                let op = *proto.code.get(pc)?;
+                    caller.pc.checked_sub(1),
+                ) else {
+                    return Ok(None);
+                };
+                let Some(op) = proto.code.get(pc).copied() else {
+                    return Ok(None);
+                };
                 let func = match op.op() {
                     OP_CALL | OP_TAILCALL | OP_FOREACH_CALL => op.a(),
-                    _ => return None,
+                    _ => return Ok(None),
                 };
                 self.describe_register(&proto, pc, func)
             }
-            CallSite::Meta { event } => Some(("metamethod", event.as_bytes().to_vec())),
-            CallSite::Native | CallSite::None => None,
+            CallSite::Meta { event } => Ok(Some(("metamethod", event.as_bytes().to_vec()))),
+            CallSite::Native | CallSite::None => Ok(None),
         }
     }
 
@@ -4357,7 +4347,10 @@ impl Vm {
         ) {
             return error;
         }
-        let Some((kind, n)) = self.describe_register(proto, pc, register) else {
+        let Some((kind, n)) = (match self.describe_register(proto, pc, register) {
+            Ok(found) => found,
+            Err(limit) => return limit,
+        }) else {
             return error;
         };
         self.name_error_with(error, kind, &n)
@@ -4371,9 +4364,13 @@ impl Vm {
             },
             _ => return error,
         };
-        if let Err(limit) = self.charge_fuel(1 + n.len() as u64 / 16) {
+        let cost = luagee_core::fuel::error_name(n.len());
+        if cost > 0
+            && let Err(limit) = self.charge_fuel(cost)
+        {
             return limit;
         }
+        crate::work::visit(crate::work::Work::Bytes, n.len());
         let text = self.heap.string(message);
         let Some(article) = find(text, b" a ").or_else(|| find(text, b" an ")) else {
             return error;
@@ -4402,10 +4399,8 @@ impl Vm {
         builtin: ResumableBuiltin,
         slot: usize,
         count: usize,
-        pc: usize,
+        _pc: usize,
     ) -> Result<ReturnStep, LuaError> {
-        self.charge_fuel(1 + (count / VALUES_PER_FUEL) as u64)
-            .map_err(|e| self.locate(e, Some(pc)))?;
         let caller = self.frames.pop().expect("a running frame");
         self.stack.copy_within(slot..slot + 1 + count, caller.slot);
         self.stack.truncate(caller.slot + 1 + count);

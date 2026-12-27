@@ -47,6 +47,7 @@ fn resume_transfer(
     first: usize,
 ) -> Result<Result<Vec<SlotVal>, SlotVal>, LuaError> {
     let count = args.count.saturating_sub(first);
+    vm.charge_fuel(1)?;
     let bytes = count
         .checked_mul(SLOT_BYTES)
         .ok_or(LuaError::Limit(crate::Limit::Memory))?;
@@ -88,6 +89,7 @@ fn wrap_error(vm: &mut Vm, error: SlotVal) -> Result<usize, LuaError> {
 
 fn wrap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let thread = create_thread(vm, args)?;
+    vm.charge_fuel(luagee_core::fuel::CLOSURE_COST)?;
     let step = vm.native("wrap", wrap_step, vec![SlotVal::Thread(thread)])?;
     vm.results_slots(&[step])
 }
@@ -100,6 +102,10 @@ fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     // The yield must come straight from the coroutine's own loop: the yield is the one native level above its resume.
     if vm.native_depth != depth + 1 {
         return Err(vm.error(YIELD_BOUNDARY_ERROR));
+    }
+    let xfer = luagee_core::fuel::coroutine_transfer(args.count);
+    if xfer > 0 {
+        vm.charge_fuel(xfer)?;
     }
     let count = vm.return_top(args.count)?;
     vm.yielding = true;

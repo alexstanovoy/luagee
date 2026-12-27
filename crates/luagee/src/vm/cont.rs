@@ -685,7 +685,7 @@ impl Vm {
                             buf.extend_value(vm, vm.stack[j])?;
                         }
                         buf.extend_value(vm, accumulated)?;
-                        vm.new_string_slot(buf.as_slice())
+                        vm.intern_string_value(buf.as_slice())
                     })?
                 };
                 current = start;
@@ -808,13 +808,12 @@ impl Vm {
                 vm.check_callback(args, 1)
             })?;
             let shifted = count.saturating_sub(2);
-            if shifted >= super::VALUES_PER_FUEL {
-                self.charge_fuel((shifted / super::VALUES_PER_FUEL) as u64)?;
-            }
+            self.charge_fuel(1 + luagee_core::fuel::copy_values(shifted))?;
             crate::work::visit(crate::work::Work::Steps, shifted);
             self.stack.remove(slot + 2)
         } else {
             self.with_builtin_args(slot, count, site, |vm, args| vm.check_any_slot(args, 0))?;
+            self.charge_fuel(1)?;
             SlotVal::Nil
         };
         let needed = if xpcall { 2 } else { 1 };
@@ -859,6 +858,7 @@ impl Vm {
         if !matches!(value, SlotVal::String(_)) {
             let handler = self.metamethod(value, self.names.tostring);
             if !handler.is_nil() {
+                self.charge_fuel(1)?;
                 let has_cont = self.conts.len() > self.exec_cont_base
                     && self
                         .conts
@@ -1027,6 +1027,7 @@ impl Vm {
             }
         }
         self.charge_fuel(1)?;
+        crate::work::visit(crate::work::Work::Steps, 1);
         let Some((k, v)) = self
             .table_next(table, key, false)
             .map_err(|e| self.locate_for_site(e, site))?
@@ -1741,6 +1742,7 @@ impl Vm {
                 }
             } else {
                 self.charge_fuel(1)?;
+                crate::work::visit(crate::work::Work::Steps, 1);
                 comparator
             };
 
@@ -1995,7 +1997,7 @@ impl Vm {
             }) => std::mem::take(&mut g.out),
             _ => unreachable!("expected StringGsub continuation"),
         };
-        let result = self.new_string_slot(&bytes);
+        let result = self.intern_string_value(&bytes);
         drop(bytes);
         let result = result.map_err(|e| self.locate_for_site(e, site))?;
         let Some(Continuation {
@@ -2080,7 +2082,6 @@ impl Vm {
             if done {
                 return self.finish_gsub_cont();
             }
-            self.charge_fuel(1)?;
             if anchored {
                 return self.finish_gsub_cont();
             }
@@ -2106,6 +2107,8 @@ impl Vm {
                     .map_err(|e| self.locate_for_site(e, site))?;
             }
             cur_count += 1;
+            self.charge_fuel(1)
+                .map_err(|e| self.locate_for_site(e, site))?;
             if let Some(Continuation {
                 kind: ContKind::StringGsub(g),
                 ..
@@ -2189,7 +2192,6 @@ impl Vm {
                 pos = source.len();
                 break;
             }
-            self.charge_fuel(1)?;
             if anchored {
                 break;
             }
@@ -2372,19 +2374,11 @@ impl Vm {
                             ..
                         } => {
                             let builtin = *builtin;
-                            if site == CallSite::Native {
-                                self.charge_fuel(1)?;
-                                crate::work::visit(crate::work::Work::Steps, 1);
-                            }
                             state = self
                                 .begin_resumable_builtin(builtin, slot, count, want, site)
                                 .map_err(|e| self.locate_for_site(e, site))?;
                         }
                         Function::Native { .. } => {
-                            if site == CallSite::Native {
-                                self.charge_fuel(1)?;
-                                crate::work::visit(crate::work::Work::Steps, 1);
-                            }
                             let produced = self
                                 .call_native(function, slot, count, site)
                                 .map_err(|e| self.locate_for_site(e, site))?;

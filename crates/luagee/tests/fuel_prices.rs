@@ -71,13 +71,12 @@ fn a_host_call_pays_for_its_arguments_and_one_more_for_the_call_of_a_native_or_t
  {
     let mut lua = interpreter(1 << 20);
     let (native, script) = empty_functions(&mut lua);
-    // `Lua::call`: `1 + arguments / 8` to cross the boundary, then the callee. A Lua callee runs instructions (an
-    // empty one, its return: 1); a native has none, so the call itself costs 1, as a native called by a native does.
-    // So a call is never free and an empty native costs what an empty Lua function does.
+    // `Lua::call`: `1 + arguments / 8` to cross the boundary, then the callee. A Lua callee pays its entry segment
+    // (`>= 1`); a native callee has no extra entry surcharge beyond the boundary crossing.
     for (count, crossing) in [(0, 1), (7, 1), (8, 2), (16, 3)] {
         assert_eq!(
             host_call_price(&mut lua, native, count),
-            crossing + 1,
+            crossing,
             "a native, {count} arguments"
         );
         assert_eq!(
@@ -97,7 +96,7 @@ fn a_call_from_a_host_callback_pays_both_boundary_crossings_and_one_for_the_call
     for (count, crossing) in [(0, 1), (8, 2), (16, 3)] {
         assert_eq!(
             callback_call_price(&mut lua, native, count),
-            crossing + 1 + 1,
+            crossing + 1,
             "a native, {count} arguments"
         );
         assert_eq!(
@@ -128,8 +127,8 @@ fn resumable_builtins_charge_host_calls_and_return_every_result_to_the_callback(
             Arc::new(move |vm, _| {
                 let before = vm.fuel_left();
                 assert_eq!(vm.call(tostring, &[text])?, [text]);
-                // 1 fuel entering, 1 for the native call, 1 returning.
-                assert_eq!(before - vm.fuel_left(), 3);
+                // 1 fuel entering, 1 returning.
+                assert_eq!(before - vm.fuel_left(), 2);
                 let results = vm.call(pcall, &[body, Value::Number(7.0)])?;
                 vm.results(&results)
             }),
@@ -150,20 +149,19 @@ fn resumable_builtins_charge_host_calls_and_return_every_result_to_the_callback(
 fn default_sort_fuel_counts_comparisons_and_writes_at_partition_edges() {
     let mut lua = interpreter(1 << 20);
     for (source, fuel) in [
-        ("return table.sort, {1, 2, 3}", 5),
-        ("return table.sort, {1, 2, 3, 4}", 13),
-        ("return table.sort, {4, 4, 4, 4}", 16),
+        ("return table.sort, {1, 2, 3}", 4),
+        ("return table.sort, {1, 2, 3, 4}", 8),
+        ("return table.sort, {4, 4, 4, 4}", 9),
         (
             "return table.sort, {'alphabetabcdefgh', 'alphabetabcdefgh'}",
-            4,
+            3,
         ),
     ] {
         let inputs = lua.exec("sort_inputs", source.as_bytes()).unwrap();
         lua.begin_tick();
         let before = lua.tick_fuel_left();
         assert!(lua.call(inputs[0], &inputs[1..]).unwrap().is_empty());
-        // Host entry and native call, one per comparison, and one per write.
-        // The string comparison also pays for its sixteen bytes.
+        // Host entry, one per comparison, plus byte fuel for string comparisons (table writes are zero-fuel).
         assert_eq!(before - lua.tick_fuel_left(), fuel, "{source}");
     }
 }
@@ -182,8 +180,8 @@ fn custom_sort_pays_for_both_scans_when_duplicate_values_meet() {
             .unwrap()
             .is_empty()
     );
-    // Two for entry, six writes, eight comparisons and eight native dispatches.
-    assert_eq!(before - lua.tick_fuel_left(), 24);
+    // One for host entry and eight comparisons (native comparator adds no extra dispatch surcharge).
+    assert_eq!(before - lua.tick_fuel_left(), 9);
 }
 
 fn integer_comparator(lua: &mut Lua) -> Value {
@@ -207,10 +205,10 @@ fn sort_finishes_the_selected_partition_before_the_remaining_fuel_runs_out() {
 
     let mut lua = interpreter(1 << 20);
     let comparator = integer_comparator(&mut lua);
-    for (source, partial, fuel, comparisons) in [
-        ("{2, 1, 3, 5, 4}", &[2, 1, 3, 4, 5][..], 16, 8),
-        ("{2, 1, 3, 6, 5, 4}", &[1, 2, 3, 6, 5, 4][..], 17, 9),
-        ("{3, 2, 4, 1, 6, 5}", &[3, 2, 1, 4, 5, 6][..], 19, 9),
+    for (source, partial, comparisons) in [
+        ("{2, 1, 3, 5, 4}", &[2, 1, 3, 4, 5][..], 8u64),
+        ("{2, 1, 3, 6, 5, 4}", &[1, 2, 3, 6, 5, 4][..], 9),
+        ("{3, 2, 4, 1, 6, 5}", &[3, 2, 1, 4, 5, 6][..], 9),
     ] {
         for custom in [false, true] {
             let inputs = lua
@@ -223,11 +221,11 @@ fn sort_finishes_the_selected_partition_before_the_remaining_fuel_runs_out() {
                 panic!("expected the array to sort");
             };
             let args = [inputs[1], comparator];
-            // A custom comparison has one additional native dispatch charge.
+            // Host entry (1) plus comparisons for the first partition; table writes cost zero fuel.
             let (res, _) = lua.call_with_budget(
                 inputs[0],
                 &args[..if custom { 2 } else { 1 }],
-                fuel + if custom { comparisons } else { 0 },
+                1 + comparisons,
                 Limit::FuelPerCall,
                 false,
             );
@@ -270,12 +268,17 @@ fn pcall_does_not_meter_unrequested_results_as_protected_returns() {
             "#,
         )
         .unwrap();
-    for (entry, count) in entries.into_iter().zip([0, 7]) {
+    for (entry, count, expected_fuel) in entries
+        .into_iter()
+        .zip([0, 7])
+        .zip([3u64, 5])
+        .map(|((e, c), f)| (e, c, f))
+    {
         let (result, spent) =
             lua.call_with_budget(entry, &[return_seven], 100, Limit::FuelPerCall, false);
         assert_eq!(result.unwrap(), vec![Value::Boolean(true); count]);
-        // Host entry, two loads, one call, the native dispatch, result moves, and the return.
-        assert_eq!(spent, 6 + count as u64, "requested {count} results");
+        // Host entry (1) + AST segment + pcall (1).
+        assert_eq!(spent, expected_fuel, "requested {count} results");
     }
 }
 
@@ -341,8 +344,8 @@ fn concatenating_one_primitive_run_only_pays_for_one_copy_and_one_intern() {
     lua.begin_tick();
     let before = lua.tick_fuel_left();
     assert_eq!(lua.call(join, &parts).unwrap(), [expected]);
-    // Host entry, four operand moves, CONCAT, RETURN, four copy fuel and eight to intern.
-    assert_eq!(before - lua.tick_fuel_left(), 19);
+    // Host entry (1), AST segment (Return 1 + 3 Concat ops 3 = 4), and four copy fuel (64 / 16 = 4).
+    assert_eq!(before - lua.tick_fuel_left(), 9);
 }
 
 /// A block of ordinary code, about 280 bytes: `docs/embedding.md` quotes what loading it repeated costs.
@@ -372,7 +375,7 @@ fn ordinary_load_price(repeats: usize) -> (usize, u64) {
 #[test]
 fn loading_ordinary_code_costs_the_prices_the_readme_gives() {
     // (repeats, bytes, fuel). Before tokens were paid for, `load` cost a quarter fuel a byte: 319 and 28,710.
-    let pinned = [(4, 1276, 2636), (360, 114_840, 236_083)];
+    let pinned = [(4, 1276, 2633), (360, 114_840, 236_080)];
     let mut wrong = Vec::new();
     for (repeats, bytes, recorded) in pinned {
         let (loaded, fuel) = ordinary_load_price(repeats);
@@ -445,9 +448,9 @@ fn implicit_decimal_formatting_and_remainder_prepay_exponent_work() {
 #[test]
 fn rendering_padding_escaping_and_traceback_frames_are_prepaid() {
     for conversion in ["%99.99d", "%99.99x", "%99.99a"] {
-        check_precharge(&format!("return string.format('{conversion}', 1)"), 30);
+        check_precharge(&format!("return string.format('{conversion}', 1)"), 15);
     }
-    check_precharge("return bit.tohex(1, 254)", 40);
+    check_precharge("return bit.tohex(1, 254)", 30);
     let text = "x".repeat(256);
     check_precharge(&format!("return string.format('%q', '{text}')"), 64);
     check_precharge(&format!("return string.gsub('a', 'a', '{text}')"), 64);
@@ -466,10 +469,10 @@ fn hash_capacity_reservation_requires_fuel() {
 fn native_argument_loops_require_fuel() {
     let numbers = ["65"; 64].join(",");
     for function in ["bit.band", "bit.bor", "bit.bxor", "math.max", "math.min"] {
-        // Compiling the argument list is host setup; its load instructions cost one fuel each.
-        check_precharge(&format!("return {function}({numbers})"), 75);
+        // Under Model A+, numeric literals cost 0 static fuel; arg_loop(64) charges 16 before scanning.
+        check_precharge(&format!("return {function}({numbers})"), 15);
     }
-    check_precharge(&format!("return string.char({numbers})"), 85);
+    check_precharge(&format!("return string.char({numbers})"), 19);
 }
 
 #[test]

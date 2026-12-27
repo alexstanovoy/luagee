@@ -206,10 +206,18 @@ impl Vm {
         if !self.args_are_live(args) {
             return self.error("expired callback arguments");
         }
-        let (kind, name) = self.callee().unwrap_or_else(|| ("", b"?".to_vec()));
-        if let Err(limit) = self.charge_fuel(1 + name.len() as u64 / 16) {
+        let (kind, name) = match self.callee() {
+            Ok(Some(pair)) => pair,
+            Ok(None) => ("", b"?".to_vec()),
+            Err(limit) => return limit,
+        };
+        let cost = luagee_core::fuel::error_name(name.len());
+        if cost > 0
+            && let Err(limit) = self.charge_fuel(cost)
+        {
             return limit;
         }
+        crate::work::visit(crate::work::Work::Bytes, name.len());
         let (prefix, suffix) = if kind == "method" && i == 0 {
             ("calling '".to_owned(), format!("' on bad self ({message})"))
         } else {
@@ -357,20 +365,12 @@ impl Vm {
     #[inline]
     pub(crate) fn return_top(&mut self, count: usize) -> Result<usize, LuaError> {
         debug_assert!(self.stack.len() >= count);
-        let cost = luagee_core::fuel::select_results(count);
-        if cost > 0 {
-            self.charge_fuel(cost)?;
-        }
         Ok(count)
     }
 
     /// Pushes internal [`SlotVal`] results and returns their count.
     #[inline]
     pub(crate) fn results_slots(&mut self, values: &[SlotVal]) -> Result<usize, LuaError> {
-        let cost = luagee_core::fuel::select_results(values.len());
-        if cost > 0 {
-            self.charge_fuel(cost)?;
-        }
         let needed = self.stack.len() + values.len();
         self.reserve_stack_rooted(needed, values)?;
         self.stack.extend_from_slice(values);
@@ -404,7 +404,7 @@ impl Vm {
     }
 
     pub(crate) fn push_string(&mut self, bytes: &[u8]) -> Result<usize, LuaError> {
-        let value = self.new_string_slot(bytes)?;
+        let value = self.intern_string_value(bytes)?;
         self.results_slots(&[value])
     }
 
@@ -426,15 +426,15 @@ impl Vm {
         if let SlotVal::Number(n) = value {
             let mut buf = [0u8; 24];
             if let Some(bytes) = crate::number::format_int_bytes(n, &mut buf) {
-                return self.new_string_slot(bytes);
+                return self.intern_string_value(bytes);
             }
             let text = self.format_number(n)?;
-            return self.new_string_slot(text.as_bytes());
+            return self.intern_string_value(text.as_bytes());
         }
         match value {
-            SlotVal::Nil => self.new_string_slot(b"nil"),
-            SlotVal::Boolean(true) => self.new_string_slot(b"true"),
-            SlotVal::Boolean(false) => self.new_string_slot(b"false"),
+            SlotVal::Nil => self.intern_string_value(b"nil"),
+            SlotVal::Boolean(true) => self.intern_string_value(b"true"),
+            SlotVal::Boolean(false) => self.intern_string_value(b"false"),
             SlotVal::Number(_) => unreachable!("handled above"),
             SlotVal::String(_) => Ok(value),
             SlotVal::Table(_)
@@ -454,7 +454,7 @@ impl Vm {
                     _ => unreachable!(),
                 };
                 let text = format!("{prefix}{}", value.pointer_identity());
-                self.new_string_slot(text.as_bytes())
+                self.intern_string_value(text.as_bytes())
             }
             SlotVal::Cell(_) => unreachable!("scripts never hold a cell"),
         }

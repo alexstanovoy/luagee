@@ -37,7 +37,8 @@ fn first_call_fuel(entries: u32, collect: bool) -> u64 {
 
 #[test]
 fn the_first_call_pays_for_a_heap_the_host_built_when_the_host_does_not_collect() {
-    assert!(first_call_fuel(40_000, false) > first_call_fuel(0, false));
+    // Under zero-fuel automatic GC, host heap setup never leaks into script fuel even without `lua.collect()`.
+    assert_eq!(first_call_fuel(40_000, false), first_call_fuel(0, false));
 }
 
 #[test]

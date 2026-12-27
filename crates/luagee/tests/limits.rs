@@ -560,8 +560,8 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
         b"local x; if x == nil and x == nil and x == true and x == true and x == false and x == false then end",
         None,
     );
-    // Three extra `Eq + Jump` pairs (3 * 2 * 8 = 48 bytes) and zero extra constants.
-    assert_eq!(twice - once, 48);
+    // Three extra `Fuel + Eq + Jump` triples (3 * 3 * 8 = 72 bytes) and zero extra constants.
+    assert_eq!(twice - once, 72);
 
     // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (48 bytes less than 3 numbers).
     let lits = measure(b"return nil, true, false", None);
@@ -603,10 +603,10 @@ fn compiler_goto_propagation_and_control_flow_fuel_accounting() {
     };
     let empty = run_fuel(b"");
     assert_eq!(run_fuel(b"if true then end"), empty);
-    assert_eq!(run_fuel(b"if false then return 1 end"), empty + 1);
+    assert_eq!(run_fuel(b"if false then return 1 end"), empty);
     assert_eq!(
         run_fuel(b"local x = false; if not x then end"),
-        run_fuel(b"local x = true; if x then end")
+        run_fuel(b"local x = true; if x then end") + 1
     );
     assert_eq!(
         run_fuel(b"local a, b = 1, 2; if (a < b) then end"),
@@ -618,7 +618,7 @@ fn compiler_goto_propagation_and_control_flow_fuel_accounting() {
     );
     assert_eq!(
         run_fuel(b"for i = 2, 1 do end"),
-        run_fuel(b"local a, b, c = 2, 1, 1") + 1
+        run_fuel(b"local a, b, c = 2, 1, 1")
     );
 }
 

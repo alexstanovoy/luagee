@@ -101,6 +101,7 @@ impl Vm {
     /// A table write without metamethods, behind the collector's barrier. Nil and NaN keys raise Lua errors.
     /// Pays for lookup, copying, migration and rebuilding, including compaction without capacity growth.
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
+        self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         self.validate(key)?;
         self.validate(value)?;
@@ -146,6 +147,7 @@ impl Vm {
         value: Value,
     ) -> Result<(), LuaError> {
         let key = self.new_string_slot(key)?;
+        self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         self.validate(value)?;
         self.raw_set_checked(table.0.to_local(), key, SlotVal::from_validated(value))?;
@@ -682,6 +684,7 @@ impl Vm {
 
     /// Integer-keyed raw table write `table[index] = value` without metamethods.
     pub fn raw_set_i(&mut self, table: TableId, index: i64, value: Value) -> Result<(), LuaError> {
+        self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         self.validate(value)?;
         self.raw_set_checked(
