@@ -451,6 +451,10 @@ print(coroutine.resume(co), pure_type(1), work('abcd', 1))
             !plain_out.text.contains("type_name"),
             "non-fuel AOT must fold away unused type(x) even with coroutines"
         );
+        assert!(
+            !plain_out.text.contains("CALL_DEPTH"),
+            "non-fuel AOT must not emit CALL_DEPTH checks on non-recursive functions"
+        );
         let fueled = Options {
             fuel: true,
             closed: true,
@@ -461,6 +465,10 @@ print(coroutine.resume(co), pure_type(1), work('abcd', 1))
         assert!(
             fueled_out.text.contains("check_c_depth"),
             "fuel AOT must guard leaf builtins when c_depth can grow"
+        );
+        assert!(
+            fueled_out.text.contains("CALL_DEPTH"),
+            "fuel AOT must guard non-recursive functions against CALL_DEPTH"
         );
 
         let (hir, functions) = read(&[&source], luagee_core::Limits::default()).expect("Lua");

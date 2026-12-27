@@ -1093,6 +1093,84 @@ print(xpcall(function() return enter(500, co2) end, function() pcall(probe) retu
             ClosedCapable,
         ),
         inline_probe(
+            "probe/non_recursive_helper_depth",
+            "non_recursive_helper_depth.lua",
+            r#"
+local n, m = 0, 0
+local function helper()
+    m = m + 1
+    local t = {}
+    return t
+end
+local function r()
+    n = n + 1
+    local t = helper()
+    return 1 + r()
+end
+print((pcall(r)))
+print(n, m)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/cyclic_encoder_tail_depth",
+            "cyclic_encoder_tail_depth.lua",
+            r#"
+local encode, value
+local levels = 0
+function value(v)
+    if type(v) == "table" then
+        return encode(v)
+    end
+    return tostring(v)
+end
+function encode(t)
+    levels = levels + 1
+    local parts = {}
+    for i = 1, #t do
+        parts[i] = value(t[i])
+    end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
+local c = {}
+c[1] = c
+local ok, err = pcall(encode, c)
+print(ok, levels, err)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/foreach_tostring_depth",
+            "foreach_tostring_depth.lua",
+            r#"
+local levels = 0
+local t = {}
+t[t] = 1
+setmetatable(t, {
+    __tostring = function(x)
+        levels = levels + 1
+        return table.foreach(x, tostring)
+    end,
+})
+local ok, err = pcall(tostring, t)
+print(ok, levels, err)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/pcall_self_call_meta",
+            "pcall_self_call_meta.lua",
+            r##"
+local t = setmetatable({}, { __call = pcall })
+print(select("#", pcall(t)))
+"##,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/c_depth_load_reader",
             "c_depth_load_reader.lua",
             r#"

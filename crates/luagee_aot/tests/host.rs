@@ -412,6 +412,56 @@ const STACK_SAFETY_SCRIPTS: &[(&str, &str)] = &[
         "xpcall_async_early_return",
         "local outer_n, inner_n, early = ...\nlocal function down(k) if k == 0 then error(\"boom\") end return 1 + down(k - 1) end\nlocal function work(flag)\n  if flag then return 42 end\n  coroutine.yield(1)\n  return down(inner_n)\nend\nlocal co = coroutine.wrap(work)\nif early == 1 then\n  local ok, v = xpcall(function() return co(true) end, function(e) return e end)\n  return ok, tostring(v)\nend\nco(false)\nlocal function enter(k, f) if k == 0 then return f() end return 1 + enter(k - 1, f) end\nlocal max_n = 0\nlocal function probe() max_n = max_n + 1 return 1 + probe() end\nlocal ok, r = xpcall(function() return enter(outer_n, co) end, function() pcall(probe) return max_n end)\nreturn ok, tostring(r)\n",
     ),
+    // Tail calls with inline temporaries / table arguments / heavy runtime chains (unoptimized stack safety).
+    (
+        "tail_state_tables",
+        "local S = {}\nfunction S.a(ctx, o)\n  return S[o.k]({ctx = ctx.ctx, id = 1}, {k = \"b\", pos = {x = 1, y = 2}, size = {w = 3, h = 4}}, {1, 2, 3})\nend\nfunction S.b(ctx, o, l)\n  return S[o.k]({ctx = ctx.ctx, id = 2}, {k = \"a\", pos = {x = o.pos.x, y = o.pos.y}, size = {w = 1, h = 2}}, {l[1], l[2]})\nend\nreturn pcall(S.a, {ctx = 1}, {k = \"b\", pos = {x = 0, y = 0}}, {})\n",
+    ),
+    (
+        "tail_tostring_extra_args",
+        "local t\nt = setmetatable({}, { __tostring = function(s) return tostring(t, 1, 2, 3, {1, 2}, {x = 1}, {a = 1, b = 2}) end })\nreturn pcall(tostring, t)\n",
+    ),
+    (
+        "tail_dispatch_6_tables",
+        "local F = {}\nfunction F.a(k) return F[k](k == \"a\" and \"b\" or \"a\", {1, 2}, {3}, {x = 1}, {}, {}, {}) end\nfunction F.b(k) return F[k](k == \"a\" and \"b\" or \"a\", {1, 2}, {3}, {x = 1}, {}, {}, {}) end\nreturn pcall(F.a, \"b\")\n",
+    ),
+    (
+        "tail_callable_tables",
+        "local t\nt = setmetatable({}, { __call = function(s, a, b) return t({1, 2}, {x = 3}, {a, b}, {k = 4}) end })\nreturn pcall(t, {}, {})\n",
+    ),
+    (
+        "tail_tostring_callable_meta",
+        "local t\nlocal cb = setmetatable({}, { __call = function() return tostring(t) end })\nt = setmetatable({}, { __tostring = cb })\nreturn pcall(tostring, t)\n",
+    ),
+    // Non-recursive helper call-depth parity under --fuel.
+    (
+        "non_recursive_helper_depth",
+        "local n, m = 0, 0\nlocal function helper() m = m + 1 local t = {} return t end\nlocal function r() n = n + 1 local t = helper() return 1 + r() end\nlocal ok, err = pcall(r)\nreturn ok, tostring(n) .. \":\" .. tostring(m) .. \":\" .. tostring(err)\n",
+    ),
+    // Cyclic tail-call encoder and table.foreach(t, tostring) depth parity at call_depth = 10,000.
+    (
+        "cyclic_encoder_tail_depth",
+        "local encode, value\nlocal levels = 0\nfunction value(v)\n  if type(v) == \"table\" then return encode(v) end\n  return tostring(v)\nend\nfunction encode(t)\n  levels = levels + 1\n  local parts = {}\n  for i = 1, #t do parts[i] = value(t[i]) end\n  return \"[\" .. table.concat(parts, \",\") .. \"]\"\nend\nlocal c = {}\nc[1] = c\nlocal ok, err = pcall(encode, c)\nreturn ok, tostring(levels) .. \":\" .. tostring(err)\n",
+    ),
+    (
+        "foreach_tostring_depth",
+        "local levels = 0\nlocal t = {}\nt[t] = 1\nsetmetatable(t, { __tostring = function(x) levels = levels + 1 return table.foreach(x, tostring) end })\nlocal ok, err = pcall(tostring, t)\nreturn ok, tostring(levels) .. \":\" .. tostring(err)\n",
+    ),
+    // xpcall handler depth after error inside single/nested host callbacks (and xpcall inside host callback).
+    (
+        "xpcall_after_host_callback",
+        "local err_d, h_d = ...\nlocal function down(k) if k == 0 then error(\"boom\") end return 1 + down(k - 1) end\nlocal function hrec(k) if k == 0 then return 0 end return 1 + hrec(k - 1) end\nlocal ok1, r1 = xpcall(function() return HostCall(function() return down(err_d) end) end, function() return hrec(h_d) end)\nlocal ok2, r2 = xpcall(function() return HostCall(function() return HostCall(function() return down(err_d) end) end) end, function() return hrec(h_d) end)\nlocal ok3, r3, r3b = pcall(HostCall, function() return xpcall(function() return down(err_d) end, function() return hrec(h_d) end) end)\nlocal function inf() return 1 + inf() end\nlocal ok4, r4 = xpcall(function() return HostCall(inf) end, function() return hrec(h_d) end)\nreturn ok1 or ok2 or ok4, table.concat({ tostring(ok1), tostring(r1), tostring(ok2), tostring(r2), tostring(ok3), tostring(r3), tostring(r3b), tostring(ok4), tostring(r4) }, \"|\")\n",
+    ),
+    // Host callback invoked through a Lua __call wrapper (C-depth + __call fuel parity).
+    (
+        "host_call_lua_meta_cycle",
+        "local t = setmetatable({}, { __call = function(s) return HostCall(s) end })\nlocal ok1, e1 = pcall(t)\nlocal ok2, e2 = pcall(HostCall, t)\nreturn ok1 or ok2, tostring(e1) .. \"|\" .. tostring(e2)\n",
+    ),
+    // pcall as its own __call metamethod (exact continuation depth & fuel parity).
+    (
+        "pcall_self_call_meta",
+        "local t = setmetatable({}, { __call = pcall })\nreturn true, tostring(select(\"#\", pcall(t)))\n",
+    ),
     // Deterministic matrix covering yield inside pcall/xpcall/all 7 yielding metamethods across varied depths & exits.
     (
         "yield_matrix",
@@ -506,6 +556,57 @@ where
         .expect("spawn sized thread")
         .join()
         .expect("join sized thread");
+}
+
+fn run_on_margin_stack<F>(call_depth: u32, numer: usize, denom: usize, body: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let limits = luagee_aot_rt::host::Limits::DEFAULT.with_call_depth(call_depth);
+    let stack = luagee_aot_rt::host::stack_size(&limits) * numer / denom;
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(body)
+        .expect("spawn margin thread")
+        .join()
+        .expect("join margin thread");
+}
+
+fn run_compiled_only(
+    name: &'static str,
+    src: &'static str,
+    call_depth: u32,
+    budget: u64,
+) -> ((Outcome, u64), (Outcome, u64)) {
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_call_depth(call_depth)
+        .with_fuel_per_call(budget)
+        .with_fuel_per_tick(budget);
+    let closed = run_engine!(
+        luagee_aot_rt::host,
+        luagee_aot_rt::host::Lua::open(
+            &closed_prog::PROGRAM,
+            a_limits,
+            luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+        ),
+        name,
+        src,
+        &[] as &[i64],
+        budget
+    );
+    let open = run_engine!(
+        luagee_aot_rt::host,
+        luagee_aot_rt::host::Lua::open(
+            &open_prog::PROGRAM,
+            a_limits,
+            luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+        ),
+        name,
+        src,
+        &[] as &[i64],
+        budget
+    );
+    (closed, open)
 }
 
 fn run_case_args(
@@ -642,6 +743,17 @@ fn main() {
         ("uncaught_num_error", include_str!("scripts/uncaught_num_error.lua")),
         ("uncaught_long_str_error", include_str!("scripts/uncaught_long_str_error.lua")),
         ("xpcall_async_early_return", include_str!("scripts/xpcall_async_early_return.lua")),
+        ("tail_state_tables", include_str!("scripts/tail_state_tables.lua")),
+        ("tail_tostring_extra_args", include_str!("scripts/tail_tostring_extra_args.lua")),
+        ("tail_dispatch_6_tables", include_str!("scripts/tail_dispatch_6_tables.lua")),
+        ("tail_callable_tables", include_str!("scripts/tail_callable_tables.lua")),
+        ("tail_tostring_callable_meta", include_str!("scripts/tail_tostring_callable_meta.lua")),
+        ("non_recursive_helper_depth", include_str!("scripts/non_recursive_helper_depth.lua")),
+        ("cyclic_encoder_tail_depth", include_str!("scripts/cyclic_encoder_tail_depth.lua")),
+        ("foreach_tostring_depth", include_str!("scripts/foreach_tostring_depth.lua")),
+        ("xpcall_after_host_callback", include_str!("scripts/xpcall_after_host_callback.lua")),
+        ("host_call_lua_meta_cycle", include_str!("scripts/host_call_lua_meta_cycle.lua")),
+        ("pcall_self_call_meta", include_str!("scripts/pcall_self_call_meta.lua")),
         ("yield_matrix", include_str!("scripts/yield_matrix.lua")),
     ];
     let script = |name: &str| {
@@ -684,6 +796,19 @@ fn main() {
     let s_xpcall_deep = script("xpcall_deep_error_handler_recurse");
     let s_xpcall_left = script("xpcall_levels_left");
     let s_xpcall_async = script("xpcall_async_early_return");
+    let s_tail_shapes: [(&'static str, &'static str); 5] = [
+        ("tail_state_tables", script("tail_state_tables")),
+        ("tail_tostring_extra_args", script("tail_tostring_extra_args")),
+        ("tail_dispatch_6_tables", script("tail_dispatch_6_tables")),
+        ("tail_callable_tables", script("tail_callable_tables")),
+        ("tail_tostring_callable_meta", script("tail_tostring_callable_meta")),
+    ];
+    let s_non_rec_helper = script("non_recursive_helper_depth");
+    let s_cyclic_enc = script("cyclic_encoder_tail_depth");
+    let s_foreach_tostr = script("foreach_tostring_depth");
+    let s_xpcall_host = script("xpcall_after_host_callback");
+    let s_host_lua_meta = script("host_call_lua_meta_cycle");
+    let s_pcall_self = script("pcall_self_call_meta");
     let s_yield_matrix = script("yield_matrix");
 
     // 1. Small call_depth = 60 (-O0 stack_size(&limits)) stack safety & exact parity.
@@ -768,6 +893,51 @@ fn main() {
             run_case_args("xpcall_deep_error_handler_recurse", s_xpcall_deep, &[40, 25], 60, 500_000),
         );
         assert_eq!(io, Outcome::Caught(false, "error in error handling".to_owned()));
+        // Non-recursive helper depth, cyclic tail encoder, foreach(tostring), host xpcall, host __call cycle, pcall __call @60.
+        let (io, _) = assert_exact_parity(
+            "non_recursive_helper_depth@60",
+            run_case("non_recursive_helper_depth", s_non_rec_helper, 60, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("58:57:") && msg.contains("stack overflow")),
+            "non_recursive_helper_depth@60 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "cyclic_encoder_tail_depth@60",
+            run_case("cyclic_encoder_tail_depth", s_cyclic_enc, 60, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("58:") && msg.contains("stack overflow")),
+            "cyclic_encoder_tail_depth@60 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "foreach_tostring_depth@60",
+            run_case("foreach_tostring_depth", s_foreach_tostr, 60, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("58:") && msg.contains("stack overflow")),
+            "foreach_tostring_depth@60 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "xpcall_after_host_callback(40,20)@60",
+            run_case_args("xpcall_after_host_callback", s_xpcall_host, &[40, 20], 60, 500_000),
+        );
+        assert_eq!(
+            io,
+            Outcome::Caught(
+                false,
+                "false|20|false|20|true|false|error in error handling|false|20".to_owned()
+            )
+        );
+        assert_exact_parity(
+            "host_call_lua_meta_cycle@60",
+            run_case("host_call_lua_meta_cycle", s_host_lua_meta, 60, 500_000),
+        );
+        let (io, _) = assert_exact_parity(
+            "pcall_self_call_meta@60",
+            run_case("pcall_self_call_meta", s_pcall_self, 60, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "61".to_owned()));
         // Deterministic randomized/matrix sweep across all 9 yield sites at call_depth = 60.
         let mut rng60: u64 = 0x9e37_79b9_7f4a_7c15;
         for case_idx in 0..18_u32 {
@@ -977,6 +1147,52 @@ fn main() {
         );
         assert_eq!(io, Outcome::Caught(false, "error in error handling".to_owned()));
 
+        // Non-recursive helper depth, cyclic tail encoder, foreach(tostring), host xpcall, host __call cycle, pcall __call @200.
+        let (io, _) = assert_exact_parity(
+            "non_recursive_helper_depth@200",
+            run_case("non_recursive_helper_depth", s_non_rec_helper, 200, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("198:197:") && msg.contains("stack overflow")),
+            "non_recursive_helper_depth@200 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "cyclic_encoder_tail_depth@200",
+            run_case("cyclic_encoder_tail_depth", s_cyclic_enc, 200, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("198:") && msg.contains("stack overflow")),
+            "cyclic_encoder_tail_depth@200 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "foreach_tostring_depth@200",
+            run_case("foreach_tostring_depth", s_foreach_tostr, 200, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("198:") && msg.contains("stack overflow")),
+            "foreach_tostring_depth@200 unexpected: {io:?}"
+        );
+        let (io, _) = assert_exact_parity(
+            "xpcall_after_host_callback(140,60)@200",
+            run_case_args("xpcall_after_host_callback", s_xpcall_host, &[140, 60], 200, 500_000),
+        );
+        assert_eq!(
+            io,
+            Outcome::Caught(
+                false,
+                "false|60|false|60|true|false|error in error handling|false|60".to_owned()
+            )
+        );
+        assert_exact_parity(
+            "host_call_lua_meta_cycle@200",
+            run_case("host_call_lua_meta_cycle", s_host_lua_meta, 200, 500_000),
+        );
+        let (io, _) = assert_exact_parity(
+            "pcall_self_call_meta@200",
+            run_case("pcall_self_call_meta", s_pcall_self, 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "201".to_owned()));
+
         // Remaining 5 host-callback error edge cases (closed & open).
         assert_exact_parity("host_err_index@200", run_case("host_err_index", s_host_err_index, 200, 500_000));
         assert_exact_parity("host_err_wrap@200", run_case("host_err_wrap", s_host_err_wrap, 200, 500_000));
@@ -1134,14 +1350,79 @@ fn main() {
         }
     });
 
-    // 5. Default call_depth = 10,000: xpcall levels left after error 30 deep.
+    // 5. Default call_depth = 10,000: xpcall levels left, non-recursive helper depth, cyclic tail encoder,
+    // foreach(tostring), host callback + xpcall, pcall __call, and all 5 adversarial tail-call shapes at full stack_size.
     run_on_sized_stack(10_000, move || {
         let (io, _) = assert_exact_parity(
             "xpcall_levels_left(30)@10000",
             run_case_args("xpcall_levels_left", s_xpcall_left, &[30], 10_000, 5_000_000),
         );
         assert_eq!(io, Outcome::Caught(false, "9965".to_owned()));
+
+        let (io, _) = assert_exact_parity(
+            "non_recursive_helper_depth@10000",
+            run_case("non_recursive_helper_depth", s_non_rec_helper, 10_000, 5_000_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("9998:9997:") && msg.contains("stack overflow")),
+            "non_recursive_helper_depth@10000 unexpected: {io:?}"
+        );
+
+        let (io, _) = assert_exact_parity(
+            "cyclic_encoder_tail_depth@10000",
+            run_case("cyclic_encoder_tail_depth", s_cyclic_enc, 10_000, 5_000_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("9998:") && msg.contains("stack overflow")),
+            "cyclic_encoder_tail_depth@10000 unexpected: {io:?}"
+        );
+
+        let (io, _) = assert_exact_parity(
+            "foreach_tostring_depth@10000",
+            run_case("foreach_tostring_depth", s_foreach_tostr, 10_000, 5_000_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("9998:") && msg.contains("stack overflow")),
+            "foreach_tostring_depth@10000 unexpected: {io:?}"
+        );
+
+        let (io, _) = assert_exact_parity(
+            "xpcall_after_host_callback(5000,6000)@10000",
+            run_case_args("xpcall_after_host_callback", s_xpcall_host, &[5000, 6000], 10_000, 5_000_000),
+        );
+        assert_eq!(
+            io,
+            Outcome::Caught(
+                false,
+                "false|6000|false|6000|true|false|error in error handling|false|6000".to_owned()
+            )
+        );
+
+        let (io, _) = assert_exact_parity(
+            "pcall_self_call_meta@10000",
+            run_case("pcall_self_call_meta", s_pcall_self, 10_000, 5_000_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "10001".to_owned()));
+
+        for (name, src) in s_tail_shapes {
+            let ((co, _), (oo, _)) = run_compiled_only(name, src, 10_000, 20_000_000);
+            assert_caught_overflow(&format!("{name}@10000/closed"), &co, false);
+            assert_caught_overflow(&format!("{name}@10000/open"), &oo, false);
+        }
     });
+
+    // 6. Unoptimized (-O0) stack-margin check: run all 5 adversarial tail-call shapes on threads sized
+    // strictly below stack_size(&limits) (75%) across call_depth = 60, 200, 1,000 so any future stack
+    // margin loss fails cleanly before it can overflow stack_size(&limits).
+    for (depth, budget) in [(60, 500_000), (200, 1_000_000), (1_000, 3_000_000)] {
+        run_on_margin_stack(depth, 3, 4, move || {
+            for (name, src) in s_tail_shapes {
+                let ((co, _), (oo, _)) = run_compiled_only(name, src, depth, budget);
+                assert_caught_overflow(&format!("{name}@{depth}@75%/closed"), &co, false);
+                assert_caught_overflow(&format!("{name}@{depth}@75%/open"), &oo, false);
+            }
+        });
+    }
 
     println!("STACK_SAFETY_OK");
 }
