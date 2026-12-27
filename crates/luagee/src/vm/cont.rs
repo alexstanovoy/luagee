@@ -67,7 +67,23 @@ pub(super) enum ReturnStep {
 pub(crate) struct Continuation {
     /// The `Vm::frames.len()` at which this continuation resumes.
     pub(crate) depth: usize,
+    /// Cumulative count of C-continuations in `Vm::conts[0..=i]` (set by `Vm::push_cont`).
+    pub(crate) c_cont_prefix: u32,
+    /// Cumulative count of call-depth-contributing continuations in `Vm::conts[0..=i]` (set by `Vm::push_cont`).
+    pub(crate) depth_cont_prefix: u32,
     pub(crate) kind: ContKind,
+}
+
+impl Continuation {
+    #[inline(always)]
+    pub(crate) const fn new(depth: usize, kind: ContKind) -> Self {
+        Self {
+            depth,
+            c_cont_prefix: 0,
+            depth_cont_prefix: 0,
+            kind,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -244,6 +260,31 @@ impl Continuation {
 }
 
 impl ContKind {
+    #[inline(always)]
+    pub(crate) fn is_c_cont(&self) -> bool {
+        matches!(
+            self,
+            ContKind::Protect { .. }
+                | ContKind::TableMove(_)
+                | ContKind::TableForeach(_)
+                | ContKind::TableForeachi(_)
+                | ContKind::TableSort(_)
+                | ContKind::StringGsub(_)
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn counts_call_depth(&self) -> bool {
+        match self {
+            ContKind::Protect { .. } => true,
+            ContKind::StringGsub(g) => g.from_tail,
+            ContKind::TableForeach(f) => f.from_tail,
+            ContKind::TableForeachi(f) => f.from_tail,
+            ContKind::TableSort(s) => s.from_tail,
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn has_gc_roots(&self) -> bool {
         match self {
@@ -477,25 +518,20 @@ impl Vm {
                     }
                     _ => None,
                 };
-                if let Err(err) = self.push_cont(Continuation {
-                    depth,
-                    kind: cont_kind,
-                }) {
+                if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                     if let Some((table, key)) = missing {
                         self.report_missing(Some(table), SlotVal::String(key));
                     }
                     return Err(err);
                 }
-                if let Err(err) = self.push_frame(function, call_slot, count, want, FRAME_CONT) {
+                if let Err(err) =
+                    self.push_frame(function, call_slot, count, want, FRAME_CONT, Some(event))
+                {
                     if let Some(popped) = self.pop_cont() {
                         popped.report_missing_on_error(self);
                     }
                     return Err(err);
                 }
-                self.frames
-                    .last_mut()
-                    .expect("the metamethod frame just pushed")
-                    .metamethod = Some(event);
                 Ok(CallStep::Frame)
             }
             Function::Native {
@@ -508,10 +544,7 @@ impl Vm {
                     }
                     _ => None,
                 };
-                if let Err(err) = self.push_cont(Continuation {
-                    depth,
-                    kind: cont_kind,
-                }) {
+                if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                     if let Some((table, key)) = missing {
                         self.report_missing(Some(table), SlotVal::String(key));
                     }
@@ -542,10 +575,7 @@ impl Vm {
                         | ContKind::MetaSelf { missing, .. } => *missing,
                         _ => None,
                     };
-                    if let Err(err) = self.push_cont(Continuation {
-                        depth,
-                        kind: cont_kind,
-                    }) {
+                    if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                         if let Some((table, key)) = missing {
                             self.report_missing(Some(table), SlotVal::String(key));
                         }
@@ -755,15 +785,15 @@ impl Vm {
                 let depth = self.frames.len();
                 {
                     let mut vm = self.oom_root_guard(&[handler, left, accumulated]);
-                    vm.push_cont(Continuation {
+                    vm.push_cont(Continuation::new(
                         depth,
-                        kind: ContKind::MetaConcat {
+                        ContKind::MetaConcat {
                             top,
                             dst,
                             first,
                             current: next_current,
                         },
-                    })?;
+                    ))?;
                     vm.stage_call(call_slot, handler, &[left, accumulated])?;
                 }
                 return Ok(Trampoline::Dispatch {
@@ -872,14 +902,14 @@ impl Vm {
         let inner_count = count - needed;
         let inner_want = if want < 0 { -1 } else { (want - 1).max(0) };
         let depth = self.frames.len();
-        self.push_cont(Continuation {
+        self.push_cont(Continuation::new(
             depth,
-            kind: ContKind::Protect {
+            ContKind::Protect {
                 slot,
                 want,
                 handler,
             },
-        })?;
+        ))?;
         Ok(Trampoline::Dispatch {
             slot: slot + 1,
             count: inner_count,
@@ -979,10 +1009,7 @@ impl Vm {
                         let depth = self.frames.len();
                         {
                             let mut vm = self.oom_root_guard(&[eq_handler]);
-                            vm.push_cont(Continuation {
-                                depth,
-                                kind: ContKind::TableMove(cont),
-                            })?;
+                            vm.push_cont(Continuation::new(depth, ContKind::TableMove(cont)))?;
                             vm.stage_call(
                                 call_slot,
                                 eq_handler,
@@ -1056,10 +1083,10 @@ impl Vm {
             key: SlotVal::Nil,
             call_slot,
         });
-        self.push_cont(Continuation {
-            depth: self.frames.len(),
-            kind: ContKind::TableForeach(cont),
-        })?;
+        self.push_cont(Continuation::new(
+            self.frames.len(),
+            ContKind::TableForeach(cont),
+        ))?;
         self.step_foreach(false)
     }
 
@@ -1139,10 +1166,10 @@ impl Vm {
             len,
             call_slot,
         });
-        self.push_cont(Continuation {
-            depth: self.frames.len(),
-            kind: ContKind::TableForeachi(cont),
-        })?;
+        self.push_cont(Continuation::new(
+            self.frames.len(),
+            ContKind::TableForeachi(cont),
+        ))?;
         self.step_foreachi(false)
     }
 
@@ -1227,10 +1254,7 @@ impl Vm {
                 let rhs = spilled.rhs;
                 let mut vm = self.oom_root_guard(&[handler, lhs, rhs, scan_left]);
                 let depth = vm.frames.len();
-                vm.push_cont(Continuation {
-                    depth,
-                    kind: ContKind::TableSort(spilled.cont),
-                })?;
+                vm.push_cont(Continuation::new(depth, ContKind::TableSort(spilled.cont)))?;
                 vm.save_sort_operands(call_slot, lhs, rhs)?;
                 vm.stack[call_slot - 1] = scan_left;
                 vm.stage_call(call_slot, handler, &[lhs, rhs])?;
@@ -1263,10 +1287,10 @@ impl Vm {
             ranges_charged: 0,
             call_slot,
         });
-        self.push_cont(Continuation {
-            depth: self.frames.len(),
-            kind: ContKind::TableSort(cont),
-        })?;
+        self.push_cont(Continuation::new(
+            self.frames.len(),
+            ContKind::TableSort(cont),
+        ))?;
         self.step_sort(false)
     }
 
@@ -1907,10 +1931,10 @@ impl Vm {
             out_charged: 0,
             call_slot,
         });
-        self.push_cont(Continuation {
-            depth: self.frames.len(),
-            kind: ContKind::StringGsub(cont),
-        })?;
+        self.push_cont(Continuation::new(
+            self.frames.len(),
+            ContKind::StringGsub(cont),
+        ))?;
         self.step_gsub(false)
     }
 
@@ -2446,14 +2470,8 @@ impl Vm {
                             if self.frames.len() == frame_base {
                                 flags |= FRAME_BOUNDARY;
                             }
-                            self.push_frame(function, slot, count, want, flags)
+                            self.push_frame(function, slot, count, want, flags, meta_event)
                                 .map_err(|e| self.locate_for_site(e, site))?;
-                            if let Some(event) = meta_event {
-                                self.frames
-                                    .last_mut()
-                                    .expect("the frame just pushed")
-                                    .metamethod = Some(event);
-                            }
                             return Ok(TrampolineResult::Frame);
                         }
                         Function::Native {

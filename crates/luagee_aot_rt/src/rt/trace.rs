@@ -31,12 +31,15 @@ struct Call {
 #[derive(Debug, Default)]
 pub struct Trace {
     calls: Vec<Call>,
+    /// Indices into `calls` whose `function` is a Lua function (enables O(1) `getinfo`/`traceback` indexing).
+    lua_calls: Vec<u32>,
     here: Site,
 }
 
 impl Trace {
     pub(super) fn size(&self) -> isize {
-        (self.calls.capacity() * size_of::<Call>()) as isize
+        (self.calls.capacity() * size_of::<Call>() + self.lua_calls.capacity() * size_of::<u32>())
+            as isize
     }
 
     /// What the collector finds here: a function may be under way that nothing else holds any more.
@@ -61,14 +64,20 @@ impl Vm {
         } else {
             self.function_of(called)
         };
-        let before = self.x.trace.calls.capacity();
+        let is_lua = function.is_func() && self.funcs[function.at()].proto < NATIVE;
+        let idx = self.x.trace.calls.len() as u32;
+        let before = self.x.trace.size();
         self.x.trace.calls.push(Call {
             function,
             site: *site,
             replaced: NIL,
         });
-        if self.x.trace.calls.capacity() > before {
-            self.count_calls(before);
+        if is_lua {
+            self.x.trace.lua_calls.push(idx);
+        }
+        let after = self.x.trace.size();
+        if after > before {
+            self.count_calls(after - before);
         }
     }
 
@@ -76,9 +85,8 @@ impl Vm {
     /// has to find it.
     #[cold]
     #[inline(never)]
-    fn count_calls(&mut self, before: usize) {
-        let grown = self.x.trace.calls.capacity() - before;
-        self.count_aside((grown * size_of::<Call>()) as isize);
+    fn count_calls(&mut self, grown: isize) {
+        self.count_aside(grown);
         if self.is_over() {
             self.fall_due();
         }
@@ -101,6 +109,10 @@ impl Vm {
             return;
         }
         if let Some(call) = self.x.trace.calls.pop() {
+            let popped_idx = self.x.trace.calls.len() as u32;
+            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
+                self.x.trace.lua_calls.pop();
+            }
             self.trace_call(target, &call.site);
             if self.x.trace.calls.len() == 1 && !self.releases_tail(target) {
                 self.x.trace.calls[0].replaced = call.function;
@@ -131,6 +143,10 @@ impl Vm {
 
     pub fn trace_return(&mut self) {
         if let Some(call) = self.x.trace.calls.pop() {
+            let popped_idx = self.x.trace.calls.len() as u32;
+            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
+                self.x.trace.lua_calls.pop();
+            }
             self.x.trace.here = call.site.unnamed();
         }
     }
@@ -159,12 +175,19 @@ impl Vm {
         if let Some(call) = self.x.trace.calls.get(calls) {
             self.x.trace.here = call.site.unnamed();
             self.x.trace.calls.truncate(calls);
+            let keep = self
+                .x
+                .trace
+                .lua_calls
+                .partition_point(|&idx| (idx as usize) < calls);
+            self.x.trace.lua_calls.truncate(keep);
         }
     }
 
     /// Ends all calls: the host goes on, and what it does is done nowhere in the program.
     pub(crate) fn trace_end(&mut self) {
         self.x.trace.calls.clear();
+        self.x.trace.lua_calls.clear();
         self.x.trace.here = *Site::NONE;
     }
 
@@ -245,29 +268,28 @@ impl Vm {
         }
     }
 
+    /// The `pos`-th Lua function under way (0 is outermost, `lua_calls.len() - 1` is innermost), in O(1).
+    #[inline]
+    fn active_at<'a>(&'a self, trace: &'a Trace, pos: usize) -> Active<'a> {
+        let i = trace.lua_calls[pos] as usize;
+        let call = &trace.calls[i];
+        let at = trace.calls.get(i + 1).map_or(trace.here, |next| next.site);
+        Active {
+            function: call.function,
+            line: at.line,
+            name: if call.site.names.1 == 0 {
+                b""
+            } else {
+                self.callee(&call.site).1
+            },
+        }
+    }
+
     /// The Lua functions under way, the innermost first.
     fn active<'a>(&'a self, trace: &'a Trace) -> impl DoubleEndedIterator<Item = Active<'a>> + 'a {
-        let calls = &trace.calls;
-        let here = trace.here;
-        (0..calls.len())
+        (0..trace.lua_calls.len())
             .rev()
-            .filter(move |&i| {
-                let f = calls[i].function;
-                f.is_func() && self.funcs[f.at()].proto < NATIVE
-            })
-            .map(move |i| {
-                let call = &calls[i];
-                let at = calls.get(i + 1).map_or(here, |next| next.site);
-                Active {
-                    function: call.function,
-                    line: at.line,
-                    name: if call.site.names.1 == 0 {
-                        b""
-                    } else {
-                        self.callee(&call.site).1
-                    },
-                }
-            })
+            .map(move |pos| self.active_at(trace, pos))
     }
 
     /// The function that is so many calls up from the library function that asks. One in tail position has taken the
@@ -286,8 +308,11 @@ impl Vm {
     /// The innermost Lua function under way.
     #[cfg(feature = "open")]
     pub(super) fn innermost(&self) -> Option<Value> {
-        let mut active = self.active(&self.x.trace);
-        active.next().map(|active| active.function)
+        self.x
+            .trace
+            .lua_calls
+            .last()
+            .map(|&i| self.x.trace.calls[i as usize].function)
     }
 
     /// Where the running library function was called, as it goes in front of a message.
@@ -297,40 +322,54 @@ impl Vm {
         call.map_or_else(Vec::new, |call| self.position(&call.site))
     }
 
-    /// `debug.getinfo` of a level: 1 is the innermost Lua function. Nil when there is none.
+    /// `debug.getinfo` of a level: 1 is the innermost Lua function. Nil when there is none. O(1).
     pub(super) fn info_at(&mut self, level: usize) -> R<Value> {
-        let active = self.active(&self.x.trace).nth(level.wrapping_sub(1));
-        match active {
-            Some(active) => self.function_info(active.function, i64::from(active.line)),
-            None => Ok(NIL),
+        if level == 0 {
+            return Ok(NIL);
         }
+        let Some(pos) = self.x.trace.lua_calls.len().checked_sub(level) else {
+            return Ok(NIL);
+        };
+        let (function, line) = {
+            let active = self.active_at(&self.x.trace, pos);
+            (active.function, active.line)
+        };
+        self.function_info(function, i64::from(line))
     }
 
-    /// The lines of a traceback, of another coroutine or the running one.
+    /// The lines of a traceback, of another coroutine or the running one. O(1) regardless of stack depth.
     pub(super) fn traceback(&mut self, co: Option<Value>, skip: usize) -> R<Vec<u8>> {
         let mut text = b"stack traceback:".to_vec();
         let trace = co.map_or(Some(&self.x.trace), |co| self.x.traces.get(co.at()));
-        // Collect at most FIRST + LAST frames (O(1) memory even on max-depth stacks).
+        // Index at most FIRST + LAST frames directly in O(1).
         let (head, tail, truncated) = match trace {
             None => (Vec::new(), Vec::new(), false),
             Some(trace) => {
-                let mut iter = self.active(trace).skip(skip);
-                let mut head = Vec::with_capacity(FIRST + LAST);
-                for call in iter.by_ref().take(FIRST + LAST) {
-                    head.push((call.function, call.line, call.name.to_vec()));
-                }
-                if iter.next().is_none() {
+                let count = trace.lua_calls.len().saturating_sub(skip);
+                if count <= FIRST + LAST {
+                    let head = (0..count)
+                        .rev()
+                        .map(|pos| {
+                            let call = self.active_at(trace, pos);
+                            (call.function, call.line, call.name.to_vec())
+                        })
+                        .collect();
                     (head, Vec::new(), false)
                 } else {
-                    // More than FIRST + LAST frames: keep FIRST from head and LAST from the end.
-                    head.truncate(FIRST);
-                    let mut tail: Vec<(Value, u32, Vec<u8>)> = self
-                        .active(trace)
+                    let head = (count - FIRST..count)
                         .rev()
-                        .take(LAST)
-                        .map(|call| (call.function, call.line, call.name.to_vec()))
+                        .map(|pos| {
+                            let call = self.active_at(trace, pos);
+                            (call.function, call.line, call.name.to_vec())
+                        })
                         .collect();
-                    tail.reverse();
+                    let tail = (0..LAST)
+                        .rev()
+                        .map(|pos| {
+                            let call = self.active_at(trace, pos);
+                            (call.function, call.line, call.name.to_vec())
+                        })
+                        .collect();
                     (head, tail, true)
                 }
             }

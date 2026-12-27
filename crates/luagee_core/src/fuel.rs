@@ -29,6 +29,9 @@ pub const TABLE_COST: u64 = 4;
 /// Canonical creation cost of a Lua closure (independent of Rust `size_of`).
 pub const CLOSURE_COST: u64 = 4;
 
+/// Canonical creation cost of one captured-local upvalue cell (charged statically from the shared AST).
+pub const CELL_COST: u64 = 1;
+
 /// Canonical creation cost of a coroutine thread and its initial stack (independent of Rust `size_of`).
 pub const THREAD_COST: u64 = 16;
 

@@ -1347,7 +1347,9 @@ fn run_hot_loop<const FLAT: bool>(
                         }
                         let given = (usize::from(args) - 1).min(params);
                         hot_fill_stack(stack, first + given, needed);
-                        frames.last_mut().expect("a running frame").pc = pc + 1;
+                        let prev = frames.last_mut().expect("a running frame");
+                        prev.pc = pc + 1;
+                        let (lua_chain, env_level) = (prev.lua_chain + 1, prev.env_level + 1);
                         frames.push(Frame {
                             function: callee,
                             pc: 0,
@@ -1358,6 +1360,8 @@ fn run_hot_loop<const FLAT: bool>(
                             flags: 0,
                             varargs: (0, 0),
                             metamethod: None,
+                            lua_chain,
+                            env_level,
                         });
                         hot.base = first;
                         pc = 0;
@@ -1399,7 +1403,9 @@ fn run_hot_loop<const FLAT: bool>(
                             hot.func = callee;
                             let given = (usize::from(args) - 1).min(params);
                             hot_fill_stack(stack, first + given, needed);
-                            frames.last_mut().expect("a running frame").pc = pc + 1;
+                            let prev = frames.last_mut().expect("a running frame");
+                            prev.pc = pc + 1;
+                            let (lua_chain, env_level) = (prev.lua_chain + 1, prev.env_level + 1);
                             frames.push(Frame {
                                 function: callee,
                                 pc: 0,
@@ -1410,6 +1416,8 @@ fn run_hot_loop<const FLAT: bool>(
                                 flags: 0,
                                 varargs: (0, 0),
                                 metamethod: None,
+                                lua_chain,
+                                env_level,
                             });
                             hot.base = first;
                             pc = 0;
@@ -2773,7 +2781,7 @@ impl Vm {
         let site = CallSite::Call { register: a };
         match self.heap.functions.get(function) {
             Function::Lua { .. } => {
-                self.push_frame(function, call_slot, count, want, 0)
+                self.push_frame(function, call_slot, count, want, 0, None)
                     .map_err(|e| self.locate(e, Some(pc)))?;
                 Ok(CallStep::Frame)
             }
@@ -2845,14 +2853,19 @@ impl Vm {
                 let caller = self.frames.pop().expect("a running frame");
                 let push_res = {
                     let mut vm = self.oom_root_guard(&[SlotVal::Function(caller.function)]);
-                    vm.push_frame(function, frame_slot, count, caller.want, caller.flags)
+                    vm.push_frame(
+                        function,
+                        frame_slot,
+                        count,
+                        caller.want,
+                        caller.flags,
+                        caller.metamethod,
+                    )
                 };
                 if let Err(error) = push_res {
                     self.frames.push(caller);
                     return Err(self.locate(error, Some(pc)));
                 }
-                let pushed = self.frames.last_mut().expect("the frame just pushed");
-                pushed.metamethod = caller.metamethod;
                 Ok(ReturnStep::Continue)
             }
             Function::Native {
@@ -3788,7 +3801,7 @@ impl Vm {
                         let want = i32::from(results) - 1;
                         match self.heap.functions.get(function) {
                             Function::Lua { .. } => {
-                                loc!(self.push_frame(function, slot, count, want, 0), pc);
+                                loc!(self.push_frame(function, slot, count, want, 0, None), pc);
                                 continue 'frame;
                             }
                             Function::Native {
@@ -4513,7 +4526,8 @@ mod tests {
             // Stop just before the closure is built, while the fresh cell's initial value is live.
             code[closure] = Op::ab(OP_RETURN, a, 2);
             vm.push(SlotVal::Function(function)).unwrap();
-            vm.push_frame(function, 0, 0, 1, FRAME_BOUNDARY).unwrap();
+            vm.push_frame(function, 0, 0, 1, FRAME_BOUNDARY, None)
+                .unwrap();
             assert!(matches!(vm.execute(), Ok(Exec::Returned)));
             let SlotVal::Cell(cell) = vm.stack[0] else {
                 panic!("captured register must be a cell")

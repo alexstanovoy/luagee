@@ -409,11 +409,12 @@ impl Hir {
             line: 0,
             end_line: tree.end_line,
         };
+        let fuel = FuelAnalyzer::for_chunk(&body.body, &tree.captured);
         let mut lower = Lower {
             chunk: self.chunks.len() - 1,
             hir: self,
             functions: Vec::new(),
-            fuel: FuelAnalyzer::new(),
+            fuel,
         };
         let f = lower.function(&body, None);
         for var in &mut self.vars {

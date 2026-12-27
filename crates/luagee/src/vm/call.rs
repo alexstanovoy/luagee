@@ -85,17 +85,13 @@ impl Vm {
                 let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, frame_base);
                 let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, cont_base);
                 let caller = std::mem::replace(&mut self.call_site, CallSite::None);
+                let meta = match site {
+                    CallSite::Meta { event } => Some(event),
+                    _ => None,
+                };
                 let result = self
-                    .push_frame(function, slot, count, -1, FRAME_BOUNDARY)
-                    .and_then(|()| {
-                        if let CallSite::Meta { event } = site {
-                            self.frames
-                                .last_mut()
-                                .expect("the frame just pushed")
-                                .metamethod = Some(event);
-                        }
-                        self.execute()
-                    });
+                    .push_frame(function, slot, count, -1, FRAME_BOUNDARY, meta)
+                    .and_then(|()| self.execute());
                 self.call_site = caller;
                 self.exec_frame_base = prev_frame_base;
                 self.exec_cont_base = prev_cont_base;
@@ -496,22 +492,6 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn protect_cont_count(&self) -> usize {
-        self.conts
-            .iter()
-            .filter(|c| match &c.kind {
-                ContKind::Protect { .. } => true,
-                ContKind::StringGsub(g) => g.from_tail,
-                ContKind::TableForeach(f) => f.from_tail,
-                ContKind::TableForeachi(f) => f.from_tail,
-                ContKind::TableSort(s) => s.from_tail,
-                _ => false,
-            })
-            .count()
-    }
-
     /// Pushes a frame for a Lua function at `slot` called with `count` arguments.
     #[inline]
     pub(crate) fn push_frame(
@@ -521,12 +501,13 @@ impl Vm {
         count: usize,
         want: i32,
         flags: u8,
+        metamethod: Option<&'static str>,
     ) -> Result<(), LuaError> {
-        let depth = if self.conts.is_empty() {
-            self.frames.len()
-        } else {
-            self.frames.len() + self.protect_cont_count()
-        };
+        let cont_depth = self
+            .conts
+            .last()
+            .map_or(0, |c| c.depth_cont_prefix as usize);
+        let depth = self.frames.len() + cont_depth;
         if depth >= self.limits.call_depth as usize {
             return Err(self.error("stack overflow"));
         }
@@ -573,6 +554,27 @@ impl Vm {
             let mut vm = self.oom_root_guard(&[fn_root]);
             vm.reserve_frame()?;
         }
+        let frame_idx = self.frames.len();
+        let has_lua_caller = (flags & FRAME_BOUNDARY == 0 || metamethod.is_some())
+            && (flags & super::FRAME_NATIVE == 0);
+        let lua_chain = if has_lua_caller {
+            self.frames.last().map_or(1, |prev| prev.lua_chain + 1)
+        } else {
+            1
+        };
+        let c_conts_below = if self.conts.is_empty() {
+            0
+        } else {
+            self.c_conts_at_depth(frame_idx)
+        };
+        let natives_below = if c_conts_below > 0 {
+            c_conts_below
+        } else if frame_idx > 0 && (flags & FRAME_BOUNDARY != 0) && metamethod.is_none() {
+            1
+        } else {
+            0
+        };
+        let env_level = self.frames.last().map_or(0, |prev| prev.env_level) + natives_below + 1;
         self.frames.push(Frame {
             function,
             pc: 0,
@@ -582,7 +584,9 @@ impl Vm {
             registers,
             flags,
             varargs,
-            metamethod: None,
+            metamethod,
+            lua_chain,
+            env_level,
         });
         Ok(())
     }

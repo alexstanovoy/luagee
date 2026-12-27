@@ -8,9 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use luagee_core::fuel::{CLOSURE_COST, TABLE_COST, VALUES_PER_FUEL};
+use luagee_core::fuel::{CELL_COST, CLOSURE_COST, TABLE_COST, VALUES_PER_FUEL};
 
-use crate::ast::{BinOp, Block, Expr, ExprKind, Field, Statement};
+use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement};
+use crate::parser::CaptureMode;
 
 /// Fuel charged before every iterator invocation in a generic `for` loop.
 pub const GENERIC_FOR_STEP_COST: u32 = 1;
@@ -193,6 +194,10 @@ pub const fn numeric_for_body_burn(entry_weight: u32) -> u32 {
 #[derive(Default)]
 pub struct FuelAnalyzer {
     entry_weights: BTreeMap<*const Block, u32>,
+    /// Captured-binding counts for `Statement::Local` and `Statement::LocalFunction`.
+    captured_stmt: BTreeMap<*const Statement, u32>,
+    /// Captured-binding counts for `FunctionBody` params, `NumericFor` vars, and `GenericFor` vars, keyed by body.
+    captured_entry: BTreeMap<*const Block, u32>,
 }
 
 impl FuelAnalyzer {
@@ -201,11 +206,212 @@ impl FuelAnalyzer {
         Self::default()
     }
 
+    /// Builds a [`FuelAnalyzer`] populated with per-binding capture counts from [`crate::ParsedChunk::captured`],
+    /// charging [`CELL_COST`] statically for every captured local/parameter/loop-variable declaration identically
+    /// across all compilers.
+    #[must_use]
+    pub fn for_chunk(block: &Block, captured: &[CaptureMode]) -> Self {
+        let mut analyzer = Self::default();
+        if !captured.is_empty() {
+            let mut cursor = 0usize;
+            analyzer.index_block(block, captured, &mut cursor);
+            debug_assert_eq!(
+                cursor,
+                captured.len(),
+                "FuelAnalyzer capture walk matched every declaration"
+            );
+        }
+        analyzer
+    }
+
+    fn take_captured(captured: &[CaptureMode], cursor: &mut usize, count: usize) -> u32 {
+        let mut n = 0u32;
+        for _ in 0..count {
+            if let Some(&mode) = captured.get(*cursor) {
+                if mode != CaptureMode::None {
+                    n = n.saturating_add(1);
+                }
+                *cursor += 1;
+            }
+        }
+        n
+    }
+
+    fn index_block(&mut self, block: &Block, captured: &[CaptureMode], cursor: &mut usize) {
+        for stmt in &block.statements {
+            match stmt {
+                Statement::Call(e) => self.index_expr(e, captured, cursor),
+                Statement::Local { names, values, .. } => {
+                    for e in values {
+                        self.index_expr(e, captured, cursor);
+                    }
+                    let n = Self::take_captured(captured, cursor, names.len());
+                    if n > 0 {
+                        self.captured_stmt.insert(stmt as *const Statement, n);
+                    }
+                }
+                Statement::LocalFunction { body, .. } => {
+                    let n = Self::take_captured(captured, cursor, 1);
+                    if n > 0 {
+                        self.captured_stmt.insert(stmt as *const Statement, n);
+                    }
+                    self.index_function(body, captured, cursor);
+                }
+                Statement::Assign {
+                    targets, values, ..
+                } => {
+                    for e in targets {
+                        self.index_expr(e, captured, cursor);
+                    }
+                    for e in values {
+                        self.index_expr(e, captured, cursor);
+                    }
+                }
+                Statement::Do(inner) => self.index_block(inner, captured, cursor),
+                Statement::While { condition, body } => {
+                    self.index_expr(condition, captured, cursor);
+                    self.index_block(body, captured, cursor);
+                }
+                Statement::Repeat { body, condition } => {
+                    self.index_block(body, captured, cursor);
+                    self.index_expr(condition, captured, cursor);
+                }
+                Statement::If { arms, otherwise } => {
+                    for (cond, arm) in arms {
+                        self.index_expr(cond, captured, cursor);
+                        self.index_block(arm, captured, cursor);
+                    }
+                    if let Some(arm) = otherwise {
+                        self.index_block(arm, captured, cursor);
+                    }
+                }
+                Statement::NumericFor {
+                    start,
+                    limit,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.index_expr(start, captured, cursor);
+                    self.index_expr(limit, captured, cursor);
+                    if let Some(step) = step {
+                        self.index_expr(step, captured, cursor);
+                    }
+                    let n = Self::take_captured(captured, cursor, 1);
+                    if n > 0 {
+                        self.captured_entry.insert(body as *const Block, n);
+                    }
+                    self.index_block(body, captured, cursor);
+                }
+                Statement::GenericFor {
+                    names,
+                    values,
+                    body,
+                    ..
+                } => {
+                    for e in values {
+                        self.index_expr(e, captured, cursor);
+                    }
+                    let n = Self::take_captured(captured, cursor, names.len());
+                    if n > 0 {
+                        self.captured_entry.insert(body as *const Block, n);
+                    }
+                    self.index_block(body, captured, cursor);
+                }
+                Statement::Break { .. } | Statement::Goto { .. } | Statement::Label { .. } => {}
+            }
+        }
+        if let Some((values, _)) = &block.ret {
+            for e in values {
+                self.index_expr(e, captured, cursor);
+            }
+        }
+    }
+
+    fn index_function(
+        &mut self,
+        func: &FunctionBody,
+        captured: &[CaptureMode],
+        cursor: &mut usize,
+    ) {
+        let n = Self::take_captured(captured, cursor, func.params.len());
+        if n > 0 {
+            self.captured_entry.insert(&func.body as *const Block, n);
+        }
+        self.index_block(&func.body, captured, cursor);
+    }
+
+    fn index_expr(&mut self, expr: &Expr, captured: &[CaptureMode], cursor: &mut usize) {
+        let mut stack = vec![expr];
+        while let Some(e) = stack.pop() {
+            match &e.kind {
+                ExprKind::Nil
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Dots
+                | ExprKind::Number(_)
+                | ExprKind::String(_)
+                | ExprKind::Name(_) => {}
+                ExprKind::Paren(inner) | ExprKind::Unary(_, inner) => stack.push(inner),
+                ExprKind::Function(body) => self.index_function(body, captured, cursor),
+                ExprKind::Binary(_, lhs, rhs) => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                ExprKind::Index(table, key) => {
+                    stack.push(key);
+                    stack.push(table);
+                }
+                ExprKind::Call(callee, args) => {
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(callee);
+                }
+                ExprKind::Method(object, _, args) => {
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(object);
+                }
+                ExprKind::Table(fields) => {
+                    for field in fields.iter().rev() {
+                        match field {
+                            Field::Positional(v) => stack.push(v),
+                            Field::Keyed(k, v) => {
+                                stack.push(v);
+                                stack.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn captured_stmt_cost(&self, stmt: &Statement) -> u32 {
+        self.captured_stmt
+            .get(&(stmt as *const Statement))
+            .copied()
+            .unwrap_or(0)
+            .saturating_mul(CELL_COST as u32)
+    }
+
+    #[inline]
+    fn captured_entry_cost(&self, block: &Block) -> u32 {
+        self.captured_entry
+            .get(&(block as *const Block))
+            .copied()
+            .unwrap_or(0)
+            .saturating_mul(CELL_COST as u32)
+    }
+
     /// Computes the full [`BlockPlan`] for `block`.
     pub fn block_plan(&mut self, block: &Block) -> BlockPlan {
         let n = block.statements.len();
         let mut before_stmt = vec![0u32; n];
-        let mut entry_weight = 0u32;
+        let mut entry_weight = self.captured_entry_cost(block);
         let mut before_ret = 0u32;
 
         // `Some(None)` = initial segment (`entry_weight`);
@@ -261,17 +467,13 @@ impl FuelAnalyzer {
                     add(&mut seg, i, cost, &mut entry_weight, &mut before_stmt);
                 }
                 Statement::Local { names, values, .. } => {
-                    let cost = local_cost(names.len(), values);
+                    let cost = local_cost(names.len(), values)
+                        .saturating_add(self.captured_stmt_cost(stmt));
                     add(&mut seg, i, cost, &mut entry_weight, &mut before_stmt);
                 }
                 Statement::LocalFunction { .. } => {
-                    add(
-                        &mut seg,
-                        i,
-                        CLOSURE_COST as u32,
-                        &mut entry_weight,
-                        &mut before_stmt,
-                    );
+                    let cost = (CLOSURE_COST as u32).saturating_add(self.captured_stmt_cost(stmt));
+                    add(&mut seg, i, cost, &mut entry_weight, &mut before_stmt);
                 }
                 Statement::Assign {
                     targets, values, ..
@@ -334,7 +536,7 @@ impl FuelAnalyzer {
         if let Some(&cached) = self.entry_weights.get(&key) {
             return cached;
         }
-        let mut entry_weight = 0u32;
+        let mut entry_weight = self.captured_entry_cost(block);
         let mut open = true;
         for stmt in &block.statements {
             match stmt {
@@ -376,10 +578,13 @@ impl FuelAnalyzer {
                     entry_weight = entry_weight.saturating_add(expr_cost(e));
                 }
                 Statement::Local { names, values, .. } => {
-                    entry_weight = entry_weight.saturating_add(local_cost(names.len(), values));
+                    let cost = local_cost(names.len(), values)
+                        .saturating_add(self.captured_stmt_cost(stmt));
+                    entry_weight = entry_weight.saturating_add(cost);
                 }
                 Statement::LocalFunction { .. } => {
-                    entry_weight = entry_weight.saturating_add(CLOSURE_COST as u32);
+                    let cost = (CLOSURE_COST as u32).saturating_add(self.captured_stmt_cost(stmt));
+                    entry_weight = entry_weight.saturating_add(cost);
                 }
                 Statement::Assign {
                     targets, values, ..

@@ -78,6 +78,7 @@ pub(super) fn compile(
     shown: String,
     tree: ParsedChunk,
 ) -> Unit {
+    let fuel = FuelAnalyzer::for_chunk(&tree.block, &tree.captured);
     let mut compiler = Compiler {
         vm,
         slot,
@@ -88,7 +89,7 @@ pub(super) fn compile(
         functions: Vec::new(),
         under: Vec::new(),
         variables: HashMap::new(),
-        fuel: FuelAnalyzer::new(),
+        fuel,
     };
     compiler.function(&[], true, &tree.block, (0, tree.end_line));
     Unit {

@@ -26,12 +26,12 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
             text.push(vm, b'\n')?;
         }
-        text.extend(vm, STACK_TRACEBACK_HEADER)?;
         let default_level = match thread {
             Some(co) if co != vm.current => 0,
             _ => 1,
         };
         let level = traceback_level(vm.opt_integer(args, arg_offset + 1, default_level)?);
+        text.extend(vm, STACK_TRACEBACK_HEADER)?;
         match thread {
             Some(co) if co != vm.current => vm.thread_traceback_text(co, level, text)?,
             _ => vm.traceback_text(level, text)?,

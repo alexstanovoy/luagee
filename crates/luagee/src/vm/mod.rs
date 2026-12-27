@@ -175,6 +175,10 @@ pub(crate) struct Frame {
     /// Set when an instruction of the frame below set this function off as a metamethod handler: its caller is
     /// Lua code, which is where its errors at level 2 point.
     pub(crate) metamethod: Option<&'static str>,
+    /// Number of consecutive Lua-called frames ending at this frame (enables O(1) `error(msg, level)` lookup).
+    pub(crate) lua_chain: u32,
+    /// 1-based bottom-up `getfenv`/`setfenv` level of this frame (enables O(log depth) level resolution).
+    pub(crate) env_level: u32,
 }
 
 impl Frame {
@@ -1663,77 +1667,69 @@ impl Vm {
             .copied()
     }
 
-    /// Resolves a 1-based `getfenv`/`setfenv` stack level across Lua frames and native/continuation callers.
-    pub(crate) fn env_target_at_level(&self, level: usize) -> Option<EnvTarget> {
-        let mut remaining = level;
-        let mut frame_idx = self.frames.len();
-        let mut cont_idx = self.conts.len();
-        let is_c_cont = |cont: &Continuation| {
-            matches!(
-                cont.kind,
-                cont::ContKind::Protect { .. }
-                    | cont::ContKind::TableMove(_)
-                    | cont::ContKind::TableForeach(_)
-                    | cont::ContKind::TableForeachi(_)
-                    | cont::ContKind::TableSort(_)
-                    | cont::ContKind::StringGsub(_)
-            )
+    /// Number of C-continuations in `self.conts` at `cont.depth == depth`, in O(log `conts.len()`).
+    #[inline]
+    pub(crate) fn c_conts_at_depth(&self, depth: usize) -> u32 {
+        if self.conts.is_empty() {
+            return 0;
+        }
+        let lo = self.conts.partition_point(|c| c.depth < depth);
+        if lo == self.conts.len() || self.conts[lo].depth != depth {
+            return 0;
+        }
+        let hi = lo + self.conts[lo..].partition_point(|c| c.depth == depth);
+        let before = if lo == 0 {
+            0
+        } else {
+            self.conts[lo - 1].c_cont_prefix
         };
-        let drain_c_conts =
-            |cont_idx: &mut usize, depth: usize, remaining: &mut usize| -> (bool, bool) {
-                let mut emitted = false;
-                while *cont_idx > 0 && self.conts[*cont_idx - 1].depth >= depth {
-                    *cont_idx -= 1;
-                    if self.conts[*cont_idx].depth == depth && is_c_cont(&self.conts[*cont_idx]) {
-                        emitted = true;
-                        if *remaining == 1 {
-                            return (true, true);
-                        }
-                        *remaining -= 1;
-                    }
-                }
-                (false, emitted)
-            };
+        self.conts[hi - 1].c_cont_prefix - before
+    }
 
+    /// Resolves a 1-based `getfenv`/`setfenv` stack level across Lua frames and native/continuation callers in
+    /// O(log depth).
+    pub(crate) fn env_target_at_level(&self, level: usize) -> Option<EnvTarget> {
+        if level == 0 {
+            return None;
+        }
+        let mut remaining = level;
+        let frame_count = self.frames.len();
         match self.call_site {
             CallSite::Call { .. } | CallSite::Meta { .. } | CallSite::Tail => {}
             CallSite::Native | CallSite::None => {
-                let (hit, emitted) = drain_c_conts(&mut cont_idx, frame_idx, &mut remaining);
-                if hit {
-                    return Some(EnvTarget::Native);
-                }
-                let thread_base_depth = self.heap.threads.get(self.current).depth;
-                if !emitted && self.native_depth > thread_base_depth + 1 {
-                    if remaining == 1 {
+                let top_c_conts = self.c_conts_at_depth(frame_count) as usize;
+                if top_c_conts > 0 {
+                    if remaining <= top_c_conts {
                         return Some(EnvTarget::Native);
                     }
-                    remaining -= 1;
+                    remaining -= top_c_conts;
+                } else {
+                    let thread_base_depth = self.heap.threads.get(self.current).depth;
+                    if self.native_depth > thread_base_depth + 1 {
+                        if remaining == 1 {
+                            return Some(EnvTarget::Native);
+                        }
+                        remaining -= 1;
+                    }
                 }
             }
         }
 
-        while frame_idx > 0 {
-            frame_idx -= 1;
-            let frame = self.frames[frame_idx];
-            // A synchronous native tail call still has its Lua frame on the VM stack.
-            // LuaJIT elides that caller, but its protected or native parent still counts.
-            if self.call_site != CallSite::Tail || frame_idx + 1 != self.frames.len() {
-                if remaining == 1 {
-                    return Some(EnvTarget::LuaFunc(frame.function));
-                }
-                remaining -= 1;
-            }
-            let (hit, emitted) = drain_c_conts(&mut cont_idx, frame_idx, &mut remaining);
-            if hit {
-                return Some(EnvTarget::Native);
-            }
-            if !emitted && frame.is_boundary() && frame.metamethod.is_none() && frame_idx > 0 {
-                if remaining == 1 {
-                    return Some(EnvTarget::Native);
-                }
-                remaining -= 1;
+        if let Some(top) = self.frames.last() {
+            let total = if self.call_site == CallSite::Tail {
+                (top.env_level - 1) as usize
+            } else {
+                top.env_level as usize
+            };
+            if remaining <= total {
+                let pos = (total + 1 - remaining) as u32;
+                return match self.frames.binary_search_by_key(&pos, |f| f.env_level) {
+                    Ok(idx) => Some(EnvTarget::LuaFunc(self.frames[idx].function)),
+                    Err(_) => Some(EnvTarget::Native),
+                };
             }
         }
+
         // The entry frame has no modeled Lua caller. Lua 5.1 exposes its environment to a
         // tail-called getfenv at level one, including when a wrapped coroutine returns.
         match self.frames.as_slice() {
@@ -1744,28 +1740,23 @@ impl Vm {
         }
     }
 
-    /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`.
+    /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`. O(1).
     pub(crate) fn where_(&self, level: usize) -> Vec<u8> {
         if level == 0 {
             return Vec::new();
         }
-        let mut frames = self.frames.iter().rev();
-        let mut frame = frames.next();
-        for _ in 1..level {
-            // A frame a native called (a boundary, or a pcall/stdlib callback) has a native one level up: no position.
-            match frame {
-                Some(f) if f.has_lua_caller() => frame = frames.next(),
-                _ => return Vec::new(),
-            }
+        let Some(top) = self.frames.last() else {
+            return Vec::new();
+        };
+        if level > top.lua_chain as usize {
+            return Vec::new();
         }
-        match frame {
-            Some(frame) => format!(
-                "{}: ",
-                Self::position(self.frame_proto(frame.function), frame.pc.saturating_sub(1))
-            )
-            .into_bytes(),
-            None => Vec::new(),
-        }
+        let frame = &self.frames[self.frames.len() - level];
+        format!(
+            "{}: ",
+            Self::position(self.frame_proto(frame.function), frame.pc.saturating_sub(1))
+        )
+        .into_bytes()
     }
 
     /// `debug.traceback`'s lines for the Lua frames from `level` (1 is the innermost), as LuaJIT's `luaL_traceback`
@@ -1899,6 +1890,14 @@ impl Vm {
     }
 
     pub(crate) fn traceback(&self) -> Traceback {
+        if self.conts.len() > self.exec_cont_base
+            && matches!(
+                self.conts.last().map(|c| &c.kind),
+                Some(cont::ContKind::Protect { .. })
+            )
+        {
+            return Traceback::default();
+        }
         Traceback(
             self.frames
                 .iter()
@@ -2015,11 +2014,17 @@ impl Vm {
 
     /// Pushes a continuation onto the running thread, enforcing depth and memory limits before storing it.
     #[inline]
-    pub(super) fn push_cont(&mut self, cont: Continuation) -> Result<(), LuaError> {
+    pub(super) fn push_cont(&mut self, mut cont: Continuation) -> Result<(), LuaError> {
         let max_conts = (self.limits.call_depth as usize).saturating_add(64);
         if self.conts.len() >= max_conts {
             return Err(self.error("stack overflow"));
         }
+        let (prev_c, prev_depth) = self
+            .conts
+            .last()
+            .map_or((0, 0), |c| (c.c_cont_prefix, c.depth_cont_prefix));
+        cont.c_cont_prefix = prev_c + u32::from(cont.kind.is_c_cont());
+        cont.depth_cont_prefix = prev_depth + u32::from(cont.kind.counts_call_depth());
         let extra = cont.extra_bytes();
         if extra == 0 && self.conts.len() < self.conts.capacity() {
             #[cfg(test)]
@@ -2545,6 +2550,7 @@ impl Vm {
                 Err(LuaError::Limit(self.heap.fuel.exhaust()))
             }
             Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
+                self.charge_fuel(luagee_core::fuel::ERROR_COST)?;
                 Err(self.error("invalid key to 'next'"))
             }
             Err(crate::table::NextError::InvalidKey) => Ok(None),

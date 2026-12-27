@@ -2545,15 +2545,17 @@ mod tests {
             flags: 0,
             varargs: (0, 0),
             metamethod: None,
+            lua_chain: 1,
+            env_level: 1,
         };
-        let continuations = [Continuation {
-            depth: 1,
-            kind: ContKind::Protect {
+        let continuations = [Continuation::new(
+            1,
+            ContKind::Protect {
                 slot: 1,
                 want: 1,
                 handler: SlotVal::Function(handler.0.to_local()),
             },
-        }];
+        )];
         let vm = lua.vm();
         vm.gc_start().unwrap();
         assert!(Vm::push_frames(&[frame], &mut vm.heap));

@@ -68,6 +68,7 @@ pub(crate) fn compile(
     max_depth: u32,
     max_upvalues: u8,
 ) -> Compile<(Arc<Proto>, usize)> {
+    let fuel_analyzer = FuelAnalyzer::for_chunk(&parsed.block, &parsed.captured);
     let mut compiler = Compiler {
         heap,
         functions: Vec::new(),
@@ -80,7 +81,7 @@ pub(crate) fn compile(
         max_depth,
         max_upvalues: usize::from(max_upvalues),
         charged_protos: 0,
-        fuel_analyzer: FuelAnalyzer::new(),
+        fuel_analyzer,
     };
     match compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line) {
         Ok(proto) => {

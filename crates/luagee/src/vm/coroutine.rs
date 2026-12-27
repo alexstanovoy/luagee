@@ -351,7 +351,7 @@ impl Vm {
                 } => return Ok(CoroutineEntry::Resumable(*builtin, count)),
                 Function::Native { .. } => return Ok(CoroutineEntry::Native(function, count)),
                 Function::Lua { .. } => {
-                    self.push_frame(function, 0, count, -1, FRAME_BOUNDARY)?;
+                    self.push_frame(function, 0, count, -1, FRAME_BOUNDARY, None)?;
                 }
             }
         } else {
