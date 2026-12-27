@@ -316,6 +316,8 @@ for cls in ("in_contract", "observes_gc"):
     )
 
 ic = summaries["in_contract"]
+if int(ic["programs"]) < 175:
+    fail(f"in_contract coverage regression: expected >= 175 programs, got {ic['programs']}")
 if (
     int(ic["exact"]) != int(ic["programs"])
     or int(ic["checkpoints_exact"]) != int(ic["checkpoints"])

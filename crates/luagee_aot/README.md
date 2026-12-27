@@ -106,7 +106,7 @@ What makes the difference in speed:
 
 ## Fuel
 
-A program compiled with `--fuel` pays about one unit for each operation the interpreter runs an instruction for: a function for its body when it is entered, a loop for its body at the end of each round. The runtime charges for what it does in one go (searches, copies, sorting, allocation) at about the interpreter's prices, and before the work if that has no other bound. No `pcall` catches the end of the fuel, and nothing the host can see happens after it. The amount is the same on every run, but it is not the interpreter's: on the benchmark programs it is between 0.4 and 2.6 times that, and work that is left out costs nothing. No loop is left out.
+A program compiled with `--fuel` pays the exact same canonical fuel as the `luagee` interpreter: AST-segment costs from `luagee_syntax::fuel` (with sound counted-loop batching for integer loops) plus semantic runtime costs from `luagee_core::fuel` (independent of Rust `size_of` or internal heap layout). No `pcall` catches the end of the fuel, and nothing the host can see happens after it. Any program that does not observe garbage collection spends the exact same `u64` fuel across `luagee` and `luagee_aot` (`--closed`, `--open`, and `LUAGEE_AOT_LEAVE=1`), across hash seeds, across incremental GC stress, at mid-segment host `Vm::fuel_left()` checkpoints, and at every exhaustion boundary `0..=exact_cost`. Under `--fuel`, optimizations that would drop, fold, or shift fuel or call depth are disabled; non-`--fuel` AOT remains unaffected.
 
 ## Memory
 
@@ -127,7 +127,7 @@ Making an object costs nothing more for all that: the collector counted bytes be
 - **A NaN is lost in `math.min(c, math.min(x, c))`** when both are the same `c`: LLVM, 23.1.8 and before, takes it for the inner call, so a NaN `x` gives NaN and not `c`. `math.max` is no different, nor are the same tests written with `if`.
 - **A `for` loop whose limit may be any number** counts at least 2^48 rounds, which takes days, and then ends with an error.
 - **While a module loads**, `package.loaded` has nothing under its name. A module that requires itself, by way of others or not, gets the interpreter's error.
-- **Fuel** has other prices.
+- **With `--fuel`**, fuel consumption is bit-identical to the interpreter for all programs that do not observe garbage collection (including mid-segment `Vm::fuel_left()` checkpoints and exact exhaustion boundaries). Without `--fuel`, compiled code does not meter fuel.
 - **A host** calls what the program handed over or what it takes by name, and nothing else. It cannot give a program the table of its globals, where the compiler left only some of them. Neither holds for a program that may load more. While one of its functions runs, nothing is collected, and what it does outside a call costs no fuel.
 
 ## Tests

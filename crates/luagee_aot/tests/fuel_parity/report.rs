@@ -254,9 +254,9 @@ pub struct ProgramMeasurement {
     pub aot_open_seed_b: u64,
     /// Open AOT under `LUAGEE_AOT_STRESS=1` (or host `GcStress::Incremental`); `None` only for benchmarks.
     pub aot_open_gc_stress: Option<u64>,
-    /// `exits_everywhere: true` build with `LUAGEE_AOT_LEAVE` unset (isolates build change without masks or leaving).
+    /// `exits_everywhere: true` build with `LUAGEE_AOT_LEAVE` unset (isolates build change without leaving).
     pub aot_left_unmasked: Option<u64>,
-    /// Same `exits_everywhere` build with `LUAGEE_AOT_LEAVE=u32::MAX` (isolates `is_compared()` masks, zero leaving).
+    /// Same `exits_everywhere` build with `LUAGEE_AOT_LEAVE=u32::MAX` (verifies `leave_every` has zero effect on fuel).
     pub aot_left_never: Option<u64>,
     /// Same `exits_everywhere` build with `LUAGEE_AOT_LEAVE=1`, default and second hash seeds (isolates deopt leaving).
     pub aot_left_seed_a: Option<u64>,

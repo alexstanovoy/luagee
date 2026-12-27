@@ -508,14 +508,22 @@ impl Rng {
 fn synth_program(seed: u64) -> String {
     let mut rng = Rng(seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut src = String::from(
-        "local a, b, c = 1, 2, 3\nlocal t = { 4, 2, 7, 1, 5 }\nlocal s = (\"xy\"):rep(22)\n",
+        "local bufmod = require(\"string.buffer\")\n\
+         local a, b, c = 1, 2, 3\n\
+         local t = { 4, 2, 7, 1, 5 }\n\
+         local s = (\"xy\"):rep(22)\n",
     );
     let helper_k = (rng.range(5) + 1) as i64;
     src.push_str(&format!(
-        "local function helper(x, y)\n  local r = (x > 0) and (x * {helper_k} + y) or (y - x)\n  return r, r + 1\nend\n"
+        "local function helper(x, y)\n  local r = (x > 0) and (x * {helper_k} + y) or (y - x)\n  return r, r + 1\nend\n\
+         local function pack_open(...) return {{ ... }} end\n\
+         local obj = setmetatable({{ v = {helper_k} }}, {{\n\
+           __tostring = function(self) return \"O\" .. self.v end,\n\
+           __index = function(self, k) return k == \"z\" and self.v * 2 or nil end,\n\
+         }})\n"
     ));
-    for _ in 0..8 {
-        match rng.range(7) {
+    for _ in 0..10 {
+        match rng.range(12) {
             0 => {
                 let lim = rng.range(8) + 2;
                 let step = rng.range(3) + 1;
@@ -551,8 +559,38 @@ fn synth_program(seed: u64) -> String {
                     "local ok, r = pcall(function() if a % 2 == 0 then error(\"e\") end return a + b end); c = c + (ok and r or 1)\n",
                 );
             }
-            _ => {
+            6 => {
                 src.push_str("local g, n = string.gsub(s, \"xy\", \"Z\", 3); a = a + #g + n\n");
+            }
+            7 => {
+                src.push_str(
+                    "local co = coroutine.create(function(n) local x = { coroutine.yield(n, n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8) } return #x end)\n\
+                     local _, r1 = coroutine.resume(co, a)\n\
+                     local _, r2 = coroutine.resume(co, 1, 2, 3, 4, 5, 6, 7, 8, 9)\n\
+                     b = b + (r1 or 0) + (r2 or 0)\n",
+                );
+            }
+            8 => {
+                src.push_str(
+                    "local p = pack_open(1, 2, 3, 4, 5, 6, 7, 8, 9, a)\n\
+                     c = c + #p + p[#p]\n",
+                );
+            }
+            9 => {
+                src.push_str(
+                    "local bf = bufmod.new(); bf:encode({ a, obj.z, s }); local dec = bf:decode(); a = a + dec[1] + dec[2]\n",
+                );
+            }
+            10 => {
+                src.push_str(
+                    "local sf = string.format(\"%s|%q\", obj, obj); local gi = debug.getinfo(1); b = b + #sf + gi.linedefined\n",
+                );
+            }
+            _ => {
+                src.push_str(
+                    "local okx, vx = xpcall(function() local nil_long_callee_ident_123456 = nil; return nil_long_callee_ident_123456() end, function(e) return #tostring(e) end)\n\
+                     c = c + (okx and 0 or vx)\n",
+                );
             }
         }
     }
@@ -562,7 +600,7 @@ fn synth_program(seed: u64) -> String {
 
 #[test]
 fn aot_compiled_generated_programs_zero_drift_parity() {
-    let programs: Vec<Program> = (1u64..=16)
+    let programs: Vec<Program> = (1u64..=32)
         .map(|seed| Program {
             name: format!("synth_{seed:02}"),
             folder: env!("CARGO_MANIFEST_DIR").into(),
@@ -600,8 +638,10 @@ fn aot_compiled_generated_programs_zero_drift_parity() {
             ("closed_a", closed_batch.run_counting(program, PLAIN)),
             ("closed_b", closed_batch.run_counting(program, SEEDS[1])),
             ("open_a", open_batch.run_counting(program, PLAIN)),
+            ("open_b", open_batch.run_counting(program, SEEDS[1])),
             ("open_gc", open_batch.run_counting(program, STRESS)),
             ("left_a", left_batch.run_counting(program, PLAIN)),
+            ("left_b", left_batch.run_counting(program, SEEDS[1])),
         ];
         for (label, (end, spent)) in checks {
             if ia.difference(&end).is_some() || spent != fa {
@@ -620,4 +660,153 @@ fn aot_compiled_generated_programs_zero_drift_parity() {
     .flatten()
     .collect();
     assert_eq!(failures, Vec::<String>::new());
+}
+
+/// Permanent DoS regression probes verifying exact interp/AOT fuel parity and O(1)/linear cost bounds on:
+/// 1. 1 MiB long-string table key lookups/writes/`next` (must not re-hash or copy the string on every lookup);
+/// 2. 1 MiB `buffer.decode(s)` and `buf:decode()` repeated 1-byte decodes (must not copy unread bytes);
+/// 3. Tight-cap `string.buffer` in-place compaction (`buffer_relocate` billed identically before memmove).
+#[test]
+fn aot_dos_regression_probes_match_fuel_and_stay_fast() {
+    let probes = [
+        (
+            "dos_long_string_key",
+            r#"
+local s1 = string.rep("a", 1024 * 1024)
+local s2 = string.rep("a", 1024 * 1024 - 1) .. "a"
+local t = { [s1] = 1 }
+local miss = {}
+local acc = 0
+for i = 1, 4000 do
+    acc = acc + (t[s2] or 0) + (miss[s1] or 0)
+    t[s1] = i
+    local k = next(t, s1)
+    if k ~= nil then acc = acc + 1 end
+end
+print(acc, t[s1])
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_buffer_decode_1b",
+            r#"
+local buffer = require("string.buffer")
+local s = string.rep("\0", 1024 * 1024)
+local b_cow = buffer.new():set(s)
+local b_own = buffer.new():put(s)
+local n = 0
+for i = 1, 5000 do
+    local ok = pcall(buffer.decode, s)
+    if not ok then n = n + 1 end
+    if b_cow:decode() == nil then n = n + 1 end
+    if b_own:decode() == nil then n = n + 1 end
+end
+print(n)
+"#,
+            Some("500000"),
+            Some("16777216"),
+        ),
+        (
+            "dos_buffer_relocate_near_cap",
+            r#"
+local buffer = require("string.buffer")
+local b = buffer.new()
+local chunk = string.rep("x", 1024)
+for i = 1, 1024 do b:put(chunk) end
+for i = 1, 100 do
+    b:skip(262144)
+    b:put("y")
+    b:put(string.rep("z", 262143))
+end
+print(#b)
+"#,
+            Some("500000"),
+            Some("3145728"),
+        ),
+    ];
+
+    let programs: Vec<Program> = probes
+        .iter()
+        .map(|(name, src, _, _)| Program {
+            name: (*name).to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("{name}.lua"),
+            text: src.as_bytes().to_vec(),
+        })
+        .collect();
+    let closed_opts = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let open_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let closed_batch = Batch::build("dos_probes_closed", &programs, &closed_opts);
+    let open_batch = Batch::build("dos_probes_open", &programs, &open_opts);
+
+    for ((name, _, fuel_lim, mem_lim), program) in probes.iter().zip(&programs) {
+        let budget: u64 = fuel_lim.expect("fuel budget").parse().expect("u64");
+        let memory: usize = mem_lim.expect("memory cap").parse().expect("usize");
+        let limits = luagee::Limits::DEFAULT
+            .with_memory(memory)
+            .with_fuel_per_call(budget)
+            .with_fuel_per_tick(budget);
+        let mut lua = luagee::Lua::new(
+            limits,
+            luagee::Keys {
+                hash: INTERP_SEEDS[0],
+                random: 0,
+            },
+        )
+        .expect("interp");
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = printed.clone();
+        lua.set_print(Box::new(move |bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }));
+        let chunk = lua.load(&program.chunk, &program.text).expect("load");
+        let started = std::time::Instant::now();
+        let (res, i_spent) =
+            lua.call_with_budget(chunk, &[], budget, luagee::Limit::FuelPerCall, false);
+        let i_elapsed = started.elapsed();
+        assert!(
+            i_elapsed < std::time::Duration::from_secs(2),
+            "{name}: interpreter took {i_elapsed:?} for {i_spent} fuel"
+        );
+        let i_oom_or_fuel = match res {
+            Ok(_) => None,
+            Err(luagee::Error::Limit(luagee::Limit::FuelPerCall)) => Some("out of fuel"),
+            Err(other) => panic!("{name}: unexpected interpreter error {other}"),
+        };
+        drop(lua);
+        let i_printed = std::sync::Arc::into_inner(printed)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+
+        let env = [
+            ("LUAGEE_AOT_FUEL", fuel_lim.unwrap()),
+            ("LUAGEE_AOT_MEMORY", mem_lim.unwrap()),
+        ];
+        for (label, batch) in [("closed", &closed_batch), ("open", &open_batch)] {
+            let started = std::time::Instant::now();
+            let (end, spent) = batch.run_counting(program, &env);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{name} ({label}): AOT took {elapsed:?} for {spent} fuel"
+            );
+            assert_eq!(
+                end.error.as_deref(),
+                i_oom_or_fuel,
+                "{name} ({label}): error mismatch"
+            );
+            assert_eq!(end.printed, i_printed, "{name} ({label}): stdout mismatch");
+            assert_eq!(spent, i_spent, "{name} ({label}): fuel mismatch");
+        }
+    }
 }

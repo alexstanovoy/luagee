@@ -3,7 +3,10 @@
 //! Covers both representative real corpus programs (conformance scripts + fast micro-benchmarks) and focused diagnostic
 //! probes for each drift source, explicitly classified into `in_contract` vs `observes_gc`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+use luagee_aot::compile::emit::Options;
 
 use crate::support::Program;
 
@@ -91,11 +94,96 @@ fn inline_probe(
 }
 
 /// Returns the complete deterministic list of process-level corpus entries and diagnostic probes.
+///
+/// Discovers every non-GC in-repo conformance script (`crates/luagee/tests/conformance/*.lua`) and AOT test program
+/// (`crates/luagee_aot/tests/programs/*.lua` plus multi-file modules), alongside representative GC-observing programs,
+/// fast benchmark kernels, and targeted diagnostic probes.
 pub fn entries() -> Vec<Entry> {
     let mut all = Vec::new();
-    all.extend(real_corpus_entries());
+    let mut seen = BTreeSet::new();
+    for entry in real_corpus_entries() {
+        seen.insert(entry.program.name.clone());
+        all.push(entry);
+    }
+    for entry in discovered_non_gc_entries(&seen) {
+        seen.insert(entry.program.name.clone());
+        all.push(entry);
+    }
     all.extend(diagnostic_probes());
     all
+}
+
+/// Explicitly documented exclusions from the strict non-GC parity sweep (kept empty unless a program's output or fuel
+/// legitimately differs by design, such as printing raw object pointer addresses).
+const EXCLUDED_NON_GC: &[(&str, &str)] = &[];
+
+fn is_excluded(name: &str) -> bool {
+    EXCLUDED_NON_GC.iter().any(|(n, _)| *n == name)
+}
+
+fn classify_closed(program: &Program) -> ClosedSupport {
+    let closed_opts = Options {
+        closed: true,
+        ..Options::default()
+    };
+    if program.translate(&closed_opts).is_ok() {
+        ClosedSupport::ClosedCapable
+    } else {
+        ClosedSupport::OpenOnly
+    }
+}
+
+fn discovered_non_gc_entries(already_included: &BTreeSet<String>) -> Vec<Entry> {
+    let root = workspace_root();
+    let mut out = Vec::new();
+
+    // 1. Every non-GC conformance script in `crates/luagee/tests/conformance/*.lua`.
+    let conf_dir = root.join("crates/luagee/tests/conformance");
+    for mut program in Program::all(&conf_dir) {
+        if source_observes_gc(&program.text) {
+            continue;
+        }
+        let display = format!("corpus/conformance/{}", program.name);
+        if already_included.contains(&display) || is_excluded(&display) {
+            continue;
+        }
+        program.name = display;
+        let closed = classify_closed(&program);
+        out.push(Entry {
+            program,
+            contract: ContractClass::InContract,
+            closed,
+            gc_stress: GcStressSupport::Measured,
+        });
+    }
+
+    // 2. Every non-GC AOT program in `crates/luagee_aot/tests/programs/` (single-file and multi-file modules).
+    let prog_dir = root.join("crates/luagee_aot/tests/programs");
+    let mut aot_programs = Program::all(&prog_dir);
+    for multi in ["modules", "circles", "module_order"] {
+        let mut program = Program::read(&prog_dir.join(multi).join("main.lua"));
+        program.name = multi.to_owned();
+        aot_programs.push(program);
+    }
+    for mut program in aot_programs {
+        if source_observes_gc(&program.text) {
+            continue;
+        }
+        let display = format!("corpus/programs/{}", program.name);
+        if already_included.contains(&display) || is_excluded(&display) {
+            continue;
+        }
+        program.name = display;
+        let closed = classify_closed(&program);
+        out.push(Entry {
+            program,
+            contract: ContractClass::InContract,
+            closed,
+            gc_stress: GcStressSupport::Measured,
+        });
+    }
+
+    out
 }
 
 fn real_corpus_entries() -> Vec<Entry> {
@@ -628,6 +716,63 @@ end
 local fail_co = coroutine.create(function() error("co_boom", 0) end)
 local fok, ferr = coroutine.resume(fail_co)
 print(acc, v1, v2, coroutine.status(co_a), coroutine.status(co_b), fok, ferr)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/stdlib_and_recursion_parity",
+            "stdlib_and_recursion_parity.lua",
+            r#"
+-- Covers tostring/print/%s/%q, coroutine multi-return (>= 8), nil-call long names, require/module,
+-- open SETLIST (>= 8), anchored gsub miss on >= 40B string, debug.traceback, and recursion depth parity.
+local obj = setmetatable({}, { __tostring = function() return "OBJ" end })
+print(obj, string.format("%s", obj), string.format("%q", obj))
+
+local function nine() return 1, 2, 3, 4, 5, 6, 7, 8, 9 end
+local co = coroutine.create(function()
+    local a = { coroutine.yield(1, 2, 3, 4, 5, 6, 7, 8, 9) }
+    return unpack(a)
+end)
+local ok1, r1, r2, r3, r4, r5, r6, r7, r8, r9 = coroutine.resume(co)
+local ok2, s1, s2, s3, s4, s5, s6, s7, s8, s9 = coroutine.resume(co, 10, 20, 30, 40, 50, 60, 70, 80, 90)
+print(ok1, r1, r9, ok2, s1, s9)
+print(coroutine.wrap(nine)())
+
+local very_long_nil_callee_name_12345 = nil
+local ok_nil, err_nil = pcall(function() return very_long_nil_callee_name_12345() end)
+print(ok_nil, err_nil:match("very_long_nil_callee_name_12345"))
+
+local bufmod = require("string.buffer")
+local tnew = require("table.new")
+local tclr = require("table.clear")
+local ok_miss, err_miss = pcall(require, "no_such_module_xyz")
+local b = bufmod.new()
+b:put("hi", 42)
+local t = tnew(4, 2)
+t[1] = b:tostring()
+tclr(t)
+print(t[1], ok_miss, err_miss:match("not found"))
+
+local open_list = { nine() }
+print(#open_list, open_list[1], open_list[9])
+
+local long_hay = string.rep("abcdefghij", 8)
+local out_g, cnt_g = long_hay:gsub("^k", function() return "Z" end)
+print(#out_g, cnt_g)
+
+local function tb_inner() return debug.traceback("msg_tb", 1) end
+local tb = tb_inner()
+print(tb:match("msg_tb") ~= nil, tb:match("stack traceback:") ~= nil)
+
+local function recurse() return 1 + recurse() end
+local function tail_entry() return recurse() end
+local ok_tail, err_tail = pcall(tail_entry)
+local idx_t = setmetatable({}, { __index = function(self, k) return self[k] end })
+local ok_idx, err_idx = pcall(function() return idx_t.x end)
+local function gsub_rec(s) return string.gsub(s, "a", gsub_rec) end
+local ok_gsub, err_gsub = pcall(gsub_rec, "a")
+print(ok_tail, err_tail:match("stack overflow"), ok_idx, err_idx:match("stack overflow"), ok_gsub, err_gsub:match("stack overflow"))
 "#,
             InContract,
             ClosedCapable,

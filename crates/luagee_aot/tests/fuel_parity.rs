@@ -319,8 +319,8 @@ fn cross_engine_fuel_parity_and_drift_harness() {
     );
 
     assert!(
-        report.in_contract.total >= 25,
-        "expected broad in_contract coverage, got {}",
+        report.in_contract.total >= 175,
+        "expected full in_contract coverage, got {}",
         report.in_contract.total
     );
     assert!(
