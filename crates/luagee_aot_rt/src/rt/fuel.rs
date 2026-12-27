@@ -83,6 +83,40 @@ impl Vm {
         Ok(())
     }
 
+    /// Tries to deduct `trips * per_iter` fuel upfront for a sound counted loop.
+    ///
+    /// Returns `true` and deducts the total when it fits in `self.fuel.left()`; otherwise leaves `self.fuel`
+    /// unchanged and returns `false` so the caller can either fall back to per-iteration metering (when the loop
+    /// writes observable state) or exhaust immediately.
+    #[inline(always)]
+    pub fn try_burn_batch(&mut self, trips: u64, per_iter: u64) -> bool {
+        if !FUEL || trips == 0 {
+            return true;
+        }
+        let Some(total) = trips.checked_mul(per_iter) else {
+            return false;
+        };
+        let left = self.fuel.left();
+        if left < 0 {
+            return false;
+        }
+        if total <= left as u64 {
+            self.fuel.fill(left - total as i64);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Exhausts all remaining fuel and returns `FuelPerCall` (used by sound counted-loop batching when a
+    /// non-observable loop cannot pay for all trips).
+    #[cold]
+    #[inline(never)]
+    pub fn exhaust_fuel(&mut self) -> super::error::Thrown {
+        self.fuel.fill(0);
+        self.end(Limit::FuelPerCall)
+    }
+
     /// Counts work done whether or not there is enough left: if there was not, the next [`Vm::burn`] fails.
     #[inline(always)]
     pub(crate) fn spend(&self, units: impl Units) {

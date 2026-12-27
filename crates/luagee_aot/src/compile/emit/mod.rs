@@ -1496,26 +1496,95 @@ impl Emit<'_, '_> {
         } else {
             format!("while num::for_in_range({counter}, {to}, {by})")
         };
-        let ty = self.place(self.flow.vars[var]).clone();
+        let var_ty = self.place(self.flow.vars[var]).clone();
         let controls = [&counter, &to, &by].map(|code| self.encode(code, repr));
         self.note_control(id, controls);
         let early = self.read_early(&[var], None, body);
-        self.looped(&head, |p| {
-            let depth = p.scope.len();
-            p.declare(
-                var,
-                Val {
-                    code: counter.clone(),
-                    repr,
-                    ty,
-                },
-            );
-            if p.statements(&body.statements) {
-                p.round(id);
-                p.line(&format!("{counter} += {by};"));
+        let emit_loop = |p: &mut Self, skip_entry_burn: bool| {
+            let var_ty = var_ty.clone();
+            let stats = if skip_entry_burn {
+                &body.statements[1..]
+            } else {
+                &body.statements[..]
+            };
+            p.looped(&head, |p| {
+                let depth = p.scope.len();
+                p.declare(
+                    var,
+                    Val {
+                        code: counter.clone(),
+                        repr,
+                        ty: var_ty,
+                    },
+                );
+                if p.statements(stats) {
+                    p.round(id);
+                    p.line(&format!("{counter} += {by};"));
+                }
+                p.scope.truncate(depth);
+            });
+        };
+        if self.options.fuel
+            && !endless
+            && let Some((iter_cost, writes_observable)) = self.batchable_for_body(var, body, id)
+        {
+            self.text.vm = true;
+            self.text.throws = true;
+            let static_exact_nonzero = int
+                && !start.ty.is_bottom()
+                && !limit.ty.is_bottom()
+                && !step.ty.is_bottom()
+                && start.ty.num.is_exact()
+                && limit.ty.num.is_exact()
+                && step.ty.num.is_exact()
+                && (step.ty.num.lo > 0.0 || step.ty.num.hi < 0.0);
+            if static_exact_nonzero {
+                let trips = format!("num::for_trips_exact({counter}, {to}, {by})");
+                if writes_observable {
+                    self.line(&format!(
+                        "if vm.try_burn_batch({trips}, {iter_cost}_u64) {{"
+                    ));
+                    emit_loop(self, true);
+                    self.line("} else {");
+                    emit_loop(self, false);
+                    self.line("}");
+                } else {
+                    self.line(&format!(
+                        "if !vm.try_burn_batch({trips}, {iter_cost}_u64) {{ return Err(vm.exhaust_fuel()); }}"
+                    ));
+                    emit_loop(self, true);
+                }
+            } else {
+                let trips_fn = if int {
+                    "for_trips_int"
+                } else {
+                    "for_trips_float"
+                };
+                if writes_observable {
+                    self.line(&format!(
+                        "if num::{trips_fn}({counter}, {to}, {by}).is_some_and(|trips| vm.try_burn_batch(trips, {iter_cost}_u64)) {{"
+                    ));
+                    emit_loop(self, true);
+                    self.line("} else {");
+                    emit_loop(self, false);
+                    self.line("}");
+                } else {
+                    self.line(&format!("match num::{trips_fn}({counter}, {to}, {by}) {{"));
+                    self.line(&format!(
+                        "Some(trips) if vm.try_burn_batch(trips, {iter_cost}_u64) => {{"
+                    ));
+                    emit_loop(self, true);
+                    self.line("}");
+                    self.line("Some(_) => return Err(vm.exhaust_fuel()),");
+                    self.line("None => {");
+                    emit_loop(self, false);
+                    self.line("}");
+                    self.line("}");
+                }
             }
-            p.scope.truncate(depth);
-        });
+        } else {
+            emit_loop(self, false);
+        }
         self.early.truncate(early);
         if endless {
             // A limit farther away than integers are counted to was not reached.
@@ -1525,6 +1594,151 @@ impl Emit<'_, '_> {
                 "if {counter}.abs() > num::COUNTED {{ return Err(vm.endless({site})); }}"
             ));
         }
+    }
+
+    /// Returns `Some((iter_cost, writes_observable))` when a numeric `for` body satisfies every §3.5 safety invariant
+    /// for sound counted-loop fuel batching: fixed per-iteration cost `iter_cost`, no calls, no metamethod-capable or
+    /// raising operations, no `break`/`goto`/`return`/inner loops, no allocations, and no data-dependent fuel charges.
+    fn batchable_for_body(&self, var: VarId, body: &Block, id: usize) -> Option<(u32, bool)> {
+        let (&Stat::Burn(iter_cost), rest) = body.statements.split_first()? else {
+            return None;
+        };
+        if iter_cost == 0
+            || self.plan.polls.contains(&id)
+            || self.may_leave(body)
+            || self.plan.vars[var].store == Store::Cell
+            || !self.is_batchable_stats(rest)
+        {
+            return None;
+        }
+        let writes_observable =
+            self.plan.vars[var].store != Store::Local || self.writes_observable_stats(rest);
+        Some((iter_cost, writes_observable))
+    }
+
+    fn is_batchable_stats(&self, stats: &[Stat]) -> bool {
+        stats.iter().all(|s| match s {
+            Stat::Local { vars, values } => {
+                vars.iter().all(|v| self.plan.vars[*v].store != Store::Cell)
+                    && values.iter().all(|e| self.is_batchable_expr(e))
+            }
+            Stat::Assign {
+                targets, values, ..
+            } => {
+                values.iter().all(|e| self.is_batchable_expr(e))
+                    && targets.iter().all(|t| match &t.kind {
+                        Kind::Var(_) => true,
+                        Kind::Global(name) => {
+                            let env = self.environment();
+                            !self.has_own_globals(self.cur)
+                                && !self.has_metas(env)
+                                && !self.flow.may_be_strange(env)
+                                && self.plan.globals.contains_key(name)
+                        }
+                        _ => false,
+                    })
+            }
+            Stat::Do(inner) => self.is_batchable_stats(&inner.statements),
+            Stat::If { arms, otherwise } => {
+                arms.iter().all(|(cond, body, else_diff)| {
+                    *else_diff == 0
+                        && self.is_batchable_expr(cond)
+                        && self.is_batchable_stats(&body.statements)
+                }) && otherwise
+                    .as_ref()
+                    .is_none_or(|b| self.is_batchable_stats(&b.statements))
+            }
+            Stat::Burn(0) => true,
+            _ => false,
+        })
+    }
+
+    fn is_batchable_expr(&self, e: &Expr) -> bool {
+        let ty = |e: &Expr| &self.flow.types[e.id];
+        match &e.kind {
+            Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) | Kind::Var(_) => true,
+            Kind::Global(name) => {
+                let env = self.environment();
+                !self.plan.calls.contains_key(&e.id)
+                    && !self.has_own_globals(self.cur)
+                    && !self.has_metas(env)
+                    && !self.flow.may_be_strange(env)
+                    && self.plan.globals.contains_key(name)
+            }
+            Kind::Index(o, k) => {
+                !self.plan.calls.contains_key(&e.id)
+                    && !ty(o).is_bottom()
+                    && ty(o).only(ty::TABLE)
+                    && !self.has_metas(ty(o))
+                    && !self.flow.may_be_strange(ty(o))
+                    && self.is_batchable_expr(o)
+                    && self.is_batchable_expr(k)
+            }
+            Kind::Binary(op, a, b) => {
+                if !self.is_batchable_expr(a) || !self.is_batchable_expr(b) {
+                    return false;
+                }
+                match op {
+                    super::hir::BinOp::Eq | super::hir::BinOp::Ne => {
+                        let short_str = |t: &Ty| {
+                            t.strings().is_some_and(|all| {
+                                all.iter().all(|s| s.len() <= crate::rt::INTERNED)
+                            })
+                        };
+                        let long_str_eq = ty(a).has(STR)
+                            && ty(b).has(STR)
+                            && !short_str(ty(a))
+                            && !short_str(ty(b));
+                        !self.plan.calls.contains_key(&e.id)
+                            && !long_str_eq
+                            && !(self.has_metas(ty(a)) && self.has_metas(ty(b)))
+                    }
+                    _ => {
+                        !ty(a).is_bottom()
+                            && !ty(b).is_bottom()
+                            && ty(a).only(NUM)
+                            && ty(b).only(NUM)
+                    }
+                }
+            }
+            Kind::Not(a) | Kind::One(a) => self.is_batchable_expr(a),
+            Kind::Neg(a) => !ty(a).is_bottom() && ty(a).only(NUM) && self.is_batchable_expr(a),
+            Kind::Len(a) => {
+                !ty(a).is_bottom() && ty(a).only(ty::TABLE | STR) && self.is_batchable_expr(a)
+            }
+            Kind::And(a, b, rhs_fuel) | Kind::Or(a, b, rhs_fuel) => {
+                *rhs_fuel == 0 && self.is_batchable_expr(a) && self.is_batchable_expr(b)
+            }
+            Kind::Dots
+            | Kind::Func(_)
+            | Kind::Table(_)
+            | Kind::Call(..)
+            | Kind::Method(..)
+            | Kind::Concat(_) => false,
+        }
+    }
+
+    /// Whether a batchable loop body writes any state observable after `OutOfFuel` (globals, tables, statics, or cells).
+    fn writes_observable_stats(&self, stats: &[Stat]) -> bool {
+        stats.iter().any(|s| match s {
+            Stat::Local { vars, .. } => vars
+                .iter()
+                .any(|v| self.plan.vars[*v].store != Store::Local),
+            Stat::Assign { targets, .. } => targets.iter().any(|t| match &t.kind {
+                Kind::Var(v) => self.plan.vars[*v].store != Store::Local,
+                Kind::Global(_) | Kind::Index(..) => true,
+                _ => false,
+            }),
+            Stat::Do(inner) => self.writes_observable_stats(&inner.statements),
+            Stat::If { arms, otherwise } => {
+                arms.iter()
+                    .any(|(_, b, _)| self.writes_observable_stats(&b.statements))
+                    || otherwise
+                        .as_ref()
+                        .is_some_and(|b| self.writes_observable_stats(&b.statements))
+            }
+            _ => false,
+        })
     }
 
     /// Whether any call inside a loop can collect: what the loop holds needs the shadow stack.

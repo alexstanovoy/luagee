@@ -165,3 +165,114 @@ pub fn max(a: f64, b: f64) -> f64 {
 pub fn min(a: f64, b: f64) -> f64 {
     if a > b { b } else { a }
 }
+
+/// Exact trip count for an integer numeric `for` loop whose bounds are statically proven exact integers
+/// (`|start|, |limit|, |step| <= EXACT < 2^53`) with `step != 0`.
+#[inline(always)]
+pub fn for_trips_exact(start: i64, limit: i64, step: i64) -> u64 {
+    debug_assert!(step != 0);
+    let (s, l, d) = (i128::from(start), i128::from(limit), i128::from(step));
+    if d > 0 {
+        if s > l {
+            0
+        } else {
+            (((l - s) as u128) / (d as u128) + 1) as u64
+        }
+    } else if s < l {
+        0
+    } else {
+        (((s - l) as u128) / ((-d) as u128) + 1) as u64
+    }
+}
+
+/// Exact trip count for an integer numeric `for` loop when all bounds and the exit counter stay strictly below `2^53`
+/// and `step != 0`; returns `None` otherwise so callers fall back to per-iteration metering.
+#[inline(always)]
+pub fn for_trips_int(start: i64, limit: i64, step: i64) -> Option<u64> {
+    const MAX_EXACT: i128 = 1_i128 << 53;
+    let (s, l, d) = (i128::from(start), i128::from(limit), i128::from(step));
+    if d == 0 || s.abs() >= MAX_EXACT || l.abs() >= MAX_EXACT || d.abs() >= MAX_EXACT {
+        return None;
+    }
+    if d > 0 {
+        if s > l {
+            return Some(0);
+        }
+        let trips = ((l - s) as u128) / (d as u128) + 1;
+        let exit = s + (trips as i128) * d;
+        if exit.abs() >= MAX_EXACT {
+            return None;
+        }
+        u64::try_from(trips).ok()
+    } else {
+        if s < l {
+            return Some(0);
+        }
+        let trips = ((s - l) as u128) / ((-d) as u128) + 1;
+        let exit = s + (trips as i128) * d;
+        if exit.abs() >= MAX_EXACT {
+            return None;
+        }
+        u64::try_from(trips).ok()
+    }
+}
+
+/// Exact trip count for a floating-point numeric `for` loop when all three bounds are exact integers strictly below
+/// `2^53` and `step != 0`. Fractional steps (such as `0.1`), `0.0`/`-0.0`, NaNs, infinities, and bounds at or above
+/// `2^53` return `None`.
+#[inline(always)]
+pub fn for_trips_float(start: f64, limit: f64, step: f64) -> Option<u64> {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if !start.is_finite()
+        || !limit.is_finite()
+        || !step.is_finite()
+        || step == 0.0
+        || start.trunc() != start
+        || limit.trunc() != limit
+        || step.trunc() != step
+        || start.abs() >= MAX_EXACT
+        || limit.abs() >= MAX_EXACT
+        || step.abs() >= MAX_EXACT
+    {
+        return None;
+    }
+    for_trips_int(start as i64, limit as i64, step as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_trips_handles_positive_negative_zero_trip_fractional_and_2p53_boundaries() {
+        assert_eq!(for_trips_int(1, 10, 1), Some(10));
+        assert_eq!(for_trips_int(1, 10, 3), Some(4));
+        assert_eq!(for_trips_int(10, 1, -3), Some(4));
+        assert_eq!(for_trips_int(10, 1, 1), Some(0));
+        assert_eq!(for_trips_int(1, 10, -1), Some(0));
+        assert_eq!(for_trips_int(5, 5, 1), Some(1));
+        assert_eq!(for_trips_int(5, 5, -1), Some(1));
+        assert_eq!(for_trips_int(1, 10, 0), None);
+        assert_eq!(for_trips_int(10, 1, 0), None);
+
+        let max_exact: i64 = 1_i64 << 53;
+        // Reaching 2^53 on exit must return None (f64 rounds 2^53 + 1 to 2^53).
+        assert_eq!(for_trips_int(max_exact - 2, max_exact - 1, 1), None);
+        assert_eq!(for_trips_int(max_exact - 3, max_exact - 2, 1), Some(2));
+        assert_eq!(for_trips_int(-max_exact + 2, -max_exact + 1, -1), None);
+        assert_eq!(for_trips_int(-max_exact + 3, -max_exact + 2, -1), Some(2));
+        assert_eq!(for_trips_int(i64::MIN, i64::MAX, 1), None);
+
+        // Fractional steps and non-integers must be excluded.
+        assert_eq!(for_trips_float(1.0, 2.0, 0.1), None);
+        assert_eq!(for_trips_float(1.0, 10.5, 1.0), None);
+        assert_eq!(for_trips_float(1.5, 10.0, 1.0), None);
+        assert_eq!(for_trips_float(1.0, 10.0, 0.0), None);
+        assert_eq!(for_trips_float(1.0, 10.0, -0.0), None);
+        assert_eq!(for_trips_float(f64::NAN, 10.0, 1.0), None);
+        assert_eq!(for_trips_float(1.0, f64::INFINITY, 1.0), None);
+        assert_eq!(for_trips_float(1.0, 10.0, 1.0), Some(10));
+        assert_eq!(for_trips_float(10.0, 1.0, -2.0), Some(5));
+        assert_eq!(for_trips_float(10.0, 1.0, 1.0), Some(0));
+    }
+}

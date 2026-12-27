@@ -845,3 +845,219 @@ print(sum)
         "table.clone(4096) + 1 insert x200 spent {spent} fuel (expected < 5,000,000)"
     );
 }
+
+#[test]
+fn counted_loop_batching_elides_inner_burn_and_guards_observable_state() {
+    let options = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+
+    // Pure local counted loop: upfront `try_burn_batch` + `exhaust_fuel`, zero `vm.burn` inside the hot loop.
+    let pure_src = "\
+local function sum(n)
+    local s = 0
+    for i = 1, n do
+        s = s + i
+    end
+    return s
+end
+print(sum(100))
+";
+    let pure = Program {
+        name: "batch_pure".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "batch_pure.lua".to_owned(),
+        text: pure_src.as_bytes().to_vec(),
+    };
+    let pure_rs = pure.translate(&options).expect("pure loop translates");
+    assert!(
+        pure_rs.contains("vm.try_burn_batch(") && pure_rs.contains("vm.exhaust_fuel()"),
+        "expected upfront batch + exhaust_fuel for pure counted loop:\n{pure_rs}"
+    );
+    // Main chunk entry + function entry + trailing `return s` = 3 burns (0 inside the `for` loop).
+    assert_eq!(
+        pure_rs.matches("vm.burn(").count(),
+        3,
+        "pure counted loop should not emit an inner vm.burn:\n{pure_rs}"
+    );
+
+    // State-writing counted loop (captured numeric upvalue): upfront `try_burn_batch` + fallback metered loop
+    // (no immediate `exhaust_fuel`), so exhaustion stops on the exact same iteration and state.
+    let obs_src = "\
+local s = 0
+local function add(n)
+    for i = 1, n do
+        s = s + i
+    end
+    return s
+end
+print(add(100))
+";
+    let obs = Program {
+        name: "batch_observable".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "batch_observable.lua".to_owned(),
+        text: obs_src.as_bytes().to_vec(),
+    };
+    let obs_rs = obs.translate(&options).expect("observable loop translates");
+    assert!(
+        obs_rs.contains("vm.try_burn_batch(") && !obs_rs.contains("vm.exhaust_fuel()"),
+        "expected upfront batch with metered fallback for observable loop:\n{obs_rs}"
+    );
+    // Global whose type includes `nil` (`G = 0; G = G + i`) can raise `not_number`, so batching must decline it.
+    let maybe_raise_src = "G = 0\nfor i = 1, 100 do G = G + i end\nprint(G)\n";
+    let maybe_raise = Program {
+        name: "batch_maybe_raise".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "batch_maybe_raise.lua".to_owned(),
+        text: maybe_raise_src.as_bytes().to_vec(),
+    };
+    let maybe_raise_rs = maybe_raise
+        .translate(&options)
+        .expect("maybe-raising loop translates");
+    assert!(
+        !maybe_raise_rs.contains("vm.try_burn_batch("),
+        "loop with potentially raising global arithmetic must not be batched:\n{maybe_raise_rs}"
+    );
+}
+
+#[test]
+fn counted_loop_batching_exact_parity_and_budget_sweep() {
+    let cases: [(&str, &str); 9] = [
+        (
+            "pos_step",
+            "local s = 0; for i = 1, 15, 2 do s = s + i * 3 end; print(s)",
+        ),
+        (
+            "neg_step",
+            "local s = 0; for i = 15, 1, -3 do s = s + i end; print(s)",
+        ),
+        (
+            "zero_trip",
+            "local s = 7; for i = 10, 1, 1 do s = s + i end; print(s)",
+        ),
+        (
+            "dynamic_bounds",
+            "local function f(a, b, d) local s = 0; for i = a, b, d do s = s + i end; return s end; print(f(1, 10, 1), f(10, 1, -2), f(5, 1, 1))",
+        ),
+        (
+            "near_2p53_exact",
+            "local base = 2^53 - 5; local n = 0; for i = base, base + 2, 1 do n = n + 1 end; print(n)",
+        ),
+        (
+            "cross_2p53_fallback",
+            "local base = 2^53 - 2; local n = 0; for i = base, base + 1, 1 do n = n + 1 end; print(n)",
+        ),
+        (
+            "fractional_step_excluded",
+            "local n = 0; for i = 1, 2, 0.1 do n = n + 1 end; print(n)",
+        ),
+        (
+            "balanced_if_inside",
+            "local s = 0; for i = 1, 12 do if i % 2 == 0 then s = s + i else s = s - i end end; print(s)",
+        ),
+        (
+            "writes_global_and_upvalue",
+            "G = 0; local u = 0; local function peek() return u end; for i = 1, 12 do G = G + i; u = u + 2 end; print(G, peek())",
+        ),
+    ];
+
+    let programs: Vec<Program> = cases
+        .iter()
+        .map(|&(name, src)| Program {
+            name: format!("batch_{name}"),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("batch_{name}.lua"),
+            text: src.as_bytes().to_vec(),
+        })
+        .collect();
+
+    let closed_opts = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let open_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let closed_batch = Batch::build("batch_sweep_closed", &programs, &closed_opts);
+    let open_batch = Batch::build("batch_sweep_open", &programs, &open_opts);
+    let left_batch = Batch::build_left("batch_sweep_left", &programs, &open_opts);
+
+    for program in &programs {
+        let (interp_end, exact_cost) =
+            program.interpret_counting_with_hash(support::INTERP_SEEDS[0]);
+        assert_eq!(
+            interp_end.error, None,
+            "{} failed in interpreter: {:?}",
+            program.name, interp_end.error
+        );
+        // Verify fractional step runs exact Lua 5.1 IEEE-754 count (10 iterations, not 11).
+        if program.name == "batch_fractional_step_excluded" {
+            assert_eq!(interp_end.printed, b"10\n");
+        }
+
+        // Sweep every single budget from 0 through exact_cost inclusive across all 4 engines.
+        let budgets: Vec<u64> = (0..=exact_cost).collect();
+        let failures: Vec<String> = support::each(&budgets, |&budget| {
+            let lim = budget.to_string();
+            let env_plain = [("LUAGEE_AOT_FUEL", lim.as_str())];
+            let env_left = [("LUAGEE_AOT_FUEL", lim.as_str()), ("LUAGEE_AOT_LEAVE", "1")];
+
+            let (i_end, i_spent) = program.interpret_with_fuel_budget(budget);
+            let (c_end, c_spent) = closed_batch.run_counting(program, &env_plain);
+            let (o_end, o_spent) = open_batch.run_counting(program, &env_plain);
+            let (l_end, l_spent) = left_batch.run_counting(program, &env_left);
+
+            let expect_ok = budget == exact_cost;
+            if expect_ok {
+                if i_end.error.is_some() || i_spent != exact_cost {
+                    return Some(format!(
+                        "{} b={budget}: expected ok with spent={exact_cost}, got ({:?}, {i_spent})",
+                        program.name, i_end.error
+                    ));
+                }
+            } else if !i_end
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("out of fuel"))
+                || i_spent != budget
+            {
+                return Some(format!(
+                    "{} b={budget}: expected out of fuel with spent={budget} below exact_cost={exact_cost}, got ({:?}, {i_spent})",
+                    program.name, i_end.error
+                ));
+            }
+            for (label, end, spent) in [
+                ("closed", &c_end, c_spent),
+                ("open", &o_end, o_spent),
+                ("left", &l_end, l_spent),
+            ] {
+                let status_matches = if expect_ok {
+                    end.error.is_none()
+                } else {
+                    end.error.as_deref() == Some("out of fuel")
+                };
+                if !status_matches || end.printed != i_end.printed || spent != i_spent {
+                    return Some(format!(
+                        "{} b={budget} {label}: interp=({:?},{:?},{i_spent}) vs {label}=({:?},{:?},{spent})",
+                        program.name,
+                        String::from_utf8_lossy(&i_end.printed),
+                        i_end.error,
+                        String::from_utf8_lossy(&end.printed),
+                        end.error
+                    ));
+                }
+            }
+            None
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(failures, Vec::<String>::new(), "{}", program.name);
+    }
+}

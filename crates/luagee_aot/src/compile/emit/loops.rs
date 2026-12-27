@@ -19,7 +19,7 @@ use super::parts::{Part, Piece, names};
 const MOST: usize = 6;
 
 /// Operations and fields of the state that neither touch the items of a table nor run code that could.
-const PLAIN: [&str; 62] = [
+const PLAIN: [&str; 64] = [
     "arg",
     "args",
     "assertion",
@@ -35,6 +35,7 @@ const PLAIN: [&str; 62] = [
     "eq_raw",
     "eq_str",
     "error_value",
+    "exhaust_fuel",
     "extend_fixed",
     "fail_on",
     "field",
@@ -81,6 +82,7 @@ const PLAIN: [&str; 62] = [
     "table_in",
     "table_of",
     "top",
+    "try_burn_batch",
     "word_arg",
 ];
 

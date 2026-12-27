@@ -166,9 +166,31 @@ impl Program {
         keys: luagee::Keys,
         stress: luagee::GcStress,
     ) -> (Ended, u64) {
-        let limits = limits
-            .with_fuel_per_call(1 << 40)
-            .with_fuel_per_tick(1 << 40);
+        self.interpret_with_budget_keys_and_stress(limits, keys, stress, 1 << 40)
+    }
+
+    /// Runs it on the interpreter with an exact fuel budget `budget` and default SipHash key.
+    pub fn interpret_with_fuel_budget(&self, budget: u64) -> (Ended, u64) {
+        self.interpret_with_budget_keys_and_stress(
+            luagee::Limits::DEFAULT,
+            luagee::Keys {
+                hash: INTERP_SEEDS[0],
+                random: 0,
+            },
+            luagee::GcStress::Off,
+            budget,
+        )
+    }
+
+    /// Runs it on the interpreter under explicit limits, hash/random keys, GC stress mode, and exact fuel budget.
+    pub fn interpret_with_budget_keys_and_stress(
+        &self,
+        limits: luagee::Limits,
+        keys: luagee::Keys,
+        stress: luagee::GcStress,
+        budget: u64,
+    ) -> (Ended, u64) {
+        let limits = limits.with_fuel_per_call(budget).with_fuel_per_tick(budget);
         let mut lua = luagee::Lua::new(limits, keys).expect("an interpreter");
         if stress != luagee::GcStress::Off {
             lua.set_gc_stress(stress);
@@ -184,7 +206,7 @@ impl Program {
         );
         let ended = lua.exec(&self.chunk, &self.text);
         let error = ended.err().map(|error| first_line(&error.to_string()));
-        let spent = (1 << 40) - lua.tick_fuel_left();
+        let spent = budget - lua.tick_fuel_left();
         drop(lua);
         let printed = Arc::into_inner(printed)
             .expect("the interpreter is gone")
