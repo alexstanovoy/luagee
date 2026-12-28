@@ -493,7 +493,7 @@ pub struct Cold {
     /// Bytes of native stack reserved per unit of `d`'s upper half (`0` when disabled).
     pub(crate) stack_unit: usize,
     /// OS thread whose stack `stack_floor` belongs to (`None` when disabled).
-    stack_thread: Option<std::thread::ThreadId>,
+    stack_thread: Option<StackThread>,
     until_left: u32,
     pub(crate) explaining: explain::Explaining,
     /// The class of the tables that the library makes in the call under way, when its caller knows one; or that the
@@ -832,7 +832,7 @@ impl Vm {
             } else {
                 self.x.stack_floor = floor;
                 self.x.stack_unit = unit;
-                self.x.stack_thread = Some(std::thread::current().id());
+                self.x.stack_thread = Some(this_thread());
             }
         }
         prev
@@ -854,7 +854,7 @@ impl Vm {
             let here = std::ptr::from_ref(&here).addr();
             let margin = bytes / 20;
             let room = bytes - margin;
-            let thread = std::thread::current().id();
+            let thread = this_thread();
             let same_stack = prev.floor != 0
                 && prev.thread == Some(thread)
                 && (prev.floor.saturating_sub(margin)..=prev.floor.saturating_add(room))
@@ -1193,12 +1193,29 @@ impl Vm {
     }
 }
 
+/// The thread this runs on. Without the feature `send` a state never leaves its thread, so there is nothing to ask.
+#[inline(always)]
+fn this_thread() -> StackThread {
+    #[cfg(feature = "send")]
+    return std::thread::current().id();
+    #[cfg(not(feature = "send"))]
+    StackThread
+}
+
+#[cfg(feature = "send")]
+type StackThread = std::thread::ThreadId;
+
+/// The only thread there is for a state without the feature `send`.
+#[cfg(not(feature = "send"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StackThread;
+
 /// Saved native stack floor state for restoration across nested calls and thread hops.
 #[derive(Clone, Copy)]
 pub(crate) struct StackGuard {
     floor: usize,
     unit: usize,
-    thread: Option<std::thread::ThreadId>,
+    thread: Option<StackThread>,
 }
 
 /// Bytes of native stack charged per unit of `d`'s upper half (7/8 of `per_call / CALL`),
