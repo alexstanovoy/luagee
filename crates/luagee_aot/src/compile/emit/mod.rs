@@ -1791,9 +1791,12 @@ impl Emit<'_, '_> {
     ) {
         // One that may be left in the middle needs an iterator the evaluator can go on with.
         let whole = !self.may_leave(body);
-        if let Some((s, next_call, vals)) = whole
-            .then(|| self.gmatch_loop(values, vars.len()))
-            .flatten()
+        if let Some(pattern::GmatchLoop {
+            subject: s,
+            next_call,
+            vars: vals,
+            trailing,
+        }) = whole.then(|| self.gmatch_loop(values, vars)).flatten()
         {
             let kept = self.hidden.len();
             match self.body_collects(body) {
@@ -1804,8 +1807,14 @@ impl Emit<'_, '_> {
                 p.burn(luagee_syntax::fuel::GENERIC_FOR_STEP_COST);
                 p.line(&format!("let Some(f) = {next_call} else {{ break; }};"));
                 let depth = p.scope.len();
-                for (&var, val) in vars.iter().zip(vals) {
+                for (&var, (pre, val)) in vars.iter().zip(vals) {
+                    if let Some(stmt) = pre {
+                        p.line(&stmt);
+                    }
                     p.declare(var, val);
+                }
+                for stmt in trailing {
+                    p.line(&stmt);
                 }
                 if p.statements(&body.statements) {
                     p.round(id);

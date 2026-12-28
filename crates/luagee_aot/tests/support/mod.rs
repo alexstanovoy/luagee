@@ -10,6 +10,16 @@ use luagee_aot::compile::emit::Options;
 use luagee_aot::compile::project::Build;
 use luagee_aot::compile::{Folders, Source, compile};
 
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "shared across integration test targets"
+)]
+#[path = "../../../luagee/tests/support/gc.rs"]
+mod gc;
+
+pub use gc::source_observes_gc;
+
 /// A hang guard only: no program comes near it.
 const DEADLINE: Duration = Duration::from_secs(300);
 /// The Rust stack the compiler and the interpreter run on.
@@ -647,12 +657,7 @@ pub fn check_left_everywhere(name: &str, programs: &[Program]) {
         let spent = batch
             .run_counting(program, &[("LUAGEE_AOT_LEAVE", &never)])
             .1;
-        let observes_gc = {
-            let text = String::from_utf8_lossy(&program.text);
-            ["collectgarbage", "gcinfo", "newproxy", "__gc", "__mode"]
-                .iter()
-                .any(|token| text.contains(token))
-        };
+        let observes_gc = source_observes_gc(&program.text);
         let differs = |every: &str| {
             let (other, units) = batch.run_counting(program, &[("LUAGEE_AOT_LEAVE", every)]);
             let what = ended.difference(&other);

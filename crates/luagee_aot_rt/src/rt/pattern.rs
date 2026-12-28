@@ -233,10 +233,8 @@ impl Vm {
         s: Value,
         at: &mut usize,
     ) -> R<Option<Found<N>>> {
-        if *at > self.str_len(s) {
-            return Ok(None);
-        }
         let Some(found) = self.find_in::<P, N>(s, *at)? else {
+            *at = self.str_len(s) + 1;
             return Ok(None);
         };
         *at = found.end + usize::from(found.end == found.start);
@@ -291,9 +289,9 @@ impl Vm {
             let Some(found) = found else {
                 break;
             };
-            self.pay(1_u64)?;
             self.add_part(out, s, copied, found.start)?;
             count += 1;
+            self.pay(1_u64)?;
             by(self, out, &found)?;
             (at, copied) = (found.end, found.end);
             if found.end == found.start {

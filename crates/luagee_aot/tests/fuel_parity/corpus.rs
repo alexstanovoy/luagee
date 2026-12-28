@@ -27,18 +27,7 @@ pub enum GcStressSupport {
     SkippedBenchmark,
 }
 
-/// Source tokens that indicate a script observes garbage collection behavior.
-pub const GC_OBSERVATION_TOKENS: [&str; 5] =
-    ["collectgarbage", "gcinfo", "newproxy", "__gc", "__mode"];
-
-/// Returns true iff `source` contains any token indicating GC observation.
-#[must_use]
-pub fn source_observes_gc(source: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(source);
-    GC_OBSERVATION_TOKENS
-        .iter()
-        .any(|token| text.contains(token))
-}
+pub use crate::support::source_observes_gc;
 
 /// One corpus entry or diagnostic probe to measure across engines and modes.
 #[derive(Clone, Debug)]

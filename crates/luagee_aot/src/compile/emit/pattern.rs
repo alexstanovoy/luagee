@@ -9,7 +9,7 @@ use std::fmt::Write;
 use luagee_core::pattern::{AnalyzedOp, AnalyzedPattern, ByteSet, STRAIGHT_STEP_UNITS, op_units};
 
 use super::super::flow::Many;
-use super::super::hir::{Expr, Kind, Name};
+use super::super::hir::{Expr, Kind, Name, VarId};
 use super::super::plan::Repr;
 use super::super::ty::{self, BUILTIN, FUNC, NIL, NUM, STR, TABLE, Ty};
 use super::{Emit, Val, Values, bytes};
@@ -341,6 +341,14 @@ fn print_pattern(analyzed: &AnalyzedPattern, counts: bool, name: &str, text: &[u
     out
 }
 
+/// Lowered pieces of a `for ... in string.gmatch(s, "constant")` loop.
+pub(super) struct GmatchLoop {
+    pub subject: Val,
+    pub next_call: String,
+    pub vars: Vec<(Option<String>, Val)>,
+    pub trailing: Vec<String>,
+}
+
 impl Emit<'_, '_> {
     /// The compiled form of a pattern: its type's name and its shared analysis. `None` if malformed so the runtime
     /// library's lazy matcher reports the error at match time.
@@ -408,7 +416,10 @@ impl Emit<'_, '_> {
             let from = match args.get(2) {
                 Some(from) if !from.ty.only(NIL) => {
                     let from = self.argument(super::library::POSITION, Some(from), 2, site);
-                    format!("vm.offset({s}, {from})")
+                    let off = self.temp();
+                    self.text.vm = true;
+                    self.line(&format!("let {off} = vm.offset({s}, {from});"));
+                    off
                 }
                 _ => "0".to_owned(),
             };
@@ -463,7 +474,10 @@ impl Emit<'_, '_> {
         let from = match args.get(2) {
             Some(from) if !from.ty.only(NIL) => {
                 let from = self.argument(super::library::POSITION, Some(from), 2, site);
-                format!("vm.offset({s}, {from})")
+                let off = self.temp();
+                self.text.vm = true;
+                self.line(&format!("let {off} = vm.offset({s}, {from});"));
+                off
             }
             _ => "0".to_owned(),
         };
@@ -496,8 +510,27 @@ impl Emit<'_, '_> {
                 false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)?"),
             });
         }
+        let mut dropped_copies = Vec::new();
+        if self.options.fuel && kept < codes.len() {
+            let mut idx = if find { 2 } else { 0 };
+            if whole == 1 {
+                if idx >= kept {
+                    dropped_copies.push("vm.pay_copy(f.end - f.start)?;".to_owned());
+                }
+                idx += 1;
+            }
+            for (k, position) in captures.iter().enumerate() {
+                if !position && idx >= kept {
+                    dropped_copies.push(format!(
+                        "vm.pay_copy(f.captures[{k}].1 - f.captures[{k}].0)?;"
+                    ));
+                }
+                idx += 1;
+            }
+        }
         codes.truncate(kept);
-        self.text.throws |= codes.iter().any(|code| code.ends_with('?'));
+        self.text.throws |=
+            codes.iter().any(|code| code.ends_with('?')) || !dropped_copies.is_empty();
         let given = self.temp();
         let list = |codes: &[String]| {
             codes
@@ -505,9 +538,17 @@ impl Emit<'_, '_> {
                 .map(|code| format!("{code}, "))
                 .collect::<String>()
         };
+        let some_arm = if dropped_copies.is_empty() {
+            format!("({})", list(&codes))
+        } else {
+            format!(
+                "{{\nlet _res = ({});\n{}\n_res\n}}",
+                list(&codes),
+                dropped_copies.join("\n")
+            )
+        };
         self.line(&format!(
-            "let {given} = match {found} {{\nSome(f) => ({}),\nNone => ({}),\n}};",
-            list(&codes),
+            "let {given} = match {found} {{\nSome(f) => {some_arm},\nNone => ({}),\n}};",
             "NIL, ".repeat(kept)
         ));
         let vals = (0..kept).map(|i| Val {
@@ -524,6 +565,9 @@ impl Emit<'_, '_> {
     }
 
     fn substitution(&mut self, text: &Name, args: &[Val], id: usize, site: &str) -> Option<Values> {
+        if self.twin && self.plan.suspends(self.flow, id) {
+            return None;
+        }
         let by = args.get(2)?;
         if args.len() > 4
             || by.ty.is_bottom()
@@ -642,12 +686,9 @@ impl Emit<'_, '_> {
         Some(format!("vm.append_mapped(out, {s}, {span}, {map})"))
     }
 
-    /// `for ... in string.gmatch(s, "constant")`: the string, and the code of the loop's head and of its variables.
-    pub(super) fn gmatch_loop(
-        &mut self,
-        values: &[Expr],
-        count: usize,
-    ) -> Option<(Val, String, Vec<Val>)> {
+    /// `for ... in string.gmatch(s, "constant")`: the string, the loop head, each loop variable's
+    /// optional fuel-only copy statement and value, and any trailing uncaptured spans' copy statements.
+    pub(super) fn gmatch_loop(&mut self, values: &[Expr], vars: &[VarId]) -> Option<GmatchLoop> {
         let [call] = values else {
             return None;
         };
@@ -671,36 +712,77 @@ impl Emit<'_, '_> {
         let at = self.temp();
         self.line(&format!("let mut {at} = 0;"));
         let next_call = format!("vm.next_in::<{form}>({code}, &mut {at}){fails}");
-        let mut vals = Vec::new();
+        let mut vals = Vec::with_capacity(vars.len());
         let captures = pattern.captures();
-        for i in 0..count {
-            let (code, ty) = match captures.get(i) {
+        for (i, &var) in vars.iter().enumerate() {
+            let placeless = self.is_placeless(var);
+            let (pre, val_code, ty) = match captures.get(i) {
                 None if i == 0 && captures.is_empty() => {
-                    (format!("vm.slice({code}, f.start, f.end)?"), Ty::STR)
+                    if placeless {
+                        let pre = self
+                            .options
+                            .fuel
+                            .then(|| "vm.pay_copy(f.end - f.start)?;".to_owned());
+                        (pre, "NIL".to_owned(), Ty::STR)
+                    } else {
+                        (None, format!("vm.slice({code}, f.start, f.end)?"), Ty::STR)
+                    }
                 }
-                None => ("NIL".to_owned(), Ty::NIL),
+                None => (None, "NIL".to_owned(), Ty::NIL),
                 Some(true) => (
+                    None,
                     format!("Value::int(f.captures[{i}].0 as i64 + 1)"),
                     Ty::int(1.0, 4_294_967_295.0),
                 ),
-                Some(false) => (
-                    format!("vm.slice({code}, f.captures[{i}].0, f.captures[{i}].1)?"),
-                    Ty::STR,
-                ),
+                Some(false) => {
+                    if placeless {
+                        let pre = self.options.fuel.then(|| {
+                            format!("vm.pay_copy(f.captures[{i}].1 - f.captures[{i}].0)?;")
+                        });
+                        (pre, "NIL".to_owned(), Ty::STR)
+                    } else {
+                        (
+                            None,
+                            format!("vm.slice({code}, f.captures[{i}].0, f.captures[{i}].1)?"),
+                            Ty::STR,
+                        )
+                    }
+                }
             };
-            vals.push(Val {
-                code,
-                repr: Repr::Value,
-                ty,
-            });
+            vals.push((
+                pre,
+                Val {
+                    code: val_code,
+                    repr: Repr::Value,
+                    ty,
+                },
+            ));
         }
-        self.text.throws |= vals.iter().any(|val| val.code.ends_with('?'));
-        let s = Val {
+        let mut trailing = Vec::new();
+        if self.options.fuel {
+            for (i, &position) in captures.iter().enumerate().skip(vars.len()) {
+                if !position {
+                    trailing.push(format!(
+                        "vm.pay_copy(f.captures[{i}].1 - f.captures[{i}].0)?;"
+                    ));
+                }
+            }
+        }
+        self.text.throws |= vals
+            .iter()
+            .any(|(pre, val)| pre.is_some() || val.code.ends_with('?'))
+            || !trailing.is_empty();
+        let subject = Val {
             code,
             repr: Repr::Value,
             ty: Ty::STR,
         };
-        Some((s, next_call, vals))
+        Some(GmatchLoop {
+            subject,
+            next_call,
+            vars: vals,
+            trailing,
+        })
     }
 
     /// The string and constant pattern of a call of `string.gmatch`.

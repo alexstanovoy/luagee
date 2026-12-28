@@ -394,3 +394,126 @@ fn ensure_stack_floor_replaces_other_thread_floor_and_restores_it() {
     assert_eq!(vm.x.stack_unit, 0);
     assert_eq!(vm.x.stack_thread, None);
 }
+
+// --- slotted table scans -------------------------------------------------------------------------------------
+
+static SLOTTED_LAYOUT: [Value; 2] = [Value::short(b"x"), Value::short(b"y")];
+static SLOTTED_ORDER: [u16; 2] = [0, 1];
+static SLOTTED_CLOSED: super::Program = super::Program {
+    layouts: &[&[], &SLOTTED_LAYOUT],
+    orders: &[&[], &SLOTTED_ORDER],
+    order_caps: &[0, 4],
+    ..super::empty_program(true)
+};
+
+#[cfg(feature = "open")]
+static SLOTTED_WATCHED: super::facts::Watched = super::facts::Watched {
+    facts: b"",
+    minding: false,
+    moded: &[],
+    library: &[],
+    code: b"",
+    texts: 0,
+    entries: &[],
+};
+
+#[cfg(feature = "open")]
+static SLOTTED_LOADING: super::dynamic::Loading = super::dynamic::Loading::new(&SLOTTED_WATCHED);
+
+#[cfg(feature = "open")]
+static SLOTTED_OPEN: super::Program = super::Program {
+    layouts: &[&[], &SLOTTED_LAYOUT],
+    orders: &[&[], &SLOTTED_ORDER],
+    order_caps: &[0, 4],
+    loading: Some(&SLOTTED_LOADING),
+    ..super::empty_program(true)
+};
+
+#[test]
+fn slotted_table_isempty_and_isarray_scan_lazily_within_limit_closed() {
+    let mut vm = Vm::new(&SLOTTED_CLOSED, 7);
+    let t = vm.new_table(1);
+    *vm.tables[t.at()].slot_mut(0) = Value::int(1);
+    *vm.tables[t.at()].slot_mut(1) = Value::int(2);
+    let mut keys = Vec::with_capacity(20_000);
+    for i in 1..=20_000 {
+        let k = vm.str(format!("k{i}").as_bytes());
+        vm.put(t, k, Value::int(i)).expect("insert");
+        keys.push(k);
+    }
+
+    // First slotted entry is live: must stop immediately after 1 visit even with limit=4.
+    assert_eq!(vm.table_is_empty(t, 4), Some((false, 1)));
+    assert_eq!(vm.table_is_array(t, 4), Some((false, 1)));
+
+    // Clear both slots and first 100 hash entries: tight limit must terminate early with None.
+    *vm.tables[t.at()].slot_mut(0) = NIL;
+    *vm.tables[t.at()].slot_mut(1) = NIL;
+    for &k in &keys[..100] {
+        vm.put(t, k, NIL).expect("clear prefix");
+    }
+    assert_eq!(vm.table_is_empty(t, 64), None);
+    assert_eq!(vm.table_is_array(t, 64), None);
+    assert_eq!(vm.table_is_empty(t, 200), Some((false, 103)));
+    assert_eq!(vm.table_is_array(t, 200), Some((false, 103)));
+
+    // Clear all remaining keys and add contiguous array elements: array scan still bounded.
+    for &k in &keys[100..] {
+        vm.put(t, k, NIL).expect("clear rest");
+    }
+    vm.put_int(t, 1, Value::int(10)).expect("arr 1");
+    vm.put_int(t, 2, Value::int(20)).expect("arr 2");
+    assert_eq!(vm.table_is_empty(t, 4), Some((false, 1)));
+    assert_eq!(vm.table_is_array(t, 128), None);
+    assert_eq!(vm.table_is_array(t, 25_000), Some((true, 20_004)));
+    vm.collect(&[t]).expect("collect");
+    assert_eq!(vm.held(), vm.measure());
+}
+
+#[cfg(feature = "open")]
+#[test]
+fn slotted_table_isempty_and_isarray_scan_lazily_within_limit_open() {
+    let mut vm = Vm::new(&SLOTTED_OPEN, 7);
+    let t = vm.new_table(1);
+    vm.put(t, Value::short(b"x"), Value::int(1))
+        .expect("slot x");
+    vm.put(t, Value::short(b"y"), Value::int(2))
+        .expect("slot y");
+    let mut keys = Vec::with_capacity(20_000);
+    for i in 1..=20_000 {
+        let k = vm.str(format!("k{i}").as_bytes());
+        vm.put(t, k, Value::int(i)).expect("insert");
+        keys.push(k);
+    }
+
+    // Even with 20,002 entries, repeated calls visit 1 slot each and allocate no temporary Vec.
+    for _ in 0..4_000 {
+        assert_eq!(vm.table_is_empty(t, 4), Some((false, 1)));
+        assert_eq!(vm.table_is_array(t, 4), Some((false, 1)));
+    }
+
+    // Tombstone prefix + dead weak-key scrubbing must still count against `limit`.
+    vm.put(t, Value::short(b"x"), NIL).expect("clear x");
+    vm.put(t, Value::short(b"y"), NIL).expect("clear y");
+    for &k in &keys[..100] {
+        vm.put(t, k, NIL).expect("clear prefix");
+    }
+    let delta = vm.x.orders.scrub_dead_keys(t.at(), &keys[..50]);
+    vm.x.count_aside_and_check(delta, &mut vm.debt);
+    assert_eq!(vm.table_is_empty(t, 64), None);
+    assert_eq!(vm.table_is_array(t, 64), None);
+    assert_eq!(vm.table_is_empty(t, 200), Some((false, 103)));
+    assert_eq!(vm.table_is_array(t, 200), Some((false, 103)));
+
+    // Clearing all keys + adding contiguous array keys reports is_array=true only when limit suffices.
+    for &k in &keys[100..] {
+        vm.put(t, k, NIL).expect("clear rest");
+    }
+    vm.put_int(t, 1, Value::int(10)).expect("arr 1");
+    vm.put_int(t, 2, Value::int(20)).expect("arr 2");
+    assert_eq!(vm.table_is_empty(t, 4), Some((false, 1)));
+    assert_eq!(vm.table_is_array(t, 128), None);
+    assert_eq!(vm.table_is_array(t, 25_000), Some((true, 20_004)));
+    vm.collect(&[t]).expect("collect");
+    assert_eq!(vm.held(), vm.measure());
+}

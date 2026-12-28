@@ -63,26 +63,39 @@ fn clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 
 fn nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let (_, hash_live) = vm.shape(t)?;
-    let live = vm.t(t).arr.iter().filter(|v| **v != NIL).count() + hash_live;
+    let scan = fuel::table_slots_scan(vm.table_slots(t));
+    if scan > 0 {
+        vm.pay(scan)?;
+    }
+    let live = vm.t(t).arr.iter().filter(|v| **v != NIL).count()
+        + vm.t(t).entries().iter().filter(|e| e.value != NIL).count()
+        + vm.count_slotted(t);
     vm.ret(a, &[Value::int(live as i64)])
 }
 
 fn isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let first = vm.t(t).at(0).map(|(_, _, after)| after);
-    let scan = fuel::table_slots_scan(first.unwrap_or(vm.table_slots(t)));
+    let limit = vm.slot_scan_limit();
+    let Some((empty, visited)) = vm.table_is_empty(t, limit) else {
+        return Err(vm.exhaust_fuel());
+    };
+    let scan = fuel::table_slots_scan(visited);
     if scan > 0 {
         vm.pay(scan)?;
     }
-    let empty = first.is_none() && vm.count_slotted(t) == 0;
     vm.ret(a, &[Value::bool(empty)])
 }
 
 fn isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let (end, keys) = vm.shape(t)?;
-    let array = keys == 0 && !vm.t(t).arr[..end].contains(&NIL);
+    let limit = vm.slot_scan_limit();
+    let Some((array, visited)) = vm.table_is_array(t, limit) else {
+        return Err(vm.exhaust_fuel());
+    };
+    let scan = fuel::table_slots_scan(visited);
+    if scan > 0 {
+        vm.pay(scan)?;
+    }
     vm.ret(a, &[Value::bool(array)])
 }
 
@@ -141,18 +154,109 @@ fn maxn(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 impl Vm {
-    /// [`Table::shape`](super::super::Table::shape), which looks at everything in the table.
+    fn slot_scan_limit(&self) -> usize {
+        self.with_core_fuel(|f| f.affordable(fuel::VALUES_PER_FUEL))
+    }
+
+    /// [`Table::shape`](super::super::Table::shape), charging exact reverse-array + hash slot visits matching
+    /// `Table::live_shape` and stopping early when remaining fuel cannot afford the scan.
     pub(super) fn shape(&mut self, t: Value) -> R<(usize, usize)> {
-        let scan = fuel::table_slots_scan(self.table_slots(t));
+        let limit = self.slot_scan_limit();
+        let mut visited = 0usize;
+        let mut array_end = 0usize;
+        for (i, &value) in self.t(t).arr.iter().enumerate().rev() {
+            if visited == limit {
+                return Err(self.exhaust_fuel());
+            }
+            visited += 1;
+            if value != NIL {
+                array_end = i + 1;
+                break;
+            }
+        }
+        let arr_len = self.t(t).arr.len();
+        let hash_slots = self.table_slots(t).saturating_sub(arr_len);
+        if visited.saturating_add(hash_slots) > limit {
+            return Err(self.exhaust_fuel());
+        }
+        visited += hash_slots;
+        let scan = fuel::table_slots_scan(visited);
         if scan > 0 {
             self.pay(scan)?;
         }
-        let (end, keys) = self.t(t).shape();
-        Ok((end, keys + self.count_slotted(t)))
+        let hash_live = self
+            .t(t)
+            .entries()
+            .iter()
+            .filter(|e| e.value != NIL)
+            .count();
+        Ok((array_end, hash_live + self.count_slotted(t)))
+    }
+
+    /// Checks whether `t` is empty, returning `(is_empty, visited_slots)` matching `Table::is_empty_bounded`.
+    pub(crate) fn table_is_empty(&self, t: Value, limit: usize) -> Option<(bool, usize)> {
+        let mut visited = 0usize;
+        for &value in &self.t(t).arr {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            if value != NIL {
+                return Some((false, visited));
+            }
+        }
+        if self.t(t).has_slots() {
+            let has_live = self.slotted_has_live_entry(t, &mut visited, limit)?;
+            return Some((!has_live, visited));
+        }
+        for entry in self.t(t).entries() {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            if entry.value != NIL {
+                return Some((false, visited));
+            }
+        }
+        Some((true, visited))
+    }
+
+    /// Checks whether `t` contains only contiguous `1..=n` array keys, returning `(is_array, visited_slots)`
+    /// matching `Table::is_array_bounded`.
+    pub(crate) fn table_is_array(&self, t: Value, limit: usize) -> Option<(bool, usize)> {
+        let mut visited = 0usize;
+        if self.t(t).has_slots() {
+            if self.slotted_has_live_entry(t, &mut visited, limit)? {
+                return Some((false, visited));
+            }
+        } else {
+            for entry in self.t(t).entries() {
+                if visited == limit {
+                    return None;
+                }
+                visited += 1;
+                if entry.value != NIL {
+                    return Some((false, visited));
+                }
+            }
+        }
+        let mut seen_nil = false;
+        for &value in &self.t(t).arr {
+            if visited == limit {
+                return None;
+            }
+            visited += 1;
+            if value == NIL {
+                seen_nil = true;
+            } else if seen_nil {
+                return Some((false, visited));
+            }
+        }
+        Some((true, visited))
     }
 
     #[inline(always)]
-    fn at_int(&self, t: Value, i: i64) -> Value {
+    pub(super) fn at_int(&self, t: Value, i: i64) -> Value {
         self.t(t).get_int(i, self.seed)
     }
 

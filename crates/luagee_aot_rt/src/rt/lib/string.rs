@@ -45,6 +45,12 @@ impl Vm {
     #[inline]
     fn check_copy(&mut self, length: usize) -> R<()> {
         self.check_length(length)?;
+        self.pay_copy(length)
+    }
+
+    /// Charges byte-copy fuel for a matched capture span whose string value is not materialized.
+    #[inline(always)]
+    pub fn pay_copy(&mut self, length: usize) -> R<()> {
         let cost = fuel::copy_bytes(length);
         if cost > 0 {
             self.pay(cost)?;
@@ -129,7 +135,11 @@ impl Vm {
         ((p.0 as usize) ^ (usize::from(anchors) << 2)) & 7
     }
 
-    fn compile_cached(&mut self, p: Value, anchors: bool) -> R<Option<Arc<AnalyzedPattern>>> {
+    pub(super) fn compile_cached(
+        &mut self,
+        p: Value,
+        anchors: bool,
+    ) -> R<Option<Arc<AnalyzedPattern>>> {
         let slot = Self::pattern_cache_slot(p, anchors);
         if let Some((cached_val, cached_anchors, ref cached)) = self.x.pattern_cache[slot]
             && cached_val == p
@@ -210,7 +220,7 @@ impl Vm {
     }
 
     /// Puts a match's captures at `stack[base..]`: the whole match when there are none and `whole` is set.
-    fn put_captures(
+    pub(super) fn put_captures(
         &mut self,
         s: Value,
         captures: &CaptureBuf,
@@ -283,9 +293,9 @@ impl Vm {
             let Some((start, end, captures)) = find_at(self, at, max_depth)? else {
                 break;
             };
-            self.pay(1_u64)?;
             copy_span(self, out, copied, start)?;
             count += 1;
+            self.pay(1_u64)?;
             replace(self, out, &captures, [start, end])?;
             self.burn(0)?;
             copied = end;
@@ -370,7 +380,7 @@ impl Vm {
     }
 
     /// Appends what a table or function gave for a match: false and nil keep it.
-    fn replaced(&mut self, out: &mut Text, value: Value, matched: &[u8]) -> R<()> {
+    pub(super) fn replaced(&mut self, out: &mut Text, value: Value, matched: &[u8]) -> R<()> {
         if !value.truthy() {
             self.add(out, matched)?;
         } else if !self.add_value(out, value)? {
@@ -689,7 +699,7 @@ pub fn gmatch_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     Ok(n)
 }
 
-fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
     let by = vm.arg(a, 2);
     if !(by.is_str() || by.is_num() || by.is_table() || by.is_func()) {

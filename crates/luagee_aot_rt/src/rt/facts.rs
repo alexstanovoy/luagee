@@ -1947,6 +1947,89 @@ impl Vm {
         table.arr.len() + ordered.max(table.hash_len as usize)
     }
 
+    /// Lazily scans a slotted table's non-array entries in exact runtime insertion order, counting each visited
+    /// entry against `limit` and stopping immediately on the first live entry or when `limit` is exhausted.
+    ///
+    /// Returns `Some(true)` if a live non-array entry was found, `Some(false)` if every entry was `NIL` (or dead),
+    /// or `None` if `limit` was reached before completing the scan.
+    pub(super) fn slotted_has_live_entry(
+        &self,
+        t: Value,
+        visited: &mut usize,
+        limit: usize,
+    ) -> Option<bool> {
+        let table = &self.tables[t.at()];
+        let names = self.x.program.layouts[table.layout as usize];
+        if !self.is_watching() {
+            for slot in 0..names.len() {
+                if *visited == limit {
+                    return None;
+                }
+                *visited += 1;
+                if self.in_slot(t, slot) != NIL {
+                    return Some(true);
+                }
+            }
+            for entry in table.entries() {
+                if *visited == limit {
+                    return None;
+                }
+                *visited += 1;
+                if entry.value != NIL {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        if table.has_custom_order() {
+            match self.x.orders.get(t.at()) {
+                None => Some(false),
+                Some(OrderState::Compact(c)) => {
+                    for pos in 0..c.len as usize {
+                        if *visited == limit {
+                            return None;
+                        }
+                        *visited += 1;
+                        if self.in_slot(t, c.slot_at(pos)) != NIL {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                Some(OrderState::Large(order)) => {
+                    for &entry in &order.entries {
+                        if *visited == limit {
+                            return None;
+                        }
+                        *visited += 1;
+                        let live = match entry {
+                            OrderKey::Slot(s) => self.in_slot(t, s as usize) != NIL,
+                            OrderKey::Hash(k) => table.hashed(k, self.seed) != NIL,
+                            OrderKey::Dead => false,
+                        };
+                        if live {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+            }
+        } else {
+            let prefix = table.order_prefix();
+            let canonical = self.x.program.orders[table.layout as usize];
+            for &s in &canonical[..prefix] {
+                if *visited == limit {
+                    return None;
+                }
+                *visited += 1;
+                if self.in_slot(t, s as usize) != NIL {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+    }
+
     /// All non-array entries (slotted and hash) of a slotted table in exact runtime insertion order.
     pub(super) fn ordered_entries(&self, t: Value) -> Vec<(Value, Value)> {
         let table = &self.tables[t.at()];

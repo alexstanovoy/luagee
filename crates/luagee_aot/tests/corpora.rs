@@ -165,13 +165,6 @@ fn benchmark_programs_print_what_is_recorded() {
     batch.check(&programs, Program::recorded, &[PLAIN, SEEDS[0]]);
 }
 
-/// Work whose result nobody uses is left out of a compiled program, and costs nothing: these are made of it.
-const IDLE: [&str; 3] = [
-    "luau/micro_tests/",
-    "dellingr/closure",
-    "dellingr/same_obj_read",
-];
-
 #[test]
 fn benchmark_programs_that_count_fuel_print_what_is_recorded_and_spend_the_same_every_time() {
     let (programs, batch) = benchmarks("benchmarks_fuel", true);
@@ -179,15 +172,16 @@ fn benchmark_programs_that_count_fuel_print_what_is_recorded_and_spend_the_same_
         let (ended, spent) = batch.run_counting(program, PLAIN);
         let again = batch.run_counting(program, SEEDS[0]);
         let expected = program.interpret_counting().1;
-        let idle = IDLE.iter().any(|idle| program.name.starts_with(idle));
-        let (least, most) = (if idle { 0 } else { expected / 4 }, expected * 4);
+        let observes_gc = support::source_observes_gc(&program.text);
+        let fuel_ok = if observes_gc {
+            (expected / 4..=expected * 4).contains(&spent)
+        } else {
+            spent == expected
+        };
         let differences = [
             (ended != program.recorded(), "prints something else"),
             (again != (ended.clone(), spent), "depends on the hash seed"),
-            (
-                !(least..=most).contains(&spent),
-                "spends far from what the interpreter does",
-            ),
+            (!fuel_ok, "spends different fuel than the interpreter"),
         ];
         let differing = differences.into_iter().filter(|(differs, _)| *differs);
         differing
