@@ -69,7 +69,7 @@ pub struct Thread {
     /// What to call, until the first resume.
     function: Value,
     /// The bytes its code takes.
-    code: u32,
+    pub(super) code: u32,
     top: u32,
     /// Where the next resume puts its values; in a free place, the next one.
     at: u32,

@@ -2642,10 +2642,8 @@ impl Emit<'_, '_> {
                         out.push_str("&mut *vm, ");
                     }
                     if callee.depth {
-                        if kind == "t" {
+                        if matches!(kind, "t" | "A") {
                             write!(out, "d + (({price}u64) << 32), ").ok()
-                        } else if kind == "A" {
-                            write!(out, "d + ((CALL as u64) << 32), ").ok()
                         } else {
                             write!(out, "d + (((CALL as u64) << 32) | CALL as u64), ").ok()
                         };

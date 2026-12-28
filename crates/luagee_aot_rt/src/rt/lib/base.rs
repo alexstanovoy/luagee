@@ -587,7 +587,9 @@ pub fn identity(v: Value) -> String {
 
 fn ipairs_step(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
-    let i = vm.check_int(a, 1)?.wrapping_add(1);
+    let Some(i) = vm.check_int(a, 1)?.checked_add(1) else {
+        return vm.ret(a, &[NIL]);
+    };
     match vm.t(t).get_int(i, vm.seed) {
         NIL => vm.ret(a, &[NIL]),
         value => vm.ret(a, &[Value::int(i), value]),

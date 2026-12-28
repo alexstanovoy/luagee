@@ -169,6 +169,7 @@ pub struct Info {
     /// Called through its value by the runtime or by code that does not know it alone.
     pub escapes: bool,
     pub callers: Vec<Caller>,
+    old_callers: Vec<Caller>,
     ret_readers: Vec<FuncId>,
     ret_read_in: usize,
 }
@@ -182,6 +183,8 @@ pub struct Caller {
     pub in_loop: bool,
     /// The code itself calls it, not a library function that may catch its errors.
     pub direct: bool,
+    /// The call is in tail position, replacing the caller's frame.
+    pub tail: bool,
 }
 
 /// The values of an expression list.
@@ -539,8 +542,16 @@ impl<'a> Flow<'a> {
             self.descend();
             self.name_callers();
             let mut places = self.locs.iter().zip(&self.old);
-            settled =
-                self.old.len() == self.locs.len() && places.all(|(place, old)| place.ty == *old);
+            let callers_settled = self.infos.iter().all(|info| {
+                info.callers.len() == info.old_callers.len()
+                    && info
+                        .callers
+                        .iter()
+                        .all(|caller| info.old_callers.contains(caller))
+            });
+            settled = self.old.len() == self.locs.len()
+                && places.all(|(place, old)| place.ty == *old)
+                && callers_settled;
             holds = self.strangers.is_none() || settled || self.goes_by_enough(&callers);
             if !self.failures.is_empty() {
                 refused.clone_from(&self.failures);
@@ -679,7 +690,7 @@ impl<'a> Flow<'a> {
         self.calls.clear();
         self.host_calls.clear();
         for info in &mut self.infos {
-            info.callers.clear();
+            info.old_callers = std::mem::take(&mut info.callers);
             info.escapes = false;
         }
         let mut walked = vec![false; self.hir.funcs.len()];
@@ -1508,6 +1519,17 @@ impl<'a> Flow<'a> {
 
     /// Calls every function a value can be. `escapes`: the call goes through the function's value.
     pub fn call(&mut self, callee: &Ty, args: &Many, site: usize, escapes: bool) -> Many {
+        self.call_tail(callee, args, site, escapes, false)
+    }
+
+    pub(super) fn call_tail(
+        &mut self,
+        callee: &Ty,
+        args: &Many,
+        site: usize,
+        escapes: bool,
+        tail: bool,
+    ) -> Many {
         if let Some(given) = self.call_strange(callee, args, site, escapes) {
             return given;
         }
@@ -1527,7 +1549,7 @@ impl<'a> Flow<'a> {
             _ => own,
         };
         if followed {
-            return self.call_each(callee, args, site, escapes);
+            return self.call_each(callee, args, site, escapes, tail);
         }
         let mut given = args.clone();
         given.vals.insert(0, callee.clone());
@@ -1538,11 +1560,18 @@ impl<'a> Flow<'a> {
                 "a loader among the functions another function may call",
             );
         }
-        self.call_function(self.anyone, &given, site, true)
+        self.call_function_tail(self.anyone, &given, site, true, tail)
             .unwrap_or_else(Many::unreached)
     }
 
-    fn call_each(&mut self, callee: &Ty, args: &Many, site: usize, escapes: bool) -> Many {
+    fn call_each(
+        &mut self,
+        callee: &Ty,
+        args: &Many,
+        site: usize,
+        escapes: bool,
+        tail: bool,
+    ) -> Many {
         let mut results: Vec<Many> = Vec::new();
         let functions = callee.functions().to_vec();
         for &function in &functions {
@@ -1555,11 +1584,12 @@ impl<'a> Flow<'a> {
                 self.within -= 1;
                 given
             } else {
-                self.call_function(
+                self.call_function_tail(
                     (function - FUNCTION) as FuncId,
                     args,
                     site,
                     escapes || functions.len() > 1,
+                    tail,
                 )
             });
         }
@@ -1589,20 +1619,38 @@ impl<'a> Flow<'a> {
         site: usize,
         escapes: bool,
     ) -> Option<Many> {
+        self.call_function_tail(f, args, site, escapes, false)
+    }
+
+    fn call_function_tail(
+        &mut self,
+        f: FuncId,
+        args: &Many,
+        site: usize,
+        escapes: bool,
+        tail: bool,
+    ) -> Option<Many> {
         self.reach(f);
         let caller = Caller {
             func: self.cur,
             site,
             in_loop: self.loops > 0,
             direct: !escapes && self.within == 0,
+            tail: tail && self.within == 0,
         };
         self.infos[f].escapes |= escapes;
-        if self.calls.insert((f, caller)) {
+        let new_call = self.calls.insert((f, caller));
+        if new_call {
             self.infos[f].callers.push(caller);
         }
-        if self.infos[f].asks_caller && !self.infos[f].asked.contains(&self.cur) {
-            self.infos[f].asked.push(self.cur);
-            self.enqueue(f);
+        if self.infos[f].asks_caller {
+            let new_asked = !self.infos[f].asked.contains(&self.cur);
+            if new_asked {
+                self.infos[f].asked.push(self.cur);
+            }
+            if new_asked || (new_call && (!caller.direct || caller.tail)) {
+                self.enqueue(f);
+            }
         }
         let params = self.hir.funcs[f].params.clone();
         for (i, param) in params.iter().enumerate() {
@@ -1986,7 +2034,13 @@ impl<'a> Flow<'a> {
                 ..
             } => self.generic_for(vars, values, body, (*step, *id)),
             Stat::Return(values, _) => {
-                let given = self.list_of(values);
+                let given = if values.len() == 1
+                    && matches!(values[0].kind, Kind::Call(..) | Kind::Method(..))
+                {
+                    self.multi_tail(&values[0])
+                } else {
+                    self.list_of(values)
+                };
                 let site = values.last().map_or(usize::MAX, |v| v.id);
                 if !given.diverges() {
                     self.returned(&given, site);
@@ -2394,6 +2448,15 @@ impl<'a> Flow<'a> {
 
     /// Every value of an expression.
     fn multi(&mut self, e: &Expr) -> Many {
+        self.multi_inner(e, false)
+    }
+
+    /// Every value of an expression returned directly in tail position.
+    fn multi_tail(&mut self, e: &Expr) -> Many {
+        self.multi_inner(e, true)
+    }
+
+    fn multi_inner(&mut self, e: &Expr, tail: bool) -> Many {
         let given = match &e.kind {
             Kind::Dots => {
                 let extra = self.read(self.infos[self.cur].extra);
@@ -2417,7 +2480,7 @@ impl<'a> Flow<'a> {
                 {
                     self.first_args.insert(e.id, *id);
                 }
-                self.special_call(e, &f, args, given)
+                self.special_call(e, &f, args, given, tail)
             }
             Kind::Method(object, name, args) => {
                 let o = self.expr(object);
@@ -2427,7 +2490,7 @@ impl<'a> Flow<'a> {
                 self.callees.insert(e.id, f.clone());
                 given.vals.insert(0, o.without(NIL));
                 given.min += 1;
-                self.call(&f, &given, e.id, false)
+                self.call_tail(&f, &given, e.id, false, tail)
             }
             _ => return Many::one(self.expr(e)),
         };

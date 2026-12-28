@@ -246,6 +246,25 @@ impl Vm {
         self.x.account.aside += bytes;
     }
 
+    /// Roots a host-pinned value, matching the interpreter's pin list growth fuel and memory accounting.
+    pub(crate) fn pin_value(&mut self, value: Value) -> R<()> {
+        self.pay(1_u64)?;
+        if self.x.pins.len() == self.x.pins.capacity() {
+            let growth = self.x.pins.capacity().max(4);
+            self.pay(1 + self.x.pins.len() as u64 / 8)?;
+            let bytes = growth
+                .checked_mul(size_of::<Value>())
+                .ok_or_else(|| self.out_of_memory())?;
+            self.admit(bytes)?;
+            let before = self.x.pins.capacity();
+            self.x.pins.reserve_exact(growth);
+            let added = (self.x.pins.capacity() - before) * size_of::<Value>();
+            self.x.count_aside_and_check(added as isize, &mut self.debt);
+        }
+        self.x.pins.push(value);
+        Ok(())
+    }
+
     /// Counts bytes that code of the library holds until it is done, or gave back.
     pub(super) fn pass(&mut self, bytes: isize) {
         self.x.account.passing += bytes;

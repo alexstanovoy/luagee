@@ -116,14 +116,21 @@ impl Flow<'_> {
     }
 
     /// Calls whose meaning is in their place: the loaders, and what asks for the calling function.
-    pub(super) fn special_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
+    pub(super) fn special_call(
+        &mut self,
+        e: &Expr,
+        f: &Ty,
+        args: &[Expr],
+        given: Many,
+        tail: bool,
+    ) -> Many {
         let told = given.clone();
-        let walk = |flow: &mut Self| Some(flow.known_call(e, f, args, given));
+        let walk = |flow: &mut Self| Some(flow.known_call(e, f, args, given, tail));
         let result = self.telling(f.single(), &told, e.id, walk);
         result.unwrap_or_default()
     }
 
-    fn known_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many) -> Many {
+    fn known_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many, tail: bool) -> Many {
         if f.functions().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
             self.unreached.insert(e.id);
             return Many::one(Ty::BOTTOM);
@@ -159,7 +166,7 @@ impl Flow<'_> {
                 let certain = spelled && given.get(0).strings().is_none();
                 self.report(e.id, &message, certain);
             }
-            return self.call(f, &given, e.id, false);
+            return self.call_tail(f, &given, e.id, false, tail);
         };
         let Some((library, name)) = lib::describe(Value::func(function - BUILTIN)) else {
             return Many::none();
@@ -182,7 +189,7 @@ impl Flow<'_> {
             ("_G", "setfenv") if !given.get(0).has(FUNC) => {
                 let env = given.get(1).keep(TABLE);
                 let mut found = Ty::BOTTOM;
-                for f in self.at_level(e, &given, "setfenv") {
+                for f in self.at_level(e, &given, "setfenv", tail) {
                     self.join(self.infos[f].env, &env);
                     self.infos[f].names_itself = true;
                     found.join(&Ty::obj(FUNCTION + f as Obj));
@@ -194,7 +201,7 @@ impl Flow<'_> {
                     return Many::one(self.environment_of_chunks());
                 }
                 let mut env = Ty::BOTTOM;
-                for f in self.at_level(e, &given, "getfenv") {
+                for f in self.at_level(e, &given, "getfenv", tail) {
                     self.infos[f].names_itself = true;
                     env.join(&self.read(self.infos[f].env));
                 }
@@ -208,7 +215,7 @@ impl Flow<'_> {
                 let own = Ty::obj(FUNCTION + self.cur as Obj);
                 self.call(f, &Many::one(own), e.id, false)
             }
-            _ => self.call(f, &given, e.id, false),
+            _ => self.call_tail(f, &given, e.id, false, tail),
         }
     }
 
@@ -264,13 +271,14 @@ impl Flow<'_> {
     }
 
     /// The functions a level names: the one that asks, or those that call it.
-    fn at_level(&mut self, e: &Expr, given: &Many, what: &str) -> Vec<FuncId> {
+    /// In tail position, the current frame is replaced before entering the builtin, so level 1 names the caller.
+    fn at_level(&mut self, e: &Expr, given: &Many, what: &str, tail: bool) -> Vec<FuncId> {
         let mut level = given.get(0);
         if what == "getfenv" && level.has(NIL) {
             level = level.without(NIL).or(&Ty::num(Num::of(1.0)));
         }
         let level = level.num.constant().filter(|_| level.only(NUM));
-        if level == Some(1.0) {
+        if !tail && level == Some(1.0) {
             return vec![self.cur];
         }
         if self.leave_to_the_run() {
@@ -278,22 +286,48 @@ impl Flow<'_> {
             self.traced = true;
             return Vec::new();
         }
-        if level != Some(2.0) {
+        if !matches!(level, Some(1.0 | 2.0)) {
             self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
             return Vec::new();
         }
+        let descending = self.descending;
         let info = &mut self.infos[self.cur];
         if !std::mem::replace(&mut info.asks_caller, true) {
-            info.asked = info.callers.iter().map(|caller| caller.func).collect();
+            let src = if descending {
+                &info.old_callers
+            } else {
+                &info.callers
+            };
+            info.asked = src.iter().map(|caller| caller.func).collect();
         }
         let info = &self.infos[self.cur];
-        if info.asked.contains(&self.anyone) || info.callers.iter().any(|caller| !caller.direct) {
+        let callers = if descending {
+            &info.old_callers
+        } else {
+            &info.callers
+        };
+        if self.cur == 0
+            || info.asked.contains(&self.anyone)
+            || callers.iter().any(|caller| !caller.direct)
+        {
             self.fail(
                 e.id,
                 &format!(
                     "{what} of the calling function, which may be one of the library or the host"
                 ),
             );
+            return Vec::new();
+        }
+        if callers.iter().any(|caller| caller.tail) {
+            self.fail(
+                e.id,
+                &format!("{what} of the calling function, reached through a tail call"),
+            );
+            return Vec::new();
+        }
+        if tail && level == Some(2.0) {
+            self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
+            return Vec::new();
         }
         self.infos[self.cur].asked.clone()
     }
@@ -854,7 +888,15 @@ impl Flow<'_> {
             }
             "debug" => {
                 self.traced = true;
-                Many::one(args.get(0).or(&Ty::STR))
+                let first = args.get(0);
+                let mut out = Ty::STR;
+                if !first.only(ty::THREAD) && (!args.vals.is_empty() || args.rest.is_some()) {
+                    out.join(&first);
+                }
+                if first.has(ty::THREAD) && (args.vals.len() > 1 || args.rest.is_some()) {
+                    out.join(&args.get(1));
+                }
+                Many::one(out)
             }
             "utf8" => match name {
                 "char" => Many::one(Ty::STR),

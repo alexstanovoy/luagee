@@ -122,7 +122,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn keep_text(&mut self, text: Text) {
+    pub(super) fn keep_text(&mut self, text: Text) {
         // Most texts found room in what was kept, and nobody has kept another since.
         let same = text.bytes.capacity() == text.counted && text.counted <= KEPT;
         if same && self.x.scratch.capacity() == 0 {
@@ -131,6 +131,52 @@ impl Vm {
             return;
         }
         self.keep_other_text(text);
+    }
+
+    /// Takes a suspended coroutine's output buffer into a `Text` for one synchronous step.
+    pub(super) fn take_thread_text(
+        &mut self,
+        bytes: Vec<u8>,
+        fuel: ByteFuel,
+        tracked: u32,
+    ) -> Text {
+        let tracked_usize = tracked as usize;
+        let thread = self.x.current as usize;
+        self.x.threads[thread].code -= tracked;
+        self.count_aside(-(tracked_usize as isize));
+        self.pass(tracked_usize as isize);
+        let longest = self.longest();
+        Text {
+            bytes,
+            counted: tracked_usize,
+            unasked: tracked_usize.min(longest),
+            longest,
+            fuel,
+        }
+    }
+
+    /// Returns a `Text` back to the running coroutine's future storage so GC sweep accounts and frees it cleanly.
+    pub(super) fn put_thread_text(&mut self, mut text: Text) -> (Vec<u8>, ByteFuel, u32) {
+        self.count_text(&mut text);
+        let cap = text.counted;
+        let tracked = u32::try_from(cap).unwrap_or(u32::MAX);
+        self.pass(-(cap as isize));
+        self.count_aside(tracked as isize);
+        let thread = self.x.current as usize;
+        self.x.threads[thread].code += tracked;
+        if self.is_over() {
+            self.fall_due();
+        }
+        (text.bytes, text.fuel, tracked)
+    }
+
+    /// Releases accounting for a coroutine-owned output buffer on error or completion.
+    pub(super) fn drop_thread_text(&mut self, tracked: u32) {
+        if tracked > 0 {
+            let thread = self.x.current as usize;
+            self.x.threads[thread].code -= tracked;
+            self.count_aside(-(tracked as isize));
+        }
     }
 
     #[inline(never)]

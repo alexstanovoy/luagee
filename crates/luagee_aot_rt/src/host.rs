@@ -359,9 +359,13 @@ impl Vm<'_> {
     ///
     /// A string that is too long, or for which there is no memory.
     pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
-        self.admit(rt::OBJECT)?;
         let fits = self.vm.check_length(bytes.len());
         self.spent(fits)?;
+        let paid = self
+            .vm
+            .pay(luagee_core::fuel::STRING_COST + luagee_core::fuel::copy_bytes(bytes.len()));
+        self.spent(paid)?;
+        self.admit(rt::OBJECT)?;
         Ok(self.vm.str(bytes).into())
     }
 
@@ -370,6 +374,8 @@ impl Vm<'_> {
     /// The end of the memory.
     #[inline]
     pub fn new_table(&mut self) -> Result<TableId, LuaError> {
+        let paid = self.vm.pay(luagee_core::fuel::TABLE_COST);
+        self.spent(paid)?;
         self.admit(rt::OBJECT)?;
         Ok(TableId(self.vm.new_table(0)))
     }
@@ -381,6 +387,8 @@ impl Vm<'_> {
     /// None: the type is the interpreter's.
     #[inline]
     pub fn raw_get(&mut self, table: TableId, key: Value) -> Result<Value, LuaError> {
+        let paid = self.vm.pay(1_u64);
+        self.spent(paid)?;
         Ok(self.vm.get(table.0, key.into()).into())
     }
 
@@ -391,6 +399,8 @@ impl Vm<'_> {
     /// A key that is nil or NaN, or the end of the memory.
     #[inline]
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
+        let paid = self.vm.pay(1_u64);
+        self.spent(paid)?;
         let set = self.vm.set_any(table.0, key.into(), value.into());
         self.vm.tables[table.0.at()].absent.set(0);
         self.spent(set)
@@ -427,6 +437,8 @@ impl Vm<'_> {
         table: TableId,
         key: Value,
     ) -> Result<Option<(Value, Value)>, LuaError> {
+        let paid = self.vm.pay(1_u64);
+        self.spent(paid)?;
         let next = self.vm.next(table.0, key.into());
         Ok(self.spent(next)?.map(|(k, v)| (k.into(), v.into())))
     }
@@ -473,6 +485,8 @@ impl Vm<'_> {
         table: TableId,
         metatable: Option<TableId>,
     ) -> Result<(), LuaError> {
+        let paid = self.vm.pay(1_u64);
+        self.spent(paid)?;
         let meta = metatable.map_or(rt::NIL, |meta| meta.0);
         let set = self.vm.set_any_meta(table.0, meta);
         self.spent(set)
@@ -489,6 +503,8 @@ impl Vm<'_> {
         metatable: Option<TableId>,
         retained: usize,
     ) -> Result<Value, LuaError> {
+        let paid = self.vm.pay(luagee_core::fuel::TABLE_COST);
+        self.spent(paid)?;
         let meta = metatable.map_or(0, |meta| meta.0.at() as u32);
         let held = retained.saturating_add(size_of::<T>());
         self.admit(held.saturating_add(rt::OBJECT))?;
@@ -525,8 +541,8 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn pin(&mut self, value: Value) -> Result<(), LuaError> {
-        self.vm.x.pins.push(value.into());
-        Ok(())
+        let pinned = self.vm.pin_value(value.into());
+        self.spent(pinned)
     }
 
     /// Whether the value was pinned.
@@ -535,10 +551,11 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn unpin(&mut self, value: Value) -> Result<bool, LuaError> {
+        let paid = self.vm.pay(1 + self.vm.x.pins.len() as u64 / 8);
         let value = value.into();
         let at = self.vm.x.pins.iter().rposition(|pin| *pin == value);
         at.map(|at| self.vm.x.pins.swap_remove(at));
-        Ok(at.is_some())
+        self.spent(paid).map(|()| at.is_some())
     }
 
     /// Calls a function from a host function, under what is left of its fuel. An error of an earlier call that the host
@@ -631,6 +648,8 @@ impl Vm<'_> {
     ///
     /// A value that is no compiled function.
     pub fn instantiate_chunk(&mut self, chunk: Value) -> Result<Value, LuaError> {
+        let paid = self.vm.pay(luagee_core::fuel::CLOSURE_COST);
+        self.spent(paid)?;
         let model = match chunk {
             Value::Function(FuncId(f)) => &self.vm.funcs[f.at()],
             _ => return Err(self.error("Lua function expected")),
@@ -673,6 +692,8 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn new_function(&mut self, _: &'static str, f: HostFunction) -> Result<Value, LuaError> {
+        let paid = self.vm.pay(luagee_core::fuel::CLOSURE_COST);
+        self.spent(paid)?;
         self.admit(rt::OBJECT)?;
         let mut func = Func::new(enter, rt::spill, HOSTED);
         func.up[0] = rt::Value::int(self.vm.x.hosted.add(f) as i64);

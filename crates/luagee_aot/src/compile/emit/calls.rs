@@ -264,7 +264,12 @@ impl Emit<'_, '_> {
                             self.protected_call(name, vals, id, site, wanted, &results)
                         }
                         "resume" => self.resume(vals, id, wanted, site, &results),
-                        "sort" if !wanted.open => self.sort_call(vals, site),
+                        "sort"
+                            if !wanted.open
+                                && !(self.twin && self.plan.suspends(self.flow, id)) =>
+                        {
+                            self.sort_call(vals, site)
+                        }
                         "unpack" if !wanted.open => {
                             self.unpack_call(vals, wanted.most, site, &results)
                         }
@@ -1308,7 +1313,7 @@ impl Emit<'_, '_> {
                 "load" | "loadstring" => first.has(STR | NUM),
                 "dofile" | "loadfile" => self.flow.files.contains_key(&e.id),
                 // The calling function itself, which no record of calls is needed for.
-                "getinfo" => !self.traced() && first.only(NUM) && first.num.constant() == Some(1.0),
+                "getinfo" => first.only(NUM) && first.num.constant() == Some(1.0),
                 "module" => true,
                 _ => !first.has(FUNC),
             };
@@ -1456,7 +1461,7 @@ impl Emit<'_, '_> {
                 self.text.vm = true;
                 let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
                 let fails = self.fails_at(site);
-                let whose = whose(&first);
+                let whose = whose(&first, wanted.tail);
                 self.line(&format!("vm.set_globals({whose}, {env}){fails};"));
                 Some(Values::List(vec![Val {
                     code: whose.to_owned(),
@@ -1475,7 +1480,10 @@ impl Emit<'_, '_> {
                     None => {
                         self.text.vm = true;
                         self.bind(
-                            &format!("Value::table(vm.funcs[{}.at()].env)", whose(&first)),
+                            &format!(
+                                "Value::table(vm.funcs[{}.at()].env)",
+                                whose(&first, wanted.tail)
+                            ),
                             Repr::Value,
                             ty,
                         )
@@ -1730,8 +1738,8 @@ impl Emit<'_, '_> {
 }
 
 /// The variable of the function a level of `getfenv` and `setfenv` names.
-fn whose(level: &Ty) -> &'static str {
-    if level.num.constant() == Some(2.0) && !level.has(NIL) {
+fn whose(level: &Ty, tail: bool) -> &'static str {
+    if tail || (level.num.constant() == Some(2.0) && !level.has(NIL)) {
         "caller"
     } else {
         "me"

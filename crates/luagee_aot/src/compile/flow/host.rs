@@ -326,12 +326,44 @@ impl Flow<'_> {
                 self.join(held, ty);
             }
         }
+        let written = given.get(0);
+        if all.has(ty::USER) {
+            let meta = self.read(self.classes[0].meta);
+            self.join(held, &meta);
+        }
         for c in self.classes_of(&all.keep(TABLE | FUNC)) {
             if c != class {
                 self.classes[c].listed = true;
-                for loc in [self.classes[c].elem, self.classes[c].all] {
+                for loc in [
+                    self.classes[c].elem,
+                    self.classes[c].all,
+                    self.classes[c].meta,
+                ] {
                     let ty = self.read(loc);
                     self.join(held, &ty);
+                }
+                if !self.classes[c].fixed {
+                    (
+                        self.classes[c].dynamic,
+                        self.classes[c].computed,
+                        self.classes[c].bare,
+                    ) = (true, true, true);
+                    for loc in [
+                        self.classes[c].elem,
+                        self.classes[c].named,
+                        self.classes[c].other,
+                        self.classes[c].all,
+                    ] {
+                        self.join(loc, &written);
+                    }
+                    self.join(self.classes[c].keys, &written.without(NIL));
+                    let field_locs: Vec<LocId> =
+                        self.classes[c].fields.iter().map(|(_, loc)| *loc).collect();
+                    for loc in field_locs {
+                        self.join(loc, &written);
+                    }
+                    let meta = written.keep(TABLE).or(&Ty::NIL);
+                    self.join(self.classes[c].meta, &meta);
                 }
             }
         }

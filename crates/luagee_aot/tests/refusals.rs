@@ -434,3 +434,23 @@ fn generated_code_forbids_unsafe_code() {
     let text = compiled(LOOPS, &[], &Options::default()).expect("it compiles");
     assert!(text.lines().any(|line| line == "#![forbid(unsafe_code)]"));
 }
+
+#[test]
+fn tail_chained_fenv_levels_are_refused_in_closed_mode() {
+    refuses(
+        "local function asks() return getfenv(1) end\nlocal function mid() return asks() end\nlocal function outer() local e = mid() return e end\nprint(outer())",
+        "main.lua:1: getfenv of the calling function, reached through a tail call: `getfenv(1)`",
+    );
+    refuses(
+        "local function sets(e) return setfenv(1, e) end\nlocal function mid(e) return sets(e) end\nlocal function outer() local f = mid({}) return f end\nprint(outer())",
+        "main.lua:1: setfenv of the calling function, reached through a tail call: `setfenv(1, e)`",
+    );
+    refuses(
+        "local function asks() local e = getfenv(2) return e end\nlocal function mid() return asks() end\nlocal function outer() local e = mid() return e end\nprint(outer())",
+        "main.lua:1: getfenv of the calling function, reached through a tail call: `getfenv(2)`",
+    );
+    refuses(
+        "return getfenv(1)",
+        "main.lua:1: getfenv of the calling function, which may be one of the library or the host: `getfenv(1)`",
+    );
+}
