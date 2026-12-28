@@ -51,13 +51,6 @@ fn told(program: &Program, ended: &Ended) -> String {
 
 // --- the interpreter's hostile corpus -----------------------------------------------------------------------
 
-/// Scripts that end otherwise than on the interpreter once they are loaded at run time.
-const LOADED_OTHERWISE: [(&str, &str, &str); 1] = [(
-    "gc_finalizer_reentrant_recursion",
-    "error stack overflow",
-    "no native call has a limit of its own",
-)];
-
 /// Scripts that end otherwise once they are compiled: with what, and why that is as good.
 const OTHERWISE: [(&str, &str, &str); 3] = [
     (
@@ -66,9 +59,9 @@ const OTHERWISE: [(&str, &str, &str); 3] = [
         "variables nobody uses take no room: a sixth of the memory is enough",
     ),
     (
-        "gc_finalizer_reentrant_recursion",
-        "error stack overflow",
-        "no native call has a limit of its own",
+        "sort_huge",
+        "limit fuel_per_call",
+        "8-byte values hold twice as many array entries before 16 MiB, exhausting identical 5M fuel first",
     ),
     (
         "tostring_recursion",
@@ -108,13 +101,7 @@ fn check_hostile(build: impl Fn(&[Program]) -> Batch, otherwise: &[(&str, &str, 
     let memory = limits.memory.to_string();
     let wrong = support::each(&scripts, |script| {
         let expectation = expected(&folder, script, otherwise);
-        // What it takes to fill the memory, or the stack, is another price here, and no part of what those scripts are
-        // about.
-        let fuel = match &expectation {
-            Expectation::Limit(Limit::Memory) => limits.fuel_per_call * 20,
-            Expectation::Error(text) if text == "stack overflow" => limits.fuel_per_call * 20,
-            _ => limits.fuel_per_call,
-        };
+        let fuel = limits.fuel_per_call;
         let limits_given = [
             ("LUAGEE_AOT_MEMORY", &memory[..]),
             ("LUAGEE_AOT_FUEL", &fuel.to_string()),
@@ -135,7 +122,7 @@ fn hostile_scripts_end_as_on_the_interpreter() {
 /// The same as sources that show only when a program runs.
 #[test]
 fn hostile_scripts_loaded_at_run_time_end_as_on_the_interpreter() {
-    check_hostile(|_| Batch::launcher(true), &LOADED_OTHERWISE);
+    check_hostile(|_| Batch::launcher(true), &[]);
 }
 
 // --- bombs --------------------------------------------------------------------------------------------------
