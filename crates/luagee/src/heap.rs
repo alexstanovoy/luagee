@@ -182,12 +182,61 @@ struct PagedArena<T, const PAGE_SIZE: usize> {
 
 /// Out-of-line quarantine for slots whose next allocation wraps the truncated 16-bit generation.
 /// Allocated lazily only if a slot actually reaches `gen as u16 == u16::MAX`.
+///
+/// End-of-marking sweeps of untraced caches and table tombstones are the primary guard against
+/// 16-bit wraparound aliasing (pages dropped and later regrown from `min_generation` can step
+/// past a 16-bit boundary after an earlier full collection). Quarantine additionally holds
+/// directly recycled wrapping slots off `free` across one full collection cycle.
 #[derive(Debug, Default)]
 struct Quarantine {
     /// Freed slot indices held off `free` until a subsequent full GC cycle completes.
     slots: Vec<u32>,
     /// Prefix of `slots` captured at `begin_collection` and eligible to return to `free` at `gc_end_sweep`.
     ready: usize,
+    /// Per-page count of currently quarantined slots (`page_counts[p] > 0` iff page `p` holds a
+    /// quarantined slot). Trimmed of trailing zeros so `page_counts.len()` is `0` when empty or
+    /// `max_quarantined_page + 1`, giving O(1) per-page checks during reclamation with zero
+    /// scanning of `slots`.
+    page_counts: Vec<u16>,
+}
+
+#[cfg(test)]
+pub(crate) fn take_quarantine_scan_steps() -> u64 {
+    tests::take_quarantine_scan_steps()
+}
+
+impl Quarantine {
+    #[inline]
+    fn has_page(&self, page: usize) -> bool {
+        #[cfg(test)]
+        tests::record_quarantine_scan(1);
+        self.page_counts.get(page).copied().unwrap_or(0) != 0
+    }
+
+    /// Returns an exact upper bound for `flat_trim_target` / `page0_trim_target` without scanning
+    /// `slots` past page 0: exact `max_idx + 1` on page 0 (at most `PAGE_SIZE` entries), or the
+    /// exact page-aligned boundary `page_counts.len() << shift` when any quarantined slot sits
+    /// past page 0.
+    #[inline]
+    fn trim_bound(&self, shift: u32) -> usize {
+        match self.page_counts.len() {
+            0 => 0,
+            1 => {
+                #[cfg(test)]
+                tests::record_quarantine_scan(self.slots.len());
+                self.slots
+                    .iter()
+                    .map(|&idx| idx as usize + 1)
+                    .max()
+                    .unwrap_or(0)
+            }
+            pages => {
+                #[cfg(test)]
+                tests::record_quarantine_scan(1);
+                pages << shift
+            }
+        }
+    }
 }
 
 /// Objects of one kind, addressed by index.
@@ -242,7 +291,9 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
 
     pub(crate) fn new(owner: u64) -> Self {
         const {
-            assert!(PAGE_SIZE.is_power_of_two() && PAGE_SIZE >= 4);
+            assert!(
+                PAGE_SIZE.is_power_of_two() && PAGE_SIZE >= 4 && PAGE_SIZE <= u16::MAX as usize
+            );
         }
         Arena {
             owner,
@@ -927,10 +978,13 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     #[cold]
     #[inline(never)]
     fn quarantine_push(quarantine: &mut Option<Box<Quarantine>>, idx: u32) {
-        quarantine
-            .get_or_insert_with(|| Box::new(Quarantine::default()))
-            .slots
-            .push(idx);
+        let q = quarantine.get_or_insert_with(|| Box::new(Quarantine::default()));
+        let page = (idx as usize) >> Self::SHIFT;
+        if page >= q.page_counts.len() {
+            q.page_counts.resize(page + 1, 0);
+        }
+        q.page_counts[page] += 1;
+        q.slots.push(idx);
     }
 
     /// Immediately frees a condemned slot before sweep reaches it (retiring exhausted generations) and returns its
@@ -1191,9 +1245,13 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         }
     }
 
-    /// Moves slots quarantined before the current full GC cycle began back onto `free`.
-    /// Because those slots remained unallocated across a complete mark, cache/tombstone sweep,
-    /// and arena sweep, no stale truncated handle can alias the wrapped generation on reuse.
+    /// Moves directly recycled wrapping slots quarantined before the current full GC cycle began
+    /// back onto `free`.
+    ///
+    /// End-of-marking sweeps of untraced caches and table tombstones are the primary protection
+    /// against 16-bit wraparound aliasing (regrown pages initialized from `min_generation` can
+    /// step past a 16-bit boundary after an earlier full collection); quarantine additionally
+    /// keeps directly recycled wrapping slots off `free` across one full collection cycle.
     pub(crate) fn release_quarantine(&mut self) {
         let Some(q) = self.quarantine.as_deref_mut() else {
             return;
@@ -1204,10 +1262,26 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             return;
         }
         let free_start = self.free.len();
-        self.free.extend(q.slots.drain(..ready));
+        for idx in q.slots.drain(..ready) {
+            let page = (idx as usize) >> Self::SHIFT;
+            debug_assert!(q.page_counts[page] > 0);
+            q.page_counts[page] -= 1;
+            self.free.push(idx);
+        }
         self.free[free_start..].reverse();
         if q.slots.is_empty() {
             self.quarantine = None;
+        } else {
+            while q.page_counts.last() == Some(&0) {
+                q.page_counts.pop();
+            }
+            if q.page_counts.capacity() > 64
+                && q.page_counts.len().saturating_mul(4) <= q.page_counts.capacity()
+            {
+                let mut compact = Vec::with_capacity(compact_capacity(q.page_counts.len()));
+                compact.extend_from_slice(&q.page_counts);
+                q.page_counts = compact;
+            }
         }
     }
 
@@ -1379,6 +1453,19 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         self.total_slots()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_min_generation_for_test(&mut self, min_gen: u32) {
+        self.min_generation = min_gen;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_paged_for_test(&mut self) {
+        if self.is_flat() {
+            let num_pages = self.flat.len().div_ceil(PAGE_SIZE).max(1);
+            self.split_flat_to_pages_with_cap(num_pages);
+        }
+    }
+
     /// The allocated slots the sweep has yet to walk.
     pub(crate) fn unswept(&self) -> usize {
         self.unswept_slots
@@ -1409,19 +1496,15 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     }
 
     #[inline]
-    fn has_quarantined_in_range(&self, start: usize, end: usize) -> bool {
-        self.quarantine.as_deref().is_some_and(|q| {
-            q.slots
-                .iter()
-                .any(|&idx| (idx as usize) >= start && (idx as usize) < end)
-        })
+    fn has_quarantined_page(&self, page: usize) -> bool {
+        self.quarantine.as_deref().is_some_and(|q| q.has_page(page))
     }
 
     #[inline]
-    fn max_quarantined_index(&self) -> Option<usize> {
+    fn quarantined_trim_bound(&self) -> usize {
         self.quarantine
             .as_deref()
-            .and_then(|q| q.slots.iter().map(|&idx| idx as usize).max())
+            .map_or(0, |q| q.trim_bound(Self::SHIFT))
     }
 
     fn page0_trim_target(&self, paged: &PagedArena<T, PAGE_SIZE>) -> Option<usize> {
@@ -1442,7 +1525,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             .iter()
             .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
             .map_or(0, |i| i + 1)
-            .max(self.max_quarantined_index().map_or(0, |i| i + 1));
+            .max(self.quarantined_trim_bound());
         let target = used.next_power_of_two().max(4);
         (target < page.len()).then_some(target)
     }
@@ -1464,10 +1547,10 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             let start = p << Self::SHIFT;
             let end = (start + PAGE_SIZE).min(len);
             let page_len = end - start;
-            let occupied = self.flat[start..end]
-                .iter()
-                .any(|s| s.object.is_some() || s.generation == u32::MAX)
-                || self.has_quarantined_in_range(start, end);
+            let occupied = self.has_quarantined_page(p)
+                || self.flat[start..end]
+                    .iter()
+                    .any(|s| s.object.is_some() || s.generation == u32::MAX);
             if occupied {
                 if last_non_empty.is_none() {
                     last_non_empty = Some(p);
@@ -1502,7 +1585,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             .iter()
             .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
             .map_or(0, |i| i + 1)
-            .max(self.max_quarantined_index().map_or(0, |i| i + 1));
+            .max(self.quarantined_trim_bound());
         let target = if used <= PAGE_SIZE {
             used.next_power_of_two().max(4)
         } else {
@@ -1532,12 +1615,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         let mut slots = 0usize;
         for (p, meta) in paged.meta.iter().enumerate() {
             let len = self.page_len(p);
-            let start = p << Self::SHIFT;
-            if len == 0
-                || meta.objects != 0
-                || meta.retired != 0
-                || self.has_quarantined_in_range(start, start + len)
-            {
+            if len == 0 || meta.objects != 0 || meta.retired != 0 || self.has_quarantined_page(p) {
                 continue;
             }
             if keep_first_small && p == 0 && len <= 64 {
@@ -1634,15 +1712,10 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                 } else {
                     0
                 };
-                let start = p << Self::SHIFT;
                 if len == 0
                     || paged.meta[p].objects != 0
                     || paged.meta[p].retired != 0
-                    || self.quarantine.as_deref().is_some_and(|q| {
-                        q.slots
-                            .iter()
-                            .any(|&idx| (idx as usize) >= start && (idx as usize) < start + len)
-                    })
+                    || self.quarantine.as_deref().is_some_and(|q| q.has_page(p))
                 {
                     continue;
                 }
@@ -1728,8 +1801,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                         .max(
                             self.quarantine
                                 .as_deref()
-                                .and_then(|q| q.slots.iter().map(|&idx| idx as usize + 1).max())
-                                .unwrap_or(0),
+                                .map_or(0, |q| q.trim_bound(Self::SHIFT)),
                         );
                     let target = used.next_power_of_two().max(4);
                     if target < page.len() {
@@ -1756,6 +1828,10 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             }
         }
         if drop_paged {
+            debug_assert!(
+                self.quarantine.is_none(),
+                "cannot drop all pages while quarantined slots remain"
+            );
             self.full_pages = Vec::new();
             self.paged = None;
         }
@@ -1804,7 +1880,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         let quarantine_bytes = self
             .quarantine
             .as_deref()
-            .map_or(0, |q| q.slots.capacity() * 4);
+            .map_or(0, |q| q.slots.capacity() * 4 + q.page_counts.capacity() * 2);
         match self.paged.as_deref() {
             None => {
                 (self.flat.len() - self.objects) * empty_slot

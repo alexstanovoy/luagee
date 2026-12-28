@@ -11,9 +11,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
 
-#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "arm64ec",
+    target_arch = "loongarch64",
+    all(target_arch = "powerpc", not(target_feature = "spe")),
+    target_arch = "powerpc64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "wasm32",
+    target_arch = "wasm64",
+)))]
 compile_error!(
-    "SlotVal NaN-boxing requires IEEE-754 quiet NaNs with bit 51 set (unsupported on SPARC)"
+    "SlotVal NaN-boxing requires a target whose floating-point operations cannot emit arbitrary or all-ones NaN payloads colliding with TAGGED (0xfff9..=0xffff)"
 );
 
 /// Shift for the 16-bit NaN-box kind tag in bits 48..63.

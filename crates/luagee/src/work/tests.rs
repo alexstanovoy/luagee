@@ -587,3 +587,69 @@ fn nearly_full_heap_allocation_churn_stays_paid_in_proportion() {
         );
     }
 }
+
+/// Bulk quarantine after the string arena's generation floor climbs to `65_534` must keep page-reclaim
+/// work strictly linear in pages/slots and bounded by paid collector fuel (never quadratic in
+/// `pages * quarantined`).
+#[test]
+fn bulk_quarantine_after_generation_floor_climb_stays_linear_in_work_and_fuel() {
+    let run_bulk = |n: usize| -> (u64, u64, u64, u64) {
+        let mut lua = interpreter();
+        // Force paged string arena with generation floor at 65_534 so the entire bulk batch lands
+        // at generation 65_535 and enters quarantine simultaneously on one collection.
+        lua.collect().expect("initial collect");
+        {
+            let heap = &mut lua.vm().heap;
+            heap.strings.set_min_generation_for_test(65_534);
+            heap.strings.force_paged_for_test();
+            heap.refresh_arena_slack();
+            heap.refresh_hot_arena_mode();
+        }
+        let setup = format!(
+            "local tmp = {{}} \
+             for i = 1, {n} do tmp[i] = 'bq_' .. i end \
+             tmp = nil"
+        );
+        lua.exec("bulk_quarantine_setup", setup.as_bytes())
+            .expect("setup");
+        let collect_fn = lua
+            .load("bulk_collect", b"collectgarbage('collect')")
+            .expect("load");
+        take();
+        crate::heap::take_quarantine_scan_steps();
+        lua.vm().limits.fuel_per_call = AMPLE;
+        lua.begin_tick();
+        lua.call(collect_fn, &[]).expect("collect succeeds");
+        let (work_fuel, work_units) = take();
+        let q_steps = crate::heap::take_quarantine_scan_steps();
+        let fuel = AMPLE - lua.tick_fuel_left();
+        // A second collection must release every quarantined slot without leaking.
+        lua.call(collect_fn, &[]).expect("second collect releases");
+        (work_fuel, work_units, fuel, q_steps)
+    };
+
+    let (work_4k, units_4k, fuel_4k, q_4k) = run_bulk(4_096);
+    let (work_16k, units_16k, fuel_16k, q_16k) = run_bulk(16_384);
+    assert!(
+        work_4k <= fuel_4k + SLACK,
+        "4k bulk quarantine: {work_4k} fuel of work for {fuel_4k} fuel"
+    );
+    assert!(
+        work_16k <= fuel_16k + SLACK,
+        "16k bulk quarantine: {work_16k} fuel of work for {fuel_16k} fuel"
+    );
+    assert!(
+        q_4k > 0 && q_16k > 0,
+        "expected quarantine page scans during bulk collection: 4k={q_4k}, 16k={q_16k}"
+    );
+    // Strict O(pages) bound: 16,384 strings span ~129 pages; quadratic would exceed 2,000,000 steps.
+    assert!(
+        q_16k <= 1024,
+        "16k bulk quarantine did {q_16k} page-scan steps (expected O(pages))"
+    );
+    // 4x strings & pages must scale linearly (~4x), never quadratically (~16x).
+    assert!(
+        q_16k <= q_4k * 6 && units_16k <= units_4k * 6,
+        "bulk quarantine work grew superlinearly: q=({q_4k} -> {q_16k}), units=({units_4k} -> {units_16k})"
+    );
+}

@@ -216,10 +216,20 @@ fn host_allocation_keeps_unpinned_temporaries_live_without_collecting() {
 
 std::thread_local! {
     static NUMERIC_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static QUARANTINE_SCAN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn note_numeric_hash() {
     NUMERIC_HASHES.with(|count| count.set(count.get() + 1));
+}
+
+#[inline]
+pub(super) fn record_quarantine_scan(steps: usize) {
+    QUARANTINE_SCAN_STEPS.with(|c| c.set(c.get() + steps as u64));
+}
+
+pub(super) fn take_quarantine_scan_steps() -> u64 {
+    QUARANTINE_SCAN_STEPS.with(|c| c.replace(0))
 }
 
 #[test]
@@ -496,6 +506,107 @@ fn quarantine_holds_wrapping_slots_across_paged_evict_and_reclaim_without_leakin
     assert_eq!(reused.index(), target.index());
     assert_eq!(arena.full_generation(reused), 65_536);
     assert_eq!(*arena.get(reused), 100);
+}
+
+#[test]
+fn quarantine_reclaim_scales_linearly_with_pages_and_preserves_pinned_pages() {
+    // Compare 32 vs 128 paged arena pages (4x pages and 4x quarantined slots) with alternating
+    // quarantined even pages and genuinely empty odd pages. Work must scale O(pages), never
+    // O(pages * quarantined), and reclaim must drop only the empty odd pages until release.
+    let run_paged = |num_pages: usize| -> u64 {
+        const PAGE: usize = 128;
+        let mut arena = Arena::<i32, PAGE>::new(11);
+        arena.set_min_generation_for_test(65_534);
+        // Push past FLAT_MAX (65_536) or explicitly transition into paged mode with `num_pages` pages.
+        let total = num_pages * PAGE;
+        let mut handles = Vec::with_capacity(total);
+        for i in 0..total {
+            handles.push(arena.insert(i as i32));
+        }
+        if arena.is_flat() {
+            arena.force_paged_for_test();
+        }
+        assert!(!arena.is_flat(), "expected paged arena");
+        // Keep odd pages at non-wrapping generation so they return to `free` (genuinely empty pages);
+        // leave even pages at generation 65_535 so every slot on even pages enters quarantine.
+        for &h in &handles {
+            let page = (h.index() as usize) >> Arena::<i32, PAGE>::SHIFT;
+            if page % 2 == 1 {
+                arena.slot_mut(h.index() as usize).generation = 1;
+            }
+        }
+        arena.begin_collection();
+        arena.sweep(usize::MAX, |_| 0, |_, _| {});
+        arena.release_quarantine();
+        arena.end_sweep(0);
+
+        let expected_empty = (num_pages / 2) * PAGE;
+        super::take_quarantine_scan_steps();
+        assert_eq!(arena.reclaimable_empty_slots(false), expected_empty);
+        let units_reclaimable = super::take_quarantine_scan_steps();
+        arena.reclaim_empty_pages(true);
+        let units_reclaim = super::take_quarantine_scan_steps();
+
+        // Only the odd empty pages were dropped; all even quarantined pages remain pinned.
+        assert_eq!(arena.slot_capacity(), (num_pages / 2) * PAGE);
+        assert_eq!(arena.reclaimable_empty_slots(false), 0);
+
+        // Next full GC cycle releases all quarantined slots and allows reclaiming the rest cleanly.
+        arena.begin_collection();
+        arena.sweep(usize::MAX, |_| 0, |_, _| {});
+        arena.release_quarantine();
+        arena.end_sweep(0);
+        arena.reclaim_empty_pages(true);
+        assert_eq!(arena.slot_capacity(), 0);
+
+        units_reclaimable + units_reclaim
+    };
+
+    let units_32 = run_paged(32);
+    let units_128 = run_paged(128);
+    // Strict O(pages) upper bound: 2 passes * num_pages (quadratic would be > 500_000 at 128 pages).
+    assert!(
+        units_32 <= 32 * 3,
+        "32-page quarantine scan did {units_32} units (expected O(pages))"
+    );
+    assert!(
+        units_128 <= 128 * 3,
+        "128-page quarantine scan did {units_128} units (expected O(pages))"
+    );
+    assert!(
+        units_128 <= units_32 * 5,
+        "quarantine scan scaled superlinearly: 32p={units_32}, 128p={units_128}"
+    );
+
+    // Also verify flat-mode `flat_empty_page_stats` + `reclaim_empty_pages` (splits flat to paged
+    // when interior empty pages exist while keeping quarantined pages pinned in O(pages) work).
+    let mut flat = Arena::<i32, 128>::new(12);
+    flat.set_min_generation_for_test(65_534);
+    let mut fhandles = Vec::with_capacity(64 * 128);
+    for i in 0..(64 * 128) {
+        fhandles.push(flat.insert(i));
+    }
+    assert!(flat.is_flat(), "expected flat arena below FLAT_MAX");
+    for &h in &fhandles {
+        let page = (h.index() as usize) >> Arena::<i32, 128>::SHIFT;
+        if page % 2 == 1 {
+            flat.slot_mut(h.index() as usize).generation = 1;
+        }
+    }
+    flat.begin_collection();
+    flat.sweep(usize::MAX, |_| 0, |_, _| {});
+    flat.release_quarantine();
+    flat.end_sweep(0);
+    super::take_quarantine_scan_steps();
+    assert_eq!(flat.reclaimable_empty_slots(false), 32 * 128);
+    let flat_units = super::take_quarantine_scan_steps();
+    assert!(
+        flat_units <= 64 * 2,
+        "flat 64-page quarantine scan did {flat_units} units (expected O(pages))"
+    );
+    flat.reclaim_empty_pages(true);
+    assert!(!flat.is_flat(), "interior empty pages transition to paged");
+    assert_eq!(flat.slot_capacity(), 32 * 128);
 }
 
 #[test]
