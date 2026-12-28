@@ -343,6 +343,11 @@ impl Batch {
 
     /// Compiles programs; `name` keeps apart what tests that run side by side build.
     pub fn build(name: &str, programs: &[Program], options: &Options) -> Batch {
+        Batch::build_at(name, programs, options, 1)
+    }
+
+    /// Compiles programs at an explicit rustc optimization level (`0..=3`).
+    pub fn build_at(name: &str, programs: &[Program], options: &Options, level: u8) -> Batch {
         let translated = each(programs, |program| {
             (program.name.clone(), program.translate_compiled(options))
         });
@@ -363,9 +368,9 @@ impl Batch {
                 Some((name, text, open))
             })
             .collect();
-        // What all programs need of the runtime is the same per `(fuel, open)` pair, and built once for all tests.
-        // Cargo builds one project at a time in a target folder, so tests that run side by side may have a folder for
-        // each group of them.
+        // What all programs need of the runtime is the same per `(fuel, open, level)` tuple, and built once for all
+        // tests. Cargo builds one project at a time in a target folder, so tests that run side by side may have a
+        // folder for each group of them.
         let group = std::env::var("LUAGEE_AOT_GROUP").unwrap_or_default();
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("aot")
@@ -379,11 +384,15 @@ impl Batch {
         };
         for (i, part) in parts.iter().enumerate() {
             let open = part.iter().any(|(_, _, open)| *open);
-            let shared = match (options.fuel, open) {
+            let base = match (options.fuel, open) {
                 (false, false) => "target",
                 (true, false) => "target_fuel",
                 (false, true) => "target_open",
                 (true, true) => "target_fuel_open",
+            };
+            let shared = match level {
+                1 => base.to_owned(),
+                _ => format!("{base}_o{level}"),
             };
             let texts: Vec<(String, String)> = part
                 .iter()
@@ -397,7 +406,7 @@ impl Batch {
                 target: folder.join(shared),
                 folder: folder.join(&name),
                 name: format!("test-{name}"),
-                level: 1,
+                level,
                 whole: false,
                 processor: "native".to_owned(),
                 system: std::env::var("LUAGEE_AOT_TARGET").ok(),

@@ -776,6 +776,7 @@ fn main() {
         ("cold_set_28_tail", include_str!("scripts/cold_set_28_tail.lua")),
         ("cold_set_70_tail", include_str!("scripts/cold_set_70_tail.lua")),
         ("cold_idx_60_tail", include_str!("scripts/cold_idx_60_tail.lua")),
+        ("cold_table_insert_60_tail", include_str!("scripts/cold_table_insert_60_tail.lua")),
         ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
         ("tree_walk_interp", include_str!("scripts/tree_walk_interp.lua")),
         ("step_40_tail_depth", include_str!("scripts/step_40_tail_depth.lua")),
@@ -842,6 +843,7 @@ fn main() {
         ("cold_idx_60_tail", script("cold_idx_60_tail")),
         ("tostring_multi_tables", script("tostring_multi_tables")),
     ];
+    let s_cold_ins_60 = script("cold_table_insert_60_tail");
     let s_tree_walk = script("tree_walk_interp");
     let s_step_40 = script("step_40_tail_depth");
     let s_non_rec_helper = script("non_recursive_helper_depth");
@@ -1538,6 +1540,23 @@ fn main() {
         });
     }
 
+    // 7. Unoptimized (-O0) real-stack floor backstop check: a 60-table.insert cold-branch tail loop
+    // whose unoptimized frame exceeds the static estimate must catch stack overflow cleanly on
+    // stack_size(&limits) threads across small and default call depths without aborting.
+    for (depth, budget) in [
+        (60, 500_000),
+        (200, 2_000_000),
+        (1_000, 5_000_000),
+        (10_000, 60_000_000),
+    ] {
+        run_on_sized_stack(depth, move || {
+            let ((co, _), (oo, _)) =
+                run_compiled_only("cold_table_insert_60_tail", s_cold_ins_60, depth, budget);
+            assert_caught_overflow(&format!("cold_table_insert_60_tail@{depth}/closed"), &co, false);
+            assert_caught_overflow(&format!("cold_table_insert_60_tail@{depth}/open"), &oo, false);
+        });
+    }
+
     println!("STACK_SAFETY_OK");
 }
 "#;
@@ -1564,12 +1583,23 @@ fn cold_index_write_tail(count: usize) -> String {
     )
 }
 
+fn cold_table_insert_tail(count: usize) -> String {
+    let mut inserts = String::new();
+    for i in 1..=count {
+        inserts.push_str(&format!("table.insert(t, {i}) "));
+    }
+    format!(
+        "local F = {{}}\nfor j = 1, 2 do\n  F[j] = function(n, t)\n    if t.cold then {inserts}end\n    return F[j % 2 + 1](n, t)\n  end\nend\nlocal q = {{ op = tostring(#tostring(F[1])) }}\nq.cold = #q.op > 50\nfunction OP(k, v) q[k] = v end\nreturn pcall(F[1], 1, q)\n"
+    )
+}
+
 fn generated_tail_scripts() -> Vec<(&'static str, String)> {
     vec![
         ("cold_const_200_tail", cold_field_write_tail(200, "")),
         ("cold_set_28_tail", cold_field_write_tail(28, "n + ")),
         ("cold_set_70_tail", cold_field_write_tail(70, "n + ")),
         ("cold_idx_60_tail", cold_index_write_tail(60)),
+        ("cold_table_insert_60_tail", cold_table_insert_tail(60)),
         (
             "tostring_multi_tables",
             "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = function(x) return tostring(T[i % 3 + 1], {}, {}, i, x, x) end })\nend\nreturn pcall(tostring, T[1])\n".to_owned(),
@@ -1713,27 +1743,30 @@ fn run_one(
 }
 
 fn main() {
-    let cases: [(&'static str, &'static str); 5] = [
+    let cases: [(&'static str, &'static str); 6] = [
         ("cold_const_200_tail", include_str!("scripts/cold_const_200_tail.lua")),
         ("cold_set_28_tail", include_str!("scripts/cold_set_28_tail.lua")),
         ("cold_set_70_tail", include_str!("scripts/cold_set_70_tail.lua")),
         ("cold_idx_60_tail", include_str!("scripts/cold_idx_60_tail.lua")),
+        ("cold_table_insert_60_tail", include_str!("scripts/cold_table_insert_60_tail.lua")),
         ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
     ];
+    let small_case = cases[5];
 
     // Under [profile.dev.package."*"] opt-level = 3 with an unoptimized host crate (opt-level = 0),
-    // host::stack_size(&limits) must keep comfortable headroom (passing even at 75% of stack_size)
-    // across small and default call depths in both closed and open modes.
+    // every cold-branch tail loop (including 60-table.insert guarded by the real-stack floor
+    // backstop) must catch stack overflow cleanly on stack_size(&limits) threads across small and
+    // default call depths in both closed and open modes.
     for (depth, budget) in [
         (60_u32, 500_000_u64),
         (200, 2_000_000),
         (1_000, 5_000_000),
-        (10_000, 50_000_000),
+        (10_000, 60_000_000),
     ] {
         let limits = engine::Limits::DEFAULT.with_call_depth(depth);
-        let stack = engine::stack_size(&limits) * 3 / 4;
+        let full_stack = engine::stack_size(&limits);
         std::thread::Builder::new()
-            .stack_size(stack)
+            .stack_size(full_stack)
             .spawn(move || {
                 for (name, src) in cases {
                     run_one(
@@ -1757,6 +1790,34 @@ fn main() {
             .expect("spawn mixed-profile thread")
             .join()
             .expect("join mixed-profile thread");
+
+        // Small-body functions (below the real-stack floor backstop threshold) also retain >25%
+        // native stack headroom under mixed-profile builds.
+        let margin_stack = full_stack * 3 / 4;
+        std::thread::Builder::new()
+            .stack_size(margin_stack)
+            .spawn(move || {
+                let (name, src) = small_case;
+                run_one(
+                    &closed_prog::PROGRAM,
+                    name,
+                    src,
+                    depth,
+                    budget,
+                    &format!("{name}@{depth}@75%/closed"),
+                );
+                run_one(
+                    &open_prog::PROGRAM,
+                    name,
+                    src,
+                    depth,
+                    budget,
+                    &format!("{name}@{depth}@75%/open"),
+                );
+            })
+            .expect("spawn mixed-profile margin thread")
+            .join()
+            .expect("join mixed-profile margin thread");
     }
 
     println!("MIXED_PROFILE_OK");

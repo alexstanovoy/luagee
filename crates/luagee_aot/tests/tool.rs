@@ -570,3 +570,71 @@ fn unoptimized_open_cli_handles_cold_field_write_tail_loops() {
         );
     }
 }
+
+#[test]
+fn kept_project_dev_profile_build_matches_compact_stack_budget() {
+    let q_ts2 = "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = function(x) return tostring(T[i % 3 + 1], {}, {}, i, x, x) end })\nend\nprint(pcall(tostring, T[1]))\n";
+    let g_big = "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = setmetatable({}, { __call = function(_, x) local a, b, c, d = i, x, T, i + 1 if a == 9 then return a .. d end return tostring(T[i % 3 + 1], a, b, c, d, {}, a, b) end }) })\nend\nprint(pcall(tostring, T[1]))\n";
+    let folder = folder(
+        "kept_dev_profile",
+        &[("q_ts2.lua", q_ts2), ("g_big.lua", g_big)],
+    );
+    let shared_target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("tool")
+        .join("target_kept_dev_profile");
+    let quiet = (Some(0), String::new(), String::new());
+
+    for file in ["q_ts2.lua", "g_big.lua"] {
+        let stem = file.trim_end_matches(".lua");
+        let project_dir = format!("proj_{stem}");
+        assert_eq!(
+            tool(
+                &folder,
+                &["--project", &project_dir, "-O", "3", "--fuel", file]
+            ),
+            quiet,
+            "luagee-aot --project failed for {file}"
+        );
+
+        let manifest_path = folder.join(&project_dir).join("Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read generated Cargo.toml");
+        assert!(
+            manifest.contains("[profile.dev]\nopt-level = 3\n"),
+            "kept project manifest missing dev opt-level for {file}:\n{manifest}"
+        );
+
+        let build = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["build", "--offline", "--quiet", "--manifest-path"])
+            .arg(&manifest_path)
+            .arg("--target-dir")
+            .arg(&shared_target)
+            .output()
+            .expect("plain cargo build on kept project");
+        assert!(
+            build.status.success(),
+            "plain cargo build failed for {file}:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let exe = shared_target
+            .join("debug")
+            .join(format!("program{}", std::env::consts::EXE_SUFFIX));
+        let ended = Command::new(&exe)
+            .env("LUAGEE_AOT_FUEL", "50000000")
+            .current_dir(&folder)
+            .output()
+            .expect("run kept-project dev binary");
+        let stdout = String::from_utf8_lossy(&ended.stdout);
+        let stderr = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(
+            ended.status.code(),
+            Some(0),
+            "{file} (kept project dev build) exited abnormally: status={:?}, stdout={stdout:?}, stderr={stderr:?}",
+            ended.status
+        );
+        assert!(
+            stdout.starts_with("false\t") && stdout.contains("stack overflow"),
+            "{file} (kept project dev build) expected caught stack overflow, got stdout={stdout:?}, stderr={stderr:?}"
+        );
+    }
+}

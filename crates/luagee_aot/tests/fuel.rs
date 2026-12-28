@@ -1061,3 +1061,29 @@ fn counted_loop_batching_exact_parity_and_budget_sweep() {
         assert_eq!(failures, Vec::<String>::new(), "{}", program.name);
     }
 }
+
+/// An unoptimized (`-O 0`) fuel-counting executable must start cleanly without overflowing 32-bit
+/// stack-size arithmetic on `wasm32` targets (and match interpreter output and fuel natively and
+/// under `wasmtime`).
+#[test]
+fn unoptimized_fuel_binary_runs_basic_program() {
+    let program = Program {
+        name: "o0_basic".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "o0_basic.lua".to_owned(),
+        text: b"print('hi')\nlocal s = 0\nfor i = 1, 10 do s = s + i end\nprint(s)\n".to_vec(),
+    };
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let (expected, expected_fuel) = program.interpret_counting_with_hash(support::INTERP_SEEDS[0]);
+    assert_eq!(expected.error, None);
+    assert_eq!(expected.printed, b"hi\n55\n");
+
+    let batch = Batch::build_at("o0_basic", std::slice::from_ref(&program), &options, 0);
+    let (ended, spent) = batch.run_counting(&program, PLAIN);
+    assert_eq!(ended.error, None, "{:?}", ended.error);
+    assert_eq!(ended.printed, expected.printed);
+    assert_eq!(spent, expected_fuel);
+}
