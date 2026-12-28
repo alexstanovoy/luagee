@@ -332,6 +332,52 @@ if (
 PY
 }
 
+dual_engine_guard() {
+    local test_log=$1
+    python3 -I - "$here" "$test_log" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+test_log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+dual_dir = root / "crates/luagee/tests/dual_engine"
+if not dual_dir.is_dir():
+    print(f"dual-engine-guard: missing directory {dual_dir}", file=sys.stderr)
+    sys.exit(1)
+
+cases = []
+for entry in sorted(dual_dir.iterdir()):
+    if entry.is_dir():
+        main = entry / "main.lua"
+        if not main.is_file():
+            print(f"dual-engine-guard: {entry} is missing main.lua", file=sys.stderr)
+            sys.exit(1)
+        cases.append(main)
+    elif entry.suffix == ".lua":
+        cases.append(entry)
+    else:
+        print(f"dual-engine-guard: unexpected non-Lua entry {entry}", file=sys.stderr)
+        sys.exit(1)
+
+if not cases:
+    print("dual-engine-guard: no cases found in crates/luagee/tests/dual_engine/", file=sys.stderr)
+    sys.exit(1)
+
+required = (
+    "test dual_engine_corpus_passes_on_interpreter_deterministically ... ok",
+    "test dual_engine_corpus_and_test_directory_guard ... ok",
+    "test dual_engine_pure_lua_parity_equal_limits_and_zero_fuel_drift ... ok",
+    "test dual_engine_hosted_callbacks_equal_conditions ... ok",
+)
+for marker in required:
+    if marker not in test_log:
+        print(f"dual-engine-guard: missing passing test marker: {marker}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"   dual-engine-guard: {len(cases)} dual-engine cases verified on both interpreter and AOT")
+PY
+}
+
 step ignored-audit tools/ignored_audit.sh
 step bench-tooling python3 -I -m unittest discover -s tools/bench -p 'test_*.py'
 step wasm-audit tools/wasm_audit.sh
@@ -341,6 +387,10 @@ rm -f "$logs/fuel-drift.tsv"
 step test env LUAGEE_FUEL_DRIFT_REPORT="$logs/fuel-drift.tsv" cargo test --workspace --profile test-release --all-features
 fuel_drift_summary "$logs/fuel-drift.tsv" || {
     echo "GATE-FAIL fuel-drift (invalid or missing report: $logs/fuel-drift.tsv)"
+    exit 1
+}
+dual_engine_guard "$logs/test.log" || {
+    echo "GATE-FAIL dual-engine-guard"
     exit 1
 }
 # A build, not a check: some lints (a shift past 32 bits) fire only in code generation.
