@@ -547,3 +547,64 @@ fn ordinary_lua_errors_keep_their_tracebacks() {
     assert!(message.contains("\n\tin trace.lua:2"), "{message}");
     assert!(message.contains("\n\tin trace.lua:3"), "{message}");
 }
+
+#[test]
+fn hostile_nan_payloads_stay_canonical_numbers_across_mlua_boundary() -> Result<()> {
+    const HOSTILE_NAN_BITS: &[u64] = &[
+        0x7ff0_0000_0000_0001,
+        0x7ff7_ffff_ffff_ffff,
+        0x7ff8_0000_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0xfff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+        0xfff8_1234_5678_9abc,
+        0xfff9_0000_0000_0000,
+        0xfff9_0000_0000_0001,
+        0xfff9_0000_0000_0002,
+        0xfffa_0001_0000_0000,
+        0xfffb_0001_0000_0000,
+        0xfffc_0001_0000_0000,
+        0xfffd_0001_0000_0000,
+        0xfffe_0001_0000_0000,
+        0xffff_0001_0000_0000,
+        0xffff_ffff_ffff_fffd,
+        0xffff_ffff_ffff_fffe,
+        0xffff_ffff_ffff_ffff,
+    ];
+
+    for stress in STRESS_MODES {
+        let lua = Lua::new();
+        lua.set_gc_stress(stress);
+        let cb = lua.create_function(|_, idx: usize| {
+            Ok(Value::Number(f64::from_bits(HOSTILE_NAN_BITS[idx])))
+        })?;
+        lua.globals().set("from_cb", cb)?;
+        let verify: Function = lua
+            .load(
+                "return function(a, t, idx)\n\
+                   local c = from_cb(idx)\n\
+                   for _, v in ipairs({ g_nan, a, t[1], c }) do\n\
+                     assert(type(v) == 'number')\n\
+                     assert(v ~= v)\n\
+                     assert(tostring(v) == 'nan')\n\
+                   end\n\
+                   collectgarbage('collect')\n\
+                   return a, c\n\
+                 end",
+            )
+            .eval()?;
+
+        for (idx, &bits) in HOSTILE_NAN_BITS.iter().enumerate() {
+            let crafted = Value::Number(f64::from_bits(bits));
+            lua.globals().set("g_nan", crafted.clone())?;
+            let tbl = lua.create_table()?;
+            tbl.raw_set(1, crafted.clone())?;
+            let (r1, r2): (Value, Value) = verify.call((crafted, tbl, idx))?;
+            assert!(matches!(r1, Value::Number(n) if n.is_nan()));
+            assert!(matches!(r2, Value::Number(n) if n.is_nan()));
+            let g: Value = lua.globals().get("g_nan")?;
+            assert!(matches!(g, Value::Number(n) if n.is_nan()));
+        }
+    }
+    Ok(())
+}

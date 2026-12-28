@@ -55,6 +55,7 @@ pub fn contracts() {
     syntax_error_line_survives_colons_in_chunk_name();
     public_vm_lua_entering_methods_unwind_frames_on_caught_error();
     finalizer_guard_does_not_amplify_fuel_and_with_host_op_clamps_lua_ops();
+    hostile_nan_payloads_never_forge_tagged_values_across_host_and_buffer_boundaries();
     #[cfg(not(target_arch = "wasm32"))]
     with_budget_panic_retires_the_interpreter();
     #[cfg(not(target_arch = "wasm32"))]
@@ -687,6 +688,7 @@ fn new_boundary_apis_reject_stale_and_foreign_handles() {
     assert!(
         matches!(res, Err(Error::Runtime { message, .. }) if message.contains("stale interpreter handle"))
     );
+    hostile_nan_payloads_never_forge_tagged_values_across_host_and_buffer_boundaries();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1036,4 +1038,105 @@ fn host_op_debits_tick_fuel_for_a_pending_finalizer() {
         .unwrap();
     assert!(lua.tick_fuel_left() < before);
     assert_eq!(lua.global("observed").unwrap(), Value::Number(42.0));
+}
+
+fn hostile_nan_payloads_never_forge_tagged_values_across_host_and_buffer_boundaries() {
+    const HOSTILE_NAN_BITS: &[u64] = &[
+        0x7ff0_0000_0000_0001, // smallest +sNaN
+        0x7ff7_ffff_ffff_ffff, // largest +sNaN
+        0x7ff8_0000_0000_0000, // canonical +qNaN
+        0x7fff_ffff_ffff_ffff, // max +qNaN payload
+        0xfff0_0000_0000_0001, // smallest -sNaN
+        0xfff8_0000_0000_0000, // -qNaN
+        0xfff8_1234_5678_9abc, // -qNaN with payload
+        0xfff9_0000_0000_0000, // forged NIL
+        0xfff9_0000_0000_0001, // forged FALSE
+        0xfff9_0000_0000_0002, // forged TRUE
+        0xfffa_0000_0000_0000, // forged String (gen 0, idx 0)
+        0xfffa_0001_0000_0000, // forged String (gen 1, idx 0)
+        0xfffb_0001_0000_0000, // forged Table
+        0xfffc_0001_0000_0000, // forged Function
+        0xfffd_0001_0000_0000, // forged Userdata
+        0xfffe_0001_0000_0000, // forged Thread
+        0xffff_0001_0000_0000, // forged Cell
+        0xffff_ffff_ffff_fffd, // high-tag all-ones - 2
+        0xffff_ffff_ffff_fffe, // high-tag all-ones - 1
+        0xffff_ffff_ffff_ffff, // all-ones NaN
+    ];
+
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = Lua::new(
+            Limits::DEFAULT
+                .with_fuel_per_call(2_000_000)
+                .with_fuel_per_tick(4_000_000),
+            Keys {
+                hash: [17, 19],
+                random: 23,
+            },
+        )
+        .expect("interpreter");
+        lua.set_gc_stress(stress);
+
+        // Return each crafted NaN from a host callback and write it into a Lua table via `Vm::raw_set`.
+        register(
+            &mut lua,
+            "make_hostile_nan",
+            Arc::new(|vm, args| {
+                let idx = match vm.arg(args, 0) {
+                    Value::Number(n) => n as usize,
+                    other => panic!("expected index, got {other:?}"),
+                };
+                let crafted = Value::Number(f64::from_bits(HOSTILE_NAN_BITS[idx]));
+                let tbl = vm.new_table()?;
+                vm.raw_set(tbl, Value::Number(1.0), crafted)?;
+                vm.results(&[crafted, Value::Table(tbl)])
+            }),
+        );
+
+        let verify = lua
+            .load(
+                "verify_nan",
+                b"local sb = require('string.buffer')\n\
+                  local arg_x, wire_bytes, idx = ...\n\
+                  local cb_x, tbl = make_hostile_nan(idx)\n\
+                  local dec_x = sb.decode(wire_bytes)\n\
+                  local list = { g_nan, arg_x, cb_x, tbl[1], dec_x }\n\
+                  for i = 1, #list do\n\
+                    local v = list[i]\n\
+                    assert(type(v) == 'number', 'expected number at ' .. i .. ', got ' .. type(v))\n\
+                    assert(v ~= v, 'expected NaN at ' .. i)\n\
+                    assert(tostring(v) == 'nan', 'expected tostring nan at ' .. i .. ', got ' .. tostring(v))\n\
+                    assert(v and true or false, 'NaN must be truthy')\n\
+                    local ok, err = pcall(function() return v[1] end)\n\
+                    assert(not ok and string.find(err, 'number', 1, true), 'indexing must report number')\n\
+                  end\n\
+                  collectgarbage('collect')\n\
+                  return list[1], list[2], list[3], list[4], list[5]",
+            )
+            .expect("compile verifier");
+        lua.pin(verify).expect("pin");
+
+        for (idx, &bits) in HOSTILE_NAN_BITS.iter().enumerate() {
+            let crafted = Value::Number(f64::from_bits(bits));
+            lua.set_global("g_nan", crafted).expect("set_global");
+            let mut wire = [0u8; 9];
+            wire[0] = 0x07; // LuaJIT wire TAG_NUM
+            wire[1..].copy_from_slice(&bits.to_le_bytes());
+            let wire_str = lua.string(&wire).expect("wire string");
+            let out = lua
+                .call(verify, &[crafted, wire_str, Value::Number(idx as f64)])
+                .expect("verify hostile nan");
+            assert_eq!(out.len(), 5);
+            for v in out {
+                match v {
+                    Value::Number(n) => assert!(n.is_nan(), "bits={bits:#018x}"),
+                    other => panic!("bits={bits:#018x}: expected Number(NaN), got {other:?}"),
+                }
+            }
+            match lua.global("g_nan").expect("global") {
+                Value::Number(n) => assert!(n.is_nan(), "bits={bits:#018x}"),
+                other => panic!("bits={bits:#018x}: global forged {other:?}"),
+            }
+        }
+    }
 }

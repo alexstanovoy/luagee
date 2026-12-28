@@ -2639,3 +2639,56 @@ fn numeric_upvalue_is_converted_to_a_lua_string() {
         assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "123");
     }
 }
+
+#[test]
+fn hostile_nan_payloads_stay_numbers_across_capi_boundary() {
+    const HOSTILE_NAN_BITS: &[u64] = &[
+        0x7ff0_0000_0000_0001,
+        0x7ff7_ffff_ffff_ffff,
+        0x7ff8_0000_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0xfff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+        0xfff8_1234_5678_9abc,
+        0xfff9_0000_0000_0000,
+        0xfff9_0000_0000_0001,
+        0xfff9_0000_0000_0002,
+        0xfffa_0001_0000_0000,
+        0xfffb_0001_0000_0000,
+        0xfffc_0001_0000_0000,
+        0xfffd_0001_0000_0000,
+        0xfffe_0001_0000_0000,
+        0xffff_0001_0000_0000,
+        0xffff_ffff_ffff_fffd,
+        0xffff_ffff_ffff_fffe,
+        0xffff_ffff_ffff_ffff,
+    ];
+
+    unsafe {
+        let L = luaL_newstate();
+        assert!(!L.is_null());
+        let _guard = StateGuard(L);
+        luaL_openlibs(L);
+
+        let checker = c"local x = ...\n\
+            assert(type(x) == 'number', 'got ' .. type(x))\n\
+            assert(x ~= x, 'must be NaN')\n\
+            assert(tostring(x) == 'nan', 'got ' .. tostring(x))\n\
+            collectgarbage('collect')\n\
+            return x";
+
+        for &bits in HOSTILE_NAN_BITS {
+            lua_pushnumber(L, f64::from_bits(bits));
+            assert_eq!(lua_type(L, -1), LUA_TNUMBER, "bits={bits:#018x}");
+            assert!(lua_tonumber(L, -1).is_nan(), "bits={bits:#018x}");
+
+            assert_eq!(luaL_loadstring(L, checker.as_ptr()), LUA_OK);
+            lua_insert(L, -2);
+            assert_eq!(lua_pcall(L, 1, 1, 0), LUA_OK, "bits={bits:#018x}");
+            assert_eq!(lua_type(L, -1), LUA_TNUMBER, "bits={bits:#018x}");
+            assert!(lua_tonumber(L, -1).is_nan(), "bits={bits:#018x}");
+            lua_settop(L, -2);
+            lua_gc(L, LUA_GCCOLLECT, 0);
+        }
+    }
+}
