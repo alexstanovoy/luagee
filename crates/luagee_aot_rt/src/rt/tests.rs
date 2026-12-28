@@ -517,3 +517,128 @@ fn slotted_table_isempty_and_isarray_scan_lazily_within_limit_open() {
     vm.collect(&[t]).expect("collect");
     assert_eq!(vm.held(), vm.measure());
 }
+
+// --- thread text gc pacing -----------------------------------------------------------------------------------
+
+#[test]
+fn hasten_preserves_memory_invariant_without_overflow_or_underflow() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let initial = vm.memory();
+    let debt_before = vm.debt;
+
+    // Non-positive values are no-ops.
+    vm.hasten(0);
+    vm.hasten(-4096);
+    assert_eq!((vm.memory(), vm.debt), (initial, debt_before));
+
+    // Normal positive shift advances debt and lowers base by the exact same amount.
+    vm.hasten(8192);
+    assert_eq!(vm.memory(), initial);
+    assert_eq!(vm.debt, debt_before + 8192);
+
+    // Extreme debt near isize::MAX clamps safely without overflowing or losing `base + debt`.
+    vm.x.base = -100;
+    vm.debt = isize::MAX - 32;
+    let mem_high = vm.memory();
+    vm.hasten(1024);
+    assert_eq!(vm.debt, isize::MAX);
+    assert_eq!(vm.memory(), mem_high);
+
+    // Extreme base near isize::MIN clamps safely without underflowing or losing `base + debt`.
+    vm.x.base = isize::MIN + 32;
+    vm.debt = 100;
+    let mem_low = vm.memory();
+    vm.hasten(1024);
+    assert_eq!(vm.x.base, isize::MIN);
+    assert_eq!(vm.memory(), mem_low);
+}
+
+#[test]
+fn suspendable_gsub_near_memory_limit_bounds_gc_collections() {
+    fn alloc_junk_and_poll(vm: &mut Vm, _: Value, a: super::Args) -> super::R<usize> {
+        let capture = vm.arg(a, 0);
+        for _ in 0..3 {
+            let junk = vm.new_table(0);
+            vm.put_int(junk, 1, capture)?;
+        }
+        vm.tidy(&[])?;
+        let out = vm.str(b"b");
+        vm.ret(a, &[out])
+    }
+
+    let limit = 8usize << 20;
+    let mut vm = Vm::new(&HOLLOW, 0);
+    vm.set_limits(&Limits::DEFAULT.with_memory(limit));
+
+    let keep = vm.new_table(0);
+    vm.x.roots.push(keep);
+    let mut n = 0i64;
+    // Fill live heap right below the memory limit so transient garbage quickly crosses `limit`
+    // (`vm.is_over() == true`) while staying comfortably inside the 1.25x ceiling.
+    let target = (limit as isize) - (48 << 10);
+    loop {
+        while vm.held() < target {
+            for _ in 0..32 {
+                n += 1;
+                let row = vm.new_table(0);
+                vm.put_int(row, 1, Value::int(n)).expect("row");
+                vm.put_int(keep, n, row).expect("keep");
+            }
+            if vm.debt > 0 {
+                vm.collect(&[]).expect("fill collect");
+            }
+        }
+        vm.collect(&[]).expect("settle collect");
+        if vm.held() >= (limit as isize) - (96 << 10) {
+            break;
+        }
+    }
+    assert!(
+        vm.held() <= limit as isize,
+        "live heap {} exceeded limit {limit}",
+        vm.held()
+    );
+    assert!(
+        vm.held() >= (limit as isize) - (96 << 10),
+        "live heap {} was not near limit {limit}",
+        vm.held()
+    );
+
+    let cb = vm.new_func(super::Func::new(
+        alloc_junk_and_poll,
+        super::spill,
+        super::NATIVE + 1,
+    ));
+    let source = vm.str(&vec![b'a'; 300]);
+    let pattern = vm.str(b"a");
+    let co = vm
+        .new_thread(function("string", "gsub"))
+        .expect("gsub thread");
+    let a = vm.args(&[source, pattern, cb]).expect("args");
+    vm.top = a.base + a.n;
+
+    let rounds_before = vm.x.round;
+    let outcome = vm.resume(co, a);
+    let rounds_after = vm.x.round;
+    let collections = rounds_after.wrapping_sub(rounds_before);
+
+    let n_res = outcome
+        .expect("gsub near memory limit should not hit fatal limit")
+        .expect("gsub near memory limit should complete without Lua error");
+    assert_eq!(n_res, 2);
+    let [replaced, count] = vm.results::<2>(a, n_res);
+    assert_eq!(count, Value::int(300));
+    assert_eq!(vm.str_len(replaced), 300);
+    assert!(
+        vm.is_over() || collections > 0,
+        "expected transient garbage to cross limit without thrashing (held={}, limit={limit})",
+        vm.held()
+    );
+    assert!(
+        collections <= 4,
+        "suspendable gsub near memory limit triggered {collections} unpaid GC collections (expected <= 4)"
+    );
+
+    vm.collect(&[]).expect("final collect");
+    assert_eq!(vm.held(), vm.measure());
+}

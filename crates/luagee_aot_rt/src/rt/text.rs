@@ -156,7 +156,11 @@ impl Vm {
     }
 
     /// Returns a `Text` back to the running coroutine's future storage so GC sweep accounts and frees it cleanly.
-    pub(super) fn put_thread_text(&mut self, mut text: Text) -> (Vec<u8>, ByteFuel, u32) {
+    pub(super) fn put_thread_text(
+        &mut self,
+        mut text: Text,
+        before: u32,
+    ) -> (Vec<u8>, ByteFuel, u32) {
         self.count_text(&mut text);
         let cap = text.counted;
         let tracked = u32::try_from(cap).unwrap_or(u32::MAX);
@@ -164,9 +168,9 @@ impl Vm {
         self.count_aside(tracked as isize);
         let thread = self.x.current as usize;
         self.x.threads[thread].code += tracked;
-        if self.is_over() {
-            self.fall_due();
-        }
+        // Only what the text grew by brings the next collection nearer, matching paid copy growth.
+        let grown = isize::try_from(tracked.saturating_sub(before)).unwrap_or(isize::MAX);
+        self.hasten(grown);
         (text.bytes, text.fuel, tracked)
     }
 

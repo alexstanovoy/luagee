@@ -205,7 +205,7 @@ impl Vm {
     }
 
     /// Capture `i`, or the whole match when the pattern has none.
-    fn capture(
+    pub(super) fn capture(
         &mut self,
         s: Value,
         captures: &CaptureBuf,
@@ -371,10 +371,29 @@ impl Vm {
             max,
             |vm, out, [source, _], captures, [start, end]| {
                 let base = vm.top;
-                vm.reserve(captures.len())?;
+                vm.reserve(captures.len().max(1))?;
                 let n = vm.put_captures(s, captures, (start, end), true, base)?;
                 let value = call(vm, Args { base, n })?;
                 vm.replaced(out, value, &source[start..end])
+            },
+        )
+    }
+
+    /// `string.gsub` with a table replacement: looks up only the first capture (or whole match).
+    fn gsub_table(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
+        let texts = [s, p, super::EMPTY];
+        self.substitute(
+            texts,
+            max,
+            |vm, out, [source, _], captures, [start, end]| {
+                let base = vm.top;
+                vm.reserve(1)?;
+                let key = vm.capture(s, captures, 0, start, end)?;
+                vm.stack[base] = key;
+                vm.top = base + 1;
+                let value = vm.index(by, key, super::super::Site::NONE);
+                vm.top = base;
+                vm.replaced(out, value?, &source[start..end])
             },
         )
     }
@@ -710,13 +729,7 @@ pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         _ => vm.check_int(a, 3)?,
     };
     let (text, count) = if by.is_table() {
-        vm.gsub_with(s, p, max, |vm, captures| {
-            let key = vm.stack[captures.base];
-            vm.top += captures.n;
-            let value = vm.index(by, key, super::super::Site::NONE);
-            vm.top = captures.base;
-            value
-        })?
+        vm.gsub_table(s, p, by, max)?
     } else if by.is_func() {
         vm.gsub_with(s, p, max, |vm, captures| {
             let n = vm.nested(by, captures).map_err(|e| vm.nowhere(e))?;

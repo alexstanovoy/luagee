@@ -393,11 +393,17 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
                 let mut text =
                     vm.take_thread_text(std::mem::take(&mut out_bytes), out_fuel, tracked);
                 let added = vm.add(&mut text, &source[copied..start]);
-                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text);
+                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text, tracked);
                 added?;
                 vm.pay(1_u64)?;
-                vm.reserve(captures.len().max(1))?;
-                vm.put_captures(s, &captures, (start, end), true, base)
+                if by.is_func() {
+                    vm.reserve(captures.len().max(1))?;
+                    vm.put_captures(s, &captures, (start, end), true, base)
+                } else {
+                    vm.reserve(1)?;
+                    vm.stack[base] = vm.capture(s, &captures, 0, start, end)?;
+                    Ok(1)
+                }
             })?;
             count += 1;
 
@@ -428,7 +434,7 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
                     }
                     Ok(())
                 })();
-                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text);
+                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text, tracked);
                 step_res
             })?;
 

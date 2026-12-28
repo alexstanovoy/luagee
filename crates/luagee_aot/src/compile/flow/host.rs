@@ -13,7 +13,7 @@
 use super::super::Source;
 use super::super::hir::{FuncId, Name};
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
-use super::builtins::builtin;
+use super::builtins::{builtin, is_level, is_loader};
 use super::{ClassId, Flow, GLOBALS, LocId, Many};
 use crate::rt::{Value, lib};
 
@@ -63,6 +63,11 @@ pub struct Outside {
     given: LocId,
     /// All tables of its own.
     pub class: ClassId,
+    /// Host-reachable tables and return values written into the string metatable or `string` library.
+    pub string_class: ClassId,
+    pub string_meta_class: ClassId,
+    string_given: LocId,
+    string_host: Obj,
     /// The chunks it loads, and the class of the globals each runs with when they are its own.
     pub chunks: Vec<(FuncId, Option<ClassId>)>,
     /// The metatable of such globals: what is not among them is looked for in the program's.
@@ -89,10 +94,23 @@ impl Flow<'_> {
             held
         };
         let class = self.new_class(None);
+        let string_class = self.new_class(None);
+        let string_meta_class = self.new_class(None);
         let fallback = self.new_class(None);
         let places = &mut self.classes[class];
         (places.elem, places.named, places.other, places.all) = (fields, fields, fields, fields);
         (places.listed, places.dynamic, places.computed, places.bare) = (true, true, true, true);
+        let string_given = self.new_loc();
+        let string_host = HOST + 1 + host.gives.len() as Obj;
+        let string_places = &mut self.classes[string_class];
+        (
+            string_places.listed,
+            string_places.dynamic,
+            string_places.computed,
+            string_places.bare,
+        ) = (true, true, true, true);
+        let meta_places = &mut self.classes[string_meta_class];
+        (meta_places.listed, meta_places.bare) = (true, true);
         let mut own = Vec::new();
         for &(f, source, owns) in chunks {
             // A file it loads by itself is the same chunk as the module by that name, and runs any number of times.
@@ -109,6 +127,10 @@ impl Flow<'_> {
             held,
             given,
             class,
+            string_class,
+            string_meta_class,
+            string_given,
+            string_host,
             chunks: own,
             fallback,
         });
@@ -124,9 +146,9 @@ impl Flow<'_> {
 
     /// Whether a class stands for the host's tables.
     pub fn is_outside(&self, c: ClassId) -> bool {
-        self.outside
-            .as_ref()
-            .is_some_and(|outside| outside.class == c)
+        self.outside.as_ref().is_some_and(|outside| {
+            outside.class == c || outside.string_class == c || outside.string_meta_class == c
+        })
     }
 
     /// The chunks a host loads: those it was said to, and what the program asks it for.
@@ -269,6 +291,31 @@ impl Flow<'_> {
         if self.strangers.is_some() {
             return self.call_stranger(args, site);
         }
+        if let Some(outside) = &self.outside
+            && function == outside.string_host
+        {
+            let (held, ret, string_class, string_meta_class) = (
+                outside.held,
+                outside.string_given,
+                outside.string_class as Obj,
+                outside.string_meta_class as Obj,
+            );
+            let (string_meta, string_lib) = (
+                lib::STRING_META.at() as Obj,
+                lib::library("string").map_or(0, Value::at) as Obj,
+            );
+            for ty in args.vals.iter().chain(&args.rest) {
+                let mut escaped = ty
+                    .without_obj(string_meta)
+                    .without_obj(string_class)
+                    .without_obj(string_meta_class);
+                if string_lib != 0 {
+                    escaped = escaped.without_obj(string_lib);
+                }
+                self.join(held, &escaped);
+            }
+            return Many::any(self.read(ret));
+        }
         let Some((held, given)) = self
             .outside
             .as_ref()
@@ -295,7 +342,15 @@ impl Flow<'_> {
         let Some(outside) = &self.outside else {
             return;
         };
-        let (held, given, class) = (outside.held, outside.given, outside.class);
+        let (held, given, class, string_class, string_meta_class, string_given, string_host) = (
+            outside.held,
+            outside.given,
+            outside.class,
+            outside.string_class,
+            outside.string_meta_class,
+            outside.string_given,
+            outside.string_host,
+        );
         let (chunks, takes) = (outside.chunks.clone(), outside.host.takes.clone());
         if self.strangers.is_some() {
             return self.let_strangers_call(&chunks, &takes);
@@ -331,8 +386,80 @@ impl Flow<'_> {
             let meta = self.read(self.classes[0].meta);
             self.join(held, &meta);
         }
+        let string_meta = lib::STRING_META.at();
+        let string_lib = lib::library("string").map_or(0, Value::at);
+        let mut string_written = written.clone();
+        let mut saw_host_fn = false;
+        for &o in written.functions() {
+            if is_level(o) || is_loader(o) {
+                string_written = string_written.without_obj(o);
+            } else if o >= HOST {
+                string_written = string_written.without_obj(o);
+                saw_host_fn = true;
+            }
+        }
+        if saw_host_fn {
+            string_written.join(&Ty::obj(string_host));
+        }
+        if all.has(STR) {
+            let string_meta_index = self.field(string_meta_class, &Name::from(&b"__index"[..]));
+            let string_meta_handler = Ty::obj(string_class as Obj).or(&Ty::obj(string_host));
+            self.join(string_meta_index, &string_meta_handler);
+            self.join(self.classes[string_meta_class].all, &string_meta_handler);
+            self.join(string_given, &string_written);
+            for loc in [
+                self.classes[string_class].elem,
+                self.classes[string_class].named,
+                self.classes[string_class].other,
+                self.classes[string_class].all,
+            ] {
+                self.join(loc, &string_written);
+            }
+            self.join(
+                self.classes[string_class].keys,
+                &string_written.without(NIL),
+            );
+            self.join(
+                self.classes[string_class].meta,
+                &Ty::obj(string_meta_class as Obj).or(&Ty::NIL),
+            );
+            for c in [string_meta, string_lib] {
+                if c == 0 {
+                    continue;
+                }
+                self.classes[c].listed = true;
+                (
+                    self.classes[c].dynamic,
+                    self.classes[c].computed,
+                    self.classes[c].bare,
+                ) = (true, true, true);
+                for loc in [
+                    self.classes[c].elem,
+                    self.classes[c].named,
+                    self.classes[c].other,
+                    self.classes[c].all,
+                ] {
+                    self.join(loc, &string_written);
+                }
+                self.join(self.classes[c].keys, &string_written.without(NIL));
+                let field_locs: Vec<LocId> =
+                    self.classes[c].fields.iter().map(|(_, loc)| *loc).collect();
+                for loc in field_locs {
+                    self.join(loc, &string_written);
+                }
+                let given_locs: Vec<LocId> =
+                    self.classes[c].given.values().map(|g| g.stored).collect();
+                for loc in given_locs {
+                    self.join(loc, &string_written);
+                }
+                self.join(
+                    self.classes[c].meta,
+                    &Ty::obj(string_meta_class as Obj).or(&Ty::NIL),
+                );
+            }
+        }
         for c in self.classes_of(&all.keep(TABLE | FUNC)) {
-            if c != class {
+            if c != class && c != string_class && c != string_meta_class {
                 self.classes[c].listed = true;
                 for loc in [
                     self.classes[c].elem,

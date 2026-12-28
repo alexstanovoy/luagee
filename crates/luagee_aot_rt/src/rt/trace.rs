@@ -183,6 +183,12 @@ impl Vm {
         self.x.trace.calls.len()
     }
 
+    /// The function at the top of the active call trace, if any.
+    #[inline]
+    pub(super) fn top_traced_function(&self) -> Option<Value> {
+        self.x.trace.calls.last().map(|call| call.function)
+    }
+
     /// Ends the calls an error came through, up to the one that caught it.
     pub fn trace_cut(&mut self, calls: usize) {
         if let Some(call) = self.x.trace.calls.get(calls) {

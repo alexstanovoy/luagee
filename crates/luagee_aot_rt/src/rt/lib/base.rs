@@ -222,8 +222,18 @@ impl Vm {
             return Err(self.error(message));
         }
         self.put_any(LOADED, name, super::LOADING)?;
+        let req = super::function("_G", "require").unwrap_or(NIL);
+        let pushed_req = self.is_traced() && self.top_traced_function() != Some(req);
+        if pushed_req {
+            self.entered(req);
+        }
         let result = match self.native_invoke(loader, &[name]) {
-            Ok(result) => result,
+            Ok(result) => {
+                if pushed_req {
+                    self.trace_return();
+                }
+                result
+            }
             Err(thrown) => {
                 let _ = self.put_any(LOADED, name, NIL);
                 return Err(thrown);

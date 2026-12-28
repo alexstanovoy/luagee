@@ -1541,8 +1541,13 @@ impl Emit<'_, '_> {
         } else {
             0
         };
+        let trace = if self.records(e.id) {
+            format!("vm.trace_here({site});\n")
+        } else {
+            String::new()
+        };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\nvm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x}), {load_fuel}){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{trace}vm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x}), {load_fuel}){fails}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());

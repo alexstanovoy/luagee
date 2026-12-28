@@ -580,6 +580,9 @@ impl Activation {
                 let module = match loaded.truthy() && loaded != LOADING {
                     true => loaded,
                     false => {
+                        if vm.x.program.traced {
+                            vm.trace_here(&self.site());
+                        }
                         vm.depth = self.depth;
                         vm.stack_depth = self.stack_depth;
                         let made = vm.require_own_module(name, function, 0);

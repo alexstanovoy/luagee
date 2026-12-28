@@ -307,6 +307,7 @@ impl Flow<'_> {
             &info.callers
         };
         if self.cur == 0
+            || self.modules.values().any(|&module| module == self.cur)
             || info.asked.contains(&self.anyone)
             || callers.iter().any(|caller| !caller.direct)
         {
@@ -966,6 +967,15 @@ impl Flow<'_> {
                 Many::none()
             }
             "getfenv" => {
+                let valid_str = first.has(STR)
+                    && first.strings().is_none_or(|texts| {
+                        texts
+                            .iter()
+                            .any(|text| number::parse(text).is_some_and(f64::is_finite))
+                    });
+                if !first.has(FUNC | NIL | NUM) && !valid_str {
+                    return None;
+                }
                 // Without a function it is about who calls it: that is this one, or one of the library.
                 let own = self.environment();
                 if first.has(NIL) && self.classes_of(&own).iter().any(|c| *c != GLOBALS) {
@@ -1843,7 +1853,7 @@ pub(super) fn is_protected(f: Obj) -> bool {
 }
 
 /// Functions that take the level of a calling function.
-fn is_level(f: Obj) -> bool {
+pub(super) fn is_level(f: Obj) -> bool {
     ["getfenv", "setfenv"]
         .iter()
         .any(|name| builtin("_G", name) == f)

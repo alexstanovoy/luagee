@@ -162,6 +162,18 @@ impl Vm {
         self.x.fall_due(&mut self.debt);
     }
 
+    /// Has the next collection come so many bytes sooner. What is held stays what it is.
+    pub(super) fn hasten(&mut self, bytes: isize) {
+        if bytes <= 0 {
+            return;
+        }
+        let max_debt = isize::MAX - self.debt.max(0);
+        let max_base = self.x.base.saturating_sub(isize::MIN);
+        let shift = bytes.min(max_debt).min(max_base);
+        self.debt += shift;
+        self.x.base -= shift;
+    }
+
     /// Makes sure that there is room for so many bytes more, before they are allocated.
     #[inline]
     pub(crate) fn admit(&mut self, bytes: usize) -> R<()> {

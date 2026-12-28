@@ -670,12 +670,18 @@ impl<'a> Flow<'a> {
             (loc.ty, loc.writes) = (Ty::BOTTOM, 0);
         }
         // What was done to a class may have come from types wider than they are now. The host does anything to its own.
-        let hosts = self.outside.as_ref().map(|outside| outside.class);
+        let hosts = self.outside.as_ref().map(|outside| {
+            (
+                outside.class,
+                outside.string_class,
+                outside.string_meta_class,
+            )
+        });
         for (_, class) in self
             .classes
             .iter_mut()
             .enumerate()
-            .filter(|(c, _)| Some(*c) != hosts)
+            .filter(|(c, _)| hosts.is_none_or(|(a, b, m)| *c != a && *c != b && *c != m))
         {
             class.was_bare = std::mem::take(&mut class.bare);
             (class.listed, class.measured) = (false, false);
