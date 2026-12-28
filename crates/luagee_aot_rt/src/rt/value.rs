@@ -3,6 +3,25 @@
 //! Objects are indexes into the arenas of [`Vm`](super::Vm), so a value is plain data and every access is checked by
 //! the arena it goes to. A NaN from arithmetic is the canonical quiet NaN of either sign, below the first tag.
 
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "arm64ec",
+    target_arch = "loongarch64",
+    all(target_arch = "powerpc", not(target_abi = "spe")),
+    target_arch = "powerpc64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "wasm32",
+    target_arch = "wasm64",
+)))]
+compile_error!(
+    "Value NaN-boxing requires a target whose floating-point operations cannot emit arbitrary or all-ones NaN payloads colliding with TAGGED (0xfff9..=0xffff)"
+);
+
 /// A Lua value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Value(pub u64);

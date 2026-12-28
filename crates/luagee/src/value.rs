@@ -16,7 +16,7 @@ use crate::Error;
     target_arch = "arm",
     target_arch = "arm64ec",
     target_arch = "loongarch64",
-    all(target_arch = "powerpc", not(target_feature = "spe")),
+    all(target_arch = "powerpc", not(target_abi = "spe")),
     target_arch = "powerpc64",
     target_arch = "riscv32",
     target_arch = "riscv64",
