@@ -434,7 +434,7 @@ pub struct Cold {
     /// How `^`, `math.sin` and their kin are evaluated.
     pub math: MathMode,
     /// What the program may take. Its patterns only known at run time go by it, and what it loads.
-    limits: Limits,
+    pub(crate) limits: Limits,
     /// Fixed-size cache of inline-bounded analyzed runtime patterns (cleared on string sweep).
     pub(super) pattern_cache: [Option<(
         Value,
@@ -489,6 +489,7 @@ pub struct Cold {
     /// Whether a compiled function may have to be left at all; and for tests, that one is at every so many places.
     wary: bool,
     leave_every: u32,
+    pub(crate) stack_floor: usize,
     until_left: u32,
     pub(crate) explaining: explain::Explaining,
     /// The class of the tables that the library makes in the call under way, when its caller knows one; or that the
@@ -679,6 +680,7 @@ impl Vm {
             unordered: false,
             wary: false,
             leave_every: 0,
+            stack_floor: 0,
             until_left: 0,
             explaining: explain::Explaining::Off,
             maker: 0,
@@ -770,6 +772,49 @@ impl Vm {
         } else {
             native_depth
         };
+    }
+
+    /// Whether the native stack is nearly exhausted: a safe-Rust backstop for functions
+    /// whose frame exceeds the static frame-weight estimate.
+    #[inline]
+    pub fn low(&self) -> bool {
+        let here = 0u8;
+        std::ptr::from_ref(&here).addr() < self.x.stack_floor
+    }
+
+    /// Sets the native stack floor for a thread with `bytes` of stack from here down, reserving a
+    /// 5% guard margin. Disabled (`0`) on `wasm` targets or when `bytes == 0`. Returns the
+    /// previous floor for restoration on exit.
+    #[inline(never)]
+    pub(crate) fn set_stack_floor(&mut self, bytes: usize) -> usize {
+        let prev = self.x.stack_floor;
+        self.x.stack_floor = if bytes == 0 || cfg!(target_family = "wasm") {
+            0
+        } else {
+            let here = 0u8;
+            let room = bytes - bytes / 20;
+            std::ptr::from_ref(&here).addr().saturating_sub(room)
+        };
+        prev
+    }
+
+    /// Establishes a native stack floor only when no outer call has already set one, returning
+    /// the previous floor for restoration on exit.
+    #[inline(never)]
+    pub(crate) fn ensure_stack_floor(&mut self, bytes: usize) -> usize {
+        let prev = self.x.stack_floor;
+        if prev == 0 && bytes > 0 && !cfg!(target_family = "wasm") {
+            let here = 0u8;
+            let room = bytes - bytes / 20;
+            self.x.stack_floor = std::ptr::from_ref(&here).addr().saturating_sub(room);
+        }
+        prev
+    }
+
+    /// Restores a previously saved native stack floor.
+    #[inline(always)]
+    pub(crate) fn restore_stack_floor(&mut self, prev: usize) {
+        self.x.stack_floor = prev;
     }
 
     /// Records the innermost logical call depth where a Lua runtime error was raised (for `xpcall` handlers).

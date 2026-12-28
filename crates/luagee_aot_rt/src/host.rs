@@ -29,9 +29,9 @@ pub use crate::rt::{Args, PrintSink};
 
 /// Native stack reservation per logical call frame for hosts and unoptimized binaries. Sized
 /// conservatively so unoptimized (`-O0`) and mixed-profile hosts (such as
-/// `[profile.dev.package."*"] opt-level = 3` with an unoptimized host crate) keep ample headroom
-/// even for large unoptimized frames.
-const CALL_STACK: usize = 384 << 10;
+/// `[profile.dev.package."*"] opt-level = 3` with an unoptimized host crate) keep headroom even
+/// for large unoptimized frames, backed by a real-stack floor check for larger bodies.
+pub(crate) const CALL_STACK: usize = 256 << 10;
 
 /// Compact native stack reservation per call frame for standalone binaries compiled with
 /// optimizations (`-O1` and above), keeping default limits within a 1.5 GiB virtual-memory cap.
@@ -39,7 +39,7 @@ pub(crate) const COMPACT_CALL_STACK: usize = 100 << 10;
 
 pub(crate) fn stack_size_with(limits: &Limits, per_call: usize) -> usize {
     let budget_calls = (rt::native_stack_budget(limits.call_depth) / CALL) as usize;
-    (budget_calls + 36) * per_call
+    budget_calls.saturating_add(36).saturating_mul(per_call)
 }
 
 /// The stack a thread needs to run programs under some limits. Pages it never reaches cost nothing.
@@ -566,7 +566,9 @@ impl Vm<'_> {
         };
         let call_site = self.vm.traced_at().unnamed();
         let prev_here = self.vm.save_here();
+        let prev_floor = self.vm.ensure_stack_floor(stack_size(&self.vm.x.limits));
         let called = self.vm.native_nested(f, a);
+        self.vm.restore_stack_floor(prev_floor);
         self.vm.restore_here(prev_here);
         self.vm.top = top;
         let called = called.map_err(|e| {
@@ -1022,7 +1024,9 @@ impl Lua {
         self.vm.x.resume_base = u64::from(lua_base) | (u64::from(stack_base) << 32);
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
+        let prev_floor = self.vm.set_stack_floor(stack_size(&self.limits));
         let result = f(&mut self.vm());
+        self.vm.restore_stack_floor(prev_floor);
         self.vm.top = top;
         self.vm.x.c_depth = 0;
         let result = result.map_err(|error| self.taken_metered(error, limit));
@@ -1220,11 +1224,14 @@ impl Lua {
     ///
     /// What a finalizer raised, or more than the limit on memory that is alive.
     pub fn collect(&mut self) -> Result<(), Error> {
-        self.gives(|vm| {
+        let prev_floor = self.vm.set_stack_floor(stack_size(&self.limits));
+        let res = self.gives(|vm| {
             let collected = vm.vm.collect(&[]);
             vm.vm.give_back();
             vm.spent(collected)
-        })
+        });
+        self.vm.restore_stack_floor(prev_floor);
+        res
     }
 
     pub fn set_gc_stress(&mut self, stress: GcStress) {
@@ -1261,6 +1268,12 @@ fn runtime(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_size_with_saturates_instead_of_overflowing() {
+        assert_eq!(stack_size_with(&Limits::DEFAULT, usize::MAX), usize::MAX);
+        assert_eq!(stack_size_with(&Limits::DEFAULT, 0), 0);
+    }
 
     #[test]
     fn host_value_conversion_canonicalizes_all_tagged_range_nans() {

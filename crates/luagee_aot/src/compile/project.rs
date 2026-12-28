@@ -72,10 +72,15 @@ impl Build {
             features.push("\"open\"");
         }
         let features = features.join(", ");
+        let dev_profile = if self.level > 0 {
+            format!("[profile.dev]\nopt-level = {}\n\n", self.level)
+        } else {
+            String::new()
+        };
         let manifest = format!(
             "{MARK}[package]\nname = {}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
              [dependencies]\nluagee_aot_rt = {{ path = {}, default-features = false, features = [{features}] }}\n\n\
-             [profile.release]\nopt-level = {}\npanic = \"abort\"\n{checks}{whole}",
+             {dev_profile}[profile.release]\nopt-level = {}\npanic = \"abort\"\n{checks}{whole}",
             quoted(&self.name),
             quoted(&runtime.to_string_lossy()),
             self.level

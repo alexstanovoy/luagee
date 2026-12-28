@@ -336,6 +336,7 @@ struct Settings {
     fuel: i64,
     tells: bool,
     limits: Limits,
+    stack: usize,
 }
 
 impl Settings {
@@ -362,6 +363,7 @@ impl Settings {
                 .unwrap_or(fuel::ENDLESS),
             tells: std::env::var_os("LUAGEE_BENCH_STATS").is_some(),
             limits,
+            stack: 0,
         }
     }
 }
@@ -371,7 +373,7 @@ pub fn run(
     program: &'static super::Program,
     args: impl Iterator<Item = String>,
 ) -> std::process::ExitCode {
-    run_with_stack(program, args, crate::host::stack_size(&Limits::DEFAULT))
+    run_with_stack(program, args, crate::host::CALL_STACK)
 }
 
 /// Runs a standalone program compiled with optimizations (`-O1` and above) on a compact runtime
@@ -380,7 +382,7 @@ pub fn run_compact(
     program: &'static super::Program,
     args: impl Iterator<Item = String>,
 ) -> std::process::ExitCode {
-    run_with_stack(program, args, compact_stack_size(&Limits::DEFAULT))
+    run_with_stack(program, args, crate::host::COMPACT_CALL_STACK)
 }
 
 /// Compact runtime thread stack size for standalone executables compiled with optimizations
@@ -393,18 +395,22 @@ pub fn compact_stack_size(limits: &Limits) -> usize {
 fn run_with_stack(
     program: &'static super::Program,
     args: impl Iterator<Item = String>,
-    stack: usize,
+    per_call: usize,
 ) -> std::process::ExitCode {
-    let settings = Settings::from_environment(program);
+    let mut settings = Settings::from_environment(program);
     let args: Vec<Vec<u8>> = args.map(String::into_bytes).collect();
+    if cfg!(target_family = "wasm") {
+        let failed = run_main(program, &args, &settings);
+        // The process ends here: giving its memory back piece by piece would only take time.
+        std::process::exit(i32::from(failed));
+    }
+    let stack = crate::host::stack_size_with(&Limits::DEFAULT, per_call);
+    settings.stack = stack;
     let body = move || {
         let failed = run_main(program, &args, &settings);
         // The process ends here: giving its memory back piece by piece would only take time.
         std::process::exit(i32::from(failed));
     };
-    if cfg!(target_family = "wasm") {
-        body();
-    }
     // Lua's calls nest deeper than a main thread's stack may be. Pages it never reaches cost nothing.
     let thread = std::thread::Builder::new().stack_size(stack).spawn(body);
     match thread {
@@ -425,6 +431,7 @@ fn run_with_stack(
 /// Runs a program's main chunk; whether it ended with an error.
 fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Settings) -> bool {
     let mut vm = Vm::new(program, settings.seed);
+    let _ = vm.set_stack_floor(settings.stack);
     vm.x.is_process = true;
     vm.set_limits(&settings.limits);
     vm.set_stress(settings.stress);

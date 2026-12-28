@@ -1585,8 +1585,7 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn note_slot_new(&mut self, idx: usize, t: Value, slot: usize) {
         let table = &mut self.tables[idx];
         let prefix = table.order_prefix();
