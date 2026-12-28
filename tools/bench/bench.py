@@ -78,6 +78,7 @@ OUTPUT_LIMIT = 32 << 20
 SHA256 = re.compile(r"[0-9a-f]{64}")
 EXTENSIONS = {
     "bit_mixer.lua": ("luagee", *JITS, *COMPILED_ENGINES),
+    "buffer_protocol.lua": ("luagee", *JITS, *COMPILED_ENGINES),
     "string_buffer.lua": ("luagee", *JITS, *COMPILED_ENGINES),
     "table_reuse.lua": ("luagee", *JITS, *COMPILED_ENGINES),
     "table_shape.lua": ("luagee", *COMPILED_ENGINES),
