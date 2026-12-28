@@ -1171,6 +1171,199 @@ print(select("#", pcall(t)))
             ClosedCapable,
         ),
         inline_probe(
+            "probe/tree_walk_interp_depth",
+            "tree_walk_interp_depth.lua",
+            r#"
+local E, S = {}, {}
+local function eval(node, env)
+    env.steps = env.steps + 1
+    if env.steps > 1e9 then error("step limit") end
+    local h = E[node.k]
+    if h == nil then error("line " .. tostring(node.line) .. ": bad expression " .. tostring(node.k)) end
+    return h(node, env)
+end
+local function exec(node, env)
+    env.steps = env.steps + 1
+    local h = S[node.k]
+    if h == nil then error("line " .. tostring(node.line) .. ": bad statement " .. tostring(node.k)) end
+    return h(node, env)
+end
+local function lookup(env, name)
+    local e = env
+    while e do
+        local v = e.vars[name]
+        if v ~= nil then return v end
+        e = e.parent
+    end
+    return nil
+end
+E.num = function(node) return node.v end
+E.var = function(node, env)
+    local v = lookup(env, node.name)
+    if v == nil then error("undefined variable " .. node.name) end
+    return v
+end
+E.bin = function(node, env)
+    local op = node.op
+    local a = eval(node.a, env)
+    if op == "and" then
+        if not a then return a end
+        return eval(node.b, env)
+    elseif op == "or" then
+        if a then return a end
+        return eval(node.b, env)
+    end
+    local b = eval(node.b, env)
+    if op == "==" then return a == b elseif op == "~=" then return a ~= b end
+    if type(a) ~= "number" then error("line " .. tostring(node.line) .. ": number expected, got " .. type(a)) end
+    if type(b) ~= "number" then error("line " .. tostring(node.line) .. ": number expected, got " .. type(b)) end
+    if op == "+" then return a + b
+    elseif op == "-" then return a - b
+    elseif op == "*" then return a * b
+    elseif op == "/" then return a / b
+    elseif op == "%" then return a % b
+    elseif op == "<" then return a < b
+    elseif op == "<=" then return a <= b
+    elseif op == ">" then return a > b
+    elseif op == ">=" then return a >= b
+    end
+    error("unknown operator " .. tostring(op))
+end
+E.call = function(node, env)
+    local fn = eval(node.fn, env)
+    if type(fn) ~= "table" or fn.params == nil then
+        error("line " .. tostring(node.line) .. ": attempt to call a " .. type(fn) .. " value")
+    end
+    local args = node.args
+    local params = fn.params
+    local count = #params
+    if #args < count then
+        error("line " .. tostring(node.line) .. ": not enough arguments, expected " .. count .. ", got " .. #args)
+    end
+    local vars = {}
+    for i = 1, #args do
+        local v = eval(args[i], env)
+        local name = params[i]
+        if name ~= nil then vars[name] = v end
+    end
+    local scope = { vars = vars, parent = fn.env, steps = env.steps, calls = (env.calls or 0) + 1, fn = fn }
+    if scope.calls > scope.steps then scope.calls = scope.steps end
+    if fn.self_name ~= nil and vars[fn.self_name] == nil then vars[fn.self_name] = fn end
+    if env.trace then
+        local trace = env.trace
+        trace[#trace + 1] = { name = fn.name, line = node.line, depth = scope.calls }
+        scope.trace = trace
+    end
+    if env.profile then
+        local p = env.profile
+        local r = p[fn]
+        if r == nil then r = { count = 0, name = fn.name } p[fn] = r end
+        r.count = r.count + 1
+        scope.profile = p
+    end
+    return exec(fn.body, scope)
+end
+S.block = function(node, env)
+    local list = node.list
+    local n = #list
+    for i = 1, n - 1 do
+        local r = exec(list[i], env)
+        if r ~= nil then return r end
+    end
+    if n == 0 then return nil end
+    return exec(list[n], env)
+end
+S["return"] = function(node, env) return eval(node.v, env) end
+S["if"] = function(node, env)
+    if eval(node.c, env) then return exec(node.t, env) elseif node.e then return exec(node.e, env) end
+end
+S.set = function(node, env) env.vars[node.name] = eval(node.v, env) end
+local function num(v) return { k = "num", v = v } end
+local function var(n) return { k = "var", name = n } end
+local function bin(op, a, b) return { k = "bin", op = op, a = a, b = b } end
+local body = {
+    k = "block",
+    list = {
+        { k = "set", name = "t", v = bin("*", var("n"), num(2)) },
+        {
+            k = "if",
+            c = bin("<", var("n"), num(1)),
+            t = { k = "return", v = num(0) },
+            e = { k = "return", v = bin("+", num(1), { k = "call", fn = var("f"), args = { bin("-", var("n"), num(1)) } }) },
+        },
+    },
+}
+local f = { params = { "n" }, body = body, self_name = "f", name = "f" }
+local function guest(n)
+    return eval({ k = "call", fn = var("f"), args = { num(n) } }, { vars = { f = f }, steps = 0 })
+end
+print(pcall(guest, 150))
+print(pcall(guest, 600))
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
+            "probe/step_40_tail_depth",
+            "step_40_tail_depth.lua",
+            r#"
+local T = {}
+local n = 0
+function T.visit(t)
+    n = n + 1
+    local s = T.step(t)
+    return s
+end
+function T.step(t)
+    local a0 = (t.v or 0) * 1 + #t if a0 > 1e9 then t.v = a0 end
+    local a1 = (t.v or 1) * 2 + #t if a1 > 1e9 then t.v = a1 end
+    local a2 = (t.v or 2) * 3 + #t if a2 > 1e9 then t.v = a2 end
+    local a3 = (t.v or 3) * 4 + #t if a3 > 1e9 then t.v = a3 end
+    local a4 = (t.v or 4) * 5 + #t if a4 > 1e9 then t.v = a4 end
+    local a5 = (t.v or 5) * 6 + #t if a5 > 1e9 then t.v = a5 end
+    local a6 = (t.v or 6) * 7 + #t if a6 > 1e9 then t.v = a6 end
+    local a7 = (t.v or 7) * 8 + #t if a7 > 1e9 then t.v = a7 end
+    local a8 = (t.v or 8) * 9 + #t if a8 > 1e9 then t.v = a8 end
+    local a9 = (t.v or 9) * 10 + #t if a9 > 1e9 then t.v = a9 end
+    local a10 = (t.v or 10) * 11 + #t if a10 > 1e9 then t.v = a10 end
+    local a11 = (t.v or 11) * 12 + #t if a11 > 1e9 then t.v = a11 end
+    local a12 = (t.v or 12) * 13 + #t if a12 > 1e9 then t.v = a12 end
+    local a13 = (t.v or 13) * 14 + #t if a13 > 1e9 then t.v = a13 end
+    local a14 = (t.v or 14) * 15 + #t if a14 > 1e9 then t.v = a14 end
+    local a15 = (t.v or 15) * 16 + #t if a15 > 1e9 then t.v = a15 end
+    local a16 = (t.v or 16) * 17 + #t if a16 > 1e9 then t.v = a16 end
+    local a17 = (t.v or 17) * 18 + #t if a17 > 1e9 then t.v = a17 end
+    local a18 = (t.v or 18) * 19 + #t if a18 > 1e9 then t.v = a18 end
+    local a19 = (t.v or 19) * 20 + #t if a19 > 1e9 then t.v = a19 end
+    local a20 = (t.v or 20) * 21 + #t if a20 > 1e9 then t.v = a20 end
+    local a21 = (t.v or 21) * 22 + #t if a21 > 1e9 then t.v = a21 end
+    local a22 = (t.v or 22) * 23 + #t if a22 > 1e9 then t.v = a22 end
+    local a23 = (t.v or 23) * 24 + #t if a23 > 1e9 then t.v = a23 end
+    local a24 = (t.v or 24) * 25 + #t if a24 > 1e9 then t.v = a24 end
+    local a25 = (t.v or 25) * 26 + #t if a25 > 1e9 then t.v = a25 end
+    local a26 = (t.v or 26) * 27 + #t if a26 > 1e9 then t.v = a26 end
+    local a27 = (t.v or 27) * 28 + #t if a27 > 1e9 then t.v = a27 end
+    local a28 = (t.v or 28) * 29 + #t if a28 > 1e9 then t.v = a28 end
+    local a29 = (t.v or 29) * 30 + #t if a29 > 1e9 then t.v = a29 end
+    local a30 = (t.v or 30) * 31 + #t if a30 > 1e9 then t.v = a30 end
+    local a31 = (t.v or 31) * 32 + #t if a31 > 1e9 then t.v = a31 end
+    local a32 = (t.v or 32) * 33 + #t if a32 > 1e9 then t.v = a32 end
+    local a33 = (t.v or 33) * 34 + #t if a33 > 1e9 then t.v = a33 end
+    local a34 = (t.v or 34) * 35 + #t if a34 > 1e9 then t.v = a34 end
+    local a35 = (t.v or 35) * 36 + #t if a35 > 1e9 then t.v = a35 end
+    local a36 = (t.v or 36) * 37 + #t if a36 > 1e9 then t.v = a36 end
+    local a37 = (t.v or 37) * 38 + #t if a37 > 1e9 then t.v = a37 end
+    local a38 = (t.v or 38) * 39 + #t if a38 > 1e9 then t.v = a38 end
+    local a39 = (t.v or 39) * 40 + #t if a39 > 1e9 then t.v = a39 end
+    return T.visit(t)
+end
+print((pcall(T.visit, {})))
+print(n)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/c_depth_load_reader",
             "c_depth_load_reader.lua",
             r#"

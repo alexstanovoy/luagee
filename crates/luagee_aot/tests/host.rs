@@ -433,6 +433,27 @@ const STACK_SAFETY_SCRIPTS: &[(&str, &str)] = &[
         "tail_tostring_callable_meta",
         "local t\nlocal cb = setmetatable({}, { __call = function() return tostring(t) end })\nt = setmetatable({}, { __tostring = cb })\nreturn pcall(tostring, t)\n",
     ),
+    (
+        "tail_tostring_mixed_closure",
+        "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = setmetatable({}, { __call = function(_, x) return tostring(T[i % 3 + 1], { i, { x } }, \"a\" .. i, function() return x end, { k = { i } }) end }) })\nend\nreturn pcall(tostring, T[1])\n",
+    ),
+    (
+        "cotl_tail_dispatch",
+        "local H = {}\nH.a = function(k, n) return H[k](k == \"a\" and \"b\" or \"a\", n + 1) end\nH.b = function(k, n) return H[k](k == \"a\" and \"b\" or \"a\", n + 1) end\nreturn coroutine.resume(coroutine.create(function(...) if ... == 77 then coroutine.yield() end return (H.a)(...) end), \"b\", 0)\n",
+    ),
+    (
+        "cotl_tostring_tail",
+        "local a, b = setmetatable({}, {}), setmetatable({}, {})\ngetmetatable(a).__tostring = function(...) return tostring(b) end\ngetmetatable(b).__tostring = function(...) return tostring(a) end\nreturn coroutine.resume(coroutine.create(function(...) if ... == 77 then coroutine.yield() end return (tostring)(...) end), a)\n",
+    ),
+    // Realistic non-tiny mixed tail-call recursion: tree-walking interpreter (eval -> E.call -> exec) and 40-statement step.
+    (
+        "tree_walk_interp",
+        "local target = ...\nlocal E, S = {}, {}\nlocal function eval(node, env) env.steps = env.steps + 1 if env.steps > 1e9 then error(\"step limit\") end local h = E[node.k] if h == nil then error(\"line \" .. tostring(node.line) .. \": bad expression \" .. tostring(node.k)) end return h(node, env) end\nlocal function exec(node, env) env.steps = env.steps + 1 local h = S[node.k] if h == nil then error(\"line \" .. tostring(node.line) .. \": bad statement \" .. tostring(node.k)) end return h(node, env) end\nlocal function lookup(env, name) local e = env while e do local v = e.vars[name] if v ~= nil then return v end e = e.parent end return nil end\nE.num = function(node) return node.v end\nE.var = function(node, env) local v = lookup(env, node.name) if v == nil then error(\"undefined variable \" .. node.name) end return v end\nE.bin = function(node, env)\n  local op = node.op local a = eval(node.a, env)\n  if op == \"and\" then if not a then return a end return eval(node.b, env) elseif op == \"or\" then if a then return a end return eval(node.b, env) end\n  local b = eval(node.b, env)\n  if op == \"==\" then return a == b elseif op == \"~=\" then return a ~= b end\n  if type(a) ~= \"number\" then error(\"line \" .. tostring(node.line) .. \": number expected, got \" .. type(a)) end\n  if type(b) ~= \"number\" then error(\"line \" .. tostring(node.line) .. \": number expected, got \" .. type(b)) end\n  if op == \"+\" then return a + b elseif op == \"-\" then return a - b elseif op == \"*\" then return a * b elseif op == \"/\" then return a / b elseif op == \"%\" then return a % b elseif op == \"<\" then return a < b elseif op == \"<=\" then return a <= b elseif op == \">\" then return a > b elseif op == \">=\" then return a >= b end\n  error(\"unknown operator \" .. tostring(op))\nend\nE.call = function(node, env)\n  local fn = eval(node.fn, env)\n  if type(fn) ~= \"table\" or fn.params == nil then error(\"line \" .. tostring(node.line) .. \": attempt to call a \" .. type(fn) .. \" value\") end\n  local args = node.args local params = fn.params local count = #params\n  if #args < count then error(\"line \" .. tostring(node.line) .. \": not enough arguments, expected \" .. count .. \", got \" .. #args) end\n  local vars = {}\n  for i = 1, #args do local v = eval(args[i], env) local name = params[i] if name ~= nil then vars[name] = v end end\n  local scope = { vars = vars, parent = fn.env, steps = env.steps, calls = (env.calls or 0) + 1, fn = fn }\n  if scope.calls > scope.steps then scope.calls = scope.steps end\n  if fn.self_name ~= nil and vars[fn.self_name] == nil then vars[fn.self_name] = fn end\n  if env.trace then local trace = env.trace trace[#trace + 1] = { name = fn.name, line = node.line, depth = scope.calls } scope.trace = trace end\n  if env.profile then local p = env.profile local r = p[fn] if r == nil then r = { count = 0, name = fn.name } p[fn] = r end r.count = r.count + 1 scope.profile = p end\n  return exec(fn.body, scope)\nend\nS.block = function(node, env) local list = node.list local n = #list for i = 1, n - 1 do local r = exec(list[i], env) if r ~= nil then return r end end if n == 0 then return nil end return exec(list[n], env) end\nS[\"return\"] = function(node, env) return eval(node.v, env) end\nS[\"if\"] = function(node, env) if eval(node.c, env) then return exec(node.t, env) elseif node.e then return exec(node.e, env) end end\nS.set = function(node, env) env.vars[node.name] = eval(node.v, env) end\nlocal function num(v) return { k = \"num\", v = v } end\nlocal function var(n) return { k = \"var\", name = n } end\nlocal function bin(op, a, b) return { k = \"bin\", op = op, a = a, b = b } end\nlocal body = { k = \"block\", list = { { k = \"set\", name = \"t\", v = bin(\"*\", var(\"n\"), num(2)) }, { k = \"if\", c = bin(\"<\", var(\"n\"), num(1)), t = { k = \"return\", v = num(0) }, e = { k = \"return\", v = bin(\"+\", num(1), { k = \"call\", fn = var(\"f\"), args = { bin(\"-\", var(\"n\"), num(1)) } }) } } } }\nlocal f = { params = { \"n\" }, body = body, self_name = \"f\", name = \"f\" }\nlocal function guest(n) return eval({ k = \"call\", fn = var(\"f\"), args = { num(n) } }, { vars = { f = f }, steps = 0 }) end\nlocal ok, res = pcall(guest, target)\nreturn ok, tostring(res)\n",
+    ),
+    (
+        "step_40_tail_depth",
+        "local T = {}\nlocal n = 0\nfunction T.visit(t) n = n + 1 local s = T.step(t) return s end\nfunction T.step(t)\n  local a0 = (t.v or 0) * 1 + #t if a0 > 1e9 then t.v = a0 end\n  local a1 = (t.v or 1) * 2 + #t if a1 > 1e9 then t.v = a1 end\n  local a2 = (t.v or 2) * 3 + #t if a2 > 1e9 then t.v = a2 end\n  local a3 = (t.v or 3) * 4 + #t if a3 > 1e9 then t.v = a3 end\n  local a4 = (t.v or 4) * 5 + #t if a4 > 1e9 then t.v = a4 end\n  local a5 = (t.v or 5) * 6 + #t if a5 > 1e9 then t.v = a5 end\n  local a6 = (t.v or 6) * 7 + #t if a6 > 1e9 then t.v = a6 end\n  local a7 = (t.v or 7) * 8 + #t if a7 > 1e9 then t.v = a7 end\n  local a8 = (t.v or 8) * 9 + #t if a8 > 1e9 then t.v = a8 end\n  local a9 = (t.v or 9) * 10 + #t if a9 > 1e9 then t.v = a9 end\n  local a10 = (t.v or 10) * 11 + #t if a10 > 1e9 then t.v = a10 end\n  local a11 = (t.v or 11) * 12 + #t if a11 > 1e9 then t.v = a11 end\n  local a12 = (t.v or 12) * 13 + #t if a12 > 1e9 then t.v = a12 end\n  local a13 = (t.v or 13) * 14 + #t if a13 > 1e9 then t.v = a13 end\n  local a14 = (t.v or 14) * 15 + #t if a14 > 1e9 then t.v = a14 end\n  local a15 = (t.v or 15) * 16 + #t if a15 > 1e9 then t.v = a15 end\n  local a16 = (t.v or 16) * 17 + #t if a16 > 1e9 then t.v = a16 end\n  local a17 = (t.v or 17) * 18 + #t if a17 > 1e9 then t.v = a17 end\n  local a18 = (t.v or 18) * 19 + #t if a18 > 1e9 then t.v = a18 end\n  local a19 = (t.v or 19) * 20 + #t if a19 > 1e9 then t.v = a19 end\n  local a20 = (t.v or 20) * 21 + #t if a20 > 1e9 then t.v = a20 end\n  local a21 = (t.v or 21) * 22 + #t if a21 > 1e9 then t.v = a21 end\n  local a22 = (t.v or 22) * 23 + #t if a22 > 1e9 then t.v = a22 end\n  local a23 = (t.v or 23) * 24 + #t if a23 > 1e9 then t.v = a23 end\n  local a24 = (t.v or 24) * 25 + #t if a24 > 1e9 then t.v = a24 end\n  local a25 = (t.v or 25) * 26 + #t if a25 > 1e9 then t.v = a25 end\n  local a26 = (t.v or 26) * 27 + #t if a26 > 1e9 then t.v = a26 end\n  local a27 = (t.v or 27) * 28 + #t if a27 > 1e9 then t.v = a27 end\n  local a28 = (t.v or 28) * 29 + #t if a28 > 1e9 then t.v = a28 end\n  local a29 = (t.v or 29) * 30 + #t if a29 > 1e9 then t.v = a29 end\n  local a30 = (t.v or 30) * 31 + #t if a30 > 1e9 then t.v = a30 end\n  local a31 = (t.v or 31) * 32 + #t if a31 > 1e9 then t.v = a31 end\n  local a32 = (t.v or 32) * 33 + #t if a32 > 1e9 then t.v = a32 end\n  local a33 = (t.v or 33) * 34 + #t if a33 > 1e9 then t.v = a33 end\n  local a34 = (t.v or 34) * 35 + #t if a34 > 1e9 then t.v = a34 end\n  local a35 = (t.v or 35) * 36 + #t if a35 > 1e9 then t.v = a35 end\n  local a36 = (t.v or 36) * 37 + #t if a36 > 1e9 then t.v = a36 end\n  local a37 = (t.v or 37) * 38 + #t if a37 > 1e9 then t.v = a37 end\n  local a38 = (t.v or 38) * 39 + #t if a38 > 1e9 then t.v = a38 end\n  local a39 = (t.v or 39) * 40 + #t if a39 > 1e9 then t.v = a39 end\n  return T.visit(t)\nend\nlocal ok, err = pcall(T.visit, {})\nreturn ok, tostring(n) .. \":\" .. tostring(err)\n",
+    ),
     // Non-recursive helper call-depth parity under --fuel.
     (
         "non_recursive_helper_depth",
@@ -748,6 +769,11 @@ fn main() {
         ("tail_dispatch_6_tables", include_str!("scripts/tail_dispatch_6_tables.lua")),
         ("tail_callable_tables", include_str!("scripts/tail_callable_tables.lua")),
         ("tail_tostring_callable_meta", include_str!("scripts/tail_tostring_callable_meta.lua")),
+        ("tail_tostring_mixed_closure", include_str!("scripts/tail_tostring_mixed_closure.lua")),
+        ("cotl_tail_dispatch", include_str!("scripts/cotl_tail_dispatch.lua")),
+        ("cotl_tostring_tail", include_str!("scripts/cotl_tostring_tail.lua")),
+        ("tree_walk_interp", include_str!("scripts/tree_walk_interp.lua")),
+        ("step_40_tail_depth", include_str!("scripts/step_40_tail_depth.lua")),
         ("non_recursive_helper_depth", include_str!("scripts/non_recursive_helper_depth.lua")),
         ("cyclic_encoder_tail_depth", include_str!("scripts/cyclic_encoder_tail_depth.lua")),
         ("foreach_tostring_depth", include_str!("scripts/foreach_tostring_depth.lua")),
@@ -796,13 +822,18 @@ fn main() {
     let s_xpcall_deep = script("xpcall_deep_error_handler_recurse");
     let s_xpcall_left = script("xpcall_levels_left");
     let s_xpcall_async = script("xpcall_async_early_return");
-    let s_tail_shapes: [(&'static str, &'static str); 5] = [
+    let s_tail_shapes: [(&'static str, &'static str); 8] = [
         ("tail_state_tables", script("tail_state_tables")),
         ("tail_tostring_extra_args", script("tail_tostring_extra_args")),
         ("tail_dispatch_6_tables", script("tail_dispatch_6_tables")),
         ("tail_callable_tables", script("tail_callable_tables")),
         ("tail_tostring_callable_meta", script("tail_tostring_callable_meta")),
+        ("tail_tostring_mixed_closure", script("tail_tostring_mixed_closure")),
+        ("cotl_tail_dispatch", script("cotl_tail_dispatch")),
+        ("cotl_tostring_tail", script("cotl_tostring_tail")),
     ];
+    let s_tree_walk = script("tree_walk_interp");
+    let s_step_40 = script("step_40_tail_depth");
     let s_non_rec_helper = script("non_recursive_helper_depth");
     let s_cyclic_enc = script("cyclic_encoder_tail_depth");
     let s_foreach_tostr = script("foreach_tostring_depth");
@@ -938,6 +969,24 @@ fn main() {
             run_case("pcall_self_call_meta", s_pcall_self, 60, 500_000),
         );
         assert_eq!(io, Outcome::Caught(true, "61".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(53)@60",
+            run_case_args("tree_walk_interp", s_tree_walk, &[53], 60, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "53".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(54)@60",
+            run_case_args("tree_walk_interp", s_tree_walk, &[54], 60, 500_000),
+        );
+        assert_caught_overflow("tree_walk_interp(54)@60", &io, false);
+        let (io, _) = assert_exact_parity(
+            "step_40_tail_depth@60",
+            run_case("step_40_tail_depth", s_step_40, 60, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("58:") && msg.contains("stack overflow")),
+            "step_40_tail_depth@60 unexpected: {io:?}"
+        );
         // Deterministic randomized/matrix sweep across all 9 yield sites at call_depth = 60.
         let mut rng60: u64 = 0x9e37_79b9_7f4a_7c15;
         for case_idx in 0..18_u32 {
@@ -1192,6 +1241,24 @@ fn main() {
             run_case("pcall_self_call_meta", s_pcall_self, 200, 500_000),
         );
         assert_eq!(io, Outcome::Caught(true, "201".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(193)@200",
+            run_case_args("tree_walk_interp", s_tree_walk, &[193], 200, 500_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "193".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(194)@200",
+            run_case_args("tree_walk_interp", s_tree_walk, &[194], 200, 500_000),
+        );
+        assert_caught_overflow("tree_walk_interp(194)@200", &io, false);
+        let (io, _) = assert_exact_parity(
+            "step_40_tail_depth@200",
+            run_case("step_40_tail_depth", s_step_40, 200, 500_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("198:") && msg.contains("stack overflow")),
+            "step_40_tail_depth@200 unexpected: {io:?}"
+        );
 
         // Remaining 5 host-callback error edge cases (closed & open).
         assert_exact_parity("host_err_index@200", run_case("host_err_index", s_host_err_index, 200, 500_000));
@@ -1348,6 +1415,24 @@ fn main() {
                 run_case_args(mname, msrc, &[600, 600], 1000, 3_000_000),
             );
         }
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(993)@1000",
+            run_case_args("tree_walk_interp", s_tree_walk, &[993], 1000, 3_000_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "993".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(994)@1000",
+            run_case_args("tree_walk_interp", s_tree_walk, &[994], 1000, 3_000_000),
+        );
+        assert_caught_overflow("tree_walk_interp(994)@1000", &io, false);
+        let (io, _) = assert_exact_parity(
+            "step_40_tail_depth@1000",
+            run_case("step_40_tail_depth", s_step_40, 1000, 3_000_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("998:") && msg.contains("stack overflow")),
+            "step_40_tail_depth@1000 unexpected: {io:?}"
+        );
     });
 
     // 5. Default call_depth = 10,000: xpcall levels left, non-recursive helper depth, cyclic tail encoder,
@@ -1404,17 +1489,36 @@ fn main() {
         );
         assert_eq!(io, Outcome::Caught(true, "10001".to_owned()));
 
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(9993)@10000",
+            run_case_args("tree_walk_interp", s_tree_walk, &[9993], 10_000, 10_000_000),
+        );
+        assert_eq!(io, Outcome::Caught(true, "9993".to_owned()));
+        let (io, _) = assert_exact_parity(
+            "tree_walk_interp(9994)@10000",
+            run_case_args("tree_walk_interp", s_tree_walk, &[9994], 10_000, 10_000_000),
+        );
+        assert_caught_overflow("tree_walk_interp(9994)@10000", &io, false);
+        let (io, _) = assert_exact_parity(
+            "step_40_tail_depth@10000",
+            run_case("step_40_tail_depth", s_step_40, 10_000, 10_000_000),
+        );
+        assert!(
+            matches!(&io, Outcome::Caught(false, msg) if msg.starts_with("9998:") && msg.contains("stack overflow")),
+            "step_40_tail_depth@10000 unexpected: {io:?}"
+        );
+
         for (name, src) in s_tail_shapes {
-            let ((co, _), (oo, _)) = run_compiled_only(name, src, 10_000, 20_000_000);
+            let ((co, _), (oo, _)) = run_compiled_only(name, src, 10_000, 60_000_000);
             assert_caught_overflow(&format!("{name}@10000/closed"), &co, false);
             assert_caught_overflow(&format!("{name}@10000/open"), &oo, false);
         }
     });
 
-    // 6. Unoptimized (-O0) stack-margin check: run all 5 adversarial tail-call shapes on threads sized
-    // strictly below stack_size(&limits) (75%) across call_depth = 60, 200, 1,000 so any future stack
-    // margin loss fails cleanly before it can overflow stack_size(&limits).
-    for (depth, budget) in [(60, 500_000), (200, 1_000_000), (1_000, 3_000_000)] {
+    // 6. Unoptimized (-O0) stack-margin check: run all adversarial tail-call shapes (including closure-bearing
+    // __tostring and async coroutine tail chains) on threads sized strictly below stack_size(&limits) (75%)
+    // across call_depth = 60, 200, 1,000 so any future stack margin loss fails cleanly before overflowing.
+    for (depth, budget) in [(60, 500_000), (200, 2_000_000), (1_000, 5_000_000)] {
         run_on_margin_stack(depth, 3, 4, move || {
             for (name, src) in s_tail_shapes {
                 let ((co, _), (oo, _)) = run_compiled_only(name, src, depth, budget);

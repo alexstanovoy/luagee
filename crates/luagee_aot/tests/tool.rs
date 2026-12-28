@@ -484,3 +484,48 @@ fn a_program_is_told_what_varies_in_it() {
     assert_eq!(code, Some(2));
     assert!(said.starts_with("usage: "), "{said}");
 }
+
+#[test]
+fn optimized_binary_runs_within_fixed_1500_mib_virtual_memory_and_reports_spawn_error() {
+    let folder = folder("vmem_limit", &[("main.lua", "print('hi')\n")]);
+    let quiet = (Some(0), String::new(), String::new());
+    assert_eq!(tool(&folder, &["-O", "3", "--fuel", "main.lua"]), quiet);
+    let exe = folder.join("main");
+    if cfg!(not(target_os = "linux")) {
+        assert_eq!(
+            run(&folder, &exe, &[]),
+            (Some(0), "hi\n".to_owned(), String::new())
+        );
+        return;
+    }
+    // 1.5 GiB (1,572,864 KiB) fixed virtual memory cap without MALLOC_ARENA_MAX overrides.
+    let run_ulimit = |kib: u64| {
+        let cmd = format!("ulimit -v {kib} && exec \"$0\"");
+        let ended = Command::new("sh")
+            .args(["-c", &cmd])
+            .arg(&exe)
+            .current_dir(&folder)
+            .output()
+            .expect("run under ulimit -v");
+        let text = |bytes| String::from_utf8(bytes).expect("utf-8 output");
+        (ended.status.code(), text(ended.stdout), text(ended.stderr))
+    };
+    assert_eq!(
+        run_ulimit(1_572_864),
+        (Some(0), "hi\n".to_owned(), String::new()),
+        "-O3 executable must fit cleanly within a fixed 1.5 GiB virtual-memory cap"
+    );
+
+    // An impossibly small cap must refuse thread spawn with a descriptive error on stderr (never silent exit 1).
+    let (code, stdout, stderr) = run_ulimit(131_072);
+    assert_eq!(
+        code,
+        Some(1),
+        "expected exit 1 on refused runtime thread spawn"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+    assert!(
+        stderr.contains("failed to spawn runtime thread") && stderr.contains("bytes"),
+        "expected descriptive thread-spawn error on stderr, got: {stderr:?}"
+    );
+}
