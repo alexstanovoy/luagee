@@ -62,6 +62,19 @@ pub const ALLOWED_INTERP_TESTS: &[(&str, usize)] = &[
     ("yield_continuations.rs", 30),
 ];
 
+/// Allowed non-test subdirectories under `crates/luagee/tests/`.
+///
+/// Cargo builds `tests/<name>/main.rs` as an integration test target, so any unknown subdirectory
+/// (or a `main.rs` inside an allowed directory) is rejected by the directory guard.
+pub const ALLOWED_INTERP_TEST_DIRS: &[&str] = &[
+    "conformance",
+    "dual_engine",
+    "host_api",
+    "hostile",
+    "suites",
+    "support",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expectation {
     Ok,
@@ -313,19 +326,32 @@ fn parse_expect(rule: &str, path: &Path) -> Result<Expectation, String> {
     ))
 }
 
-/// Audits `crates/luagee/tests/*.rs` so newly added pure-Lua regressions cannot land interpreter-only,
-/// either as a new test file or as an added `#[test]` inside an existing legacy test file.
+/// Audits `crates/luagee/tests/` so newly added pure-Lua regressions cannot land interpreter-only,
+/// whether as a new `.rs` file, a new `tests/<name>/main.rs` subdirectory, or an added `#[test]`
+/// inside an existing legacy test file.
 pub fn audit_interp_test_directory(tests_dir: &Path) -> Result<(), String> {
     let entries = std::fs::read_dir(tests_dir)
         .map_err(|e| format!("failed to read {}: {e}", tests_dir.display()))?;
     let expected: BTreeMap<&str, usize> = ALLOWED_INTERP_TESTS.iter().copied().collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut unexpected = Vec::new();
+    let mut unexpected_dirs = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|e| format!("failed to read entry in {}: {e}", tests_dir.display()))?
-            .path();
-        if path.extension().is_some_and(|e| e == "rs") {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in {}: {e}", tests_dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if !ALLOWED_INTERP_TEST_DIRS.contains(&name.as_str()) {
+                unexpected_dirs.push(name);
+            } else if path.join("main.rs").exists() {
+                unexpected_dirs.push(format!("{name}/main.rs"));
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -339,6 +365,16 @@ pub fn audit_interp_test_directory(tests_dir: &Path) -> Result<(), String> {
                 seen.insert(name, count_test_attributes(&source));
             }
         }
+    }
+    if !unexpected_dirs.is_empty() {
+        unexpected_dirs.sort();
+        return Err(format!(
+            "unexpected test subdirectory entry in {}: {:?}\n\
+             Cargo compiles tests/<name>/main.rs as an interpreter-only test target; \
+             place pure-Lua regressions in crates/luagee/tests/dual_engine/ instead.",
+            tests_dir.display(),
+            unexpected_dirs
+        ));
     }
     if !unexpected.is_empty() {
         unexpected.sort();

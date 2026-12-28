@@ -454,3 +454,34 @@ fn tail_chained_fenv_levels_are_refused_in_closed_mode() {
         "main.lua:1: getfenv of the calling function, which may be one of the library or the host: `getfenv(1)`",
     );
 }
+
+#[test]
+fn module_chunk_fenv_levels_are_refused_in_closed_mode() {
+    assert_eq!(
+        refusals(
+            "local function outer() local e = require('mod_tail') return e end\nprint(outer())",
+            &[("mod_tail", "return getfenv(1)")],
+        ),
+        [
+            "mod_tail:1: getfenv of the calling function, which may be one of the library or the host: `getfenv(1)`"
+        ]
+    );
+    assert_eq!(
+        refusals(
+            "print(pcall(function() local f = require('mod_set') return f end))",
+            &[("mod_set", "return setfenv(1, {})")],
+        ),
+        [
+            "mod_set:1: setfenv of the calling function, which may be one of the library or the host: `setfenv(1, {})`"
+        ]
+    );
+    assert_eq!(
+        refusals(
+            "local function outer() local e = require('mod_get2') return e end\nprint(outer())",
+            &[("mod_get2", "local e = getfenv(2)\nreturn e")],
+        ),
+        [
+            "mod_get2:1: getfenv of the calling function, which may be one of the library or the host: `getfenv(2)`"
+        ]
+    );
+}

@@ -57,6 +57,7 @@ fn to_program(case: &DualCase) -> Program {
 const EXPECTED_OPEN_ONLY: &[&str] = &[
     "conformance_debug_and_tail_builtins",
     "conformance_fenv_levels_mixed",
+    "edge_module_tail_fenv",
     "edge_table_shape_slotted_scan",
     "edge_tail_fenv_chain",
     "security_gc_uaf_regressions",
@@ -190,6 +191,45 @@ fn dual_engine_corpus_and_test_directory_guard() {
         ),
         3
     );
+
+    // Self-check: directory guard must reject unknown subdirectories (tests/<name>/main.rs)
+    // as well as any `main.rs` placed inside an allowed support/fixture subdirectory.
+    let probe_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join(format!("dir_guard_probe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&probe_root);
+    std::fs::create_dir_all(&probe_root).expect("create probe root");
+    for &(file, count) in shared::ALLOWED_INTERP_TESTS {
+        let mut body = String::new();
+        for i in 0..count {
+            body.push_str(&format!("#[test]\nfn t{i}() {{}}\n"));
+        }
+        std::fs::write(probe_root.join(file), body).expect("write stub test file");
+    }
+    for &sub in shared::ALLOWED_INTERP_TEST_DIRS {
+        std::fs::create_dir_all(probe_root.join(sub)).expect("create allowed subdir");
+    }
+    shared::audit_interp_test_directory(&probe_root)
+        .unwrap_or_else(|e| panic!("clean stub directory should pass: {e}"));
+
+    let sneaky = probe_root.join("sneaky_interp_only");
+    std::fs::create_dir_all(&sneaky).expect("create sneaky subdir");
+    std::fs::write(sneaky.join("main.rs"), "#[test]\nfn bypass() {}\n")
+        .expect("write sneaky main.rs");
+    let err = shared::audit_interp_test_directory(&probe_root)
+        .expect_err("unknown tests/<name>/main.rs subdirectory must be rejected");
+    assert!(
+        err.contains("sneaky_interp_only"),
+        "unexpected error: {err}"
+    );
+    std::fs::remove_dir_all(&sneaky).expect("remove sneaky subdir");
+
+    let support_main = probe_root.join("support/main.rs");
+    std::fs::write(&support_main, "#[test]\nfn bypass() {}\n").expect("write support/main.rs");
+    let err = shared::audit_interp_test_directory(&probe_root)
+        .expect_err("main.rs inside allowed subdirectory must be rejected");
+    assert!(err.contains("support/main.rs"), "unexpected error: {err}");
+    let _ = std::fs::remove_dir_all(&probe_root);
 }
 
 #[test]
@@ -481,11 +521,18 @@ function RunScenario(seed)
     local new_hp, new_inner, new_ghost = kept_tbl.hp, kept_tbl.inner.v, kept_tbl.ghost
 
     HostOps({ 1, 2, 3, x = 1 })
+
+    -- Host writes through the string metatable's __index table (string library).
+    local str = "abc"
+    local pre_up, pre_len = str:upper(), str:len()
+    PokeStr(str)
+    local post_up, post_lib, post_len, post_ghost = str:upper(), string.upper(str), str:len(), str.ghost
     Checkpoint("after_host_ops")
 
     print(
         sum, tag, t.extra, cb_res, ok_p, tostring(err_p):match("denied"), ok_x, err_x,
-        vlen, vs, vx, before_meta, after_e, after_proto, old_hp, new_hp, new_inner, new_ghost
+        vlen, vs, vx, before_meta, after_e, after_proto, old_hp, new_hp, new_inner, new_ghost,
+        pre_up, pre_len, post_up, post_lib, post_len, post_ghost
     )
     return sum + cb_res + vx, vs
 end
@@ -602,6 +649,22 @@ macro_rules! run_hosted_suite {
             if let Some(meta) = vm.get_metatable(v) {
                 let text = vm.new_string(b"from_host_meta")?;
                 vm.raw_set_field(meta, b"v", text)?;
+            }
+            Ok(0)
+        });
+        let poke_str_fn: engine::HostFunction = Arc::new(|vm, args| {
+            let v = vm.arg(args, 0);
+            if let Some(meta) = vm.get_metatable(v)
+                && let engine::Value::Table(lib) = vm.raw_get_field(meta, b"__index")?
+            {
+                let host_upper: engine::HostFunction = Arc::new(|vm, _| {
+                    let s = vm.new_string(b"HOST")?;
+                    vm.results(&[s])
+                });
+                let f = vm.new_function("upper", host_upper)?;
+                vm.raw_set_field(lib, b"upper", f)?;
+                let ghost = vm.new_string(b"boo")?;
+                vm.raw_set_field(lib, b"ghost", ghost)?;
             }
             Ok(0)
         });
@@ -734,6 +797,7 @@ macro_rules! run_hosted_suite {
             ("BurnHost", burn_fn),
             ("MakeVec", make_vec_fn),
             ("PokeMeta", poke_meta_fn),
+            ("PokeStr", poke_str_fn),
             ("KeepTable", keep_fn),
             ("MutateKept", mutate_kept_fn),
             ("HostOps", host_ops_fn),
@@ -893,6 +957,7 @@ fn dual_engine_hosted_callbacks_equal_conditions() {
             ("BurnHost", Given::Function),
             ("MakeVec", Given::Function),
             ("PokeMeta", Given::Function),
+            ("PokeStr", Given::Function),
             ("KeepTable", Given::Function),
             ("MutateKept", Given::Function),
             ("HostOps", Given::Function),
