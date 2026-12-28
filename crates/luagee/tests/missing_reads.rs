@@ -305,3 +305,123 @@ fn failed_lookup_continuations_report_a_miss_on_dispatch_and_unwind() {
         );
     }
 }
+
+#[test]
+fn observed_weak_namespace_collected_during_index_metamethod_does_not_panic() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(100_000_000),
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .unwrap();
+    let watched = lua
+        .exec(
+            "=setup",
+            br#"
+            holder = {}
+            local mt = {}
+            holder.obj = setmetatable({}, mt)
+            mt.__index = setmetatable({}, { __index = function(t, k)
+                mt.__index = nil
+                t = nil
+                for i = 1, 3 do collectgarbage() end
+                return nil
+            end })
+            return mt.__index
+            "#,
+        )
+        .unwrap()[0];
+    let Value::Table(watched_id) = watched else {
+        panic!("expected watched table");
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    lua.vm()
+        .observe_missing_reads(
+            &[watched_id],
+            Some(Arc::new(move |table, key| {
+                sink.lock().unwrap().push((table, key.to_vec()));
+            })),
+        )
+        .unwrap();
+
+    let out = lua
+        .exec("=read", b"return holder.obj.missing")
+        .expect("missing read after collecting watched namespace must not panic");
+    assert_eq!(out, vec![Value::Nil]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(watched_id, b"missing".to_vec())]
+    );
+}
+
+#[test]
+fn observed_dead_table_does_not_alias_reused_slot_after_65536_wraps() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX / 4)
+            .with_fuel_per_tick(u64::MAX / 2),
+        Keys {
+            hash: [17, 19],
+            random: 23,
+        },
+    )
+    .unwrap();
+    let setup = lua
+        .exec(
+            "=make_dead",
+            b"collectgarbage() collectgarbage() local t = {} dead_ptr = string.format('%p', t) return t",
+        )
+        .unwrap();
+    let Value::Table(dead_id) = setup[0] else {
+        panic!("expected table");
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    lua.vm()
+        .observe_missing_reads(
+            &[dead_id],
+            Some(Arc::new(move |table, key| {
+                sink.lock().unwrap().push((table, key.to_vec()));
+            })),
+        )
+        .unwrap();
+
+    // Collect `dead` and recycle its arena slot past 65,536 generations until a fresh table wraps
+    // onto the exact same truncated `(index, gen16)` identity, then probe missing fields on it.
+    let out = lua
+        .exec(
+            "=wrap_tables",
+            br#"
+        local fmt, gc = string.format, collectgarbage
+        gc()
+        gc()
+        local wrapped = false
+        for i = 1, 70000 do
+            do
+                local t = {}
+                if i > 65000 and fmt("%p", t) == dead_ptr then
+                    local _ = t.probe_missing
+                    local _ = rawget(t, "probe_raw")
+                    wrapped = true
+                    break
+                end
+            end
+            gc()
+        end
+        assert(wrapped, "expected fresh table to wrap onto dead table's 16-bit handle identity")
+        return true
+        "#,
+        )
+        .unwrap();
+    assert_eq!(out, vec![Value::Boolean(true)]);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "dead watched table aliased a freshly allocated table after 65536 reuses: {:?}",
+        *seen.lock().unwrap()
+    );
+}

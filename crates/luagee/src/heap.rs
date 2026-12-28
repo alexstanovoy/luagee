@@ -180,6 +180,16 @@ struct PagedArena<T, const PAGE_SIZE: usize> {
     total_slots: usize,
 }
 
+/// Out-of-line quarantine for slots whose next allocation wraps the truncated 16-bit generation.
+/// Allocated lazily only if a slot actually reaches `gen as u16 == u16::MAX`.
+#[derive(Debug, Default)]
+struct Quarantine {
+    /// Freed slot indices held off `free` until a subsequent full GC cycle completes.
+    slots: Vec<u32>,
+    /// Prefix of `slots` captured at `begin_collection` and eligible to return to `free` at `gc_end_sweep`.
+    ready: usize,
+}
+
 /// Objects of one kind, addressed by index.
 ///
 /// Arenas start in a contiguous flat `Vec<Slot<T>>` (up to `FLAT_MAX` slots while headroom allows) so hot VM
@@ -210,6 +220,8 @@ pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128, const TAG: u16 = TAG_TA
     min_generation: u32,
     /// Retired (exhausted-generation) slots while in flat mode.
     flat_retired: u32,
+    /// Lazily allocated quarantine for slots about to wrap the truncated 16-bit generation.
+    quarantine: Option<Box<Quarantine>>,
 }
 
 impl<T, const PAGE_SIZE: usize, const TAG: u16> Default for Arena<T, PAGE_SIZE, TAG> {
@@ -243,6 +255,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             unswept_slots: 0,
             min_generation: 0,
             flat_retired: 0,
+            quarantine: None,
         }
     }
 
@@ -894,6 +907,32 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         Self::is_condemned(self.swept, index, self.slot_ref(index).color, phase)
     }
 
+    /// Places a freed slot (with `gen_val < u32::MAX`) either into `quarantine` (when its next
+    /// allocation wraps the truncated 16-bit generation) or directly onto `free`.
+    #[inline(always)]
+    fn recycle_slot(
+        free: &mut Vec<u32>,
+        quarantine: &mut Option<Box<Quarantine>>,
+        idx: u32,
+        gen_val: u32,
+    ) {
+        debug_assert!(gen_val < u32::MAX);
+        if (gen_val as u16) == u16::MAX {
+            Self::quarantine_push(quarantine, idx);
+        } else {
+            free.push(idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quarantine_push(quarantine: &mut Option<Box<Quarantine>>, idx: u32) {
+        quarantine
+            .get_or_insert_with(|| Box::new(Quarantine::default()))
+            .slots
+            .push(idx);
+    }
+
     /// Immediately frees a condemned slot before sweep reaches it (retiring exhausted generations) and returns its
     /// evicted object. Sweep will later visit the empty `White` slot as a no-op.
     pub(crate) fn evict_condemned(&mut self, id: LocalHandle) -> T {
@@ -912,7 +951,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         match self.paged.as_deref_mut() {
             None => {
                 if gen_val < u32::MAX {
-                    self.free.push(index as u32);
+                    Self::recycle_slot(&mut self.free, &mut self.quarantine, index as u32, gen_val);
                 } else {
                     self.flat_retired += 1;
                 }
@@ -921,7 +960,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                 let p = index >> Self::SHIFT;
                 paged.meta[p].objects -= 1;
                 if gen_val < u32::MAX {
-                    self.free.push(index as u32);
+                    Self::recycle_slot(&mut self.free, &mut self.quarantine, index as u32, gen_val);
                 } else {
                     paged.meta[p].retired += 1;
                 }
@@ -1071,6 +1110,20 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         slot.color != Color::White
     }
 
+    /// Whether `id` still refers to a live, marked (`Gray` or `Black`) slot in this arena.
+    /// Tolerates stale or reclaimed handles without panicking so untraced internal caches and
+    /// table tombstones can be swept safely at the end of marking.
+    #[inline]
+    pub(crate) fn is_live_marked(&self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
+        let Some(slot) = self.try_slot_ref(id.index() as usize) else {
+            return false;
+        };
+        slot.object.is_some()
+            && (slot.generation as u16) == id.gen16()
+            && slot.color != Color::White
+    }
+
     /// Whether an internal live handle is fully traced (`Black`).
     #[inline]
     pub(crate) fn is_black(&self, id: LocalHandle) -> bool {
@@ -1133,6 +1186,29 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     pub(crate) fn begin_collection(&mut self) {
         self.swept = 0;
         self.unswept_slots = self.total_slots();
+        if let Some(q) = self.quarantine.as_deref_mut() {
+            q.ready = q.slots.len();
+        }
+    }
+
+    /// Moves slots quarantined before the current full GC cycle began back onto `free`.
+    /// Because those slots remained unallocated across a complete mark, cache/tombstone sweep,
+    /// and arena sweep, no stale truncated handle can alias the wrapped generation on reuse.
+    pub(crate) fn release_quarantine(&mut self) {
+        let Some(q) = self.quarantine.as_deref_mut() else {
+            return;
+        };
+        let ready = q.ready.min(q.slots.len());
+        q.ready = 0;
+        if ready == 0 {
+            return;
+        }
+        let free_start = self.free.len();
+        self.free.extend(q.slots.drain(..ready));
+        self.free[free_start..].reverse();
+        if q.slots.is_empty() {
+            self.quarantine = None;
+        }
     }
 
     /// Aborts an in-progress `Phase::Marking` cycle without sweeping any objects, resetting all marks to `White`.
@@ -1152,6 +1228,9 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         }
         self.swept = usize::MAX;
         self.unswept_slots = 0;
+        if let Some(q) = self.quarantine.as_deref_mut() {
+            q.ready = 0;
+        }
     }
 
     /// Sweeps up to `budget` allocated slots on from where the sweep got: frees each unmarked object (handing it to
@@ -1197,7 +1276,12 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                     self.objects -= 1;
                     freed_count += 1;
                     if slot.generation < u32::MAX {
-                        self.free.push(idx as u32);
+                        Self::recycle_slot(
+                            &mut self.free,
+                            &mut self.quarantine,
+                            idx as u32,
+                            slot.generation,
+                        );
                     } else {
                         self.flat_retired += 1;
                     }
@@ -1252,9 +1336,14 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                     self.objects -= 1;
                     page_freed += 1;
                     freed_count += 1;
-                    // Retire exhausted generations; a stale handle must never become valid again.
+                    // Retire exhausted generations; quarantine slots about to wrap 16-bit gen.
                     if slot.generation < u32::MAX {
-                        self.free.push(idx as u32);
+                        Self::recycle_slot(
+                            &mut self.free,
+                            &mut self.quarantine,
+                            idx as u32,
+                            slot.generation,
+                        );
                     } else {
                         page_retired += 1;
                     }
@@ -1312,6 +1401,29 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         self.swept
     }
 
+    #[inline]
+    fn has_quarantined(&self) -> bool {
+        self.quarantine
+            .as_deref()
+            .is_some_and(|q| !q.slots.is_empty())
+    }
+
+    #[inline]
+    fn has_quarantined_in_range(&self, start: usize, end: usize) -> bool {
+        self.quarantine.as_deref().is_some_and(|q| {
+            q.slots
+                .iter()
+                .any(|&idx| (idx as usize) >= start && (idx as usize) < end)
+        })
+    }
+
+    #[inline]
+    fn max_quarantined_index(&self) -> Option<usize> {
+        self.quarantine
+            .as_deref()
+            .and_then(|q| q.slots.iter().map(|&idx| idx as usize).max())
+    }
+
     fn page0_trim_target(&self, paged: &PagedArena<T, PAGE_SIZE>) -> Option<usize> {
         if self.full_pages.len() != 1 {
             return None;
@@ -1329,7 +1441,8 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         let used = page
             .iter()
             .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| i + 1)
+            .max(self.max_quarantined_index().map_or(0, |i| i + 1));
         let target = used.next_power_of_two().max(4);
         (target < page.len()).then_some(target)
     }
@@ -1338,7 +1451,9 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     /// Returns `(total_empty_page_slots, has_interior_empty_page)`.
     fn flat_empty_page_stats(&self, keep_first_small: bool) -> (usize, bool) {
         let len = self.flat.len();
-        if len <= PAGE_SIZE || (self.objects == 0 && self.flat_retired == 0) {
+        if len <= PAGE_SIZE
+            || (self.objects == 0 && self.flat_retired == 0 && !self.has_quarantined())
+        {
             return (0, false);
         }
         let num_pages = len.div_ceil(PAGE_SIZE);
@@ -1351,7 +1466,8 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             let page_len = end - start;
             let occupied = self.flat[start..end]
                 .iter()
-                .any(|s| s.object.is_some() || s.generation == u32::MAX);
+                .any(|s| s.object.is_some() || s.generation == u32::MAX)
+                || self.has_quarantined_in_range(start, end);
             if occupied {
                 if last_non_empty.is_none() {
                     last_non_empty = Some(p);
@@ -1375,7 +1491,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         if len == 0 {
             return None;
         }
-        if self.objects == 0 && self.flat_retired == 0 {
+        if self.objects == 0 && self.flat_retired == 0 && !self.has_quarantined() {
             return (!keep_first_small || len > 64).then_some(0);
         }
         if len <= 4 {
@@ -1385,7 +1501,8 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             .flat
             .iter()
             .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| i + 1)
+            .max(self.max_quarantined_index().map_or(0, |i| i + 1));
         let target = if used <= PAGE_SIZE {
             used.next_power_of_two().max(4)
         } else {
@@ -1415,7 +1532,12 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         let mut slots = 0usize;
         for (p, meta) in paged.meta.iter().enumerate() {
             let len = self.page_len(p);
-            if len == 0 || meta.objects != 0 || meta.retired != 0 {
+            let start = p << Self::SHIFT;
+            if len == 0
+                || meta.objects != 0
+                || meta.retired != 0
+                || self.has_quarantined_in_range(start, start + len)
+            {
                 continue;
             }
             if keep_first_small && p == 0 && len <= 64 {
@@ -1512,7 +1634,16 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                 } else {
                     0
                 };
-                if len == 0 || paged.meta[p].objects != 0 || paged.meta[p].retired != 0 {
+                let start = p << Self::SHIFT;
+                if len == 0
+                    || paged.meta[p].objects != 0
+                    || paged.meta[p].retired != 0
+                    || self.quarantine.as_deref().is_some_and(|q| {
+                        q.slots
+                            .iter()
+                            .any(|&idx| (idx as usize) >= start && (idx as usize) < start + len)
+                    })
+                {
                     continue;
                 }
                 if keep_first_small && p == 0 && len <= 64 {
@@ -1593,7 +1724,13 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
                     let used = page
                         .iter()
                         .rposition(|s| s.object.is_some() || s.generation == u32::MAX)
-                        .map_or(0, |i| i + 1);
+                        .map_or(0, |i| i + 1)
+                        .max(
+                            self.quarantine
+                                .as_deref()
+                                .and_then(|q| q.slots.iter().map(|&idx| idx as usize + 1).max())
+                                .unwrap_or(0),
+                        );
                     let target = used.next_power_of_two().max(4);
                     if target < page.len() {
                         let old_len = page.len();
@@ -1664,11 +1801,20 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
 
     #[inline]
     pub(crate) fn storage_bytes(&self, empty_slot: usize) -> usize {
+        let quarantine_bytes = self
+            .quarantine
+            .as_deref()
+            .map_or(0, |q| q.slots.capacity() * 4);
         match self.paged.as_deref() {
-            None => (self.flat.len() - self.objects) * empty_slot + self.free.capacity() * 4,
+            None => {
+                (self.flat.len() - self.objects) * empty_slot
+                    + self.free.capacity() * 4
+                    + quarantine_bytes
+            }
             Some(p) => {
                 (p.total_slots - self.objects) * empty_slot
                     + self.free.capacity() * 4
+                    + quarantine_bytes
                     + p.meta.capacity() * Self::PAGE_HEADER_BYTES
                     + p.free_pages.capacity() * 4
             }
@@ -2017,8 +2163,9 @@ pub(crate) enum Partial {
     },
 }
 
-/// Weak tables registered during `Phase::Marking`, partitioned by their traced [`WeakMode`] in deterministic
-/// discovery order. Storage is counted in `Heap::memory` just like [`Gray`], and released before sweeping.
+/// Weak tables and strong tombstone-bearing tables registered during `Phase::Marking`, partitioned by
+/// their traced [`WeakMode`] in deterministic discovery order. Storage is counted in `Heap::memory` just
+/// like [`Gray`], and released before sweeping.
 #[derive(Debug, Default)]
 pub(crate) struct WeakLists {
     /// Tables traced with `__mode` containing `'k'` only (ephemerons).
@@ -2027,6 +2174,8 @@ pub(crate) struct WeakLists {
     pub(crate) values: Vec<LocalHandle>,
     /// Tables traced with `__mode` containing both `'k'` and `'v'`.
     pub(crate) all: Vec<LocalHandle>,
+    /// Strong tables observed with at least one GC-object hash tombstone (`value == nil && key.is_gc_object()`).
+    pub(crate) tombstones: Vec<LocalHandle>,
     /// Bytes the vectors grew by that `Heap::count_gray` has not counted yet.
     pub(crate) grown: usize,
 }
@@ -2052,11 +2201,21 @@ impl WeakLists {
         Self::push_into(vec, &mut self.grown, id);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.values.is_empty() && self.all.is_empty()
+    pub(crate) fn push_tombstone(&mut self, id: LocalHandle) {
+        if self.tombstones.last() != Some(&id) {
+            Self::push_into(&mut self.tombstones, &mut self.grown, id);
+        }
     }
 
-    pub(crate) fn total_len(&self) -> usize {
+    pub(crate) fn has_weak(&self) -> bool {
+        !self.keys.is_empty() || !self.values.is_empty() || !self.all.is_empty()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_weak() && self.tombstones.is_empty()
+    }
+
+    pub(crate) fn weak_len(&self) -> usize {
         self.keys.len() + self.values.len() + self.all.len()
     }
 
@@ -2064,16 +2223,22 @@ impl WeakLists {
         self.keys.clear();
         self.values.clear();
         self.all.clear();
+        self.tombstones.clear();
     }
 
     pub(crate) fn release(&mut self) {
         self.keys = Vec::new();
         self.values = Vec::new();
         self.all = Vec::new();
+        self.tombstones = Vec::new();
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        (self.keys.capacity() + self.values.capacity() + self.all.capacity()) * LOCAL_HANDLE_BYTES
+        (self.keys.capacity()
+            + self.values.capacity()
+            + self.all.capacity()
+            + self.tombstones.capacity())
+            * LOCAL_HANDLE_BYTES
     }
 }
 
@@ -2248,12 +2413,13 @@ impl StagedFinalizers {
     }
 }
 
-/// One staged dead weak-table slot edit collected during `AtomicStage::ClearWeak` and applied atomically before sweep.
+/// One staged dead weak-table or strong-tombstone slot edit collected during `AtomicStage::ClearWeak`
+/// and applied atomically before sweep.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StagedWeakClear {
     pub(crate) table: LocalHandle,
     pub(crate) index: u32,
-    /// Bit 0: `in_entries`, bit 1: `clear_key`.
+    /// Bit 0: `in_entries`, bit 1: `clear_key`, bit 2: strong-table tombstone scrub (no hash release).
     pub(crate) flags: u8,
 }
 
@@ -2278,10 +2444,6 @@ impl StagedWeakClears {
             );
         }
         self.items.push(clear);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -3246,10 +3408,6 @@ impl Heap {
         }
     }
 
-    /// Whether `value` is alive as a weak KEY (`__mode` containing `'k'`) at the end of marking:
-    /// primitives and interned strings have value semantics and are never collected; collectable objects are alive
-    /// iff marked (`Gray` or `Black`). Finalizable userdata remain alive as weak keys while marked for finalization
-    /// so their `__gc` finalizers can inspect weak-keyed side tables.
     /// Converts a live internal [`SlotVal`] to a public host [`Value`], attaching the full 32-bit
     /// arena generation and interpreter owner identity.
     #[inline(always)]
@@ -3288,6 +3446,10 @@ impl Heap {
         }
     }
 
+    /// Whether `value` is alive as a weak KEY (`__mode` containing `'k'`) at the end of marking:
+    /// primitives and interned strings have value semantics and are never collected; collectable objects are alive
+    /// iff marked (`Gray` or `Black`). Finalizable userdata remain alive as weak keys while marked for finalization
+    /// so their `__gc` finalizers can inspect weak-keyed side tables.
     #[inline]
     pub(crate) fn is_weak_key_alive(&self, value: SlotVal) -> bool {
         if !value.is_gc_object() {
@@ -3312,6 +3474,24 @@ impl Heap {
             self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index())
         } else {
             self.is_weak_key_alive(value)
+        }
+    }
+
+    /// Whether `value` is a non-GC primitive or a live, marked (`Gray` or `Black`) GC object.
+    /// Tolerates stale handles (e.g. dead table tombstones) without panicking.
+    #[inline]
+    pub(crate) fn is_value_live_marked(&self, value: SlotVal) -> bool {
+        if !value.is_gc_object() {
+            return true;
+        }
+        match value.decode() {
+            SlotKind::String(s) => self.strings.is_live_marked(s),
+            SlotKind::Table(t) => self.tables.is_live_marked(t),
+            SlotKind::Function(f) => self.functions.is_live_marked(f),
+            SlotKind::Userdata(u) => self.userdata.is_live_marked(u),
+            SlotKind::Thread(t) => self.threads.is_live_marked(t),
+            SlotKind::Cell(c) => self.cells.is_live_marked(c),
+            _ => true,
         }
     }
 
@@ -3601,7 +3781,12 @@ impl Heap {
                         self.userdata.objects -= 1;
                         freed_count += 1;
                         if gen_val < u32::MAX {
-                            self.userdata.free.push(idx as u32);
+                            Arena::<Userdata>::recycle_slot(
+                                &mut self.userdata.free,
+                                &mut self.userdata.quarantine,
+                                idx as u32,
+                                gen_val,
+                            );
                         } else {
                             self.userdata.flat_retired += 1;
                         }
@@ -3671,7 +3856,12 @@ impl Heap {
                         paged.meta[p].objects -= 1;
                         freed_count += 1;
                         if gen_val < u32::MAX {
-                            self.userdata.free.push(idx as u32);
+                            Arena::<Userdata>::recycle_slot(
+                                &mut self.userdata.free,
+                                &mut self.userdata.quarantine,
+                                idx as u32,
+                                gen_val,
+                            );
                         } else {
                             paged.meta[p].retired += 1;
                         }
@@ -3804,11 +3994,34 @@ impl Heap {
         committed
     }
 
-    /// Atomically applies all staged dead weak-table clears collected during `AtomicStage::ClearWeak`.
-    pub(crate) fn apply_staged_weak_clears(&mut self) {
+    /// Atomically applies all staged dead weak-table clears and strong-table tombstone scrubs
+    /// collected during `AtomicStage::ClearWeak`. Returns `true` iff at least one weak-table entry
+    /// (excluding strong-table tombstone scrubs) was cleared.
+    pub(crate) fn apply_staged_weak_clears(&mut self) -> bool {
+        let mut cleared_weak = false;
         let mut last_hash_table: Option<LocalHandle> = None;
-        for clear in self.staged_weak_clears.items.drain(..) {
+        let len = self.staged_weak_clears.items.len();
+        for i in 0..len {
+            let clear = self.staged_weak_clears.items[i];
             let idx = clear.index as usize;
+            if clear.flags & 4 != 0 {
+                // Strong-table dead tombstone scrub: re-verify in case a fuel-paused ClearWeak
+                // resumed after a rehash, and preserve existing hash storage retention.
+                let should_scrub = self
+                    .tables
+                    .get(clear.table)
+                    .entries_get(idx)
+                    .is_some_and(|e| {
+                        e.value.is_nil()
+                            && e.key.is_gc_object()
+                            && !self.is_value_live_marked(e.key)
+                    });
+                if should_scrub {
+                    self.tables.get_mut(clear.table).clear_weak_entry(idx, true);
+                }
+                continue;
+            }
+            cleared_weak = true;
             if clear.flags & 1 == 0 {
                 self.tables.get_mut(clear.table).clear_array_slot(idx);
             } else {
@@ -3824,10 +4037,23 @@ impl Heap {
                 last_hash_table = Some(clear.table);
             }
         }
+        self.staged_weak_clears.items.clear();
         if let Some(prev) = last_hash_table {
             let freed = self.tables.get_mut(prev).release_scrubbed_hash();
             self.memory = self.memory.saturating_sub(freed);
         }
+        cleared_weak
+    }
+
+    /// Releases slots quarantined before the just-completed full GC cycle across all arenas.
+    pub(crate) fn release_quarantines(&mut self) {
+        self.strings.release_quarantine();
+        self.tables.release_quarantine();
+        self.functions.release_quarantine();
+        self.cells.release_quarantine();
+        self.userdata.release_quarantine();
+        self.threads.release_quarantine();
+        self.refresh_arena_slack();
     }
 
     /// Separates one live unfinalized userdata during `Lua::close` / `lua_close` if it has a non-nil `__gc` field.

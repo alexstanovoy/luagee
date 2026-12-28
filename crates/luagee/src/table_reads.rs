@@ -10,7 +10,7 @@ pub type MissingReadObserver = Arc<dyn Fn(TableId, &[u8]) + Send + Sync>;
 /// Maximum number of tables that [`Vm::observe_missing_reads`] can watch at once.
 pub const MAX_OBSERVED_TABLES: usize = 16;
 pub(crate) struct TableReads {
-    tables: Vec<LocalHandle>,
+    tables: Vec<TableId>,
     observer: MissingReadObserver,
 }
 impl Vm {
@@ -31,24 +31,23 @@ impl Vm {
             self.validate(Value::Table(table))?;
         }
         self.table_reads = observer.map(|observer| TableReads {
-            tables: tables.iter().map(|t| t.to_local()).collect(),
+            tables: tables.to_vec(),
             observer,
         });
         Ok(())
     }
     #[inline]
-    pub(crate) fn missing_namespace(&self, table: LocalHandle) -> Option<LocalHandle> {
-        self.table_reads
-            .as_ref()
-            .filter(|reads| reads.tables.contains(&table))
-            .map(|_| table)
+    pub(crate) fn missing_namespace(&self, table: LocalHandle) -> Option<TableId> {
+        let reads = self.table_reads.as_ref()?;
+        let full = self.to_table_id(table);
+        reads.tables.contains(&full).then_some(full)
     }
     #[inline]
-    pub(crate) fn report_missing(&self, table: Option<LocalHandle>, key: SlotVal) {
+    pub(crate) fn report_missing(&self, table: Option<TableId>, key: SlotVal) {
         if let (Some(table), Some(reads)) = (table, &self.table_reads) {
             if reads.tables.contains(&table) {
                 if let Some(s) = key.as_string() {
-                    (reads.observer)(self.to_table_id(table), self.heap.string(s));
+                    (reads.observer)(table, self.heap.string(s));
                 }
             }
         }

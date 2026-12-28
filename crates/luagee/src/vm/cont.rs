@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use crate::Limit;
 use crate::heap::{Function, NativeFn, ResumableBuiltin};
 use crate::number;
 use crate::stdlib::string::{capture_value, compile_pattern_cached, gsub_sync, search_compiled};
@@ -17,6 +16,7 @@ use crate::stdlib::table::{
     set as tbl_set, swap as tbl_swap,
 };
 use crate::value::{LocalHandle, SlotKind, SlotVal};
+use crate::{Limit, TableId};
 use luagee_core::pattern::AnalyzedPattern;
 
 use super::{Args, CallSite, FRAME_BOUNDARY, FRAME_CONT, FRAME_NATIVE, LuaError, Pending, Vm};
@@ -99,14 +99,14 @@ pub(crate) enum ContKind {
         top: usize,
         dst: u8,
         /// Optional `(watched_table, key_string)` for `TableReads` missing-read observation on `__index`.
-        missing: Option<(LocalHandle, LocalHandle)>,
+        missing: Option<(TableId, LocalHandle)>,
     },
     /// `Op::SelfField` / `Op::SelfMethod` `__index` returning method into `dst` and saving `receiver` into `dst + 1`.
     MetaSelf {
         top: usize,
         dst: u8,
         receiver: SlotVal,
-        missing: Option<(LocalHandle, LocalHandle)>,
+        missing: Option<(TableId, LocalHandle)>,
     },
     /// `__newindex` metamethod whose return value is discarded.
     MetaDiscard { top: usize },
@@ -208,7 +208,7 @@ pub(crate) struct GsubCont {
     pub(crate) compiled: Option<Arc<AnalyzedPattern>>,
     pub(crate) replacement: SlotVal,
     /// A string key used by a pending replacement lookup, and its watched namespace, if any.
-    pub(crate) index_key: Option<(LocalHandle, Option<LocalHandle>)>,
+    pub(crate) index_key: Option<(LocalHandle, Option<TableId>)>,
     pub(crate) max: i64,
     pub(crate) anchored: bool,
     pub(crate) pos: usize,
@@ -2575,11 +2575,11 @@ impl Vm {
 }
 
 pub(super) enum IndexStep {
-    Value(SlotVal, Option<LocalHandle>),
+    Value(SlotVal, Option<TableId>),
     Call {
         handler: SlotVal,
         object: SlotVal,
-        missing: Option<(LocalHandle, LocalHandle)>,
+        missing: Option<(TableId, LocalHandle)>,
     },
 }
 

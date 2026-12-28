@@ -485,7 +485,10 @@ enum HotBreak {
 
 #[inline(always)]
 fn captured_value(heap: &crate::heap::Heap, value: SlotVal) -> SlotVal {
-    *heap.cells.get(value.as_cell_unchecked())
+    let Some(cell) = value.as_cell() else {
+        unreachable!("a cell upvalue")
+    };
+    *heap.cells.get(cell)
 }
 
 /// Leaf hot-path dispatch loop for non-allocating instructions (including fast Lua calls/returns

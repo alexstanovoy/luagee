@@ -4673,8 +4673,8 @@ fn intern_does_not_revive_condemned_str_id_during_sweep_and_next_threshold_satur
     )
     .expect("usize::MAX limits");
     let vm = max_lua.vm();
-    assert_eq!(vm.next_threshold(usize::MAX), usize::MAX / 4);
-    assert_eq!(vm.next_threshold(usize::MAX - 10), (usize::MAX - 10) / 4);
+    assert_eq!(vm.next_threshold(usize::MAX), usize::MAX / 8);
+    assert_eq!(vm.next_threshold(usize::MAX - 10), (usize::MAX - 10) / 8);
     assert_eq!(
         vm.next_threshold((usize::MAX / 2) + 100),
         (usize::MAX / 2) + 100
@@ -5222,4 +5222,248 @@ fn dup_table_matches_record_semantics_rekey_and_gc() {
         )
         .expect("check");
     assert_eq!(sum, vec![Value::Number(10.0)]);
+}
+
+#[test]
+fn pattern_cache_does_not_alias_after_65536_string_slot_reuses() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [193, 271],
+            random: 11,
+        },
+    )
+    .expect("lua");
+    let script = br#"
+        local find, gsub, fmt, gc = string.find, string.gsub, string.format, collectgarbage
+        local n = 0
+        local function dyn() n = n + 1 return "a" .. n .. "x*" end
+        gc() gc()
+        local id1
+        do
+            local p = dyn()
+            assert(find("a1", p) == 1)
+            id1 = fmt("%p", p)
+        end
+        gc()
+        local wrapped_n
+        for round = 1, 70000 do
+            do
+                local p = dyn()
+                if round > 65000 and fmt("%p", p) == id1 then
+                    local subject = "a" .. n
+                    assert(find(subject, p) == 1, "pattern cache aliased stale pattern on find")
+                    assert(gsub(subject, p, "Z") == "Z", "pattern cache aliased stale pattern on gsub")
+                    wrapped_n = n
+                    break
+                end
+            end
+            gc()
+        end
+        assert(wrapped_n ~= nil, "expected string slot to wrap 16-bit generation within 70000 cycles")
+        gc()
+        return wrapped_n
+    "#;
+    let out = lua.exec("pattern_cache_wrap", script).expect("runs");
+    assert!(matches!(out.as_slice(), [Value::Number(n)] if *n > 65_000.0));
+    // Collecting after dropping the wrapped pattern sweeps dead pattern_cache entries too.
+    lua.collect().expect("collect");
+    let vm = lua.vm();
+    assert!(
+        vm.pattern_cache.iter().all(|slot| slot.is_none()),
+        "dead pattern_cache entries must not survive collection"
+    );
+}
+
+#[test]
+fn foreach_builtin_cache_does_not_hijack_closure_after_65536_function_slot_reuses() {
+    // 1. Collect builtin `next`, wrap its function slot past 65,536, and verify a user iterator closure
+    //    reusing the exact same (index, gen16) is not hijacked by the `OP_FOREACH_CALL` fast path.
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [193, 271],
+            random: 13,
+        },
+    )
+    .expect("lua");
+    let script_next = br#"
+        local gc, fmt, ts = collectgarbage, string.format, tostring
+        local t = { 10, 20, 30 }
+        local next_id = fmt("%p", next)
+        next = nil
+        pairs = nil
+        gc() gc()
+        local x = 0
+        local wrapped = false
+        for round = 1, 70000 do
+            do
+                local iter = function(s, c)
+                    x = x + 1
+                    if c == nil then return "mine", "mine" end
+                end
+                if round > 65000 and fmt("%p", iter) == next_id then
+                    local out = {}
+                    for k, v in iter, t do
+                        out[#out + 1] = ts(k) .. "=" .. ts(v)
+                        assert(#out <= 2, "user iterator hijacked by builtin next fast path")
+                    end
+                    assert(table.concat(out, ",") == "mine=mine")
+                    wrapped = true
+                    break
+                end
+            end
+            gc()
+        end
+        assert(wrapped, "expected closure slot to wrap onto dead next_fn handle")
+        return true
+    "#;
+    assert_eq!(
+        lua.exec("next_fn_wrap", script_next).expect("next_fn_wrap"),
+        vec![Value::Boolean(true)]
+    );
+    assert!(
+        lua.vm().next_fn.is_none(),
+        "dead next_fn cache must be cleared"
+    );
+
+    // 2. Same check for builtin `ipairs_aux`.
+    let mut lua_ipairs = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [193, 271],
+            random: 17,
+        },
+    )
+    .expect("lua");
+    let script_ipairs = br#"
+        local gc, fmt, ts = collectgarbage, string.format, tostring
+        local t = { 10, 20, 30 }
+        local aux_id
+        do
+            local aux = ipairs(t)
+            aux_id = fmt("%p", aux)
+        end
+        ipairs = nil
+        gc() gc()
+        local x = 0
+        local wrapped = false
+        for round = 1, 70000 do
+            do
+                local iter = function(s, c)
+                    x = x + 1
+                    if c == 0 then return "mine", "mine" end
+                end
+                if round > 65000 and fmt("%p", iter) == aux_id then
+                    local out = {}
+                    for k, v in iter, t, 0 do
+                        out[#out + 1] = ts(k) .. "=" .. ts(v)
+                        assert(#out <= 2, "user iterator hijacked by builtin ipairs fast path")
+                    end
+                    assert(table.concat(out, ",") == "mine=mine")
+                    wrapped = true
+                    break
+                end
+            end
+            gc()
+        end
+        assert(wrapped, "expected closure slot to wrap onto dead ipairs_fn handle")
+        return true
+    "#;
+    assert_eq!(
+        lua_ipairs
+            .exec("ipairs_fn_wrap", script_ipairs)
+            .expect("ipairs_fn_wrap"),
+        vec![Value::Boolean(true)]
+    );
+    assert!(
+        lua_ipairs.vm().ipairs_fn.is_none(),
+        "dead ipairs_fn cache must be cleared"
+    );
+}
+
+#[test]
+fn tombstone_key_and_inline_cache_do_not_corrupt_table_after_65536_string_slot_reuses() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [193, 271],
+            random: 19,
+        },
+    )
+    .expect("lua");
+    let script = br#"
+        local gc, fmt = collectgarbage, string.format
+        local T, A = {}, {}
+        local wk = setmetatable({}, { __mode = "k" })
+        local wv = setmetatable({}, { __mode = "v" })
+        local wb = setmetatable({}, { __mode = "kv" })
+        local n = 1
+        gc() gc()
+        local id1
+        do
+            local s1 = "qa_" .. n
+            T[s1] = 1 T.a1 = 1 T.b1 = 1 T.c1 = 1 T.d1 = 1 T[s1] = nil
+            wk[s1] = 1 wk[s1] = nil
+            wv[s1] = 1 wv[s1] = nil
+            wb[s1] = 1 wb[s1] = nil
+            id1 = fmt("%p", s1)
+        end
+        gc()
+        local wrapped = false
+        for round = 1, 70000 do
+            do
+                n = n + 1
+                local s2 = "qa_" .. n
+                if round > 65000 and fmt("%p", s2) == id1 then
+                    local set, get = loadstring(
+                        "return function(t, v) t." .. s2 .. " = v end, function(t) return t." .. s2 .. " end"
+                    )()
+                    -- Prime the store inline cache on A (entry slot 0), then store into T.
+                    set(A, 1) set(A, 2) set(A, 3)
+                    set(T, 5)
+                    assert(get(T) == 5, "inline cache read missed stored value")
+                    assert(T[s2] == 5, "table lookup missed stored value after wraparound")
+                    assert(rawget(T, s2) == 5, "rawget missed stored value after wraparound")
+                    rawset(T, s2, 6)
+                    local seen = {}
+                    for k, v in pairs(T) do
+                        if k == s2 then seen[#seen + 1] = v end
+                    end
+                    assert(#seen == 1 and seen[1] == 6, "duplicate or corrupted key after rawset")
+                    -- Verify weak-mode tables also scrubbed their dead tombstone keys.
+                    for _, wt in ipairs({ wk, wv, wb }) do
+                        set(wt, 9)
+                        assert(rawget(wt, s2) == 9)
+                        rawset(wt, s2, 10)
+                        local wseen = 0
+                        for k, v in pairs(wt) do
+                            if k == s2 then
+                                wseen = wseen + 1
+                                assert(v == 10)
+                            end
+                        end
+                        assert(wseen == 1)
+                    end
+                    wrapped = true
+                    break
+                end
+            end
+            gc()
+        end
+        assert(wrapped, "expected string slot to wrap 16-bit generation within 70000 cycles")
+        return true
+    "#;
+    assert_eq!(
+        lua.exec("tombstone_wrap", script).expect("tombstone_wrap"),
+        vec![Value::Boolean(true)]
+    );
 }

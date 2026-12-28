@@ -698,7 +698,8 @@ pub struct Vm {
     pub(crate) stack_charged: usize,
     pub(crate) scripts_loaded: usize,
     pub(crate) modules_loaded: u32,
-    /// Fixed-size cache of inline-bounded analyzed patterns keyed by generation-safe `(pattern_id, anchors)`.
+    /// Fixed-size untraced cache of inline-bounded analyzed patterns keyed by `(pattern_id, anchors)`;
+    /// dead entries are cleared at `gc_end_marking` so stale 16-bit handles can never alias a wrapped slot.
     pub(crate) pattern_cache: [Option<(
         LocalHandle,
         bool,
@@ -715,7 +716,8 @@ pub struct Vm {
     /// eviction at the end of an in-flight collection).
     pub(crate) proto_epochs: Vec<u64>,
     pub(crate) proto_free: Vec<u32>,
-    /// Cached handles of the builtin `next` and `ipairs_aux` functions (matched by generation-safe `LocalHandle`).
+    /// Untraced cached handles of the builtin `next` and `ipairs_aux` functions; cleared at
+    /// `gc_end_marking` if collected so stale 16-bit handles can never alias a wrapped slot.
     pub(crate) next_fn: Option<LocalHandle>,
     pub(crate) ipairs_fn: Option<LocalHandle>,
     /// Mutation generation observed independently by each active interpreter loop.

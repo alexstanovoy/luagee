@@ -387,10 +387,41 @@ fn generation_wraparound_at_65536_preserves_full_host_handle_and_local_access() 
     let mut arena = Arena::<i32>::new(7);
     let first = arena.insert(11);
     let first_h = arena.full_handle(first, 7);
+    assert_eq!(first.gen16(), 1);
+    assert_eq!(first_h.generation(), 1);
+
+    // Advance slot generation to 65_535 while occupied, then sweep: slot must be quarantined
+    // (not immediately reused on the next insert) until a subsequent full GC cycle completes.
+    arena.slot_mut(first.index() as usize).generation = 65_535;
+    let pre_wrap_local = LocalHandle::new(crate::value::TAG_TABLE, 65_535, first.index());
+    let pre_wrap_h = arena.full_handle(pre_wrap_local, 7);
+    assert_eq!(pre_wrap_h.generation(), 65_535);
+
     arena.begin_collection();
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.release_quarantine();
     arena.end_sweep(0);
-    arena.slot_mut(first.index() as usize).generation = 65_535;
+    assert_eq!(arena.try_get(first_h, Phase::Idle), None);
+    assert_eq!(arena.try_get(pre_wrap_h, Phase::Idle), None);
+
+    // Next insert cannot reuse the quarantined slot yet.
+    let sibling = arena.insert(20);
+    assert_ne!(
+        sibling.index(),
+        first.index(),
+        "wrapping slot must stay quarantined until a full subsequent GC cycle completes"
+    );
+    // Aggressive page reclamation must also preserve the quarantined slot until released.
+    arena.reclaim_empty_pages(true);
+
+    // Run a subsequent full GC cycle keeping `sibling` alive: releases `first.index()` back to `free`.
+    arena.begin_collection();
+    arena.mark_black(sibling);
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.release_quarantine();
+    arena.end_sweep(0);
+
+    // Slot returns to `free` without leaking and wraps cleanly to generation 65_536 (gen16 == 0).
     let wrapped = arena.insert(22);
     assert_eq!(wrapped.index(), first.index());
     assert_eq!(wrapped.gen16(), 0);
@@ -400,6 +431,71 @@ fn generation_wraparound_at_65536_preserves_full_host_handle_and_local_access() 
     assert_eq!(wrapped_h.generation(), 65_536);
     assert_eq!(arena.try_get(wrapped_h, Phase::Idle), Some(&22));
     assert_eq!(arena.try_get(first_h, Phase::Idle), None);
+    assert_eq!(arena.try_get(pre_wrap_h, Phase::Idle), None);
+
+    // One more free + reuse advances to generation 65_537 (gen16 == 1, matching `first.gen16()`):
+    // old full host handle (`gen == 1`) must still be rejected.
+    arena.begin_collection();
+    arena.mark_black(sibling);
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.release_quarantine();
+    arena.end_sweep(0);
+    let post_wrap = arena.insert(33);
+    assert_eq!(post_wrap.index(), first.index());
+    assert_eq!(post_wrap.gen16(), 1);
+    assert_eq!(arena.full_generation(post_wrap), 65_537);
+    assert_eq!(arena.try_get(first_h, Phase::Idle), None);
+    assert_eq!(arena.try_get(pre_wrap_h, Phase::Idle), None);
+    assert_eq!(arena.try_get(wrapped_h, Phase::Idle), None);
+    assert_eq!(
+        arena.try_get(arena.full_handle(post_wrap, 7), Phase::Idle),
+        Some(&33)
+    );
+}
+
+#[test]
+fn quarantine_holds_wrapping_slots_across_paged_evict_and_reclaim_without_leaking() {
+    let mut arena = Arena::<i32, 4>::new(9);
+    // Grow into paged mode (> 32 slots for PAGE_SIZE = 4 -> FLAT_MAX = 32).
+    let mut handles = Vec::new();
+    for i in 0..40 {
+        handles.push(arena.insert(i));
+    }
+    assert!(!arena.is_flat(), "expected paged arena");
+    let target = handles[0];
+    arena.slot_mut(target.index() as usize).generation = 65_535;
+    let target_local = LocalHandle::new(crate::value::TAG_TABLE, 65_535, target.index());
+
+    // Evict as condemned during sweeping: must enter quarantine instead of `free`.
+    arena.begin_collection();
+    for &h in &handles[1..] {
+        arena.mark_black(h);
+    }
+    let evicted = arena.evict_condemned(target_local);
+    assert_eq!(evicted, 0);
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.release_quarantine();
+    arena.end_sweep(0);
+
+    // Slot 0 is quarantined: next insert must allocate a different slot, and reclaim must keep page 0.
+    let other = arena.insert(99);
+    assert_ne!(other.index(), target.index());
+    arena.reclaim_empty_pages(true);
+
+    // Subsequent full GC cycle releases slot 0 back to `free` without leaking.
+    arena.begin_collection();
+    for &h in &handles[1..] {
+        arena.mark_black(h);
+    }
+    arena.mark_black(other);
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.release_quarantine();
+    arena.end_sweep(0);
+
+    let reused = arena.insert(100);
+    assert_eq!(reused.index(), target.index());
+    assert_eq!(arena.full_generation(reused), 65_536);
+    assert_eq!(*arena.get(reused), 100);
 }
 
 #[test]

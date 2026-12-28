@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
 
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+compile_error!(
+    "SlotVal NaN-boxing requires IEEE-754 quiet NaNs with bit 51 set (unsupported on SPARC)"
+);
+
 /// Shift for the 16-bit NaN-box kind tag in bits 48..63.
 const TAG_SHIFT: u32 = 48;
 /// Lowest tagged (non-number) bit pattern.
@@ -404,8 +409,14 @@ impl SlotVal {
         }
     }
 
-    /// Extracts a cell handle from a bytecode-guaranteed cell slot without a redundant tag branch.
-    /// Arena access still enforces full bounds and 16-bit generation validation in safe Rust.
+    /// Extracts a cell handle from a compiler-guaranteed cell register/upvalue slot in the hot loop
+    /// without adding an extra tag branch (adding a release tag branch inside `run_hot_loop` spills
+    /// `code.ptr` from a register to the stack across the entire dispatch loop).
+    ///
+    /// Invariant: the bytecode compiler emits `OP_GETCELL`/`OP_SETCELL`/`OP_GETUPVAL`/`OP_SETUPVAL`
+    /// and `Capture::Value*` only for slots initialized by `OP_NEWCELL` or inherited cell upvalues;
+    /// `test-release` and debug builds enforce the exact `TAG_CELL` match via `debug_assert_eq!`,
+    /// and release `Arena` lookups still enforce full bounds and 16-bit generation validation in safe Rust.
     #[inline(always)]
     pub(crate) fn as_cell_unchecked(self) -> LocalHandle {
         debug_assert_eq!(self.tag_u16(), TAG_CELL);

@@ -98,10 +98,10 @@ pub(super) struct EphemeronCursor {
     pub(super) entry_index: usize,
 }
 
-/// Resumable cursor for weak-table clearing inside `gc_end_marking`.
+/// Resumable cursor for weak-table clearing and strong-tombstone scrubbing inside `gc_end_marking`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WeakClearCursor {
-    /// 0 = `weak.keys`, 1 = `weak.values`, 2 = `weak.all`.
+    /// 0 = `weak.keys`, 1 = `weak.values`, 2 = `weak.all`, 3 = `weak.tombstones`.
     pub(super) list: u8,
     pub(super) table_index: usize,
     pub(super) in_entries: bool,
@@ -707,15 +707,15 @@ impl Vm {
     }
 
     /// Allocation runway (in newly allocated bytes) before the next automatic collection starts:
-    /// `max(live_objects, MIN_THRESHOLD)` clamped to remaining headroom below `cap`, with a cap-independent
-    /// `max(live_objects / divisor, min(cap / 4, 16 KiB))` floor (`divisor = 8` when `__gc` finalizers or
-    /// weak-value tables exist, else `4`) so tight-cap churn never thrashes GC while half-full heaps keep
-    /// their full `live_objects` runway.
+    /// `max(live_objects, MIN_THRESHOLD)` clamped to remaining headroom below `cap`, with a floor
+    /// of `max(live_objects / divisor, min(cap / 4, 16 KiB))`. Uses `divisor = 8` when `__gc`
+    /// finalizers exist, weak-value tables exist, or the heap is near `cap` (`cap <= 1.5 * live_objects`),
+    /// and `divisor = 4` otherwise. Using `divisor = 8` near `cap` bounds peak working-set overshoot
+    /// under tight caps at the cost of more frequent automatic collections while occupancy stays near `cap`.
     pub(crate) fn next_runway(&self, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
             let near_cap = self.heap.cap <= live_objects.saturating_add(live_objects / 2);
-            let tight_cap = near_cap && self.heap.total_memory() > self.heap.cap / 2;
-            let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values || tight_cap {
+            let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values || near_cap {
                 8
             } else {
                 4
@@ -846,13 +846,19 @@ impl Vm {
                     let from = entries.saturating_sub(room);
                     match mode {
                         WeakMode::Strong => {
+                            let mut has_tombstone = false;
                             for index in (from..entries).rev() {
                                 // A removed key is never looked at again: its key need not stay alive.
                                 let (key, value) = heap.tables.get_gc(id).entry(index);
                                 if !value.is_nil() {
                                     heap.gray_value(key);
                                     heap.gray_value(value);
+                                } else if key.is_gc_object() {
+                                    has_tombstone = true;
                                 }
+                            }
+                            if has_tombstone {
+                                heap.weak.push_tombstone(id);
                             }
                         }
                         WeakMode::Values => {
@@ -1165,8 +1171,26 @@ impl Vm {
 
         debug_assert_eq!(self.gc_atomic_stage, AtomicStage::ClearWeak);
         self.clear_weak_tables()?;
-        self.gc_cleared_weak = !self.heap.staged_weak_clears.is_empty();
-        self.heap.apply_staged_weak_clears();
+        self.gc_cleared_weak = self.heap.apply_staged_weak_clears();
+        // Sweep untraced internal caches before Phase::Sweeping frees dead slots so stale
+        // 16-bit handles can never alias a later generation wraparound.
+        for slot in &mut self.pattern_cache {
+            if let Some((id, _, _)) = *slot
+                && !self.heap.strings.is_live_marked(id)
+            {
+                *slot = None;
+            }
+        }
+        if let Some(id) = self.next_fn
+            && !self.heap.functions.is_live_marked(id)
+        {
+            self.next_fn = None;
+        }
+        if let Some(id) = self.ipairs_fn
+            && !self.heap.functions.is_live_marked(id)
+        {
+            self.ipairs_fn = None;
+        }
         // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
         self.gc_atomic_stage = AtomicStage::Mark;
         self.reset_ephemerons();
@@ -1286,11 +1310,11 @@ impl Vm {
     /// fields were modified mid-marking. Any table whose keys or values became stronger is removed from its old weak
     /// list and re-grayed so `trace_gray` re-traces it under its current mode.
     fn reconcile_weak_modes(&mut self) -> Result<bool, LuaError> {
-        if !self.heap.weak_modes_dirty || self.heap.weak.is_empty() {
+        if !self.heap.weak_modes_dirty || !self.heap.weak.has_weak() {
             self.heap.weak_modes_dirty = false;
             return Ok(false);
         }
-        let count = self.heap.weak.total_len();
+        let count = self.heap.weak.weak_len();
         self.charge_gc_fuel(count.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
         crate::work::visit(crate::work::Work::Collector, count);
 
@@ -1543,14 +1567,26 @@ impl Vm {
                 2 => match self.heap.weak.all.get(cursor.table_index) {
                     Some(&id) => (id, WeakMode::Both),
                     None => {
+                        cursor = WeakClearCursor {
+                            list: 3,
+                            table_index: 0,
+                            in_entries: true,
+                            slot_index: 0,
+                        };
+                        continue;
+                    }
+                },
+                3 => match self.heap.weak.tombstones.get(cursor.table_index) {
+                    Some(&id) => (id, WeakMode::Strong),
+                    None => {
                         self.gc_weak_clear = None;
                         return Ok(());
                     }
                 },
-                _ => unreachable!("weak list index is 0, 1, or 2"),
+                _ => unreachable!("weak list index is 0, 1, 2, or 3"),
             };
-            // Weak-key-only tables never clear array slots (integer keys are non-collectable).
-            if mode == WeakMode::Keys && !cursor.in_entries {
+            // Weak-key-only and strong tombstone tables only inspect hash entries (never array slots).
+            if matches!(mode, WeakMode::Keys | WeakMode::Strong) && !cursor.in_entries {
                 cursor.in_entries = true;
                 cursor.slot_index = 0;
             }
@@ -1608,7 +1644,17 @@ impl Vm {
                     WeakMode::Keys => {
                         for idx in cursor.slot_index..end {
                             let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if !value.is_nil() && !self.heap.is_weak_key_alive(key) {
+                            if value.is_nil() {
+                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
+                                    self.heap.staged_weak_clears.push(StagedWeakClear {
+                                        table: table_id,
+                                        index: idx as u32,
+                                        flags: 1 | 2,
+                                    });
+                                }
+                                continue;
+                            }
+                            if !self.heap.is_weak_key_alive(key) {
                                 self.heap.staged_weak_clears.push(StagedWeakClear {
                                     table: table_id,
                                     index: idx as u32,
@@ -1621,7 +1667,7 @@ impl Vm {
                         for idx in cursor.slot_index..end {
                             let (key, value) = self.heap.tables.get(table_id).entry(idx);
                             if value.is_nil() {
-                                if !key.is_nil() && !self.heap.is_value_marked(key) {
+                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
                                     self.heap.staged_weak_clears.push(StagedWeakClear {
                                         table: table_id,
                                         index: idx as u32,
@@ -1645,6 +1691,13 @@ impl Vm {
                         for idx in cursor.slot_index..end {
                             let (key, value) = self.heap.tables.get(table_id).entry(idx);
                             if value.is_nil() {
+                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
+                                    self.heap.staged_weak_clears.push(StagedWeakClear {
+                                        table: table_id,
+                                        index: idx as u32,
+                                        flags: 1 | 2,
+                                    });
+                                }
                                 continue;
                             }
                             let k_alive = self.heap.is_weak_key_alive(key);
@@ -1669,7 +1722,21 @@ impl Vm {
                             }
                         }
                     }
-                    WeakMode::Strong => unreachable!("strong tables are not in weak lists"),
+                    WeakMode::Strong => {
+                        for idx in cursor.slot_index..end {
+                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
+                            if value.is_nil()
+                                && key.is_gc_object()
+                                && !self.heap.is_value_live_marked(key)
+                            {
+                                self.heap.staged_weak_clears.push(StagedWeakClear {
+                                    table: table_id,
+                                    index: idx as u32,
+                                    flags: 1 | 2 | 4,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             self.heap.count_gray();
@@ -2045,6 +2112,7 @@ impl Vm {
     /// Empty arena pages are dropped when retained storage exceeds `cap` or on explicit/OOM reclamation, keeping
     /// cross-arena headroom open and RSS aligned with live memory.
     fn gc_end_sweep(&mut self) -> Result<(), LuaError> {
+        self.heap.release_quarantines();
         let ceiling = self.heap.cap.saturating_add(self.heap.cap / 4);
         let mut live = (self.gc_kept + self.gc_protos + self.heap.swept_delta)
             .saturating_sub(self.heap.swept_refund);
