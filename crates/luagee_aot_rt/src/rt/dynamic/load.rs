@@ -13,7 +13,7 @@ use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
 use super::super::lib::{self, LOADED as MODULES, LOADERS};
 use super::super::share::Shared;
-use super::super::{Func, GLOBALS, NIL, Site, Text, UserData, Value, Vm};
+use super::super::{Func, NIL, Site, Text, UserData, Value, Vm};
 use super::compile::compile;
 use super::{Fault, Loaded, Loader, run};
 
@@ -143,19 +143,13 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
     let program = vm.x.program;
     if as_module && vm.is_watching() {
         let slashed = |b: &u8| if *b == b'.' { b'/' } else { *b };
-        let mut modules = program.modules.iter();
-        let own =
-            modules.find(|(module, _, _)| module.iter().map(slashed).eq(name.iter().copied()));
-        if let Some(&(_, f, compile_fuel)) = own {
-            let (function, globals) = (Value::func(f), vm.environment());
-            if globals == GLOBALS {
-                return Ok(Found::Compiled(function, compile_fuel));
-            }
-            // Its compiled code is for the program's own globals.
-            let own = &vm.funcs[function.at()];
-            let mut other = Func::new(own.entry, own.quick, own.proto);
-            (other.env, other.fresh) = (globals.at() as u32, true);
-            return Ok(Found::Compiled(vm.new_func(other), compile_fuel));
+        let own = program
+            .modules
+            .iter()
+            .find(|m| m.name.iter().map(slashed).eq(name.iter().copied()));
+        if let Some(m) = own {
+            let f = vm.module_chunk_func(m.index, m.entry, m.quick, m.proto);
+            return Ok(Found::Compiled(f, m.compile_fuel));
         }
     }
     let compiled = program.files.iter().find(|f| f.name.as_bytes() == name);

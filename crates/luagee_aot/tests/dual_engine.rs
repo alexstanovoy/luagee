@@ -57,6 +57,7 @@ fn to_program(case: &DualCase) -> Program {
 const EXPECTED_OPEN_ONLY: &[&str] = &[
     "conformance_debug_and_tail_builtins",
     "conformance_fenv_levels_mixed",
+    "edge_module_reload_open",
     "edge_module_tail_fenv",
     "edge_table_shape_slotted_scan",
     "edge_tail_fenv_chain",

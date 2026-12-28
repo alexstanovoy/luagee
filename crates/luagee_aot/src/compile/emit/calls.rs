@@ -1494,20 +1494,24 @@ impl Emit<'_, '_> {
         }
     }
 
-    /// The function of the only module of the program that `require` may be asked for, and its fixed place.
-    fn own_module(&self, names: &Ty) -> Option<(FuncId, u32)> {
+    /// The function of the only module of the program that `require` may be asked for, and its fixed place if any.
+    fn own_module(&self, names: &Ty) -> Option<(FuncId, Option<u32>)> {
         let name = names.one_string()?;
         if self.flow.has_preload(name) {
             return None;
         }
         let f = *self.flow.modules.get(name)?;
-        Some((f, self.plan.funcs[f].index? as u32))
+        Some((f, self.plan.funcs[f].index.map(|i| i as u32)))
     }
 
-    /// A module's own code runs where it is first required.
+    /// A module's own code runs where it is first required (or again if `package.loaded[name]` was cleared).
     fn require(&mut self, e: &Expr, names: &Ty, in_tail: bool) -> Option<Values> {
         let (name, (f, index)) = (names.one_string()?.clone(), self.own_module(names)?);
         self.by_value.insert(f);
+        if let Some(loc) = self.find_field(lib::LOADED.at(), &name) {
+            self.place(loc);
+        }
+        self.place(self.flow.classes[lib::LOADED.at()].named);
         let key = self.key(&name);
         let ty = self.ty(e).clone();
         self.text.vm = true;
@@ -1528,7 +1532,7 @@ impl Emit<'_, '_> {
             .code;
         self.text.depth = true;
         self.in_tail = in_tail;
-        let (function, fails) = (Value::func(index).0, self.fails_at(&site));
+        let fails = self.fails_at(&site);
         self.in_tail = false;
         let load_fuel = if self.options.fuel {
             let chunk_fuel = self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
@@ -1546,18 +1550,33 @@ impl Emit<'_, '_> {
         } else {
             String::new()
         };
+        let load_call = match index {
+            Some(idx) => {
+                let function = Value::func(idx).0;
+                format!("vm.require_own_module({key}, Value({function:#x}), {load_fuel}){fails}")
+            }
+            None => {
+                let entries = self.entries(f);
+                format!("vm.require_fresh_module({key}, {entries}, {f}, {load_fuel}){fails}")
+            }
+        };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{trace}vm.set_depth(d);\nvm.require_own_module({key}, Value({function:#x}), {load_fuel}){fails}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{trace}vm.set_depth(d);\n{load_call}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
         if !in_tail {
             self.ask(e.id, &Values::List(vec![val.clone()]));
         }
-        Some(Values::List(vec![match self.plan.constant(&ty) {
-            Some(value) => self.constant(value, &ty),
-            None => val,
-        }]))
+        Some(Values::List(vec![
+            match (!in_tail && self.flow.strangers.is_none())
+                .then(|| self.plan.constant(&ty))
+                .flatten()
+            {
+                Some(value) => self.constant(value, &ty),
+                None => val,
+            },
+        ]))
     }
 
     /// The function that a loader with these arguments makes of a text, or what is wrong with that.

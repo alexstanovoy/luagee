@@ -230,6 +230,18 @@ pub struct Chunk {
     pub compile_fuel: u64,
 }
 
+/// A module compiled with the program, for `require` calls that go through the library or dynamic loader.
+#[derive(Debug)]
+pub struct Module {
+    pub name: &'static [u8],
+    /// Fixed pre-allocated function index when the module runs at most once; `None` when it may reload.
+    pub index: Option<u32>,
+    pub entry: Entry,
+    pub quick: Quick,
+    pub proto: u32,
+    pub compile_fuel: u64,
+}
+
 /// Tells the texts of a host's chunks apart (FNV-1a).
 pub fn fingerprint(text: &[u8]) -> u64 {
     text.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -274,8 +286,8 @@ pub struct Program {
     pub loading: Option<&'static dynamic::Loading>,
     /// The files such a program was compiled with, by the names it asks for them.
     pub files: &'static [Chunk],
-    /// The modules `require` finds, for the calls of it the compiler could not replace: `(name, index, compile_fuel)`.
-    pub modules: &'static [(&'static [u8], u32, u64)],
+    /// The modules `require` finds, for calls the compiler does not inline or dynamic reloads.
+    pub modules: &'static [Module],
     /// How many static values and integers the program uses.
     pub statics: usize,
     pub ints: usize,

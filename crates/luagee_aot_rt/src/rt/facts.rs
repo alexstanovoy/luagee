@@ -1468,7 +1468,8 @@ impl Vm {
             return Way::Evaluated;
         };
         let once = facts.flags & ONCE != 0;
-        let first = once && (vouched || facts.flags & MODULE != 0 && !facts.ran);
+        let is_module = facts.flags & MODULE != 0;
+        let first = once && if is_module { !facts.ran } else { vouched };
         if fresh || once && !first {
             self.lose_order(watch);
             return Way::Afresh;

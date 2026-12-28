@@ -261,7 +261,9 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
         }
     }
     emit.by_value
-        .extend(flow.modules.values().filter(|_| flow.by_value));
+        .extend(flow.modules.iter().filter_map(|(name, &f)| {
+            (flow.infos[f].reached && (flow.by_value || flow.has_preload(name))).then_some(f)
+        }));
     if flow.strangers.is_some() {
         emit.note_entered();
     }
@@ -2527,17 +2529,23 @@ impl Emit<'_, '_> {
             .ok();
         }
         let mut modules: Vec<String> = Vec::new();
-        if flow.by_value || flow.strangers.is_some() {
-            let indexed = flow.modules.iter().filter_map(|(name, f)| {
-                let index = plan.funcs[*f].index?;
-                let compile_fuel = flow.hir.chunks[flow.hir.funcs[*f].chunk].compile_fuel;
-                Some((name, index, compile_fuel))
-            });
-            modules.extend(indexed.map(|(name, index, compile_fuel)| {
-                format!("({}, {index}, {compile_fuel})", bytes(name))
-            }));
-            modules.sort_unstable();
+        for (name, &f) in &flow.modules {
+            if flow.infos[f].reached
+                && (flow.by_value || flow.strangers.is_some() || flow.has_preload(name))
+            {
+                let index = match plan.funcs[f].index {
+                    Some(index) => format!("Some({index})"),
+                    None => "None".to_owned(),
+                };
+                let entries = self.entries(f).replacen(", ", ", quick: ", 1);
+                let compile_fuel = flow.hir.chunks[flow.hir.funcs[f].chunk].compile_fuel;
+                modules.push(format!(
+                    "Module {{ name: {}, index: {index}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel} }}",
+                    bytes(name)
+                ));
+            }
         }
+        modules.sort_unstable();
         let texts: Vec<Name> = self.strings.iter().chain(&self.texts).cloned().collect();
         let mut end = 0;
         let ends: Vec<String> = texts

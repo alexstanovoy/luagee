@@ -537,6 +537,7 @@ impl<'a> Flow<'a> {
         {
             passes += 1;
             let callers: Vec<usize> = self.infos.iter().map(|info| info.callers.len()).collect();
+            let old_once: Vec<bool> = self.infos.iter().map(|info| info.once).collect();
             self.find_once();
             self.order = order::Order::find(self);
             self.descend();
@@ -551,7 +552,12 @@ impl<'a> Flow<'a> {
             });
             settled = self.old.len() == self.locs.len()
                 && places.all(|(place, old)| place.ty == *old)
-                && callers_settled;
+                && callers_settled
+                && self
+                    .infos
+                    .iter()
+                    .zip(old_once)
+                    .all(|(info, was)| info.once == was);
             holds = self.strangers.is_none() || settled || self.goes_by_enough(&callers);
             if !self.failures.is_empty() {
                 refused.clone_from(&self.failures);
@@ -623,14 +629,71 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// A function with one call, in code that runs once and outside its loops, runs once itself.
+    /// Whether a required module `f` (under `name`) can execute more than once: either it is also invoked directly
+    /// (e.g. `dofile`/`loadfile`/host), or `package.loaded[name]` can become falsy (`nil`/`false`) via writes, weak
+    /// mode, returning `false`, or an error caught by `pcall`/`xpcall`/coroutine.
+    fn module_may_repeat(&self, name: &Name, f: FuncId) -> bool {
+        let loaded = lib::LOADED.at();
+        if self.infos[f].repeats
+            || self.is_hosted()
+            || self.is_weak(loaded)
+            || self.is_strange(loaded)
+        {
+            return true;
+        }
+        let cleared = self
+            .find_field(loaded, name)
+            .is_some_and(|loc| self.locs[loc].ty.has(NIL | ty::FALSE))
+            || self.locs[self.classes[loaded].named]
+                .ty
+                .has(NIL | ty::FALSE);
+        cleared || self.may_catch_error(f)
+    }
+
+    /// Whether any call path reaching `f` passes through a non-direct (error-catching) call.
+    fn may_catch_error(&self, f: FuncId) -> bool {
+        let mut seen = vec![false; self.infos.len()];
+        let mut stack = vec![f];
+        seen[f] = true;
+        while let Some(cur) = stack.pop() {
+            for caller in &self.infos[cur].callers {
+                if !caller.direct {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[caller.func], true) {
+                    stack.push(caller.func);
+                }
+            }
+        }
+        false
+    }
+
+    /// A function with one call, in code that runs once and outside its loops, runs once itself; a required module
+    /// whose `package.loaded` entry cannot become falsy also runs at most once.
     fn find_once(&mut self) {
+        for f in 0..self.infos.len() {
+            self.infos[f].once = f == self.main;
+        }
+        let mut module_once: HashMap<FuncId, bool> = HashMap::default();
+        for (name, &f) in &self.modules {
+            let ok = !self.module_may_repeat(name, f);
+            module_once
+                .entry(f)
+                .and_modify(|entry| *entry &= ok)
+                .or_insert(ok);
+        }
+        for (f, ok) in module_once {
+            if ok {
+                self.infos[f].once = true;
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;
             for f in 0..self.infos.len() {
                 let info = &self.infos[f];
-                if let ([caller], false, false) = (&info.callers[..], info.once, info.escapes)
+                if let ([caller], false, false, false) =
+                    (&info.callers[..], info.once, info.escapes, info.repeats)
                     && !caller.in_loop
                     && self.infos[caller.func].once
                 {

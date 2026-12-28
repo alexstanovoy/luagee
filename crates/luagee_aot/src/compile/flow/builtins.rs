@@ -482,18 +482,18 @@ impl Flow<'_> {
         if preload_classes.is_empty() || preload_classes.len() > 1 || preload.has(!TABLE) {
             preloaded.join(&Ty::NIL);
         }
-        let has_preload = preloaded.has(FUNC | TABLE | ty::USER);
+        let has_preload = preloaded.has(FUNC);
         if has_preload {
             self.note_loading(name);
             let given = self.call(
-                &preloaded.keep(FUNC | TABLE | ty::USER),
+                &preloaded.keep(FUNC),
                 &Many::one(Ty::string(name)),
                 site,
                 true,
             );
             result.join(&self.module_value(name, &given, site));
         }
-        if !preloaded.has(NIL) {
+        if !preloaded.is_bottom() && preloaded.only(FUNC) {
             return result;
         }
         // Built-in modules sit ahead of files in the interpreter's `package.preload`.
@@ -533,7 +533,7 @@ impl Flow<'_> {
             Some(f)
         }) {
             self.note_loading(name);
-            self.infos[f].once = !self.infos[f].repeats;
+            self.infos[f].repeats |= self.files.values().flatten().any(|(_, file)| *file == f);
             // A host may give it the name in a form of its own.
             let hosted = self.is_hosted();
             let own = if hosted { Ty::STR } else { Ty::string(name) };
@@ -1158,8 +1158,10 @@ impl Flow<'_> {
             "require" => {
                 let tried = self.is_tried();
                 let mut result = Ty::BOTTOM;
-                if first.has(STR) {
-                    for name in self.chunk_names(site, &first.keep(STR), "require of a module") {
+                if first.has(STR | NUM) {
+                    for name in
+                        self.chunk_names(site, &first.keep(STR | NUM), "require of a module")
+                    {
                         result.join(&self.required(&name, site, (true, tried)));
                     }
                 }

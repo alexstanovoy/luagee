@@ -128,43 +128,55 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         return Err(vm.error(core_base::ERR_PRELOAD_MUST_BE_TABLE));
     }
     let loader = vm.get(preload, name);
-    if loader != NIL {
+    if loader.is_func() {
         vm.pay(1u64)?;
         vm.check_c_depth()?;
         vm.pay(name_fuel)?;
         let module = vm.load_module(name, loader)?;
         return vm.ret(a, &[module]);
     }
-    let builtin = vm.library_module(name)?;
-    if builtin != NIL {
-        vm.pay(1u64)?;
-        vm.check_c_depth()?;
-        vm.pay(name_fuel)?;
-        vm.put_any(LOADED, name, builtin)?;
-        return vm.ret(a, &[builtin]);
+    if loader == NIL {
+        let builtin = vm.library_module(name)?;
+        if builtin != NIL {
+            vm.pay(1u64)?;
+            vm.check_c_depth()?;
+            vm.pay(name_fuel)?;
+            vm.put_any(LOADED, name, builtin)?;
+            return vm.ret(a, &[builtin]);
+        }
     }
     let name_bytes = vm.str_bytes(name);
+    let miss1: Option<Vec<u8>> = if loader == NIL {
+        Some(core_base::format_no_preload(&name_bytes).into_bytes())
+    } else if loader.is_str() {
+        Some(vm.bytes(loader, &mut [0; 8]).to_vec())
+    } else if loader.is_num() {
+        let s = vm.num_to_str(loader.f())?;
+        Some(vm.bytes(s, &mut [0; 8]).to_vec())
+    } else {
+        None
+    };
     let own =
         vm.x.program
             .modules
             .iter()
-            .find(|(module, _, _)| *module == &name_bytes[..])
-            .copied();
-    if let Some((_, f, compile_fuel)) = own {
+            .find(|m| m.name == &name_bytes[..]);
+    if let Some(m) = own {
         vm.pay(1u64)?;
         vm.check_c_depth()?;
-        let miss1_len = core_base::format_no_preload(&name_bytes).len();
+        let miss1_fuel = miss1.as_ref().map_or(0, |s| fuel::copy_bytes(s.len()));
         let cost = 1u64
             .saturating_add(name_fuel.saturating_mul(2))
-            .saturating_add(fuel::copy_bytes(miss1_len))
-            .saturating_add(compile_fuel);
+            .saturating_add(miss1_fuel)
+            .saturating_add(m.compile_fuel);
         vm.pay(cost)?;
-        let module = vm.load_module(name, Value::func(f))?;
+        let loader = vm.module_chunk_func(m.index, m.entry, m.quick, m.proto);
+        let module = vm.holding(&[name, loader], |vm, _| vm.load_module(name, loader))?;
         return vm.ret(a, &[module]);
     }
     vm.pay(1u64)?;
     vm.check_c_depth()?;
-    let miss1 = core_base::format_no_preload(&name_bytes);
+    let miss1 = miss1.unwrap_or_default();
     let miss2 = if name_bytes.len() > ModuleName::MAX_LENGTH
         && let Err(why) = module_name(&name_bytes)
     {
@@ -188,7 +200,11 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         .saturating_add(detail_fuel)
         .saturating_add(fuel::copy_bytes(total));
     vm.pay(cost)?;
-    Err(vm.error(format!("{prefix}{miss1}{miss2}")))
+    let mut full = Vec::with_capacity(total);
+    full.extend_from_slice(prefix.as_bytes());
+    full.extend_from_slice(&miss1);
+    full.extend_from_slice(miss2.as_bytes());
+    Err(vm.error(full))
 }
 
 impl Vm {
@@ -221,39 +237,64 @@ impl Vm {
             let message = format_require_loop(self.bytes(name, &mut [0; 8]));
             return Err(self.error(message));
         }
-        self.put_any(LOADED, name, super::LOADING)?;
-        let req = super::function("_G", "require").unwrap_or(NIL);
-        let pushed_req = self.is_traced() && self.top_traced_function() != Some(req);
-        if pushed_req {
-            self.entered(req);
-        }
-        let result = match self.native_invoke(loader, &[name]) {
-            Ok(result) => {
-                if pushed_req {
-                    self.trace_return();
-                }
-                result
+        self.holding(&[name, loader, NIL], |vm, held| {
+            vm.put_any(LOADED, name, super::LOADING)?;
+            let req = super::function("_G", "require").unwrap_or(NIL);
+            let pushed_req = vm.is_traced() && vm.top_traced_function() != Some(req);
+            if pushed_req {
+                vm.entered(req);
             }
-            Err(thrown) => {
-                let _ = self.put_any(LOADED, name, NIL);
+            let result = match vm.native_invoke(loader, &[name]) {
+                Ok(result) => {
+                    if pushed_req {
+                        vm.trace_return();
+                    }
+                    result
+                }
+                Err(thrown) => {
+                    let _ = vm.put_any(LOADED, name, NIL);
+                    return Err(thrown);
+                }
+            };
+            let current = vm.get(LOADED, name);
+            let value = if result != NIL {
+                result
+            } else if current != super::LOADING {
+                current
+            } else {
+                TRUE
+            };
+            vm.stack[held + 2] = value;
+            if value != current
+                && let Err(thrown) = vm.put_any(LOADED, name, value)
+            {
+                let _ = vm.put_any(LOADED, name, NIL);
                 return Err(thrown);
             }
-        };
-        let current = self.get(LOADED, name);
-        let value = if result != NIL {
-            result
-        } else if current != super::LOADING {
-            current
-        } else {
-            TRUE
-        };
-        if value != current
-            && let Err(thrown) = self.put_any(LOADED, name, value)
+            Ok(value)
+        })
+    }
+
+    /// Returns a callable chunk closure for a compiled module in the current thread's global environment, reusing a
+    /// fixed singleton `index` only while its environment still matches `GLOBALS`.
+    pub(in super::super) fn module_chunk_func(
+        &mut self,
+        index: Option<u32>,
+        entry: Entry,
+        quick: super::super::call::Quick,
+        proto: u32,
+    ) -> Value {
+        let globals = self.environment();
+        if let Some(idx) = index
+            && globals == super::super::GLOBALS
+            && self.funcs[idx as usize].env == globals.at() as u32
         {
-            let _ = self.put_any(LOADED, name, NIL);
-            return Err(thrown);
+            return Value::func(idx);
         }
-        Ok(value)
+        let mut func = super::super::Func::new(entry, quick, proto);
+        func.env = globals.at() as u32;
+        func.fresh = index.is_some() || globals != super::super::GLOBALS;
+        self.new_func(func)
     }
 
     /// Compile-time `require` entry for a statically known module: enters one `require` C-stack frame then loads it.
@@ -270,7 +311,35 @@ impl Vm {
                     vm.pay(load_fuel)?;
                 }
             }
+            let loader = if vm.is_watching() && loader.is_func() && !vm.funcs[loader.at()].fresh {
+                let idx = loader.at() as u32;
+                let own = &vm.funcs[idx as usize];
+                vm.module_chunk_func(Some(idx), own.entry, own.quick, own.proto)
+            } else {
+                loader
+            };
             vm.load_module(name, loader)
+        })
+    }
+
+    /// Compile-time `require` entry for a module that may execute more than once: allocates a fresh chunk closure with
+    /// the current thread's global environment so reloads never reuse mutated environments or fixed singleton objects.
+    #[cold]
+    #[inline(never)]
+    pub fn require_fresh_module(
+        &mut self,
+        name: Value,
+        entry: Entry,
+        quick: super::super::call::Quick,
+        proto: u32,
+        load_fuel: u64,
+    ) -> R<Value> {
+        if self.get(LOADED, name) == super::LOADING {
+            return self.require_own_module(name, NIL, load_fuel);
+        }
+        let loader = self.module_chunk_func(None, entry, quick, proto);
+        self.holding(&[name, loader], |vm, _| {
+            vm.require_own_module(name, loader, load_fuel)
         })
     }
 
