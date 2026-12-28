@@ -490,6 +490,10 @@ pub struct Cold {
     wary: bool,
     leave_every: u32,
     pub(crate) stack_floor: usize,
+    /// Bytes of native stack reserved per unit of `d`'s upper half (`0` when disabled).
+    pub(crate) stack_unit: usize,
+    /// OS thread whose stack `stack_floor` belongs to (`None` when disabled).
+    stack_thread: Option<std::thread::ThreadId>,
     until_left: u32,
     pub(crate) explaining: explain::Explaining,
     /// The class of the tables that the library makes in the call under way, when its caller knows one; or that the
@@ -681,6 +685,8 @@ impl Vm {
             wary: false,
             leave_every: 0,
             stack_floor: 0,
+            stack_unit: 0,
+            stack_thread: None,
             until_left: 0,
             explaining: explain::Explaining::Off,
             maker: 0,
@@ -774,47 +780,107 @@ impl Vm {
         };
     }
 
-    /// Whether the native stack is nearly exhausted: a safe-Rust backstop for functions
-    /// whose frame exceeds the static frame-weight estimate.
+    /// Raises the native stack charge in `d`'s upper half when real remaining stack headroom
+    /// falls below what the remaining native budget could consume, so subsequent calls into small
+    /// unchecked functions inherit an honest bound.
     #[inline]
-    pub fn low(&self) -> bool {
+    pub fn adjust_stack_depth(&self, d: u64) -> u64 {
         let here = 0u8;
-        std::ptr::from_ref(&here).addr() < self.x.stack_floor
+        let left = std::ptr::from_ref(&here)
+            .addr()
+            .saturating_sub(self.x.stack_floor);
+        let remaining = (STACK_LIMIT + 1).saturating_sub((d >> 32) as u32) as usize;
+        let needed = remaining.saturating_mul(self.x.stack_unit);
+        if left >= needed {
+            d
+        } else {
+            self.raise_stack_depth(d, left)
+        }
     }
 
-    /// Sets the native stack floor for a thread with `bytes` of stack from here down, reserving a
-    /// 5% guard margin. Disabled (`0`) on `wasm` targets or when `bytes == 0`. Returns the
-    /// previous floor for restoration on exit.
+    /// Recomputes `d`'s native stack charge from the remaining stack headroom `left`.
+    #[cold]
     #[inline(never)]
-    pub(crate) fn set_stack_floor(&mut self, bytes: usize) -> usize {
-        let prev = self.x.stack_floor;
-        self.x.stack_floor = if bytes == 0 || cfg!(target_family = "wasm") {
-            0
+    fn raise_stack_depth(&self, d: u64, left: usize) -> u64 {
+        let units = (left / self.x.stack_unit).min(STACK_LIMIT as usize) as u32;
+        (u64::from(STACK_LIMIT + 1 - units) << 32) | u64::from(d as u32)
+    }
+
+    /// Sets the native stack floor for a thread with `bytes` of stack from here down and
+    /// `per_call` bytes reserved per call frame, reserving a 5% guard margin. Disabled (`0`) on
+    /// `wasm` targets or when `bytes == 0`. Returns the previous guard for restoration on exit.
+    #[inline(never)]
+    pub(crate) fn set_stack_floor(&mut self, bytes: usize, per_call: usize) -> StackGuard {
+        let prev = StackGuard {
+            floor: self.x.stack_floor,
+            unit: self.x.stack_unit,
+            thread: self.x.stack_thread,
+        };
+        let unit = stack_unit_for(per_call);
+        if bytes == 0 || unit == 0 || cfg!(target_family = "wasm") {
+            self.x.stack_floor = 0;
+            self.x.stack_unit = 0;
+            self.x.stack_thread = None;
         } else {
             let here = 0u8;
             let room = bytes - bytes / 20;
-            std::ptr::from_ref(&here).addr().saturating_sub(room)
-        };
-        prev
-    }
-
-    /// Establishes a native stack floor only when no outer call has already set one, returning
-    /// the previous floor for restoration on exit.
-    #[inline(never)]
-    pub(crate) fn ensure_stack_floor(&mut self, bytes: usize) -> usize {
-        let prev = self.x.stack_floor;
-        if prev == 0 && bytes > 0 && !cfg!(target_family = "wasm") {
-            let here = 0u8;
-            let room = bytes - bytes / 20;
-            self.x.stack_floor = std::ptr::from_ref(&here).addr().saturating_sub(room);
+            let floor = std::ptr::from_ref(&here).addr().saturating_sub(room);
+            if floor == 0 {
+                self.x.stack_floor = 0;
+                self.x.stack_unit = 0;
+                self.x.stack_thread = None;
+            } else {
+                self.x.stack_floor = floor;
+                self.x.stack_unit = unit;
+                self.x.stack_thread = Some(std::thread::current().id());
+            }
         }
         prev
     }
 
-    /// Restores a previously saved native stack floor.
+    /// Keeps an existing native stack floor only when the current thread and stack pointer lie
+    /// within its `[floor - margin, top]` range; otherwise installs a fresh floor for the current
+    /// thread. Returns the previous guard for restoration on exit.
+    #[inline(never)]
+    pub(crate) fn ensure_stack_floor(&mut self, bytes: usize, per_call: usize) -> StackGuard {
+        let prev = StackGuard {
+            floor: self.x.stack_floor,
+            unit: self.x.stack_unit,
+            thread: self.x.stack_thread,
+        };
+        let unit = stack_unit_for(per_call);
+        if bytes > 0 && unit > 0 && !cfg!(target_family = "wasm") {
+            let here = 0u8;
+            let here = std::ptr::from_ref(&here).addr();
+            let margin = bytes / 20;
+            let room = bytes - margin;
+            let thread = std::thread::current().id();
+            let same_stack = prev.floor != 0
+                && prev.thread == Some(thread)
+                && (prev.floor.saturating_sub(margin)..=prev.floor.saturating_add(room))
+                    .contains(&here);
+            if !same_stack {
+                let floor = here.saturating_sub(room);
+                if floor == 0 {
+                    self.x.stack_floor = 0;
+                    self.x.stack_unit = 0;
+                    self.x.stack_thread = None;
+                } else {
+                    self.x.stack_floor = floor;
+                    self.x.stack_unit = unit;
+                    self.x.stack_thread = Some(thread);
+                }
+            }
+        }
+        prev
+    }
+
+    /// Restores a previously saved native stack guard.
     #[inline(always)]
-    pub(crate) fn restore_stack_floor(&mut self, prev: usize) {
-        self.x.stack_floor = prev;
+    pub(crate) fn restore_stack_floor(&mut self, prev: StackGuard) {
+        self.x.stack_floor = prev.floor;
+        self.x.stack_unit = prev.unit;
+        self.x.stack_thread = prev.thread;
     }
 
     /// Records the innermost logical call depth where a Lua runtime error was raised (for `xpcall` handlers).
@@ -1125,6 +1191,20 @@ impl Vm {
     pub fn set_meta(&mut self, t: Value, meta: Value) {
         self.tm(t).meta = if meta == NIL { 0 } else { meta.at() as u32 };
     }
+}
+
+/// Saved native stack floor state for restoration across nested calls and thread hops.
+#[derive(Clone, Copy)]
+pub(crate) struct StackGuard {
+    floor: usize,
+    unit: usize,
+    thread: Option<std::thread::ThreadId>,
+}
+
+/// Bytes of native stack charged per unit of `d`'s upper half (7/8 of `per_call / CALL`),
+/// staying above small-body frame usage while leaving cushion below the guarded stack room.
+const fn stack_unit_for(per_call: usize) -> usize {
+    per_call / CALL as usize * 7 / 8
 }
 
 /// How long a stack becomes that is to have room up to an end, and a margin above it.

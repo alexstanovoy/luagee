@@ -337,6 +337,7 @@ struct Settings {
     tells: bool,
     limits: Limits,
     stack: usize,
+    per_call: usize,
 }
 
 impl Settings {
@@ -364,6 +365,7 @@ impl Settings {
             tells: std::env::var_os("LUAGEE_BENCH_STATS").is_some(),
             limits,
             stack: 0,
+            per_call: 0,
         }
     }
 }
@@ -406,6 +408,7 @@ fn run_with_stack(
     }
     let stack = crate::host::stack_size_with(&Limits::DEFAULT, per_call);
     settings.stack = stack;
+    settings.per_call = per_call;
     let body = move || {
         let failed = run_main(program, &args, &settings);
         // The process ends here: giving its memory back piece by piece would only take time.
@@ -431,7 +434,7 @@ fn run_with_stack(
 /// Runs a program's main chunk; whether it ended with an error.
 fn run_main(program: &'static super::Program, args: &[Vec<u8>], settings: &Settings) -> bool {
     let mut vm = Vm::new(program, settings.seed);
-    let _ = vm.set_stack_floor(settings.stack);
+    let _ = vm.set_stack_floor(settings.stack, settings.per_call);
     vm.x.is_process = true;
     vm.set_limits(&settings.limits);
     vm.set_stress(settings.stress);

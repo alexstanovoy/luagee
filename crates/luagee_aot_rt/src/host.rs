@@ -30,7 +30,7 @@ pub use crate::rt::{Args, PrintSink};
 /// Native stack reservation per logical call frame for hosts and unoptimized binaries. Sized
 /// conservatively so unoptimized (`-O0`) and mixed-profile hosts (such as
 /// `[profile.dev.package."*"] opt-level = 3` with an unoptimized host crate) keep headroom even
-/// for large unoptimized frames, backed by a real-stack floor check for larger bodies.
+/// for large unoptimized frames, backed by real-stack headroom charge adjustment for larger bodies.
 pub(crate) const CALL_STACK: usize = 256 << 10;
 
 /// Compact native stack reservation per call frame for standalone binaries compiled with
@@ -566,7 +566,9 @@ impl Vm<'_> {
         };
         let call_site = self.vm.traced_at().unnamed();
         let prev_here = self.vm.save_here();
-        let prev_floor = self.vm.ensure_stack_floor(stack_size(&self.vm.x.limits));
+        let prev_floor = self
+            .vm
+            .ensure_stack_floor(stack_size(&self.vm.x.limits), CALL_STACK);
         let called = self.vm.native_nested(f, a);
         self.vm.restore_stack_floor(prev_floor);
         self.vm.restore_here(prev_here);
@@ -1024,7 +1026,9 @@ impl Lua {
         self.vm.x.resume_base = u64::from(lua_base) | (u64::from(stack_base) << 32);
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
-        let prev_floor = self.vm.set_stack_floor(stack_size(&self.limits));
+        let prev_floor = self
+            .vm
+            .set_stack_floor(stack_size(&self.limits), CALL_STACK);
         let result = f(&mut self.vm());
         self.vm.restore_stack_floor(prev_floor);
         self.vm.top = top;
@@ -1224,7 +1228,9 @@ impl Lua {
     ///
     /// What a finalizer raised, or more than the limit on memory that is alive.
     pub fn collect(&mut self) -> Result<(), Error> {
-        let prev_floor = self.vm.set_stack_floor(stack_size(&self.limits));
+        let prev_floor = self
+            .vm
+            .set_stack_floor(stack_size(&self.limits), CALL_STACK);
         let res = self.gives(|vm| {
             let collected = vm.vm.collect(&[]);
             vm.vm.give_back();

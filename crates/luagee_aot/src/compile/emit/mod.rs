@@ -132,8 +132,8 @@ struct Text {
 const UNROLLED: usize = 3000;
 /// A function with one call is part of its caller, though strangers may call it too, up to so many bytes: it is there twice.
 const SINGLE: usize = 6000;
-/// Minimum generated body size (bytes) at which a real-stack floor backstop check is emitted on
-/// function entry, keeping small hot functions free of overhead.
+/// Minimum generated body size (bytes) at which real-stack headroom charge adjustment is emitted
+/// on function entry, keeping small hot functions free of overhead.
 const STACK_BACKSTOP_MIN_BODY: usize = 1024;
 
 /// Marks the final pass replaces.
@@ -2136,6 +2136,17 @@ impl Emit<'_, '_> {
                     writeln!(out, "let d = d.saturating_add(({extra}u64) << 32);").ok();
                 }
             }
+            if self.checks_depth(f)
+                && copy == 0
+                && (text.vm || text.is_async)
+                && body.len() > STACK_BACKSTOP_MIN_BODY
+            {
+                if text.is_async {
+                    out.push_str("d = vm.adjust_stack_depth(d);\n");
+                } else {
+                    out.push_str("let d = vm.adjust_stack_depth(d);\n");
+                }
+            }
             if self.checks_depth(f) {
                 if self.has_xpcall && text.vm {
                     out.push_str(
@@ -2145,13 +2156,6 @@ impl Emit<'_, '_> {
                     out.push_str(
                         "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { return Err(Thrown); }\n",
                     );
-                }
-                if copy == 0 && (text.vm || text.is_async) && body.len() > STACK_BACKSTOP_MIN_BODY {
-                    if self.has_xpcall {
-                        out.push_str("if vm.low() { vm.note_err_depth(d); return Err(Thrown); }\n");
-                    } else {
-                        out.push_str("if vm.low() { return Err(Thrown); }\n");
-                    }
                 }
             }
             if unrolls && copy == 0 {

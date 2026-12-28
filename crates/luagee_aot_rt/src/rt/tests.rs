@@ -295,3 +295,102 @@ fn a_weak_table_and_a_finalizer_nobody_told_of_wait_for_a_place_where_any_code_m
     assert_eq!(vm.get(weak, Value::int(1)), NIL);
     assert!(!vm.x.users[user.at()].finalize, "its finalizer has run");
 }
+
+// --- native stack guard --------------------------------------------------------------------------------------
+
+#[test]
+fn adjust_stack_depth_tracks_remaining_headroom() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let d_base = (u64::from(super::STACK_LIMIT - 100) << 32) | 42;
+    // Disabled guard (unit == 0) leaves `d` untouched.
+    assert_eq!(vm.adjust_stack_depth(d_base), d_base);
+
+    if cfg!(target_family = "wasm") {
+        return;
+    }
+
+    let unit = super::stack_unit_for(crate::host::CALL_STACK);
+    assert!(unit > 0);
+    let here = 0u8;
+    let sp = std::ptr::from_ref(&here).addr();
+
+    // Floor above current stack pointer (`left == 0`) overflows immediately even at `STACK_LIMIT`,
+    // while preserving the low 32-bit logical call depth.
+    vm.x.stack_floor = sp.saturating_add(4096);
+    vm.x.stack_unit = unit;
+    let d_at_limit = (u64::from(super::STACK_LIMIT) << 32) | 123;
+    let adjusted = vm.adjust_stack_depth(d_at_limit);
+    assert_eq!(adjusted as u32, 123);
+    assert_eq!((adjusted >> 32) as u32, super::STACK_LIMIT + 1);
+
+    // Partial headroom raises the upper half to match remaining units, and sufficient headroom
+    // leaves `d` unchanged.
+    vm.x.stack_floor = sp.saturating_sub(10 * unit + unit / 2);
+    let raised = vm.adjust_stack_depth(d_base);
+    assert_eq!(raised as u32, 42);
+    assert!((raised >> 32) as u32 >= super::STACK_LIMIT - 10);
+    assert!((raised >> 32) as u32 <= super::STACK_LIMIT);
+
+    let d_near = (u64::from(super::STACK_LIMIT - 2) << 32) | 77;
+    assert_eq!(vm.adjust_stack_depth(d_near), d_near);
+
+    vm.x.stack_floor = 0;
+    vm.x.stack_unit = 0;
+
+    // `ensure_stack_floor` keeps an in-range outer floor on the same thread, replaces an
+    // out-of-range floor, and `restore_stack_floor` restores the prior guard.
+    let bytes = crate::host::stack_size(&Limits::DEFAULT.with_call_depth(200));
+    let outer = vm.set_stack_floor(bytes, crate::host::CALL_STACK);
+    let outer_floor = vm.x.stack_floor;
+    assert_ne!(outer_floor, 0);
+    let kept = vm.ensure_stack_floor(bytes, crate::host::CALL_STACK);
+    assert_eq!(vm.x.stack_floor, outer_floor);
+    vm.restore_stack_floor(kept);
+    assert_eq!(vm.x.stack_floor, outer_floor);
+
+    vm.x.stack_floor = 1;
+    let replaced = vm.ensure_stack_floor(bytes, crate::host::CALL_STACK);
+    assert_ne!(vm.x.stack_floor, 1);
+    assert_ne!(vm.x.stack_floor, 0);
+    vm.restore_stack_floor(replaced);
+    assert_eq!(vm.x.stack_floor, 1);
+
+    vm.restore_stack_floor(outer);
+    assert_eq!(vm.x.stack_floor, 0);
+    assert_eq!(vm.x.stack_unit, 0);
+}
+
+#[cfg(feature = "send")]
+#[test]
+fn ensure_stack_floor_replaces_other_thread_floor_and_restores_it() {
+    if cfg!(target_family = "wasm") {
+        return;
+    }
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let bytes = crate::host::stack_size(&Limits::DEFAULT.with_call_depth(200));
+    let saved = vm.set_stack_floor(bytes, crate::host::CALL_STACK);
+    let outer_floor = vm.x.stack_floor;
+    let outer_thread = vm.x.stack_thread;
+    assert_ne!(outer_floor, 0);
+    assert_eq!(outer_thread, Some(std::thread::current().id()));
+
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let inner_saved = vm.ensure_stack_floor(bytes, crate::host::CALL_STACK);
+                assert_ne!(vm.x.stack_floor, 0);
+                assert_eq!(vm.x.stack_thread, Some(std::thread::current().id()));
+                assert_ne!(vm.x.stack_thread, outer_thread);
+                vm.restore_stack_floor(inner_saved);
+            })
+            .join()
+            .expect("scoped worker thread");
+    });
+
+    assert_eq!(vm.x.stack_floor, outer_floor);
+    assert_eq!(vm.x.stack_thread, outer_thread);
+    vm.restore_stack_floor(saved);
+    assert_eq!(vm.x.stack_floor, 0);
+    assert_eq!(vm.x.stack_unit, 0);
+    assert_eq!(vm.x.stack_thread, None);
+}
