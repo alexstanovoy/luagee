@@ -31,10 +31,10 @@ use crate::rt::dynamic::own::{self, Code};
 use crate::rt::{SHORT_MAX, Value, lib};
 use exits::{Exits, Step};
 
-/// Weighted frame size covered by a single tail-call stack unit (small dispatchers cost 1 unit).
-const TAIL_BASE_WEIGHT: u32 = 30;
+/// Weighted frame size covered by a single tail-call stack unit (small and typical dispatchers cost 1 unit).
+const TAIL_BASE_WEIGHT: u32 = 20;
 /// Weighted frame size per additional native stack unit (`1/CALL` of a full call frame).
-const FRAME_UNIT_WEIGHT: u32 = 8;
+const FRAME_UNIT_WEIGHT: u32 = 32;
 
 /// What the code of a function that may be suspended takes besides its variables, about.
 const SUSPENDED: u32 = 64;
@@ -2670,7 +2670,13 @@ impl Emit<'_, '_> {
                 ("r" | "R", Some(callee)) if !callee.throws => out.push_str("Ok::<_, Thrown>("),
                 ("e" | "E", Some(callee)) if !callee.throws => out.push(')'),
                 ("f", _) => out.push_str(&self.entries(f.parse().unwrap_or(0))),
-                ("d", _) => _ = write!(out, "{price}"),
+                ("d", _) => {
+                    _ = write!(
+                        out,
+                        "{}",
+                        if own.is_async { crate::rt::CALL } else { price }
+                    )
+                }
                 ("o", _) if own.throws => out.push_str("Ok("),
                 ("k", _) if own.throws => out.push(')'),
                 ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
@@ -2814,35 +2820,49 @@ fn has_xpcall(flow: &Flow<'_>) -> bool {
 }
 
 /// Estimates the unoptimized native stack frame weight of a generated function body: counts explicit
-/// `let` bindings, statement temporaries (`;`), inline slice literals (`&[`) and their elements,
-/// table constructors, and overall expression volume, doubled when an `#[inline(always)]` self-copy
-/// is unrolled into the frame.
+/// `let` bindings, inline slice literals (`&[`) and their elements, and table/closure constructors,
+/// doubled when an `#[inline(always)]` self-copy is unrolled into the frame. Cold deoptimization-exit
+/// lines (`vm.leave` / `vm.leaves`) are excluded so open-mode and left-everywhere builds retain
+/// tail-call depth parity with closed builds.
 fn frame_weight(body: &str, unrolls: bool) -> u32 {
-    let lets = body.matches("let ").count() as u32;
-    let stmts = body.matches(';').count() as u32;
-    let slices = body.matches("&[").count() as u32;
+    let mut lets = 0u32;
+    let mut slices = 0u32;
     let mut slice_elems = 0u32;
-    let mut rest = body;
-    while let Some(at) = rest.find("&[") {
-        rest = &rest[at + 2..];
-        if let Some(end) = rest.find(']') {
-            slice_elems = slice_elems.saturating_add(rest[..end].matches(',').count() as u32);
-            rest = &rest[end + 1..];
-        } else {
-            break;
+    let mut allocs = 0u32;
+    for line in body.lines() {
+        if line.contains("vm.leaves(")
+            || line.contains("vm.leave(")
+            || line.contains("vm.hand_over(")
+            || line.starts_with("let given: R<Args> = ")
+            || line.starts_with("vm.trace_given(")
+        {
+            continue;
         }
+        lets = lets.saturating_add(line.matches("let ").count() as u32);
+        slices = slices.saturating_add(line.matches("&[").count() as u32);
+        let mut rest = line;
+        while let Some(at) = rest.find("&[") {
+            rest = &rest[at + 2..];
+            if let Some(end) = rest.find(']') {
+                slice_elems = slice_elems.saturating_add(rest[..end].matches(',').count() as u32);
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        allocs = allocs.saturating_add(
+            (line.matches("new_table(").count()
+                + line.matches("make_table(").count()
+                + line.matches("table_of(").count()
+                + line.matches("table_in(").count()
+                + line.matches("table_with(").count()
+                + line.matches("new_func(").count()) as u32,
+        );
     }
-    let tables = (body.matches("new_table(").count()
-        + body.matches("table_of(").count()
-        + body.matches("table_in(").count()
-        + body.matches("table_with(").count()) as u32;
-    let expr_vol = (body.len() / 128) as u32;
     let raw = lets
-        .saturating_add(stmts / 2)
         .saturating_add(slices)
         .saturating_add(slice_elems)
-        .saturating_add(tables.saturating_mul(4))
-        .saturating_add(expr_vol);
+        .saturating_add(allocs.saturating_mul(4));
     if unrolls { raw.saturating_mul(2) } else { raw }
 }
 

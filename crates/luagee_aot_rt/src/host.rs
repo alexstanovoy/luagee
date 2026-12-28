@@ -27,7 +27,12 @@ use crate::rt::{
 
 pub use crate::rt::{Args, PrintSink};
 
-/// The most native stack one call of a compiled function takes (including unoptimized `-O0` frames).
+/// The most native stack one call of a compiled function takes. Optimized builds (`-O1` and above)
+/// keep compact frames so default limits fit inside a 1.5 GiB virtual-memory cap; unoptimized
+/// (`-O0`) builds reserve larger frames for spilled locals and temporaries.
+#[cfg(luagee_opt)]
+const CALL_STACK: usize = 100 << 10;
+#[cfg(not(luagee_opt))]
 const CALL_STACK: usize = 256 << 10;
 
 /// The stack a thread needs to run programs under some limits. Pages it never reaches cost nothing.

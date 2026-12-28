@@ -384,9 +384,18 @@ pub fn run(
     // Lua's calls nest deeper than a main thread's stack may be. Pages it never reaches cost nothing.
     let stack = crate::host::stack_size(&Limits::DEFAULT);
     let thread = std::thread::Builder::new().stack_size(stack).spawn(body);
-    match thread.map(std::thread::JoinHandle::join) {
-        Ok(Ok(())) => std::process::ExitCode::SUCCESS,
-        _ => std::process::ExitCode::FAILURE,
+    match thread {
+        Ok(handle) => match handle.join() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("luagee: runtime thread panicked");
+                std::process::ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("luagee: failed to spawn runtime thread ({stack} bytes): {err}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
