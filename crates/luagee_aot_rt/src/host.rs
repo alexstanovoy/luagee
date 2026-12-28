@@ -396,9 +396,11 @@ impl Vm<'_> {
     ///
     /// # Errors
     ///
-    /// A key that is nil or NaN, or the end of the memory.
+    /// A key that is nil or NaN, a write to the string metatable or `string` library without
+    /// `Host::changes_strings`, or the end of the memory.
     #[inline]
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
+        self.check_string_write(table, Some(key))?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
         let set = self.vm.set_any(table.0, key.into(), value.into());
@@ -479,12 +481,13 @@ impl Vm<'_> {
 
     /// # Errors
     ///
-    /// None: the type is the interpreter's.
+    /// A write to the string metatable or `string` library without `Host::changes_strings`.
     pub fn set_metatable(
         &mut self,
         table: TableId,
         metatable: Option<TableId>,
     ) -> Result<(), LuaError> {
+        self.check_string_write(table, None)?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
         let meta = metatable.map_or(rt::NIL, |meta| meta.0);
@@ -632,6 +635,35 @@ impl Vm<'_> {
     fn check_given(&mut self, values: &[Value]) -> Result<(), LuaError> {
         if values.contains(&Value::Table(TableId(GLOBALS))) && !self.vm.x.program.gives_globals {
             return Err(self.error("a compiled program cannot be given the table of its globals"));
+        }
+        Ok(())
+    }
+
+    /// Compiled code relies on `STRING_META` and the `string` library unless `Host::changes_strings` or open mode is
+    /// enabled (entries explicitly declared as `string.<name>` in `Host::gives` remain writable).
+    #[inline]
+    fn check_string_write(&mut self, table: TableId, key: Option<Value>) -> Result<(), LuaError> {
+        let is_meta = table.0 == rt::lib::STRING_META;
+        let is_lib = table.0 == rt::lib::STRING;
+        if (is_meta || is_lib)
+            && !self.vm.x.program.changes_strings
+            && self.vm.x.program.loading.is_none()
+        {
+            if is_lib && let Some(Value::String(StrId(s))) = key {
+                let short;
+                let name = if s.is_short() {
+                    short = s.short_bytes();
+                    &short.0[..short.1]
+                } else {
+                    self.vm.strs[s.at()].bytes()
+                };
+                if self.vm.x.program.string_gives.binary_search(&name).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(self.error(
+                "a compiled program cannot change the metatable of strings or the string library without Host::changes_strings",
+            ));
         }
         Ok(())
     }
@@ -1355,5 +1387,101 @@ mod tests {
             assert!(rv.is_num());
             assert_eq!(rv.0, n.to_bits());
         }
+    }
+
+    #[test]
+    fn host_string_table_writes_require_opt_in_or_declared_give() {
+        static CLOSED_WITH_GIVE: Program = Program {
+            string_gives: &[b"gfind", b"long_custom_name"],
+            ..rt::empty_program(false)
+        };
+        static CLOSED_ALLOWS_STRINGS: Program = Program {
+            changes_strings: true,
+            ..rt::empty_program(false)
+        };
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+
+        let mut closed = Lua::open(&CLOSED_WITH_GIVE, Limits::DEFAULT, keys);
+        let string_lib = match closed.global("string").expect("string") {
+            Value::Table(t) => t,
+            other => panic!("expected string table, got {other:?}"),
+        };
+        let sample = closed.string(b"abc").expect("sample string");
+        let string_meta = closed.vm().get_metatable(sample).expect("string metatable");
+        let extra = closed.vm().new_table().expect("extra table");
+        let host_fn = closed
+            .function("custom", Arc::new(|_, _| Ok(0)))
+            .expect("host fn");
+
+        // Names declared in Host::gives (`string.<name>`) stay writable (both short and heap strings).
+        closed
+            .gives(|vm| vm.raw_set_field(string_lib, b"gfind", host_fn))
+            .expect("declared short string.gfind write must succeed");
+        closed
+            .gives(|vm| vm.raw_set_field(string_lib, b"long_custom_name", host_fn))
+            .expect("declared heap string.long_custom_name write must succeed");
+
+        // Undeclared fields, non-string keys, and metatables on `string` or `STRING_META` return a clean error.
+        for err in [
+            closed
+                .gives(|vm| vm.raw_set_field(string_lib, b"upper", host_fn))
+                .expect_err("undeclared string.upper write must fail"),
+            closed
+                .gives(|vm| vm.raw_set_i(string_lib, 1, Value::Number(1.0)))
+                .expect_err("numeric key on string library must fail"),
+            closed
+                .gives(|vm| vm.set_metatable(string_lib, Some(extra)))
+                .expect_err("set_metatable on string library must fail"),
+            closed
+                .gives(|vm| vm.raw_set_field(string_meta, b"__index", Value::Table(extra)))
+                .expect_err("write to string metatable must fail"),
+            closed
+                .gives(|vm| vm.set_metatable(string_meta, Some(extra)))
+                .expect_err("set_metatable on string metatable must fail"),
+        ] {
+            assert!(
+                err.to_string().contains("Host::changes_strings"),
+                "unexpected error message: {err}"
+            );
+        }
+
+        // Normal tables are unaffected.
+        closed
+            .gives(|vm| vm.raw_set_field(extra, b"upper", host_fn))
+            .expect("write to normal table must succeed");
+        closed
+            .gives(|vm| vm.set_metatable(extra, Some(extra)))
+            .expect("set_metatable on normal table must succeed");
+
+        // With `changes_strings: true`, all writes to `string` and `STRING_META` are allowed.
+        let mut allowed = Lua::open(&CLOSED_ALLOWS_STRINGS, Limits::DEFAULT, keys);
+        let string_lib = match allowed.global("string").expect("string") {
+            Value::Table(t) => t,
+            other => panic!("expected string table, got {other:?}"),
+        };
+        let sample = allowed.string(b"abc").expect("sample string");
+        let string_meta = allowed
+            .vm()
+            .get_metatable(sample)
+            .expect("string metatable");
+        let extra = allowed.vm().new_table().expect("extra table");
+        let host_fn = allowed
+            .function("custom", Arc::new(|_, _| Ok(0)))
+            .expect("host fn");
+        allowed
+            .gives(|vm| vm.raw_set_field(string_lib, b"upper", host_fn))
+            .expect("changes_strings: true allows string.upper write");
+        allowed
+            .gives(|vm| vm.set_metatable(string_lib, Some(extra)))
+            .expect("changes_strings: true allows set_metatable on string");
+        allowed
+            .gives(|vm| vm.raw_set_field(string_meta, b"__index", Value::Table(extra)))
+            .expect("changes_strings: true allows string metatable write");
+        allowed
+            .gives(|vm| vm.set_metatable(string_meta, Some(extra)))
+            .expect("changes_strings: true allows set_metatable on string metatable");
     }
 }

@@ -2544,9 +2544,10 @@ impl Emit<'_, '_> {
             .iter()
             .map(|text| (end += text.len(), end.to_string()).1)
             .collect();
+        let string_gives: Vec<String> = flow.string_gives().into_iter().map(bytes).collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nchanges_strings: {},\nstring_gives: &[{}],\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced() || flow.strangers.is_some(),
@@ -2557,6 +2558,8 @@ impl Emit<'_, '_> {
             plan.classes[super::flow::GLOBALS].number(),
             plan.globals.values().min().unwrap_or(&0),
             flow.gives_globals(),
+            flow.changes_strings(),
+            string_gives.join(", "),
             modules.join(", "),
             plan.statics,
             plan.ints,

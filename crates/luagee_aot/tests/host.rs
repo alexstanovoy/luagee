@@ -2224,3 +2224,277 @@ fn hosted_send_scoped_thread_callback_avoids_false_stack_overflow() {
         "send scoped callback test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const STRING_REQUIRE_MAIN: &str = r#"
+function LoadMod(k)
+    local m = require("mod_" .. string.format("%d", k))
+    local label = string.lower(m.tag):sub(1, 3) .. ("!"):rep(k)
+    return m.value + k, label, label:custom()
+end
+"#;
+
+const STRING_REQUIRE_MOD_1: &str = "return { tag = 'ALPHA', value = 10 }\n";
+const STRING_REQUIRE_MOD_2: &str = "return { tag = 'BETA', value = 20 }\n";
+
+const STRING_REQUIRE_RUNNER: &str = r#"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+const MAIN_SRC: &str = include_str!("scripts/main.lua");
+const MOD_1_SRC: &[u8] = include_bytes!("scripts/mod_1.lua");
+const MOD_2_SRC: &[u8] = include_bytes!("scripts/mod_2.lua");
+const HASH: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+
+struct ModLoader;
+
+impl luagee::Loader for ModLoader {
+    fn load(&mut self, name: &luagee::ModuleName) -> Option<Vec<u8>> {
+        match name.to_string().as_str() {
+            "mod_1" => Some(MOD_1_SRC.to_vec()),
+            "mod_2" => Some(MOD_2_SRC.to_vec()),
+            _ => None,
+        }
+    }
+
+    fn load_source(&mut self, name: &luagee::ModuleName) -> Option<luagee::ModuleSource<'static>> {
+        match name.to_string().as_str() {
+            "mod_1" => Some(luagee::ModuleSource::Source(Cow::Borrowed(MOD_1_SRC))),
+            "mod_2" => Some(luagee::ModuleSource::Source(Cow::Borrowed(MOD_2_SRC))),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! run_string_require {
+    ($engine:path, $lua:expr) => {{
+        use $engine as engine;
+        let mut lua = $lua;
+        let custom_fn: engine::HostFunction = Arc::new(|vm, args| {
+            let s = vm.check_string(args, 0)?;
+            let mut bytes = b"cust:".to_vec();
+            bytes.extend_from_slice(vm.bytes(engine::Value::String(s)).unwrap_or_default());
+            let out = vm.new_string(&bytes)?;
+            vm.results(&[out])
+        });
+        let custom_val = lua.function("custom", custom_fn).expect("custom fn");
+        let string_lib = match lua.global("string").expect("string") {
+            engine::Value::Table(t) => t,
+            other => panic!("expected string table, got {other:?}"),
+        };
+        lua.vm()
+            .raw_set_field(string_lib, b"custom", custom_val)
+            .expect("declared string.custom write");
+
+        let chunk = lua.load("main", MAIN_SRC.as_bytes()).expect("load main");
+        lua.call(chunk, &[]).expect("init main");
+        let load_mod = lua.global("LoadMod").expect("LoadMod");
+
+        let mut results = Vec::new();
+        for k in [1.0, 2.0] {
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let out = lua
+                .call(load_mod, &[engine::Value::Number(k)])
+                .expect("call LoadMod");
+            let spent = before - lua.tick_fuel_left();
+            let num = match out[0] {
+                engine::Value::Number(n) => n as i64,
+                other => panic!("expected number, got {other:?}"),
+            };
+            let label = String::from_utf8_lossy(lua.bytes(out[1]).unwrap_or_default()).into_owned();
+            let cust = String::from_utf8_lossy(lua.bytes(out[2]).unwrap_or_default()).into_owned();
+            results.push((num, label, cust, spent));
+        }
+        (lua, results)
+    }};
+}
+
+fn main() {
+    let i_limits = luagee::Limits::DEFAULT
+        .with_fuel_per_call(50_000)
+        .with_fuel_per_tick(50_000);
+    let mut interp = luagee::Lua::new(
+        i_limits,
+        luagee::Keys {
+            hash: HASH,
+            random: 0,
+        },
+    )
+    .expect("interp");
+    interp.set_loader(ModLoader);
+    let (_, interp_out) = run_string_require!(luagee, interp);
+    assert_eq!(
+        interp_out
+            .iter()
+            .map(|(n, l, c, _)| (*n, l.as_str(), c.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (11, "alp!", "cust:alp!"),
+            (22, "bet!!", "cust:bet!!"),
+        ]
+    );
+
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_fuel_per_call(50_000)
+        .with_fuel_per_tick(50_000);
+    let stack = luagee_aot_rt::host::stack_size(&a_limits);
+    let aot_out = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let lua = luagee_aot_rt::host::Lua::open(
+                &closed_prog::PROGRAM,
+                a_limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            let (mut lua, out) = run_string_require!(luagee_aot_rt::host, lua);
+
+            // Undeclared writes to `string` or `STRING_META` fail cleanly when `changes_strings: false`.
+            let string_lib = match lua.global("string").expect("string") {
+                luagee_aot_rt::host::Value::Table(t) => t,
+                other => panic!("expected string table, got {other:?}"),
+            };
+            let s = lua.string(b"abc").expect("sample");
+            let string_meta = lua.vm().get_metatable(s).expect("string metatable");
+            let extra = lua.vm().new_table().expect("extra");
+            let dummy = lua
+                .function("dummy", Arc::new(|_, _| Ok(0)))
+                .expect("dummy");
+            assert!(
+                lua.vm()
+                    .raw_set_field(string_lib, b"upper", dummy)
+                    .is_err(),
+                "undeclared string.upper write must fail"
+            );
+            assert!(
+                lua.vm()
+                    .raw_set_field(string_meta, b"__index", luagee_aot_rt::host::Value::Table(extra))
+                    .is_err(),
+                "string metatable write must fail"
+            );
+            assert!(
+                lua.vm().set_metatable(string_lib, Some(extra)).is_err(),
+                "set_metatable on string library must fail"
+            );
+            out
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert_eq!(aot_out, interp_out, "closed AOT diverged from interpreter");
+    println!("STRING_REQUIRE_OK");
+}
+"#;
+
+#[test]
+fn hosted_closed_string_require_compiles_and_matches_interpreter() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_string_require");
+    let scripts_dir = folder.join("src/scripts");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(&scripts_dir).expect("create host string require dir");
+    for (file, content) in [
+        ("src/scripts/main.lua", STRING_REQUIRE_MAIN),
+        ("src/scripts/mod_1.lua", STRING_REQUIRE_MOD_1),
+        ("src/scripts/mod_2.lua", STRING_REQUIRE_MOD_2),
+        ("src/main.rs", STRING_REQUIRE_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
+    }
+
+    let entry = Entry {
+        source: Source {
+            name: b"@main".to_vec(),
+            text: STRING_REQUIRE_MAIN.as_bytes().to_vec(),
+        },
+        own_globals: false,
+    };
+    let options = Options {
+        fuel: true,
+        closed: true,
+        open: false,
+        ..Options::default()
+    };
+
+    // With default `changes_strings: false`, `require("mod_" .. string.format("%d", k))` compiles cleanly.
+    let default_host = Host {
+        gives: vec![("string.custom".to_owned(), Given::Function)],
+        takes: vec!["LoadMod".to_owned()],
+        ..Host::default()
+    };
+    assert!(!default_host.changes_strings);
+    let compiled = compile_hosted(
+        &default_host,
+        None,
+        std::slice::from_ref(&entry),
+        &mut Folders(vec![scripts_dir.clone()]),
+        &options,
+    )
+    .unwrap_or_else(|errors| {
+        panic!("hosted closed string.format require should compile cleanly: {errors:#?}")
+    });
+
+    // With `changes_strings: true`, the same `string.format` call is no longer constant-folded and is refused.
+    let mutating_host = Host {
+        changes_strings: true,
+        ..default_host
+    };
+    let refused = compile_hosted(
+        &mutating_host,
+        None,
+        &[entry],
+        &mut Folders(vec![scripts_dir]),
+        &options,
+    )
+    .expect_err("changes_strings: true should refuse non-constant require");
+    assert!(
+        refused
+            .iter()
+            .any(|e| e.to_string().contains("require of a module")),
+        "unexpected refusal diagnostics: {refused:#?}"
+    );
+
+    let prog_path = folder.join("src/closed_prog.rs");
+    if std::fs::read_to_string(&prog_path).ok().as_deref() != Some(compiled.text.as_str()) {
+        std::fs::write(&prog_path, &compiled.text).expect("write generated program");
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-string-require\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"fuel\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_string_require"))
+        .output()
+        .expect("run host string require binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("STRING_REQUIRE_OK"),
+        "host string require test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

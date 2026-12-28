@@ -968,6 +968,7 @@ fn dual_engine_hosted_callbacks_equal_conditions() {
         let host = Host {
             gives_its_own: false,
             loads_more,
+            changes_strings: true,
             gives,
             takes: vec![
                 "RunScenario".to_owned(),

@@ -1,9 +1,12 @@
 //! The world around a program that another program runs.
 //!
-//! A host can give any value, and may call or look into anything it is given, but it changes no table it did not make.
-//! One place stands for all it holds, and one class for all tables of its own, whose fields are one place too. What it
-//! takes from the program by name (its hooks, its chunks) is given to it from the start; everything else a function or a
-//! table must be handed over for.
+//! A host can give any value, may call or inspect anything it is given, and may mutate any non-fixed table it can reach
+//! (including tables reached through fields or metatables). Fixed library tables are left untouched unless the host
+//! declares entries in [`Host::gives`]; in particular, writes to the metatable of strings or to the `string` library
+//! are only modeled when [`Host::changes_strings`] is enabled, because treating every `string` method as mutable
+//! prevents constant-folding and specialization across all string calls. One place stands for all the host holds, and
+//! one class for all tables of its own, whose fields are one place too. What it takes from the program by name (its
+//! hooks, its chunks) is given to it from the start; everything else a function or a table must be handed over for.
 //!
 //! A program that loads code nobody knows yet is in a world of the same kind, but an open one: such code has the
 //! globals, the library and through `debug.getinfo` every function, and may do with all of that what any code may. So
@@ -51,6 +54,9 @@ pub struct Host {
     pub gives_its_own: bool,
     /// It loads chunks at run time that the compiler was not told of, or lets the program do so.
     pub loads_more: bool,
+    /// It writes to the metatable of strings or to the `string` library it leads to. Every string method is then looked
+    /// up when it is called.
+    pub changes_strings: bool,
     /// How large its sources may be, and how many variables their functions may capture.
     pub limits: luagee_core::Limits,
 }
@@ -337,12 +343,47 @@ impl Flow<'_> {
         })
     }
 
+    /// Whether the host may change the metatable of strings or the `string` library.
+    pub fn changes_strings(&self) -> bool {
+        self.loads_more()
+            || self
+                .outside
+                .as_ref()
+                .is_some_and(|outside| outside.host.changes_strings)
+    }
+
+    /// Names in the `string` library that the host declared in [`Host::gives`] (sorted, deduplicated).
+    pub fn string_gives(&self) -> Vec<&[u8]> {
+        let Some(outside) = &self.outside else {
+            return Vec::new();
+        };
+        let mut names: Vec<&[u8]> = outside
+            .host
+            .gives
+            .iter()
+            .filter_map(|(path, _)| path.strip_prefix("string."))
+            .map(str::as_bytes)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// What a host may do with all it holds: call every function with anything, read every table and list its keys.
     pub(super) fn walk_host(&mut self) {
         let Some(outside) = &self.outside else {
             return;
         };
-        let (held, given, class, string_class, string_meta_class, string_given, string_host) = (
+        let (
+            held,
+            given,
+            class,
+            string_class,
+            string_meta_class,
+            string_given,
+            string_host,
+            changes_strings,
+        ) = (
             outside.held,
             outside.given,
             outside.class,
@@ -350,6 +391,7 @@ impl Flow<'_> {
             outside.string_meta_class,
             outside.string_given,
             outside.string_host,
+            outside.host.changes_strings,
         );
         let (chunks, takes) = (outside.chunks.clone(), outside.host.takes.clone());
         if self.strangers.is_some() {
@@ -386,22 +428,22 @@ impl Flow<'_> {
             let meta = self.read(self.classes[0].meta);
             self.join(held, &meta);
         }
-        let string_meta = lib::STRING_META.at();
-        let string_lib = lib::library("string").map_or(0, Value::at);
-        let mut string_written = written.clone();
-        let mut saw_host_fn = false;
-        for &o in written.functions() {
-            if is_level(o) || is_loader(o) {
-                string_written = string_written.without_obj(o);
-            } else if o >= HOST {
-                string_written = string_written.without_obj(o);
-                saw_host_fn = true;
+        if changes_strings {
+            let string_meta = lib::STRING_META.at();
+            let string_lib = lib::library("string").map_or(0, Value::at);
+            let mut string_written = written.clone();
+            let mut saw_host_fn = false;
+            for &o in written.functions() {
+                if is_level(o) || is_loader(o) {
+                    string_written = string_written.without_obj(o);
+                } else if o >= HOST {
+                    string_written = string_written.without_obj(o);
+                    saw_host_fn = true;
+                }
             }
-        }
-        if saw_host_fn {
-            string_written.join(&Ty::obj(string_host));
-        }
-        if all.has(STR) {
+            if saw_host_fn {
+                string_written.join(&Ty::obj(string_host));
+            }
             let string_meta_index = self.field(string_meta_class, &Name::from(&b"__index"[..]));
             let string_meta_handler = Ty::obj(string_class as Obj).or(&Ty::obj(string_host));
             self.join(string_meta_index, &string_meta_handler);

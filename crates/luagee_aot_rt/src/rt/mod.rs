@@ -266,6 +266,10 @@ pub struct Program {
     pub first_global: usize,
     /// Whether the code expects that a host gives it that table.
     pub gives_globals: bool,
+    /// Whether the code expects that a host changes the metatable of strings or the `string` library.
+    pub changes_strings: bool,
+    /// Names in the `string` library that a host declared in `Host::gives` (sorted).
+    pub string_gives: &'static [&'static [u8]],
     /// How it loads code that was not there when it was compiled; None if it never does.
     pub loading: Option<&'static dynamic::Loading>,
     /// The files such a program was compiled with, by the names it asks for them.
@@ -510,7 +514,7 @@ pub struct Cold {
     given: Args,
 }
 
-const fn empty_program(counts: bool) -> Program {
+pub(crate) const fn empty_program(counts: bool) -> Program {
     Program {
         open: |_| (),
         main: call::unset,
@@ -530,6 +534,8 @@ const fn empty_program(counts: bool) -> Program {
         global_layout: 0,
         first_global: 0,
         gives_globals: false,
+        changes_strings: false,
+        string_gives: &[],
         loading: None,
         files: &[],
         modules: &[],

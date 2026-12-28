@@ -153,7 +153,10 @@ pub const TABLES: usize = 1 + GLOBAL_LIBRARIES + 6;
 pub const LOADED: Value = Value::table(GLOBAL_LIBRARIES as u32 + 1);
 pub const PRELOAD: Value = Value::table(GLOBAL_LIBRARIES as u32 + 2);
 pub const LOADERS: Value = Value::table(GLOBAL_LIBRARIES as u32 + 3);
+pub const STRING: Value = Value::table(2);
 pub const STRING_META: Value = Value::table(GLOBAL_LIBRARIES as u32 + 4);
+
+const _: () = assert!(same(LIBRARIES[1].0, "string"));
 /// The empty string.
 pub const EMPTY: Value = Value::short(b"");
 pub const BUFFER: Value = Value::table(GLOBAL_LIBRARIES as u32 + 5);
