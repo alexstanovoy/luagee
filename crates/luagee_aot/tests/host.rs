@@ -599,6 +599,16 @@ fn run_compiled_only(
     call_depth: u32,
     budget: u64,
 ) -> ((Outcome, u64), (Outcome, u64)) {
+    run_compiled_only_args(name, src, &[], call_depth, budget)
+}
+
+fn run_compiled_only_args(
+    name: &'static str,
+    src: &'static str,
+    args: &[i64],
+    call_depth: u32,
+    budget: u64,
+) -> ((Outcome, u64), (Outcome, u64)) {
     let a_limits = luagee_aot_rt::host::Limits::DEFAULT
         .with_call_depth(call_depth)
         .with_fuel_per_call(budget)
@@ -612,7 +622,7 @@ fn run_compiled_only(
         ),
         name,
         src,
-        &[] as &[i64],
+        args,
         budget
     );
     let open = run_engine!(
@@ -624,7 +634,7 @@ fn run_compiled_only(
         ),
         name,
         src,
-        &[] as &[i64],
+        args,
         budget
     );
     (closed, open)
@@ -777,6 +787,7 @@ fn main() {
         ("cold_set_70_tail", include_str!("scripts/cold_set_70_tail.lua")),
         ("cold_idx_60_tail", include_str!("scripts/cold_idx_60_tail.lua")),
         ("cold_table_insert_60_tail", include_str!("scripts/cold_table_insert_60_tail.lua")),
+        ("large_to_small_handoff", include_str!("scripts/large_to_small_handoff.lua")),
         ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
         ("tree_walk_interp", include_str!("scripts/tree_walk_interp.lua")),
         ("step_40_tail_depth", include_str!("scripts/step_40_tail_depth.lua")),
@@ -844,6 +855,7 @@ fn main() {
         ("tostring_multi_tables", script("tostring_multi_tables")),
     ];
     let s_cold_ins_60 = script("cold_table_insert_60_tail");
+    let s_large_to_small = script("large_to_small_handoff");
     let s_tree_walk = script("tree_walk_interp");
     let s_step_40 = script("step_40_tail_depth");
     let s_non_rec_helper = script("non_recursive_helper_depth");
@@ -1540,9 +1552,10 @@ fn main() {
         });
     }
 
-    // 7. Unoptimized (-O0) real-stack floor backstop check: a 60-table.insert cold-branch tail loop
-    // whose unoptimized frame exceeds the static estimate must catch stack overflow cleanly on
-    // stack_size(&limits) threads across small and default call depths without aborting.
+    // 7. Unoptimized (-O0) real-stack headroom check: a 60-table.insert cold-branch tail loop
+    // whose unoptimized frame exceeds the static estimate, and a large-to-small handoff (115-insert
+    // cold-branch function handing off at 5,750 hops into a small-body __tostring cycle), must
+    // catch stack overflow cleanly on stack_size(&limits) threads without aborting.
     for (depth, budget) in [
         (60, 500_000),
         (200, 2_000_000),
@@ -1556,6 +1569,27 @@ fn main() {
             assert_caught_overflow(&format!("cold_table_insert_60_tail@{depth}/open"), &oo, false);
         });
     }
+    run_on_sized_stack(200, move || {
+        for hops in [5_000_i64, 5_500, 5_750, 6_000] {
+            let ((co, _), (oo, _)) = run_compiled_only_args(
+                "large_to_small_handoff",
+                s_large_to_small,
+                &[hops],
+                200,
+                2_000_000,
+            );
+            assert_caught_overflow(
+                &format!("large_to_small_handoff({hops})@200/closed"),
+                &co,
+                false,
+            );
+            assert_caught_overflow(
+                &format!("large_to_small_handoff({hops})@200/open"),
+                &oo,
+                false,
+            );
+        }
+    });
 
     println!("STACK_SAFETY_OK");
 }
@@ -1593,6 +1627,16 @@ fn cold_table_insert_tail(count: usize) -> String {
     )
 }
 
+fn large_to_small_handoff_script(count: usize) -> String {
+    let mut inserts = String::new();
+    for i in 1..=count {
+        inserts.push_str(&format!("table.insert(t, {i}) "));
+    }
+    format!(
+        "local hops = ...\nlocal S, F = {{}}, {{}}\nfor i = 1, 3 do\n  S[i] = setmetatable({{}}, {{ __tostring = function(x) return tostring(S[i % 3 + 1], {{}}, {{}}, i, x, x) end }})\nend\nfor j = 1, 2 do\n  F[j] = function(n, t)\n    if t.cold then {inserts}end\n    if n == 0 then return tostring(S[1]) end\n    return F[j % 2 + 1](n - 1, t)\n  end\nend\nlocal q = {{ op = tostring(#tostring(F[1])) }}\nq.cold = #q.op > 50\nfunction OP(k, v) q[k] = v end\nreturn pcall(F[1], hops, q)\n"
+    )
+}
+
 fn generated_tail_scripts() -> Vec<(&'static str, String)> {
     vec![
         ("cold_const_200_tail", cold_field_write_tail(200, "")),
@@ -1600,6 +1644,7 @@ fn generated_tail_scripts() -> Vec<(&'static str, String)> {
         ("cold_set_70_tail", cold_field_write_tail(70, "n + ")),
         ("cold_idx_60_tail", cold_index_write_tail(60)),
         ("cold_table_insert_60_tail", cold_table_insert_tail(60)),
+        ("large_to_small_handoff", large_to_small_handoff_script(115)),
         (
             "tostring_multi_tables",
             "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = function(x) return tostring(T[i % 3 + 1], {}, {}, i, x, x) end })\nend\nreturn pcall(tostring, T[1])\n".to_owned(),
@@ -1713,6 +1758,7 @@ fn run_one(
     program: &'static luagee_aot_rt::rt::Program,
     name: &'static str,
     src: &'static str,
+    args: &[i64],
     call_depth: u32,
     budget: u64,
     label: &str,
@@ -1723,8 +1769,13 @@ fn run_one(
         .with_fuel_per_tick(budget);
     let mut lua = engine::Lua::open(program, limits, engine::Keys { hash: HASH, random: 0 });
     let chunk = lua.load(name, src.as_bytes()).expect("load chunk");
+    let lua_args: Vec<engine::Value> = args
+        .iter()
+        .copied()
+        .map(|n| engine::Value::Number(n as f64))
+        .collect();
     let (res, _spent) =
-        lua.call_with_budget(chunk, &[], budget, engine::Limit::FuelPerCall, false);
+        lua.call_with_budget(chunk, &lua_args, budget, engine::Limit::FuelPerCall, false);
     match res {
         Ok(values) => {
             assert!(values.len() >= 2, "{label}: expected (ok, msg), got {values:?}");
@@ -1751,11 +1802,15 @@ fn main() {
         ("cold_table_insert_60_tail", include_str!("scripts/cold_table_insert_60_tail.lua")),
         ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
     ];
+    let handoff = (
+        "large_to_small_handoff",
+        include_str!("scripts/large_to_small_handoff.lua"),
+    );
     let small_case = cases[5];
 
     // Under [profile.dev.package."*"] opt-level = 3 with an unoptimized host crate (opt-level = 0),
-    // every cold-branch tail loop (including 60-table.insert guarded by the real-stack floor
-    // backstop) must catch stack overflow cleanly on stack_size(&limits) threads across small and
+    // every cold-branch tail loop (including 60-table.insert guarded by real-stack headroom charge
+    // adjustment) must catch stack overflow cleanly on stack_size(&limits) threads across small and
     // default call depths in both closed and open modes.
     for (depth, budget) in [
         (60_u32, 500_000_u64),
@@ -1773,6 +1828,7 @@ fn main() {
                         &closed_prog::PROGRAM,
                         name,
                         src,
+                        &[],
                         depth,
                         budget,
                         &format!("{name}@{depth}/closed"),
@@ -1781,6 +1837,7 @@ fn main() {
                         &open_prog::PROGRAM,
                         name,
                         src,
+                        &[],
                         depth,
                         budget,
                         &format!("{name}@{depth}/open"),
@@ -1791,8 +1848,8 @@ fn main() {
             .join()
             .expect("join mixed-profile thread");
 
-        // Small-body functions (below the real-stack floor backstop threshold) also retain >25%
-        // native stack headroom under mixed-profile builds.
+        // Small-body functions (below the real-stack headroom adjustment threshold) also retain
+        // >25% native stack headroom under mixed-profile builds.
         let margin_stack = full_stack * 3 / 4;
         std::thread::Builder::new()
             .stack_size(margin_stack)
@@ -1802,6 +1859,7 @@ fn main() {
                     &closed_prog::PROGRAM,
                     name,
                     src,
+                    &[],
                     depth,
                     budget,
                     &format!("{name}@{depth}@75%/closed"),
@@ -1810,6 +1868,7 @@ fn main() {
                     &open_prog::PROGRAM,
                     name,
                     src,
+                    &[],
                     depth,
                     budget,
                     &format!("{name}@{depth}@75%/open"),
@@ -1819,6 +1878,39 @@ fn main() {
             .join()
             .expect("join mixed-profile margin thread");
     }
+
+    // Large-to-small handoff at call_depth = 200 across the critical mixed-profile hop window
+    // (3,250..=4,000, plus 5,750) must inherit the adjusted native charge and catch stack overflow
+    // cleanly without aborting.
+    let limits_200 = engine::Limits::DEFAULT.with_call_depth(200);
+    std::thread::Builder::new()
+        .stack_size(engine::stack_size(&limits_200))
+        .spawn(move || {
+            let (name, src) = handoff;
+            for hops in [3_250_i64, 3_500, 3_750, 4_000, 5_750] {
+                run_one(
+                    &closed_prog::PROGRAM,
+                    name,
+                    src,
+                    &[hops],
+                    200,
+                    2_000_000,
+                    &format!("{name}({hops})@200/closed"),
+                );
+                run_one(
+                    &open_prog::PROGRAM,
+                    name,
+                    src,
+                    &[hops],
+                    200,
+                    2_000_000,
+                    &format!("{name}({hops})@200/open"),
+                );
+            }
+        })
+        .expect("spawn mixed-profile handoff thread")
+        .join()
+        .expect("join mixed-profile handoff thread");
 
     println!("MIXED_PROFILE_OK");
 }
@@ -1900,5 +1992,235 @@ fn hosted_mixed_profile_optimized_deps_stack_safety() {
     assert!(
         output.status.success() && stdout.contains("MIXED_PROFILE_OK"),
         "mixed-profile hosted stack safety failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+const SEND_SCOPED_CALLBACK_SCRIPT: &str = "\
+local function big(t, n)
+  t.k0 = (t.k0 or 0) + n t.k1 = (t.k1 or 1) + n t.k2 = (t.k2 or 2) + n
+  t.k3 = (t.k3 or 3) + n t.k4 = (t.k4 or 4) + n t.k5 = (t.k5 or 5) + n
+  t.k6 = (t.k6 or 6) + n t.k7 = (t.k7 or 7) + n t.k8 = (t.k8 or 8) + n
+  t.k9 = (t.k9 or 9) + n t.k10 = (t.k10 or 10) + n t.k11 = (t.k11 or 11) + n
+  t.k12 = (t.k12 or 12) + n t.k13 = (t.k13 or 13) + n t.k14 = (t.k14 or 14) + n
+  t.k15 = (t.k15 or 15) + n t.k16 = (t.k16 or 16) + n t.k17 = (t.k17 or 17) + n
+  t.k18 = (t.k18 or 18) + n t.k19 = (t.k19 or 19) + n t.k20 = (t.k20 or 20) + n
+  t.k21 = (t.k21 or 21) + n t.k22 = (t.k22 or 22) + n t.k23 = (t.k23 or 23) + n
+  t.k24 = (t.k24 or 24) + n t.k25 = (t.k25 or 25) + n t.k26 = (t.k26 or 26) + n
+  t.k27 = (t.k27 or 27) + n t.k28 = (t.k28 or 28) + n t.k29 = (t.k29 or 29) + n
+  return t.k3
+end
+local function small(n) return n + 1 end
+local ok_big, v_big = pcall(Obs, function() return big({}, 1) end)
+local ok_small, v_small = pcall(Obs, function() return small(1) end)
+local function deep(n)
+  if n == 0 then return Obs(function() return big({}, 1) end) end
+  return 1 + deep(n - 1)
+end
+local ok_deep, v_deep = pcall(deep, 100)
+local after_outer = big({}, 2)
+return ok_big and ok_small and ok_deep,
+  tostring(v_big) .. \"|\" .. tostring(v_small) .. \"|\" .. tostring(v_deep) .. \"|\" .. tostring(after_outer)
+";
+
+const SEND_SCOPED_CALLBACK_RUNNER: &str = r#"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+mod open_prog;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use luagee_aot_rt::host as engine;
+
+const HASH: [u64; 2] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210];
+static USE_SCOPED: AtomicBool = AtomicBool::new(false);
+
+fn run_one(
+    program: &'static luagee_aot_rt::rt::Program,
+    src: &'static str,
+    limits: engine::Limits,
+    worker_stack: usize,
+    label: &str,
+) -> u64 {
+    let mut lua = engine::Lua::open(program, limits, engine::Keys { hash: HASH, random: 0 });
+    let obs: engine::HostFunction = Arc::new(move |vm, args| {
+        let f = vm.arg(args, 0);
+        let out = if USE_SCOPED.load(Ordering::Relaxed) {
+            std::thread::scope(|s| {
+                std::thread::Builder::new()
+                    .stack_size(worker_stack)
+                    .spawn_scoped(s, || vm.call(f, &[]))
+                    .expect("spawn scoped worker")
+                    .join()
+                    .expect("join scoped worker")
+            })?
+        } else {
+            vm.call(f, &[])?
+        };
+        vm.results(&out)
+    });
+    let obs = lua.function("Obs", obs).expect("host function");
+    lua.set_global("Obs", obs).expect("set global");
+    let chunk = lua.load("scoped", src.as_bytes()).expect("load chunk");
+    let (res, spent) = lua.call_with_budget(
+        chunk,
+        &[],
+        limits.fuel_per_call,
+        engine::Limit::FuelPerCall,
+        false,
+    );
+    let values = res.unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
+    assert_eq!(
+        values.first().copied(),
+        Some(engine::Value::Boolean(true)),
+        "{label}: expected all pcall checks to succeed, got {values:?}"
+    );
+    let summary = lua
+        .bytes(values[1])
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .expect("summary string");
+    assert_eq!(summary, "4|2|104|5", "{label}: unexpected summary");
+    spent
+}
+
+fn main() {
+    let src = include_str!("scripts/scoped.lua");
+    let limits = engine::Limits::DEFAULT
+        .with_call_depth(200)
+        .with_fuel_per_call(2_000_000)
+        .with_fuel_per_tick(2_000_000);
+    let outer_stack = engine::stack_size(&limits);
+
+    for (name, program) in [
+        ("closed", &closed_prog::PROGRAM),
+        ("open", &open_prog::PROGRAM),
+    ] {
+        // Baseline on the same thread.
+        USE_SCOPED.store(false, Ordering::Relaxed);
+        let same_fuel = std::thread::Builder::new()
+            .stack_size(outer_stack)
+            .spawn(move || run_one(program, src, limits, outer_stack, &format!("{name}/same")))
+            .expect("spawn outer")
+            .join()
+            .expect("join outer");
+
+        // Scoped worker thread callbacks across both full stack_size and 64 MiB worker stacks,
+        // with sibling threads alive so worker stacks span varied addresses relative to the caller.
+        USE_SCOPED.store(true, Ordering::Relaxed);
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let holders: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                std::thread::Builder::new()
+                    .stack_size(outer_stack)
+                    .spawn(move || {
+                        b.wait();
+                        b.wait();
+                    })
+                    .expect("spawn sibling")
+            })
+            .collect();
+        barrier.wait();
+        for (idx, worker_stack) in [outer_stack, 64 << 20, outer_stack].into_iter().enumerate() {
+            let scoped_fuel = std::thread::Builder::new()
+                .stack_size(outer_stack)
+                .spawn(move || {
+                    run_one(
+                        program,
+                        src,
+                        limits,
+                        worker_stack,
+                        &format!("{name}/scoped_{idx}"),
+                    )
+                })
+                .expect("spawn outer")
+                .join()
+                .expect("join outer");
+            assert_eq!(
+                scoped_fuel, same_fuel,
+                "{name}/scoped_{idx}: fuel must match same-thread execution"
+            );
+        }
+        barrier.wait();
+        for h in holders {
+            h.join().expect("join sibling");
+        }
+    }
+
+    println!("SEND_SCOPED_CALLBACK_OK");
+}
+"#;
+
+#[test]
+fn hosted_send_scoped_thread_callback_avoids_false_stack_overflow() {
+    let translate = |loads_more: bool| {
+        let host = Host {
+            loads_more,
+            gives: [("Obs".to_owned(), Given::Function)].into_iter().collect(),
+            ..Host::default()
+        };
+        let entries = [Entry {
+            source: Source {
+                name: b"@scoped".to_vec(),
+                text: SEND_SCOPED_CALLBACK_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        }];
+        let options = Options {
+            fuel: true,
+            closed: !loads_more,
+            open: loads_more,
+            ..Options::default()
+        };
+        compile_hosted(&host, None, &entries, &mut Folders::default(), &options)
+            .unwrap_or_else(|e| panic!("scoped callback script failed to compile: {e:#?}"))
+            .text
+    };
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_send_scoped_callback");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src/scripts")).expect("create scoped callback dir");
+    let script_path = folder.join("src/scripts/scoped.lua");
+    if std::fs::read_to_string(&script_path).ok().as_deref() != Some(SEND_SCOPED_CALLBACK_SCRIPT) {
+        std::fs::write(&script_path, SEND_SCOPED_CALLBACK_SCRIPT).expect("write script");
+    }
+    for (file, content) in [
+        ("src/closed_prog.rs", translate(false)),
+        ("src/open_prog.rs", translate(true)),
+        ("src/main.rs", SEND_SCOPED_CALLBACK_RUNNER.to_owned()),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            std::fs::write(&path, content).expect("write generated source");
+        }
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-send-scoped-callback\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"fuel\", \"open\", \"send\"] }}\n\n\
+         [profile.dev]\nopt-level = 0\ndebug = false\n",
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_send_scoped_callback"))
+        .output()
+        .expect("run send scoped callback binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("SEND_SCOPED_CALLBACK_OK"),
+        "send scoped callback test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
