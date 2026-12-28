@@ -85,8 +85,10 @@ pub(super) fn evaluate(vm: &mut Vm, me: Value, a: Args, way: Way) -> R<usize> {
 
 /// Goes on with a call of one, where its compiled code was left.
 pub(super) fn go_on(vm: &mut Vm, rest: Rest) -> R<usize> {
-    let activation = Activation::go_on(vm, rest)?;
-    activation.finish_all(vm)
+    match Activation::go_on(vm, rest)? {
+        Resumed::Continue(activation) => activation.finish_all(vm),
+        Resumed::Returned(n) => Ok(n),
+    }
 }
 
 /// The same in a coroutine, which may be suspended in what is called.
@@ -106,9 +108,18 @@ pub(super) fn evaluate_suspendable(cx: Cx, me: Value, a: Args, way: Way) -> Body
 
 pub(super) fn go_on_suspendable(cx: Cx, rest: Rest) -> Body {
     Box::pin(async move {
-        let begun = cx.with(|vm| Activation::go_on(vm, rest));
-        begun?.finish_all_suspendable(cx).await
+        match cx.with(|vm| Activation::go_on(vm, rest))? {
+            Resumed::Continue(activation) => activation.finish_all_suspendable(cx).await,
+            Resumed::Returned(n) => Ok(n),
+        }
     })
+}
+
+/// Outcome of handing a left compiled frame over to the evaluator.
+enum Resumed {
+    Continue(Activation),
+    /// Left right after a tail call (`Op::Tail`): its results are already at `rest.base`.
+    Returned(usize),
 }
 
 impl Activation {
@@ -284,7 +295,7 @@ impl Activation {
 
     /// Takes a call over from compiled code. What it was left at has given its results: they lie on top of what the
     /// function holds, as they do after the instruction before the one to go on with.
-    fn go_on(vm: &mut Vm, rest: Rest) -> R<Activation> {
+    fn go_on(vm: &mut Vm, rest: Rest) -> R<Resumed> {
         let depth = rest.depth as u32;
         let stack_depth = (rest.depth >> 32) as u32;
         let depth_offset = vm.resume_offset(rest.depth);
@@ -306,6 +317,10 @@ impl Activation {
         };
         let first = vm.top - rest.given;
         match activation.function().ops[activation.at - 1] {
+            Op::Tail(_) => {
+                vm.stack.copy_within(first..vm.top, rest.base);
+                return Ok(Resumed::Returned(rest.given));
+            }
             Op::Call(_, Want::All) => {}
             Op::Call(_, Want::Exactly(count)) | Op::Step(_, count) => {
                 vm.adjust(first, count as usize)?;
@@ -321,7 +336,7 @@ impl Activation {
             }
             _ => vm.adjust(first, 1)?,
         }
-        Ok(activation)
+        Ok(Resumed::Continue(activation))
     }
 
     /// Whether it is one of the program's own functions.

@@ -323,7 +323,11 @@ impl Emit<'_, '_> {
     ) -> Option<Values> {
         let (co, given) = args.split_first()?;
         let kept = wanted.most.max(1);
-        if !co.ty.only(ty::THREAD) || wanted.open || kept > 4 {
+        if !co.ty.only(ty::THREAD)
+            || wanted.open
+            || kept > 4
+            || (wanted.tail && self.plan.leaves(self.flow, id))
+        {
             return None;
         }
         let co = self.value(co);
@@ -743,7 +747,10 @@ impl Emit<'_, '_> {
         let suspends = self.twin && self.plan.suspends(self.flow, id);
         if let (Values::List(vals), true) = (
             &args,
-            wanted.most <= 1 && !suspends && f.ty.functions().iter().any(|f| *f < BUILTIN),
+            wanted.most <= 1
+                && !suspends
+                && !(self.in_tail && self.plan.leaves(self.flow, id))
+                && f.ty.functions().iter().any(|f| *f < BUILTIN),
         ) && vals.len() <= 3
         {
             let n = vals.len();
@@ -832,7 +839,7 @@ impl Emit<'_, '_> {
                 "vm.top = {a}.base + {count};\n{poll}\nvm.top = {a}.base;"
             ));
         }
-        if !self.in_tail {
+        if !self.in_tail || matches!(self.plan.funcs[self.cur].ret, Some(Ret::Fixed(_))) {
             let (base, n) = (format!("{a}.base"), count.clone());
             self.ask(id, &Values::Stack { base, n });
         }
