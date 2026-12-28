@@ -772,6 +772,11 @@ fn main() {
         ("tail_tostring_mixed_closure", include_str!("scripts/tail_tostring_mixed_closure.lua")),
         ("cotl_tail_dispatch", include_str!("scripts/cotl_tail_dispatch.lua")),
         ("cotl_tostring_tail", include_str!("scripts/cotl_tostring_tail.lua")),
+        ("cold_const_200_tail", include_str!("scripts/cold_const_200_tail.lua")),
+        ("cold_set_28_tail", include_str!("scripts/cold_set_28_tail.lua")),
+        ("cold_set_70_tail", include_str!("scripts/cold_set_70_tail.lua")),
+        ("cold_idx_60_tail", include_str!("scripts/cold_idx_60_tail.lua")),
+        ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
         ("tree_walk_interp", include_str!("scripts/tree_walk_interp.lua")),
         ("step_40_tail_depth", include_str!("scripts/step_40_tail_depth.lua")),
         ("non_recursive_helper_depth", include_str!("scripts/non_recursive_helper_depth.lua")),
@@ -822,7 +827,7 @@ fn main() {
     let s_xpcall_deep = script("xpcall_deep_error_handler_recurse");
     let s_xpcall_left = script("xpcall_levels_left");
     let s_xpcall_async = script("xpcall_async_early_return");
-    let s_tail_shapes: [(&'static str, &'static str); 8] = [
+    let s_tail_shapes: [(&'static str, &'static str); 13] = [
         ("tail_state_tables", script("tail_state_tables")),
         ("tail_tostring_extra_args", script("tail_tostring_extra_args")),
         ("tail_dispatch_6_tables", script("tail_dispatch_6_tables")),
@@ -831,6 +836,11 @@ fn main() {
         ("tail_tostring_mixed_closure", script("tail_tostring_mixed_closure")),
         ("cotl_tail_dispatch", script("cotl_tail_dispatch")),
         ("cotl_tostring_tail", script("cotl_tostring_tail")),
+        ("cold_const_200_tail", script("cold_const_200_tail")),
+        ("cold_set_28_tail", script("cold_set_28_tail")),
+        ("cold_set_70_tail", script("cold_set_70_tail")),
+        ("cold_idx_60_tail", script("cold_idx_60_tail")),
+        ("tostring_multi_tables", script("tostring_multi_tables")),
     ];
     let s_tree_walk = script("tree_walk_interp");
     let s_step_40 = script("step_40_tail_depth");
@@ -1532,8 +1542,49 @@ fn main() {
 }
 "#;
 
+fn cold_field_write_tail(count: usize, rhs: &str) -> String {
+    let mut writes = String::new();
+    for i in 0..count {
+        writes.push_str(&format!("t.k{i} = {rhs}{i} "));
+    }
+    format!(
+        "local F = {{}}\nfor j = 1, 2 do\n  F[j] = function(n, t)\n    if t.cold then {writes}end\n    return F[j % 2 + 1](n, t)\n  end\nend\nlocal q = {{ op = tostring(#tostring(F[1])) }}\nq.cold = #q.op > 50\nfunction OP(k, v) q[k] = v end\nreturn pcall(F[1], 1, q)\n"
+    )
+}
+
+fn cold_index_write_tail(count: usize) -> String {
+    let mut writes = String::new();
+    for i in 0..count {
+        let lhs = i % 9 + 1;
+        let rhs = i % 7 + 1;
+        writes.push_str(&format!("t[{lhs}] = t[{rhs}] or n "));
+    }
+    format!(
+        "local F = {{}}\nfor j = 1, 2 do\n  F[j] = function(n, t)\n    if t.cold then {writes}end\n    return F[j % 2 + 1](n, t)\n  end\nend\nlocal q = {{ op = tostring(#tostring(F[1])) }}\nq.cold = #q.op > 50\nfunction OP(k, v) q[k] = v end\nreturn pcall(F[1], 1, q)\n"
+    )
+}
+
+fn generated_tail_scripts() -> Vec<(&'static str, String)> {
+    vec![
+        ("cold_const_200_tail", cold_field_write_tail(200, "")),
+        ("cold_set_28_tail", cold_field_write_tail(28, "n + ")),
+        ("cold_set_70_tail", cold_field_write_tail(70, "n + ")),
+        ("cold_idx_60_tail", cold_index_write_tail(60)),
+        (
+            "tostring_multi_tables",
+            "local T = {}\nfor i = 1, 3 do\n  T[i] = setmetatable({}, { __tostring = function(x) return tostring(T[i % 3 + 1], {}, {}, i, x, x) end })\nend\nreturn pcall(tostring, T[1])\n".to_owned(),
+        ),
+    ]
+}
+
 #[test]
 fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
+    let mut all_scripts: Vec<(&'static str, String)> = STACK_SAFETY_SCRIPTS
+        .iter()
+        .map(|(name, text)| (*name, (*text).to_owned()))
+        .collect();
+    all_scripts.extend(generated_tail_scripts());
+
     let translate = |loads_more: bool| {
         let host = Host {
             loads_more,
@@ -1546,7 +1597,7 @@ fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
             .collect(),
             ..Host::default()
         };
-        let entries: Vec<Entry> = STACK_SAFETY_SCRIPTS
+        let entries: Vec<Entry> = all_scripts
             .iter()
             .map(|(name, text)| Entry {
                 source: Source {
@@ -1572,9 +1623,9 @@ fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
         .join("host_stack_safety");
     let own = Path::new(env!("CARGO_MANIFEST_DIR"));
     std::fs::create_dir_all(folder.join("src/scripts")).expect("create stack safety dir");
-    for (name, text) in STACK_SAFETY_SCRIPTS {
+    for (name, text) in &all_scripts {
         let path = folder.join("src/scripts").join(format!("{name}.lua"));
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
             std::fs::write(&path, text).expect("write script");
         }
     }
@@ -1615,5 +1666,178 @@ fn hosted_small_call_depth_and_nested_coroutine_stack_safety() {
     assert!(
         output.status.success() && stdout.contains("STACK_SAFETY_OK"),
         "hosted stack safety failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+const MIXED_PROFILE_RUNNER: &str = r#"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+mod open_prog;
+
+use luagee_aot_rt::host as engine;
+
+const HASH: [u64; 2] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210];
+
+fn run_one(
+    program: &'static luagee_aot_rt::rt::Program,
+    name: &'static str,
+    src: &'static str,
+    call_depth: u32,
+    budget: u64,
+    label: &str,
+) {
+    let limits = engine::Limits::DEFAULT
+        .with_call_depth(call_depth)
+        .with_fuel_per_call(budget)
+        .with_fuel_per_tick(budget);
+    let mut lua = engine::Lua::open(program, limits, engine::Keys { hash: HASH, random: 0 });
+    let chunk = lua.load(name, src.as_bytes()).expect("load chunk");
+    let (res, _spent) =
+        lua.call_with_budget(chunk, &[], budget, engine::Limit::FuelPerCall, false);
+    match res {
+        Ok(values) => {
+            assert!(values.len() >= 2, "{label}: expected (ok, msg), got {values:?}");
+            assert_eq!(values[0], engine::Value::Boolean(false), "{label}: expected pcall false");
+            let msg = lua
+                .bytes(values[1])
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_else(|| format!("{:?}", values[1]));
+            assert!(
+                msg.contains("stack overflow"),
+                "{label}: expected stack overflow, got {msg:?}"
+            );
+        }
+        Err(other) => panic!("{label}: expected caught stack overflow, got {other:?}"),
+    }
+}
+
+fn main() {
+    let cases: [(&'static str, &'static str); 5] = [
+        ("cold_const_200_tail", include_str!("scripts/cold_const_200_tail.lua")),
+        ("cold_set_28_tail", include_str!("scripts/cold_set_28_tail.lua")),
+        ("cold_set_70_tail", include_str!("scripts/cold_set_70_tail.lua")),
+        ("cold_idx_60_tail", include_str!("scripts/cold_idx_60_tail.lua")),
+        ("tostring_multi_tables", include_str!("scripts/tostring_multi_tables.lua")),
+    ];
+
+    // Under [profile.dev.package."*"] opt-level = 3 with an unoptimized host crate (opt-level = 0),
+    // host::stack_size(&limits) must keep comfortable headroom (passing even at 75% of stack_size)
+    // across small and default call depths in both closed and open modes.
+    for (depth, budget) in [
+        (60_u32, 500_000_u64),
+        (200, 2_000_000),
+        (1_000, 5_000_000),
+        (10_000, 50_000_000),
+    ] {
+        let limits = engine::Limits::DEFAULT.with_call_depth(depth);
+        let stack = engine::stack_size(&limits) * 3 / 4;
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                for (name, src) in cases {
+                    run_one(
+                        &closed_prog::PROGRAM,
+                        name,
+                        src,
+                        depth,
+                        budget,
+                        &format!("{name}@{depth}/closed"),
+                    );
+                    run_one(
+                        &open_prog::PROGRAM,
+                        name,
+                        src,
+                        depth,
+                        budget,
+                        &format!("{name}@{depth}/open"),
+                    );
+                }
+            })
+            .expect("spawn mixed-profile thread")
+            .join()
+            .expect("join mixed-profile thread");
+    }
+
+    println!("MIXED_PROFILE_OK");
+}
+"#;
+
+#[test]
+fn hosted_mixed_profile_optimized_deps_stack_safety() {
+    let cases = generated_tail_scripts();
+    let translate = |loads_more: bool| {
+        let host = Host {
+            loads_more,
+            ..Host::default()
+        };
+        let entries: Vec<Entry> = cases
+            .iter()
+            .map(|(name, text)| Entry {
+                source: Source {
+                    name: format!("@{name}").into_bytes(),
+                    text: text.as_bytes().to_vec(),
+                },
+                own_globals: false,
+            })
+            .collect();
+        let options = Options {
+            fuel: true,
+            closed: !loads_more,
+            open: loads_more,
+            ..Options::default()
+        };
+        compile_hosted(&host, None, &entries, &mut Folders::default(), &options)
+            .unwrap_or_else(|e| panic!("mixed-profile scripts failed to compile: {e:#?}"))
+            .text
+    };
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_mixed_profile");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src/scripts")).expect("create mixed-profile dir");
+    for (name, text) in &cases {
+        let path = folder.join("src/scripts").join(format!("{name}.lua"));
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&path, text).expect("write script");
+        }
+    }
+    for (file, content) in [
+        ("src/closed_prog.rs", translate(false)),
+        ("src/open_prog.rs", translate(true)),
+        ("src/main.rs", MIXED_PROFILE_RUNNER.to_owned()),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            std::fs::write(&path, content).expect("write generated source");
+        }
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-mixed-profile\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"fuel\", \"open\"] }}\n\n\
+         [profile.dev]\nopt-level = 0\ndebug = false\n\n\
+         [profile.dev.package.\"*\"]\nopt-level = 3\n",
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_mixed_profile"))
+        .output()
+        .expect("run mixed-profile hosted stack safety binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("MIXED_PROFILE_OK"),
+        "mixed-profile hosted stack safety failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

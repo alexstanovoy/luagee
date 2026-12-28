@@ -455,7 +455,8 @@ impl Batch {
         let (ended, said) = if cfg!(not(target_os = "linux")) || elsewhere {
             self.run_saying(program, variables)
         } else {
-            let mapped = (luagee_aot::host::stack_size(&luagee::Limits::DEFAULT) + room) >> 10;
+            let mapped =
+                (luagee_aot::rt::compact_stack_size(&luagee::Limits::DEFAULT) + room) >> 10;
             let mut command = Command::new("sh");
             let limited = format!("ulimit -v {mapped} && exec \"$0\" \"$@\"");
             command.args(["-c", &limited]);

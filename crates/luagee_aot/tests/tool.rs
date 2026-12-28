@@ -529,3 +529,44 @@ fn optimized_binary_runs_within_fixed_1500_mib_virtual_memory_and_reports_spawn_
         "expected descriptive thread-spawn error on stderr, got: {stderr:?}"
     );
 }
+
+#[test]
+fn unoptimized_open_cli_handles_cold_field_write_tail_loops() {
+    let cold_writes = |count: usize, rhs: &str| {
+        let mut writes = String::new();
+        for i in 0..count {
+            writes.push_str(&format!("t.k{i} = {rhs}{i} "));
+        }
+        format!(
+            "local F = {{}}\nfor j = 1, 2 do\n  F[j] = function(n, t)\n    if t.cold then {writes}end\n    return F[j % 2 + 1](n, t)\n  end\nend\nlocal q = {{ op = tostring(#tostring(F[1])) }}\nq.cold = #q.op > 50\nfunction OP(k, v) q[k] = v end\nprint(pcall(F[1], 1, q))\n"
+        )
+    };
+    let set28 = cold_writes(28, "n + ");
+    let const200 = cold_writes(200, "");
+    let folder = folder(
+        "o0_cold_writes",
+        &[("set28.lua", &set28), ("const200.lua", &const200)],
+    );
+    let quiet = (Some(0), String::new(), String::new());
+    for file in ["set28.lua", "const200.lua"] {
+        assert_eq!(tool(&folder, &["-O", "0", "--fuel", "--open", file]), quiet);
+        let exe = folder.join(file.trim_end_matches(".lua"));
+        let ended = Command::new(&exe)
+            .env("LUAGEE_AOT_FUEL", "50000000")
+            .current_dir(&folder)
+            .output()
+            .expect("run -O 0 open binary");
+        let stdout = String::from_utf8(ended.stdout).expect("utf-8 stdout");
+        let stderr = String::from_utf8(ended.stderr).expect("utf-8 stderr");
+        assert_eq!(
+            ended.status.code(),
+            Some(0),
+            "{file} (-O 0 --open) exited abnormally: status={:?}, stdout={stdout:?}, stderr={stderr:?}",
+            ended.status
+        );
+        assert!(
+            stdout.starts_with("false\t") && stdout.contains("stack overflow"),
+            "{file} (-O 0 --open) expected caught stack overflow, got stdout={stdout:?}, stderr={stderr:?}"
+        );
+    }
+}
