@@ -65,7 +65,7 @@ impl Vm {
     }
 
     /// Sets a constant field kept as a hash entry.
-    #[inline(always)]
+    #[inline]
     pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) -> R<()> {
         let table = &mut self.tables[t.at()];
         if let Some(entry) = table.hash.get_mut(hint)
@@ -371,6 +371,30 @@ pub fn run(
     program: &'static super::Program,
     args: impl Iterator<Item = String>,
 ) -> std::process::ExitCode {
+    run_with_stack(program, args, crate::host::stack_size(&Limits::DEFAULT))
+}
+
+/// Runs a standalone program compiled with optimizations (`-O1` and above) on a compact runtime
+/// thread stack sized to fit default limits within a 1.5 GiB virtual-memory cap.
+pub fn run_compact(
+    program: &'static super::Program,
+    args: impl Iterator<Item = String>,
+) -> std::process::ExitCode {
+    run_with_stack(program, args, compact_stack_size(&Limits::DEFAULT))
+}
+
+/// Compact runtime thread stack size for standalone executables compiled with optimizations
+/// (`-O1` and above).
+#[must_use]
+pub fn compact_stack_size(limits: &Limits) -> usize {
+    crate::host::stack_size_with(limits, crate::host::COMPACT_CALL_STACK)
+}
+
+fn run_with_stack(
+    program: &'static super::Program,
+    args: impl Iterator<Item = String>,
+    stack: usize,
+) -> std::process::ExitCode {
     let settings = Settings::from_environment(program);
     let args: Vec<Vec<u8>> = args.map(String::into_bytes).collect();
     let body = move || {
@@ -382,7 +406,6 @@ pub fn run(
         body();
     }
     // Lua's calls nest deeper than a main thread's stack may be. Pages it never reaches cost nothing.
-    let stack = crate::host::stack_size(&Limits::DEFAULT);
     let thread = std::thread::Builder::new().stack_size(stack).spawn(body);
     match thread {
         Ok(handle) => match handle.join() {

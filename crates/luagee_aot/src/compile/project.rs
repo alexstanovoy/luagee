@@ -88,8 +88,17 @@ impl Build {
             writeln!(main, "mod p{i};").ok();
             writeln!(arms, "        {name:?} => &p{i}::PROGRAM,").ok();
         }
+        let runner = if self.level > 0 {
+            "luagee_aot_rt::rt::run_compact"
+        } else {
+            "luagee_aot_rt::rt::run"
+        };
         if let [_] = programs {
-            main.push_str("\nfn main() -> std::process::ExitCode {\n    luagee_aot_rt::rt::run(&p0::PROGRAM, std::env::args().skip(1))\n}\n");
+            writeln!(
+                main,
+                "\nfn main() -> std::process::ExitCode {{\n    {runner}(&p0::PROGRAM, std::env::args().skip(1))\n}}"
+            )
+            .ok();
         } else {
             write!(
                 main,
@@ -97,7 +106,7 @@ impl Build {
                  let name = args.next().unwrap_or_default();\n    let program = match name.as_str() {{\n{arms}        \
                  _ => {{\n            eprintln!(\"no program named {{name:?}}\");\n            \
                  return std::process::ExitCode::from(2);\n        }}\n    }};\n    \
-                 luagee_aot_rt::rt::run(program, args)\n}}\n"
+                 {runner}(program, args)\n}}\n"
             )
             .ok();
         }

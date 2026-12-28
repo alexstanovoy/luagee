@@ -2820,12 +2820,15 @@ fn has_xpcall(flow: &Flow<'_>) -> bool {
 }
 
 /// Estimates the unoptimized native stack frame weight of a generated function body: counts explicit
-/// `let` bindings, inline slice literals (`&[`) and their elements, and table/closure constructors,
-/// doubled when an `#[inline(always)]` self-copy is unrolled into the frame. Cold deoptimization-exit
-/// lines (`vm.leave` / `vm.leaves`) are excluded so open-mode and left-everywhere builds retain
-/// tail-call depth parity with closed builds.
+/// `let` bindings, plain non-`let` statement terminators (`;` divided by 2), inline slice literals
+/// (`&[`) and their elements, and table/closure constructors, doubled when an `#[inline(always)]`
+/// self-copy is unrolled into the frame. Cold deoptimization-exit lines (`vm.leave` / `vm.leaves`)
+/// and zero-slot runtime bookkeeping (`vm.stack[...]`, `vm.top =`, `vm.set_depth`, `vm.burn`,
+/// `vm.trace_here`, `vm.check_c_depth`) are excluded so multi-module, open-mode, and
+/// left-everywhere builds retain tail-call depth parity with closed builds.
 fn frame_weight(body: &str, unrolls: bool) -> u32 {
     let mut lets = 0u32;
+    let mut semis = 0u32;
     let mut slices = 0u32;
     let mut slice_elems = 0u32;
     let mut allocs = 0u32;
@@ -2835,10 +2838,24 @@ fn frame_weight(body: &str, unrolls: bool) -> u32 {
             || line.contains("vm.hand_over(")
             || line.starts_with("let given: R<Args> = ")
             || line.starts_with("vm.trace_given(")
+            || line.starts_with("r }")
+            || line.starts_with("vm.set_depth(")
+            || line.starts_with("vm.set_tail_depth(")
+            || line.starts_with("vm.stack[")
+            || line.starts_with("vm.top = ")
+            || line.starts_with("vm.trace_here(")
+            || line.starts_with("vm.burn(")
+            || line.starts_with("vm.check_c_depth(")
         {
             continue;
         }
-        lets = lets.saturating_add(line.matches("let ").count() as u32);
+        let line_lets = line
+            .matches("let ")
+            .count()
+            .saturating_sub(line.matches("{ let r = ").count());
+        let line_semis = line.matches(';').count().saturating_sub(line_lets);
+        lets = lets.saturating_add(line_lets as u32);
+        semis = semis.saturating_add(line_semis as u32);
         slices = slices.saturating_add(line.matches("&[").count() as u32);
         let mut rest = line;
         while let Some(at) = rest.find("&[") {
@@ -2860,6 +2877,7 @@ fn frame_weight(body: &str, unrolls: bool) -> u32 {
         );
     }
     let raw = lets
+        .saturating_add(semis / 2)
         .saturating_add(slices)
         .saturating_add(slice_elems)
         .saturating_add(allocs.saturating_mul(4));

@@ -27,19 +27,25 @@ use crate::rt::{
 
 pub use crate::rt::{Args, PrintSink};
 
-/// The most native stack one call of a compiled function takes. Optimized builds (`-O1` and above)
-/// keep compact frames so default limits fit inside a 1.5 GiB virtual-memory cap; unoptimized
-/// (`-O0`) builds reserve larger frames for spilled locals and temporaries.
-#[cfg(luagee_opt)]
-const CALL_STACK: usize = 100 << 10;
-#[cfg(not(luagee_opt))]
-const CALL_STACK: usize = 256 << 10;
+/// Native stack reservation per logical call frame for hosts and unoptimized binaries. Sized
+/// conservatively so unoptimized (`-O0`) and mixed-profile hosts (such as
+/// `[profile.dev.package."*"] opt-level = 3` with an unoptimized host crate) keep ample headroom
+/// even for large unoptimized frames.
+const CALL_STACK: usize = 384 << 10;
+
+/// Compact native stack reservation per call frame for standalone binaries compiled with
+/// optimizations (`-O1` and above), keeping default limits within a 1.5 GiB virtual-memory cap.
+pub(crate) const COMPACT_CALL_STACK: usize = 100 << 10;
+
+pub(crate) fn stack_size_with(limits: &Limits, per_call: usize) -> usize {
+    let budget_calls = (rt::native_stack_budget(limits.call_depth) / CALL) as usize;
+    (budget_calls + 36) * per_call
+}
 
 /// The stack a thread needs to run programs under some limits. Pages it never reaches cost nothing.
 #[must_use]
 pub fn stack_size(limits: &Limits) -> usize {
-    let budget_calls = (rt::native_stack_budget(limits.call_depth) / CALL) as usize;
-    (budget_calls + 36) * CALL_STACK
+    stack_size_with(limits, CALL_STACK)
 }
 
 /// An object of one interpreter, by its value.

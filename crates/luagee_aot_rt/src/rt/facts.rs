@@ -1574,41 +1574,45 @@ impl Vm {
     }
 
     /// Writes a slotted field in open mode, recording exact insertion order only on `NIL -> non-NIL`.
-    /// Splits the borrow so the cold path never aliases `self.tables` (`Vec<Table>`).
-    #[inline(always)]
+    #[inline]
     pub fn set_slot(&mut self, t: Value, slot: usize, value: Value) {
         let idx = t.at();
-        let table = &mut self.tables[idx];
-        let place = table.slot_mut(slot);
+        let place = self.tables[idx].slot_mut(slot);
         let old = *place;
         *place = value;
         if old == NIL && value != NIL {
-            let prefix = table.order_prefix();
-            if prefix < 4
-                || (!prefix.is_power_of_two() && prefix < (super::CUSTOM_ORDER as usize - 1))
-            {
-                let layout = table.layout as usize;
-                if let Some(canonical) = self.x.program.orders.get(layout)
-                    && canonical.get(prefix) == Some(&(slot as u16))
-                {
-                    table.set_prefix(prefix + 1);
-                    return;
-                }
-            }
-            Self::note_slot_in(
-                table,
-                t,
-                slot,
-                &self.s,
-                self.seed,
-                &mut self.x,
-                &mut self.debt,
-            );
+            self.note_slot_new(idx, t, slot);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn note_slot_new(&mut self, idx: usize, t: Value, slot: usize) {
+        let table = &mut self.tables[idx];
+        let prefix = table.order_prefix();
+        if prefix < 4 || (!prefix.is_power_of_two() && prefix < (super::CUSTOM_ORDER as usize - 1))
+        {
+            let layout = table.layout as usize;
+            if let Some(canonical) = self.x.program.orders.get(layout)
+                && canonical.get(prefix) == Some(&(slot as u16))
+            {
+                table.set_prefix(prefix + 1);
+                return;
+            }
+        }
+        Self::note_slot_in(
+            table,
+            t,
+            slot,
+            &self.s,
+            self.seed,
+            &mut self.x,
+            &mut self.debt,
+        );
+    }
+
     /// Writes a static global in open mode, recording exact insertion order only on `NIL -> non-NIL`.
-    #[inline(always)]
+    #[inline]
     pub fn set_global(&mut self, slot: usize, value: Value) {
         let old = self.s[slot];
         self.s[slot] = value;

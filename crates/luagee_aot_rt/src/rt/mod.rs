@@ -38,7 +38,7 @@ pub use error::{R, Site, Texts, Thrown};
 pub(crate) use explain::Explaining;
 pub(crate) use fuel::ENDLESS;
 pub use fuel::FUEL;
-pub use r#gen::{Cursor, UNSET, math_mode, run, uncalled};
+pub use r#gen::{Cursor, UNSET, compact_stack_size, math_mode, run, run_compact, uncalled};
 pub use lib::EMPTY;
 pub use luagee_core::{Limits, MathMode};
 pub use ops::{Op, Step};
