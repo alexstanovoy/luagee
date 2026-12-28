@@ -37,9 +37,9 @@ pub(super) fn register_preloads(vm: &mut Vm, library: LocalHandle) -> Result<(),
     // LuaJIT 2.1 / OpenResty extension modules: `require "table.new"`, `"table.clear"`, `"table.nkeys"`,
     // `"table.isempty"`, `"table.isarray"`, `"table.clone"` return the function and attach it to `table`,
     // registered lazily through `package.preload` so unused extensions keep cold-start memory tiny.
-    if let SlotVal::Table(package) = vm.get_field(vm.loaded, "package")? {
-        if let SlotVal::Table(preload) = vm.get_field(package, "preload")? {
-            let lib_uv = vec![SlotVal::Table(library)];
+    if let Some(package) = vm.get_field(vm.loaded, "package")?.as_table() {
+        if let Some(preload) = vm.get_field(package, "preload")?.as_table() {
+            let lib_uv = vec![SlotVal::table(library)];
             for (module, loader_fn) in [
                 ("table.new", load_new as super::Native),
                 ("table.clear", load_clear),
@@ -63,7 +63,7 @@ fn load_extension(
     name: &'static str,
     f: super::Native,
 ) -> Result<usize, LuaError> {
-    let SlotVal::Table(library) = vm.native_upvalue(args, 0) else {
+    let Some(library) = vm.native_upvalue(args, 0).as_table() else {
         unreachable!("an extension loader is made with the table library")
     };
     let function = vm.native(name, f, Vec::new())?;
@@ -100,7 +100,7 @@ fn new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let array = clamp_new_hint(vm.check_integer(args, 0)?);
     let hash = clamp_new_hint(vm.check_integer(args, 1)?);
     let table = vm.allocate_table(array, hash)?;
-    vm.results_slots(&[SlotVal::Table(table)])
+    vm.results_slots(&[SlotVal::table(table)])
 }
 
 /// `table.clear(t)`: removes every key, keeping the table's storage.
@@ -123,7 +123,7 @@ fn nkeys(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
-    vm.results_slots(&[SlotVal::Number(count as f64)])
+    vm.results_slots(&[SlotVal::number(count as f64)])
 }
 
 /// `table.isempty(t)`: `true` iff `t` has zero non-nil keys.
@@ -134,7 +134,7 @@ fn isempty(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
-    vm.results_slots(&[SlotVal::Boolean(empty)])
+    vm.results_slots(&[SlotVal::boolean(empty)])
 }
 
 /// `table.isarray(t)`: `true` iff `t` is empty or contains only contiguous positive integer keys `1..=n`.
@@ -145,7 +145,7 @@ fn isarray(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
-    vm.results_slots(&[SlotVal::Boolean(array)])
+    vm.results_slots(&[SlotVal::boolean(array)])
 }
 
 /// `table.clone(t)`: shallow copy of `t` (array + hash entries, no metatable).
@@ -159,10 +159,10 @@ fn clone(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let copy_work = array_end.saturating_add(live_hash);
     vm.charge_fuel(fuel::table_clone(array_end, live_hash))?;
     crate::work::visit(crate::work::Work::Slots, copy_work);
-    let cloned = vm.retry_oom_rooted(SlotVal::Table(t), |vm| {
+    let cloned = vm.retry_oom_rooted(SlotVal::table(t), |vm| {
         vm.heap.clone_table(t, array_end, live_hash)
     })?;
-    vm.results_slots(&[SlotVal::Table(cloned)])
+    vm.results_slots(&[SlotVal::table(cloned)])
 }
 
 pub(crate) fn get(vm: &Vm, t: LocalHandle, i: i64) -> SlotVal {
@@ -170,7 +170,7 @@ pub(crate) fn get(vm: &Vm, t: LocalHandle, i: i64) -> SlotVal {
 }
 
 pub(crate) fn set(vm: &mut Vm, t: LocalHandle, i: i64, value: SlotVal) -> Result<(), LuaError> {
-    vm.raw_set_checked(t, SlotVal::Number(i as f64), value)?;
+    vm.raw_set_checked(t, SlotVal::number(i as f64), value)?;
     Ok(())
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn check_table_nil(vm: &mut Vm, args: Args) -> Result<LocalHandle, Lu
 fn getn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = check_table_nil(vm, args)?;
     let n = length(vm, t);
-    vm.results_slots(&[SlotVal::Number(n as f64)])
+    vm.results_slots(&[SlotVal::number(n as f64)])
 }
 
 fn maxn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -200,7 +200,7 @@ fn maxn(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(LuaError::Limit(vm.heap.fuel.exhaust()));
     };
     vm.charge_fuel(fuel::table_slots_scan(visited))?;
-    vm.results_slots(&[SlotVal::Number(most)])
+    vm.results_slots(&[SlotVal::number(most)])
 }
 
 fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -227,7 +227,7 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     vm.heap.weak_dirty = true;
                 }
             } else {
-                vm.raw_set_checked(t, SlotVal::Number((n + 1) as f64), value)?;
+                vm.raw_set_checked(t, SlotVal::number((n + 1) as f64), value)?;
             }
         }
         3 => {
@@ -306,7 +306,7 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     if plan.pos_idx + 1 < plan.n_idx {
         arr.copy_within(plan.pos_idx + 1..plan.n_idx, plan.pos_idx);
     }
-    arr[plan.n_idx - 1] = SlotVal::Nil;
+    arr[plan.n_idx - 1] = SlotVal::NIL;
     vm.results_slots(&[removed])
 }
 
@@ -322,7 +322,7 @@ pub(crate) fn move_copy_range(
 ) -> Result<(), LuaError> {
     let plan = plan_move(first, last, target, backward);
     vm.charge_fuel(plan.work)?;
-    let mut vm = vm.oom_root_guard(&[SlotVal::Table(source), SlotVal::Table(destination)]);
+    let mut vm = vm.oom_root_guard(&[SlotVal::table(source), SlotVal::table(destination)]);
     let mut index = plan.start;
     for _ in 0..plan.work {
         if (plan.backward && index < first) || (!plan.backward && index > last) {
@@ -358,9 +358,10 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let separator = vm.opt_string_arc(args, 1)?;
     let separator = separator.as_deref().unwrap_or(b"");
     let first = vm.opt_integer(args, 2, 1)?;
-    let last = match vm.arg_slot(args, 3) {
-        SlotVal::Nil => length(vm, t),
-        _ => vm.check_integer(args, 3)?,
+    let last = if vm.arg_slot(args, 3).is_nil() {
+        length(vm, t)
+    } else {
+        vm.check_integer(args, 3)?
     };
     vm.with_buf(|vm, out| {
         for i in first..=last {
@@ -379,7 +380,7 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 pub(crate) fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), LuaError> {
     let (a, b) = (get(vm, t, i), get(vm, t, j));
-    let mut vm = vm.oom_root_guard(&[SlotVal::Table(t), a, b]);
+    let mut vm = vm.oom_root_guard(&[SlotVal::table(t), a, b]);
     set(&mut vm, t, i, b)?;
     set(&mut vm, t, j, a)
 }

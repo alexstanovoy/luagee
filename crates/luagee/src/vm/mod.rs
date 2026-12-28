@@ -23,7 +23,9 @@ use crate::Limits;
 use crate::heap::{Heap, Phase};
 use crate::number;
 use crate::proto::Proto;
-use crate::value::{LocalHandle, SLOT_BYTES, SlotVal, StrId, TableId, Value};
+use crate::value::{
+    FuncId, LocalHandle, SLOT_BYTES, SlotKind, SlotVal, StrId, TableId, ThreadId, Value,
+};
 
 use cont::{CONT_BYTES, Continuation};
 #[cfg(test)]
@@ -455,7 +457,7 @@ impl Names {
     }
 
     fn retired_shell() -> Self {
-        let dummy = LocalHandle::new(1, 0);
+        let dummy = LocalHandle::new(crate::value::TAG_STRING, 1, 0);
         Self {
             index: dummy,
             newindex: dummy,
@@ -947,15 +949,15 @@ impl VmBuf {
 
     /// Appends a string or number value; returns `Ok(false)` for any other value.
     pub(crate) fn extend_value(&mut self, vm: &mut Vm, value: SlotVal) -> Result<bool, LuaError> {
-        match value {
-            SlotVal::String(s) => {
+        match value.decode() {
+            SlotKind::String(s) => {
                 let len = vm.heap.string(s).len();
                 let mut vm = vm.oom_root_guard(&[value]);
                 self.charge(&mut vm, len)?;
                 self.bytes.extend_from_slice(vm.heap.string(s));
                 Ok(true)
             }
-            SlotVal::Number(n) => {
+            SlotKind::Number(n) => {
                 self.extend_number(vm, n)?;
                 Ok(true)
             }
@@ -1141,17 +1143,27 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn to_value(&self, slot: SlotVal) -> Value {
-        slot.to_value(self.owner)
+        self.heap.to_value(slot, self.owner)
     }
 
     #[inline(always)]
     pub(crate) fn to_table_id(&self, id: LocalHandle) -> TableId {
-        TableId(id.with_owner(self.owner))
+        TableId(self.heap.tables.full_handle(id, self.owner))
     }
 
     #[inline(always)]
     pub(crate) fn to_str_id(&self, id: LocalHandle) -> StrId {
-        StrId(id.with_owner(self.owner))
+        StrId(self.heap.strings.full_handle(id, self.owner))
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_func_id(&self, id: LocalHandle) -> FuncId {
+        FuncId(self.heap.functions.full_handle(id, self.owner))
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_thread_id(&self, id: LocalHandle) -> ThreadId {
+        ThreadId(self.heap.threads.full_handle(id, self.owner))
     }
 
     /// Allocates a table pre-sized for `array` array slots and `hash` hash entries, charging canonical fuel
@@ -1231,7 +1243,7 @@ impl Vm {
             gc_cleared_weak: false,
             gc_oom_recovered: false,
             gc_last_live: 0,
-            oom_roots: [SlotVal::Nil; 16],
+            oom_roots: [SlotVal::NIL; 16],
             oom_roots_len: 0,
             oom_root_vec: Vec::new(),
             gc_charge_fuel: false,
@@ -1271,7 +1283,8 @@ impl Vm {
 
     /// Allocation-free retired placeholder used while lending `&mut Vm` through [`Self::with_owned`].
     pub(crate) fn retired_shell() -> Vm {
-        let dummy = LocalHandle::new(1, 0);
+        let dummy_thread = LocalHandle::new(crate::value::TAG_THREAD, 1, 0);
+        let dummy_table = LocalHandle::new(crate::value::TAG_TABLE, 1, 0);
         Vm {
             owner: 0,
             retired: true,
@@ -1280,11 +1293,11 @@ impl Vm {
             frames: Vec::new(),
             conts: Vec::new(),
             top: 0,
-            current: dummy,
-            main: dummy,
-            globals: dummy,
+            current: dummy_thread,
+            main: dummy_thread,
+            globals: dummy_table,
             table_reads: None,
-            loaded: dummy,
+            loaded: dummy_table,
             string_meta: None,
             names: Names::retired_shell(),
             pinned: Vec::new(),
@@ -1312,7 +1325,7 @@ impl Vm {
             gc_cleared_weak: false,
             gc_oom_recovered: false,
             gc_last_live: 0,
-            oom_roots: [SlotVal::Nil; 16],
+            oom_roots: [SlotVal::NIL; 16],
             oom_roots_len: 0,
             oom_root_vec: Vec::new(),
             gc_charge_fuel: false,
@@ -1461,7 +1474,7 @@ impl Vm {
         }
         match self.intern_bytes(message.as_ref()) {
             Ok(s) => LuaError::runtime(
-                self.to_value(SlotVal::String(s)),
+                self.to_value(SlotVal::string(s)),
                 Traceback::default(),
                 false,
             ),
@@ -1576,8 +1589,8 @@ impl Vm {
             *at = pc.saturating_sub(1);
         }
         let value = match (value, position) {
-            (Value::String(s), Some(position)) => match self.prefixed(position, s.0.to_local()) {
-                Ok(s) => self.to_value(SlotVal::String(s)),
+            (Value::String(s), Some(position)) => match self.prefixed(position, s.to_local()) {
+                Ok(s) => self.to_value(SlotVal::string(s)),
                 Err(e) => return e,
             },
             (value, _) => value,
@@ -1607,13 +1620,13 @@ impl Vm {
         value: SlotVal,
         level: i64,
     ) -> Result<SlotVal, LuaError> {
-        if level <= 0 || !matches!(value, SlotVal::String(_) | SlotVal::Number(_)) {
+        if level <= 0 || !(value.is_string() || value.is_number()) {
             return Ok(value);
         }
         let position = self.native_where(level);
-        match value {
-            SlotVal::String(_) if position.is_empty() => Ok(value),
-            SlotVal::String(s) => {
+        match value.decode() {
+            SlotKind::String(_) if position.is_empty() => Ok(value),
+            SlotKind::String(s) => {
                 let length = self.heap.string(s).len();
                 self.charge_fuel(luagee_core::fuel::error_prefix(length))?;
                 crate::work::visit(crate::work::Work::Bytes, length);
@@ -1621,7 +1634,7 @@ impl Vm {
                 text.extend_from_slice(self.heap.string(s));
                 self.intern_string_value(&text)
             }
-            SlotVal::Number(n) => {
+            SlotKind::Number(n) => {
                 let mut text = position;
                 text.extend_from_slice(self.format_number(n)?.as_bytes());
                 self.intern_string_value(&text)
@@ -1922,7 +1935,7 @@ impl Vm {
             return Ok(());
         }
         self.reserve_stack(len)?;
-        self.stack.resize(len, SlotVal::Nil);
+        self.stack.resize(len, SlotVal::NIL);
         Ok(())
     }
 
@@ -2059,7 +2072,7 @@ impl Vm {
     #[inline(never)]
     fn push_cont_slow(&mut self, cont: Continuation, extra: usize) -> Result<(), LuaError> {
         let roots = cont.gc_roots();
-        let mut root_vals = [SlotVal::Nil; 6];
+        let mut root_vals = [SlotVal::NIL; 6];
         let mut root_len = 0usize;
         for root in roots.into_iter().flatten() {
             root_vals[root_len] = root;
@@ -2370,9 +2383,9 @@ impl Vm {
             self.stack
                 .get(args.base.saturating_add(i))
                 .copied()
-                .unwrap_or(SlotVal::Nil)
+                .unwrap_or(SlotVal::NIL)
         } else {
-            SlotVal::Nil
+            SlotVal::NIL
         }
     }
 
@@ -2385,10 +2398,10 @@ impl Vm {
     // --- objects ---------------------------------------------------------------------------------------------
 
     pub(crate) fn metatable(&self, value: SlotVal) -> Option<LocalHandle> {
-        match value {
-            SlotVal::Table(t) => self.heap.table(t).metatable,
-            SlotVal::Userdata(u) => self.heap.userdata.get(u).metatable,
-            SlotVal::String(_) => self.string_meta,
+        match value.decode() {
+            SlotKind::Table(t) => self.heap.table(t).metatable,
+            SlotKind::Userdata(u) => self.heap.userdata.get(u).metatable,
+            SlotKind::String(_) => self.string_meta,
             _ => None,
         }
     }
@@ -2406,9 +2419,9 @@ impl Vm {
         match self.metatable(value) {
             Some(mt) => match self.names.tm_bit(name) {
                 Some(tm) => self.raw_get_tm(mt, tm, name),
-                None => self.heap.raw_get(mt, SlotVal::String(name)),
+                None => self.heap.raw_get(mt, SlotVal::string(name)),
             },
-            None => SlotVal::Nil,
+            None => SlotVal::NIL,
         }
     }
 
@@ -2424,7 +2437,7 @@ impl Vm {
         if bytes.len() > self.limits.string_length {
             return Err(self.string_overflow());
         }
-        Ok(SlotVal::String(self.intern_bytes(bytes)?))
+        Ok(SlotVal::string(self.intern_bytes(bytes)?))
     }
 
     /// Interns bytes under the string-length, fuel and memory bounds, returning an internal [`SlotVal`] (used by
@@ -2437,7 +2450,7 @@ impl Vm {
             luagee_core::fuel::STRING_COST + luagee_core::fuel::copy_bytes(bytes.len()),
         )?;
         crate::work::visit(crate::work::Work::Bytes, bytes.len());
-        Ok(SlotVal::String(self.intern_bytes(bytes)?))
+        Ok(SlotVal::string(self.intern_bytes(bytes)?))
     }
 
     /// Interns bytes under the string-length, fuel and memory bounds. Pin the result before reentry if needed.
@@ -2467,17 +2480,17 @@ impl Vm {
     /// A value as a number, converting numeric strings, as arithmetic does.
     #[inline]
     pub(crate) fn coerce_number(&mut self, value: SlotVal) -> Result<Option<f64>, LuaError> {
-        Ok(match value {
-            SlotVal::Number(n) => Some(n),
-            SlotVal::String(s) => {
-                // Reading a numeric string is work in its length: paid before it is read.
-                let length = self.heap.string(s).len();
-                self.charge_fuel(luagee_core::fuel::coerce_number(length))?;
-                crate::work::visit(crate::work::Work::Bytes, length);
-                number::parse(self.heap.string(s))
-            }
-            _ => None,
-        })
+        if let Some(n) = value.as_number() {
+            return Ok(Some(n));
+        }
+        if let Some(s) = value.as_string() {
+            // Reading a numeric string is work in its length: paid before it is read.
+            let length = self.heap.string(s).len();
+            self.charge_fuel(luagee_core::fuel::coerce_number(length))?;
+            crate::work::visit(crate::work::Work::Bytes, length);
+            return Ok(number::parse(self.heap.string(s)));
+        }
+        Ok(None)
     }
 
     /// Writes `t[key] = value` with nil/NaN validation, retrying after emergency GC at GC-safe Lua boundaries
@@ -2488,23 +2501,21 @@ impl Vm {
         key: SlotVal,
         value: SlotVal,
     ) -> Result<Option<usize>, LuaError> {
-        match key {
-            SlotVal::Nil => Err(self.error("table index is nil")),
-            SlotVal::Number(n) if n.is_nan() => Err(self.error("table index is NaN")),
-            _ => {
-                let had_gc = self.heap.has_any_gc;
-                let had_weak_v = self.heap.has_any_weak_values;
-                let slot = self.retry_oom_roots(&[SlotVal::Table(t), key, value], |vm| {
-                    vm.heap.raw_set_budgeted(t, key, value)
-                })?;
-                if (!had_gc && self.heap.has_any_gc)
-                    || (!had_weak_v && self.heap.has_any_weak_values)
-                {
-                    self.on_first_gc_or_weak_value();
-                }
-                Ok(slot)
-            }
+        if key.is_nil() {
+            return Err(self.error("table index is nil"));
         }
+        if key.is_nan() {
+            return Err(self.error("table index is NaN"));
+        }
+        let had_gc = self.heap.has_any_gc;
+        let had_weak_v = self.heap.has_any_weak_values;
+        let slot = self.retry_oom_roots(&[SlotVal::table(t), key, value], |vm| {
+            vm.heap.raw_set_budgeted(t, key, value)
+        })?;
+        if (!had_gc && self.heap.has_any_gc) || (!had_weak_v && self.heap.has_any_weak_values) {
+            self.on_first_gc_or_weak_value();
+        }
+        Ok(slot)
     }
 
     /// Environment table of `thread` (`self.globals` for the main thread, or the coroutine's own env).
@@ -2519,7 +2530,7 @@ impl Vm {
 
     /// Sets the environment table of `thread` behind the collector's write barrier.
     pub(crate) fn set_thread_env(&mut self, thread: LocalHandle, table: LocalHandle) {
-        self.heap.barrier(SlotVal::Table(table));
+        self.heap.barrier(SlotVal::table(table));
         if thread == self.main {
             self.globals = table;
         } else {
@@ -2533,7 +2544,7 @@ impl Vm {
             crate::heap::Function::Lua { env, .. } => *env = table,
             crate::heap::Function::Native { .. } => return false,
         }
-        self.heap.barrier(SlotVal::Table(table));
+        self.heap.barrier(SlotVal::table(table));
         self.frame_cache_epoch = self.frame_cache_epoch.wrapping_add(1);
         true
     }

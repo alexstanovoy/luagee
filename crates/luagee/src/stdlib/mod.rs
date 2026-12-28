@@ -15,7 +15,7 @@ pub use luagee_core::wire;
 use std::sync::Arc;
 
 use crate::heap::{FastBuiltin, Function, NativeFn, ResumableBuiltin};
-use crate::value::{LocalHandle, SlotVal, StrId, TableId, Value};
+use crate::value::{LocalHandle, SlotKind, SlotVal, StrId, TableId, Value};
 use crate::vm::{Args, LuaError, Vm};
 
 pub(crate) use base::compile as compile_source;
@@ -86,7 +86,7 @@ impl Vm {
             };
             vm.heap.new_function(function)
         })?;
-        Ok(SlotVal::Function(id))
+        Ok(SlotVal::function(id))
     }
 
     /// Sets `table[name]` to a native function.
@@ -112,7 +112,7 @@ impl Vm {
             function: NativeFn::Fast(fast, f),
             upvalues: Box::new([]),
         };
-        let handle = SlotVal::Function(self.heap.new_function(function)?);
+        let handle = SlotVal::function(self.heap.new_function(function)?);
         self.set_field(table, name, handle)
     }
 
@@ -127,7 +127,7 @@ impl Vm {
             function: NativeFn::Resumable(builtin),
             upvalues: Box::new([]),
         };
-        let handle = SlotVal::Function(self.heap.new_function(function)?);
+        let handle = SlotVal::function(self.heap.new_function(function)?);
         self.set_field(table, name, handle)
     }
 
@@ -137,8 +137,8 @@ impl Vm {
         name: &str,
         value: SlotVal,
     ) -> Result<(), LuaError> {
-        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), value]);
-        let key = SlotVal::String(vm.intern_bytes(name.as_bytes())?);
+        let mut vm = self.oom_root_guard(&[SlotVal::table(table), value]);
+        let key = SlotVal::string(vm.intern_bytes(name.as_bytes())?);
         vm.raw_set_checked(table, key, value)?;
         Ok(())
     }
@@ -148,8 +148,8 @@ impl Vm {
         table: LocalHandle,
         name: &str,
     ) -> Result<SlotVal, LuaError> {
-        let mut vm = self.oom_root_guard(&[SlotVal::Table(table)]);
-        let key = SlotVal::String(vm.intern_bytes(name.as_bytes())?);
+        let mut vm = self.oom_root_guard(&[SlotVal::table(table)]);
+        let key = SlotVal::string(vm.intern_bytes(name.as_bytes())?);
         Ok(vm.heap.raw_get(table, key))
     }
 
@@ -171,7 +171,7 @@ impl Vm {
         resumable: &[(&'static str, ResumableBuiltin)],
     ) -> Result<LocalHandle, LuaError> {
         let table = self.allocate_table(0, functions.len() + fast.len() + resumable.len())?;
-        let mut vm = self.oom_root_guard(&[SlotVal::Table(table)]);
+        let mut vm = self.oom_root_guard(&[SlotVal::table(table)]);
         for &(field, f) in functions {
             vm.register(table, field, f)?;
         }
@@ -183,8 +183,8 @@ impl Vm {
         }
         let globals = vm.globals;
         let loaded = vm.loaded;
-        vm.set_field(globals, name, SlotVal::Table(table))?;
-        vm.set_field(loaded, name, SlotVal::Table(table))?;
+        vm.set_field(globals, name, SlotVal::table(table))?;
+        vm.set_field(loaded, name, SlotVal::table(table))?;
         Ok(table)
     }
 
@@ -282,9 +282,10 @@ impl Vm {
     /// An integer argument, or the default for missing/nil; indexes are zero-based.
     pub fn opt_integer(&mut self, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
         self.check_args(args)?;
-        match self.arg_slot(args, i) {
-            SlotVal::Nil => Ok(default),
-            _ => self.check_integer(args, i),
+        if self.arg_slot(args, i).is_nil() {
+            Ok(default)
+        } else {
+            self.check_integer(args, i)
         }
     }
 
@@ -294,14 +295,15 @@ impl Vm {
         i: usize,
     ) -> Result<LocalHandle, LuaError> {
         self.check_args(args)?;
-        match self.arg_slot(args, i) {
-            SlotVal::String(s) => Ok(s),
-            SlotVal::Number(n) => {
-                let s = self.number_string(n)?;
-                self.stack[args.base + i] = SlotVal::String(s);
-                Ok(s)
-            }
-            _ => Err(self.arg_type_error(args, i, "string")),
+        let slot = self.arg_slot(args, i);
+        if let Some(s) = slot.as_string() {
+            Ok(s)
+        } else if let Some(n) = slot.as_number() {
+            let s = self.number_string(n)?;
+            self.stack[args.base + i] = SlotVal::string(s);
+            Ok(s)
+        } else {
+            Err(self.arg_type_error(args, i, "string"))
         }
     }
 
@@ -322,9 +324,10 @@ impl Vm {
         i: usize,
     ) -> Result<Option<LocalHandle>, LuaError> {
         self.check_args(args)?;
-        match self.arg_slot(args, i) {
-            SlotVal::Nil => Ok(None),
-            _ => self.check_string_local(args, i).map(Some),
+        if self.arg_slot(args, i).is_nil() {
+            Ok(None)
+        } else {
+            self.check_string_local(args, i).map(Some)
         }
     }
 
@@ -349,9 +352,9 @@ impl Vm {
         i: usize,
     ) -> Result<LocalHandle, LuaError> {
         self.check_args(args)?;
-        match self.arg_slot(args, i) {
-            SlotVal::Table(t) => Ok(t),
-            _ => Err(self.arg_type_error(args, i, "table")),
+        match self.arg_slot(args, i).as_table() {
+            Some(t) => Ok(t),
+            None => Err(self.arg_type_error(args, i, "table")),
         }
     }
 
@@ -411,7 +414,7 @@ impl Vm {
     /// `tostring`: what `__tostring` returns (whatever it is, as LuaJIT's `tostring` gives it), else the value's text
     /// (tables and functions by a stable id, never an address).
     pub(crate) fn display_value(&mut self, value: SlotVal) -> Result<SlotVal, LuaError> {
-        if matches!(value, SlotVal::String(_)) {
+        if value.is_string() {
             return Ok(value);
         }
         let handler = self.metamethod(value, self.names.tostring);
@@ -423,7 +426,7 @@ impl Vm {
 
     /// Default rendering without invoking a handler again when `__tostring` returns a non-string.
     pub(crate) fn display_raw_value(&mut self, value: SlotVal) -> Result<SlotVal, LuaError> {
-        if let SlotVal::Number(n) = value {
+        if let Some(n) = value.as_number() {
             let mut buf = [0u8; 24];
             if let Some(bytes) = crate::number::format_int_bytes(n, &mut buf) {
                 return self.intern_string_value(bytes);
@@ -431,32 +434,32 @@ impl Vm {
             let text = self.format_number(n)?;
             return self.intern_string_value(text.as_bytes());
         }
-        match value {
-            SlotVal::Nil => self.intern_string_value(b"nil"),
-            SlotVal::Boolean(true) => self.intern_string_value(b"true"),
-            SlotVal::Boolean(false) => self.intern_string_value(b"false"),
-            SlotVal::Number(_) => unreachable!("handled above"),
-            SlotVal::String(_) => Ok(value),
-            SlotVal::Table(_)
-            | SlotVal::Function(_)
-            | SlotVal::Userdata(_)
-            | SlotVal::Thread(_) => {
-                let prefix = match value {
-                    SlotVal::Function(f)
+        match value.decode() {
+            SlotKind::Nil => self.intern_string_value(b"nil"),
+            SlotKind::Boolean(true) => self.intern_string_value(b"true"),
+            SlotKind::Boolean(false) => self.intern_string_value(b"false"),
+            SlotKind::Number(_) => unreachable!("handled above"),
+            SlotKind::String(_) => Ok(value),
+            SlotKind::Table(_)
+            | SlotKind::Function(_)
+            | SlotKind::Userdata(_)
+            | SlotKind::Thread(_) => {
+                let prefix = match value.decode() {
+                    SlotKind::Function(f)
                         if matches!(self.heap.functions.get(f), Function::Native { .. }) =>
                     {
                         "function: builtin: "
                     }
-                    SlotVal::Function(_) => "function: ",
-                    SlotVal::Table(_) => "table: ",
-                    SlotVal::Userdata(_) => "userdata: ",
-                    SlotVal::Thread(_) => "thread: ",
+                    SlotKind::Function(_) => "function: ",
+                    SlotKind::Table(_) => "table: ",
+                    SlotKind::Userdata(_) => "userdata: ",
+                    SlotKind::Thread(_) => "thread: ",
                     _ => unreachable!(),
                 };
                 let text = format!("{prefix}{}", value.pointer_identity());
                 self.intern_string_value(text.as_bytes())
             }
-            SlotVal::Cell(_) => unreachable!("scripts never hold a cell"),
+            SlotKind::Cell(_) => unreachable!("scripts never hold a cell"),
         }
     }
 }

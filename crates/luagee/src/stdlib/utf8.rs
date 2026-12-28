@@ -52,7 +52,7 @@ fn utf8_char(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn codes(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let aux = vm.native_upvalue(args, 0);
-    vm.results_slots(&[aux, SlotVal::String(s), SlotVal::Nil])
+    vm.results_slots(&[aux, SlotVal::string(s), SlotVal::NIL])
 }
 
 fn codes_aux(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -61,7 +61,7 @@ fn codes_aux(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let mut work = WorkRecorder;
     match codes_next(&s, raw_n, &mut vm.heap.fuel, &mut work) {
         Ok(Some((pos, cp))) => {
-            vm.results_slots(&[SlotVal::Number(pos as f64), SlotVal::Number(f64::from(cp))])
+            vm.results_slots(&[SlotVal::number(pos as f64), SlotVal::number(f64::from(cp))])
         }
         Ok(None) => Ok(0),
         Err(err) => Err(utf8_error(vm, args, err)),
@@ -71,9 +71,10 @@ fn codes_aux(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn codepoint(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
     let raw_i = vm.opt_integer(args, 1, 1)?;
-    let raw_j = match vm.arg_slot(args, 2) {
-        SlotVal::Nil => None,
-        _ => Some(vm.check_integer(args, 2)?),
+    let raw_j = if vm.arg_slot(args, 2).is_nil() {
+        None
+    } else {
+        Some(vm.check_integer(args, 2)?)
     };
     let Some((mut idx, end)) =
         codepoint_bounds(s.len(), raw_i, raw_j).map_err(|e| utf8_error(vm, args, e))?
@@ -87,7 +88,7 @@ fn codepoint(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         if count >= MAX_RESULTS {
             return Err(vm.error(ERR_SLICE_TOO_LONG));
         }
-        vm.push(SlotVal::Number(f64::from(cp)))?;
+        vm.push(SlotVal::number(f64::from(cp)))?;
         count += 1;
         idx += width;
     }
@@ -100,8 +101,8 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let raw_j = vm.opt_integer(args, 2, -1)?;
     let mut work = WorkRecorder;
     match utf8_len(&s, raw_i, raw_j, &mut vm.heap.fuel, &mut work) {
-        Ok(Ok(count)) => vm.results_slots(&[SlotVal::Number(count as f64)]),
-        Ok(Err(bad_pos)) => vm.results_slots(&[SlotVal::Nil, SlotVal::Number(bad_pos as f64)]),
+        Ok(Ok(count)) => vm.results_slots(&[SlotVal::number(count as f64)]),
+        Ok(Err(bad_pos)) => vm.results_slots(&[SlotVal::NIL, SlotVal::number(bad_pos as f64)]),
         Err(err) => Err(utf8_error(vm, args, err)),
     }
 }
@@ -109,14 +110,15 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn offset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_arc(args, 0)?;
     let n = vm.check_integer(args, 1)?;
-    let raw_i = match vm.arg_slot(args, 2) {
-        SlotVal::Nil => None,
-        _ => Some(vm.check_integer(args, 2)?),
+    let raw_i = if vm.arg_slot(args, 2).is_nil() {
+        None
+    } else {
+        Some(vm.check_integer(args, 2)?)
     };
     let mut work = WorkRecorder;
     match utf8_offset(&s, n, raw_i, &mut vm.heap.fuel, &mut work) {
-        Ok(Some(pos)) => vm.results_slots(&[SlotVal::Number(pos as f64)]),
-        Ok(None) => vm.results_slots(&[SlotVal::Nil]),
+        Ok(Some(pos)) => vm.results_slots(&[SlotVal::number(pos as f64)]),
+        Ok(None) => vm.results_slots(&[SlotVal::NIL]),
         Err(err) => Err(utf8_error(vm, args, err)),
     }
 }

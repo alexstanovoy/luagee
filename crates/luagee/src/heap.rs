@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use crate::proto::Proto;
 use crate::table::{Table, WeakMode};
-use crate::value::{Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotVal};
+use crate::value::{
+    Handle, LOCAL_HANDLE_BYTES, LocalHandle, SLOT_BYTES, SlotKind, SlotVal, TAG_CELL, TAG_FUNCTION,
+    TAG_STRING, TAG_TABLE, TAG_THREAD, TAG_USERDATA,
+};
 use crate::vm::{Args, LuaError, Vm};
 use luagee_core::Fuel;
 
@@ -185,7 +188,7 @@ struct PagedArena<T, const PAGE_SIZE: usize> {
 /// interior `PAGE_SIZE` page pinned by a later live object, it transitions in-place to fixed-size `PAGE_SIZE`
 /// pages (`full_pages`) so empty interior pages return to the OS allocator immediately.
 #[derive(Debug)]
-pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128> {
+pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128, const TAG: u16 = TAG_TABLE> {
     owner: u64,
     /// Contiguous slot storage used in flat mode (`len == 0` once paged mode is active).
     flat: Vec<Slot<T>>,
@@ -209,13 +212,13 @@ pub(crate) struct Arena<T, const PAGE_SIZE: usize = 128> {
     flat_retired: u32,
 }
 
-impl<T, const PAGE_SIZE: usize> Default for Arena<T, PAGE_SIZE> {
+impl<T, const PAGE_SIZE: usize, const TAG: u16> Default for Arena<T, PAGE_SIZE, TAG> {
     fn default() -> Self {
         Self::new(0)
     }
 }
 
-impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
+impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     pub(crate) const SHIFT: u32 = PAGE_SIZE.trailing_zeros();
     pub(crate) const PAGE_MASK: usize = PAGE_SIZE - 1;
     const PAGE_HEADER_BYTES: usize = 16;
@@ -658,7 +661,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
                 },
                 generation,
             };
-            LocalHandle::new(generation, idx)
+            LocalHandle::new(TAG, generation, idx)
         } else {
             self.insert_paged(idx, object)
         }
@@ -688,7 +691,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
             generation,
         };
         paged.meta[p].objects += 1;
-        LocalHandle::new(generation, idx)
+        LocalHandle::new(TAG, generation, idx)
     }
 
     /// Whether the next `insert` can reuse an already-allocated free slot without growing any page.
@@ -856,7 +859,24 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     #[inline]
     pub(crate) fn id_at(&self, index: u32) -> LocalHandle {
         let slot = self.slot_ref(index as usize);
-        LocalHandle::new(slot.generation, index)
+        LocalHandle::new(TAG, slot.generation, index)
+    }
+
+    /// Full 32-bit generation of a live internal handle, verifying truncated-generation match.
+    #[inline(always)]
+    pub(crate) fn full_generation(&self, id: LocalHandle) -> u32 {
+        debug_assert_eq!(id.tag(), TAG);
+        let slot = self.slot_ref(id.index() as usize);
+        if (slot.generation as u16) != id.gen16() {
+            stale_internal_handle();
+        }
+        slot.generation
+    }
+
+    /// Promotes a live internal [`LocalHandle`] to a public host [`Handle`] carrying the full 32-bit generation.
+    #[inline(always)]
+    pub(crate) fn full_handle(&self, id: LocalHandle, owner: u64) -> Handle {
+        id.with_full_gen(self.full_generation(id), owner)
     }
 
     /// Whether a slot at `index` is condemned: unmarked (`White`) at or past the sweep cursor during `Phase::Sweeping`.
@@ -881,7 +901,7 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         debug_assert!(index >= self.swept);
         let (object, gen_val) = {
             let slot = self.slot_mut(index);
-            debug_assert_eq!(slot.generation, id.generation());
+            debug_assert_eq!(slot.generation as u16, id.gen16());
             debug_assert_eq!(slot.color, Color::White);
             (
                 slot.object.take().expect("condemned slot holds object"),
@@ -937,8 +957,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Contains zero returning slow-path calls so LLVM keeps hot interpreter state in registers.
     #[inline(always)]
     pub(crate) fn get_flat(&self, id: LocalHandle) -> &T {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = &self.flat[id.index() as usize];
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         match slot.object.as_ref() {
@@ -950,8 +971,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Direct flat-mode write for leaf VM hot loops that already verified `is_flat()`.
     #[inline(always)]
     pub(crate) fn get_flat_mut(&mut self, id: LocalHandle) -> &mut T {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = &mut self.flat[id.index() as usize];
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         match slot.object.as_mut() {
@@ -967,8 +989,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         if FLAT {
             self.get_flat(id)
         } else {
+            debug_assert_eq!(id.tag(), TAG);
             let slot = self.slot_ref_no_tail(id.index() as usize);
-            if slot.generation != id.generation() {
+            if (slot.generation as u16) != id.gen16() {
                 stale_internal_handle();
             }
             match slot.object.as_ref() {
@@ -985,8 +1008,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
         if FLAT {
             self.get_flat_mut(id)
         } else {
+            debug_assert_eq!(id.tag(), TAG);
             let slot = self.slot_mut_no_tail(id.index() as usize);
-            if slot.generation != id.generation() {
+            if (slot.generation as u16) != id.gen16() {
                 stale_internal_handle();
             }
             match slot.object.as_mut() {
@@ -998,8 +1022,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
 
     #[inline(always)]
     pub(crate) fn get(&self, id: LocalHandle) -> &T {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_ref(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         match slot.object.as_ref() {
@@ -1010,8 +1035,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
 
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, id: LocalHandle) -> &mut T {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_mut(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         match slot.object.as_mut() {
@@ -1023,8 +1049,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// GC-tracing read with inline paged lookup so marking large paged heaps avoids per-object call overhead.
     #[inline(always)]
     pub(crate) fn get_gc(&self, id: LocalHandle) -> &T {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_ref_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         match slot.object.as_ref() {
@@ -1036,8 +1063,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Whether an internal live handle has been reached (`Gray` or `Black`).
     #[inline]
     pub(crate) fn is_marked(&self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_ref_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         slot.color != Color::White
@@ -1046,8 +1074,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Whether an internal live handle is fully traced (`Black`).
     #[inline]
     pub(crate) fn is_black(&self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_ref_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         slot.color == Color::Black
@@ -1056,8 +1085,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Transitions `White -> Gray`; returns true only on that transition so each object enters `Heap::gray` at most once.
     #[inline]
     pub(crate) fn mark_gray(&mut self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_mut_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         if slot.color == Color::White {
@@ -1072,8 +1102,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// already `Gray`. Used when an already-black object (a switched coroutine or newly-born function) needs tracing.
     #[inline]
     pub(crate) fn force_gray(&mut self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_mut_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         std::mem::replace(&mut slot.color, Color::Gray) != Color::Gray
@@ -1082,8 +1113,9 @@ impl<T, const PAGE_SIZE: usize> Arena<T, PAGE_SIZE> {
     /// Transitions an internal live handle to `Black`; true when it was not `Black` yet.
     #[inline]
     pub(crate) fn mark_black(&mut self, id: LocalHandle) -> bool {
+        debug_assert_eq!(id.tag(), TAG);
         let slot = self.slot_mut_inline(id.index() as usize);
-        if slot.generation != id.generation() {
+        if (slot.generation as u16) != id.gen16() {
             stale_internal_handle();
         }
         std::mem::replace(&mut slot.color, Color::Black) != Color::Black
@@ -1758,12 +1790,13 @@ impl std::fmt::Debug for NativeFn {
 }
 
 /// Shared upvalue cells of a Lua closure.
-/// Up to two upvalues live inline inside [`Function`] without a separate heap allocation.
+/// Up to three upvalues live inline inside [`Function`] without a separate heap allocation.
 #[derive(Clone, Debug)]
 pub(crate) enum LuaUpvalues {
     Empty,
     One(SlotVal),
     Two([SlotVal; 2]),
+    Three([SlotVal; 3]),
     Heap(Box<[SlotVal]>),
 }
 
@@ -1774,6 +1807,7 @@ impl LuaUpvalues {
             LuaUpvalues::Empty => &[],
             LuaUpvalues::One(v) => std::slice::from_ref(v),
             LuaUpvalues::Two(vs) => vs,
+            LuaUpvalues::Three(vs) => vs,
             LuaUpvalues::Heap(vs) => vs,
         }
     }
@@ -1796,7 +1830,7 @@ impl LuaUpvalues {
     /// Out-of-line counted bytes beyond [`FUNCTION_SIZE`].
     #[inline(always)]
     pub(crate) const fn extra_bytes(count: usize) -> usize {
-        if count <= 2 { 0 } else { count * SLOT_BYTES }
+        if count <= 3 { 0 } else { count * SLOT_BYTES }
     }
 }
 
@@ -1870,16 +1904,16 @@ pub(crate) enum HotArenaMode {
 
 /// The heap.
 pub(crate) struct Heap {
-    pub(crate) strings: Arena<LuaString>,
+    pub(crate) strings: Arena<LuaString, 128, TAG_STRING>,
     /// Open addressing over `strings` by content, linear probing: 0 is empty, else the low 32 bits of the string's
     /// hash above its id + 1 (the hash, so that an entry can move without looking at its string).
     intern: Vec<u64>,
     interned: usize,
-    pub(crate) tables: Arena<Table>,
-    pub(crate) functions: Arena<Function>,
-    pub(crate) userdata: Arena<Userdata>,
-    pub(crate) cells: Arena<SlotVal>,
-    pub(crate) threads: Arena<crate::vm::ThreadState, 64>,
+    pub(crate) tables: Arena<Table, 128, TAG_TABLE>,
+    pub(crate) functions: Arena<Function, 128, TAG_FUNCTION>,
+    pub(crate) userdata: Arena<Userdata, 128, TAG_USERDATA>,
+    pub(crate) cells: Arena<SlotVal, 128, TAG_CELL>,
+    pub(crate) threads: Arena<crate::vm::ThreadState, 64, TAG_THREAD>,
     pub(crate) hasher: KeyHasher,
     /// Live/allocated object bytes plus intern, stacks, protos, and auxiliary buffers (excluding reusable empty arena slots).
     pub(crate) memory: usize,
@@ -2156,7 +2190,10 @@ impl FinalizerQueue {
     }
 
     /// Restores strict reverse creation order when `Lua::close` merges already-pending and newly-separated finalizers.
-    pub(crate) fn sort_by_reverse_creation(&mut self, userdata: &Arena<Userdata>) {
+    pub(crate) fn sort_by_reverse_creation(
+        &mut self,
+        userdata: &Arena<Userdata, 128, TAG_USERDATA>,
+    ) {
         self.items.make_contiguous().sort_unstable_by(|&a, &b| {
             userdata
                 .get(b)
@@ -2457,30 +2494,29 @@ impl Default for EphemeronWaitlist {
 impl EphemeronWaitlist {
     #[inline]
     fn raw_key(value: SlotVal) -> Option<u64> {
-        let (tag, idx) = match value {
-            SlotVal::Table(h) => (u64::from(WAIT_TAG_TABLE), h.index()),
-            SlotVal::Function(h) => (u64::from(WAIT_TAG_FUNCTION), h.index()),
-            SlotVal::Userdata(h) => (u64::from(WAIT_TAG_USERDATA), h.index()),
-            SlotVal::Thread(h) => (u64::from(WAIT_TAG_THREAD), h.index()),
-            SlotVal::Cell(h) => (u64::from(WAIT_TAG_CELL), h.index()),
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::String(_) => {
-                return None;
-            }
+        let tag = match value.tag_u16() {
+            TAG_TABLE => u64::from(WAIT_TAG_TABLE),
+            TAG_FUNCTION => u64::from(WAIT_TAG_FUNCTION),
+            TAG_USERDATA => u64::from(WAIT_TAG_USERDATA),
+            TAG_THREAD => u64::from(WAIT_TAG_THREAD),
+            TAG_CELL => u64::from(WAIT_TAG_CELL),
+            _ => return None,
         };
-        Some((tag << 32) | u64::from(idx))
+        Some((tag << 32) | u64::from(value.raw_bits() as u32))
     }
 
     #[inline]
     fn pack_value(value: SlotVal) -> Option<(u8, u32)> {
-        match value {
-            SlotVal::Table(h) => Some((WAIT_TAG_TABLE, h.index())),
-            SlotVal::Function(h) => Some((WAIT_TAG_FUNCTION, h.index())),
-            SlotVal::Userdata(h) => Some((WAIT_TAG_USERDATA, h.index())),
-            SlotVal::Thread(h) => Some((WAIT_TAG_THREAD, h.index())),
-            SlotVal::Cell(h) => Some((WAIT_TAG_CELL, h.index())),
-            SlotVal::String(h) => Some((WAIT_TAG_STRING, h.index())),
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => None,
-        }
+        let tag = match value.tag_u16() {
+            TAG_TABLE => WAIT_TAG_TABLE,
+            TAG_FUNCTION => WAIT_TAG_FUNCTION,
+            TAG_USERDATA => WAIT_TAG_USERDATA,
+            TAG_THREAD => WAIT_TAG_THREAD,
+            TAG_CELL => WAIT_TAG_CELL,
+            TAG_STRING => WAIT_TAG_STRING,
+            _ => return None,
+        };
+        Some((tag, value.raw_bits() as u32))
     }
 
     #[inline]
@@ -2834,7 +2870,7 @@ pub(crate) const INTERN_ENTRY: usize = 8;
 /// The counted size of a string object beyond its bytes.
 pub(crate) const STRING_OVERHEAD: usize = 32;
 /// The counted size of a function object.
-pub(crate) const FUNCTION_SIZE: usize = 72;
+pub(crate) const FUNCTION_SIZE: usize = 64;
 /// The counted size of a cell.
 pub(crate) const CELL_SIZE: usize = 24;
 /// The counted size of a userdata object (its host data is the host's).
@@ -2853,13 +2889,31 @@ const _: () = {
     assert!(std::mem::size_of::<Slot<Table>>() <= TABLE_SIZE);
 };
 
+#[inline]
+fn hash_slot_key(
+    strings: &Arena<LuaString, 128, TAG_STRING>,
+    hasher: &KeyHasher,
+    key: SlotVal,
+) -> u64 {
+    match key.decode() {
+        SlotKind::String(s) => strings.get(s).hash,
+        SlotKind::Number(n) => hasher.number(n),
+        SlotKind::Boolean(b) => hasher.word(2, u64::from(b)),
+        SlotKind::Table(t) => hasher.word(3, u64::from(t.index())),
+        SlotKind::Function(f) => hasher.word(4, u64::from(f.index())),
+        SlotKind::Userdata(u) => hasher.word(5, u64::from(u.index())),
+        SlotKind::Thread(t) => hasher.word(6, u64::from(t.index())),
+        SlotKind::Nil | SlotKind::Cell(_) => 0,
+    }
+}
+
 /// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has
 /// already passed the slot. `reserve_bytes` is charged upfront (including any side-index growth); `object_bytes` is
 /// the slot's own size.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize>(
-    arena: &mut Arena<T, PAGE_SIZE>,
+pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
+    arena: &mut Arena<T, PAGE_SIZE, TAG>,
     memory: &mut usize,
     gc_alloc: &mut usize,
     arena_slack: &mut usize,
@@ -3196,15 +3250,56 @@ impl Heap {
     /// primitives and interned strings have value semantics and are never collected; collectable objects are alive
     /// iff marked (`Gray` or `Black`). Finalizable userdata remain alive as weak keys while marked for finalization
     /// so their `__gc` finalizers can inspect weak-keyed side tables.
+    /// Converts a live internal [`SlotVal`] to a public host [`Value`], attaching the full 32-bit
+    /// arena generation and interpreter owner identity.
+    #[inline(always)]
+    pub(crate) fn to_value(&self, slot: SlotVal, owner: u64) -> crate::Value {
+        if slot.is_number() {
+            return crate::Value::Number(slot.as_f64_unchecked());
+        }
+        if slot.is_nil() {
+            return crate::Value::Nil;
+        }
+        self.to_value_tagged(slot, owner)
+    }
+
+    #[inline]
+    fn to_value_tagged(&self, slot: SlotVal, owner: u64) -> crate::Value {
+        match slot.decode() {
+            SlotKind::Nil => crate::Value::Nil,
+            SlotKind::Boolean(b) => crate::Value::Boolean(b),
+            SlotKind::Number(n) => crate::Value::Number(n),
+            SlotKind::String(id) => {
+                crate::Value::String(crate::StrId(self.strings.full_handle(id, owner)))
+            }
+            SlotKind::Table(id) => {
+                crate::Value::Table(crate::TableId(self.tables.full_handle(id, owner)))
+            }
+            SlotKind::Function(id) => {
+                crate::Value::Function(crate::FuncId(self.functions.full_handle(id, owner)))
+            }
+            SlotKind::Userdata(id) => {
+                crate::Value::Userdata(crate::UserdataId(self.userdata.full_handle(id, owner)))
+            }
+            SlotKind::Thread(id) => {
+                crate::Value::Thread(crate::ThreadId(self.threads.full_handle(id, owner)))
+            }
+            SlotKind::Cell(_) => unreachable!("captured registers cannot leave the VM"),
+        }
+    }
+
     #[inline]
     pub(crate) fn is_weak_key_alive(&self, value: SlotVal) -> bool {
-        match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) | SlotVal::String(_) => true,
-            SlotVal::Table(t) => self.tables.is_marked(t),
-            SlotVal::Function(f) => self.functions.is_marked(f),
-            SlotVal::Userdata(u) => self.userdata.is_marked(u),
-            SlotVal::Thread(t) => self.threads.is_marked(t),
-            SlotVal::Cell(c) => self.cells.is_marked(c),
+        if !value.is_gc_object() {
+            return true;
+        }
+        match value.decode() {
+            SlotKind::Table(t) => self.tables.is_marked(t),
+            SlotKind::Function(f) => self.functions.is_marked(f),
+            SlotKind::Userdata(u) => self.userdata.is_marked(u),
+            SlotKind::Thread(t) => self.threads.is_marked(t),
+            SlotKind::Cell(c) => self.cells.is_marked(c),
+            _ => true,
         }
     }
 
@@ -3213,25 +3308,27 @@ impl Heap {
     /// weak values (matching Lua 5.1 `iscleared` and LuaJIT `gc_mayclear`).
     #[inline]
     pub(crate) fn is_weak_value_alive(&self, value: SlotVal) -> bool {
-        match value {
-            SlotVal::Userdata(u) => {
-                self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index())
-            }
-            other => self.is_weak_key_alive(other),
+        if let Some(u) = value.as_userdata() {
+            self.userdata.is_marked(u) && !self.userdata.get(u).is_finalized(u.index())
+        } else {
+            self.is_weak_key_alive(value)
         }
     }
 
     /// Whether `value` needs no further marking (either a primitive or an already-marked object/string).
     #[inline]
     pub(crate) fn is_value_marked(&self, value: SlotVal) -> bool {
-        match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => true,
-            SlotVal::String(s) => self.strings.is_marked(s),
-            SlotVal::Table(t) => self.tables.is_marked(t),
-            SlotVal::Function(f) => self.functions.is_marked(f),
-            SlotVal::Userdata(u) => self.userdata.is_marked(u),
-            SlotVal::Thread(t) => self.threads.is_marked(t),
-            SlotVal::Cell(c) => self.cells.is_marked(c),
+        if !value.is_gc_object() {
+            return true;
+        }
+        match value.decode() {
+            SlotKind::String(s) => self.strings.is_marked(s),
+            SlotKind::Table(t) => self.tables.is_marked(t),
+            SlotKind::Function(f) => self.functions.is_marked(f),
+            SlotKind::Userdata(u) => self.userdata.is_marked(u),
+            SlotKind::Thread(t) => self.threads.is_marked(t),
+            SlotKind::Cell(c) => self.cells.is_marked(c),
+            _ => true,
         }
     }
 
@@ -3241,17 +3338,20 @@ impl Heap {
     /// Callers must follow up with `count_gray()` (or use `barrier`).
     #[inline]
     pub(crate) fn gray_value(&mut self, value: SlotVal) -> bool {
-        let marked = match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => return false,
-            SlotVal::String(s) => {
+        if !value.is_gc_object() {
+            return false;
+        }
+        let marked = match value.decode() {
+            SlotKind::String(s) => {
                 self.strings.mark_black(s);
                 return false;
             }
-            SlotVal::Table(t) => self.tables.mark_gray(t),
-            SlotVal::Function(f) => self.functions.mark_gray(f),
-            SlotVal::Cell(c) => self.cells.mark_gray(c),
-            SlotVal::Userdata(u) => self.userdata.mark_gray(u),
-            SlotVal::Thread(t) => self.threads.mark_gray(t),
+            SlotKind::Table(t) => self.tables.mark_gray(t),
+            SlotKind::Function(f) => self.functions.mark_gray(f),
+            SlotKind::Cell(c) => self.cells.mark_gray(c),
+            SlotKind::Userdata(u) => self.userdata.mark_gray(u),
+            SlotKind::Thread(t) => self.threads.mark_gray(t),
+            _ => return false,
         };
         if marked {
             self.gray.push(value);
@@ -3266,12 +3366,12 @@ impl Heap {
     #[inline]
     pub(crate) fn unpack_wait_value(&self, tag: u8, idx: u32) -> SlotVal {
         match tag {
-            WAIT_TAG_TABLE => SlotVal::Table(self.tables.id_at(idx)),
-            WAIT_TAG_FUNCTION => SlotVal::Function(self.functions.id_at(idx)),
-            WAIT_TAG_USERDATA => SlotVal::Userdata(self.userdata.id_at(idx)),
-            WAIT_TAG_THREAD => SlotVal::Thread(self.threads.id_at(idx)),
-            WAIT_TAG_CELL => SlotVal::Cell(self.cells.id_at(idx)),
-            WAIT_TAG_STRING => SlotVal::String(self.strings.id_at(idx)),
+            WAIT_TAG_TABLE => SlotVal::table(self.tables.id_at(idx)),
+            WAIT_TAG_FUNCTION => SlotVal::function(self.functions.id_at(idx)),
+            WAIT_TAG_USERDATA => SlotVal::userdata(self.userdata.id_at(idx)),
+            WAIT_TAG_THREAD => SlotVal::thread(self.threads.id_at(idx)),
+            WAIT_TAG_CELL => SlotVal::cell(self.cells.id_at(idx)),
+            WAIT_TAG_STRING => SlotVal::string(self.strings.id_at(idx)),
             other => unreachable!("invalid ephemeron waitlist tag {other}"),
         }
     }
@@ -3280,7 +3380,7 @@ impl Heap {
     #[inline]
     pub(crate) fn regray_thread(&mut self, id: LocalHandle) {
         if self.threads.force_gray(id) {
-            self.gray.push(SlotVal::Thread(id));
+            self.gray.push(SlotVal::thread(id));
             self.weak_dirty = true;
             self.count_gray();
         }
@@ -3289,14 +3389,17 @@ impl Heap {
     /// Whether `value` is a primitive or already fully traced (`Black`).
     #[inline]
     pub(crate) fn is_black(&self, value: SlotVal) -> bool {
-        match value {
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => true,
-            SlotVal::String(s) => self.strings.is_black(s),
-            SlotVal::Table(t) => self.tables.is_black(t),
-            SlotVal::Function(f) => self.functions.is_black(f),
-            SlotVal::Cell(c) => self.cells.is_black(c),
-            SlotVal::Userdata(u) => self.userdata.is_black(u),
-            SlotVal::Thread(t) => self.threads.is_black(t),
+        if !value.is_gc_object() {
+            return true;
+        }
+        match value.decode() {
+            SlotKind::String(s) => self.strings.is_black(s),
+            SlotKind::Table(t) => self.tables.is_black(t),
+            SlotKind::Function(f) => self.functions.is_black(f),
+            SlotKind::Cell(c) => self.cells.is_black(c),
+            SlotKind::Userdata(u) => self.userdata.is_black(u),
+            SlotKind::Thread(t) => self.threads.is_black(t),
+            _ => true,
         }
     }
 
@@ -3677,7 +3780,7 @@ impl Heap {
         else {
             return false;
         };
-        !self.raw_get(mt, SlotVal::String(gc_name)).is_nil()
+        !self.raw_get(mt, SlotVal::string(gc_name)).is_nil()
     }
 
     /// Commits `staged_finalizers[start..end]`: for each entry that is still unmarked, unfinalized, and has `__gc`,
@@ -3816,7 +3919,7 @@ impl Heap {
     /// Sets a table's metatable (behind the barrier).
     pub(crate) fn set_metatable(&mut self, id: LocalHandle, metatable: Option<LocalHandle>) {
         if let Some(mt) = metatable {
-            self.barrier(SlotVal::Table(mt));
+            self.barrier(SlotVal::table(mt));
         }
         if self.phase == Phase::Marking {
             self.weak_dirty = true;
@@ -3832,7 +3935,7 @@ impl Heap {
         metatable: Option<LocalHandle>,
     ) {
         if let Some(mt) = metatable {
-            self.barrier(SlotVal::Table(mt));
+            self.barrier(SlotVal::table(mt));
             if self.phase == Phase::Marking {
                 self.gc_finalizers_dirty = true;
             }
@@ -3842,7 +3945,7 @@ impl Heap {
 
     /// Sets a userdata's environment table (behind the barrier).
     pub(crate) fn set_userdata_env(&mut self, id: LocalHandle, env: LocalHandle) {
-        self.barrier(SlotVal::Table(env));
+        self.barrier(SlotVal::table(env));
         self.userdata.get_mut(id).env = Some(env);
     }
 
@@ -3885,19 +3988,19 @@ impl Heap {
         });
         let strings = &self.strings;
         self.tables.for_each_mut(|_, table| {
-            table.rehash_in_place(|key| match key {
-                SlotVal::String(s) => strings
+            table.rehash_in_place(|key| match key.decode() {
+                SlotKind::String(s) => strings
                     .try_slot_ref(s.index() as usize)
-                    .filter(|slot| slot.generation == s.generation())
+                    .filter(|slot| (slot.generation as u16) == s.gen16())
                     .and_then(|slot| slot.object.as_ref())
                     .map_or(0, |st| st.hash),
-                SlotVal::Number(n) => hasher.number(n),
-                SlotVal::Boolean(b) => hasher.word(2, u64::from(b)),
-                SlotVal::Table(t) => hasher.word(3, u64::from(t.index())),
-                SlotVal::Function(f) => hasher.word(4, u64::from(f.index())),
-                SlotVal::Userdata(u) => hasher.word(5, u64::from(u.index())),
-                SlotVal::Thread(t) => hasher.word(6, u64::from(t.index())),
-                SlotVal::Nil | SlotVal::Cell(_) => 0,
+                SlotKind::Number(n) => hasher.number(n),
+                SlotKind::Boolean(b) => hasher.word(2, u64::from(b)),
+                SlotKind::Table(t) => hasher.word(3, u64::from(t.index())),
+                SlotKind::Function(f) => hasher.word(4, u64::from(f.index())),
+                SlotKind::Userdata(u) => hasher.word(5, u64::from(u.index())),
+                SlotKind::Thread(t) => hasher.word(6, u64::from(t.index())),
+                SlotKind::Nil | SlotKind::Cell(_) => 0,
             });
         });
         self.ephemerons.rehash(&hasher);
@@ -4075,7 +4178,7 @@ impl Heap {
                 }
             }
             for &ks in keys {
-                self.barrier(SlotVal::String(ks));
+                self.barrier(SlotVal::string(ks));
             }
         }
         Ok(id)
@@ -4102,7 +4205,12 @@ impl Heap {
                 self.memory = self.memory.saturating_add(bytes);
                 self.gc_alloc = self.gc_alloc.saturating_add(bytes);
                 self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-                let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+                let strings = &self.strings;
+                let hasher = &self.hasher;
+                let cloned = self
+                    .tables
+                    .get(src)
+                    .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
                 debug_assert_eq!(
                     cloned.bytes(),
                     bytes,
@@ -4133,7 +4241,12 @@ impl Heap {
             }
             self.memory = self.memory.saturating_add(bytes);
             self.gc_alloc = self.gc_alloc.saturating_add(bytes);
-            let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+            let strings = &self.strings;
+            let hasher = &self.hasher;
+            let cloned = self
+                .tables
+                .get(src)
+                .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
             debug_assert_eq!(
                 cloned.bytes(),
                 bytes,
@@ -4152,7 +4265,12 @@ impl Heap {
                 bytes,
                 TABLE_SIZE,
             )?;
-            let cloned = self.tables.get(src).clone_compact(array_end, live_hash);
+            let strings = &self.strings;
+            let hasher = &self.hasher;
+            let cloned = self
+                .tables
+                .get(src)
+                .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
             debug_assert_eq!(
                 cloned.bytes(),
                 bytes,
@@ -4173,7 +4291,7 @@ impl Heap {
         }
         if self.phase == Phase::Marking {
             if self.tables.force_gray(id) {
-                self.gray.push(SlotVal::Table(id));
+                self.gray.push(SlotVal::table(id));
                 self.weak_dirty = true;
             }
             self.count_gray();
@@ -4192,7 +4310,7 @@ impl Heap {
     pub(crate) fn new_lua_function(
         &mut self,
         upvalue_count: usize,
-        build: impl FnOnce(&Arena<Function>) -> Function,
+        build: impl FnOnce(&Arena<Function, 128, TAG_FUNCTION>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
         let size = FUNCTION_SIZE + LuaUpvalues::extra_bytes(upvalue_count);
         self.alloc_function(size, |functions| {
@@ -4209,7 +4327,7 @@ impl Heap {
     fn alloc_function(
         &mut self,
         size: usize,
-        build: impl FnOnce(&Arena<Function>) -> Function,
+        build: impl FnOnce(&Arena<Function, 128, TAG_FUNCTION>) -> Function,
     ) -> Result<LocalHandle, LuaError> {
         let fast = size == FUNCTION_SIZE
             && self.phase == Phase::Idle
@@ -4267,7 +4385,7 @@ impl Heap {
         // (upvalues, env, and for Lua closures its `proto` constants/source/nested protos and `gc_protos`).
         if self.phase == Phase::Marking {
             if self.functions.force_gray(id) {
-                self.gray.push(SlotVal::Function(id));
+                self.gray.push(SlotVal::function(id));
                 self.weak_dirty = true;
             }
             self.count_gray();
@@ -4376,7 +4494,7 @@ impl Heap {
         }
         self.udata_head = Some(idx);
         if let Some(mt) = metatable {
-            self.barrier(SlotVal::Table(mt));
+            self.barrier(SlotVal::table(mt));
         }
         Ok(id)
     }
@@ -4445,52 +4563,32 @@ impl Heap {
     /// The hash of a table key (not nil, not NaN).
     #[inline]
     pub(crate) fn key_hash(&self, key: SlotVal) -> u64 {
-        match key {
-            SlotVal::String(s) => self.strings.get(s).hash,
-            SlotVal::Number(n) => self.hasher.number(n),
-            SlotVal::Boolean(b) => self.hasher_word(2, u64::from(b)),
-            SlotVal::Table(t) => self.hasher_word(3, u64::from(t.index())),
-            SlotVal::Function(f) => self.hasher_word(4, u64::from(f.index())),
-            SlotVal::Userdata(u) => self.hasher_word(5, u64::from(u.index())),
-            SlotVal::Thread(t) => self.hasher_word(6, u64::from(t.index())),
-            SlotVal::Nil | SlotVal::Cell(_) => 0,
-        }
-    }
-
-    #[inline(always)]
-    fn hasher_word(&self, tag: u8, word: u64) -> u64 {
-        self.hasher.word(tag, word)
+        hash_slot_key(&self.strings, &self.hasher, key)
     }
 
     /// `t[key]` without metamethods.
     #[inline]
     pub(crate) fn raw_get(&self, t: LocalHandle, key: SlotVal) -> SlotVal {
         let table = self.tables.get(t);
-        let hash = match key {
-            SlotVal::Number(n) => {
-                if let Some(idx) = crate::number::to_array_index(n) {
-                    if let Some(&value) = table.array().get(idx) {
-                        return value;
-                    }
+        if let Some(n) = key.as_number() {
+            if let Some(idx) = crate::number::to_array_index(n) {
+                if let Some(&value) = table.array().get(idx) {
+                    return value;
                 }
-                if !table.has_hash() {
-                    return SlotVal::Nil;
-                }
-                self.hasher.number(n)
             }
-            SlotVal::String(s) => {
-                if !table.has_hash() {
-                    return SlotVal::Nil;
-                }
-                self.strings.get(s).hash
+            if !table.has_hash() {
+                return SlotVal::NIL;
             }
-            SlotVal::Nil => return SlotVal::Nil,
-            _ => {
-                if !table.has_hash() {
-                    return SlotVal::Nil;
-                }
-                self.key_hash(key)
-            }
+            let hash = self.hasher.number(n);
+            return table.get_string_with_slot(key, hash).0;
+        }
+        if key.is_nil() || !table.has_hash() {
+            return SlotVal::NIL;
+        }
+        let hash = if let Some(s) = key.as_string() {
+            self.strings.get(s).hash
+        } else {
+            self.key_hash(key)
         };
         table.get_string_with_slot(key, hash).0
     }
@@ -4498,10 +4596,7 @@ impl Heap {
     /// Clears only an existing entry for failed-operation cleanup, with no allocation or structural changes.
     pub(crate) fn clear_existing(&mut self, table: LocalHandle, key: SlotVal) {
         let hash = self.key_hash(key);
-        let cleared_mode = matches!(
-            (key, self.mode_name),
-            (SlotVal::String(k), Some(mode)) if k == mode
-        );
+        let cleared_mode = self.mode_name.is_some_and(|mode| key.eq_handle(mode));
         let mark_weak_dirty = self.phase == Phase::Marking
             && (cleared_mode || self.weak_mode(table) != WeakMode::Strong);
         let tbl = self.tables.get_mut(table);
@@ -4525,30 +4620,31 @@ impl Heap {
         key: SlotVal,
         value: SlotVal,
     ) -> Result<Option<usize>, LuaError> {
-        let (updating_mode, updating_gc) = match key {
-            SlotVal::String(k) => (
+        let (updating_mode, updating_gc) = if let Some(k) = key.as_string() {
+            (
                 Some(k) == self.mode_name,
                 !value.is_nil() && Some(k) == self.gc_name,
-            ),
-            _ => (false, false),
+            )
+        } else {
+            (false, false)
         };
         let new_meta_mode = if updating_mode {
-            match value {
-                SlotVal::String(s) => {
-                    let bytes = self.strings.get(s).bytes.as_ref();
-                    self.fuel
-                        .spend(bytes.len() as u64 / 16)
-                        .map_err(LuaError::Limit)?;
-                    WeakMode::from_bytes(bytes)
-                }
-                _ => WeakMode::Strong,
+            if let Some(s) = value.as_string() {
+                let bytes = self.strings.get(s).bytes.as_ref();
+                self.fuel
+                    .spend(bytes.len() as u64 / 16)
+                    .map_err(LuaError::Limit)?;
+                WeakMode::from_bytes(bytes)
+            } else {
+                WeakMode::Strong
             }
         } else {
             WeakMode::Strong
         };
-        let hash = match key {
-            SlotVal::Number(number) => WriteHash::Number(number),
-            _ => WriteHash::Ready(self.key_hash(key)),
+        let hash = if let Some(number) = key.as_number() {
+            WriteHash::Number(number)
+        } else {
+            WriteHash::Ready(self.key_hash(key))
         };
         let hasher = self.hasher;
         let mark_weak_dirty = self.phase == Phase::Marking
@@ -4580,6 +4676,7 @@ impl Heap {
             Ok(())
         };
         let old_array_len = self.tables.get(t).array().len();
+        let strings = &self.strings;
         let (slot, freed) = self.tables.get_mut(t).set_with_refund(
             key,
             || match hash {
@@ -4588,6 +4685,7 @@ impl Heap {
             },
             value,
             &hasher,
+            |k| hash_slot_key(strings, &hasher, k),
             &mut budget,
         )?;
         if freed > 0 {

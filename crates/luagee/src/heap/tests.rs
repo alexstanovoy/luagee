@@ -253,13 +253,15 @@ fn exhausted_generations_retire_the_slot_instead_of_reusing_old_handles() {
     arena.end_sweep(0);
     arena.slot_mut(original.index() as usize).generation = u32::MAX - 1;
     let last = arena.insert(29);
-    assert_eq!(last.generation(), u32::MAX);
+    let last_handle = arena.full_handle(last, 0);
+    assert_eq!(last_handle.generation(), u32::MAX);
+    assert_eq!(last.gen16(), u32::MAX as u16);
     arena.begin_collection();
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
     arena.end_sweep(0);
     let replacement = arena.insert(41);
     assert_ne!(last.index(), replacement.index());
-    assert!(arena.try_get(last.with_owner(0), Phase::Idle).is_none());
+    assert!(arena.try_get(last_handle, Phase::Idle).is_none());
 }
 
 #[test]
@@ -270,6 +272,7 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
         handles.push(arena.insert(i));
     }
     let victim = handles[300];
+    let victim_handle = arena.full_handle(victim, 1);
     arena.begin_collection();
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
     assert!(arena.reclaim_work(false).is_some());
@@ -279,9 +282,9 @@ fn shrinking_arena_reclaims_capacity_without_reusing_stale_generations() {
     assert_eq!(arena.free.capacity(), 0);
     for i in 0..512 {
         let fresh = arena.insert(i);
-        assert!(fresh.generation() > victim.generation());
+        assert!(arena.full_generation(fresh) > victim_handle.generation());
     }
-    assert!(arena.try_get(victim.with_owner(1), Phase::Idle).is_none());
+    assert!(arena.try_get(victim_handle, Phase::Idle).is_none());
 }
 
 #[test]
@@ -291,96 +294,54 @@ fn try_get_rejects_condemned_slots_only_during_sweeping() {
     let dead_early = arena.insert(20);
     let kept_late = arena.insert(30);
     let dead_late = arena.insert(40);
+    let kept_early_h = arena.full_handle(kept_early, 1);
+    let dead_early_h = arena.full_handle(dead_early, 1);
+    let kept_late_h = arena.full_handle(kept_late, 1);
+    let dead_late_h = arena.full_handle(dead_late, 1);
 
     arena.begin_collection();
     arena.mark_black(kept_early);
     arena.mark_black(kept_late);
 
     // During Marking, nothing is swept yet: even unmarked slots remain visible.
-    assert_eq!(
-        arena.try_get(dead_early.with_owner(1), Phase::Marking),
-        Some(&20)
-    );
-    assert_eq!(
-        arena.try_get(dead_late.with_owner(1), Phase::Marking),
-        Some(&40)
-    );
+    assert_eq!(arena.try_get(dead_early_h, Phase::Marking), Some(&20));
+    assert_eq!(arena.try_get(dead_late_h, Phase::Marking), Some(&40));
 
     // At the start of Sweeping (cursor = 0): unmarked slots are condemned, marked slots are live.
+    assert_eq!(arena.try_get(kept_early_h, Phase::Sweeping), Some(&10));
+    assert_eq!(arena.try_get(dead_early_h, Phase::Sweeping), None);
+    assert_eq!(arena.try_get_mut(dead_late_h, Phase::Sweeping), None);
     assert_eq!(
-        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
-        Some(&10)
-    );
-    assert_eq!(
-        arena.try_get(dead_early.with_owner(1), Phase::Sweeping),
-        None
-    );
-    assert_eq!(
-        arena.try_get_mut(dead_late.with_owner(1), Phase::Sweeping),
-        None
-    );
-    assert_eq!(
-        arena.try_get_mut(kept_late.with_owner(1), Phase::Sweeping),
+        arena.try_get_mut(kept_late_h, Phase::Sweeping),
         Some(&mut 30)
     );
 
     // Sweep the first two slots (cursor = 2): kept_early was swept (unmarked now, < cursor -> live),
     // dead_early was freed, kept_late is still marked (>= cursor -> live), dead_late is still condemned.
     arena.sweep(2, |_| 0, |_, _| {});
-    assert_eq!(
-        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
-        Some(&10)
-    );
-    assert_eq!(
-        arena.try_get(dead_early.with_owner(1), Phase::Sweeping),
-        None
-    );
-    assert_eq!(
-        arena.try_get(kept_late.with_owner(1), Phase::Sweeping),
-        Some(&30)
-    );
-    assert_eq!(
-        arena.try_get(dead_late.with_owner(1), Phase::Sweeping),
-        None
-    );
+    assert_eq!(arena.try_get(kept_early_h, Phase::Sweeping), Some(&10));
+    assert_eq!(arena.try_get(dead_early_h, Phase::Sweeping), None);
+    assert_eq!(arena.try_get(kept_late_h, Phase::Sweeping), Some(&30));
+    assert_eq!(arena.try_get(dead_late_h, Phase::Sweeping), None);
 
     // New slot reusing dead_early (< cursor, born unmarked) and new slot pushed at end (>= cursor, born marked) are both live.
     let born_below = arena.insert(50);
+    let born_below_h = arena.full_handle(born_below, 1);
     assert!((born_below.index() as usize) < arena.swept_cursor());
-    assert_eq!(
-        arena.try_get(born_below.with_owner(1), Phase::Sweeping),
-        Some(&50)
-    );
+    assert_eq!(arena.try_get(born_below_h, Phase::Sweeping), Some(&50));
     let born_above = arena.insert(60);
+    let born_above_h = arena.full_handle(born_above, 1);
     assert!((born_above.index() as usize) >= arena.swept_cursor());
-    assert_eq!(
-        arena.try_get(born_above.with_owner(1), Phase::Sweeping),
-        Some(&60)
-    );
+    assert_eq!(arena.try_get(born_above_h, Phase::Sweeping), Some(&60));
 
     // Finish sweeping this arena (swept = usize::MAX): all surviving/new objects remain live even while other arenas sweep.
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
     arena.end_sweep(0);
-    assert_eq!(
-        arena.try_get(kept_early.with_owner(1), Phase::Sweeping),
-        Some(&10)
-    );
-    assert_eq!(
-        arena.try_get(kept_late.with_owner(1), Phase::Sweeping),
-        Some(&30)
-    );
-    assert_eq!(
-        arena.try_get(born_below.with_owner(1), Phase::Sweeping),
-        Some(&50)
-    );
-    assert_eq!(
-        arena.try_get(born_above.with_owner(1), Phase::Sweeping),
-        Some(&60)
-    );
-    assert_eq!(
-        arena.try_get(dead_late.with_owner(1), Phase::Sweeping),
-        None
-    );
+    assert_eq!(arena.try_get(kept_early_h, Phase::Sweeping), Some(&10));
+    assert_eq!(arena.try_get(kept_late_h, Phase::Sweeping), Some(&30));
+    assert_eq!(arena.try_get(born_below_h, Phase::Sweeping), Some(&50));
+    assert_eq!(arena.try_get(born_above_h, Phase::Sweeping), Some(&60));
+    assert_eq!(arena.try_get(dead_late_h, Phase::Sweeping), None);
 }
 
 #[test]
@@ -389,6 +350,7 @@ fn shrinking_an_arena_reclaims_interior_empty_pages_pinned_by_a_live_tail() {
     let handles: Vec<_> = (0..1024).map(|value| arena.insert(value)).collect();
     let tail_live = handles[1023];
     let interior_victim = handles[100];
+    let interior_victim_h = arena.full_handle(interior_victim, 1);
     arena.begin_collection();
     arena.mark_black(tail_live);
     arena.sweep(usize::MAX, |_| 0, |_, _| {});
@@ -402,13 +364,9 @@ fn shrinking_an_arena_reclaims_interior_empty_pages_pinned_by_a_live_tail() {
     // Re-allocating reuses interior page 0 with strictly higher generation than `interior_victim`.
     for i in 0..128 {
         let fresh = arena.insert(10_000 + i);
-        assert!(fresh.generation() > interior_victim.generation());
+        assert!(arena.full_generation(fresh) > interior_victim_h.generation());
     }
-    assert!(
-        arena
-            .try_get(interior_victim.with_owner(1), Phase::Idle)
-            .is_none()
-    );
+    assert!(arena.try_get(interior_victim_h, Phase::Idle).is_none());
     assert_eq!(*arena.get(tail_live), 1023);
 }
 
@@ -420,8 +378,28 @@ fn reused_arena_slot() -> (Arena<i32>, super::LocalHandle) {
     arena.end_sweep(0);
     let live = arena.insert(7);
     assert_eq!(stale.index(), live.index());
-    assert_ne!(stale.generation(), live.generation());
+    assert_ne!(stale.gen16(), live.gen16());
     (arena, stale)
+}
+
+#[test]
+fn generation_wraparound_at_65536_preserves_full_host_handle_and_local_access() {
+    let mut arena = Arena::<i32>::new(7);
+    let first = arena.insert(11);
+    let first_h = arena.full_handle(first, 7);
+    arena.begin_collection();
+    arena.sweep(usize::MAX, |_| 0, |_, _| {});
+    arena.end_sweep(0);
+    arena.slot_mut(first.index() as usize).generation = 65_535;
+    let wrapped = arena.insert(22);
+    assert_eq!(wrapped.index(), first.index());
+    assert_eq!(wrapped.gen16(), 0);
+    assert_eq!(arena.full_generation(wrapped), 65_536);
+    assert_eq!(*arena.get(wrapped), 22);
+    let wrapped_h = arena.full_handle(wrapped, 7);
+    assert_eq!(wrapped_h.generation(), 65_536);
+    assert_eq!(arena.try_get(wrapped_h, Phase::Idle), Some(&22));
+    assert_eq!(arena.try_get(first_h, Phase::Idle), None);
 }
 
 #[test]
@@ -470,9 +448,10 @@ fn vm_hash_storage_writes_keep_the_numeric_hash_counter_connected() {
         .expect("compile");
     NUMERIC_HASHES.with(|count| count.set(0));
     lua.call(function, &[]).expect("hash writes");
+    // 1000 inserts + 4+8+16+32+64+128+256+512 = 1020 rehashes on compact 24-byte entries.
     assert_eq!(
         NUMERIC_HASHES.with(std::cell::Cell::get),
-        1000,
+        2020,
         "a disconnected counter cannot make the no-hashing test pass vacuously"
     );
 }
@@ -752,7 +731,7 @@ fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
     let mut pending_bytes = 0;
     let mut staged_bytes = 0;
     for index in 0..20 {
-        let id = LocalHandle::new(1, index);
+        let id = LocalHandle::new(crate::value::TAG_USERDATA, 1, index);
         heap.finalizers.push_back(id);
         heap.staged_finalizers.push(id);
 
@@ -773,7 +752,7 @@ fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
     for index in 0..20 {
         assert_eq!(
             heap.finalizers.pop_front(),
-            Some(LocalHandle::new(1, index))
+            Some(LocalHandle::new(crate::value::TAG_USERDATA, 1, index))
         );
     }
     assert_eq!(heap.finalizers.release_bytes(), pending_bytes);
@@ -790,14 +769,14 @@ fn userdata_sweep_reuses_the_penultimate_generation_and_retires_the_last() {
     let mut heap = Heap::new(1 << 20, [1, 2], 1);
     heap.userdata.min_generation = u32::MAX - 2;
     let first = heap.new_userdata(Box::new(()), None).expect("userdata");
-    assert_eq!(first.generation(), u32::MAX - 1);
+    assert_eq!(heap.userdata.full_generation(first), u32::MAX - 1);
     heap.userdata.begin_collection();
     assert_eq!(heap.sweep_userdata(1), (0, 1, 1));
     heap.userdata.end_sweep(super::USERDATA_SIZE);
 
     let last = heap.new_userdata(Box::new(()), None).expect("slot reuse");
     assert_eq!(last.index(), first.index());
-    assert_eq!(last.generation(), u32::MAX);
+    assert_eq!(heap.userdata.full_generation(last), u32::MAX);
     heap.userdata.begin_collection();
     assert_eq!(heap.sweep_userdata(1), (0, 1, 1));
     heap.userdata.end_sweep(super::USERDATA_SIZE);

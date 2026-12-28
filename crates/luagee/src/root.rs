@@ -1,20 +1,44 @@
 //! Host-held GC roots, addressed by interpreter, slot, and generation.
 
+use std::num::NonZeroU64;
+
 use crate::heap::Heap;
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::SlotVal;
 use crate::{Limit, LuaError};
+
+/// Internal 8-byte root handle with full 32-bit generation and 32-bit slot index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct RootHandle(NonZeroU64);
+
+impl RootHandle {
+    #[inline(always)]
+    fn new(generation: u32, index: u32) -> Self {
+        let packed = (u64::from(generation) << 32) | u64::from(index);
+        Self(NonZeroU64::new(packed).expect("root generation is nonzero"))
+    }
+
+    #[inline(always)]
+    fn index(self) -> u32 {
+        self.0.get() as u32
+    }
+
+    #[inline(always)]
+    fn generation(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
+}
 
 /// A root allocated by [`Vm::alloc_root`](crate::Vm::alloc_root).
 /// Copies refer to the same root until it is freed. A freed ID cannot affect a later root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RootId {
     pub(crate) owner: u64,
-    pub(crate) local: LocalHandle,
+    pub(crate) local: RootHandle,
 }
 
 const OCCUPIED: u32 = u32::MAX;
 const END_OF_FREE_LIST: u32 = u32::MAX - 1;
-const ROOT_SLOT_BYTES: usize = 24;
+const ROOT_SLOT_BYTES: usize = 16;
 
 struct RootSlot {
     value: SlotVal,
@@ -39,7 +63,7 @@ impl RootSlots {
         &mut self,
         heap: &mut Heap,
         value: SlotVal,
-    ) -> Result<LocalHandle, LuaError> {
+    ) -> Result<RootHandle, LuaError> {
         let (index, generation) = if let Some(index) = self.free_head {
             let entry = &mut self.slots[index as usize];
             debug_assert!(entry.next_free != OCCUPIED && entry.generation < u32::MAX);
@@ -78,25 +102,25 @@ impl RootSlots {
         self.live += 1;
         self.highest_generation = self.highest_generation.max(generation);
         heap.barrier(value);
-        Ok(LocalHandle::new(generation, index))
+        Ok(RootHandle::new(generation, index))
     }
 
-    pub(crate) fn get_mut(&mut self, id: LocalHandle) -> Option<&mut SlotVal> {
+    pub(crate) fn get_mut(&mut self, id: RootHandle) -> Option<&mut SlotVal> {
         self.entry_mut(id).map(|entry| &mut entry.value)
     }
 
-    fn entry_mut(&mut self, id: LocalHandle) -> Option<&mut RootSlot> {
+    fn entry_mut(&mut self, id: RootHandle) -> Option<&mut RootSlot> {
         self.slots
             .get_mut(id.index() as usize)
             .filter(|entry| entry.next_free == OCCUPIED && entry.generation == id.generation())
     }
 
-    pub(crate) fn free(&mut self, id: LocalHandle) {
+    pub(crate) fn free(&mut self, id: RootHandle) {
         let next = self.free_head.unwrap_or(END_OF_FREE_LIST);
         let Some(entry) = self.entry_mut(id) else {
             return;
         };
-        entry.value = SlotVal::Nil;
+        entry.value = SlotVal::NIL;
         if entry.generation == u32::MAX {
             // Keep this slot retired so its old IDs can never be reused.
             entry.next_free = END_OF_FREE_LIST;
@@ -142,19 +166,19 @@ mod tests {
     fn a_retired_slot_does_not_exhaust_the_generation_of_new_slots() {
         let mut heap = Heap::new(1 << 20, [17, 19], 1);
         let mut roots = RootSlots::default();
-        let first = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        let first = roots.alloc(&mut heap, SlotVal::NIL).unwrap();
         roots.slots[0].generation = u32::MAX - 1;
         roots.highest_generation = u32::MAX - 1;
-        roots.free(LocalHandle::new(u32::MAX - 1, first.index()));
+        roots.free(RootHandle::new(u32::MAX - 1, first.index()));
         roots.shrink_empty();
 
-        let last = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
-        assert_eq!(last, LocalHandle::new(u32::MAX, first.index()));
+        let last = roots.alloc(&mut heap, SlotVal::NIL).unwrap();
+        assert_eq!(last, RootHandle::new(u32::MAX, first.index()));
         roots.free(last);
-        let fresh = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        let fresh = roots.alloc(&mut heap, SlotVal::NIL).unwrap();
         assert_ne!(fresh.index(), last.index());
         roots.free(fresh);
-        let recycled = roots.alloc(&mut heap, SlotVal::Nil).unwrap();
+        let recycled = roots.alloc(&mut heap, SlotVal::NIL).unwrap();
         assert_eq!(recycled.index(), fresh.index());
         assert_ne!(recycled, fresh);
         assert!(roots.get_mut(first).is_none());

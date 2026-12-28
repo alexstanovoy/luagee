@@ -65,7 +65,7 @@ pub(crate) fn compile_chunk(
         let attempt = compile_chunk_once(vm, source, name, chunk);
         match attempt {
             Err(LuaError::Limit(Limit::Memory)) => {
-                if !vm.oom_retry_step(&[SlotVal::String(name)], &mut stage)? {
+                if !vm.oom_retry_step(&[SlotVal::string(name)], &mut stage)? {
                     return Err(LuaError::Limit(Limit::Memory));
                 }
             }
@@ -122,7 +122,7 @@ fn compile_chunk_once(
         }
     };
     vm.heap.record_swept_delta(charged_protos);
-    Ok(Ok(SlotVal::Function(id)))
+    Ok(Ok(SlotVal::function(id)))
 }
 
 impl Lua {
@@ -262,7 +262,7 @@ impl Lua {
             let compiled = vm
                 .new_string_slot(format!("@{chunk}").as_bytes())
                 .and_then(|name| {
-                    let SlotVal::String(name) = name else {
+                    let Some(name) = name.as_string() else {
                         unreachable!("new_string_slot returns a string")
                     };
                     crate::stdlib::compile_source(vm, source, name, chunk, 0)
@@ -356,7 +356,7 @@ impl Lua {
                 if let LuaError::Runtime(thrown) = &error {
                     let (price, bytes) = match thrown.value {
                         Value::String(message) => {
-                            let length = vm.heap.string(message.0.to_local()).len();
+                            let length = vm.heap.string(message.to_local()).len();
                             (length as u64 / 16, length)
                         }
                         Value::Number(n) => (crate::number::default_format_fuel(n), 0),
@@ -394,7 +394,7 @@ impl Lua {
             let owner = vm.owner;
             Ok(vm.stack[slot..slot + count]
                 .iter()
-                .map(|&v| v.to_value(owner))
+                .map(|&v| vm.heap.to_value(v, owner))
                 .collect())
         })
     }
@@ -419,7 +419,7 @@ impl Lua {
                     let owner = vm.owner;
                     Ok(vm.stack[slot..slot + count]
                         .iter()
-                        .map(|&v| v.to_value(owner))
+                        .map(|&v| vm.heap.to_value(v, owner))
                         .collect())
                 })
                 .map_err(|e| to_error(Some(vm), e));
@@ -667,7 +667,7 @@ impl Lua {
             let Value::Function(id) = function else {
                 return Err(vm.error("Lua function expected"));
             };
-            if !vm.set_function_env(id.0.to_local(), env.0.to_local()) {
+            if !vm.set_function_env(id.to_local(), env.to_local()) {
                 return Err(vm.error("cannot change environment of native function"));
             }
             Ok(())
@@ -710,7 +710,7 @@ impl Lua {
             vm.charge_fuel(crate::vm::ALLOCATION_FUEL)?;
             let meta_local = vm.validate_opt_table(metatable)?;
             let id = vm.heap.new_userdata(data, meta_local)?;
-            Ok(vm.to_value(SlotVal::Userdata(id)))
+            Ok(vm.to_value(SlotVal::userdata(id)))
         })
     }
 
@@ -859,7 +859,7 @@ fn to_error(vm: Option<&Vm>, error: LuaError) -> Error {
                 value, traceback, ..
             } = *thrown;
             let message = match (vm, value) {
-                (Some(vm), Value::String(s)) => text(vm, s.0.to_local()),
+                (Some(vm), Value::String(s)) => text(vm, s.to_local()),
                 (Some(_), Value::Number(n)) => crate::number::format(n),
                 (_, Value::Nil) => "nil".to_owned(),
                 (_, other) => format!("(error object is a {} value)", other.type_name()),

@@ -61,20 +61,20 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
         ],
         &[],
     )?;
-    vm.set_field(table, "pi", SlotVal::Number(std::f64::consts::PI))?;
-    vm.set_field(table, "huge", SlotVal::Number(f64::INFINITY))?;
+    vm.set_field(table, "pi", SlotVal::number(std::f64::consts::PI))?;
+    vm.set_field(table, "huge", SlotVal::number(f64::INFINITY))?;
     Ok(table)
 }
 
 fn unary(vm: &mut Vm, args: Args, f: fn(f64) -> f64) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
-    vm.results_slots(&[SlotVal::Number(f(x))])
+    vm.results_slots(&[SlotVal::canonical_number(f(x))])
 }
 
 #[inline(always)]
 fn unary_by_mode(vm: &mut Vm, args: Args, f: fn(MathMode, f64) -> f64) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
-    vm.results_slots(&[SlotVal::Number(f(vm.limits.math_mode, x))])
+    vm.results_slots(&[SlotVal::canonical_number(f(vm.limits.math_mode, x))])
 }
 
 fn binary_by_mode(
@@ -84,45 +84,49 @@ fn binary_by_mode(
 ) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(f(vm.limits.math_mode, a, b))])
+    vm.results_slots(&[SlotVal::canonical_number(f(vm.limits.math_mode, a, b))])
 }
 
 fn fmod(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let a = vm.check_number(args, 0)?;
     let b = vm.check_number(args, 1)?;
     vm.charge_fuel(fuel::math_fmod(a, b))?;
-    vm.results_slots(&[SlotVal::Number(math::fmod(a, b))])
+    vm.results_slots(&[SlotVal::canonical_number(math::fmod(a, b))])
 }
 
 fn log(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
-    let base = match vm.arg_slot(args, 1) {
-        SlotVal::Nil => None,
-        _ => Some(vm.check_number(args, 1)?),
+    let base = if vm.arg_slot(args, 1).is_nil() {
+        None
+    } else {
+        Some(vm.check_number(args, 1)?)
     };
     let value = core_math::log_with_base(vm.limits.math_mode, x, base);
-    vm.results_slots(&[SlotVal::Number(value)])
+    vm.results_slots(&[SlotVal::canonical_number(value)])
 }
 
 fn modf(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
     let (integer, fraction) = math::modf(x);
-    vm.results_slots(&[SlotVal::Number(integer), SlotVal::Number(fraction)])
+    vm.results_slots(&[
+        SlotVal::canonical_number(integer),
+        SlotVal::canonical_number(fraction),
+    ])
 }
 
 fn frexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = vm.check_number(args, 0)?;
     let (mantissa, exponent) = math::frexp(x);
     vm.results_slots(&[
-        SlotVal::Number(mantissa),
-        SlotVal::Number(f64::from(exponent)),
+        SlotVal::canonical_number(mantissa),
+        SlotVal::number(f64::from(exponent)),
     ])
 }
 
 fn ldexp(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let m = vm.check_number(args, 0)?;
     let e = vm.check_integer(args, 1)?;
-    vm.results_slots(&[SlotVal::Number(core_math::ldexp_clamped(m, e))])
+    vm.results_slots(&[SlotVal::canonical_number(core_math::ldexp_clamped(m, e))])
 }
 
 fn extremum(vm: &mut Vm, args: Args, combine: fn(f64, f64) -> f64) -> Result<usize, LuaError> {
@@ -131,7 +135,7 @@ fn extremum(vm: &mut Vm, args: Args, combine: fn(f64, f64) -> f64) -> Result<usi
     for i in 1..args.count {
         best = combine(best, vm.check_number(args, i)?);
     }
-    vm.results_slots(&[SlotVal::Number(best)])
+    vm.results_slots(&[SlotVal::canonical_number(best)])
 }
 
 fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -149,7 +153,7 @@ fn random(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         }
         _ => return Err(vm.error(core_math::ERR_WRONG_ARGS)),
     };
-    vm.results_slots(&[SlotVal::Number(value)])
+    vm.results_slots(&[SlotVal::canonical_number(value)])
 }
 
 fn randomseed(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use crate::Limit;
 use crate::heap::{Function, Heap, Partial, Phase, StagedWeakClear};
 use crate::table::{Table, WeakMode};
-use crate::value::{LocalHandle, SLOT_BYTES, SlotVal};
+use crate::value::{LocalHandle, SLOT_BYTES, SlotKind, SlotVal};
 
 use super::{
     CONT_BYTES, CallSite, Continuation, FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress,
@@ -137,7 +137,7 @@ impl Vm {
         }
         if new_bytes > old_bytes {
             let delta = new_bytes - old_bytes;
-            self.retry_oom_roots(&[SlotVal::Userdata(id)], |vm| vm.heap.charge(delta))?;
+            self.retry_oom_roots(&[SlotVal::userdata(id)], |vm| vm.heap.charge(delta))?;
             let already_swept = self.heap.phase == Phase::Sweeping
                 && (self.heap.userdata.is_sweep_done()
                     || (id.index() as usize) < self.heap.userdata.swept_cursor());
@@ -580,13 +580,13 @@ impl Vm {
     /// their number, nil registers too: paid first, and only what can hold other values is grayed.
     /// Returns `true` iff at least one non-string object transitioned `White -> Gray`.
     fn push_roots(&mut self) -> Result<bool, LuaError> {
-        let fixed = self.names.all().map(SlotVal::String);
+        let fixed = self.names.all().map(SlotVal::string);
         let registry = [
-            Some(SlotVal::Table(self.globals)),
-            Some(SlotVal::Table(self.loaded)),
-            self.string_meta.map(SlotVal::Table),
-            Some(SlotVal::Thread(self.main)),
-            Some(SlotVal::Thread(self.current)),
+            Some(SlotVal::table(self.globals)),
+            Some(SlotVal::table(self.loaded)),
+            self.string_meta.map(SlotVal::table),
+            Some(SlotVal::thread(self.main)),
+            Some(SlotVal::thread(self.current)),
         ];
         let root_finalizers_len = self.gc_commit_base.unwrap_or(self.heap.finalizers.len());
         let roots = self.stack.len()
@@ -623,7 +623,7 @@ impl Vm {
         }
         for idx in 0..root_finalizers_len {
             if let Some(id) = self.heap.finalizers.get(idx) {
-                marked_any |= self.heap.gray_value(SlotVal::Userdata(id));
+                marked_any |= self.heap.gray_value(SlotVal::userdata(id));
             }
         }
         marked_any |= Self::push_frames(&self.frames, &mut self.heap);
@@ -642,7 +642,7 @@ impl Vm {
     fn push_frames(frames: &[Frame], heap: &mut Heap) -> bool {
         let mut marked_any = false;
         for frame in frames {
-            marked_any |= heap.gray_value(SlotVal::Function(frame.function));
+            marked_any |= heap.gray_value(SlotVal::function(frame.function));
         }
         marked_any
     }
@@ -713,7 +713,9 @@ impl Vm {
     /// their full `live_objects` runway.
     pub(crate) fn next_runway(&self, live_objects: usize) -> usize {
         if self.gc_stress == GcStress::Off {
-            let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values {
+            let near_cap = self.heap.cap <= live_objects.saturating_add(live_objects / 2);
+            let tight_cap = near_cap && self.heap.total_memory() > self.heap.cap / 2;
+            let divisor = if self.heap.has_any_gc || self.heap.has_any_weak_values || tight_cap {
                 8
             } else {
                 4
@@ -725,7 +727,7 @@ impl Vm {
             let spare = self.heap.cap.saturating_sub(self.heap.total_memory());
             if spare > target {
                 target
-            } else if self.heap.cap > live_objects.saturating_add(live_objects / 2) {
+            } else if !near_cap {
                 target.min(spare).max(floor)
             } else {
                 floor
@@ -859,7 +861,7 @@ impl Vm {
                                 let (key, value) = heap.tables.get_gc(id).entry(index);
                                 if !value.is_nil() {
                                     heap.gray_value(key);
-                                    if matches!(value, SlotVal::String(_)) {
+                                    if value.is_string() {
                                         heap.gray_value(value);
                                     }
                                 }
@@ -892,7 +894,7 @@ impl Vm {
                             // Only string values (value semantics) are kept strongly; collectable values stay weak.
                             for index in from..end {
                                 let value = heap.tables.get_gc(id).array()[index];
-                                if matches!(value, SlotVal::String(_)) {
+                                if value.is_string() {
                                     heap.gray_value(value);
                                 }
                             }
@@ -962,7 +964,7 @@ impl Vm {
                         }
                         child.visited.store(epoch, Ordering::Relaxed);
                         self.gc_protos += child.bytes();
-                        self.heap.gray_value(SlotVal::String(child.source));
+                        self.heap.gray_value(SlotVal::string(child.source));
                         work += 1;
                         if !child.constants.is_empty() || !child.protos.is_empty() {
                             if child_idx < proto.protos.len() {
@@ -1270,7 +1272,7 @@ impl Vm {
             crate::work::visit(crate::work::Work::Collector, step);
             for idx in gray_next..gray_next + step {
                 if let Some(id) = self.heap.finalizers.get(idx) {
-                    self.heap.gray_value(SlotVal::Userdata(id));
+                    self.heap.gray_value(SlotVal::userdata(id));
                 }
             }
             gray_next += step;
@@ -1304,7 +1306,7 @@ impl Vm {
                 write += 1;
             } else {
                 if self.heap.tables.force_gray(id) {
-                    self.heap.gray.push(SlotVal::Table(id));
+                    self.heap.gray.push(SlotVal::table(id));
                 }
                 regrayed = true;
             }
@@ -1323,7 +1325,7 @@ impl Vm {
                 WeakMode::Both => self.heap.weak.push(WeakMode::Both, id),
                 WeakMode::Strong | WeakMode::Values => {
                     if self.heap.tables.force_gray(id) {
-                        self.heap.gray.push(SlotVal::Table(id));
+                        self.heap.gray.push(SlotVal::table(id));
                     }
                     regrayed = true;
                 }
@@ -1343,7 +1345,7 @@ impl Vm {
                 WeakMode::Both => self.heap.weak.push(WeakMode::Both, id),
                 WeakMode::Strong | WeakMode::Keys => {
                     if self.heap.tables.force_gray(id) {
-                        self.heap.gray.push(SlotVal::Table(id));
+                        self.heap.gray.push(SlotVal::table(id));
                     }
                     regrayed = true;
                 }
@@ -1475,7 +1477,7 @@ impl Vm {
                     continue;
                 }
                 if self.heap.is_weak_key_alive(key) {
-                    if let SlotVal::String(ks) = key {
+                    if let Some(ks) = key.as_string() {
                         self.heap.strings.mark_black(ks);
                     }
                     if self.heap.gray_value(value) {
@@ -1597,7 +1599,7 @@ impl Vm {
                             index: idx as u32,
                             flags: 0,
                         });
-                    } else if let SlotVal::String(s) = value {
+                    } else if let Some(s) = value.as_string() {
                         self.heap.strings.mark_black(s);
                     }
                 }
@@ -1634,7 +1636,7 @@ impl Vm {
                                     index: idx as u32,
                                     flags: 1,
                                 });
-                            } else if let SlotVal::String(s) = value {
+                            } else if let Some(s) = value.as_string() {
                                 self.heap.strings.mark_black(s);
                             }
                         }
@@ -1648,9 +1650,9 @@ impl Vm {
                             let k_alive = self.heap.is_weak_key_alive(key);
                             let v_alive = self.heap.is_weak_value_alive(value);
                             if !k_alive || !v_alive {
-                                let key_marked = match key {
-                                    SlotVal::String(s) => self.heap.strings.is_marked(s),
-                                    _ => k_alive,
+                                let key_marked = match key.as_string() {
+                                    Some(s) => self.heap.strings.is_marked(s),
+                                    None => k_alive,
                                 };
                                 self.heap.staged_weak_clears.push(StagedWeakClear {
                                     table: table_id,
@@ -1658,10 +1660,10 @@ impl Vm {
                                     flags: 1 | if !key_marked { 2 } else { 0 },
                                 });
                             } else {
-                                if let SlotVal::String(s) = key {
+                                if let Some(s) = key.as_string() {
                                     self.heap.strings.mark_black(s);
                                 }
-                                if let SlotVal::String(s) = value {
+                                if let Some(s) = value.as_string() {
                                     self.heap.strings.mark_black(s);
                                 }
                             }
@@ -2230,8 +2232,8 @@ impl Vm {
     /// Looks up the current `__gc` metamethod on `ud`'s metatable (fresh at invocation time, matching Lua 5.1 / LuaJIT).
     fn finalizer_metamethod(&self, ud: LocalHandle) -> SlotVal {
         match self.heap.userdata.get(ud).metatable {
-            Some(mt) => self.heap.raw_get(mt, SlotVal::String(self.names.gc)),
-            None => SlotVal::Nil,
+            Some(mt) => self.heap.raw_get(mt, SlotVal::string(self.names.gc)),
+            None => SlotVal::NIL,
         }
     }
 
@@ -2271,7 +2273,7 @@ impl Vm {
         let saved_conts = self.conts.len();
         let saved_site = self.call_site;
         self.stack.push(tm);
-        self.stack.push(SlotVal::Userdata(ud));
+        self.stack.push(SlotVal::userdata(ud));
         let result = self.call_value_as(saved_slot, 1, CallSite::Native);
         self.call_site = saved_site;
         match result {
@@ -2304,9 +2306,9 @@ impl Vm {
     /// Marks one value `Black` and grays what it refers to; returns the work it was (0 for a value already `Black`).
     pub(super) fn trace(&mut self, value: SlotVal) -> usize {
         let heap = &mut self.heap;
-        match value {
-            SlotVal::String(s) => usize::from(heap.strings.mark_black(s)),
-            SlotVal::Table(t) => {
+        match value.decode() {
+            SlotKind::String(s) => usize::from(heap.strings.mark_black(s)),
+            SlotKind::Table(t) => {
                 if !heap.tables.mark_black(t) {
                     return 0;
                 }
@@ -2315,7 +2317,7 @@ impl Vm {
                     (table.metatable, table.entry_count(), table.array().len())
                 };
                 if let Some(mt) = mt {
-                    heap.gray_value(SlotVal::Table(mt));
+                    heap.gray_value(SlotVal::table(mt));
                 }
                 let mode = heap.weak_mode(t);
                 match mode {
@@ -2353,7 +2355,7 @@ impl Vm {
                 }
                 1
             }
-            SlotVal::Function(f) => {
+            SlotKind::Function(f) => {
                 if !heap.functions.mark_black(f) {
                     return 0;
                 }
@@ -2374,11 +2376,11 @@ impl Vm {
                             };
                             heap.gray_value(uv);
                         }
-                        heap.gray_value(SlotVal::Table(env));
+                        heap.gray_value(SlotVal::table(env));
                         let proto_work = if let Some(proto) = proto {
                             proto.visited.store(self.gc_epoch, Ordering::Relaxed);
                             self.gc_protos += proto.bytes();
-                            heap.gray_value(SlotVal::String(proto.source));
+                            heap.gray_value(SlotVal::string(proto.source));
                             if !proto.constants.is_empty() || !proto.protos.is_empty() {
                                 heap.partial = Some(Partial::Proto {
                                     proto,
@@ -2406,7 +2408,7 @@ impl Vm {
                     }
                 }
             }
-            SlotVal::Cell(c) => {
+            SlotKind::Cell(c) => {
                 if !heap.cells.mark_black(c) {
                     return 0;
                 }
@@ -2414,7 +2416,7 @@ impl Vm {
                 heap.gray_value(inner);
                 1
             }
-            SlotVal::Userdata(u) => {
+            SlotKind::Userdata(u) => {
                 if !heap.userdata.mark_black(u) {
                     return 0;
                 }
@@ -2427,10 +2429,10 @@ impl Vm {
                     (ud.metatable, ud.env, extra)
                 };
                 if let Some(mt) = mt {
-                    heap.gray_value(SlotVal::Table(mt));
+                    heap.gray_value(SlotVal::table(mt));
                 }
                 if let Some(env) = env {
-                    heap.gray_value(SlotVal::Table(env));
+                    heap.gray_value(SlotVal::table(env));
                 }
                 let mut work = 1;
                 if let Some(roots) = extra {
@@ -2441,7 +2443,7 @@ impl Vm {
                 }
                 work
             }
-            SlotVal::Thread(t) => {
+            SlotKind::Thread(t) => {
                 if !heap.threads.mark_black(t) {
                     return 0;
                 }
@@ -2459,11 +2461,11 @@ impl Vm {
                     )
                 };
                 if let Some(env) = env {
-                    heap.gray_value(SlotVal::Table(env));
+                    heap.gray_value(SlotVal::table(env));
                 }
                 for i in 0..frame_count {
                     let function = heap.threads.get(t).frames[i].function;
-                    heap.gray_value(SlotVal::Function(function));
+                    heap.gray_value(SlotVal::function(function));
                 }
                 let mut cont_work = 0;
                 for i in 0..cont_count {
@@ -2480,7 +2482,7 @@ impl Vm {
                 });
                 1 + frame_count + cont_work
             }
-            SlotVal::Nil | SlotVal::Boolean(_) | SlotVal::Number(_) => 0,
+            SlotKind::Nil | SlotKind::Boolean(_) | SlotKind::Number(_) => 0,
         }
     }
 }
@@ -2536,7 +2538,7 @@ mod tests {
             panic!("expected two Lua functions");
         };
         let frame = Frame {
-            function: body.0.to_local(),
+            function: body.to_local(),
             pc: 0,
             base: 1,
             slot: 0,
@@ -2553,7 +2555,7 @@ mod tests {
             ContKind::Protect {
                 slot: 1,
                 want: 1,
-                handler: SlotVal::Function(handler.0.to_local()),
+                handler: SlotVal::function(handler.to_local()),
             },
         )];
         let vm = lua.vm();
@@ -2959,7 +2961,7 @@ mod tests {
                     Value::Number(n) => format!("{n:?}"),
                     Value::String(s) => format!(
                         "str:{:?}",
-                        String::from_utf8_lossy(lua.vm().heap.string(s.0.to_local()))
+                        String::from_utf8_lossy(lua.vm().heap.string(s.to_local()))
                     ),
                     other => format!("{other:?}"),
                 })

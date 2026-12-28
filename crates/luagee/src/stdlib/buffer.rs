@@ -16,7 +16,7 @@ use super::wire::{
     encode_table_header, format_bad_concat, format_bad_put_value, format_cannot_serialize,
 };
 use crate::number;
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::{LocalHandle, SlotKind, SlotVal};
 use crate::vm::{Args, LuaError, Vm, VmBuf};
 use crate::{Limit, work};
 use luagee_core::fuel;
@@ -82,12 +82,12 @@ impl StringBuffer {
     /// GC roots held inside this buffer (`dict_str`, `dict_mt`, and any COW string anchor).
     pub(crate) fn gc_roots(&self) -> [Option<SlotVal>; 3] {
         let cow = match self.backing {
-            Backing::Cow { handle, .. } => Some(SlotVal::String(handle)),
+            Backing::Cow { handle, .. } => Some(SlotVal::string(handle)),
             Backing::Owned(_) => None,
         };
         [
-            self.dict_str.map(SlotVal::Table),
-            self.dict_mt.map(SlotVal::Table),
+            self.dict_str.map(SlotVal::table),
+            self.dict_mt.map(SlotVal::table),
             cow,
         ]
     }
@@ -95,8 +95,8 @@ impl StringBuffer {
 
 /// Registers the lazy `package.preload["string.buffer"]` module loader if `package.preload` is available.
 pub(super) fn register_preload(vm: &mut Vm) -> Result<(), LuaError> {
-    if let SlotVal::Table(package) = vm.get_field(vm.loaded, "package")? {
-        if let SlotVal::Table(preload) = vm.get_field(package, "preload")? {
+    if let Some(package) = vm.get_field(vm.loaded, "package")?.as_table() {
+        if let Some(preload) = vm.get_field(package, "preload")?.as_table() {
             let loader = vm.native("string.buffer", load_module, Vec::new())?;
             vm.set_field(preload, "string.buffer", loader)?;
         }
@@ -108,7 +108,7 @@ pub(super) fn register_preload(vm: &mut Vm) -> Result<(), LuaError> {
 fn load_module(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     let mut vm = vm.root_guard();
     let mt = vm.allocate_table_priced(0, 16, 0)?;
-    vm.push_root(SlotVal::Table(mt))?;
+    vm.push_root(SlotVal::table(mt))?;
     let tostring_fn = vm.native("tostring", method_tostring, Vec::new())?;
     vm.push_root(tostring_fn)?;
     for (name, f) in [
@@ -130,23 +130,21 @@ fn load_module(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     vm.set_field(mt, "__tostring", tostring_fn)?;
     let mt_name = vm.intern_string_value(b"buffer")?;
     vm.set_field(mt, "__metatable", mt_name)?;
-    vm.set_field(mt, "__index", SlotVal::Table(mt))?;
+    vm.set_field(mt, "__index", SlotVal::table(mt))?;
 
     let module = vm.allocate_table_priced(0, 3, 0)?;
-    vm.push_root(SlotVal::Table(module))?;
-    let new_fn = vm.native("new", buffer_new, vec![SlotVal::Table(mt)])?;
+    vm.push_root(SlotVal::table(module))?;
+    let new_fn = vm.native("new", buffer_new, vec![SlotVal::table(mt)])?;
     vm.set_field(module, "new", new_fn)?;
     vm.register(module, "encode", buffer_encode)?;
     vm.register(module, "decode", buffer_decode)?;
-    vm.results_slots(&[SlotVal::Table(module)])
+    vm.results_slots(&[SlotVal::table(module)])
 }
 
 // --- argument helpers ----------------------------------------------------------------------------------------
 
 fn is_buffer(vm: &Vm, value: SlotVal) -> Option<LocalHandle> {
-    let SlotVal::Userdata(id) = value else {
-        return None;
-    };
+    let id = value.as_userdata()?;
     vm.heap
         .userdata
         .get(id)
@@ -184,16 +182,16 @@ fn buf_mut(vm: &mut Vm, id: LocalHandle) -> &mut StringBuffer {
 /// Strict LuaJIT `lj_lib_checkstrx`: requires an actual string without number coercion.
 fn check_strict_string(vm: &mut Vm, args: Args, i: usize) -> Result<LocalHandle, LuaError> {
     vm.check_args(args)?;
-    match vm.arg_slot(args, i) {
-        SlotVal::String(s) => Ok(s),
-        _ => Err(vm.arg_type_error(args, i, "string")),
+    match vm.arg_slot(args, i).as_string() {
+        Some(s) => Ok(s),
+        None => Err(vm.arg_type_error(args, i, "string")),
     }
 }
 
 /// Strict LuaJIT `lj_lib_checkintrange`: requires an actual number in `[0, MAX_SIZE]` without string coercion.
 fn check_size(vm: &mut Vm, args: Args, i: usize) -> Result<usize, LuaError> {
     vm.check_args(args)?;
-    let SlotVal::Number(n) = vm.arg_slot(args, i) else {
+    let Some(n) = vm.arg_slot(args, i).as_number() else {
         return Err(vm.arg_type_error(args, i, "number"));
     };
     wire::check_size(n).map_err(|msg| vm.arg_error(args, i, msg))
@@ -292,7 +290,7 @@ fn buf_prepare_write(vm: &mut Vm, id: LocalHandle, added: usize) -> Result<(), L
     // If doubling crosses the remaining memory ceiling, fall back to exact `required_live` (retrying after
     // emergency GC when needed) so writes near the memory cap succeed whenever the exact size fits.
     let target_cap = new_cap;
-    let new_cap = vm.retry_oom_rooted(SlotVal::Userdata(id), |vm| {
+    let new_cap = vm.retry_oom_rooted(SlotVal::userdata(id), |vm| {
         let room = vm.heap.room_to_ceiling();
         let want_delta = target_cap.saturating_sub(cur_cap);
         let chosen = if want_delta > room {
@@ -416,22 +414,22 @@ fn prepare_dict(
     vm.charge_fuel(fuel::buffer_dict_header(len))?;
     let mut vm = vm.root_guard();
     let dst = vm.allocate_table_priced(len, len, 0)?;
-    vm.push_root(SlotVal::Table(dst))?;
+    vm.push_root(SlotVal::table(dst))?;
     for i in 1..=len {
         vm.charge_fuel(1)?;
         let val = vm.heap.tables.get(src).get_int(i as i64, &vm.heap.hasher);
         let valid = if expect_tables {
-            matches!(val, SlotVal::Table(_))
+            val.is_table()
         } else {
-            matches!(val, SlotVal::String(_))
+            val.is_string()
         };
         if valid {
-            vm.raw_set_checked(dst, SlotVal::Number(i as f64), val)?;
-            if vm.heap.raw_get(dst, val) == SlotVal::Nil {
-                vm.raw_set_checked(dst, val, SlotVal::Number((i - 1) as f64))?;
+            vm.raw_set_checked(dst, SlotVal::number(i as f64), val)?;
+            if vm.heap.raw_get(dst, val).is_nil() {
+                vm.raw_set_checked(dst, val, SlotVal::number((i - 1) as f64))?;
             }
-        } else if val == SlotVal::Boolean(false) {
-            vm.raw_set_checked(dst, SlotVal::Number(i as f64), SlotVal::Boolean(false))?;
+        } else if val == SlotVal::FALSE {
+            vm.raw_set_checked(dst, SlotVal::number(i as f64), SlotVal::FALSE)?;
         } else {
             return Err(vm.error(wire::ERR_BAD_OPTIONS));
         }
@@ -440,14 +438,14 @@ fn prepare_dict(
 }
 
 fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::Table(mt) = vm.native_upvalue(args, 0) else {
+    let Some(mt) = vm.native_upvalue(args, 0).as_table() else {
         unreachable!("buffer.new holds buffer metatable")
     };
     let mut size: usize = 0;
     let mut opt_arg: usize = 0;
-    if args.count > 0 && !matches!(vm.arg_slot(args, 0), SlotVal::Table(_)) {
+    if args.count > 0 && !vm.arg_slot(args, 0).is_table() {
         opt_arg = 1;
-        if vm.arg_slot(args, 0) != SlotVal::Nil {
+        if !vm.arg_slot(args, 0).is_nil() {
             size = check_size(vm, args, 0)?;
         }
     }
@@ -456,17 +454,17 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let mut dict_mt = None;
     if opt_arg < args.count {
         let options = vm.check_table_local(args, opt_arg)?;
-        vm.push_root(SlotVal::Table(options))?;
-        if let SlotVal::Table(dict) = vm.get_field(options, "dict")? {
+        vm.push_root(SlotVal::table(options))?;
+        if let Some(dict) = vm.get_field(options, "dict")?.as_table() {
             dict_str = prepare_dict(&mut vm, dict, false)?;
             if let Some(d) = dict_str {
-                vm.push_root(SlotVal::Table(d))?;
+                vm.push_root(SlotVal::table(d))?;
             }
         }
-        if let SlotVal::Table(mt_dict) = vm.get_field(options, "metatable")? {
+        if let Some(mt_dict) = vm.get_field(options, "metatable")?.as_table() {
             dict_mt = prepare_dict(&mut vm, mt_dict, true)?;
             if let Some(d) = dict_mt {
-                vm.push_root(SlotVal::Table(d))?;
+                vm.push_root(SlotVal::table(d))?;
             }
         }
     }
@@ -486,12 +484,12 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         )
     })?;
     if let Some(d) = dict_str {
-        vm.heap.barrier(SlotVal::Table(d));
+        vm.heap.barrier(SlotVal::table(d));
     }
     if let Some(d) = dict_mt {
-        vm.heap.barrier(SlotVal::Table(d));
+        vm.heap.barrier(SlotVal::table(d));
     }
-    vm.push_root(SlotVal::Userdata(ud))?;
+    vm.push_root(SlotVal::userdata(ud))?;
 
     if cap > 0 {
         let new_total = BUFFER_BASE_BYTES
@@ -503,7 +501,7 @@ fn buffer_new(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         buf.charged_cap = cap;
     }
 
-    vm.results_slots(&[SlotVal::Userdata(ud)])
+    vm.results_slots(&[SlotVal::userdata(ud)])
 }
 
 fn buffer_encode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -531,7 +529,7 @@ fn buffer_decode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn method_free(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     buf_free_backing(vm, id)?;
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_reset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -545,7 +543,7 @@ fn method_reset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     buf.read = 0;
     buf.write = 0;
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_skip(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -564,7 +562,7 @@ fn method_skip(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         buf.read = 0;
         buf.write = 0;
     }
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_set(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -584,26 +582,26 @@ fn method_set(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         buf.write = len;
         buf.charged_cap = 0;
     }
-    vm.heap.barrier(SlotVal::String(str_id));
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.heap.barrier(SlotVal::string(str_id));
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Userdata(id))?;
+    vm.push_root(SlotVal::userdata(id))?;
     for arg in 1..args.count {
         vm.charge_fuel(1)?;
         let mut value = vm.arg_slot(args, arg);
         let mut tried_tostring = false;
         loop {
-            match value {
-                SlotVal::String(s) => {
+            match value.decode() {
+                SlotKind::String(s) => {
                     let bytes = vm.heap.string_arc(s);
                     buf_append_bytes(&mut vm, id, &bytes)?;
                     break;
                 }
-                SlotVal::Number(n) => {
+                SlotKind::Number(n) => {
                     let mut tmp = [0u8; 24];
                     if let Some(bytes) = number::format_int_bytes(n, &mut tmp) {
                         buf_append_bytes(&mut vm, id, bytes)?;
@@ -613,7 +611,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     }
                     break;
                 }
-                SlotVal::Userdata(_) if is_buffer(&vm, value).is_some() => {
+                SlotKind::Userdata(_) if is_buffer(&vm, value).is_some() => {
                     let other_id = is_buffer(&vm, value).expect("checked buffer");
                     if other_id == id {
                         return Err(vm.arg_error(args, arg, wire::ERR_PUT_SELF));
@@ -629,7 +627,7 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                         if let Some((arc, read)) = cow {
                             buf_append_bytes(&mut vm, id, &arc[read..read + other_len])?;
                         } else {
-                            let mut vm = vm.oom_root_guard(&[SlotVal::Userdata(other_id)]);
+                            let mut vm = vm.oom_root_guard(&[SlotVal::userdata(other_id)]);
                             vm.charge_fuel(fuel::copy_bytes(other_len))?;
                             work::visit(work::Work::Bytes, other_len);
                             buf_prepare_write(&mut vm, id, other_len)?;
@@ -664,18 +662,18 @@ fn method_put(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             }
         }
     }
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_putf(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Userdata(id))?;
+    vm.push_root(SlotVal::userdata(id))?;
     vm.with_buf(|vm, out| {
         super::string::format_into(vm, args, 1, out)?;
         buf_append_bytes(vm, id, out.as_slice())
     })?;
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_get(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -685,7 +683,7 @@ fn method_get(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         return Err(vm.error(wire::ERR_TOO_MANY_RESULTS));
     }
     let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Userdata(id))?;
+    vm.push_root(SlotVal::userdata(id))?;
     if args.count <= 1 {
         let len = buf_ref(&vm, id).len();
         let s = buf_slice_to_string(&mut vm, id, 0, len)?;
@@ -703,9 +701,10 @@ fn method_get(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     for arg in 1..args.count {
         vm.charge_fuel(1)?;
-        let want = match vm.arg_slot(args, arg) {
-            SlotVal::Nil => usize::MAX,
-            _ => check_size(&mut vm, args, arg)?,
+        let want = if vm.arg_slot(args, arg).is_nil() {
+            usize::MAX
+        } else {
+            check_size(&mut vm, args, arg)?
         };
         let avail = buf_ref(&vm, id).len();
         let take = want.min(avail);
@@ -734,15 +733,14 @@ fn method_tostring(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 fn method_len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let id = check_buffer(vm, args, 0)?;
     let len = buf_ref(vm, id).len();
-    vm.results_slots(&[SlotVal::Number(len as f64)])
+    vm.results_slots(&[SlotVal::number(len as f64)])
 }
 
 fn method_concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let left = vm.arg_slot(args, 0);
     let right = vm.arg_slot(args, 1);
-    let is_concat_operand = |vm: &Vm, v: SlotVal| {
-        matches!(v, SlotVal::String(_) | SlotVal::Number(_)) || is_buffer(vm, v).is_some()
-    };
+    let is_concat_operand =
+        |vm: &Vm, v: SlotVal| v.is_string() || v.is_number() || is_buffer(vm, v).is_some();
     if !is_concat_operand(vm, left) {
         let handler = vm.metamethod(left, vm.names.concat);
         if !handler.is_nil() {
@@ -817,7 +815,7 @@ fn method_encode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         buf.write = target_write;
         return Err(err);
     }
-    vm.results_slots(&[SlotVal::Userdata(id)])
+    vm.results_slots(&[SlotVal::userdata(id)])
 }
 
 fn method_decode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -827,7 +825,7 @@ fn method_decode(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         (buf.dict_str, buf.dict_mt, buf.read, buf.write, buf.is_cow())
     };
     let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Userdata(id))?;
+    vm.push_root(SlotVal::userdata(id))?;
     let (value, new_pos) = if is_cow {
         let arc = match &buf_ref(&vm, id).backing {
             Backing::Cow { bytes, .. } => bytes.clone(),
@@ -931,17 +929,17 @@ fn serialize_put(
     depth: u32,
 ) -> Result<(), LuaError> {
     vm.charge_fuel(1)?;
-    match value {
-        SlotVal::Nil => sink.write_byte(vm, wire::TAG_NIL as u8),
-        SlotVal::Boolean(false) => sink.write_byte(vm, wire::TAG_FALSE as u8),
-        SlotVal::Boolean(true) => sink.write_byte(vm, wire::TAG_TRUE as u8),
-        SlotVal::Number(n) => sink.write_bytes(vm, &encode_number(n)),
-        SlotVal::String(s) => write_string(vm, sink, s),
-        SlotVal::Table(t) => {
+    match value.decode() {
+        SlotKind::Nil => sink.write_byte(vm, wire::TAG_NIL as u8),
+        SlotKind::Boolean(false) => sink.write_byte(vm, wire::TAG_FALSE as u8),
+        SlotKind::Boolean(true) => sink.write_byte(vm, wire::TAG_TRUE as u8),
+        SlotKind::Number(n) => sink.write_bytes(vm, &encode_number(n)),
+        SlotKind::String(s) => write_string(vm, sink, s),
+        SlotKind::Table(t) => {
             if depth == 0 {
                 return Err(vm.error(wire::ERR_TOO_DEEP));
             }
-            let mut vm = vm.oom_root_guard(&[SlotVal::Table(t)]);
+            let mut vm = vm.oom_root_guard(&[SlotVal::table(t)]);
             let next_depth = depth - 1;
             let affordable = vm.heap.fuel.affordable(fuel::VALUES_PER_FUEL);
             let Some((array_end, live_hash, visited)) = vm.heap.table(t).live_shape(affordable)
@@ -952,7 +950,7 @@ fn serialize_put(
 
             // Metatable dictionary tag (if the table's metatable is whitelisted in `dict_mt`).
             if let (Some(dmt), Some(mt)) = (dict_mt, vm.heap.table(t).metatable) {
-                if let SlotVal::Number(idx) = vm.heap.raw_get(dmt, SlotVal::Table(mt)) {
+                if let Some(idx) = vm.heap.raw_get(dmt, SlotVal::table(mt)).as_number() {
                     let (ref_bytes, count) = encode_dict_ref(wire::TAG_DICT_META, idx as u32);
                     sink.write_bytes(&mut vm, &ref_bytes[..count])?;
                 }
@@ -978,8 +976,9 @@ fn serialize_put(
                     }
                     {
                         let mut vm = vm.oom_root_guard(&[v]);
-                        if let (Some(dstr), SlotVal::String(ks)) = (dict_str, k) {
-                            if let SlotVal::Number(idx) = vm.heap.raw_get(dstr, SlotVal::String(ks))
+                        if let (Some(dstr), Some(ks)) = (dict_str, k.as_string()) {
+                            if let Some(idx) =
+                                vm.heap.raw_get(dstr, SlotVal::string(ks)).as_number()
                             {
                                 let (ref_bytes, count) =
                                     encode_dict_ref(wire::TAG_DICT_STR, idx as u32);
@@ -996,7 +995,7 @@ fn serialize_put(
             }
             Ok(())
         }
-        other => Err(vm.error(format_cannot_serialize(other.type_name()))),
+        _ => Err(vm.error(format_cannot_serialize(value.type_name()))),
     }
 }
 
@@ -1010,10 +1009,10 @@ fn serialize_get(
 ) -> Result<SlotVal, LuaError> {
     vm.charge_fuel(1)?;
     match decode_token(input, pos, depth).map_err(|e| vm.error(e.message()))? {
-        WireToken::Nil => Ok(SlotVal::Nil),
-        WireToken::False => Ok(SlotVal::Boolean(false)),
-        WireToken::True => Ok(SlotVal::Boolean(true)),
-        WireToken::Number(n) => Ok(SlotVal::Number(n)),
+        WireToken::Nil => Ok(SlotVal::NIL),
+        WireToken::False => Ok(SlotVal::FALSE),
+        WireToken::True => Ok(SlotVal::TRUE),
+        WireToken::Number(n) => Ok(SlotVal::canonical_number(n)),
         WireToken::String(slice) => {
             vm.charge_fuel(fuel::copy_bytes(slice.len()))?;
             work::visit(work::Work::Bytes, slice.len());
@@ -1022,7 +1021,7 @@ fn serialize_get(
         WireToken::DictStr(one_based) => {
             if let Some(dstr) = dict_str {
                 let val = vm.heap.tables.get(dstr).get_int(one_based, &vm.heap.hasher);
-                if matches!(val, SlotVal::String(_)) {
+                if val.is_string() {
                     return Ok(val);
                 }
             }
@@ -1030,12 +1029,13 @@ fn serialize_get(
         }
         WireToken::DictMeta(one_based) => {
             let mt = dict_mt
-                .and_then(
-                    |dmt| match vm.heap.tables.get(dmt).get_int(one_based, &vm.heap.hasher) {
-                        SlotVal::Table(t) => Some(t),
-                        _ => None,
-                    },
-                )
+                .and_then(|dmt| {
+                    vm.heap
+                        .tables
+                        .get(dmt)
+                        .get_int(one_based, &vm.heap.hasher)
+                        .as_table()
+                })
                 .ok_or_else(|| vm.error(WireError::BadDictIndex(one_based).message()))?;
             let header = decode_table_after_meta(input, pos).map_err(|e| vm.error(e.message()))?;
             deserialize_table(
@@ -1067,7 +1067,7 @@ fn deserialize_table(
     next_depth: u32,
 ) -> Result<SlotVal, LuaError> {
     let table = {
-        let root = mt.map_or(SlotVal::Nil, SlotVal::Table);
+        let root = mt.map_or(SlotVal::NIL, SlotVal::table);
         let mut vm = vm.oom_root_guard(&[root]);
         vm.allocate_table(header.alloc_array, header.alloc_hash)?
     };
@@ -1075,34 +1075,34 @@ fn deserialize_table(
         vm.heap.set_metatable(table, Some(mt_table));
     }
     let mut vm = vm.root_guard();
-    vm.push_root(SlotVal::Table(table))?;
+    vm.push_root(SlotVal::table(table))?;
     if header.items > 0 {
         for i in header.first..header.items {
             let elem = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
             if !elem.is_nil() {
-                vm.raw_set_checked(table, SlotVal::Number(i as f64), elem)?;
+                vm.raw_set_checked(table, SlotVal::number(i as f64), elem)?;
             }
         }
     }
     if header.keys > 0 {
-        let key_slot = vm.push_root(SlotVal::Nil)?;
+        let key_slot = vm.push_root(SlotVal::NIL)?;
         for _ in 0..header.keys {
             let key = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
             vm.set_root(key_slot, key);
             if key.is_nil() {
                 return Err(vm.error(wire::ERR_NIL_KEY));
             }
-            if matches!(key, SlotVal::Number(n) if n.is_nan()) {
+            if key.as_number().is_some_and(f64::is_nan) {
                 return Err(vm.error(wire::ERR_NAN_KEY));
             }
-            if vm.heap.raw_get(table, key) != SlotVal::Nil {
+            if !vm.heap.raw_get(table, key).is_nil() {
                 return Err(vm.error(wire::ERR_DUPLICATE_KEY));
             }
             let val = serialize_get(&mut vm, input, pos, dict_str, dict_mt, next_depth)?;
             vm.raw_set_checked(table, key, val)?;
         }
     }
-    Ok(SlotVal::Table(table))
+    Ok(SlotVal::table(table))
 }
 
 #[cfg(test)]

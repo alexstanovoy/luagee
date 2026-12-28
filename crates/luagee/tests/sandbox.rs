@@ -245,7 +245,7 @@ fn table_move_destination_growth_is_accounted_under_the_memory_limit() {
     .expect("source fits");
     let ended = lua.exec(
         "move",
-        b"for i=1,8 do table.move(source,1,1024,-100000*i,destination) end",
+        b"for i=1,16 do table.move(source,1,1024,-100000*i,destination) end",
     );
     assert!(
         matches!(ended, Err(Error::Limit(Limit::Memory))),

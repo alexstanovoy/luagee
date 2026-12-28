@@ -47,7 +47,7 @@ impl Vm {
         let result = if count > 0 {
             self.stack[slot]
         } else {
-            SlotVal::Nil
+            SlotVal::NIL
         };
         self.stack.truncate(slot);
         Ok(result)
@@ -185,7 +185,7 @@ impl Vm {
     ) -> Result<(LocalHandle, usize), LuaError> {
         for count in (count..).take(100) {
             let value = self.stack[slot];
-            if let SlotVal::Function(f) = value {
+            if let Some(f) = value.as_function() {
                 return Ok((f, count));
             }
             let handler = self.metamethod(value, self.names.call);
@@ -364,7 +364,7 @@ impl Vm {
         let target_len = caller_top.max(result_top);
         if self.stack.len() >= target_len {
             if slot + kept < target_len {
-                self.stack[slot + kept..target_len].fill(SlotVal::Nil);
+                self.stack[slot + kept..target_len].fill(SlotVal::NIL);
             }
             self.stack.truncate(target_len);
         } else {
@@ -483,12 +483,12 @@ impl Vm {
 
     /// The upvalues (cells) and closure data for the native being called: its own upvalues.
     pub(crate) fn native_upvalue(&self, args: Args, i: usize) -> SlotVal {
-        let SlotVal::Function(f) = self.stack[args.base - 1] else {
-            return SlotVal::Nil;
+        let Some(f) = self.stack[args.base - 1].as_function() else {
+            return SlotVal::NIL;
         };
         match self.heap.functions.get(f) {
-            Function::Native { upvalues, .. } => upvalues.get(i).copied().unwrap_or(SlotVal::Nil),
-            Function::Lua { .. } => SlotVal::Nil,
+            Function::Native { upvalues, .. } => upvalues.get(i).copied().unwrap_or(SlotVal::NIL),
+            Function::Lua { .. } => SlotVal::NIL,
         }
     }
 
@@ -522,32 +522,32 @@ impl Vm {
         let vararg = proto.vararg;
         let given = count.min(params);
         let first = slot + 1;
-        let fn_root = SlotVal::Function(function);
+        let fn_root = SlotVal::function(function);
         let (base, varargs) = if !vararg {
             let needed = first + usize::from(registers);
             let filled = first + given;
             if needed <= self.stack.len() {
                 if filled < needed {
-                    self.stack[filled..needed].fill(SlotVal::Nil);
+                    self.stack[filled..needed].fill(SlotVal::NIL);
                 }
                 self.stack.truncate(needed);
             } else {
                 self.reserve_stack_rooted(needed, &[fn_root])?;
                 self.stack.truncate(filled);
-                self.stack.resize(needed, SlotVal::Nil);
+                self.stack.resize(needed, SlotVal::NIL);
             }
             (first, (0, 0))
         } else {
             let base = first + count;
             let needed = base + usize::from(registers).max(given);
             self.reserve_stack_rooted(needed, &[fn_root])?;
-            self.stack.resize(base + given, SlotVal::Nil);
+            self.stack.resize(base + given, SlotVal::NIL);
             for i in 0..given {
                 self.stack[base + i] = self.stack[first + i];
             }
             self.stack.truncate(base + given);
             self.stack
-                .resize(base + usize::from(registers), SlotVal::Nil);
+                .resize(base + usize::from(registers), SlotVal::NIL);
             (
                 base,
                 (first + params.min(count), count.saturating_sub(params)),
@@ -722,7 +722,7 @@ impl Vm {
         match self.protect(|vm| vm.call_meta(handler, &[error])) {
             Ok(Ok(value)) => Ok((value, false)),
             Ok(Err(_)) => Ok((
-                SlotVal::String(self.intern_bytes(b"error in error handling")?),
+                SlotVal::string(self.intern_bytes(b"error in error handling")?),
                 true,
             )),
             Err(limit) => Err(limit),
@@ -734,7 +734,7 @@ impl Vm {
         &mut self,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<Result<T, SlotVal>, LuaError> {
-        self.protect_with(SlotVal::Nil, f)
+        self.protect_with(SlotVal::NIL, f)
     }
 
     /// [`protect`](Self::protect) with a message handler, which runs on the error before the failed call's frames
@@ -783,7 +783,7 @@ impl Vm {
     fn finish_protected(&mut self, slot: usize, value: SlotVal, want: i32) -> Result<(), LuaError> {
         self.reserve_stack_rooted(slot + 2, &[value])?;
         self.stack.truncate(slot);
-        self.stack.push(SlotVal::Boolean(false));
+        self.stack.push(SlotVal::FALSE);
         self.stack.push(value);
         self.place_results(slot, 2, slot, want)?;
         let has_waiting_cont = self.conts.len() > self.exec_cont_base

@@ -32,7 +32,7 @@ use crate::proto::{
     OP_SETTABLE_RK, OP_SETTABLE_RR, OP_SETUPVAL, OP_SUB_KR, OP_SUB_RK, OP_SUB_RR, OP_TAILCALL,
     OP_TEST, OP_VARARG, Op, PIC_EMPTY, Proto, Rk, TableTemplate, cmp_flags, test_flags,
 };
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::{LocalHandle, SlotKind, SlotVal};
 use crate::vm::LuaError;
 use crate::work::{self, Work, WorkRecorder};
 use luagee_syntax::fuel::{self as ast_fuel, BlockPlan, FuelAnalyzer};
@@ -324,9 +324,11 @@ impl Compiler<'_> {
     fn alloc_site(&mut self, k: u32) -> Option<u16> {
         let _ = u16::try_from(k).ok()?;
         let f = self.f();
-        let Some(SlotVal::String(ks)) = f.constants.get(k as usize).copied() else {
-            return None;
-        };
+        let ks = f
+            .constants
+            .get(k as usize)
+            .copied()
+            .and_then(SlotVal::as_string)?;
         let slot = u16::try_from(f.sites.len()).ok()?;
         f.sites.push(ks);
         Some(slot)
@@ -361,7 +363,7 @@ impl Compiler<'_> {
             return None;
         }
         let idx = usize::from(key.0 - Rk::CONSTANT);
-        if matches!(self.f().constants.get(idx), Some(SlotVal::String(_))) {
+        if self.f().constants.get(idx).is_some_and(|v| v.is_string()) {
             u32::try_from(idx).ok()
         } else {
             None
@@ -480,11 +482,11 @@ impl Compiler<'_> {
 
     fn constant(&mut self, value: SlotVal) -> Compile<u32> {
         let f = self.f();
-        let existing = match value {
-            SlotVal::Number(n) => f.numbers.get(&n.to_bits()).copied(),
-            SlotVal::String(s) => f.strings.get(&s).copied(),
-            SlotVal::Nil => f.nil,
-            SlotVal::Boolean(b) => f.booleans[usize::from(b)],
+        let existing = match value.decode() {
+            SlotKind::Number(n) => f.numbers.get(&n.to_bits()).copied(),
+            SlotKind::String(s) => f.strings.get(&s).copied(),
+            SlotKind::Nil => f.nil,
+            SlotKind::Boolean(b) => f.booleans[usize::from(b)],
             _ => unreachable!("a constant is a number, string, boolean or nil"),
         };
         if let Some(k) = existing {
@@ -492,15 +494,15 @@ impl Compiler<'_> {
         }
         let k = u32::try_from(f.constants.len()).map_err(|_| ParseError::Limit(Limit::Memory))?;
         f.constants.push(value);
-        match value {
-            SlotVal::Number(n) => {
+        match value.decode() {
+            SlotKind::Number(n) => {
                 f.numbers.insert(n.to_bits(), k);
             }
-            SlotVal::String(s) => {
+            SlotKind::String(s) => {
                 f.strings.insert(s, k);
             }
-            SlotVal::Nil => f.nil = Some(k),
-            SlotVal::Boolean(b) => f.booleans[usize::from(b)] = Some(k),
+            SlotKind::Nil => f.nil = Some(k),
+            SlotKind::Boolean(b) => f.booleans[usize::from(b)] = Some(k),
             _ => {}
         }
         Ok(k)
@@ -512,19 +514,19 @@ impl Compiler<'_> {
 
     fn string_constant(&mut self, bytes: &[u8]) -> Compile<u32> {
         let s = self.intern_string(bytes)?;
-        self.constant(SlotVal::String(s))
+        self.constant(SlotVal::string(s))
     }
 
     /// The constant an expression folds to, if it is one.
     fn constant_of(&mut self, e: &Expr) -> Compile<Option<SlotVal>> {
         Ok(Some(match &e.kind {
-            ExprKind::Nil => SlotVal::Nil,
-            ExprKind::True => SlotVal::Boolean(true),
-            ExprKind::False => SlotVal::Boolean(false),
-            ExprKind::Number(n) => SlotVal::Number(*n),
-            ExprKind::String(s) => SlotVal::String(self.intern_string(s)?),
+            ExprKind::Nil => SlotVal::NIL,
+            ExprKind::True => SlotVal::TRUE,
+            ExprKind::False => SlotVal::FALSE,
+            ExprKind::Number(n) => SlotVal::canonical_number(*n),
+            ExprKind::String(s) => SlotVal::string(self.intern_string(s)?),
             ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
-                ExprKind::Number(n) => SlotVal::Number(crate::number::neg(n)),
+                ExprKind::Number(n) => SlotVal::canonical_number(crate::number::neg(n)),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -1094,7 +1096,7 @@ impl Compiler<'_> {
         match step {
             Some(step) => self.expr_to_reg(step, r)?,
             None => {
-                let k = self.constant(SlotVal::Number(1.0))?;
+                let k = self.constant(SlotVal::number(1.0))?;
                 self.emit_load_k(r, k);
             }
         }
@@ -1475,11 +1477,11 @@ impl Compiler<'_> {
         let saved = self.free();
         self.f().line = e.line;
         if let Some(value) = self.constant_of(e)? {
-            match value {
-                SlotVal::Nil => {
+            match value.decode() {
+                SlotKind::Nil => {
                     self.emit(Op::ab(OP_LOADNIL, reg, 0));
                 }
-                SlotVal::Boolean(b) => {
+                SlotKind::Boolean(b) => {
                     self.emit(Op::abc(OP_LOADBOOL, reg, u8::from(b), 0));
                 }
                 _ => {
@@ -1968,7 +1970,7 @@ impl Compiler<'_> {
         for bytes in raw_keys {
             let ks = self.heap.intern(bytes).map_err(from_limit)?;
             // Root every template key in `Proto::constants` so GC traces it automatically.
-            let _ = self.constant(SlotVal::String(ks))?;
+            let _ = self.constant(SlotVal::string(ks))?;
             keys.push(ks);
         }
         let template = self.f().templates.len() as u32;
@@ -2086,11 +2088,8 @@ mod tests {
         };
         let last_cached = u32::from(u16::MAX);
         let long = last_cached + 1;
-        compiler
-            .f()
-            .constants
-            .resize(long as usize, SlotVal::Number(0.0));
-        compiler.f().constants[last_cached as usize] = SlotVal::String(source);
+        compiler.f().constants.resize(long as usize, SlotVal::ZERO);
+        compiler.f().constants[last_cached as usize] = SlotVal::string(source);
         compiler.emit_get_global(0, last_cached);
         compiler.emit_get_global(0, long);
         compiler.emit_set_global(0, long);
@@ -2117,8 +2116,7 @@ mod tests {
         else {
             panic!("expected Lua function");
         };
-        let crate::heap::Function::Lua { proto, .. } =
-            lua.vm().heap.functions.get(func.0.to_local())
+        let crate::heap::Function::Lua { proto, .. } = lua.vm().heap.functions.get(func.to_local())
         else {
             panic!("expected Lua prototype");
         };

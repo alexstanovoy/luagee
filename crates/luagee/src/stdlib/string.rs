@@ -47,8 +47,8 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
     let meta = vm.allocate_table(0, 1)?;
     vm.raw_set_checked(
         meta,
-        SlotVal::String(vm.names.index),
-        SlotVal::Table(string),
+        SlotVal::string(vm.names.index),
+        SlotVal::table(string),
     )?;
     vm.string_meta = Some(meta);
     super::buffer::register_preload(vm)?;
@@ -64,9 +64,10 @@ fn check_index(vm: &mut Vm, args: Args, i: usize) -> Result<i64, LuaError> {
 }
 
 fn opt_index(vm: &mut Vm, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
-    match vm.arg_slot(args, i) {
-        SlotVal::Nil => Ok(default),
-        _ => check_index(vm, args, i),
+    if vm.arg_slot(args, i).is_nil() {
+        Ok(default)
+    } else {
+        check_index(vm, args, i)
     }
 }
 
@@ -85,7 +86,7 @@ fn len(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     }
     let s = vm.check_string_local(args, 0)?;
     let length = vm.heap.string(s).len();
-    vm.results_slots(&[SlotVal::Number(length as f64)])
+    vm.results_slots(&[SlotVal::number(length as f64)])
 }
 
 fn sub(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
@@ -109,7 +110,7 @@ fn checked_string_identity(vm: &mut Vm, string: LocalHandle) -> Result<SlotVal, 
     if vm.heap.string(string).len() > vm.limits.string_length {
         return Err(vm.string_overflow());
     }
-    Ok(SlotVal::String(string))
+    Ok(SlotVal::string(string))
 }
 
 fn map_case(
@@ -192,9 +193,10 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let s = vm.check_string_local(args, 0)?;
     let len = vm.heap.string(s).len();
     let i = opt_index(vm, args, 1, 1)?;
-    let j = match vm.arg_slot(args, 2) {
-        SlotVal::Nil => None,
-        _ => Some(check_index(vm, args, 2)?),
+    let j = if vm.arg_slot(args, 2).is_nil() {
+        None
+    } else {
+        Some(check_index(vm, args, 2)?)
     };
     let Some((start_idx, end_idx)) =
         byte_range(len, i, j, MAX_RESULTS).map_err(|msg| vm.error(msg))?
@@ -205,7 +207,7 @@ fn byte(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.charge_fuel(fuel::string_byte(count))?;
     for i in start_idx..end_idx {
         let b = vm.heap.string(s)[i];
-        vm.push(SlotVal::Number(f64::from(b)))?;
+        vm.push(SlotVal::number(f64::from(b)))?;
     }
     Ok(count)
 }
@@ -278,7 +280,7 @@ pub(crate) fn capture_value(
             charge_copy(vm, e - s)?;
             vm.intern_string_value(&source[s..e])
         }
-        ResolvedCapture::Position(p) => Ok(SlotVal::Number((p + 1) as f64)),
+        ResolvedCapture::Position(p) => Ok(SlotVal::number((p + 1) as f64)),
     }
 }
 
@@ -298,7 +300,7 @@ fn push_captures_from_id(
     for i in 0..count {
         let value = match resolve_capture(captures, i, start, end).map_err(|msg| vm.error(msg))? {
             ResolvedCapture::Span(s, e) => slice_string_slot(vm, source_id, s, e - s)?,
-            ResolvedCapture::Position(p) => SlotVal::Number((p + 1) as f64),
+            ResolvedCapture::Position(p) => SlotVal::number((p + 1) as f64),
         };
         vm.push(value)?;
     }
@@ -473,19 +475,19 @@ fn find_aux(vm: &mut Vm, args: Args, find: bool) -> Result<usize, LuaError> {
         };
         return match found {
             Some(at) => vm.results_slots(&[
-                SlotVal::Number((init + at + 1) as f64),
-                SlotVal::Number((init + at + pat_len) as f64),
+                SlotVal::number((init + at + 1) as f64),
+                SlotVal::number((init + at + pat_len) as f64),
             ]),
-            None => vm.results_slots(&[SlotVal::Nil]),
+            None => vm.results_slots(&[SlotVal::NIL]),
         };
     }
     let Some((start, end, captures)) = find_with_ids(vm, source_id, pattern_id, init, true, true)?
     else {
-        return vm.results_slots(&[SlotVal::Nil]);
+        return vm.results_slots(&[SlotVal::NIL]);
     };
     if find {
-        vm.push(SlotVal::Number((start + 1) as f64))?;
-        vm.push(SlotVal::Number(end as f64))?;
+        vm.push(SlotVal::number((start + 1) as f64))?;
+        vm.push(SlotVal::number(end as f64))?;
         Ok(2 + push_captures_from_id(vm, source_id, &captures, start, end, false)?)
     } else {
         push_captures_from_id(vm, source_id, &captures, start, end, true)
@@ -501,29 +503,29 @@ fn match_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::String(source_id) = vm.native_upvalue(args, 0) else {
+    let Some(source_id) = vm.native_upvalue(args, 0).as_string() else {
         unreachable!("gmatch keeps its string")
     };
-    let SlotVal::String(pattern_id) = vm.native_upvalue(args, 1) else {
+    let Some(pattern_id) = vm.native_upvalue(args, 1).as_string() else {
         unreachable!("gmatch keeps its pattern")
     };
-    let SlotVal::Number(at) = vm.native_upvalue(args, 2) else {
+    let Some(at) = vm.native_upvalue(args, 2).as_number() else {
         unreachable!("gmatch keeps its position")
     };
     let Some((start, end, captures)) =
         find_with_ids(vm, source_id, pattern_id, at as usize, false, false)?
     else {
         let end_pos = (vm.heap.string(source_id).len() + 1) as f64;
-        set_upvalue(vm, args, 2, SlotVal::Number(end_pos));
+        set_upvalue(vm, args, 2, SlotVal::number(end_pos));
         return Ok(0);
     };
     let next = if end == start { end + 1 } else { end };
-    set_upvalue(vm, args, 2, SlotVal::Number(next as f64));
+    set_upvalue(vm, args, 2, SlotVal::number(next as f64));
     push_captures_from_id(vm, source_id, &captures, start, end, true)
 }
 
 fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: SlotVal) {
-    if let SlotVal::Function(f) = vm.stack[args.base - 1] {
+    if let Some(f) = vm.stack[args.base - 1].as_function() {
         if let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f) {
             upvalues[i] = value;
             vm.heap.barrier(value);
@@ -538,9 +540,9 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
         "gmatch_aux",
         gmatch_step,
         vec![
-            SlotVal::String(source),
-            SlotVal::String(pattern),
-            SlotVal::Number(0.0),
+            SlotVal::string(source),
+            SlotVal::string(pattern),
+            SlotVal::ZERO,
         ],
     )?;
     vm.results_slots(&[step])
@@ -563,10 +565,7 @@ pub(crate) fn gsub_sync(
         return Ok((checked_string_identity(vm, source_id)?, 0));
     }
     let compiled = compile_pattern_cached(vm, pattern_id, true)?;
-    let repl_str = match replacement {
-        SlotVal::String(r) => Some(vm.heap.string_arc(r)),
-        _ => None,
-    };
+    let repl_str = replacement.as_string().map(|r| vm.heap.string_arc(r));
     let mut has_pct = None;
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
@@ -663,19 +662,18 @@ fn add_value_sync(
         }
         return Ok(());
     }
-    let value = match replacement {
-        SlotVal::Table(t) => {
-            let key = capture_value(vm, source, captures, 0, start, end)?;
-            vm.index(SlotVal::Table(t), key)?
-        }
-        _ => unreachable!("gsub_sync handles only string and metatable-free table replacements"),
+    let value = if let Some(t) = replacement.as_table() {
+        let key = capture_value(vm, source, captures, 0, start, end)?;
+        vm.index(SlotVal::table(t), key)?
+    } else {
+        unreachable!("gsub_sync handles only string and metatable-free table replacements")
     };
-    match value {
-        SlotVal::Nil | SlotVal::Boolean(false) => out.extend(vm, &source[start..end])?,
-        SlotVal::String(_) | SlotVal::Number(_) => {
-            out.extend_value(vm, value)?;
-        }
-        other => return Err(vm.error(format_invalid_replacement(other.type_name()))),
+    if !value.is_truthy() {
+        out.extend(vm, &source[start..end])?;
+    } else if value.is_string() || value.is_number() {
+        out.extend_value(vm, value)?;
+    } else {
+        return Err(vm.error(format_invalid_replacement(value.type_name())));
     }
     Ok(())
 }
@@ -758,7 +756,7 @@ fn format_string(
     spec: &Spec,
 ) -> Result<(), LuaError> {
     vm.charge_fuel(fuel::string_format_string())?;
-    let SlotVal::String(s) = format_value(vm, value)? else {
+    let Some(s) = format_value(vm, value)?.as_string() else {
         unreachable!("default rendering returns a string");
     };
     let piece = vm.heap.string_arc(s);
@@ -797,7 +795,7 @@ fn write_padded(
 /// `%q`: quote LuaJIT's string rendering, including non-strings, charging incrementally through `VmBuf`.
 fn quote(vm: &mut Vm, value: SlotVal, out: &mut VmBuf) -> Result<(), LuaError> {
     let shown = format_value(vm, value)?;
-    let SlotVal::String(id) = shown else {
+    let Some(id) = shown.as_string() else {
         return Err(vm.error("string expected"));
     };
     let bytes = vm.heap.string_arc(id);

@@ -26,7 +26,7 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
 
 fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
     let function = vm.arg_slot(args, 0);
-    if !matches!(function, SlotVal::Function(_)) {
+    if !function.is_function() {
         return Err(vm.arg_type_error(args, 0, "function"));
     }
     let thread = vm.new_thread(function)?;
@@ -37,7 +37,7 @@ fn create_thread(vm: &mut Vm, args: Args) -> Result<LocalHandle, LuaError> {
 
 fn create(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let thread = create_thread(vm, args)?;
-    vm.results_slots(&[SlotVal::Thread(thread)])
+    vm.results_slots(&[SlotVal::thread(thread)])
 }
 
 fn resume_transfer(
@@ -59,17 +59,17 @@ fn resume_transfer(
 }
 
 fn resume(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
+    let Some(co) = vm.arg_slot(args, 0).as_thread() else {
         return Err(vm.arg_error(args, 0, ERR_COROUTINE_EXPECTED));
     };
     match resume_transfer(vm, co, args, 1)? {
-        Ok(results) => vm.push_prefixed_results_vec(SlotVal::Boolean(true), results),
-        Err(error) => vm.results_slots(&[SlotVal::Boolean(false), error]),
+        Ok(results) => vm.push_prefixed_results_vec(SlotVal::TRUE, results),
+        Err(error) => vm.results_slots(&[SlotVal::FALSE, error]),
     }
 }
 
 fn wrap_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::Thread(co) = vm.native_upvalue(args, 0) else {
+    let Some(co) = vm.native_upvalue(args, 0).as_thread() else {
         unreachable!("wrap keeps its coroutine")
     };
     match resume_transfer(vm, co, args, 0)? {
@@ -90,7 +90,7 @@ fn wrap_error(vm: &mut Vm, error: SlotVal) -> Result<usize, LuaError> {
 fn wrap(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let thread = create_thread(vm, args)?;
     vm.charge_fuel(luagee_core::fuel::CLOSURE_COST)?;
-    let step = vm.native("wrap", wrap_step, vec![SlotVal::Thread(thread)])?;
+    let step = vm.native("wrap", wrap_step, vec![SlotVal::thread(thread)])?;
     vm.results_slots(&[step])
 }
 
@@ -114,19 +114,19 @@ fn yield_(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn running(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     if vm.current == vm.main {
-        return vm.results_slots(&[SlotVal::Nil]);
+        return vm.results_slots(&[SlotVal::NIL]);
     }
-    vm.results_slots(&[SlotVal::Thread(vm.current)])
+    vm.results_slots(&[SlotVal::thread(vm.current)])
 }
 
 fn isyieldable(vm: &mut Vm, _args: Args) -> Result<usize, LuaError> {
     let yieldable =
         vm.current != vm.main && vm.native_depth == vm.heap.threads.get(vm.current).depth + 1;
-    vm.results_slots(&[SlotVal::Boolean(yieldable)])
+    vm.results_slots(&[SlotVal::boolean(yieldable)])
 }
 
 fn status(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let SlotVal::Thread(co) = vm.arg_slot(args, 0) else {
+    let Some(co) = vm.arg_slot(args, 0).as_thread() else {
         return Err(vm.arg_error(args, 0, ERR_COROUTINE_EXPECTED));
     };
     let text: &[u8] = match vm.heap.threads.get(co).status {

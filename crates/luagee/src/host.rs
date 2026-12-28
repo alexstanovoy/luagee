@@ -71,7 +71,7 @@ impl Vm {
     pub fn clear_table(&mut self, table: TableId) -> Result<(), LuaError> {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
-        let local = table.0.to_local();
+        let local = table.to_local();
         let slots = self.heap.table(local).slots();
         self.charge_fuel(slots as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
         self.heap.tables.get_mut(local).clear();
@@ -94,7 +94,7 @@ impl Vm {
         self.validate(key)?;
         let slot = self
             .heap
-            .raw_get(table.0.to_local(), SlotVal::from_validated(key));
+            .raw_get(table.to_local(), SlotVal::from_validated(key));
         Ok(self.to_value(slot))
     }
 
@@ -106,7 +106,7 @@ impl Vm {
         self.validate(key)?;
         self.validate(value)?;
         self.raw_set_checked(
-            table.0.to_local(),
+            table.to_local(),
             SlotVal::from_validated(key),
             SlotVal::from_validated(value),
         )?;
@@ -124,7 +124,7 @@ impl Vm {
         self.validate(Value::Table(table))?;
         self.validate(key)?;
         Ok(self
-            .table_next(table.0.to_local(), SlotVal::from_validated(key), true)?
+            .table_next(table.to_local(), SlotVal::from_validated(key), true)?
             .map(|(k, v)| (self.to_value(k), self.to_value(v))))
     }
 
@@ -134,7 +134,7 @@ impl Vm {
         let key = self.new_string_slot(key)?;
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
-        let slot = self.heap.raw_get(table.0.to_local(), key);
+        let slot = self.heap.raw_get(table.to_local(), key);
         Ok(self.to_value(slot))
     }
 
@@ -150,7 +150,7 @@ impl Vm {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         self.validate(value)?;
-        self.raw_set_checked(table.0.to_local(), key, SlotVal::from_validated(value))?;
+        self.raw_set_checked(table.to_local(), key, SlotVal::from_validated(value))?;
         Ok(())
     }
 
@@ -163,7 +163,7 @@ impl Vm {
         let Value::Function(id) = func else {
             return Err(self.error("Lua chunk function expected"));
         };
-        let func_local = id.0.to_local();
+        let func_local = id.to_local();
         let proto = match self.heap.functions.get(func_local) {
             Function::Lua {
                 proto, upvalues, ..
@@ -182,8 +182,8 @@ impl Vm {
             env,
         })?;
         // Ensure the source chunk's prototype constants stay traced if the template becomes unreachable mid-marking.
-        self.heap.barrier(SlotVal::Function(func_local));
-        Ok(self.to_value(SlotVal::Function(new_id)))
+        self.heap.barrier(SlotVal::function(func_local));
+        Ok(self.to_value(SlotVal::function(new_id)))
     }
 
     /// Sets a table's metatable behind the collector's barrier. The host can replace a protected metatable.
@@ -196,7 +196,7 @@ impl Vm {
         self.charge_fuel(1)?;
         self.validate(Value::Table(table))?;
         let meta_local = self.validate_opt_table(metatable)?;
-        self.heap.set_metatable(table.0.to_local(), meta_local);
+        self.heap.set_metatable(table.to_local(), meta_local);
         Ok(())
     }
 
@@ -218,7 +218,7 @@ impl Vm {
         let id = self
             .heap
             .new_userdata_charged(Box::new(data), meta_local, bytes)?;
-        Ok(self.to_value(SlotVal::Userdata(id)))
+        Ok(self.to_value(SlotVal::userdata(id)))
     }
 
     /// Reads an opaque object by its Rust type, independent of any script-visible metatable.
@@ -277,7 +277,7 @@ impl Vm {
         let charged = self.charge_fuel(1 + self.pinned.len() as u64 / 8);
         let owner = self.owner;
         let found = self.pinned.iter().rposition(|&v| {
-            let v = v.to_value(owner);
+            let v = self.heap.to_value(v, owner);
             v == value
                 || matches!((v, value), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
         });
@@ -370,7 +370,7 @@ impl Vm {
         match table {
             Some(table) => {
                 self.validate(Value::Table(table))?;
-                Ok(Some(table.0.to_local()))
+                Ok(Some(table.to_local()))
             }
             None => Ok(None),
         }
@@ -391,7 +391,7 @@ impl Vm {
             let owner = self.owner;
             Ok(self.stack[slot..slot + count]
                 .iter()
-                .map(|&v| v.to_value(owner))
+                .map(|&v| self.heap.to_value(v, owner))
                 .collect())
         })();
         let result = result.map_err(|error| self.locate(error, None));
@@ -517,8 +517,8 @@ impl Vm {
     /// Replaces the globals table behind the GC write barrier.
     pub fn set_globals(&mut self, table: TableId) -> Result<(), LuaError> {
         self.validate(Value::Table(table))?;
-        let local = table.0.to_local();
-        self.heap.barrier(SlotVal::Table(local));
+        let local = table.to_local();
+        self.heap.barrier(SlotVal::table(local));
         self.globals = local;
         Ok(())
     }
@@ -677,7 +677,7 @@ impl Vm {
         let slot = self
             .heap
             .tables
-            .get(table.0.to_local())
+            .get(table.to_local())
             .get_int(index, &self.heap.hasher);
         Ok(self.to_value(slot))
     }
@@ -688,8 +688,8 @@ impl Vm {
         self.validate(Value::Table(table))?;
         self.validate(value)?;
         self.raw_set_checked(
-            table.0.to_local(),
-            SlotVal::Number(index as f64),
+            table.to_local(),
+            SlotVal::number(index as f64),
             SlotVal::from_validated(value),
         )?;
         Ok(())
@@ -836,17 +836,16 @@ impl Vm {
         let meta_local = self.validate_opt_table(metatable)?;
         match value {
             Value::Table(id) => {
-                self.heap.set_metatable(id.0.to_local(), meta_local);
+                self.heap.set_metatable(id.to_local(), meta_local);
                 Ok(true)
             }
             Value::Userdata(id) => {
-                self.heap
-                    .set_userdata_metatable(id.0.to_local(), meta_local);
+                self.heap.set_userdata_metatable(id.to_local(), meta_local);
                 Ok(true)
             }
             Value::String(_) => {
                 if let Some(mt) = meta_local {
-                    self.heap.barrier(SlotVal::Table(mt));
+                    self.heap.barrier(SlotVal::table(mt));
                 }
                 self.string_meta = meta_local;
                 Ok(true)
@@ -874,7 +873,7 @@ impl Vm {
             }
             Value::Thread(id) => {
                 let thread = self.heap.threads.try_get(id.0, phase)?;
-                let env = if id.0.to_local() == self.main {
+                let env = if id.to_local() == self.main {
                     self.globals
                 } else {
                     thread.env.unwrap_or(self.globals)
@@ -891,15 +890,15 @@ impl Vm {
         self.charge_fuel(1)?;
         self.validate(value)?;
         self.validate(Value::Table(env))?;
-        let env_local = env.0.to_local();
+        let env_local = env.to_local();
         match value {
-            Value::Function(id) => Ok(self.set_function_env(id.0.to_local(), env_local)),
+            Value::Function(id) => Ok(self.set_function_env(id.to_local(), env_local)),
             Value::Userdata(id) => {
-                self.heap.set_userdata_env(id.0.to_local(), env_local);
+                self.heap.set_userdata_env(id.to_local(), env_local);
                 Ok(true)
             }
             Value::Thread(id) => {
-                self.set_thread_env(id.0.to_local(), env_local);
+                self.set_thread_env(id.to_local(), env_local);
                 Ok(true)
             }
             _ => Ok(false),
@@ -926,7 +925,7 @@ impl Vm {
             upvalues: slots.into_boxed_slice(),
         };
         let id = self.heap.new_function(function)?;
-        Ok(self.to_value(SlotVal::Function(id)))
+        Ok(self.to_value(SlotVal::function(id)))
     }
 
     /// Whether `value` is a live native (host or builtin) function.
@@ -957,10 +956,11 @@ impl Vm {
         if !self.args_are_live(args) || args.base == 0 {
             return None;
         }
-        match self.stack.get(args.base - 1).copied() {
-            Some(SlotVal::Function(id)) => Some(FuncId(id.with_owner(self.owner))),
-            _ => None,
-        }
+        self.stack
+            .get(args.base - 1)
+            .copied()
+            .and_then(SlotVal::as_function)
+            .map(|id| self.to_func_id(id))
     }
 
     /// Number of upvalues attached to a live Lua or native function.
@@ -992,7 +992,7 @@ impl Vm {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                let SlotVal::Cell(cell) = *upvalues.get(index)? else {
+                let Some(cell) = upvalues.get(index)?.as_cell() else {
                     unreachable!("a captured local lives in a cell");
                 };
                 let name = proto
@@ -1022,13 +1022,13 @@ impl Vm {
         let Value::Function(id) = func else {
             return Ok(None);
         };
-        let local = id.0.to_local();
+        let local = id.to_local();
         let slot = SlotVal::from_validated(value);
         match self.heap.functions.get(local) {
             Function::Lua {
                 proto, upvalues, ..
             } => {
-                let Some(&SlotVal::Cell(cell)) = upvalues.get(index) else {
+                let Some(cell) = upvalues.get(index).copied().and_then(SlotVal::as_cell) else {
                     return Ok(None);
                 };
                 let name = proto
@@ -1090,7 +1090,7 @@ impl Vm {
             lastlinedefined: proto.end_line as i32,
             currentline: line,
             nups,
-            func: Some(self.to_value(SlotVal::Function(frame.function))),
+            func: Some(self.to_value(SlotVal::function(frame.function))),
         })
     }
 
@@ -1192,7 +1192,7 @@ impl Vm {
                     let owner = vm.owner;
                     let results: Vec<Value> = vm.stack[slot..slot + count]
                         .iter()
-                        .map(|&v| v.to_value(owner))
+                        .map(|&v| vm.heap.to_value(v, owner))
                         .collect();
                     vm.stack.truncate(slot);
                     Ok(results)
@@ -1203,8 +1203,8 @@ impl Vm {
                 let owner = vm.owner;
                 Ok(match outcome {
                     Ok(results) => PcallOutcome::Ok(results),
-                    Err((val, false)) => PcallOutcome::Err(val.to_value(owner)),
-                    Err((val, true)) => PcallOutcome::HandlerErr(val.to_value(owner)),
+                    Err((val, false)) => PcallOutcome::Err(vm.heap.to_value(val, owner)),
+                    Err((val, true)) => PcallOutcome::HandlerErr(vm.heap.to_value(val, owner)),
                 })
             })
         })
@@ -1216,7 +1216,7 @@ impl Vm {
         let id = self.new_empty_thread_local()?;
         let env = self.thread_env(self.current);
         self.set_thread_env(id, env);
-        Ok(ThreadId(id.with_owner(self.owner)))
+        Ok(self.to_thread_id(id))
     }
 
     /// Creates a suspended coroutine thread pre-loaded with `function`.
@@ -1229,19 +1229,19 @@ impl Vm {
         let id = self.new_thread(SlotVal::from_validated(function))?;
         let env = self.thread_env(self.current);
         self.set_thread_env(id, env);
-        Ok(ThreadId(id.with_owner(self.owner)))
+        Ok(self.to_thread_id(id))
     }
 
     /// The main thread handle.
     #[must_use]
     pub fn main_thread(&self) -> ThreadId {
-        ThreadId(self.main.with_owner(self.owner))
+        self.to_thread_id(self.main)
     }
 
     /// The currently executing thread handle.
     #[must_use]
     pub fn current_thread(&self) -> ThreadId {
-        ThreadId(self.current.with_owner(self.owner))
+        self.to_thread_id(self.current)
     }
 
     /// Whether a thread handle is still live on the heap.
@@ -1317,7 +1317,7 @@ impl Vm {
                 arg_slots.push(SlotVal::from_validated(a));
             }
             vm.unwind_scope(|vm| {
-                let outcome = vm.resume_host(thread.0.to_local(), func_slot, arg_slots)?;
+                let outcome = vm.resume_host(thread.to_local(), func_slot, arg_slots)?;
                 if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
                     vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
                 }

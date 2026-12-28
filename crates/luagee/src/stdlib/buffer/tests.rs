@@ -28,11 +28,11 @@ fn rejects_unaddressable_capacity_before_allocating_or_charging_copy_fuel() {
     let vm = lua.vm();
     vm.heap.fuel.left = 0;
     assert!(matches!(
-        buf_prepare_write(vm, id.0.to_local(), isize::MAX as usize + 1),
+        buf_prepare_write(vm, id.to_local(), isize::MAX as usize + 1),
         Err(LuaError::Limit(Limit::Memory))
     ));
     assert!(matches!(
-        buf_prepare_write(vm, id.0.to_local(), isize::MAX as usize),
+        buf_prepare_write(vm, id.to_local(), isize::MAX as usize),
         Err(LuaError::Limit(Limit::FuelPerCall))
     ));
 }
@@ -138,8 +138,9 @@ fn zero_based_wire_reserves_hash_storage_for_slot_zero() {
     ] {
         vm.heap.fuel.left = 100;
         let mut pos = 0;
-        let SlotVal::Table(table) =
-            serialize_get(vm, wire, &mut pos, None, None, wire::DEPTH).expect("table wire")
+        let Some(table) = serialize_get(vm, wire, &mut pos, None, None, wire::DEPTH)
+            .expect("table wire")
+            .as_table()
         else {
             panic!("expected a table");
         };
@@ -182,7 +183,7 @@ fn empty_wire_table_does_not_reserve_a_hash_key_root() {
         .expect("lua");
         let mut vm = lua.vm().root_guard();
         for _ in 0..roots {
-            vm.push_root(SlotVal::Nil).expect("existing temporary root");
+            vm.push_root(SlotVal::NIL).expect("existing temporary root");
         }
         vm.heap.fuel.left = 100;
         let memory = vm.heap.memory;
@@ -216,7 +217,7 @@ fn dictionary_charges_for_its_scan_before_allocating_storage() {
     vm.heap.fuel.left = 1;
     let memory = vm.heap.memory;
     assert!(matches!(
-        prepare_dict(vm, id.0.to_local(), false),
+        prepare_dict(vm, id.to_local(), false),
         Err(LuaError::Limit(Limit::FuelPerCall))
     ));
     assert_eq!(vm.heap.memory, memory);
@@ -224,7 +225,7 @@ fn dictionary_charges_for_its_scan_before_allocating_storage() {
     // Two fuel for the scan (`buffer_dict_header(8)`) plus one per dictionary entry (8).
     vm.heap.fuel.left = 10;
     assert!(
-        prepare_dict(vm, id.0.to_local(), false)
+        prepare_dict(vm, id.to_local(), false)
             .expect("dictionary fits")
             .is_some()
     );

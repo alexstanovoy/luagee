@@ -16,7 +16,7 @@ use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
     set as tbl_set, swap as tbl_swap,
 };
-use crate::value::{LocalHandle, SlotVal};
+use crate::value::{LocalHandle, SlotKind, SlotVal};
 use luagee_core::pattern::AnalyzedPattern;
 
 use super::{Args, CallSite, FRAME_BOUNDARY, FRAME_CONT, FRAME_NATIVE, LuaError, Pending, Vm};
@@ -301,13 +301,13 @@ impl ContKind {
         match self {
             ContKind::Protect { handler, .. } => [Some(*handler), None, None, None],
             ContKind::MetaAssign { missing, .. } => {
-                [missing.map(|(_, k)| SlotVal::String(k)), None, None, None]
+                [missing.map(|(_, k)| SlotVal::string(k)), None, None, None]
             }
             ContKind::MetaSelf {
                 receiver, missing, ..
             } => [
                 Some(*receiver),
-                missing.map(|(_, k)| SlotVal::String(k)),
+                missing.map(|(_, k)| SlotVal::string(k)),
                 None,
                 None,
             ],
@@ -315,29 +315,29 @@ impl ContKind {
             | ContKind::MetaCompare { .. }
             | ContKind::MetaConcat { .. } => [None, None, None, None],
             ContKind::TableMove(m) => [
-                Some(SlotVal::Table(m.source)),
-                Some(SlotVal::Table(m.destination)),
+                Some(SlotVal::table(m.source)),
+                Some(SlotVal::table(m.destination)),
                 None,
                 None,
             ],
             ContKind::TableForeach(f) => [
-                Some(SlotVal::Table(f.table)),
+                Some(SlotVal::table(f.table)),
                 Some(f.func),
                 Some(f.key),
                 None,
             ],
-            ContKind::TableForeachi(f) => [Some(SlotVal::Table(f.table)), Some(f.func), None, None],
+            ContKind::TableForeachi(f) => [Some(SlotVal::table(f.table)), Some(f.func), None, None],
             ContKind::TableSort(s) => [
-                Some(SlotVal::Table(s.table)),
+                Some(SlotVal::table(s.table)),
                 Some(s.comparator),
                 Some(s.pivot),
                 None,
             ],
             ContKind::StringGsub(g) => [
-                Some(SlotVal::String(g.source_id)),
-                Some(SlotVal::String(g.pattern_id)),
+                Some(SlotVal::string(g.source_id)),
+                Some(SlotVal::string(g.pattern_id)),
                 Some(g.replacement),
-                g.index_key.map(|(key, _)| SlotVal::String(key)),
+                g.index_key.map(|(key, _)| SlotVal::string(key)),
             ],
         }
     }
@@ -349,7 +349,7 @@ impl ContKind {
             _ => None,
         };
         if let Some((table, key)) = missing {
-            vm.report_missing(Some(table), SlotVal::String(key));
+            vm.report_missing(Some(table), SlotVal::string(key));
         }
     }
 }
@@ -463,7 +463,7 @@ impl Vm {
         let needed = call_slot + 1 + args.len();
         self.reserve_stack_rooted_pair(needed, callee, args)?;
         if self.stack.len() < call_slot {
-            self.stack.resize(call_slot, SlotVal::Nil);
+            self.stack.resize(call_slot, SlotVal::NIL);
         } else {
             self.stack.truncate(call_slot);
         }
@@ -489,7 +489,7 @@ impl Vm {
         let call_slot = self.meta_call_slot();
         let site = CallSite::Meta { event };
         let stage_res = if cont_kind.has_gc_roots() {
-            let mut cont_roots = [SlotVal::Nil; 4];
+            let mut cont_roots = [SlotVal::NIL; 4];
             let mut cont_roots_len = 0usize;
             for root in cont_kind.gc_roots().into_iter().flatten() {
                 cont_roots[cont_roots_len] = root;
@@ -520,7 +520,7 @@ impl Vm {
                 };
                 if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                     if let Some((table, key)) = missing {
-                        self.report_missing(Some(table), SlotVal::String(key));
+                        self.report_missing(Some(table), SlotVal::string(key));
                     }
                     return Err(err);
                 }
@@ -546,7 +546,7 @@ impl Vm {
                 };
                 if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                     if let Some((table, key)) = missing {
-                        self.report_missing(Some(table), SlotVal::String(key));
+                        self.report_missing(Some(table), SlotVal::string(key));
                     }
                     return Err(err);
                 }
@@ -577,7 +577,7 @@ impl Vm {
                     };
                     if let Err(err) = self.push_cont(Continuation::new(depth, cont_kind)) {
                         if let Some((table, key)) = missing {
-                            self.report_missing(Some(table), SlotVal::String(key));
+                            self.report_missing(Some(table), SlotVal::string(key));
                         }
                         return Err(err);
                     }
@@ -606,7 +606,7 @@ impl Vm {
                 let value = self.stack[call_slot];
                 if let Some((table, key)) = missing {
                     if value.is_nil() {
-                        self.report_missing(Some(table), SlotVal::String(key));
+                        self.report_missing(Some(table), SlotVal::string(key));
                     }
                 }
                 let caller = *self.frames.last().expect("caller frame");
@@ -622,7 +622,7 @@ impl Vm {
                 let method = self.stack[call_slot];
                 if let Some((table, key)) = missing {
                     if method.is_nil() {
-                        self.report_missing(Some(table), SlotVal::String(key));
+                        self.report_missing(Some(table), SlotVal::string(key));
                     }
                 }
                 let caller = *self.frames.last().expect("caller frame");
@@ -644,10 +644,10 @@ impl Vm {
                     (b, c, clear, new_pc)
                 };
                 if clear & 1 != 0 {
-                    self.stack[caller.base + usize::from(b.0)] = SlotVal::Nil;
+                    self.stack[caller.base + usize::from(b.0)] = SlotVal::NIL;
                 }
                 if clear & 2 != 0 {
-                    self.stack[caller.base + usize::from(c.0)] = SlotVal::Nil;
+                    self.stack[caller.base + usize::from(c.0)] = SlotVal::NIL;
                 }
                 self.frames.last_mut().expect("caller frame").pc = new_pc;
                 top
@@ -687,7 +687,7 @@ impl Vm {
         let caller = *self.frames.last().expect("caller frame");
         let base = caller.base;
         let call_slot = self.meta_call_slot();
-        let stringy = |v: SlotVal| matches!(v, SlotVal::String(_) | SlotVal::Number(_));
+        let stringy = |v: SlotVal| v.is_string() || v.is_number();
         while current > first {
             let left = self.stack[base + usize::from(current - 1)];
             if stringy(left) && stringy(accumulated) {
@@ -703,11 +703,11 @@ impl Vm {
                     let mut total_len = 0usize;
                     let mut num_buf = [0u8; 24];
                     for j in start_slot..end_slot {
-                        match vm.stack[j] {
-                            SlotVal::String(s) => {
+                        match vm.stack[j].decode() {
+                            SlotKind::String(s) => {
                                 total_len = total_len.saturating_add(vm.heap.string(s).len());
                             }
-                            SlotVal::Number(n) => {
+                            SlotKind::Number(n) => {
                                 if let Some(digits) = number::format_int_bytes(n, &mut num_buf) {
                                     total_len = total_len.saturating_add(digits.len());
                                 } else {
@@ -718,11 +718,11 @@ impl Vm {
                             _ => {}
                         }
                     }
-                    match accumulated {
-                        SlotVal::String(s) => {
+                    match accumulated.decode() {
+                        SlotKind::String(s) => {
                             total_len = total_len.saturating_add(vm.heap.string(s).len());
                         }
-                        SlotVal::Number(n) => {
+                        SlotKind::Number(n) => {
                             if let Some(digits) = number::format_int_bytes(n, &mut num_buf) {
                                 total_len = total_len.saturating_add(digits.len());
                             } else {
@@ -737,12 +737,14 @@ impl Vm {
                     }
                     vm.with_buf(|vm, buf| {
                         buf.reserve_exact(vm, total_len)?;
-                        let append = |vm: &mut Vm, buf: &mut crate::vm::VmBuf, v: SlotVal| match v {
-                            SlotVal::String(_) => {
+                        let append = |vm: &mut Vm, buf: &mut crate::vm::VmBuf, v: SlotVal| match v
+                            .decode()
+                        {
+                            SlotKind::String(_) => {
                                 let _ = buf.extend_value(vm, v)?;
                                 Ok(())
                             }
-                            SlotVal::Number(n) => {
+                            SlotKind::Number(n) => {
                                 let mut digits_buf = [0u8; 24];
                                 if let Some(digits) = number::format_int_bytes(n, &mut digits_buf) {
                                     buf.extend(vm, digits)
@@ -896,7 +898,7 @@ impl Vm {
         } else {
             self.with_builtin_args(slot, count, site, |vm, args| vm.check_any_slot(args, 0))?;
             self.charge_fuel(1)?;
-            SlotVal::Nil
+            SlotVal::NIL
         };
         let needed = if xpcall { 2 } else { 1 };
         let inner_count = count - needed;
@@ -921,7 +923,7 @@ impl Vm {
 
     fn check_callback(&mut self, args: Args, index: usize) -> Result<SlotVal, LuaError> {
         let value = self.arg_slot(args, index);
-        if !matches!(value, SlotVal::Function(_)) {
+        if !value.is_function() {
             return Err(self.arg_type_error(args, index, "function"));
         }
         Ok(value)
@@ -937,7 +939,7 @@ impl Vm {
     ) -> Result<Trampoline, LuaError> {
         let value =
             self.with_builtin_args(slot, count, site, |vm, args| vm.check_any_slot(args, 0))?;
-        if !matches!(value, SlotVal::String(_)) {
+        if !value.is_string() {
             let handler = self.metamethod(value, self.names.tostring);
             if !handler.is_nil() {
                 self.charge_fuel(1)?;
@@ -978,7 +980,7 @@ impl Vm {
                 let first = move_control(vm, args, 1)?;
                 let last = move_control(vm, args, 2)?;
                 let target = move_control(vm, args, 3)?;
-                let destination = if vm.arg_slot(args, 4) == SlotVal::Nil {
+                let destination = if vm.arg_slot(args, 4).is_nil() {
                     source
                 } else {
                     vm.check_table_local(args, 4)?
@@ -990,9 +992,9 @@ impl Vm {
                 if destination == source {
                     move_copy_range(self, source, destination, first, last, target, true)?;
                 } else {
-                    let eq_handler = self.metamethod(SlotVal::Table(destination), self.names.eq);
+                    let eq_handler = self.metamethod(SlotVal::table(destination), self.names.eq);
                     if !eq_handler.is_nil()
-                        && eq_handler == self.metamethod(SlotVal::Table(source), self.names.eq)
+                        && eq_handler == self.metamethod(SlotVal::table(source), self.names.eq)
                     {
                         let call_slot = self.scratch_call_slot(slot);
                         let cont = Box::new(TableMoveCont {
@@ -1013,7 +1015,7 @@ impl Vm {
                             vm.stage_call(
                                 call_slot,
                                 eq_handler,
-                                &[SlotVal::Table(destination), SlotVal::Table(source)],
+                                &[SlotVal::table(destination), SlotVal::table(source)],
                             )?;
                         }
                         return Ok(Trampoline::Dispatch {
@@ -1030,7 +1032,7 @@ impl Vm {
                 move_copy_range(self, source, destination, first, last, target, false)?;
             }
         }
-        self.finish_builtin_results(slot, &[SlotVal::Table(destination)], want)?;
+        self.finish_builtin_results(slot, &[SlotVal::table(destination)], want)?;
         Ok(Trampoline::Drive)
     }
 
@@ -1054,7 +1056,7 @@ impl Vm {
             backward,
         )
         .map_err(|e| self.locate_for_site(e, m.site))?;
-        self.finish_builtin_results(m.slot, &[SlotVal::Table(m.destination)], m.want)?;
+        self.finish_builtin_results(m.slot, &[SlotVal::table(m.destination)], m.want)?;
         Ok(Trampoline::Drive)
     }
 
@@ -1080,7 +1082,7 @@ impl Vm {
             site,
             table,
             func,
-            key: SlotVal::Nil,
+            key: SlotVal::NIL,
             call_slot,
         });
         self.push_cont(Continuation::new(
@@ -1205,7 +1207,7 @@ impl Vm {
         {
             f.index = index + 1;
         }
-        self.stage_call(call_slot, func, &[SlotVal::Number(index as f64), value])?;
+        self.stage_call(call_slot, func, &[SlotVal::number(index as f64), value])?;
         Ok(Trampoline::Dispatch {
             slot: call_slot,
             count: 2,
@@ -1229,7 +1231,7 @@ impl Vm {
         let (table, comparator) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
             let comparator = vm.arg_slot(args, 1);
-            if !matches!(comparator, SlotVal::Nil | SlotVal::Function(_)) {
+            if !(comparator.is_nil() || comparator.is_function()) {
                 return Err(vm.arg_type_error(args, 1, "function"));
             }
             Ok((table, comparator))
@@ -1246,7 +1248,7 @@ impl Vm {
                 spilled.cont.from_tail = from_tail;
                 let scan_left = match spilled.cont.phase {
                     SortPhase::AfterScanRight => tbl_get(self, table, spilled.cont.i),
-                    _ => SlotVal::Nil,
+                    _ => SlotVal::NIL,
                 };
                 let call_slot = spilled.call_slot;
                 let handler = spilled.handler;
@@ -1277,7 +1279,7 @@ impl Vm {
             site,
             table,
             comparator,
-            pivot: SlotVal::Nil,
+            pivot: SlotVal::NIL,
             low: 1,
             high: n,
             i: 0,
@@ -1302,21 +1304,19 @@ impl Vm {
         b: SlotVal,
     ) -> Result<Result<bool, SlotVal>, LuaError> {
         self.charge_fuel(1)?;
-        match (a, b) {
-            (SlotVal::Number(x), SlotVal::Number(y)) => Ok(Ok(x < y)),
-            (SlotVal::String(x), SlotVal::String(y)) => {
-                let len = self.heap.string(x).len().min(self.heap.string(y).len());
-                self.charge_fuel(len as u64 / 16)?;
-                Ok(Ok(self.heap.string(x) < self.heap.string(y)))
-            }
-            _ => {
-                let handler = self.order_handler(a, b, self.names.lt);
-                if handler.is_nil() {
-                    Err(self.compare_error(a, b))
-                } else {
-                    Ok(Err(handler))
-                }
-            }
+        if a.is_number() && b.is_number() {
+            return Ok(Ok(a.as_f64_unchecked() < b.as_f64_unchecked()));
+        }
+        if let (Some(x), Some(y)) = (a.as_string(), b.as_string()) {
+            let len = self.heap.string(x).len().min(self.heap.string(y).len());
+            self.charge_fuel(len as u64 / 16)?;
+            return Ok(Ok(self.heap.string(x) < self.heap.string(y)));
+        }
+        let handler = self.order_handler(a, b, self.names.lt);
+        if handler.is_nil() {
+            Err(self.compare_error(a, b))
+        } else {
+            Ok(Err(handler))
         }
     }
 
@@ -1357,7 +1357,7 @@ impl Vm {
                     from_tail: false,
                     site,
                     table,
-                    comparator: SlotVal::Nil,
+                    comparator: SlotVal::NIL,
                     pivot,
                     low,
                     high,
@@ -1395,7 +1395,7 @@ impl Vm {
                         high,
                         0,
                         0,
-                        SlotVal::Nil,
+                        SlotVal::NIL,
                         SortPhase::AfterLowHigh,
                         ranges,
                         handler,
@@ -1429,7 +1429,7 @@ impl Vm {
                                 high,
                                 0,
                                 0,
-                                SlotVal::Nil,
+                                SlotVal::NIL,
                                 SortPhase::AfterHighMid,
                                 ranges,
                                 handler,
@@ -1445,7 +1445,7 @@ impl Vm {
                         high,
                         0,
                         0,
-                        SlotVal::Nil,
+                        SlotVal::NIL,
                         SortPhase::AfterMidLow,
                         ranges,
                         handler,
@@ -1593,7 +1593,7 @@ impl Vm {
         // The callback may mutate the table and reuse its own argument registers.
         self.reserve_stack_rooted(call_slot, &[left, right])?;
         if self.stack.len() < call_slot {
-            self.stack.resize(call_slot, SlotVal::Nil);
+            self.stack.resize(call_slot, SlotVal::NIL);
         } else {
             self.stack.truncate(call_slot);
         }
@@ -1646,7 +1646,7 @@ impl Vm {
                     self.stack[call_slot - 2],
                 )
             } else {
-                (false, SlotVal::Nil, SlotVal::Nil)
+                (false, SlotVal::NIL, SlotVal::NIL)
             };
 
             let mut enter_partition = false;
@@ -1673,7 +1673,7 @@ impl Vm {
                 }
                 SortPhase::AfterLowHigh => {
                     if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
                         tbl_set(&mut vm, table, low, left)?;
                         tbl_set(&mut vm, table, high, right)?;
                     }
@@ -1689,7 +1689,7 @@ impl Vm {
                 SortPhase::AfterMidLow => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
                         tbl_set(&mut vm, table, middle, right)?;
                         tbl_set(&mut vm, table, low, left)?;
                         enter_partition = true;
@@ -1701,7 +1701,7 @@ impl Vm {
                 SortPhase::AfterHighMid => {
                     let middle = (low + high) / 2;
                     if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::Table(table), left, right]);
+                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
                         tbl_set(&mut vm, table, middle, left)?;
                         tbl_set(&mut vm, table, high, right)?;
                     }
@@ -1734,7 +1734,7 @@ impl Vm {
                         let v = tbl_get(self, table, j);
                         Some((SortPhase::AfterScanRight, pivot, v))
                     } else if j < i {
-                        self.stack[call_slot - 1] = SlotVal::Nil;
+                        self.stack[call_slot - 1] = SlotVal::NIL;
                         tbl_swap(self, table, high - 1, i)?;
                         if i - low < high - i {
                             self.sort_push_range(i + 1, high)?;
@@ -1746,10 +1746,10 @@ impl Vm {
                         None
                     } else {
                         let scanned_left = self.stack[call_slot - 1];
-                        self.stack[call_slot - 1] = SlotVal::Nil;
+                        self.stack[call_slot - 1] = SlotVal::NIL;
                         {
                             let mut vm =
-                                self.oom_root_guard(&[SlotVal::Table(table), right, scanned_left]);
+                                self.oom_root_guard(&[SlotVal::table(table), right, scanned_left]);
                             tbl_set(&mut vm, table, i, right)?;
                             tbl_set(&mut vm, table, j, scanned_left)?;
                         }
@@ -1818,7 +1818,7 @@ impl Vm {
                 {
                     Ok(result) => {
                         self.set_stack(call_slot + 1)?;
-                        self.stack[call_slot] = SlotVal::Boolean(result);
+                        self.stack[call_slot] = SlotVal::boolean(result);
                         has_result = true;
                         continue;
                     }
@@ -1856,30 +1856,36 @@ impl Vm {
             self.with_builtin_args(slot, count, site, |vm, args| {
                 let source_id = vm.check_string_local(args, 0)?;
                 let pattern_id = vm.check_string_local(args, 1)?;
-                let replacement = match vm.arg_slot(args, 2) {
-                    SlotVal::Number(_) => SlotVal::String(vm.check_string_local(args, 2)?),
-                    r @ (SlotVal::String(_) | SlotVal::Table(_) | SlotVal::Function(_)) => r,
-                    _ => {
-                        return Err(vm.arg_error(
-                            args,
-                            2,
-                            luagee_core::string::ERR_GSUB_REPLACEMENT_TYPE,
-                        ));
+                let replacement = {
+                    let r = vm.arg_slot(args, 2);
+                    match r.decode() {
+                        SlotKind::Number(_) => SlotVal::string(vm.check_string_local(args, 2)?),
+                        SlotKind::String(_) | SlotKind::Table(_) | SlotKind::Function(_) => r,
+                        _ => {
+                            return Err(vm.arg_error(
+                                args,
+                                2,
+                                luagee_core::string::ERR_GSUB_REPLACEMENT_TYPE,
+                            ));
+                        }
                     }
                 };
-                let max = match vm.arg_slot(args, 3) {
-                    SlotVal::Nil => i64::MAX,
-                    _ => vm.check_integer(args, 3)?,
+                let max = if vm.arg_slot(args, 3).is_nil() {
+                    i64::MAX
+                } else {
+                    vm.check_integer(args, 3)?
                 };
                 Ok((source_id, pattern_id, replacement, max))
             })?;
         let source = self.heap.string_arc(source_id);
         let pattern = self.heap.string_arc(pattern_id);
         let anchored = pattern.first() == Some(&b'^');
-        let can_fast_sync = match replacement {
-            SlotVal::String(_) => true,
-            SlotVal::Table(t) => self.heap.table(t).metatable.is_none(),
-            _ => false,
+        let can_fast_sync = if replacement.is_string() {
+            true
+        } else if let Some(t) = replacement.as_table() {
+            self.heap.table(t).metatable.is_none()
+        } else {
+            false
         };
         if can_fast_sync {
             let (result, subs) = gsub_sync(
@@ -1893,7 +1899,7 @@ impl Vm {
                 anchored,
             )
             .map_err(|e| self.locate_for_site(e, site))?;
-            self.finish_builtin_results(slot, &[result, SlotVal::Number(subs as f64)], want)?;
+            self.finish_builtin_results(slot, &[result, SlotVal::number(subs as f64)], want)?;
             return Ok(Trampoline::Drive);
         }
         if max <= 0 {
@@ -1903,7 +1909,7 @@ impl Vm {
             }
             self.finish_builtin_results(
                 slot,
-                &[SlotVal::String(source_id), SlotVal::Number(0.0)],
+                &[SlotVal::string(source_id), SlotVal::number(0.0)],
                 want,
             )?;
             return Ok(Trampoline::Drive);
@@ -2033,17 +2039,17 @@ impl Vm {
         end: usize,
         site: CallSite,
     ) -> Result<(), LuaError> {
-        match value {
-            SlotVal::Nil | SlotVal::Boolean(false) => {
+        match value.decode() {
+            SlotKind::Nil | SlotKind::Boolean(false) => {
                 self.gsub_append_bytes(&source[start..end])
                     .map_err(|e| self.locate_for_site(e, site))?;
             }
-            SlotVal::String(s) => {
+            SlotKind::String(s) => {
                 let text = self.heap.string_arc(s);
                 self.gsub_append_bytes(&text)
                     .map_err(|e| self.locate_for_site(e, site))?;
             }
-            SlotVal::Number(n) => {
+            SlotKind::Number(n) => {
                 let mut buf = [0u8; 24];
                 if let Some(bytes) = number::format_int_bytes(n, &mut buf) {
                     self.gsub_append_bytes(bytes)
@@ -2054,9 +2060,9 @@ impl Vm {
                         .map_err(|e| self.locate_for_site(e, site))?;
                 }
             }
-            other => {
+            _ => {
                 let err = self.error(luagee_core::string::format_invalid_replacement(
-                    other.type_name(),
+                    value.type_name(),
                 ));
                 return Err(self.locate_for_site(err, site));
             }
@@ -2093,7 +2099,7 @@ impl Vm {
             };
             self.finish_builtin_results(
                 g.slot,
-                &[SlotVal::String(source_id), SlotVal::Number(0.0)],
+                &[SlotVal::string(source_id), SlotVal::number(0.0)],
                 g.want,
             )?;
             return Ok(Trampoline::Drive);
@@ -2118,7 +2124,7 @@ impl Vm {
         else {
             unreachable!("expected StringGsub continuation")
         };
-        self.finish_builtin_results(g.slot, &[result, SlotVal::Number(g.count as f64)], g.want)?;
+        self.finish_builtin_results(g.slot, &[result, SlotVal::number(g.count as f64)], g.want)?;
         Ok(Trampoline::Drive)
     }
 
@@ -2168,7 +2174,7 @@ impl Vm {
             let index_key = g.index_key.take();
             if let Some((key, watched)) = index_key {
                 if value.is_nil() {
-                    self.report_missing(watched, SlotVal::String(key));
+                    self.report_missing(watched, SlotVal::string(key));
                 }
             }
             self.gsub_append_replacement(value, &source, pos, match_end, site)?;
@@ -2229,12 +2235,12 @@ impl Vm {
                 g.match_end = end;
                 g.count = cur_count;
             }
-            match replacement {
-                SlotVal::Table(t) => {
+            match replacement.decode() {
+                SlotKind::Table(t) => {
                     let key = capture_value(self, &source, &captures, 0, start, end)
                         .map_err(|e| self.locate_for_site(e, site))?;
                     match self
-                        .resolve_index_step(SlotVal::Table(t), key)
+                        .resolve_index_step(SlotVal::table(t), key)
                         .map_err(|e| self.locate_for_site(e, site))?
                     {
                         IndexStep::Value(val, watched) => {
@@ -2246,8 +2252,8 @@ impl Vm {
                             object,
                             missing,
                         } => {
-                            if let SlotVal::String(key) = key {
-                                self.heap.barrier(SlotVal::String(key));
+                            if let Some(key) = key.as_string() {
+                                self.heap.barrier(SlotVal::string(key));
                                 let Some(Continuation {
                                     kind: ContKind::StringGsub(g),
                                     ..
@@ -2268,7 +2274,7 @@ impl Vm {
                         }
                     }
                 }
-                SlotVal::Function(_) => {
+                SlotKind::Function(_) => {
                     let cap_count = if captures.is_empty() {
                         1
                     } else {
@@ -2345,44 +2351,41 @@ impl Vm {
     ) -> Result<IndexStep, LuaError> {
         let mut watched = None;
         for _ in 0..100 {
-            let handler = match object {
-                SlotVal::Table(t) => {
-                    let value = self.heap.raw_get(t, key);
-                    if !value.is_nil() {
-                        return Ok(IndexStep::Value(value, None));
-                    }
-                    if watched.is_none() {
-                        watched = self.missing_namespace(t);
-                    }
-                    match self.heap.table(t).metatable {
-                        Some(mt) => self.raw_get_tm(mt, crate::table::TM_INDEX, self.names.index),
-                        None => return Ok(IndexStep::Value(SlotVal::Nil, watched)),
-                    }
+            let handler = if let Some(t) = object.as_table() {
+                let value = self.heap.raw_get(t, key);
+                if !value.is_nil() {
+                    return Ok(IndexStep::Value(value, None));
                 }
-                _ => {
-                    let handler = self.metamethod(object, self.names.index);
-                    if handler.is_nil() {
-                        return Err(
-                            self.error(format!("attempt to index a {} value", object.type_name()))
-                        );
-                    }
-                    handler
+                if watched.is_none() {
+                    watched = self.missing_namespace(t);
                 }
+                match self.heap.table(t).metatable {
+                    Some(mt) => self.raw_get_tm(mt, crate::table::TM_INDEX, self.names.index),
+                    None => return Ok(IndexStep::Value(SlotVal::NIL, watched)),
+                }
+            } else {
+                let handler = self.metamethod(object, self.names.index);
+                if handler.is_nil() {
+                    return Err(
+                        self.error(format!("attempt to index a {} value", object.type_name()))
+                    );
+                }
+                handler
             };
-            match handler {
-                SlotVal::Nil => return Ok(IndexStep::Value(SlotVal::Nil, watched)),
-                SlotVal::Function(_) => {
-                    let missing = match (watched, key) {
-                        (Some(t), SlotVal::String(k)) => Some((t, k)),
-                        _ => None,
-                    };
-                    return Ok(IndexStep::Call {
-                        handler,
-                        object,
-                        missing,
-                    });
-                }
-                _ => object = handler,
+            if handler.is_nil() {
+                return Ok(IndexStep::Value(SlotVal::NIL, watched));
+            } else if handler.is_function() {
+                let missing = match (watched, key.as_string()) {
+                    (Some(t), Some(k)) => Some((t, k)),
+                    _ => None,
+                };
+                return Ok(IndexStep::Call {
+                    handler,
+                    object,
+                    missing,
+                });
+            } else {
+                object = handler;
             }
             self.charge_fuel(1)?;
         }
@@ -2400,32 +2403,29 @@ impl Vm {
         value: SlotVal,
     ) -> Result<SetIndexStep, LuaError> {
         for _ in 0..100 {
-            let handler = match object {
-                SlotVal::Table(t) => {
-                    let present = !self.heap.raw_get(t, key).is_nil();
-                    let handler = match self.heap.table(t).metatable {
-                        Some(mt) if !present => {
-                            self.raw_get_tm(mt, crate::table::TM_NEWINDEX, self.names.newindex)
-                        }
-                        _ => SlotVal::Nil,
-                    };
-                    if handler.is_nil() {
-                        let written = self.raw_set_checked(t, key, value)?;
-                        return Ok(SetIndexStep::Written(written));
+            let handler = if let Some(t) = object.as_table() {
+                let present = !self.heap.raw_get(t, key).is_nil();
+                let handler = match self.heap.table(t).metatable {
+                    Some(mt) if !present => {
+                        self.raw_get_tm(mt, crate::table::TM_NEWINDEX, self.names.newindex)
                     }
-                    handler
+                    _ => SlotVal::NIL,
+                };
+                if handler.is_nil() {
+                    let written = self.raw_set_checked(t, key, value)?;
+                    return Ok(SetIndexStep::Written(written));
                 }
-                _ => {
-                    let handler = self.metamethod(object, self.names.newindex);
-                    if handler.is_nil() {
-                        return Err(
-                            self.error(format!("attempt to index a {} value", object.type_name()))
-                        );
-                    }
-                    handler
+                handler
+            } else {
+                let handler = self.metamethod(object, self.names.newindex);
+                if handler.is_nil() {
+                    return Err(
+                        self.error(format!("attempt to index a {} value", object.type_name()))
+                    );
                 }
+                handler
             };
-            if let SlotVal::Function(_) = handler {
+            if handler.is_function() {
                 return Ok(SetIndexStep::Call { handler, object });
             }
             object = handler;
@@ -2524,7 +2524,7 @@ impl Vm {
                                 unreachable!()
                             };
                             let produced = self.top.saturating_sub(slot + 1);
-                            self.stack[slot] = SlotVal::Boolean(true);
+                            self.stack[slot] = SlotVal::TRUE;
                             self.place_results(slot, produced + 1, slot, want)?;
                             Trampoline::Drive
                         }

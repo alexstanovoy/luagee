@@ -75,7 +75,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
             "{stress:?}"
         );
         assert_eq!(vm.memory(), memory - stack_charged, "{stress:?}");
-        let dead = vm.heap.threads.get(thread.0.to_local());
+        let dead = vm.heap.threads.get(thread.to_local());
         assert_eq!((dead.charged, dead.cont_extra), (0, 0));
         assert!(dead.conts.is_empty() && dead.pending.is_none());
         assert_eq!(
@@ -156,7 +156,7 @@ fn failing_to_copy_yielded_values_reports_pending_reads_and_refunds_the_stack() 
             matches!(outcome, Err(Error::Limit(Limit::Memory))),
             "nested {stress:?}"
         );
-        let dead = vm.heap.threads.get(child.0.to_local());
+        let dead = vm.heap.threads.get(child.to_local());
         assert_eq!((dead.charged, dead.cont_extra), (0, 0));
         assert!(dead.conts.is_empty() && dead.pending.is_none());
         assert_eq!(
@@ -198,7 +198,7 @@ fn gc_charges_for_the_pending_gsub_lookup_key() {
                 let per_fuel = super::GC_OBJECTS_PER_FUEL;
                 let pad = roots_without_key.next_multiple_of(per_fuel) - roots_without_key;
                 let original_roots = vm.temp_roots.len();
-                vm.temp_roots.resize(original_roots + pad, SlotVal::Nil);
+                vm.temp_roots.resize(original_roots + pad, SlotVal::NIL);
                 let before = vm.heap.fuel.left;
                 vm.gc_start()?;
                 let spent = before - vm.heap.fuel.left;
@@ -232,10 +232,10 @@ fn sweeping_counts_the_charged_storage_of_running_and_suspended_continuations() 
                 let Value::Thread(suspended) = vm.check_any(args, 0)? else {
                     panic!("expected the suspended coroutine");
                 };
-                let thread = vm.heap.threads.get(suspended.0.to_local());
+                let thread = vm.heap.threads.get(suspended.to_local());
                 let charged = [vm.stack_charged, thread.charged];
                 let running = vm.current.index() as usize;
-                assert_eq!(suspended.0.to_local().index() as usize, running + 1);
+                assert_eq!(suspended.to_local().index() as usize, running + 1);
                 vm.gc_complete()?;
                 vm.gc_start()?;
                 vm.gc_advance(usize::MAX)?;
@@ -418,7 +418,7 @@ fn gsub_plain_table_replacements_fit_with_room_for_only_synchronous_scratch() {
         .unwrap();
     let vm = lua.vm();
     vm.reserve_stack(32).unwrap();
-    vm.root_guard().push_root(SlotVal::Nil).unwrap();
+    vm.root_guard().push_root(SlotVal::NIL).unwrap();
     let reserved = vm.heap.room_to_ceiling() - 48;
     vm.heap.add_transient(reserved).unwrap();
     let result = lua.call(inputs[0], &inputs[1..4]);
@@ -568,7 +568,7 @@ fn suspended_gsub_table_lookup_pays_for_tracing_its_continuation() {
     };
     let vm = lua.vm();
     vm.gc_start().unwrap();
-    assert!(vm.heap.gray_value(SlotVal::Thread(thread.0.to_local())));
+    assert!(vm.heap.gray_value(SlotVal::thread(thread.to_local())));
     let before = vm.fuel_left();
     assert!(!vm.trace_gray(1).unwrap());
     // Trace the thread and its pending substitution key before scanning its stack.
@@ -981,7 +981,7 @@ fn a_store_into_a_traced_cell_keeps_the_value_stored() {
     let Value::Function(id) = f else {
         panic!("a function")
     };
-    let Function::Lua { upvalues, .. } = vm.heap.functions.get(id.0.to_local()) else {
+    let Function::Lua { upvalues, .. } = vm.heap.functions.get(id.to_local()) else {
         panic!("a Lua function")
     };
     let cell = upvalues.as_slice()[0];
@@ -1043,7 +1043,7 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
             vm.trace_gray(16).expect("ends the object half traced");
         }
         // Traced already or not: tracing it again in pieces is what is tested.
-        let id = id.0.to_local();
+        let id = id.to_local();
         vm.heap.tables.mark_black(id);
         vm.heap.partial = Some(Partial::Table {
             id,
@@ -1084,7 +1084,7 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
     let Value::Table(u) = lua.exec("u", b"return u").expect("u")[0] else {
         panic!("a table")
     };
-    let u = u.0.to_local();
+    let u = u.to_local();
     let vm = lua.vm();
     let mut gap = None;
     for _ in 0..1_000_000 {
@@ -1333,7 +1333,11 @@ fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
     lua.set_env(dead_fn, dead_fn_env).expect("set dead fn env");
 
     // 4. Condemned cell.
-    let dead_cell = lua.vm().heap.new_cell(SlotVal::Number(42.0)).expect("cell");
+    let dead_cell = lua.vm().heap.new_cell(SlotVal::number(42.0)).expect("cell");
+    let dead_cell_handle = {
+        let vm = lua.vm_ref();
+        vm.heap.cells.full_handle(dead_cell, vm.owner)
+    };
 
     // 5. Condemned userdata with dedicated metatable.
     let dead_ud_meta = lua.vm().new_table().expect("dead ud meta");
@@ -1418,7 +1422,7 @@ fn condemned_handles_of_every_gc_type_are_rejected_during_sweeping() {
     assert!(
         vm.heap
             .cells
-            .try_get(dead_cell.with_owner(vm.owner), vm.heap.phase)
+            .try_get(dead_cell_handle, vm.heap.phase)
             .is_none(),
         "the cell arena must reject a condemned handle"
     );
@@ -2170,12 +2174,12 @@ fn weak_table_mode_changes_during_marking_preserve_soundness_and_avoid_uaf() {
         let Value::Table(w_id) = lua.global("w").expect("w") else {
             panic!("{name}: w must be a table");
         };
-        let w_local = w_id.0.to_local();
+        let w_local = w_id.to_local();
         // Right after `gc_start()`, `heap.partial` is `None`: trace `w` to Black first while `t` (100k items)
         // remains untouched so `Phase::Marking` stays active across `mutate`.
         let vm = lua.vm();
         assert!(vm.heap.partial.is_none());
-        vm.trace(SlotVal::Table(w_local));
+        vm.trace(SlotVal::table(w_local));
         while vm.heap.partial.is_some() {
             vm.trace_gray(16).expect("finish tracing w");
         }
@@ -2367,7 +2371,7 @@ fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barr
 
     // Ensure wk1 is at index 0 and wk2 is at index 1 in discovery order.
     let wk1_id = match lua.global("wk1").expect("wk1") {
-        Value::Table(t) => t.0.to_local(),
+        Value::Table(t) => t.to_local(),
         _ => panic!("wk1"),
     };
     if lua.vm().heap.weak.keys[0] != wk1_id {
@@ -2537,7 +2541,7 @@ fn converge_ephemerons_charges_fuel_across_chained_single_entry_tables() {
     };
     let ordered: Vec<_> = (1..=200i64)
         .map(|i| match lua.vm().raw_get_i(chain_tbl, i).expect("get") {
-            Value::Table(t) => t.0.to_local(),
+            Value::Table(t) => t.to_local(),
             _ => panic!("expected table"),
         })
         .collect();
@@ -2817,7 +2821,7 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
                     pins.push(v);
                 }
                 for _ in 0..8 {
-                    vm.temp_roots.push(SlotVal::Nil);
+                    vm.temp_roots.push(SlotVal::NIL);
                 }
                 let mut roots = Vec::new();
                 for i in 0..8 {
@@ -2906,11 +2910,11 @@ fn gc_restarts_ephemerons_when_a_new_stack_root_is_marked_with_finalizers_pendin
         .expect("paused inside weak-key scan");
     assert!(vm.heap.gray.is_empty());
     assert!(!vm.heap.weak_dirty);
-    let late_root = late_root.0.to_local();
+    let late_root = late_root.to_local();
     assert!(!vm.heap.tables.is_marked(late_root));
 
     // Stack stores are found by the root rescan even when no write barrier has run.
-    vm.push(SlotVal::Table(late_root)).expect("add stack root");
+    vm.push(SlotVal::table(late_root)).expect("add stack root");
     let roots = vm.stack.len()
         + vm.pinned.len()
         + vm.temp_roots.len()
@@ -2948,15 +2952,15 @@ fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
     assert!(!vm.heap.tables.is_black(globals));
     vm.heap.gray.clear();
     vm.heap.partial = None;
-    vm.heap.gray.push(SlotVal::Table(globals));
+    vm.heap.gray.push(SlotVal::table(globals));
     vm.heap.fuel.left = 0;
     let done = vm.trace_gray(0).expect("trace_gray(0) on Gray entry");
     assert!(!done);
-    assert_eq!(vm.heap.gray.last(), Some(&SlotVal::Table(globals)));
+    assert_eq!(vm.heap.gray.last(), Some(&SlotVal::table(globals)));
 
     // Once Black, already-traced and non-GC entries must drain as done with zero budget and zero fuel.
     assert!(vm.heap.tables.mark_black(globals));
-    vm.heap.gray.push(SlotVal::Number(1.0));
+    vm.heap.gray.push(SlotVal::number(1.0));
     let done = vm.trace_gray(0).expect("trace_gray(0) on Black entry");
     assert!(done);
     assert!(vm.heap.gray.last().is_none());
@@ -3032,20 +3036,20 @@ fn gc_trace_and_trace_piece_account_exact_work() {
     let Value::Function(empty_id) = f_empty else {
         panic!("expected function");
     };
-    let empty_local = empty_id.0.to_local();
+    let empty_local = empty_id.to_local();
     let expected_consts = match vm.heap.functions.get(empty_local) {
         Function::Lua { proto, .. } => proto.constants.len(),
         _ => panic!("expected Lua function"),
     };
     assert_eq!(expected_consts, 0);
-    assert_eq!(vm.trace(SlotVal::Function(empty_local)), 2);
+    assert_eq!(vm.trace(SlotVal::function(empty_local)), 2);
 
     // 2) Two closures sharing the same Proto with 2 upvalues:
     //    clone proto of f_up1 into a second closure via Function::Lua to test visited proto (trace_proto == 0).
     let Value::Function(up1_id) = f_up1 else {
         panic!("expected function");
     };
-    let up1_local = up1_id.0.to_local();
+    let up1_local = up1_id.to_local();
     let (proto1, upvals1, env1) = match vm.heap.functions.get(up1_local) {
         Function::Lua {
             proto,
@@ -3055,7 +3059,7 @@ fn gc_trace_and_trace_piece_account_exact_work() {
         _ => panic!("expected Lua function"),
     };
     assert_eq!(upvals1.len(), 2);
-    let work_first = vm.trace(SlotVal::Function(up1_local));
+    let work_first = vm.trace(SlotVal::function(up1_local));
     assert_eq!(work_first, 1 + 2 + 1 + proto1.constants.len());
 
     let sibling = vm
@@ -3069,26 +3073,26 @@ fn gc_trace_and_trace_piece_account_exact_work() {
     // New closures allocated during Phase::Marking are born Gray (not Black), so trace() still traces them.
     assert!(!vm.heap.functions.is_black(sibling));
     // Proto already visited in this epoch (trace_proto == 0): must still return 1 + 2 = 3.
-    assert_eq!(vm.trace(SlotVal::Function(sibling)), 3);
+    assert_eq!(vm.trace(SlotVal::function(sibling)), 3);
 
     // 3) Native function with 0 upvalues: 1 + 0 == 1.
     let Value::Function(nat_id) = native_fn else {
         panic!("expected native function");
     };
-    assert_eq!(vm.trace(SlotVal::Function(nat_id.0.to_local())), 1);
+    assert_eq!(vm.trace(SlotVal::function(nat_id.to_local())), 1);
 
     // 4) Fresh thread with 0 frames: 1 + 0 == 1.
     let Value::Thread(fresh_tid) = fresh_co else {
         panic!("expected thread");
     };
-    assert_eq!(vm.trace(SlotVal::Thread(fresh_tid.0.to_local())), 1);
+    assert_eq!(vm.trace(SlotVal::thread(fresh_tid.to_local())), 1);
     vm.heap.partial = None;
 
     // 5) Partial::Thread tracing must charge exact (end - from) work, not (end + from).
     let Value::Thread(big_tid) = big_co else {
         panic!("expected thread");
     };
-    let big_local = big_tid.0.to_local();
+    let big_local = big_tid.to_local();
     let stack_len = vm.heap.threads.get(big_local).stack.len();
     assert!(
         stack_len >= 40,
@@ -3122,7 +3126,7 @@ fn resizing_userdata_preserves_memory_during_partial_and_completed_sweeps() {
         (first, second)
     };
     for id in [first, second] {
-        let value = lua.vm().to_value(SlotVal::Userdata(id));
+        let value = lua.vm().to_value(SlotVal::userdata(id));
         lua.pin(value).expect("pin userdata");
     }
     lua.collect().expect("baseline with userdata");
@@ -4041,7 +4045,7 @@ fn gc_noncallable_finalizer_restores_stack_without_creating_frames() {
     .expect("setup");
     let vm = lua.vm();
     vm.gc_collect_without_finalizers().expect("queue finalizer");
-    vm.push(SlotVal::Boolean(true)).expect("sentinel");
+    vm.push(SlotVal::TRUE).expect("sentinel");
     vm.top = 1;
     let err = vm.run_finalizers().expect_err("noncallable finalizer");
     let crate::LuaError::Runtime(thrown) = err else {
@@ -4050,7 +4054,7 @@ fn gc_noncallable_finalizer_restores_stack_without_creating_frames() {
     let message =
         std::str::from_utf8(vm.bytes(thrown.value).expect("error string")).expect("UTF-8");
     assert!(message.contains("attempt to call"), "{message}");
-    assert_eq!(vm.stack.as_slice(), [SlotVal::Boolean(true)]);
+    assert_eq!(vm.stack.as_slice(), [SlotVal::TRUE]);
     assert_eq!(vm.top, 1);
     assert!(vm.frames.is_empty());
 }
@@ -4221,19 +4225,19 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
     .expect("setup");
 
     let w_black = match lua.global("w_black").unwrap() {
-        Value::Table(t) => t.0.to_local(),
+        Value::Table(t) => t.to_local(),
         other => panic!("expected table, got {other:?}"),
     };
     let w_partial = match lua.global("w_partial").unwrap() {
-        Value::Table(t) => t.0.to_local(),
+        Value::Table(t) => t.to_local(),
         other => panic!("expected table, got {other:?}"),
     };
     let w_flip = match lua.global("w_flip").unwrap() {
-        Value::Table(t) => t.0.to_local(),
+        Value::Table(t) => t.to_local(),
         other => panic!("expected table, got {other:?}"),
     };
     let mt_flip = match lua.global("mt_flip").unwrap() {
-        Value::Table(t) => t.0.to_local(),
+        Value::Table(t) => t.to_local(),
         other => panic!("expected table, got {other:?}"),
     };
 
@@ -4242,10 +4246,10 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
         vm.heap.fuel.left = 100_000;
         vm.gc_start().expect("gc_start");
         // Trace w_black and w_flip directly to Black while their hash entries remain White.
-        vm.trace(SlotVal::Table(w_black));
-        vm.trace(SlotVal::Table(w_flip));
+        vm.trace(SlotVal::table(w_black));
+        vm.trace(SlotVal::table(w_flip));
         // Trace w_partial into a Partial::Table mid-array cursor (array: Some(100)).
-        vm.trace(SlotVal::Table(w_partial));
+        vm.trace(SlotVal::table(w_partial));
         assert!(matches!(
             &vm.heap.partial,
             Some(Partial::Table {
@@ -4267,21 +4271,21 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
 
         // Migrate w_black[2..=3] into array while w_black is Black.
         vm.heap
-            .raw_set_budgeted(w_black, SlotVal::Number(1.0), SlotVal::Boolean(true))
+            .raw_set_budgeted(w_black, SlotVal::number(1.0), SlotVal::TRUE)
             .expect("migrate w_black");
         // Migrate w_partial[202] into array while w_partial is Partial::Table mid-array.
         vm.heap
-            .raw_set_budgeted(w_partial, SlotVal::Number(201.0), SlotVal::Boolean(true))
+            .raw_set_budgeted(w_partial, SlotVal::number(201.0), SlotVal::TRUE)
             .expect("migrate w_partial");
         // Mode-flip "k" -> "v" -> "k" around w_flip migration before reconcile_weak_modes.
-        let mode_key = SlotVal::String(vm.names.mode);
-        let v_str = SlotVal::String(vm.heap.intern(b"v").expect("v"));
-        let k_str = SlotVal::String(vm.heap.intern(b"k").expect("k"));
+        let mode_key = SlotVal::string(vm.names.mode);
+        let v_str = SlotVal::string(vm.heap.intern(b"v").expect("v"));
+        let k_str = SlotVal::string(vm.heap.intern(b"k").expect("k"));
         vm.heap
             .raw_set_budgeted(mt_flip, mode_key, v_str)
             .expect("flip to v");
         vm.heap
-            .raw_set_budgeted(w_flip, SlotVal::Number(1.0), SlotVal::Boolean(true))
+            .raw_set_budgeted(w_flip, SlotVal::number(1.0), SlotVal::TRUE)
             .expect("migrate w_flip");
         vm.heap
             .raw_set_budgeted(mt_flip, mode_key, k_str)
@@ -4320,7 +4324,7 @@ fn trace_proto_is_incremental_across_small_fuel_budgets() {
     let big_fn = lua.call(maker, &[]).expect("make fn")[0];
     lua.set_global("big_fn", big_fn).expect("set global");
     let big_fn_local = match big_fn {
-        Value::Function(f) => f.0.to_local(),
+        Value::Function(f) => f.to_local(),
         other => panic!("expected function, got {other:?}"),
     };
 
@@ -4330,7 +4334,7 @@ fn trace_proto_is_incremental_across_small_fuel_budgets() {
         vm.gc_start().expect("gc_start");
         // Directly trace `big_fn` to stage `Partial::Proto`, then drive `trace_gray` with only 10 fuel.
         assert!(vm.heap.partial.is_none());
-        let _ = vm.trace(SlotVal::Function(big_fn_local));
+        let _ = vm.trace(SlotVal::function(big_fn_local));
         assert!(
             matches!(&vm.heap.partial, Some(Partial::Proto { .. })),
             "trace(Function) must stage Partial::Proto for large proto"
@@ -4692,7 +4696,7 @@ fn paused_proto_parent_stack_is_counted_until_tracing_finishes() {
     let vm = lua.vm();
     vm.heap.fuel.left = 100_000;
     vm.gc_start().unwrap();
-    vm.trace(SlotVal::Function(f.0.to_local()));
+    vm.trace(SlotVal::function(f.to_local()));
     vm.heap.count_gray();
     let before = vm.heap.memory;
     vm.trace_gray(1).unwrap();
@@ -5031,7 +5035,7 @@ fn shrinking_swept_userdata_reduces_the_next_live_allocation_budget() {
     let Value::Userdata(ud) = ud else {
         unreachable!("userdata")
     };
-    let id = ud.0.to_local();
+    let id = ud.to_local();
     let retained = vm.heap.userdata.get(id).bytes;
     vm.resize_userdata_bytes(id, retained - 8192)
         .expect("shrink userdata");

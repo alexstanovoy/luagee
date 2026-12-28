@@ -31,7 +31,7 @@ impl Vm {
             self.validate(Value::Table(table))?;
         }
         self.table_reads = observer.map(|observer| TableReads {
-            tables: tables.iter().map(|t| t.0.to_local()).collect(),
+            tables: tables.iter().map(|t| t.to_local()).collect(),
             observer,
         });
         Ok(())
@@ -47,7 +47,7 @@ impl Vm {
     pub(crate) fn report_missing(&self, table: Option<LocalHandle>, key: SlotVal) {
         if let (Some(table), Some(reads)) = (table, &self.table_reads) {
             if reads.tables.contains(&table) {
-                if let SlotVal::String(s) = key {
+                if let Some(s) = key.as_string() {
                     (reads.observer)(self.to_table_id(table), self.heap.string(s));
                 }
             }

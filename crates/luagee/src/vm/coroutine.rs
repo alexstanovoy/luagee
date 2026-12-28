@@ -92,14 +92,17 @@ impl Vm {
         let final_status = self.heap.threads.get(co).status;
         Ok(match outcome {
             Ok(values) => {
-                let values = values.into_iter().map(|v| v.to_value(owner)).collect();
+                let values = values
+                    .into_iter()
+                    .map(|v| self.heap.to_value(v, owner))
+                    .collect();
                 if final_status == ThreadStatus::Suspended {
                     super::ResumeOutcome::Yielded(values)
                 } else {
                     super::ResumeOutcome::Returned(values)
                 }
             }
-            Err(err) => super::ResumeOutcome::Error(err.to_value(owner)),
+            Err(err) => super::ResumeOutcome::Error(self.heap.to_value(err, owner)),
         })
     }
 
@@ -185,10 +188,10 @@ impl Vm {
                 .ok_or(LuaError::Limit(crate::Limit::Memory))?;
             #[cfg(test)]
             if vm.gc_force_oom_collect && vm.can_oom_recover() {
-                vm.maybe_force_oom_collect(&[SlotVal::Thread(co), SlotVal::Thread(from)])?;
+                vm.maybe_force_oom_collect(&[SlotVal::thread(co), SlotVal::thread(from)])?;
             }
             if vm.heap.add_transient(bytes).is_err() {
-                let mut vm = vm.oom_root_guard(&[SlotVal::Thread(co), SlotVal::Thread(from)]);
+                let mut vm = vm.oom_root_guard(&[SlotVal::thread(co), SlotVal::thread(from)]);
                 vm.add_transient(bytes)?;
             }
             let values = vm.stack[range.clone()].to_vec();
@@ -444,7 +447,7 @@ mod tests {
             }
             let initial_charge: usize = threads
                 .iter()
-                .map(|co| vm.heap.threads.get(co.0.to_local()).charged)
+                .map(|co| vm.heap.threads.get(co.to_local()).charged)
                 .sum();
             vm.collect().unwrap();
             let before = vm.memory();
@@ -532,14 +535,14 @@ mod tests {
 
         vm.gc_start().unwrap();
         for _ in 0..8192 {
-            if vm.is_thread_swept(empty.0.to_local()) {
+            if vm.is_thread_swept(empty.to_local()) {
                 break;
             }
             vm.gc_advance(1).unwrap();
         }
-        assert!(vm.is_thread_swept(preloaded.0.to_local()));
-        assert!(vm.is_thread_swept(empty.0.to_local()));
-        assert!(!vm.is_thread_swept(trailing.0.to_local()));
+        assert!(vm.is_thread_swept(preloaded.to_local()));
+        assert!(vm.is_thread_swept(empty.to_local()));
+        assert!(!vm.is_thread_swept(trailing.to_local()));
 
         let before = vm.gc_kept + vm.heap.swept_delta;
         assert!(matches!(

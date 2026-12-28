@@ -127,7 +127,7 @@ fn forced_oom_collection_covers_audited_stdlib_and_vm_sites() {
                 Value::Number(n) => format!("{n:?}"),
                 Value::String(s) => format!(
                     "str:{:?}",
-                    String::from_utf8_lossy(lua.vm().heap.string(s.0.to_local()))
+                    String::from_utf8_lossy(lua.vm().heap.string(s.to_local()))
                 ),
                 other => format!("{other:?}"),
             })
@@ -171,7 +171,7 @@ fn oom_root_vec_releases_overflow_capacity_after_drop() {
     let mut roots = Vec::new();
     for _ in 0..24 {
         let t = vm.allocate_table(0, 0).unwrap();
-        roots.push(SlotVal::Table(t));
+        roots.push(SlotVal::table(t));
     }
     assert_eq!(vm.oom_root_vec.capacity(), 0);
     {

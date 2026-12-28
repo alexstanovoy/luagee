@@ -55,7 +55,7 @@ fn bits(vm: &mut Vm, args: Args, i: usize) -> Result<i32, LuaError> {
 }
 
 fn result(vm: &mut Vm, x: i32) -> Result<usize, LuaError> {
-    vm.results_slots(&[SlotVal::Number(f64::from(x))])
+    vm.results_slots(&[SlotVal::number(f64::from(x))])
 }
 
 fn unary(vm: &mut Vm, args: Args, op: fn(i32) -> i32) -> Result<usize, LuaError> {
@@ -80,9 +80,10 @@ fn shift(vm: &mut Vm, args: Args, op: fn(i32, i32) -> i32) -> Result<usize, LuaE
 
 fn tohex(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let x = bits(vm, args, 0)? as u32;
-    let n = match vm.arg_slot(args, 1) {
-        SlotVal::Nil => 8,
-        _ => bits(vm, args, 1)?,
+    let n = if vm.arg_slot(args, 1).is_nil() {
+        8
+    } else {
+        bits(vm, args, 1)?
     };
     let (digits, upper) = core_bit::tohex_spec(n);
     if digits == 0 {

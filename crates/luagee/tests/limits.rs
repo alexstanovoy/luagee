@@ -389,9 +389,9 @@ fn proto_memory_charges_upvalue_captures_and_names_and_rk_encodes_high_constants
     };
     let base_delta = measure(&without_captures);
     let captured_delta = measure(&with_captures);
-    // Difference: +10 outer NewCell ops (10 * 8) - 1 inner constant (16)
-    // + 10 captures (10 * 2) + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 404 bytes.
-    assert_eq!(captured_delta - base_delta, 404);
+    // Difference: +10 outer NewCell ops (10 * 8) - 1 inner constant (8)
+    // + 10 captures (10 * 2) + 10 upvalue names of 16 bytes each (10 * (16 + 16)) = 412 bytes.
+    assert_eq!(captured_delta - base_delta, 412);
 
     // Constant index 256 (257th constant) fits in Rk without allocating a scratch register at register 250.
     let mut source = String::from(
@@ -563,10 +563,10 @@ fn compiler_constant_pool_and_inline_field_cache_memory_accounting() {
     // Three extra `Fuel + Eq + Jump` triples (3 * 3 * 8 = 72 bytes) and zero extra constants.
     assert_eq!(twice - once, 72);
 
-    // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (48 bytes less than 3 numbers).
+    // `return nil, true, false` uses LoadNil/LoadBool with zero constant-pool slots (24 bytes less than 3 numbers).
     let lits = measure(b"return nil, true, false", None);
     let nums = measure(b"return 1, 2, 3", None);
-    assert_eq!(nums - lits, 48);
+    assert_eq!(nums - lits, 24);
 }
 
 #[test]
@@ -813,7 +813,7 @@ fn transient_memory_accounted_in_load_reader_dofile_and_string_ops() {
     for (name, script) in [
         (
             "rep",
-            &b"local pad = string.rep('p', 120000); return string.rep('a', 90000)"[..],
+            &b"local pad = string.rep('p', 140000); return string.rep('a', 90000)"[..],
         ),
         (
             "upper",
@@ -829,8 +829,8 @@ fn transient_memory_accounted_in_load_reader_dofile_and_string_ops() {
         ),
     ] {
         // Memory cap 256 KiB -> hard ceiling 320 KiB.
-        // Baseline (~55 KiB) + input/pad (~110-120 KiB) = ~170 KiB used -> ~150 KiB remaining.
-        // Allocating transient (90-110 KiB) + interning result (90-110 KiB) needs ~180-220 KiB > 150 KiB room.
+        // Baseline (~35 KiB) + input/pad (~110-140 KiB) = ~145-175 KiB used -> ~145-175 KiB remaining.
+        // Allocating transient (90-110 KiB) + interning result (90-110 KiB) needs ~180-220 KiB > remaining room.
         let limits = Limits::DEFAULT
             .with_memory(256 << 10)
             .with_fuel_per_call(50_000_000)
@@ -1341,7 +1341,7 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
     let mut mod_passes = 0usize;
     let mut mod_ooms = 0usize;
     let mut mod_caps = vec![745_712usize];
-    mod_caps.extend((0..60).map(|i| 650_000 + i * 12_500));
+    mod_caps.extend((0..60).map(|i| 500_000 + i * 12_500));
     for cap in mod_caps {
         let limits = Limits::DEFAULT
             .with_memory(cap)
@@ -1374,7 +1374,7 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
     let mut dbg_passes = 0usize;
     let mut dbg_ooms = 0usize;
     for i in 0..60 {
-        let cap = 480_000 + i * 5_000;
+        let cap = 360_000 + i * 5_000;
         let limits = Limits::DEFAULT
             .with_memory(cap)
             .with_fuel_per_call(50_000_000)
@@ -1404,7 +1404,7 @@ fn tight_cap_module_debug_getinfo_and_sort_never_panic() {
     let mut sort_passes = 0usize;
     let mut sort_ooms = 0usize;
     for i in 0..60 {
-        let cap = 480_000 + i * 5_000;
+        let cap = 360_000 + i * 5_000;
         let limits = Limits::DEFAULT
             .with_memory(cap)
             .with_fuel_per_call(50_000_000)

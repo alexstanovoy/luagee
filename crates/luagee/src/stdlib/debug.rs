@@ -15,9 +15,9 @@ pub(super) fn open(vm: &mut Vm) -> Result<LocalHandle, LuaError> {
 
 fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.with_buf(|vm, text| {
-        let (thread, arg_offset) = match vm.arg_slot(args, 0) {
-            SlotVal::Thread(co) => (Some(co), 1),
-            _ => (None, 0),
+        let (thread, arg_offset) = match vm.arg_slot(args, 0).as_thread() {
+            Some(co) => (Some(co), 1),
+            None => (None, 0),
         };
         if args.count > arg_offset {
             let msg = vm.arg_slot(args, arg_offset);
@@ -41,19 +41,20 @@ fn traceback(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
-    let (function, line) = match vm.arg_slot(args, 0) {
-        SlotVal::Function(f) => (Some(f), None),
-        _ => {
+    let (function, line) = match vm.arg_slot(args, 0).as_function() {
+        Some(f) => (Some(f), None),
+        None => {
             let level = vm.check_integer(args, 0)?;
             if level < 0 {
-                return vm.results_slots(&[SlotVal::Nil]);
+                return vm.results_slots(&[SlotVal::NIL]);
             }
             // Level 0 is getinfo itself, a native; level 1 the function that called it.
             if level == 0 {
-                let func = match vm.stack.get(args.base.saturating_sub(1)).copied() {
-                    Some(SlotVal::Function(f)) => Some(f),
-                    _ => None,
-                };
+                let func = vm
+                    .stack
+                    .get(args.base.saturating_sub(1))
+                    .copied()
+                    .and_then(SlotVal::as_function);
                 (func, None)
             } else if let Some(frame) = vm.frame_at_level(level) {
                 let line = vm
@@ -61,15 +62,15 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     .line_at(frame.pc.saturating_sub(1));
                 (Some(frame.function), line)
             } else {
-                return vm.results_slots(&[SlotVal::Nil]);
+                return vm.results_slots(&[SlotVal::NIL]);
             }
         }
     };
     let info = vm.allocate_table_priced(0, 7, luagee_core::fuel::DEBUG_GETINFO_COST)?;
-    let mut vm = vm.oom_root_guard(&[SlotVal::Table(info)]);
+    let mut vm = vm.oom_root_guard(&[SlotVal::table(info)]);
     let (source, short, defined) = match function.map(|f| vm.heap.functions.get(f)) {
         Some(Function::Lua { proto, .. }) => (
-            SlotVal::String(proto.source),
+            SlotVal::string(proto.source),
             Some(proto.chunk.clone()),
             Some((proto.line, proto.end_line)),
         ),
@@ -81,19 +82,19 @@ fn getinfo(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     vm.set_field(info, "short_src", short)?;
     let what = vm.intern_string_value(what.as_bytes())?;
     vm.set_field(info, "what", what)?;
-    vm.set_field(info, "linedefined", SlotVal::Number(linedefined as f64))?;
+    vm.set_field(info, "linedefined", SlotVal::number(linedefined as f64))?;
     vm.set_field(
         info,
         "lastlinedefined",
-        SlotVal::Number(lastlinedefined as f64),
+        SlotVal::number(lastlinedefined as f64),
     )?;
     vm.set_field(
         info,
         "currentline",
-        SlotVal::Number(line.map_or(-1.0, f64::from)),
+        SlotVal::number(line.map_or(-1.0, f64::from)),
     )?;
     if let Some(f) = function {
-        vm.set_field(info, "func", SlotVal::Function(f))?;
+        vm.set_field(info, "func", SlotVal::function(f))?;
     }
-    vm.results_slots(&[SlotVal::Table(info)])
+    vm.results_slots(&[SlotVal::table(info)])
 }
