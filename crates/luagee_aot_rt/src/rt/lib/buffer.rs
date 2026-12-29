@@ -545,10 +545,12 @@ fn put(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         }
         // The function may look at the buffer, and change it.
         let given = vm.native_invoke(handler, &[value])?;
-        if !(given.is_str() || given.is_num()) {
+        if given == user {
+            return Err(vm.arg_error(i, wire::ERR_PUT_SELF));
+        }
+        if !vm.put_plain(user, given)? {
             return Err(vm.arg_error(i, format_bad_put_value(given.type_name())));
         }
-        vm.put_plain(user, given)?;
     }
     vm.ret(a, &[user])
 }
@@ -681,7 +683,7 @@ fn concat(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         if handler == NIL {
             return Err(vm.error(format_bad_concat(other.type_name())));
         }
-        let joined = vm.invoke(handler, &operands)?;
+        let joined = vm.native_invoke(handler, &operands)?;
         return vm.ret(a, &[joined]);
     }
     let joined = vm.built(|vm, text| {
@@ -816,6 +818,7 @@ impl Codec {
         if depth == 0 {
             return Err(vm.error(wire::ERR_TOO_DEEP));
         }
+        let (end, keys) = vm.shape(t)?;
         let meta = vm.t(t).meta;
         if self.metas != NIL && meta != 0 {
             let index = vm.get(self.metas, Value::table(meta));
@@ -824,8 +827,6 @@ impl Codec {
                 out.write_bytes(vm, &bytes[..count])?;
             }
         }
-        vm.afford(fuel::table_slots_scan(vm.table_slots(t)))?;
-        let (end, keys) = vm.shape(t)?;
         let (hdr, hdr_len) =
             encode_table_header(end, keys).ok_or_else(|| vm.error("string length overflow"))?;
         out.write_bytes(vm, &hdr[..hdr_len])?;
@@ -930,7 +931,13 @@ impl Codec {
         }
         for _ in 0..header.keys {
             let key = self.read(vm, input, pos, next_depth)?;
-            if key != NIL && !(key.is_num() && key.f().is_nan()) && vm.get(t, key) != NIL {
+            if key == NIL {
+                return Err(vm.error(wire::ERR_NIL_KEY));
+            }
+            if key.is_num() && key.f().is_nan() {
+                return Err(vm.error(wire::ERR_NAN_KEY));
+            }
+            if vm.get(t, key) != NIL {
                 return Err(vm.error(wire::ERR_DUPLICATE_KEY));
             }
             let value = self.read(vm, input, pos, next_depth)?;

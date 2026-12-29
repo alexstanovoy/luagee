@@ -154,16 +154,6 @@ impl Vm {
         Ok(())
     }
 
-    /// Makes sure that there is enough for work that counts what it costs itself, but only once it is done.
-    #[inline(always)]
-    pub(crate) fn afford(&mut self, units: impl Units) -> R<()> {
-        let units = units.units();
-        if FUEL && self.fuel.left() < i64::try_from(units).unwrap_or(ENDLESS) {
-            return self.pay(units);
-        }
-        Ok(())
-    }
-
     /// Runs `work` against a [`luagee_core::Fuel`] view of this VM's remaining fuel, writing back whatever remains.
     #[inline(always)]
     pub(crate) fn with_core_fuel<T>(&self, work: impl FnOnce(&mut luagee_core::Fuel) -> T) -> T {
