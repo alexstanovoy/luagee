@@ -56,8 +56,11 @@ impl Runs {
 struct Clock<'a, 'b> {
     flow: &'a Flow<'b>,
     calls: HashMap<usize, Vec<(FuncId, bool)>>,
+    callees: Vec<Vec<FuncId>>,
     now: usize,
     order: Order,
+    /// Functions whose first run may come from another place than the walk's first.
+    untimed: Vec<bool>,
     /// When code that runs once makes each function, and when it lets strangers run.
     made: Vec<usize>,
     strange: Vec<usize>,
@@ -65,20 +68,24 @@ struct Clock<'a, 'b> {
 
 impl Order {
     pub fn find(flow: &Flow<'_>) -> Order {
+        let count = flow.infos.len();
         let mut calls: HashMap<usize, Vec<(FuncId, bool)>> = HashMap::default();
+        let mut callees: Vec<Vec<FuncId>> = vec![Vec::new(); count];
         for (f, info) in flow.infos.iter().enumerate() {
             for caller in &info.callers {
                 calls
                     .entry(caller.site)
                     .or_default()
                     .push((f, caller.direct));
+                callees[caller.func].push(f);
             }
         }
-        let count = flow.infos.len();
         let mut clock = Clock {
             flow,
             calls,
+            callees,
             now: 0,
+            untimed: untimed(flow),
             made: vec![NEVER; count],
             strange: Vec::new(),
             order: Order {
@@ -250,7 +257,35 @@ impl Strangers {
     }
 }
 
+/// The functions that run once but not in the order of the walk: something that runs any number of times calls them too.
+fn untimed(flow: &Flow<'_>) -> Vec<bool> {
+    let mut untimed: Vec<bool> = flow.infos.iter().map(|info| !info.once).collect();
+    let calls = |f: FuncId| flow.infos[f].callers.iter().map(|caller| caller.func);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in 0..untimed.len() {
+            if !untimed[f] && f != flow.main && calls(f).any(|g| untimed[g]) {
+                untimed[f] = true;
+                changed = true;
+            }
+        }
+    }
+    untimed
+}
+
 impl Clock<'_, '_> {
+    /// Marks `root` and any not-yet-ordered transitive callees as untimed so a later call cannot pin them too late.
+    fn mark_untimed(&mut self, root: FuncId) {
+        let mut stack = vec![root];
+        while let Some(f) = stack.pop() {
+            if !self.untimed[f] && !self.order.in_order[f] {
+                self.untimed[f] = true;
+                stack.extend(self.callees[f].iter().copied());
+            }
+        }
+    }
+
     /// Times the expressions of a function that runs once, and of those it calls that do.
     fn run(&mut self, f: FuncId, runs: Runs) {
         self.order.in_order[f] = true;
@@ -332,8 +367,13 @@ impl Clock<'_, '_> {
             self.strange.push(self.now);
         }
         for (f, direct) in self.calls.get(&e.id).cloned().unwrap_or_default() {
-            if self.flow.infos[f].once && !self.order.in_order[f] {
-                self.run(f, runs.when(direct));
+            if self.flow.infos[f].once && !self.order.in_order[f] && !self.untimed[f] {
+                let sole = self.flow.infos[f].callers.len() == 1;
+                if sole || (direct && runs == Runs::Surely) {
+                    self.run(f, runs.when(direct));
+                } else {
+                    self.mark_untimed(f);
+                }
             }
             self.order.first[f] = self.order.first[f].min(self.now);
         }

@@ -5,6 +5,9 @@
 #[allow(dead_code, reason = "each test uses a part of it")]
 mod support;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use luagee_aot::compile::emit::Options;
 use support::{Batch, Dice, PLAIN, Program, STRESS};
 
@@ -244,4 +247,459 @@ fn what_a_statement_reads_is_read_in_the_same_order_when_fuel_is_counted() {
 #[test]
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}
+
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "luagee_aot_order_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+
+    fn write_case(&self, name: &str, files: &[(&str, &str)], main: &str) -> Program {
+        let dir = self.0.join(name);
+        std::fs::create_dir_all(&dir).expect("create case dir");
+        for (file, contents) in files {
+            std::fs::write(dir.join(file), contents).expect("write module file");
+        }
+        Program {
+            name: name.to_owned(),
+            folder: dir,
+            chunk: "main.lua".to_owned(),
+            text: main.as_bytes().to_vec(),
+        }
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn check_all_modes(tag: &str, programs: &[Program]) {
+    let modes = [
+        (
+            "plain",
+            Options {
+                closed: true,
+                ..Options::default()
+            },
+            false,
+        ),
+        (
+            "fuel",
+            Options {
+                fuel: true,
+                closed: true,
+                ..Options::default()
+            },
+            true,
+        ),
+        (
+            "open",
+            Options {
+                open: true,
+                ..Options::default()
+            },
+            false,
+        ),
+    ];
+    let expected: Vec<_> = programs.iter().map(Program::interpret_counting).collect();
+    for (mode, options, check_fuel) in modes {
+        let batch = Batch::build(&format!("{tag}_{mode}"), programs, &options);
+        for (program, (want_end, want_fuel)) in programs.iter().zip(&expected) {
+            if check_fuel {
+                let (got_end, got_fuel) = batch.run_counting(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+                assert_eq!(
+                    got_fuel, *want_fuel,
+                    "{tag}/{mode}/{}: fuel mismatch (aot={got_fuel}, interp={want_fuel})",
+                    program.name
+                );
+            } else {
+                let got_end = batch.run(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lazy_conditional_transitive_require_birth_and_global_index_match_all_modes() {
+    let root = TempFolder::new("regressions");
+    let programs = vec![
+        // Lazy `require` inside a function before a top-level global assignment and later top-level `require`.
+        root.write_case(
+            "lazy_require_before_global",
+            &[(
+                "m.lua",
+                "local level = LEVEL or 0\nreturn { log = function(msg) print(level, msg) end }\n",
+            )],
+            "local function log(...) return require('m').log(...) end\n\
+             log('a')\n\
+             LEVEL = 3\n\
+             log('b')\n\
+             require('m').log('c')\n",
+        ),
+        // Lazily loaded module overwriting a global builtin (`tostring`) before a caller uses it.
+        root.write_case(
+            "lazy_require_overrides_tostring",
+            &[(
+                "override_ts.lua",
+                "local orig = tostring\n\
+                 tostring = function(v) return 'custom:' .. orig(v) end\n\
+                 return { tag = 'loaded' }\n",
+            )],
+            "local function load_it() return require('override_ts') end\n\
+             load_it()\n\
+             print(tostring(42))\n\
+             load_it()\n\
+             print(require('override_ts').tag, tostring(7))\n",
+        ),
+        // Conditional `if x then require('m') end` with runtime-true branch and later unconditional `require`.
+        root.write_case(
+            "conditional_require_taken",
+            &[(
+                "m.lua",
+                "local captured = VAL or 'unset'\n\
+                 SEEN = (SEEN or 0) + 1\n\
+                 return { val = function() return captured end }\n",
+            )],
+            "local flags = { true, false }\n\
+             local idx = 1\n\
+             for i = 1, 2 do if i == 1 then idx = i end end\n\
+             if flags[idx] then require('m') end\n\
+             VAL = 'late'\n\
+             print(require('m').val(), SEEN)\n",
+        ),
+        // Conditional `if x then require('m') end` with runtime-false branch and later unconditional `require`.
+        root.write_case(
+            "conditional_require_skipped",
+            &[(
+                "m.lua",
+                "local captured = VAL or 'unset'\n\
+                 SEEN = (SEEN or 0) + 1\n\
+                 return { val = function() return captured end }\n",
+            )],
+            "local flags = { true, false }\n\
+             local idx = 2\n\
+             for i = 1, 2 do if i == 2 then idx = i end end\n\
+             if flags[idx] then require('m') end\n\
+             VAL = 'late'\n\
+             print(require('m').val(), SEEN)\n",
+        ),
+        // Short-circuit `cond and require('m')` with multiple call sites.
+        root.write_case(
+            "short_circuit_require",
+            &[(
+                "m.lua",
+                "local seen = FLAG_VAL or 0\nreturn { get = function() return seen end }\n",
+            )],
+            "local opts = { true, false }\n\
+             local take = opts[1]\n\
+             for i = 1, 2 do if i == 1 then take = opts[i] end end\n\
+             local _ = take and require('m')\n\
+             FLAG_VAL = 99\n\
+             print(require('m').get())\n",
+        ),
+        // Transitive multi-module chain (`a -> b -> c`) loaded lazily before global update and later direct `require('c')`.
+        root.write_case(
+            "transitive_lazy_chain",
+            &[
+                (
+                    "c.lua",
+                    "local s = STAGE or 0\n\
+                     GLOBAL_FN = function(x) return x + 100 end\n\
+                     return { stage = s }\n",
+                ),
+                (
+                    "b.lua",
+                    "local c = require('c')\n\
+                     return { c_stage = c.stage, b_stage = STAGE or 0 }\n",
+                ),
+                (
+                    "a.lua",
+                    "local b = require('b')\n\
+                     return { c_stage = b.c_stage, b_stage = b.b_stage }\n",
+                ),
+            ],
+            "GLOBAL_FN = function(x) return x + 1 end\n\
+             local function touch() return require('a') end\n\
+             local r1 = touch()\n\
+             print(r1.c_stage, r1.b_stage, GLOBAL_FN(5))\n\
+             STAGE = 9\n\
+             local r2 = touch()\n\
+             local c = require('c')\n\
+             print(r2.c_stage, c.stage, GLOBAL_FN(5))\n",
+        ),
+        // Conditional transitive chain (`a -> b -> c`) with two conditional `a` sites and a later unconditional `c`.
+        root.write_case(
+            "transitive_conditional_chain_taken",
+            &[
+                ("c.lua", "local s = STAGE or 0\nreturn { stage = s }\n"),
+                ("b.lua", "return require('c')\n"),
+                ("a.lua", "return require('b')\n"),
+            ],
+            "local opts = { true, false }\n\
+             local cond = opts[1]\n\
+             for i = 1, 2 do if i == 1 then cond = opts[i] end end\n\
+             if cond then require('a') end\n\
+             STAGE = 7\n\
+             if not cond then require('a') end\n\
+             print(require('c').stage)\n",
+        ),
+        root.write_case(
+            "transitive_conditional_chain_skipped",
+            &[
+                ("c.lua", "local s = STAGE or 0\nreturn { stage = s }\n"),
+                ("b.lua", "return require('c')\n"),
+                ("a.lua", "return require('b')\n"),
+            ],
+            "local opts = { true, false }\n\
+             local cond = opts[2]\n\
+             for i = 1, 2 do if i == 2 then cond = opts[i] end end\n\
+             if cond then require('a') end\n\
+             STAGE = 7\n\
+             if not cond then require('a') end\n\
+             print(require('c').stage)\n",
+        ),
+        // Metatable birth ordering: arguments, callee, extra args, return position, and nested closures observing `o`.
+        root.write_case(
+            "setmetatable_birth_observations",
+            &[],
+            "local Meta = { foo = 1 }\n\
+             Meta.__index = Meta\n\
+             local function make(t)\n\
+               print('make', t.foo)\n\
+               return Meta\n\
+             end\n\
+             local o = {}\n\
+             setmetatable(o, make(o))\n\
+             print('after_stmt', o.foo)\n\
+             local function build()\n\
+               local r = {}\n\
+               return setmetatable(r, make(r))\n\
+             end\n\
+             print('after_ret', build().foo)\n\
+             local function pick(t)\n\
+               print('pick', t.foo)\n\
+               return setmetatable\n\
+             end\n\
+             local p = {}\n\
+             pick(p)(p, Meta)\n\
+             print('after_callee', p.foo)\n\
+             local function spy(t)\n\
+               print('spy', t.foo)\n\
+             end\n\
+             local q = {}\n\
+             setmetatable(q, Meta, spy(q))\n\
+             print('after_extra', q.foo)\n\
+             local function run_cb(cb)\n\
+               cb()\n\
+               return Meta\n\
+             end\n\
+             local w = {}\n\
+             setmetatable(w, run_cb(function() print('cb', w.foo) end))\n\
+             print('after_cb', w.foo)\n",
+        ),
+        // Unused global read with `_G.__index = error` under `pcall`.
+        root.write_case(
+            "global_index_error",
+            &[],
+            "setmetatable(_G, { __index = error })\n\
+             local function f()\n\
+               local x = missing_global\n\
+               return 1\n\
+             end\n\
+             local ok, err = pcall(f)\n\
+             print(ok, type(err))\n",
+        ),
+        // Unused global reads with side-effecting counter `_G.__index` and custom `setfenv` environment.
+        root.write_case(
+            "global_index_side_effect_and_setfenv",
+            &[],
+            "local hits = 0\n\
+             local log = {}\n\
+             setmetatable(_G, {\n\
+               __index = function(_, k)\n\
+                 hits = hits + 1\n\
+                 log[hits] = k\n\
+                 return k\n\
+               end\n\
+             })\n\
+             local function read_globals()\n\
+               local _ = missing_a\n\
+               local _ = missing_b\n\
+               return 42\n\
+             end\n\
+             print(read_globals(), hits, log[1], log[2])\n\
+             local env_hits = 0\n\
+             local env = setmetatable({ pcall = pcall }, {\n\
+               __index = function(_, k)\n\
+                 env_hits = env_hits + 1\n\
+                 if k == 'boom' then error('env_boom') end\n\
+                 return k\n\
+               end\n\
+             })\n\
+             local function in_env()\n\
+               local _ = ghost\n\
+               local ok, err = pcall(function() local _ = boom return 7 end)\n\
+               return ok, err\n\
+             end\n\
+             setfenv(in_env, env)\n\
+             local ok, err = in_env()\n\
+             print(ok, err:match('env_boom'), env_hits)\n",
+        ),
+    ];
+
+    check_all_modes("order_regressions", &programs);
+}
+
+/// Deterministic multi-module differential test generator combining top-level, conditional, short-circuit,
+/// transitive, and function-scoped `require` calls with interleaved global assignments and builtin overrides.
+#[test]
+fn generated_multi_module_require_programs_match_interpreter_across_modes() {
+    let root = TempFolder::new("diff_modules");
+    let mut programs = Vec::new();
+
+    for seed in Dice::seeds(12) {
+        let mut dice = Dice::new(seed);
+        let mod_count = 4usize;
+        let mut files: Vec<(String, String)> = Vec::new();
+
+        for m in 0..mod_count {
+            let mut body = String::new();
+            body.push_str(&format!(
+                "local seen_a, seen_b, seen_c = GA or -1, GB or -1, GC or -1\n\
+                 TRACE[#TRACE + 1] = 'm{m}:' .. seen_a .. ',' .. seen_b .. ',' .. seen_c .. ':' .. FMT({m})\n"
+            ));
+            // Strict DAG edges (`m -> next`) prevent cyclic requires while exercising transitive chains.
+            for next in (m + 1)..mod_count {
+                match dice.roll(5) {
+                    0 => body.push_str(&format!("local d{next} = require('m{next}')\n")),
+                    1 => {
+                        let pick = dice.roll(4) + 1;
+                        body.push_str(&format!("if FLAGS[{pick}] then require('m{next}') end\n"));
+                    }
+                    _ => {}
+                }
+            }
+            match dice.roll(4) {
+                0 => body.push_str(&format!("GA = (GA or 0) + {}\n", m + 10)),
+                1 => body.push_str(&format!("GB = (GB or 0) + {}\n", m + 20)),
+                2 => body.push_str(&format!(
+                    "local prev_fmt = FMT\nFMT = function(v) return 'm{m}(' .. prev_fmt(v) .. ')' end\n"
+                )),
+                _ => {}
+            }
+            body.push_str(&format!(
+                "return {{ id = {m}, snap = function() return seen_a .. '/' .. seen_b .. '/' .. seen_c end }}\n"
+            ));
+            files.push((format!("m{m}.lua"), body));
+        }
+
+        let mut main = String::new();
+        main.push_str(
+            "TRACE = {}\n\
+             FMT = function(v) return tostring(v) end\n\
+             local raw_flags = { true, false, true, false }\n\
+             FLAGS = {}\n\
+             for i = 1, 4 do FLAGS[i] = raw_flags[((i + ",
+        );
+        main.push_str(&format!("{}", dice.roll(4)));
+        main.push_str(") % 4) + 1] end\n");
+
+        // Define helper functions that lazily require random modules.
+        for h in 0..3 {
+            let target = dice.roll(mod_count);
+            main.push_str(&format!(
+                "local function load_{h}(tag)\n\
+                 \x20 local mod = require('m{target}')\n\
+                 \x20 TRACE[#TRACE + 1] = 'h{h}:' .. tag .. ':' .. mod.snap()\n\
+                 \x20 return mod\n\
+                 end\n"
+            ));
+        }
+
+        // Interleave lazy calls, conditional requires, short-circuit requires, global updates, and top-level requires.
+        for step in 0..10 {
+            match dice.roll(7) {
+                0 => {
+                    let h = dice.roll(3);
+                    main.push_str(&format!("load_{h}('s{step}')\n"));
+                }
+                1 => {
+                    let m = dice.roll(mod_count);
+                    let f = dice.roll(4) + 1;
+                    main.push_str(&format!("if FLAGS[{f}] then require('m{m}') end\n"));
+                }
+                2 => {
+                    let m = dice.roll(mod_count);
+                    let f = dice.roll(4) + 1;
+                    main.push_str(&format!("local _ = FLAGS[{f}] and require('m{m}')\n"));
+                }
+                3 => {
+                    let g = dice.pick(&["GA", "GB", "GC"]);
+                    let v = dice.roll(50) + 1;
+                    main.push_str(&format!("{g} = {v}\n"));
+                }
+                4 => {
+                    let m = dice.roll(mod_count);
+                    main.push_str(&format!("require('m{m}')\n"));
+                }
+                5 => {
+                    main.push_str(&format!(
+                        "TRACE[#TRACE + 1] = 'fmt{step}:' .. FMT({step})\n"
+                    ));
+                }
+                _ => {
+                    let h = dice.roll(3);
+                    let f = dice.roll(4) + 1;
+                    main.push_str(&format!(
+                        "if not FLAGS[{f}] then load_{h}('alt{step}') end\n"
+                    ));
+                }
+            }
+        }
+
+        // Touch every helper twice and every module at top level at the end to stress late-pinning hazards.
+        for h in 0..3 {
+            main.push_str(&format!("load_{h}('end')\n"));
+        }
+        for m in 0..mod_count {
+            main.push_str(&format!(
+                "local fin_{m} = require('m{m}')\n\
+                 TRACE[#TRACE + 1] = 'fin{m}:' .. fin_{m}.snap()\n"
+            ));
+        }
+        main.push_str("print(table.concat(TRACE, '|'))\n");
+        main.push_str("print(GA, GB, GC, FMT(99))\n");
+
+        let file_refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        programs.push(root.write_case(&format!("diff_mod_{seed}"), &file_refs, &main));
+    }
+
+    check_all_modes("order_diff_modules", &programs);
 }

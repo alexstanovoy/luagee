@@ -1,6 +1,5 @@
 //! What can be left out: expressions that only make a value, when nobody uses it.
 
-use super::super::flow::GLOBALS;
 use super::super::hir::{BinOp, Block, Expr, Field, FuncId, Kind, Stat, VarId};
 use super::super::plan::Store;
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, Num, STR, TABLE, Ty};
@@ -38,7 +37,7 @@ impl Emit<'_, '_> {
             // One that is not there is looked for where the metatable of the globals leads.
             Kind::Global(_) => {
                 !calls
-                    && !self.index_circles(&[GLOBALS])
+                    && !self.index_calls(self.environment())
                     && (!self.options.fuel || !self.has_metas(self.environment()))
             }
             // One made once is stored where it was made, with the globals it sees.

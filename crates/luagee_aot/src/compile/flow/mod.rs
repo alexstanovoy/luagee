@@ -1979,8 +1979,10 @@ impl<'a> Flow<'a> {
                     }
                     _ => break,
                 };
-                if let Kind::Call(_, args) = &call.kind
+                if let Kind::Call(callee, args) = &call.kind
                     && matches!(args.first(), Some(Expr { kind: Kind::Var(v), .. }) if v == var)
+                    && !mentions(callee, *var)
+                    && !args[1..].iter().any(|arg| mentions(arg, *var))
                 {
                     self.births.insert(call.id);
                 }
