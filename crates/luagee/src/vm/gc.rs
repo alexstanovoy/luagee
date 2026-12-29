@@ -162,6 +162,24 @@ impl Vm {
         Ok(())
     }
 
+    #[inline]
+    fn drain_idle_finalizers(&mut self) -> Result<(), LuaError> {
+        if self.heap.phase == Phase::Idle
+            && self.finalizer_depth == 0
+            && !self.heap.finalizers.is_empty()
+        {
+            if !self.gc_requested {
+                let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
+                self.gc_threshold = self.next_runway(live_objects);
+            }
+            self.run_finalizers()?;
+            if self.heap.total_memory() > self.heap.cap && self.heap.phase == Phase::Idle {
+                self.collect_without_finalizers_inner(false, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The collector's point between two instructions: drains any pending `__gc` finalizers first, then advances
     /// an active collection or starts one when new allocations reached the runway (`gc_threshold`). A requested
     /// collection or full stress mode runs a whole collection now. Once total physical memory is past `cap` (in the
@@ -188,19 +206,7 @@ impl Vm {
                 self.collect()
             };
         }
-        if self.heap.phase == Phase::Idle
-            && self.finalizer_depth == 0
-            && !self.heap.finalizers.is_empty()
-        {
-            if !self.gc_requested {
-                let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
-                self.gc_threshold = self.next_runway(live_objects);
-            }
-            self.run_finalizers()?;
-            if self.heap.total_memory() > self.heap.cap && self.heap.phase == Phase::Idle {
-                self.collect_without_finalizers_inner(false, false)?;
-            }
-        }
+        self.drain_idle_finalizers()?;
         let was_idle = self.heap.phase == Phase::Idle;
         if was_idle {
             if self.heap.gc_alloc < self.gc_threshold {
@@ -226,20 +232,7 @@ impl Vm {
         } else {
             self.gc_advance(self.gc_stress.step())?;
         }
-        if self.heap.phase == Phase::Idle
-            && self.finalizer_depth == 0
-            && !self.heap.finalizers.is_empty()
-        {
-            if !self.gc_requested {
-                let live_objects = self.heap.memory.saturating_sub(self.live_overhead_bytes());
-                self.gc_threshold = self.next_runway(live_objects);
-            }
-            self.run_finalizers()?;
-            if self.heap.total_memory() > self.heap.cap && self.heap.phase == Phase::Idle {
-                self.collect_without_finalizers_inner(false, false)?;
-            }
-        }
-        Ok(())
+        self.drain_idle_finalizers()
     }
 
     /// Tidies up at a host-call return boundary when an explicit collection was requested or live/uncollected

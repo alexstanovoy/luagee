@@ -408,151 +408,89 @@ pub(crate) enum Exec {
     Yielded,
 }
 
-/// The metamethod names, interned once.
-pub(crate) struct Names {
-    pub(crate) index: LocalHandle,
-    pub(crate) newindex: LocalHandle,
-    pub(crate) call: LocalHandle,
-    pub(crate) add: LocalHandle,
-    pub(crate) sub: LocalHandle,
-    pub(crate) mul: LocalHandle,
-    pub(crate) div: LocalHandle,
-    pub(crate) modulo: LocalHandle,
-    pub(crate) pow: LocalHandle,
-    pub(crate) unm: LocalHandle,
-    pub(crate) concat: LocalHandle,
-    pub(crate) len: LocalHandle,
-    pub(crate) eq: LocalHandle,
-    pub(crate) lt: LocalHandle,
-    pub(crate) le: LocalHandle,
-    pub(crate) tostring: LocalHandle,
-    pub(crate) metatable: LocalHandle,
-    pub(crate) mode: LocalHandle,
-    pub(crate) name: LocalHandle,
-    pub(crate) gc: LocalHandle,
-    pub(crate) empty: LocalHandle,
+macro_rules! define_names {
+    (
+        tm: [ $(($tm_field:ident, $tm_lit:literal, $tm_variant:ident, $tm_bit:ident)),* $(,)? ],
+        extra: [ $(($ex_field:ident, $ex_lit:literal)),* $(,)? ],
+    ) => {
+        /// Cached table metamethod tag (`TM_*` bit index in `Table::tmcache`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Tm {
+            $($tm_variant = crate::table::$tm_bit,)*
+        }
+
+        /// The metamethod and special field names, interned once.
+        pub(crate) struct Names {
+            $(pub(crate) $tm_field: LocalHandle,)*
+            $(pub(crate) $ex_field: LocalHandle,)*
+        }
+
+        impl Names {
+            fn new(heap: &mut Heap) -> Result<Self, LuaError> {
+                let mut intern = |s: &str| heap.intern(s.as_bytes());
+                Ok(Self {
+                    $($tm_field: intern($tm_lit)?,)*
+                    $($ex_field: intern($ex_lit)?,)*
+                })
+            }
+
+            fn retired_shell() -> Self {
+                let dummy = LocalHandle::new(crate::value::TAG_STRING, 1, 0);
+                Self {
+                    $($tm_field: dummy,)*
+                    $($ex_field: dummy,)*
+                }
+            }
+
+            pub(super) fn all(&self) -> [LocalHandle; 21] {
+                [$(self.$tm_field,)* $(self.$ex_field,)*]
+            }
+
+            #[inline(always)]
+            pub(crate) fn of(&self, tm: Tm) -> LocalHandle {
+                match tm {
+                    $(Tm::$tm_variant => self.$tm_field,)*
+                }
+            }
+
+            #[inline(always)]
+            pub(crate) fn tm_bit(&self, name: LocalHandle) -> Option<u8> {
+                $(if name == self.$tm_field {
+                    return Some(Tm::$tm_variant as u8);
+                })*
+                None
+            }
+        }
+    };
 }
 
-impl Names {
-    fn new(heap: &mut Heap) -> Result<Self, LuaError> {
-        let mut intern = |s: &str| heap.intern(s.as_bytes());
-        Ok(Self {
-            index: intern("__index")?,
-            newindex: intern("__newindex")?,
-            call: intern("__call")?,
-            add: intern("__add")?,
-            sub: intern("__sub")?,
-            mul: intern("__mul")?,
-            div: intern("__div")?,
-            modulo: intern("__mod")?,
-            pow: intern("__pow")?,
-            unm: intern("__unm")?,
-            concat: intern("__concat")?,
-            len: intern("__len")?,
-            eq: intern("__eq")?,
-            lt: intern("__lt")?,
-            le: intern("__le")?,
-            tostring: intern("__tostring")?,
-            metatable: intern("__metatable")?,
-            mode: intern("__mode")?,
-            name: intern("__name")?,
-            gc: intern("__gc")?,
-            empty: intern("")?,
-        })
-    }
-
-    fn retired_shell() -> Self {
-        let dummy = LocalHandle::new(crate::value::TAG_STRING, 1, 0);
-        Self {
-            index: dummy,
-            newindex: dummy,
-            call: dummy,
-            add: dummy,
-            sub: dummy,
-            mul: dummy,
-            div: dummy,
-            modulo: dummy,
-            pow: dummy,
-            unm: dummy,
-            concat: dummy,
-            len: dummy,
-            eq: dummy,
-            lt: dummy,
-            le: dummy,
-            tostring: dummy,
-            metatable: dummy,
-            mode: dummy,
-            name: dummy,
-            gc: dummy,
-            empty: dummy,
-        }
-    }
-
-    pub(super) fn all(&self) -> [LocalHandle; 21] {
-        [
-            self.index,
-            self.newindex,
-            self.call,
-            self.add,
-            self.sub,
-            self.mul,
-            self.div,
-            self.modulo,
-            self.pow,
-            self.unm,
-            self.concat,
-            self.len,
-            self.eq,
-            self.lt,
-            self.le,
-            self.tostring,
-            self.metatable,
-            self.mode,
-            self.name,
-            self.gc,
-            self.empty,
-        ]
-    }
-
-    #[inline(always)]
-    pub(crate) fn tm_bit(&self, name: LocalHandle) -> Option<u8> {
-        use crate::table::*;
-        if name == self.index {
-            Some(TM_INDEX)
-        } else if name == self.newindex {
-            Some(TM_NEWINDEX)
-        } else if name == self.call {
-            Some(TM_CALL)
-        } else if name == self.eq {
-            Some(TM_EQ)
-        } else if name == self.tostring {
-            Some(TM_TOSTRING)
-        } else if name == self.add {
-            Some(TM_ADD)
-        } else if name == self.sub {
-            Some(TM_SUB)
-        } else if name == self.mul {
-            Some(TM_MUL)
-        } else if name == self.div {
-            Some(TM_DIV)
-        } else if name == self.modulo {
-            Some(TM_MOD)
-        } else if name == self.pow {
-            Some(TM_POW)
-        } else if name == self.unm {
-            Some(TM_UNM)
-        } else if name == self.concat {
-            Some(TM_CONCAT)
-        } else if name == self.len {
-            Some(TM_LEN)
-        } else if name == self.lt {
-            Some(TM_LT)
-        } else if name == self.le {
-            Some(TM_LE)
-        } else {
-            None
-        }
-    }
+define_names! {
+    tm: [
+        (index, "__index", Index, TM_INDEX),
+        (newindex, "__newindex", NewIndex, TM_NEWINDEX),
+        (call, "__call", Call, TM_CALL),
+        (add, "__add", Add, TM_ADD),
+        (sub, "__sub", Sub, TM_SUB),
+        (mul, "__mul", Mul, TM_MUL),
+        (div, "__div", Div, TM_DIV),
+        (modulo, "__mod", Mod, TM_MOD),
+        (pow, "__pow", Pow, TM_POW),
+        (unm, "__unm", Unm, TM_UNM),
+        (concat, "__concat", Concat, TM_CONCAT),
+        (len, "__len", Len, TM_LEN),
+        (eq, "__eq", Eq, TM_EQ),
+        (lt, "__lt", Lt, TM_LT),
+        (le, "__le", Le, TM_LE),
+        (tostring, "__tostring", ToString, TM_TOSTRING),
+    ],
+    extra: [
+        (metatable, "__metatable"),
+        (mode, "__mode"),
+        (name, "__name"),
+        (gc, "__gc"),
+        (empty, ""),
+    ],
 }
 
 /// The host's sink for `print`.
@@ -1028,10 +966,19 @@ impl Vm {
     /// only past 16 live entries) for the lifetime of the guard.
     #[inline]
     pub(crate) fn oom_root_guard(&mut self, roots: &[SlotVal]) -> OomRootGuard<'_> {
+        self.oom_root_guard_pair(None, roots)
+    }
+
+    #[inline]
+    fn oom_root_guard_pair(
+        &mut self,
+        first: Option<SlotVal>,
+        rest: &[SlotVal],
+    ) -> OomRootGuard<'_> {
         let saved_len = self.oom_roots_len;
         let saved_vec = self.oom_root_vec.len();
         let mut len = usize::from(saved_len);
-        for &root in roots {
+        for root in first.into_iter().chain(rest.iter().copied()) {
             if root.is_gc_object() {
                 if len < self.oom_roots.len() {
                     self.oom_roots[len] = root;
@@ -1201,22 +1148,24 @@ impl Vm {
         self.retry_oom(|vm| vm.heap.new_table(array, hash))
     }
 
-    pub(crate) fn new(limits: Limits, keys: crate::Keys, owner: u64) -> Result<Vm, LuaError> {
-        assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
-        let mut heap = Heap::new(limits.memory, keys.hash, owner);
-        let names = Names::new(&mut heap)?;
-        heap.set_mode_name(names.mode);
-        heap.set_gc_name(names.gc);
-        heap.set_empty_string(names.empty);
-        let globals = heap.new_table(0, 64)?;
-        let loaded = heap.new_table(0, 16)?;
-        let main = heap.threads.insert(ThreadState::new());
-        heap.refresh_arena_slack();
-        heap.threads.get_mut(main).status = ThreadStatus::Running;
-        heap.fuel.left = limits.fuel_per_call;
-        Ok(Vm {
+    #[allow(clippy::too_many_arguments)]
+    fn with_core(
+        owner: u64,
+        retired: bool,
+        heap: Heap,
+        limits: Limits,
+        names: Names,
+        main: LocalHandle,
+        globals: LocalHandle,
+        loaded: LocalHandle,
+        tick_fuel: u64,
+        unmetered_saved_fuel: u64,
+        gc_threshold: usize,
+        random_seed: u64,
+    ) -> Vm {
+        Vm {
             owner,
-            retired: false,
+            retired,
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
@@ -1233,7 +1182,7 @@ impl Vm {
             temp_roots: Vec::new(),
             root_slots: crate::root::RootSlots::default(),
             limits,
-            tick_fuel: limits.fuel_per_tick,
+            tick_fuel,
             native_depth: 0,
             host_depth: 0,
             native_c_frames: 0,
@@ -1241,12 +1190,12 @@ impl Vm {
             resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
-            unmetered_saved_fuel: (limits.fuel_per_call, Limit::FuelPerCall),
+            unmetered_saved_fuel: (unmetered_saved_fuel, Limit::FuelPerCall),
             active_serial: 0,
             next_serial: 0,
             call_site: CallSite::None,
             yielding: false,
-            gc_threshold: MIN_THRESHOLD.min(limits.memory),
+            gc_threshold,
             gc_epoch: 0,
             gc_requested: false,
             gc_shrink: false,
@@ -1281,91 +1230,7 @@ impl Vm {
             scripts_loaded: 0,
             modules_loaded: 0,
             pattern_cache: [const { None }; 16],
-            random: luagee_core::Random::new(keys.random),
-            print: None,
-            loader: None,
-            run_cache: None,
-            proto_pool: Vec::new(),
-            proto_epochs: Vec::new(),
-            proto_free: Vec::new(),
-            next_fn: None,
-            ipairs_fn: None,
-            frame_cache_epoch: 0,
-        })
-    }
-
-    /// Allocation-free retired placeholder used while lending `&mut Vm` through [`Self::with_owned`].
-    pub(crate) fn retired_shell() -> Vm {
-        let dummy_thread = LocalHandle::new(crate::value::TAG_THREAD, 1, 0);
-        let dummy_table = LocalHandle::new(crate::value::TAG_TABLE, 1, 0);
-        Vm {
-            owner: 0,
-            retired: true,
-            heap: Heap::retired_shell(),
-            stack: Vec::new(),
-            frames: Vec::new(),
-            conts: Vec::new(),
-            top: 0,
-            current: dummy_thread,
-            main: dummy_thread,
-            globals: dummy_table,
-            table_reads: None,
-            loaded: dummy_table,
-            string_meta: None,
-            names: Names::retired_shell(),
-            pinned: Vec::new(),
-            temp_roots: Vec::new(),
-            root_slots: crate::root::RootSlots::default(),
-            limits: Limits::DEFAULT,
-            tick_fuel: 0,
-            native_depth: 0,
-            host_depth: 0,
-            native_c_frames: 0,
-            err_native_c_frames: 0,
-            resumed_depth: 0,
-            finalizer_depth: 0,
-            unmetered_depth: 0,
-            unmetered_saved_fuel: (0, Limit::FuelPerCall),
-            active_serial: 0,
-            next_serial: 0,
-            call_site: CallSite::None,
-            yielding: false,
-            gc_threshold: 0,
-            gc_epoch: 0,
-            gc_requested: false,
-            gc_shrink: false,
-            gc_reclaim_slack: false,
-            gc_strict_cap: false,
-            gc_in_oom_retry: false,
-            gc_cleared_weak: false,
-            gc_oom_recovered: false,
-            gc_last_live: 0,
-            oom_roots: [SlotVal::NIL; 16],
-            oom_roots_len: 0,
-            oom_root_vec: Vec::new(),
-            gc_charge_fuel: false,
-            #[cfg(test)]
-            gc_force_oom_collect: false,
-            #[cfg(test)]
-            gc_force_oom_stride: 1,
-            #[cfg(test)]
-            gc_force_oom_counter: 0,
-            gc_arena: SweepArena::Strings,
-            gc_kept: 0,
-            gc_protos: 0,
-            gc_atomic_stage: AtomicStage::Mark,
-            gc_ephemeron: None,
-            gc_weak_clear: None,
-            gc_commit_base: None,
-            gc_stress: GcStress::Off,
-            cont_extra: 0,
-            exec_frame_base: 0,
-            exec_cont_base: 0,
-            stack_charged: 0,
-            scripts_loaded: 0,
-            modules_loaded: 0,
-            pattern_cache: [const { None }; 16],
-            random: luagee_core::Random::new(0),
+            random: luagee_core::Random::new(random_seed),
             print: None,
             loader: None,
             run_cache: None,
@@ -1376,6 +1241,55 @@ impl Vm {
             ipairs_fn: None,
             frame_cache_epoch: 0,
         }
+    }
+
+    pub(crate) fn new(limits: Limits, keys: crate::Keys, owner: u64) -> Result<Vm, LuaError> {
+        assert_ne!(owner, 0, "an interpreter has a nonzero owner identity");
+        let mut heap = Heap::new(limits.memory, keys.hash, owner);
+        let names = Names::new(&mut heap)?;
+        heap.set_mode_name(names.mode);
+        heap.set_gc_name(names.gc);
+        heap.set_empty_string(names.empty);
+        let globals = heap.new_table(0, 64)?;
+        let loaded = heap.new_table(0, 16)?;
+        let main = heap.threads.insert(ThreadState::new());
+        heap.refresh_arena_slack();
+        heap.threads.get_mut(main).status = ThreadStatus::Running;
+        heap.fuel.left = limits.fuel_per_call;
+        Ok(Self::with_core(
+            owner,
+            false,
+            heap,
+            limits,
+            names,
+            main,
+            globals,
+            loaded,
+            limits.fuel_per_tick,
+            limits.fuel_per_call,
+            MIN_THRESHOLD.min(limits.memory),
+            keys.random,
+        ))
+    }
+
+    /// Allocation-free retired placeholder used while lending `&mut Vm` through [`Self::with_owned`].
+    pub(crate) fn retired_shell() -> Vm {
+        let dummy_thread = LocalHandle::new(crate::value::TAG_THREAD, 1, 0);
+        let dummy_table = LocalHandle::new(crate::value::TAG_TABLE, 1, 0);
+        Self::with_core(
+            0,
+            true,
+            Heap::retired_shell(),
+            Limits::DEFAULT,
+            Names::retired_shell(),
+            dummy_thread,
+            dummy_table,
+            dummy_table,
+            0,
+            0,
+            0,
+            0,
+        )
     }
 
     /// Registers a single compiled prototype in `self.proto_pool`, returning its stable slot ID.
@@ -1952,17 +1866,27 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(always)]
+    fn stack_bytes(
+        &self,
+        stack_cap: usize,
+        frame_cap: usize,
+        cont_cap: usize,
+    ) -> Result<usize, LuaError> {
+        stack_cap
+            .checked_mul(SLOT_BYTES)
+            .and_then(|s| s.checked_add(frame_cap.checked_mul(FRAME_BYTES)?))
+            .and_then(|s| s.checked_add(cont_cap.checked_mul(CONT_BYTES)?))
+            .and_then(|s| s.checked_add(self.cont_extra))
+            .ok_or(LuaError::Limit(Limit::Memory))
+    }
+
     /// Charges and reserves stack capacity for at least `len` slots before growing `self.stack`.
     #[inline]
     pub(crate) fn reserve_stack(&mut self, len: usize) -> Result<(), LuaError> {
         if len > self.stack.capacity() {
             let new_cap = len.max(self.stack.capacity().saturating_mul(2)).max(4);
-            let bytes = new_cap
-                .checked_mul(SLOT_BYTES)
-                .and_then(|s| s.checked_add(self.frames.capacity().saturating_mul(FRAME_BYTES)))
-                .and_then(|s| s.checked_add(self.conts.capacity().saturating_mul(CONT_BYTES)))
-                .and_then(|s| s.checked_add(self.cont_extra))
-                .ok_or(LuaError::Limit(Limit::Memory))?;
+            let bytes = self.stack_bytes(new_cap, self.frames.capacity(), self.conts.capacity())?;
             self.charge_stack_to(bytes)?;
             self.stack.reserve_exact(new_cap - self.stack.len());
         }
@@ -1974,18 +1898,7 @@ impl Vm {
     pub(super) fn reserve_frame(&mut self) -> Result<(), LuaError> {
         if self.frames.len() == self.frames.capacity() {
             let new_cap = self.frames.capacity().saturating_mul(2).max(4);
-            let bytes = self
-                .stack
-                .capacity()
-                .saturating_mul(SLOT_BYTES)
-                .checked_add(
-                    new_cap
-                        .checked_mul(FRAME_BYTES)
-                        .ok_or(LuaError::Limit(Limit::Memory))?,
-                )
-                .and_then(|s| s.checked_add(self.conts.capacity().saturating_mul(CONT_BYTES)))
-                .and_then(|s| s.checked_add(self.cont_extra))
-                .ok_or(LuaError::Limit(Limit::Memory))?;
+            let bytes = self.stack_bytes(self.stack.capacity(), new_cap, self.conts.capacity())?;
             self.charge_stack_to(bytes)?;
             self.frames.reserve_exact(new_cap - self.frames.len());
         }
@@ -1997,14 +1910,7 @@ impl Vm {
     pub(super) fn reserve_cont(&mut self) -> Result<(), LuaError> {
         if self.conts.len() == self.conts.capacity() {
             let new_cap = self.conts.capacity().saturating_mul(2).max(4);
-            let bytes = self
-                .stack
-                .capacity()
-                .saturating_mul(SLOT_BYTES)
-                .checked_add(self.frames.capacity().saturating_mul(FRAME_BYTES))
-                .and_then(|s| s.checked_add(new_cap.checked_mul(CONT_BYTES)?))
-                .and_then(|s| s.checked_add(self.cont_extra))
-                .ok_or(LuaError::Limit(Limit::Memory))?;
+            let bytes = self.stack_bytes(self.stack.capacity(), self.frames.capacity(), new_cap)?;
             self.charge_stack_to(bytes)?;
             self.conts.reserve_exact(new_cap - self.conts.len());
         }
@@ -2244,55 +2150,15 @@ impl Vm {
         first: Option<SlotVal>,
         rest: &[SlotVal],
     ) -> Result<(), LuaError> {
-        struct TruncateGuard<'a> {
-            vm: &'a mut Vm,
-            saved_fixed: u8,
-            saved_vec: usize,
-        }
-        impl Drop for TruncateGuard<'_> {
-            fn drop(&mut self) {
-                self.vm.oom_roots_len = self.saved_fixed;
-                if self.saved_vec == 0 {
-                    if self.vm.oom_root_vec.capacity() > 0 {
-                        self.vm.oom_root_vec = Vec::new();
-                    }
-                } else {
-                    self.vm.oom_root_vec.truncate(self.saved_vec);
-                }
-            }
-        }
-        let saved_fixed = self.oom_roots_len;
-        let saved_vec = self.oom_root_vec.len();
-        let push_one = |vm: &mut Vm, root: SlotVal| {
-            if root.is_gc_object() {
-                let len = usize::from(vm.oom_roots_len);
-                if len < vm.oom_roots.len() {
-                    vm.oom_roots[len] = root;
-                    vm.oom_roots_len = (len + 1) as u8;
-                } else {
-                    vm.oom_root_vec.push(root);
-                }
-            }
-        };
-        if let Some(root) = first {
-            push_one(self, root);
-        }
-        for &root in rest {
-            push_one(self, root);
-        }
-        let guard = TruncateGuard {
-            vm: self,
-            saved_fixed,
-            saved_vec,
-        };
-        if needed <= guard.vm.stack.capacity() {
+        let mut guard = self.oom_root_guard_pair(first, rest);
+        if needed <= guard.stack.capacity() {
             #[cfg(test)]
-            if guard.vm.gc_force_oom_collect && guard.vm.can_oom_recover() {
-                guard.vm.maybe_force_oom_collect(&[])?;
+            if guard.gc_force_oom_collect && guard.can_oom_recover() {
+                guard.maybe_force_oom_collect(&[])?;
             }
             return Ok(());
         }
-        guard.vm.reserve_stack(needed)
+        guard.reserve_stack(needed)
     }
 
     /// Pushes a `Vec<SlotVal>` onto the stack, rooting all elements across stack growth without allocation.
@@ -2426,6 +2292,14 @@ impl Vm {
             .tables
             .get(mt)
             .get_metamethod(tm, name, || self.heap.strings.get(name).hash)
+    }
+
+    #[inline]
+    pub(crate) fn metamethod_tm(&self, value: SlotVal, tm: Tm) -> SlotVal {
+        match self.metatable(value) {
+            Some(mt) => self.raw_get_tm(mt, tm as u8, self.names.of(tm)),
+            None => SlotVal::NIL,
+        }
     }
 
     #[inline]

@@ -559,6 +559,117 @@ fn run_hot_loop<const FLAT: bool>(
             let uv_inline = &hot.uv_inline;
             let frame_env = hot.frame_env;
             let regs = &mut stack[hot.base..];
+            macro_rules! hot_arith {
+                ($op:ident, $x:ident, $y:ident, $apply:ident) => {{
+                    let x = $x[usize::from($op.b())];
+                    let y = $y[usize::from($op.c())];
+                    if !(x.is_number() && y.is_number()) {
+                        break 'hot_frame;
+                    }
+                    regs[usize::from($op.a())] =
+                        SlotVal::number(number::$apply(x.as_f64_unchecked(), y.as_f64_unchecked()));
+                    pc += 1;
+                }};
+            }
+            macro_rules! clear_temp {
+                ($flags:expr, 0, $idx:expr) => {};
+                ($flags:expr, $bit:literal, $idx:expr) => {
+                    if $flags & $bit != 0 {
+                        regs[usize::from($idx)] = SlotVal::NIL;
+                    }
+                };
+            }
+            // `$clear_*`: flag bit indicating that operand's register is a temporary to clear; 0 for constants.
+            macro_rules! hot_compare {
+                ($op:ident, $x:ident, $y:ident, $clear_x:tt, $clear_y:tt, $cmp:tt) => {{
+                    let flags = $op.a();
+                    let x = $x[usize::from($op.b())];
+                    let y = $y[usize::from($op.c())];
+                    if !(x.is_number() && y.is_number()) {
+                        break 'hot_frame;
+                    }
+                    clear_temp!(flags, $clear_x, $op.b());
+                    clear_temp!(flags, $clear_y, $op.c());
+                    pc = Vm::follow_jump(
+                        code,
+                        pc + 1,
+                        (x.as_f64_unchecked() $cmp y.as_f64_unchecked()) == ((flags & 1) != 0),
+                    );
+                }};
+            }
+            macro_rules! hot_charge_str_eq {
+                ($x:expr, $y:expr) => {
+                    if let (Some(sa), Some(sb)) = ($x.as_string(), $y.as_string()) {
+                        let la = heap.strings.get_mode::<FLAT>(sa).bytes.len();
+                        let lb = heap.strings.get_mode::<FLAT>(sb).bytes.len();
+                        let cost = luagee_core::fuel::string_long_eq(la, lb);
+                        if cost > 0 {
+                            if fuel < cost {
+                                break 'hot_frame;
+                            }
+                            fuel -= cost;
+                        }
+                    }
+                };
+            }
+            macro_rules! hot_eq {
+                ($op:ident, $x:ident, $y:ident, $clear_x:tt, $clear_y:tt) => {{
+                    let flags = $op.a();
+                    let b = $op.b();
+                    let c = $op.c();
+                    let x = $x[usize::from(b)];
+                    let y = $y[usize::from(c)];
+                    hot_charge_str_eq!(x, y);
+                    let result = x == y;
+                    clear_temp!(flags, $clear_x, b);
+                    clear_temp!(flags, $clear_y, c);
+                    pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
+                }};
+                ($op:ident, $x:ident, $y:ident, $clear_x:tt, $clear_y:tt, meta) => {{
+                    let flags = $op.a();
+                    let b = $op.b();
+                    let c = $op.c();
+                    let x = $x[usize::from(b)];
+                    let y = $y[usize::from(c)];
+                    hot_charge_str_eq!(x, y);
+                    let result = if x == y {
+                        true
+                    } else {
+                        let pair_mts = if let (Some(t1), Some(t2)) = (x.as_table(), y.as_table()) {
+                            Some((
+                                heap.tables.get_mode::<FLAT>(t1).metatable,
+                                heap.tables.get_mode::<FLAT>(t2).metatable,
+                            ))
+                        } else if let (Some(u1), Some(u2)) = (x.as_userdata(), y.as_userdata()) {
+                            Some((
+                                heap.userdata.get_mode::<FLAT>(u1).metatable,
+                                heap.userdata.get_mode::<FLAT>(u2).metatable,
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((mt1, mt2)) = pair_mts {
+                            let lacks_eq = |mt: Option<LocalHandle>| {
+                                mt.is_none_or(|m| {
+                                    heap.tables
+                                        .get_mode::<FLAT>(m)
+                                        .lacks_tm(crate::table::TM_EQ)
+                                })
+                            };
+                            if lacks_eq(mt1) || lacks_eq(mt2) {
+                                false
+                            } else {
+                                break 'hot_frame;
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    clear_temp!(flags, $clear_x, b);
+                    clear_temp!(flags, $clear_y, c);
+                    pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
+                }};
+            }
             macro_rules! hot_get_table {
                 ($a:expr, $table:expr, $key:expr) => {{
                     let Some(t) = regs[usize::from($table)].as_table() else {
@@ -859,188 +970,20 @@ fn run_hot_loop<const FLAT: bool>(
                         consts[usize::from(op.b())],
                         regs[usize::from(op.c())]
                     ),
-                    OP_ADD_RR => {
-                        let x = regs[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::add(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_ADD_RK => {
-                        let x = regs[usize::from(op.b())];
-                        let y = consts[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::add(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_ADD_KR => {
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::add(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_SUB_RR => {
-                        let x = regs[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::sub(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_SUB_RK => {
-                        let x = regs[usize::from(op.b())];
-                        let y = consts[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::sub(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_SUB_KR => {
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::sub(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_MUL_RR => {
-                        let x = regs[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::mul(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_MUL_RK => {
-                        let x = regs[usize::from(op.b())];
-                        let y = consts[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::mul(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_MUL_KR => {
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::mul(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_DIV_RR => {
-                        let x = regs[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::div(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_DIV_RK => {
-                        let x = regs[usize::from(op.b())];
-                        let y = consts[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::div(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_DIV_KR => {
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::div(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_MOD_RR => {
-                        let x = regs[usize::from(op.b())];
-                        let y = regs[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::modulo(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
-                    OP_MOD_RK => {
-                        let x = regs[usize::from(op.b())];
-                        let y = consts[usize::from(op.c())];
-                        if x.is_number() && y.is_number() {
-                            regs[usize::from(op.a())] = SlotVal::number(number::modulo(
-                                x.as_f64_unchecked(),
-                                y.as_f64_unchecked(),
-                            ));
-                            pc += 1;
-                        } else {
-                            break 'hot_frame;
-                        }
-                    }
+                    OP_ADD_RR => hot_arith!(op, regs, regs, add),
+                    OP_ADD_RK => hot_arith!(op, regs, consts, add),
+                    OP_ADD_KR => hot_arith!(op, consts, regs, add),
+                    OP_SUB_RR => hot_arith!(op, regs, regs, sub),
+                    OP_SUB_RK => hot_arith!(op, regs, consts, sub),
+                    OP_SUB_KR => hot_arith!(op, consts, regs, sub),
+                    OP_MUL_RR => hot_arith!(op, regs, regs, mul),
+                    OP_MUL_RK => hot_arith!(op, regs, consts, mul),
+                    OP_MUL_KR => hot_arith!(op, consts, regs, mul),
+                    OP_DIV_RR => hot_arith!(op, regs, regs, div),
+                    OP_DIV_RK => hot_arith!(op, regs, consts, div),
+                    OP_DIV_KR => hot_arith!(op, consts, regs, div),
+                    OP_MOD_RR => hot_arith!(op, regs, regs, modulo),
+                    OP_MOD_RK => hot_arith!(op, regs, consts, modulo),
                     OP_NEG => {
                         if let Some(x) = regs[usize::from(op.b())].as_number() {
                             regs[usize::from(op.a())] = SlotVal::number(number::neg(x));
@@ -1072,201 +1015,15 @@ fn run_hot_loop<const FLAT: bool>(
                     OP_JUMP => {
                         pc = (pc + 1).wrapping_add_signed(op.sbx24() as isize);
                     }
-                    OP_EQ_RR => {
-                        let flags = op.a();
-                        let b = op.b();
-                        let c = op.c();
-                        let x = regs[usize::from(b)];
-                        let y = regs[usize::from(c)];
-                        if let (Some(sa), Some(sb)) = (x.as_string(), y.as_string()) {
-                            let la = heap.strings.get_mode::<FLAT>(sa).bytes.len();
-                            let lb = heap.strings.get_mode::<FLAT>(sb).bytes.len();
-                            let cost = luagee_core::fuel::string_long_eq(la, lb);
-                            if cost > 0 {
-                                if fuel < cost {
-                                    break 'hot_frame;
-                                }
-                                fuel -= cost;
-                            }
-                        }
-                        let result = if x == y {
-                            true
-                        } else if let (Some(t1), Some(t2)) = (x.as_table(), y.as_table()) {
-                            let mt1 = heap.tables.get_mode::<FLAT>(t1).metatable;
-                            let mt2 = heap.tables.get_mode::<FLAT>(t2).metatable;
-                            if mt1.is_none_or(|m| {
-                                heap.tables
-                                    .get_mode::<FLAT>(m)
-                                    .lacks_tm(crate::table::TM_EQ)
-                            }) || mt2.is_none_or(|m| {
-                                heap.tables
-                                    .get_mode::<FLAT>(m)
-                                    .lacks_tm(crate::table::TM_EQ)
-                            }) {
-                                false
-                            } else {
-                                break 'hot_frame;
-                            }
-                        } else if let (Some(u1), Some(u2)) = (x.as_userdata(), y.as_userdata()) {
-                            let mt1 = heap.userdata.get_mode::<FLAT>(u1).metatable;
-                            let mt2 = heap.userdata.get_mode::<FLAT>(u2).metatable;
-                            if mt1.is_none_or(|m| {
-                                heap.tables
-                                    .get_mode::<FLAT>(m)
-                                    .lacks_tm(crate::table::TM_EQ)
-                            }) || mt2.is_none_or(|m| {
-                                heap.tables
-                                    .get_mode::<FLAT>(m)
-                                    .lacks_tm(crate::table::TM_EQ)
-                            }) {
-                                false
-                            } else {
-                                break 'hot_frame;
-                            }
-                        } else {
-                            false
-                        };
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        if flags & 4 != 0 {
-                            regs[usize::from(c)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
-                    }
-                    OP_EQ_RK => {
-                        // Constants are never tables/userdata, so `==` cannot invoke `__eq`.
-                        let flags = op.a();
-                        let b = op.b();
-                        let x = regs[usize::from(b)];
-                        let y = consts[usize::from(op.c())];
-                        if let (Some(sa), Some(sb)) = (x.as_string(), y.as_string()) {
-                            let la = heap.strings.get_mode::<FLAT>(sa).bytes.len();
-                            let lb = heap.strings.get_mode::<FLAT>(sb).bytes.len();
-                            let cost = luagee_core::fuel::string_long_eq(la, lb);
-                            if cost > 0 {
-                                if fuel < cost {
-                                    break 'hot_frame;
-                                }
-                                fuel -= cost;
-                            }
-                        }
-                        let result = x == y;
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(code, pc + 1, result == ((flags & 1) != 0));
-                    }
-                    OP_LT_RR => {
-                        let flags = op.a();
-                        let b = op.b();
-                        let c = op.c();
-                        let x = regs[usize::from(b)];
-                        let y = regs[usize::from(c)];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        if flags & 4 != 0 {
-                            regs[usize::from(c)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() < y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
-                    OP_LT_RK => {
-                        let flags = op.a();
-                        let b = op.b();
-                        let x = regs[usize::from(b)];
-                        let y = consts[usize::from(op.c())];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() < y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
-                    OP_LT_KR => {
-                        let flags = op.a();
-                        let c = op.c();
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(c)];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 4 != 0 {
-                            regs[usize::from(c)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() < y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
-                    OP_LE_RR => {
-                        let flags = op.a();
-                        let b = op.b();
-                        let c = op.c();
-                        let x = regs[usize::from(b)];
-                        let y = regs[usize::from(c)];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        if flags & 4 != 0 {
-                            regs[usize::from(c)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() <= y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
-                    OP_LE_RK => {
-                        let flags = op.a();
-                        let b = op.b();
-                        let x = regs[usize::from(b)];
-                        let y = consts[usize::from(op.c())];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 2 != 0 {
-                            regs[usize::from(b)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() <= y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
-                    OP_LE_KR => {
-                        let flags = op.a();
-                        let c = op.c();
-                        let x = consts[usize::from(op.b())];
-                        let y = regs[usize::from(c)];
-                        if !(x.is_number() && y.is_number()) {
-                            break 'hot_frame;
-                        }
-                        if flags & 4 != 0 {
-                            regs[usize::from(c)] = SlotVal::NIL;
-                        }
-                        pc = Vm::follow_jump(
-                            code,
-                            pc + 1,
-                            (x.as_f64_unchecked() <= y.as_f64_unchecked()) == ((flags & 1) != 0),
-                        );
-                    }
+                    OP_EQ_RR => hot_eq!(op, regs, regs, 2, 4, meta),
+                    // Constants are never tables/userdata, so `==` cannot invoke `__eq`.
+                    OP_EQ_RK => hot_eq!(op, regs, consts, 2, 0),
+                    OP_LT_RR => hot_compare!(op, regs, regs, 2, 4, <),
+                    OP_LT_RK => hot_compare!(op, regs, consts, 2, 0, <),
+                    OP_LT_KR => hot_compare!(op, consts, regs, 0, 4, <),
+                    OP_LE_RR => hot_compare!(op, regs, regs, 2, 4, <=),
+                    OP_LE_RK => hot_compare!(op, regs, consts, 2, 0, <=),
+                    OP_LE_KR => hot_compare!(op, consts, regs, 0, 4, <=),
                     OP_TEST => {
                         let flags = op.b();
                         let slot = &mut regs[usize::from(op.a())];
@@ -1711,7 +1468,7 @@ impl Vm {
                     }
                 }
             } else {
-                let handler = self.metamethod(object, self.names.index);
+                let handler = self.metamethod_tm(object, super::Tm::Index);
                 if handler.is_nil() {
                     return Err(
                         self.error(format!("attempt to index a {} value", object.type_name()))
@@ -1759,7 +1516,7 @@ impl Vm {
                 }
                 handler
             } else {
-                let handler = self.metamethod(object, self.names.newindex);
+                let handler = self.metamethod_tm(object, super::Tm::NewIndex);
                 if handler.is_nil() {
                     return Err(
                         self.error(format!("attempt to index a {} value", object.type_name()))
@@ -1777,14 +1534,14 @@ impl Vm {
         Err(self.error("loop in settable"))
     }
 
-    fn arith_event(&self, op: ArithOp) -> LocalHandle {
+    fn arith_tm(op: ArithOp) -> super::Tm {
         match op {
-            ArithOp::Add => self.names.add,
-            ArithOp::Sub => self.names.sub,
-            ArithOp::Mul => self.names.mul,
-            ArithOp::Div => self.names.div,
-            ArithOp::Mod => self.names.modulo,
-            ArithOp::Pow => self.names.pow,
+            ArithOp::Add => super::Tm::Add,
+            ArithOp::Sub => super::Tm::Sub,
+            ArithOp::Mul => super::Tm::Mul,
+            ArithOp::Div => super::Tm::Div,
+            ArithOp::Mod => super::Tm::Mod,
+            ArithOp::Pow => super::Tm::Pow,
         }
     }
 
@@ -1837,10 +1594,10 @@ impl Vm {
                 SlotVal::canonical_number(self.arith_numbers(op, nx, ny));
             return Ok(CallStep::Done);
         }
-        let event = self.arith_event(op);
-        let mut handler = self.metamethod(x, event);
+        let event = Self::arith_tm(op);
+        let mut handler = self.metamethod_tm(x, event);
         if handler.is_nil() {
-            handler = self.metamethod(y, event);
+            handler = self.metamethod_tm(y, event);
         }
         if handler.is_nil() {
             let (culprit_rk, culprit_val) = if nx.is_some() { (c, y) } else { (b, x) };
@@ -1888,7 +1645,7 @@ impl Vm {
             self.stack[base + usize::from(dst)] = SlotVal::number(number::neg(x));
             return Ok(CallStep::Done);
         }
-        let handler = self.metamethod(val, self.names.unm);
+        let handler = self.metamethod_tm(val, super::Tm::Unm);
         if handler.is_nil() {
             let err = self.error(format!(
                 "attempt to perform arithmetic on a {} value",
@@ -1922,7 +1679,7 @@ impl Vm {
         val: SlotVal,
     ) -> Result<CallStep, LuaError> {
         save_pc!(self, pc);
-        let handler = self.metamethod(val, self.names.len);
+        let handler = self.metamethod_tm(val, super::Tm::Len);
         if handler.is_nil() {
             let err = self.error(format!(
                 "attempt to get length of a {} value",
@@ -1951,7 +1708,7 @@ impl Vm {
         } else if let Some(t) = a.as_table() {
             Ok(SlotVal::number(self.heap.table(t).border() as f64))
         } else {
-            let handler = self.metamethod(a, self.names.len);
+            let handler = self.metamethod_tm(a, super::Tm::Len);
             if handler.is_nil() {
                 return Err(self.error(format!(
                     "attempt to get length of a {} value",
@@ -2048,6 +1805,15 @@ impl Vm {
         }
     }
 
+    fn order_handler_tm(&self, a: SlotVal, b: SlotVal, tm: super::Tm) -> SlotVal {
+        let first = self.metamethod_tm(a, tm);
+        if !first.is_nil() && first == self.metamethod_tm(b, tm) && a.same_type(b) {
+            first
+        } else {
+            SlotVal::NIL
+        }
+    }
+
     /// Pays for comparing two strings: up to the shorter one's bytes.
     fn charge_compare(&mut self, x: LocalHandle, y: LocalHandle) -> Result<(), LuaError> {
         let length = self.heap.string(x).len().min(self.heap.string(y).len());
@@ -2062,7 +1828,7 @@ impl Vm {
             self.charge_compare(x, y)?;
             return Ok(self.heap.string(x) < self.heap.string(y));
         }
-        let handler = self.order_handler(a, b, self.names.lt);
+        let handler = self.order_handler_tm(a, b, super::Tm::Lt);
         if handler.is_nil() {
             return Err(self.compare_error(a, b));
         }
@@ -2110,7 +1876,7 @@ impl Vm {
             return Ok(Ok(self.heap.string(sx) < self.heap.string(sy)));
         }
         save_pc!(self, pc);
-        let handler = self.order_handler(x, y, self.names.lt);
+        let handler = self.order_handler_tm(x, y, super::Tm::Lt);
         if handler.is_nil() {
             let err = self.compare_error(x, y);
             return Err(self.locate(err, Some(pc)));
@@ -2143,7 +1909,7 @@ impl Vm {
             return Ok(Ok(self.heap.string(sx) <= self.heap.string(sy)));
         }
         save_pc!(self, pc);
-        let handler = self.order_handler(x, y, self.names.le);
+        let handler = self.order_handler_tm(x, y, super::Tm::Le);
         if !handler.is_nil() {
             return self
                 .invoke_metamethod_cont(
@@ -2159,7 +1925,7 @@ impl Vm {
                 .map(Err)
                 .map_err(|e| self.locate(e, Some(pc)));
         }
-        let handler = self.order_handler(y, x, self.names.lt);
+        let handler = self.order_handler_tm(y, x, super::Tm::Lt);
         if !handler.is_nil() {
             return self
                 .invoke_metamethod_cont(
@@ -2225,9 +1991,9 @@ impl Vm {
                 };
                 i = start;
             } else {
-                let mut handler = self.metamethod(left, self.names.concat);
+                let mut handler = self.metamethod_tm(left, super::Tm::Concat);
                 if handler.is_nil() {
-                    handler = self.metamethod(accumulated, self.names.concat);
+                    handler = self.metamethod_tm(accumulated, super::Tm::Concat);
                 }
                 if handler.is_nil() {
                     let (slot, value) = if stringy(left) {
@@ -2302,75 +2068,46 @@ impl Vm {
         let s = site.key;
         let key = SlotVal::string(s);
         let hash = self.heap.strings.get(s).hash;
-        let (value, found) = self.heap.tables.get(t).get_string_with_slot(key, hash);
-        if let Some(slot) = found {
-            pic_record(&site.pic, slot);
-        }
-        if !value.is_nil() {
-            let base = self.frames.last().expect("a running frame").base;
-            if let Some(receiver) = self_receiver {
-                self.stack[base + usize::from(dst) + 1] = receiver;
+        let mut cur = t;
+        for hops in 0..3u64 {
+            let (value, found) = self.heap.tables.get(cur).get_string_with_slot(key, hash);
+            if hops == 0 {
+                if let Some(slot) = found {
+                    pic_record(&site.pic, slot);
+                }
             }
-            self.stack[base + usize::from(dst)] = value;
-            return Ok(CallStep::Done);
-        }
-        if let Some(mt) = self.heap.table(t).metatable {
-            if let Some(methods) = self
+            if !value.is_nil() {
+                if hops > 0 {
+                    self.charge_fuel(hops)
+                        .map_err(|error| self.locate(error, Some(pc)))?;
+                    if let Some(slot) = found {
+                        pic_record(&site.pic, slot);
+                    }
+                }
+                let base = self.frames.last().expect("a running frame").base;
+                if let Some(receiver) = self_receiver {
+                    self.stack[base + usize::from(dst) + 1] = receiver;
+                }
+                self.stack[base + usize::from(dst)] = value;
+                return Ok(CallStep::Done);
+            }
+            if hops == 2 {
+                break;
+            }
+            let Some(mt) = self.heap.table(cur).metatable else {
+                break;
+            };
+            let Some(next) = self
                 .heap
                 .tables
                 .get(mt)
                 .get_index_table(self.names.index, || {
                     self.heap.strings.get(self.names.index).hash
                 })
-            {
-                let (mval, mslot) = self
-                    .heap
-                    .tables
-                    .get(methods)
-                    .get_string_with_slot(key, hash);
-                if !mval.is_nil() {
-                    self.charge_fuel(1)
-                        .map_err(|error| self.locate(error, Some(pc)))?;
-                    if let Some(slot) = mslot {
-                        pic_record(&site.pic, slot);
-                    }
-                    let base = self.frames.last().expect("a running frame").base;
-                    if let Some(receiver) = self_receiver {
-                        self.stack[base + usize::from(dst) + 1] = receiver;
-                    }
-                    self.stack[base + usize::from(dst)] = mval;
-                    return Ok(CallStep::Done);
-                }
-                if let Some(mt2) = self.heap.table(methods).metatable {
-                    if let Some(base_methods) = self
-                        .heap
-                        .tables
-                        .get(mt2)
-                        .get_index_table(self.names.index, || {
-                            self.heap.strings.get(self.names.index).hash
-                        })
-                    {
-                        let (bval, bslot) = self
-                            .heap
-                            .tables
-                            .get(base_methods)
-                            .get_string_with_slot(key, hash);
-                        if !bval.is_nil() {
-                            self.charge_fuel(2)
-                                .map_err(|error| self.locate(error, Some(pc)))?;
-                            if let Some(slot) = bslot {
-                                pic_record(&site.pic, slot);
-                            }
-                            let base = self.frames.last().expect("a running frame").base;
-                            if let Some(receiver) = self_receiver {
-                                self.stack[base + usize::from(dst) + 1] = receiver;
-                            }
-                            self.stack[base + usize::from(dst)] = bval;
-                            return Ok(CallStep::Done);
-                        }
-                    }
-                }
-            }
+            else {
+                break;
+            };
+            cur = next;
         }
         self.get_table_miss_cont(t, key, pc, dst, self_receiver)
     }
@@ -3118,6 +2855,17 @@ impl Vm {
                     }
                 }};
             }
+            macro_rules! read_site {
+                ($op:ident, $short:ident) => {{
+                    if $op.op() == $short {
+                        usize::from($op.c())
+                    } else {
+                        let s = code[pc].raw() as usize;
+                        pc += 1;
+                        s
+                    }
+                }};
+            }
             loop {
                 if frame_cache_epoch != self.frame_cache_epoch {
                     save_pc!(self, pc);
@@ -3356,13 +3104,7 @@ impl Vm {
                     OP_GETUPVAL_FIELD | OP_GETUPVAL_FIELD_LONG => {
                         let a = op.a();
                         let upvalue = op.b();
-                        let site_idx = if op.op() == OP_GETUPVAL_FIELD {
-                            usize::from(op.c())
-                        } else {
-                            let s = code[pc].raw() as usize;
-                            pc += 1;
-                            s
-                        };
+                        let site_idx = read_site!(op, OP_GETUPVAL_FIELD);
                         let idx = usize::from(upvalue);
                         let object = if idx < 4 {
                             hot.uv_inline[idx]
@@ -3387,13 +3129,7 @@ impl Vm {
                     OP_GETFIELD | OP_GETFIELD_LONG => {
                         let a = op.a();
                         let table = op.b();
-                        let site_idx = if op.op() == OP_GETFIELD {
-                            usize::from(op.c())
-                        } else {
-                            let s = code[pc].raw() as usize;
-                            pc += 1;
-                            s
-                        };
+                        let site_idx = read_site!(op, OP_GETFIELD);
                         let object = self.stack[base + usize::from(table)];
                         let key = SlotVal::string(proto.sites[site_idx].key);
                         if let Some(t) = object.as_table() {
@@ -3424,13 +3160,7 @@ impl Vm {
                     OP_SETFIELD | OP_SETFIELD_LONG => {
                         let table = op.a();
                         let val_reg = op.b();
-                        let site_idx = if op.op() == OP_SETFIELD {
-                            usize::from(op.c())
-                        } else {
-                            let s = code[pc].raw() as usize;
-                            pc += 1;
-                            s
-                        };
+                        let site_idx = read_site!(op, OP_SETFIELD);
                         let object = self.stack[base + usize::from(table)];
                         let key = SlotVal::string(proto.sites[site_idx].key);
                         let value = self.stack[base + usize::from(val_reg)];
@@ -3453,13 +3183,7 @@ impl Vm {
                     OP_SELFFIELD | OP_SELFFIELD_LONG => {
                         let a = op.a();
                         let object = op.b();
-                        let site_idx = if op.op() == OP_SELFFIELD {
-                            usize::from(op.c())
-                        } else {
-                            let s = code[pc].raw() as usize;
-                            pc += 1;
-                            s
-                        };
+                        let site_idx = read_site!(op, OP_SELFFIELD);
                         let receiver = self.stack[base + usize::from(object)];
                         let key = SlotVal::string(proto.sites[site_idx].key);
                         if let Some(t) = receiver.as_table() {
@@ -3636,67 +3360,26 @@ impl Vm {
                     | OP_MUL_RR | OP_MUL_RK | OP_MUL_KR | OP_DIV_RR | OP_DIV_RK | OP_DIV_KR
                     | OP_MOD_RR | OP_MOD_RK | OP_ARITH_AUX => {
                         let a = op.a();
+                        let (br, cr) = (Rk(u16::from(op.b())), Rk(u16::from(op.c())));
+                        let (bk, ck) = (
+                            Rk(Rk::CONSTANT + u16::from(op.b())),
+                            Rk(Rk::CONSTANT + u16::from(op.c())),
+                        );
                         let (arith_op, b, c) = match op.op() {
-                            OP_ADD_RR => {
-                                (ArithOp::Add, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
-                            }
-                            OP_ADD_RK => (
-                                ArithOp::Add,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_ADD_KR => (
-                                ArithOp::Add,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
-                            OP_SUB_RR => {
-                                (ArithOp::Sub, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
-                            }
-                            OP_SUB_RK => (
-                                ArithOp::Sub,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_SUB_KR => (
-                                ArithOp::Sub,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
-                            OP_MUL_RR => {
-                                (ArithOp::Mul, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
-                            }
-                            OP_MUL_RK => (
-                                ArithOp::Mul,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_MUL_KR => (
-                                ArithOp::Mul,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
-                            OP_DIV_RR => {
-                                (ArithOp::Div, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
-                            }
-                            OP_DIV_RK => (
-                                ArithOp::Div,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_DIV_KR => (
-                                ArithOp::Div,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
-                            OP_MOD_RR => {
-                                (ArithOp::Mod, Rk(u16::from(op.b())), Rk(u16::from(op.c())))
-                            }
-                            OP_MOD_RK => (
-                                ArithOp::Mod,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
+                            OP_ADD_RR => (ArithOp::Add, br, cr),
+                            OP_ADD_RK => (ArithOp::Add, br, ck),
+                            OP_ADD_KR => (ArithOp::Add, bk, cr),
+                            OP_SUB_RR => (ArithOp::Sub, br, cr),
+                            OP_SUB_RK => (ArithOp::Sub, br, ck),
+                            OP_SUB_KR => (ArithOp::Sub, bk, cr),
+                            OP_MUL_RR => (ArithOp::Mul, br, cr),
+                            OP_MUL_RK => (ArithOp::Mul, br, ck),
+                            OP_MUL_KR => (ArithOp::Mul, bk, cr),
+                            OP_DIV_RR => (ArithOp::Div, br, cr),
+                            OP_DIV_RK => (ArithOp::Div, br, ck),
+                            OP_DIV_KR => (ArithOp::Div, bk, cr),
+                            OP_MOD_RR => (ArithOp::Mod, br, cr),
+                            OP_MOD_RK => (ArithOp::Mod, br, ck),
                             _ => {
                                 let aux = code[pc].raw();
                                 pc += 1;
@@ -3765,35 +3448,20 @@ impl Vm {
                     OP_EQ_RR | OP_EQ_RK | OP_LT_RR | OP_LT_RK | OP_LT_KR | OP_LE_RR | OP_LE_RK
                     | OP_LE_KR | OP_CMP_AUX => {
                         let flags = op.a();
+                        let (br, cr) = (Rk(u16::from(op.b())), Rk(u16::from(op.c())));
+                        let (bk, ck) = (
+                            Rk(Rk::CONSTANT + u16::from(op.b())),
+                            Rk(Rk::CONSTANT + u16::from(op.c())),
+                        );
                         let (kind, b, c) = match op.op() {
-                            OP_EQ_RR => (CMP_EQ, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
-                            OP_EQ_RK => (
-                                CMP_EQ,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_LT_RR => (CMP_LT, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
-                            OP_LT_RK => (
-                                CMP_LT,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_LT_KR => (
-                                CMP_LT,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
-                            OP_LE_RR => (2u8, Rk(u16::from(op.b())), Rk(u16::from(op.c()))),
-                            OP_LE_RK => (
-                                2u8,
-                                Rk(u16::from(op.b())),
-                                Rk(Rk::CONSTANT + u16::from(op.c())),
-                            ),
-                            OP_LE_KR => (
-                                2u8,
-                                Rk(Rk::CONSTANT + u16::from(op.b())),
-                                Rk(u16::from(op.c())),
-                            ),
+                            OP_EQ_RR => (CMP_EQ, br, cr),
+                            OP_EQ_RK => (CMP_EQ, br, ck),
+                            OP_LT_RR => (CMP_LT, br, cr),
+                            OP_LT_RK => (CMP_LT, br, ck),
+                            OP_LT_KR => (CMP_LT, bk, cr),
+                            OP_LE_RR => (2u8, br, cr),
+                            OP_LE_RK => (2u8, br, ck),
+                            OP_LE_KR => (2u8, bk, cr),
                             _ => {
                                 let aux = code[pc].raw();
                                 pc += 1;

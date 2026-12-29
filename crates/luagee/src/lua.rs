@@ -204,16 +204,6 @@ impl Lua {
         self.vm.loader = Some(Box::new(loader));
     }
 
-    fn prepare_call_fuel(&self) -> (u64, Limit) {
-        let budget = self.vm.limits.fuel_per_call.min(self.vm.tick_fuel);
-        let limit = if self.vm.limits.fuel_per_call <= self.vm.tick_fuel {
-            Limit::FuelPerCall
-        } else {
-            Limit::FuelPerTick
-        };
-        (budget, limit)
-    }
-
     fn host_op<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, LuaError>) -> Result<T, Error> {
         self.ensure_active()?;
         let vm = &mut self.vm;
@@ -237,7 +227,7 @@ impl Lua {
     pub fn begin_tick(&mut self) {
         self.vm.tick_fuel = self.vm.limits.fuel_per_tick;
         if self.vm.host_depth == 0 {
-            let (budget, limit) = self.prepare_call_fuel();
+            let (budget, limit) = self.vm.active_call_fuel();
             self.vm.heap.fuel.left = budget;
             self.vm.heap.fuel.limit = limit;
         }
@@ -426,51 +416,25 @@ impl Lua {
                 })
                 .map_err(|e| to_error(Some(vm), e));
         }
-        let (budget, limit) = self.prepare_call_fuel();
+        let (budget, limit) = self.vm.active_call_fuel();
         self.call_with_budget(function, args, budget, limit, true).0
     }
 
     /// Reads `object[key]` honoring `__index` metamethods under the active call and tick fuel budgets.
     pub fn index(&mut self, object: Value, key: Value) -> Result<Value, Error> {
-        if self.vm.host_depth > 0 {
-            self.ensure_active()?;
-            let vm = &mut self.vm;
-            return vm
-                .reentrant_op(|vm| vm.get_table(object, key))
-                .map_err(|e| to_error(Some(vm), e));
-        }
-        let (budget, limit) = self.prepare_call_fuel();
-        self.run_with_budget(budget, limit, true, |vm| vm.get_table(object, key))
-            .0
+        self.with_call_budget(|vm| vm.get_table(object, key)).0
     }
 
     /// Writes `object[key] = value` honoring `__newindex` metamethods under the active call and tick fuel budgets.
     pub fn set_index(&mut self, object: Value, key: Value, value: Value) -> Result<(), Error> {
-        if self.vm.host_depth > 0 {
-            self.ensure_active()?;
-            let vm = &mut self.vm;
-            return vm
-                .reentrant_op(|vm| vm.set_table(object, key, value))
-                .map_err(|e| to_error(Some(vm), e));
-        }
-        let (budget, limit) = self.prepare_call_fuel();
-        self.run_with_budget(budget, limit, true, |vm| vm.set_table(object, key, value))
+        self.with_call_budget(|vm| vm.set_table(object, key, value))
             .0
     }
 
     /// Evaluates `#value` under the active call and tick fuel budgets. Following Lua 5.1, strings and tables always
     /// use their raw length, while userdata honors `__len` metamethods.
     pub fn len(&mut self, value: Value) -> Result<Value, Error> {
-        if self.vm.host_depth > 0 {
-            self.ensure_active()?;
-            let vm = &mut self.vm;
-            return vm
-                .reentrant_op(|vm| vm.len(value))
-                .map_err(|e| to_error(Some(vm), e));
-        }
-        let (budget, limit) = self.prepare_call_fuel();
-        self.run_with_budget(budget, limit, true, |vm| vm.len(value))
-            .0
+        self.with_call_budget(|vm| vm.len(value)).0
     }
 
     /// Writes `table[key] = value` without metamethods or script fuel accounting (for trusted host root maintenance).
@@ -553,7 +517,7 @@ impl Lua {
             let spent = before.saturating_sub(vm.heap.fuel.left);
             return (result, spent);
         }
-        let (budget, limit) = self.prepare_call_fuel();
+        let (budget, limit) = self.vm.active_call_fuel();
         self.run_with_budget(budget, limit, true, f)
     }
 
@@ -584,7 +548,7 @@ impl Lua {
             let spent = before.saturating_sub(vm.heap.fuel.left);
             return (result, spent);
         }
-        let (budget, limit) = self.prepare_call_fuel();
+        let (budget, limit) = self.vm.active_call_fuel();
         self.run_with_budget(budget, limit, true, |vm| {
             vm.pcall_with_handler(function, args, handler)
         })
@@ -597,22 +561,7 @@ impl Lua {
         func: Option<Value>,
         args: &[Value],
     ) -> (Result<ResumeOutcome, Error>, u64) {
-        if self.vm.host_depth > 0 {
-            if let Err(error) = self.ensure_active() {
-                return (Err(error), 0);
-            }
-            let vm = &mut self.vm;
-            let before = vm.heap.fuel.left;
-            let result = vm
-                .reentrant_op(|vm| vm.resume_thread(thread, func, args))
-                .map_err(|e| to_error(Some(vm), e));
-            let spent = before.saturating_sub(vm.heap.fuel.left);
-            return (result, spent);
-        }
-        let (budget, limit) = self.prepare_call_fuel();
-        self.run_with_budget(budget, limit, true, |vm| {
-            vm.resume_thread(thread, func, args)
-        })
+        self.with_call_budget(|vm| vm.resume_thread(thread, func, args))
     }
 
     /// Loads and runs a chunk.
@@ -754,7 +703,7 @@ impl Lua {
         }
         self.host_op(Vm::gc_collect_without_finalizers)?;
         if !self.vm.heap.finalizers.is_empty() {
-            let (budget, limit) = self.prepare_call_fuel();
+            let (budget, limit) = self.vm.active_call_fuel();
             self.run_with_budget(budget, limit, true, Vm::run_pending_finalizers)
                 .0?;
         }
@@ -774,7 +723,7 @@ impl Lua {
         if self.vm.heap.finalizers.is_empty() {
             return self.ensure_active();
         }
-        let (budget, limit) = self.prepare_call_fuel();
+        let (budget, limit) = self.vm.active_call_fuel();
         self.run_with_budget(budget, limit, true, Vm::run_pending_finalizers)
             .0
     }

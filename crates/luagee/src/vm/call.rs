@@ -4,7 +4,9 @@ use crate::heap::{Function, NativeFn};
 use crate::value::{LocalHandle, SlotVal};
 
 use super::cont::{CallStep, ContKind, ReturnStep};
-use super::{Args, CallSite, Exec, FRAME_BOUNDARY, Frame, LuaError, MAX_NATIVE_DEPTH, Thrown, Vm};
+use super::{
+    Args, CallSite, Exec, FRAME_BOUNDARY, Frame, LuaError, MAX_NATIVE_DEPTH, Thrown, Tm, Vm,
+};
 
 impl Vm {
     /// Calls a metamethod (or any function) from inside an instruction with these arguments; its first result.
@@ -78,55 +80,23 @@ impl Vm {
             } => self.call_resumable_value(*builtin, slot, count, site),
             Function::Native { .. } => self.call_native(function, slot, count, site),
             Function::Lua { .. } => {
-                let previous_native_depth = self.native_depth;
-                self.enter_native()?;
-                let frame_base = self.frames.len();
-                let cont_base = self.conts.len();
-                let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, frame_base);
-                let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, cont_base);
-                let caller = std::mem::replace(&mut self.call_site, CallSite::None);
                 let meta = match site {
                     CallSite::Meta { event } => Some(event),
                     _ => None,
                 };
-                let result = self
-                    .push_frame(function, slot, count, -1, FRAME_BOUNDARY, meta)
-                    .and_then(|()| self.execute());
-                self.call_site = caller;
-                self.exec_frame_base = prev_frame_base;
-                self.exec_cont_base = prev_cont_base;
-                self.native_depth = previous_native_depth;
-                match result {
-                    Ok(Exec::Returned) => {
-                        debug_assert_eq!(
-                            self.frames.len(),
-                            frame_base,
-                            "a returned call left no frame"
-                        );
-                        debug_assert_eq!(
-                            self.conts.len(),
-                            cont_base,
-                            "a returned call left no continuation"
-                        );
-                        Ok(self.top - slot)
-                    }
-                    Ok(Exec::Yielded) => unreachable!("a yield across a native call is refused"),
-                    // The failed call's frames stay for whoever catches the error: its handler sees them, then it
-                    // drops them (`protect_with`, `execute`, or the host's call).
-                    Err(e) => Err(e),
-                }
+                self.run_exec_boundary(slot, |vm| {
+                    vm.push_frame(function, slot, count, -1, FRAME_BOUNDARY, meta)
+                        .and_then(|()| vm.execute())
+                })
             }
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn call_resumable_value(
+    #[inline(always)]
+    fn run_exec_boundary(
         &mut self,
-        builtin: crate::heap::ResumableBuiltin,
         slot: usize,
-        count: usize,
-        site: CallSite,
+        run: impl FnOnce(&mut Vm) -> Result<Exec, LuaError>,
     ) -> Result<usize, LuaError> {
         let previous_native_depth = self.native_depth;
         self.enter_native()?;
@@ -135,16 +105,7 @@ impl Vm {
         let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, frame_base);
         let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, cont_base);
         let caller = std::mem::replace(&mut self.call_site, CallSite::None);
-        let result = match self.start_resumable_builtin(builtin, slot, count, -1, site) {
-            Ok(CallStep::Done) => Ok(Exec::Returned),
-            Ok(CallStep::Frame) => self.execute(),
-            Ok(CallStep::Yielded) => Ok(Exec::Yielded),
-            Err(LuaError::Runtime(thrown)) => match self.catch(thrown) {
-                Ok(()) => self.execute(),
-                Err(err) => Err(err),
-            },
-            Err(limit) => Err(limit),
-        };
+        let result = run(self);
         self.call_site = caller;
         self.exec_frame_base = prev_frame_base;
         self.exec_cont_base = prev_cont_base;
@@ -164,8 +125,33 @@ impl Vm {
                 Ok(self.top - slot)
             }
             Ok(Exec::Yielded) => unreachable!("a yield across a native call is refused"),
+            // The failed call's frames stay for whoever catches the error: its handler sees them, then it
+            // drops them (`protect_with`, `execute`, or the host's call).
             Err(e) => Err(e),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_resumable_value(
+        &mut self,
+        builtin: crate::heap::ResumableBuiltin,
+        slot: usize,
+        count: usize,
+        site: CallSite,
+    ) -> Result<usize, LuaError> {
+        self.run_exec_boundary(slot, |vm| {
+            match vm.start_resumable_builtin(builtin, slot, count, -1, site) {
+                Ok(CallStep::Done) => Ok(Exec::Returned),
+                Ok(CallStep::Frame) => vm.execute(),
+                Ok(CallStep::Yielded) => Ok(Exec::Yielded),
+                Err(LuaError::Runtime(thrown)) => match vm.catch(thrown) {
+                    Ok(()) => vm.execute(),
+                    Err(err) => Err(err),
+                },
+                Err(limit) => Err(limit),
+            }
+        })
     }
 
     pub(super) fn enter_native(&mut self) -> Result<(), LuaError> {
@@ -188,7 +174,7 @@ impl Vm {
             if let Some(f) = value.as_function() {
                 return Ok((f, count));
             }
-            let handler = self.metamethod(value, self.names.call);
+            let handler = self.metamethod_tm(value, Tm::Call);
             if handler.is_nil() {
                 return Err(self.call_error(value));
             }
@@ -203,6 +189,87 @@ impl Vm {
         self.error(format!("attempt to call a {} value", value.type_name()))
     }
 
+    #[inline(always)]
+    fn resolve_host_fn<'a>(
+        function: LocalHandle,
+        f: &std::sync::Arc<crate::heap::HostFn>,
+        host_cache: Option<
+            &'a mut [Option<std::sync::Arc<crate::heap::HostFn>>; super::HOST_CACHE_LEN],
+        >,
+        owned_slot: &'a mut Option<std::sync::Arc<crate::heap::HostFn>>,
+    ) -> &'a crate::heap::HostFn {
+        if let Some(cache) = host_cache {
+            let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
+            if !matches!(&cache[hslot], Some(cached) if std::sync::Arc::ptr_eq(cached, f)) {
+                super::RunCache::store_host(&mut cache[hslot], f);
+            }
+            cache[hslot].as_deref().expect("host callback")
+        } else {
+            &**owned_slot.insert(std::sync::Arc::clone(f))
+        }
+    }
+
+    #[inline(always)]
+    fn invoke_native_inner<const IS_HOST: bool>(
+        &mut self,
+        slot: usize,
+        count: usize,
+        site: CallSite,
+        call: impl FnOnce(&mut Vm, Args) -> Result<usize, LuaError>,
+    ) -> Result<usize, LuaError> {
+        let serial = self
+            .next_serial
+            .checked_add(1)
+            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
+        self.next_serial = serial;
+        let previous_native_depth = self.native_depth;
+        self.enter_native()?;
+        self.native_c_frames = self.native_c_frames.saturating_add(1);
+        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
+        let previous_host_depth = self.host_depth;
+        if IS_HOST {
+            self.host_depth += 1;
+        }
+        let caller = std::mem::replace(&mut self.call_site, site);
+        self.stack.truncate(slot + 1 + count);
+        let args = Args {
+            owner: self.owner,
+            serial,
+            base: slot + 1,
+            count,
+        };
+        let result_start = self.stack.len();
+        let result = self.unwind_scope(|vm| call(vm, args));
+        let result = match result {
+            Err(LuaError::Runtime(thrown)) if IS_HOST => self
+                .validate(thrown.value)
+                .and(Err(LuaError::Runtime(thrown))),
+            other => other,
+        };
+        if matches!(result, Err(LuaError::Runtime(_))) {
+            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
+        }
+        self.native_c_frames = self.native_c_frames.saturating_sub(1);
+        self.native_depth = previous_native_depth;
+        self.call_site = caller;
+        self.active_serial = previous_serial;
+        if IS_HOST {
+            self.host_depth = previous_host_depth;
+        }
+        let produced = match result {
+            Ok(results) => results,
+            Err(error) => {
+                self.yielding = false;
+                return Err(error);
+            }
+        };
+        if IS_HOST && produced > self.stack.len().saturating_sub(result_start) {
+            self.yielding = false;
+            return Err(self.error("invalid host result count"));
+        }
+        Ok(produced)
+    }
+
     /// Fast path for calling a stdlib `NativeFn::Builtin` directly from `Op::Call`, skipping
     /// double arena lookup, host `Arc` caching, host-only validation, and redundant stack resizing.
     /// Returns `Ok(true)` when the builtin yielded (e.g. `coroutine.yield`).
@@ -215,38 +282,7 @@ impl Vm {
         want: i32,
         site: CallSite,
     ) -> Result<bool, LuaError> {
-        let serial = self
-            .next_serial
-            .checked_add(1)
-            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
-        self.next_serial = serial;
-        let previous_native_depth = self.native_depth;
-        self.enter_native()?;
-        self.native_c_frames = self.native_c_frames.saturating_add(1);
-        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
-        let caller = std::mem::replace(&mut self.call_site, site);
-        self.stack.truncate(slot + 1 + count);
-        let args = Args {
-            owner: self.owner,
-            serial,
-            base: slot + 1,
-            count,
-        };
-        let result = self.unwind_scope(|vm| f(vm, args));
-        if matches!(result, Err(LuaError::Runtime(_))) {
-            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
-        }
-        self.native_c_frames = self.native_c_frames.saturating_sub(1);
-        self.native_depth = previous_native_depth;
-        self.call_site = caller;
-        self.active_serial = previous_serial;
-        let produced = match result {
-            Ok(results) => results,
-            Err(error) => {
-                self.yielding = false;
-                return Err(error);
-            }
-        };
+        let produced = self.invoke_native_inner::<false>(slot, count, site, f)?;
         let start = self.stack.len() - produced;
         self.finish_native_op(slot, start, produced, want)
     }
@@ -274,66 +310,9 @@ impl Vm {
         else {
             unreachable!("a host native")
         };
-        let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
-        let cached_host = if let Some(cache) = host_cache {
-            let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
-            if !matches!(&cache[hslot], Some(cached) if std::sync::Arc::ptr_eq(cached, f)) {
-                super::RunCache::store_host(&mut cache[hslot], f);
-            }
-            cache[hslot].as_deref()
-        } else {
-            owned_host = Some(std::sync::Arc::clone(f));
-            None
-        };
-        let host = cached_host
-            .or(owned_host.as_deref())
-            .expect("host callback");
-        let serial = self
-            .next_serial
-            .checked_add(1)
-            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
-        self.next_serial = serial;
-        let previous_native_depth = self.native_depth;
-        self.enter_native()?;
-        self.native_c_frames = self.native_c_frames.saturating_add(1);
-        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
-        let previous_host_depth = self.host_depth;
-        self.host_depth += 1;
-        let caller = std::mem::replace(&mut self.call_site, site);
-        self.stack.truncate(slot + 1 + count);
-        let args = Args {
-            owner: self.owner,
-            serial,
-            base: slot + 1,
-            count,
-        };
-        let result_start = self.stack.len();
-        let result = self.unwind_scope(|vm| host(vm, args));
-        let result = match result {
-            Err(LuaError::Runtime(thrown)) => self
-                .validate(thrown.value)
-                .and(Err(LuaError::Runtime(thrown))),
-            other => other,
-        };
-        if matches!(result, Err(LuaError::Runtime(_))) {
-            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
-        }
-        self.native_c_frames = self.native_c_frames.saturating_sub(1);
-        self.native_depth = previous_native_depth;
-        self.call_site = caller;
-        self.active_serial = previous_serial;
-        self.host_depth = previous_host_depth;
-        let produced = match result {
-            Ok(results) => results,
-            Err(error) => {
-                self.yielding = false;
-                return Err(error);
-            }
-        };
-        if produced > self.stack.len().saturating_sub(result_start) {
-            self.yielding = false;
-            return Err(self.error("invalid host result count"));
-        }
+        let mut owned_host = None;
+        let host = Self::resolve_host_fn(function, f, host_cache, &mut owned_host);
+        let produced = self.invoke_native_inner::<true>(slot, count, site, |vm, a| host(vm, a))?;
         let start = self.stack.len() - produced;
         self.finish_native_op(slot, start, produced, want)
     }
@@ -414,81 +393,20 @@ impl Vm {
         else {
             unreachable!("a native")
         };
-        let mut owned_host: Option<std::sync::Arc<crate::heap::HostFn>> = None;
-        let (builtin, cached_host) = match native {
-            NativeFn::Builtin(f) | NativeFn::Fast(_, f) => (Some(*f), None),
+        let mut owned_host = None;
+        let results = match native {
+            NativeFn::Builtin(f) | NativeFn::Fast(_, f) => {
+                let f = *f;
+                self.invoke_native_inner::<false>(slot, count, site, f)?
+            }
             NativeFn::Resumable(_) => {
                 unreachable!("resumable builtins dispatch via start_resumable_builtin")
             }
             NativeFn::Host(f) => {
-                if let Some(cache) = host_cache {
-                    let hslot = (function.index() as usize) & (super::HOST_CACHE_LEN - 1);
-                    if !matches!(&cache[hslot], Some(cached) if std::sync::Arc::ptr_eq(cached, f)) {
-                        super::RunCache::store_host(&mut cache[hslot], f);
-                    }
-                    (None, cache[hslot].as_deref())
-                } else {
-                    owned_host = Some(std::sync::Arc::clone(f));
-                    (None, None)
-                }
+                let host = Self::resolve_host_fn(function, f, host_cache, &mut owned_host);
+                self.invoke_native_inner::<true>(slot, count, site, |vm, a| host(vm, a))?
             }
         };
-        let host = cached_host.or(owned_host.as_deref());
-        let is_host = host.is_some();
-        let serial = self
-            .next_serial
-            .checked_add(1)
-            .ok_or_else(|| self.error("callback invocation limit exceeded"))?;
-        self.next_serial = serial;
-        let previous_native_depth = self.native_depth;
-        self.enter_native()?;
-        self.native_c_frames = self.native_c_frames.saturating_add(1);
-        let previous_serial = std::mem::replace(&mut self.active_serial, serial);
-        let previous_host_depth = self.host_depth;
-        if is_host {
-            self.host_depth += 1;
-        }
-        let caller = std::mem::replace(&mut self.call_site, site);
-        self.stack.truncate(slot + 1 + count);
-        let args = Args {
-            owner: self.owner,
-            serial,
-            base: slot + 1,
-            count,
-        };
-        let result_start = self.stack.len();
-        let result = self.unwind_scope(|vm| {
-            if let Some(f) = builtin {
-                f(vm, args)
-            } else {
-                host.expect("host callback")(vm, args)
-            }
-        });
-        let result = match result {
-            Err(LuaError::Runtime(thrown)) if is_host => self
-                .validate(thrown.value)
-                .and(Err(LuaError::Runtime(thrown))),
-            other => other,
-        };
-        if matches!(result, Err(LuaError::Runtime(_))) {
-            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
-        }
-        self.native_c_frames = self.native_c_frames.saturating_sub(1);
-        self.native_depth = previous_native_depth;
-        self.call_site = caller;
-        self.active_serial = previous_serial;
-        self.host_depth = previous_host_depth;
-        let results = match result {
-            Ok(results) => results,
-            Err(error) => {
-                self.yielding = false;
-                return Err(error);
-            }
-        };
-        if is_host && results > self.stack.len().saturating_sub(result_start) {
-            self.yielding = false;
-            return Err(self.error("invalid host result count"));
-        }
         let start = self.stack.len() - results;
         self.stack.copy_within(start.., slot);
         self.stack.truncate(slot + results);
