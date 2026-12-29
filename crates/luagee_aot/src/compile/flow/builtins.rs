@@ -1470,8 +1470,15 @@ impl Flow<'_> {
             }
             "len" => Many::one(Ty::int(0.0, SIZE)),
             "find" => {
-                let captures = args.get(1).one_string().map(|p| captures(p));
-                let plain = args.get(3).has(!(NIL | FALSE)) || captures == Some(0);
+                let plain_arg = !args.get(3).has(NIL | FALSE) && !args.get(3).is_bottom();
+                let captures = if plain_arg {
+                    Some(0)
+                } else {
+                    args.get(1)
+                        .one_string()
+                        .and_then(|p| captures(p, true))
+                        .map(|all| all.len())
+                };
                 let vals = vec![position(), Ty::int(0.0, SIZE)];
                 let capture = Ty::STR.or(&Ty::int(1.0, SIZE));
                 Many {
@@ -1480,21 +1487,21 @@ impl Flow<'_> {
                         .chain((0..captures.unwrap_or(0)).map(|_| capture.clone()))
                         .collect(),
                     min: 1,
-                    rest: (!plain && captures.is_none()).then_some(capture),
+                    rest: captures.is_none().then_some(capture),
                 }
             }
             "match" => {
                 let capture = Ty::STR.or(&Ty::int(1.0, SIZE)).or(&Ty::NIL);
-                match args.get(1).one_string() {
+                match args.get(1).one_string().and_then(|p| captures(p, true)) {
                     // Position captures are the only ones that are numbers.
-                    Some(p) => {
-                        let one = if has_position(p) {
+                    Some(all) => {
+                        let one = if all.contains(&true) {
                             capture
                         } else {
                             Ty::STR.or(&Ty::NIL)
                         };
                         Many {
-                            vals: vec![one; captures(p).max(1)],
+                            vals: vec![one; all.len().max(1)],
                             min: 1,
                             rest: None,
                         }
@@ -1510,7 +1517,8 @@ impl Flow<'_> {
                 let one = args
                     .get(1)
                     .one_string()
-                    .map(|p| (captures(p).max(1), has_position(p)));
+                    .and_then(|p| captures(p, false))
+                    .map(|all| (all.len().max(1), all.contains(&true)));
                 self.join(self.classes[0].keys, &Ty::STR);
                 let known = self.matches.entry(site).or_insert(one);
                 if *known != one {
@@ -1522,9 +1530,10 @@ impl Flow<'_> {
                 let by = args.get(2);
                 let capture = Ty::STR.or(&Ty::int(1.0, SIZE));
                 if by.has(FUNC) {
-                    let count = args.get(1).one_string().map(|p| captures(p).max(1));
-                    let one = match args.get(1).one_string() {
-                        Some(p) if !has_position(p) => Ty::STR,
+                    let known = args.get(1).one_string().and_then(|p| captures(p, true));
+                    let count = known.as_ref().map(|all| all.len().max(1));
+                    let one = match &known {
+                        Some(all) if !all.contains(&true) => Ty::STR,
                         _ => capture.clone(),
                     };
                     let given = match count {
@@ -2028,31 +2037,10 @@ fn span(low: Num, high: Num) -> Num {
     }
 }
 
-/// How many captures a pattern has.
-pub fn captures(pattern: &[u8]) -> usize {
-    let mut count = 0;
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
-            b'%' => i += 1,
-            b'[' => {
-                // A set: its first `]` right after the bracket is part of it.
-                i += 1 + usize::from(pattern.get(i + 1) == Some(&b'^'));
-                i += 1;
-                while i < pattern.len() && pattern[i] != b']' {
-                    i += 1 + usize::from(pattern[i] == b'%');
-                }
-            }
-            b'(' => count += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    count
-}
-
-fn has_position(pattern: &[u8]) -> bool {
-    pattern.windows(2).any(|pair| pair == b"()")
+/// A pattern's captures, and whether each is a position: `None` where only the run can tell what is wrong with it.
+fn captures(pattern: &[u8], anchors: bool) -> Option<Vec<bool>> {
+    let parsed = luagee_core::pattern::AnalyzedPattern::parse(pattern, anchors)?;
+    Some(parsed.captures().to_vec())
 }
 
 /// Whether a compiled Lua function body is syntactically frame-blind as an `xpcall` error handler (zero calls,

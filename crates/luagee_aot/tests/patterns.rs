@@ -502,3 +502,289 @@ check('gmatch', function() for _ in string.gmatch(s, '{deep_pattern}') do end en
         );
     }
 }
+
+fn check_all_modes(tag: &str, programs: &[Program]) {
+    let modes = [
+        (
+            "plain",
+            Options {
+                closed: true,
+                ..Options::default()
+            },
+            false,
+        ),
+        (
+            "fuel",
+            Options {
+                fuel: true,
+                closed: true,
+                ..Options::default()
+            },
+            true,
+        ),
+        (
+            "open",
+            Options {
+                open: true,
+                ..Options::default()
+            },
+            false,
+        ),
+    ];
+    let expected: Vec<_> = programs.iter().map(Program::interpret_counting).collect();
+    for (mode, options, check_fuel) in modes {
+        let batch = Batch::build(&format!("{tag}_{mode}"), programs, &options);
+        for (program, (want_end, want_fuel)) in programs.iter().zip(&expected) {
+            if check_fuel {
+                let (got_end, got_fuel) = batch.run_counting(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+                assert_eq!(
+                    got_fuel, *want_fuel,
+                    "{tag}/{mode}/{}: fuel mismatch (aot={got_fuel}, interp={want_fuel})",
+                    program.name
+                );
+            } else {
+                let got_end = batch.run(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+            }
+        }
+    }
+}
+
+/// Regression tests for balanced (`%b..`), frontier (`%f[...]`), and capture counting across `string.match`,
+/// `string.find`, `string.gsub` (with function callbacks), and `string.gmatch` on both constant and runtime strings
+/// in plain, fuel, and open modes.
+#[test]
+fn balanced_and_frontier_pattern_captures_match_all_modes() {
+    let cases: &[(&str, &str)] = &[
+        ("b_brackets", "%b[]"),
+        ("b_parens", "%b()"),
+        ("two_balanced", "(%b[])(%b())"),
+        ("balanced_then_cap", "%b()(%a+)"),
+        ("bracket_then_cap", "%b[](%w+)"),
+        ("nested_balanced_caps", "((%b[])(%b()))"),
+        ("balanced_with_pos", "(%b[])()(%b())()"),
+        ("frontier_word", "%f[%a](%a+)"),
+        ("frontier_bracket_pair", "%f[[]%b[](%b())"),
+        ("frontier_close_bracket", "%f[]](%a+)"),
+        ("reverse_brackets", "%b][(%a+)"),
+        ("same_paren_open", "%b(((%a+)"),
+        ("percent_balanced", "%b%%(%w+)"),
+        ("caret_dollar_balanced", "%b^$(%w+)"),
+    ];
+
+    let mut text = String::from(
+        r#"
+local raw_subjects = {
+    "see [docs](http://x/y) and [api](http://z)",
+    "(head)tail [mid]body (a(b)c)end",
+    "prefix ]inner[word ((dup(ok))) %tag%val ^top$bot",
+    "alpha [one](two) beta [three](four) ]post",
+}
+local dyn_subjects = {}
+for i = 1, #raw_subjects do dyn_subjects[i] = raw_subjects[i] end
+
+local function fmt_caps(a, b, c, d)
+    return table.concat({
+        tostring(a), tostring(a == nil), type(a),
+        tostring(b), tostring(b == nil), type(b),
+        tostring(c), tostring(c == nil), type(c),
+        tostring(d), tostring(d == nil), type(d),
+    }, ",")
+end
+
+local function check_const_and_dyn(tag, f_const, f_dyn)
+    print("C", tag, f_const())
+    for i = 1, #dyn_subjects do
+        print("D", tag, i, f_dyn(dyn_subjects[i]))
+    end
+end
+"#,
+    );
+
+    for &(label, pat) in cases {
+        let escaped = pat.replace('\\', "\\\\").replace('\'', "\\'");
+        text.push_str(&format!(
+            r##"
+check_const_and_dyn(
+    "{label}_match",
+    function()
+        local a, b, c, d = ("see [docs](http://x/y) (head)tail [mid]body ]inner[word %tag%val ^top$bot"):match('{escaped}')
+        return fmt_caps(a, b, c, d)
+    end,
+    function(s)
+        local a, b, c, d = s:match('{escaped}')
+        return fmt_caps(a, b, c, d)
+    end
+)
+check_const_and_dyn(
+    "{label}_find",
+    function()
+        local s1, e1, a, b, c = string.find("see [docs](http://x/y) (head)tail [mid]body ]inner[word %tag%val ^top$bot", '{escaped}')
+        return tostring(s1) .. ":" .. tostring(e1) .. ":" .. fmt_caps(a, b, c, nil)
+    end,
+    function(s)
+        local s1, e1, a, b, c = string.find(s, '{escaped}')
+        return tostring(s1) .. ":" .. tostring(e1) .. ":" .. fmt_caps(a, b, c, nil)
+    end
+)
+check_const_and_dyn(
+    "{label}_gsub",
+    function()
+        local out, n = string.gsub("see [docs](http://x/y) (head)tail [mid]body ]inner[word %tag%val ^top$bot", '{escaped}', function(a, b, c, d)
+            return "<" .. fmt_caps(a, b, c, d) .. ">"
+        end)
+        return out .. "#" .. tostring(n)
+    end,
+    function(s)
+        local out, n = string.gsub(s, '{escaped}', function(a, b, c, d)
+            return "<" .. fmt_caps(a, b, c, d) .. ">"
+        end)
+        return out .. "#" .. tostring(n)
+    end
+)
+check_const_and_dyn(
+    "{label}_gmatch",
+    function()
+        local parts = {{}}
+        for a, b, c, d in string.gmatch("see [docs](http://x/y) (head)tail [mid]body ]inner[word %tag%val ^top$bot", '{escaped}') do
+            parts[#parts + 1] = fmt_caps(a, b, c, d)
+        end
+        return table.concat(parts, ";")
+    end,
+    function(s)
+        local parts = {{}}
+        for a, b, c, d in string.gmatch(s, '{escaped}') do
+            parts[#parts + 1] = fmt_caps(a, b, c, d)
+        end
+        return table.concat(parts, ";")
+    end
+)
+"##
+        ));
+    }
+
+    // Dynamic plain-flag `string.find` must not discard captures when the 4th argument may be false at runtime.
+    text.push_str(
+        r#"
+local flags = { false, true }
+local pat_dyn = string.rep("(%a)", 1) .. "(%b[])(%b())"
+for i = 1, #flags do
+    local f = flags[i]
+    local a, b, c, d, e = string.find("x[docs](url)", pat_dyn, 1, f)
+    print("plain_flag", i, a, b, c, d, e, e == nil)
+end
+"#,
+    );
+
+    let program = Program {
+        name: "balanced_frontier_captures".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "balanced_frontier_captures.lua".to_owned(),
+        text: text.into_bytes(),
+    };
+    check_all_modes("balanced_frontier_captures", &[program]);
+}
+
+/// Deterministic differential pattern generator focused on `%b`, `%f`, sets with brackets/escapes, position captures,
+/// and nested captures across `match`, `find`, `gsub` callbacks, and `gmatch` in plain, fuel, and open modes.
+#[test]
+fn generated_balanced_frontier_capture_patterns_match_interpreter_across_modes() {
+    const DIFF_SUBJECTS: &str = r#"{
+        "see [docs](http://x/y)",
+        "(a(b)c)[d[e]f]{g}<h>",
+        "]rev[word ((open)) %p%q ^c$d",
+        "foo [1](2) bar (3)[4] baz",
+        "[][()]()a1b2",
+        ""
+    }"#;
+    const ATOMS: &[&str] = &[
+        "%b[]", "%b()", "%b{}", "%b<>", "%b][", "%b((", "%b))", "%b%%", "%b^$", "%bab", "%f[%a]",
+        "%f[^%w]", "%f[[]", "%f[]]", "%f[(]", "%a+", "%w+", "%d+", ".", "[ab]", "[]]", "[^]a]",
+        "[()]",
+    ];
+
+    let mut programs = Vec::new();
+    for seed in Dice::seeds(6) {
+        let mut dice = Dice::new(seed);
+        let mut text = format!(
+            "local raw = {DIFF_SUBJECTS}\n\
+             local subjects = {{}}\n\
+             for i = 1, #raw do subjects[i] = raw[i] end\n\
+             local function sig(a, b, c, d)\n\
+               return tostring(a) .. '/' .. tostring(a == nil) .. '/' .. type(a) .. '|'\n\
+                   .. tostring(b) .. '/' .. tostring(b == nil) .. '/' .. type(b) .. '|'\n\
+                   .. tostring(c) .. '/' .. tostring(c == nil) .. '/' .. type(c) .. '|'\n\
+                   .. tostring(d) .. '/' .. tostring(d == nil) .. '/' .. type(d)\n\
+             end\n\
+             local function run(tag, f)\n\
+               for i = 1, #subjects do print(tag, i, pcall(f, subjects[i])) end\n\
+             end\n"
+        );
+
+        for idx in 0..32 {
+            let mut pat = String::new();
+            let parts = 1 + dice.roll(4);
+            let mut open_caps = 0usize;
+            for _ in 0..parts {
+                match dice.roll(10) {
+                    0..=3 => {
+                        pat.push('(');
+                        pat.push_str(dice.pick(ATOMS));
+                        if dice.roll(3) == 0 {
+                            pat.push_str(dice.pick(ATOMS));
+                        }
+                        pat.push(')');
+                        open_caps += 1;
+                    }
+                    4 => {
+                        pat.push_str("()");
+                        open_caps += 1;
+                    }
+                    5 if open_caps < 4 => {
+                        pat.push('(');
+                        pat.push_str(dice.pick(ATOMS));
+                        pat.push('(');
+                        pat.push_str(dice.pick(ATOMS));
+                        pat.push_str("))");
+                        open_caps += 2;
+                    }
+                    _ => pat.push_str(dice.pick(ATOMS)),
+                }
+            }
+            let escaped = pat.replace('\\', "\\\\").replace('\'', "\\'");
+            let body = match idx % 4 {
+                0 => format!("local a, b, c, d = s:match('{escaped}') return sig(a, b, c, d)"),
+                1 => format!(
+                    "local i, j, a, b, c = string.find(s, '{escaped}') return tostring(i) .. ':' .. tostring(j) .. ':' .. sig(a, b, c, nil)"
+                ),
+                2 => format!(
+                    "local out, n = string.gsub(s, '{escaped}', function(a, b, c, d) return '[' .. sig(a, b, c, d) .. ']' end) return out .. '#' .. tostring(n)"
+                ),
+                _ => format!(
+                    "local acc = {{}} for a, b, c, d in string.gmatch(s, '{escaped}') do acc[#acc + 1] = sig(a, b, c, d) end return table.concat(acc, ';')"
+                ),
+            };
+            text.push_str(&format!("run('p{idx}', function(s) {body} end)\n"));
+        }
+
+        programs.push(Program {
+            name: format!("diff_bal_pat_{seed}"),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("diff_bal_pat_{seed}.lua"),
+            text: text.into_bytes(),
+        });
+    }
+
+    check_all_modes("diff_bal_patterns", &programs);
+}
