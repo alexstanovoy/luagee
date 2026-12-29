@@ -18,7 +18,8 @@ mod form {
 #[cfg(feature = "send")]
 mod form {
     use std::ops::{Deref, DerefMut};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::Mutex;
+    use std::sync::MutexGuard;
 
     pub use std::sync::Arc as Shared;
 

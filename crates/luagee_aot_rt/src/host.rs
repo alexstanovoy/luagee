@@ -13,7 +13,9 @@
 //! [pins]: Vm::pin
 
 use std::cell::{Cell, OnceCell};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 pub use luagee_core::{
     Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError, number,
