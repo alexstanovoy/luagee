@@ -564,13 +564,17 @@ impl Emit<'_, '_> {
 
     // --- writes ---------------------------------------------------------------------------------------------
 
-    /// A global in its own place gets a value. Where the globals are a metatable, too, what is known to be missing in
-    /// it is not any more.
-    pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str, val_ty: &Ty) {
+    fn emit_weak_mode_fuel(&mut self, name: &[u8], value: &str, val_ty: &Ty) {
         if self.options.fuel && name == b"__mode" && may_pay_weak_mode(val_ty) {
             let fails = self.fails();
             self.line(&format!("vm.pay_weak_mode({value}){fails};"));
         }
+    }
+
+    /// A global in its own place gets a value. Where the globals are a metatable, too, what is known to be missing in
+    /// it is not any more.
+    pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str, val_ty: &Ty) {
+        self.emit_weak_mode_fuel(name, value, val_ty);
         if self.flow.strangers.is_some() {
             self.line(&format!("vm.set_global({slot}, {value});"));
         } else {
@@ -636,10 +640,7 @@ impl Emit<'_, '_> {
             }
             match self.slot(&o.ty, &name) {
                 Some(Some(slot)) => {
-                    if self.options.fuel && &*name == b"__mode" && may_pay_weak_mode(&val.ty) {
-                        let fails = self.fails();
-                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
-                    }
+                    self.emit_weak_mode_fuel(&name, &v, &val.ty);
                     if self.flow.strangers.is_some()
                         && !val.ty.only(NIL)
                         && !self.slot_born_live(&o.ty, &name)
@@ -650,12 +651,7 @@ impl Emit<'_, '_> {
                         self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
                     }
                 }
-                Some(None) => {
-                    if self.options.fuel && &*name == b"__mode" && may_pay_weak_mode(&val.ty) {
-                        let fails = self.fails();
-                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
-                    }
-                }
+                Some(None) => self.emit_weak_mode_fuel(&name, &v, &val.ty),
                 None => {
                     let hint = self.hint(&o.ty, &name);
                     let fails = self.fails();
@@ -761,13 +757,9 @@ impl Emit<'_, '_> {
         let last_keyed_before = keyed.last().map_or(0, |(.., before)| *before);
         let open_pending = (items.len() - last_keyed_before) % 50;
         if let Some(Values::List(vals)) = tail {
-            if self.options.fuel {
-                let copy =
-                    luagee_core::fuel::open_table_extend(open_pending.saturating_add(vals.len()));
-                if copy > 0 {
-                    self.burn(copy as u32);
-                }
-            }
+            self.burn_if(luagee_core::fuel::open_table_extend(
+                open_pending.saturating_add(vals.len()),
+            ));
             items.extend(vals);
             tail = None;
         }
@@ -840,23 +832,14 @@ impl Emit<'_, '_> {
                 for (i, (key, val, ..)) in active_keyed.iter().enumerate() {
                     let place = self.slot_place(&ty, order[i] as usize);
                     let v = self.value(val);
-                    if self.options.fuel
-                        && key
-                            .ty
-                            .one_string()
-                            .is_some_and(|name| name.as_ref() == b"__mode")
-                        && may_pay_weak_mode(&val.ty)
-                    {
-                        let fails = self.fails();
-                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
-                    }
-                    self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
-                    if key
-                        .ty
-                        .one_string()
-                        .is_some_and(|name| name.starts_with(b"__"))
-                    {
-                        self.line(&format!("vm.tables[{t}.at()].absent.set(0);"));
+                    if let Some(name) = key.ty.one_string().cloned() {
+                        self.emit_weak_mode_fuel(&name, &v, &val.ty);
+                        self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
+                        if name.starts_with(b"__") {
+                            self.line(&format!("vm.tables[{t}.at()].absent.set(0);"));
+                        }
+                    } else {
+                        self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
                     }
                 }
             }

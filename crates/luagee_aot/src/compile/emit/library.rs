@@ -394,10 +394,9 @@ impl Emit<'_, '_> {
             Int => "int_arg",
             _ => "word_arg",
         };
-        self.text.vm = true;
         let fails = self.fails_at(site);
         let name = self.temp();
-        self.line(&format!("let {name} = vm.{check}({code}, {i}){fails};"));
+        self.vm_line(&format!("let {name} = vm.{check}({code}, {i}){fails};"));
         name
     }
 
@@ -474,9 +473,10 @@ impl Emit<'_, '_> {
             rest = &item[2..];
         }
         parts.extend((!rest.is_empty() || parts.is_empty()).then(|| self.key(rest)));
-        self.text.vm = true;
         let code = format!("vm.compose(&[{}]){}", parts.join(", "), self.fails_at(site));
-        Some(Values::List(vec![self.bind_value(&code, results.get(0))]))
+        Some(Values::List(vec![
+            self.vm_bind_value(&code, results.get(0)),
+        ]))
     }
 
     /// `table.sort` by a function in sight: the sorting is compiled around it.
@@ -524,9 +524,8 @@ impl Emit<'_, '_> {
             ),
             (_, 1) if KERNELS.contains(&name) && args[0].ty.only(NUM) => {
                 let x = self.to(&args[0], Repr::Float);
-                self.text.vm = true;
                 let code = format!("num::by_mode::{name}(vm.x.math, {x})");
-                Some(Values::List(vec![self.bind(&code, Repr::Float, ty)]))
+                Some(Values::List(vec![self.vm_bind(&code, Repr::Float, ty)]))
             }
             ("fmod", 2) if self.options.fuel => self.typed_call(
                 &[Num, Num],
@@ -538,12 +537,7 @@ impl Emit<'_, '_> {
                 results,
             ),
             ("max" | "min", 1..) if args.iter().all(|a| a.ty.only(NUM)) => {
-                if self.options.fuel {
-                    let extra = luagee_core::fuel::arg_loop(args.len());
-                    if extra > 0 {
-                        self.burn(extra as u32);
-                    }
-                }
+                self.burn_if(luagee_core::fuel::arg_loop(args.len()));
                 let ints = args.iter().all(Val::is_int);
                 let form = if ints { Repr::Int } else { Repr::Float };
                 let mut code = self.to(&args[0], form);
@@ -566,9 +560,8 @@ impl Emit<'_, '_> {
                 if most > last.ty.num.lo {
                     return None;
                 }
-                self.text.vm = true;
                 let high = self.to(last, Repr::Float);
-                Some(Values::List(vec![self.bind(
+                Some(Values::List(vec![self.vm_bind(
                     &format!("vm.random_in({low}, {high})"),
                     Repr::Float,
                     ty,
@@ -584,12 +577,7 @@ impl Emit<'_, '_> {
         }
         let used = match name {
             "band" | "bor" | "bxor" => {
-                if self.options.fuel {
-                    let extra = luagee_core::fuel::arg_loop(args.len());
-                    if extra > 0 {
-                        self.burn(extra as u32);
-                    }
-                }
+                self.burn_if(luagee_core::fuel::arg_loop(args.len()));
                 args.len()
             }
             "tobit" | "bnot" | "bswap" => 1,
@@ -636,30 +624,26 @@ impl Emit<'_, '_> {
         let val = match (name, args.len()) {
             ("tostring", 1) if first.ty.only(STR) => first.clone(),
             ("tostring", 1) if first.ty.only(NUM) => {
-                self.text.vm = true;
                 let n = self.to(first, Repr::Float);
                 if self.options.fuel {
                     let fails = self.fails_at(site);
-                    self.bind(&format!("vm.num_to_str({n}){fails}"), Repr::Value, Ty::STR)
+                    self.vm_bind(&format!("vm.num_to_str({n}){fails}"), Repr::Value, Ty::STR)
                 } else {
-                    self.bind(&format!("vm.num_str({n})"), Repr::Value, Ty::STR)
+                    self.vm_bind(&format!("vm.num_str({n})"), Repr::Value, Ty::STR)
                 }
             }
             ("rawequal", 2) if self.options.fuel => {
-                self.text.vm = true;
                 let (a, b, fails) = (self.value(first), self.value(&args[1]), self.fails_at(site));
-                self.bind(&format!("vm.eq_raw({a}, {b}){fails}"), Repr::Bool, Ty::BOOL)
+                self.vm_bind(&format!("vm.eq_raw({a}, {b}){fails}"), Repr::Bool, Ty::BOOL)
             }
             ("tostring", 1) if first.ty.only(NIL | ty::BOOL) => {
-                self.text.vm = true;
                 let code = self.value(first);
-                self.bind(&format!("vm.tostring_raw({code})"), Repr::Value, Ty::STR)
+                self.vm_bind(&format!("vm.tostring_raw({code})"), Repr::Value, Ty::STR)
             }
             ("tonumber", 1) if first.ty.only(NUM) => first.clone(),
             ("rawget", 2) if first.ty.only(TABLE) && !args[1].ty.is_bottom() => {
-                self.text.vm = true;
                 let code = self.get_own(first, &args[1]);
-                self.bind_value(&code, results.get(0))
+                self.vm_bind_value(&code, results.get(0))
             }
             ("rawset", 3) => {
                 self.text.vm = true;
@@ -736,12 +720,7 @@ impl Emit<'_, '_> {
                     return None;
                 }
                 let kept = args.len().saturating_sub(n as usize);
-                if self.options.fuel {
-                    let cost = luagee_core::fuel::select_results(kept);
-                    if cost > 0 {
-                        self.burn(cost as u32);
-                    }
-                }
+                self.burn_if(luagee_core::fuel::select_results(kept));
                 return Some(Values::List(
                     args.iter().skip(n as usize).cloned().collect(),
                 ));
@@ -785,26 +764,18 @@ impl Emit<'_, '_> {
             return None;
         }
         let recorded = self.records(id);
-        let select_fn = crate::rt::lib::function("_G", "select").unwrap_or(crate::rt::NIL);
         self.text.vm = true;
         self.effect(callee);
         if counts {
             self.effect(which);
             let trace = recorded && self.options.fuel && self.can_nest_c_depth;
-            if trace {
-                self.line(&format!(
-                    "vm.trace_call(Value({:#x}), {site});",
-                    select_fn.0
-                ));
-            }
+            self.trace_builtin_call(trace, "_G", "select", site);
             self.check_c_depth(site);
             if self.options.fuel {
                 let fails = self.fails();
                 self.line(&format!("vm.pay_copy_values(va.n){fails};"));
             }
-            if trace {
-                self.line("vm.trace_return();");
-            }
+            self.trace_builtin_return(trace);
             return self.one(
                 "(va.n as i64)".to_owned(),
                 Repr::Int,
@@ -812,12 +783,7 @@ impl Emit<'_, '_> {
             );
         }
         let n = self.expr(which);
-        if recorded {
-            self.line(&format!(
-                "vm.trace_call(Value({:#x}), {site});",
-                select_fn.0
-            ));
-        }
+        self.trace_builtin_call(recorded, "_G", "select", site);
         self.check_c_depth(site);
         let n = self.argument(Word, Some(&n), 0, site);
         if self.options.fuel {
@@ -829,16 +795,12 @@ impl Emit<'_, '_> {
                 &format!("vm.arg(va, ({n} - 1) as usize)"),
                 results.get(0).or(&Ty::NIL),
             );
-            if recorded {
-                self.line("vm.trace_return();");
-            }
+            self.trace_builtin_return(recorded);
             return Some(Values::List(vec![picked]));
         }
         let (rest, fails) = (self.temp(), self.fails_at(site));
         self.line(&format!("let {rest} = vm.select(va, {n}){fails};"));
-        if recorded {
-            self.line("vm.trace_return();");
-        }
+        self.trace_builtin_return(recorded);
         Some(Values::Varargs {
             base: format!("{rest}.base"),
             n: format!("{rest}.n"),

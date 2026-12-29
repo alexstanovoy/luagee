@@ -7,7 +7,7 @@
 use super::super::hir::{Block, VarId};
 use super::super::map::HashMap;
 use super::super::plan::Store;
-use super::{Emit, Val, Values, literal};
+use super::{Emit, REBORROW_VM, Val, Values, literal};
 use crate::rt::dynamic::unit::Target;
 use crate::rt::{self, Value};
 
@@ -159,7 +159,7 @@ impl Emit<'_, '_> {
         match self.twin {
             false => format!("{given}return Err(vm.leave({place}));"),
             true => format!(
-                "{given}let rest = vm.hand_over({place});\ndrop(vm);\nlet left = async_rt::leave(&cx, rest).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nreturn Err(left);"
+                "{given}let rest = vm.hand_over({place});\ndrop(vm);\nlet left = async_rt::leave(&cx, rest).await;\n{REBORROW_VM}\nreturn Err(left);"
             ),
         }
     }

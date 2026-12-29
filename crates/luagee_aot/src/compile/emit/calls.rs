@@ -4,7 +4,7 @@ use super::super::flow::{Many, source_texts};
 use super::super::hir::{Expr, FuncId, Kind, Name};
 use super::super::plan::{Repr, Ret};
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, STR, TABLE, Ty};
-use super::{END, Emit, MARK, Step, Val, Values, Wanted};
+use super::{END, Emit, MARK, REBORROW_VM, Step, Val, Values, Wanted, comma_trail, suspended};
 use crate::rt::{Value, lib};
 
 /// The most functions a call chooses from by itself.
@@ -100,14 +100,8 @@ impl Emit<'_, '_> {
                     }
                     Values::Stack { base, n } | Values::Varargs { base, n } => {
                         let this = self.value(&this);
-                        let (name, fails) = (self.temp(), self.fails());
-                        self.line(&format!(
-                            "let {name} = vm.gather(&[{this}], {base}, {n}){fails};"
-                        ));
-                        Values::Stack {
-                            base: format!("{name}.base"),
-                            n: format!("{name}.n"),
-                        }
+                        let (base, n) = self.gather_stack(&[this], &base, &n);
+                        Values::Stack { base, n }
                     }
                 };
                 self.dispatch(&f, given, e.id, &site, wanted)
@@ -193,8 +187,7 @@ impl Emit<'_, '_> {
             (FUNCTION..BUILTIN).contains(f) && self.flow.infos[(*f - FUNCTION) as usize].asks_caller
         };
         if f.ty.functions().iter().any(asks) {
-            self.text.vm = true;
-            self.line("vm.x.caller = me;");
+            self.vm_line("vm.x.caller = me;");
         }
         self.tell_class(id, &f.ty);
         let given = self.dispatch_in_place(f, args, id, site, wanted);
@@ -208,9 +201,16 @@ impl Emit<'_, '_> {
     /// Before a call of the library that makes a table: strangers may get it, so it must be known by its class.
     fn tell_class(&mut self, id: usize, callee: &Ty) {
         if let Some(number) = self.told_class(id, callee) {
-            self.text.vm = true;
-            self.line(&format!("vm.x.maker = {number};"));
+            self.vm_line(&format!("vm.x.maker = {number};"));
         }
+    }
+
+    /// Emits a runtime check that `code` is a function value, raising `not_callable` otherwise.
+    fn require_callable(&mut self, code: &str, site: &str) {
+        self.text.throws = true;
+        self.vm_line(&format!(
+            "if !{code}.is_func() {{ return Err(vm.not_callable({code}, {site})); }}"
+        ));
     }
 
     fn dispatch_in_place(
@@ -229,12 +229,8 @@ impl Emit<'_, '_> {
                 && self.flow.infos[(*function - FUNCTION) as usize].reached
             {
                 if !f.ty.only(FUNC) {
-                    self.text.vm = true;
-                    self.text.throws = true;
                     let f = self.value(f);
-                    self.line(&format!(
-                        "if !{f}.is_func() {{ return Err(vm.not_callable({f}, {site})); }}"
-                    ));
+                    self.require_callable(&f, site);
                 }
                 let g = (*function - FUNCTION) as usize;
                 let itself = g == self.cur
@@ -251,12 +247,8 @@ impl Emit<'_, '_> {
                 .and_then(|f| lib::describe(Value::func(f)));
             if named.is_some() && !maybe && !f.ty.only(FUNC) {
                 // It is that function, or nothing that can be called.
-                self.text.vm = true;
-                self.text.throws = true;
                 let code = self.value(f);
-                self.line(&format!(
-                    "if !{code}.is_func() {{ return Err(vm.not_callable({code}, {site})); }}"
-                ));
+                self.require_callable(&code, site);
                 let sure = Val {
                     ty: f.ty.keep(FUNC),
                     ..f.clone()
@@ -335,7 +327,7 @@ impl Emit<'_, '_> {
             self.line(&format!("vm.pay_transfer({sent}){fails};"));
         }
         self.line(&format!(
-            "let {d0} = vm.resume_offset(d);\nvm.set_depth(d);\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\nlet {count} = vm.passed();"
+            "let {d0} = vm.resume_offset(d);\nvm.set_depth(d);\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\n{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});\nlet {count} = vm.passed();"
         ));
         self.given(&at, &count, results)
     }
@@ -371,8 +363,11 @@ impl Emit<'_, '_> {
         let (resumed, outcome) = match self.twin {
             // The state stays in the cell both coroutines find it in.
             true => (
-                format!(
-                    "{trust}drop(vm);\nlet r = async_rt::resume(&cx, {co}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}"
+                suspended(
+                    &trust,
+                    end,
+                    &format!("async_rt::resume(&cx, {co}, {a})"),
+                    None,
                 ),
                 "r".to_owned(),
             ),
@@ -455,8 +450,7 @@ impl Emit<'_, '_> {
         if cuts {
             self.line(&format!("let {calls} = vm.trace_depth();"));
         }
-        let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
-        let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
+        let (types, reprs) = typed_results(results, count);
         let (vals, printed) = self.aside(|p| {
             let args = Values::List(given.to_vec());
             p.protecting = Some((site.to_owned(), recorded));
@@ -524,17 +518,11 @@ impl Emit<'_, '_> {
                 .map(|repr| super::zero(*repr).to_owned()),
         );
         failure.truncate(count);
-        let list = |codes: &[String]| {
-            codes
-                .iter()
-                .map(|code| format!("{code}, "))
-                .collect::<String>()
-        };
         let printed = printed.replace(
             PROTECTED,
             &format!(
                 "Err(e) => {{ vm.top = {top}; {error} break '{made} ({}); }}",
-                list(&failure)
+                comma_trail(&failure)
             ),
         );
         let outer_d0 = if self.twin && known.is_some() {
@@ -546,21 +534,12 @@ impl Emit<'_, '_> {
         };
         self.line(&format!(
             "let {made} = '{made}: {{\n{printed}({})\n}};",
-            list(&codes)
+            comma_trail(&codes)
         ));
         if let Some(d0) = outer_d0 {
             self.line(&format!("d = vm.sync_resumed_depth({d0});"));
         }
-        let vals = types
-            .into_iter()
-            .zip(reprs)
-            .enumerate()
-            .map(|(i, (ty, repr))| Val {
-                code: format!("{made}.{i}"),
-                repr,
-                ty,
-            });
-        Some(Values::List(vals.collect()))
+        Some(tuple_results(&made, types, reprs))
     }
 
     /// The call of any value under protection; `single` when only its first result matters.
@@ -606,7 +585,12 @@ impl Emit<'_, '_> {
         let outcome = match suspends {
             true => {
                 let d0 = self.temp();
-                self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::nested_protected(&cx, {code}, {a}).await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\n{end}"));
+                self.line(&suspended(
+                    &trust,
+                    end,
+                    &format!("async_rt::nested_protected(&cx, {code}, {a}).await"),
+                    Some(&d0),
+                ));
                 "r".to_owned()
             }
             false => {
@@ -655,13 +639,9 @@ impl Emit<'_, '_> {
         self.text.vm = true;
         let code = self.value(f);
         if !f.ty.only(FUNC) {
-            self.text.throws = true;
-            self.line(&format!(
-                "if !{code}.is_func() {{ return Err(vm.not_callable({code}, {site})); }}"
-            ));
+            self.require_callable(&code, site);
         }
-        let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
-        let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
+        let (types, reprs) = typed_results(results, count);
         let name = self.temp();
         let slots = self.slots;
         self.line(&format!(
@@ -677,26 +657,11 @@ impl Emit<'_, '_> {
                 .zip(&reprs)
                 .map(|(val, repr)| self.fit(val, *repr))
                 .collect();
-            self.line(&format!(
-                "({})\n}}",
-                codes
-                    .iter()
-                    .map(|code| format!("{code}, "))
-                    .collect::<String>()
-            ));
+            self.line(&format!("({})\n}}", comma_trail(&codes)));
             self.slots = slots;
         }
         self.line("_ => unreachable!(\"a function the types do not name\"),\n};");
-        let vals = types
-            .into_iter()
-            .zip(reprs)
-            .enumerate()
-            .map(|(i, (ty, repr))| Val {
-                code: format!("{name}.{i}"),
-                repr,
-                ty,
-            });
-        Some(Values::List(vals.collect()))
+        Some(tuple_results(&name, types, reprs))
     }
 
     /// A function's call of itself in tail position: its body again, with other arguments.
@@ -726,8 +691,7 @@ impl Emit<'_, '_> {
             ));
         }
         if update_me && let Some(slot) = self.self_slot {
-            self.text.vm = true;
-            self.line(&format!("vm.stack[fp + {slot}] = me;"));
+            self.vm_line(&format!("vm.stack[fp + {slot}] = me;"));
         }
         if self.plan.lexical {
             let roots = &self.plan.funcs[self.cur].root_of;
@@ -736,10 +700,7 @@ impl Emit<'_, '_> {
                 .filter_map(|var| roots.get(var).copied())
                 .chain(self.base_slots..self.slots)
                 .collect();
-            for slot in slots {
-                self.text.vm = true;
-                self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
-            }
+            self.emit_clear_slots(slots);
         } else if self.minds_slots() {
             self.linger(&others);
             if self.slots > self.base_slots {
@@ -814,8 +775,7 @@ impl Emit<'_, '_> {
         let recorded = self.records(id);
         if suspends && library == Some(("coroutine", "yield")) {
             if recorded {
-                self.text.vm = true;
-                self.line(&format!("vm.trace_here({site});"));
+                self.vm_line(&format!("vm.trace_here({site});"));
             }
             return self.pause(args, site, results);
         }
@@ -845,9 +805,18 @@ impl Emit<'_, '_> {
                 Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
                 _ => format!("call{any}(&cx, {code}, {a})"),
             };
-            self.line(&format!("let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = async_rt::{call}.await;\ncell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});\n{end}let {count} = r{fails};"));
+            let wait = suspended(&trust, end, &format!("async_rt::{call}.await"), Some(&d0));
+            self.line(&format!("{wait}let {count} = r{fails};"));
         } else if self.twin && library == Some(("", "wrap")) {
-            self.line(&format!("{trust}drop(vm);\nlet r = async_rt::call_wrapped(&cx, {code}, {a});\ncell = cx.cell();\nvm = cell.borrow_mut();\n{end}let {count} = r{fails};\nvm.top = {a}.base;"));
+            let wait = suspended(
+                &trust,
+                end,
+                &format!("async_rt::call_wrapped(&cx, {code}, {a})"),
+                None,
+            );
+            self.line(&format!(
+                "{wait}let {count} = r{fails};\nvm.top = {a}.base;"
+            ));
         } else if let (Some(function), true) = (
             f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
             f.ty.only(FUNC),
@@ -976,8 +945,7 @@ impl Emit<'_, '_> {
         if let Some((site, recorded)) = self.protecting.clone()
             && (recorded || self.flow.host_calls.contains(&id))
         {
-            self.text.vm = true;
-            self.line(&format!("vm.trace_here({site});"));
+            self.vm_line(&format!("vm.trace_here({site});"));
         }
     }
 
@@ -1166,17 +1134,10 @@ impl Emit<'_, '_> {
         });
         let ret = self.plan.funcs[f].ret.clone();
         let base = (ret == Some(Ret::Stack)).then(|| {
-            self.text.vm = true;
-            self.bind("vm.top", Repr::Value, Ty::BOTTOM).code
+            let base = self.temp();
+            self.vm_line(&format!("let {base} = vm.top;"));
+            base
         });
-        // `bind` printed the wrong type for a stack position: it is a count.
-        if let Some(base) = &base {
-            let wrong = format!("let {base}: Value = vm.top;");
-            let at = self.text.body.rfind(&wrong).expect("printed just now");
-            self.text
-                .body
-                .replace_range(at..at + wrong.len(), &format!("let {base} = vm.top;"));
-        }
         let recorded = match step {
             Some(Step::Value(id) | Step::Lookup(id) | Step::Store(id, _)) => self.records(id),
             None => self
@@ -1185,7 +1146,7 @@ impl Emit<'_, '_> {
                 .map_or_else(|| self.traced(), |&(_, rec)| rec),
         };
         let step = step.filter(|_| self.plan.funcs[f].exits && !self.in_tail);
-        let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
+        let args = comma_trail(&codes);
         let name = self.temp();
         let trace_exit = self.enter(callee, site, recorded);
         self.clear_tail(None);
@@ -1304,17 +1265,16 @@ impl Emit<'_, '_> {
         let call = format!("{MARK}{kind}{f}{END}{})", names.concat());
         let site = if self.in_tail { "" } else { site };
         let d0 = self.temp();
-        let given_back =
-            format!("cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});");
-        self.line(&format!("let {d0} = vm.resume_offset(d);"));
         if self.plan.funcs[f].recursive {
             // On a cycle of calls no code can be a part of its caller's.
             let (boxed, code) = (self.temp(), self.temp());
             self.line(&format!(
-                "let {boxed} = Box::pin({call});\nlet {code} = vm.count_code({f}, size_of_val(&*{boxed}))?;\ndrop(vm);\nlet r = {boxed}.await;\n{given_back}\nvm.drop_code({code});"
+                "let {d0} = vm.resume_offset(d);\nlet {boxed} = Box::pin({call});\nlet {code} = vm.count_code({f}, size_of_val(&*{boxed}))?;\ndrop(vm);\nlet r = {boxed}.await;\n{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});\nvm.drop_code({code});"
             ));
         } else {
-            self.line(&format!("drop(vm);\nlet r = {call}.await;\n{given_back}"));
+            self.text
+                .body
+                .push_str(&suspended("", "", &format!("{call}.await"), Some(&d0)));
         }
         let w = if self.in_tail { 'W' } else { 'w' };
         match self.protecting.is_some() {
@@ -1372,10 +1332,7 @@ impl Emit<'_, '_> {
         } else {
             let called = self.expr(callee);
             let called = self.value(&called);
-            (self.text.vm, self.text.throws) = (true, true);
-            self.line(&format!(
-                "if !{called}.is_func() {{ return Err(vm.not_callable({called}, {site})); }}"
-            ));
+            self.require_callable(&called, site);
         }
         match name {
             "require" => {
@@ -1401,25 +1358,7 @@ impl Emit<'_, '_> {
                         "if {} == NIL {{\nreturn Err(vm.fail_value({site}, {}, {tail}));\n}}",
                         f.code, message.code
                     ));
-                    let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                    let (base, count) = (self.temp(), self.temp());
-                    self.text.depth = true;
-                    self.in_tail = wanted.tail;
-                    let fails = self.fails_at(site);
-                    self.in_tail = false;
-                    let recorded = self.records(e.id);
-                    if recorded {
-                        let df = lib::function("_G", "dofile").unwrap_or(crate::rt::NIL);
-                        self.line(&format!("vm.trace_call(Value({:#x}), {site});", df.0));
-                    }
-                    self.line(&format!(
-                        "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, 0){fails};",
-                        f.code
-                    ));
-                    if recorded {
-                        self.line("vm.trace_return();");
-                    }
-                    return Some(self.given(&base, &count, &results));
+                    return Some(self.run_compiled_dofile(e, &f.code, 0, site, wanted.tail));
                 };
                 args.iter().for_each(|a| self.effect(a));
                 let compile_fuel = if self.options.fuel {
@@ -1431,55 +1370,24 @@ impl Emit<'_, '_> {
                     0
                 };
                 if name == "loadfile" {
-                    self.in_tail = wanted.tail;
-                    self.check_c_depth(site);
-                    self.in_tail = false;
-                    if compile_fuel > 0 {
-                        self.burn(compile_fuel as u32);
-                    }
-                    let ty = Ty::obj(FUNCTION + f as u32);
-                    let function = match self.plan.constant(&ty) {
-                        Some(value) => self.constant(value, &ty),
-                        None => self.closure_of(f),
-                    };
-                    return Some(Values::List(vec![function]));
+                    self.tail_check_c_depth(wanted.tail, site);
+                    self.burn_if(compile_fuel);
+                    return Some(Values::List(vec![self.closure_of(f)]));
                 }
                 if self.can_nest_c_depth {
                     self.by_value.insert(f);
-                    let ty = Ty::obj(FUNCTION + f as u32);
-                    let function = match self.plan.constant(&ty) {
-                        Some(value) => self.constant(value, &ty),
-                        None => self.closure_of(f),
-                    };
-                    let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                    let (base, count) = (self.temp(), self.temp());
-                    self.text.vm = true;
-                    self.text.depth = true;
-                    self.in_tail = wanted.tail;
-                    let fails = self.fails_at(site);
-                    self.in_tail = false;
-                    let recorded = self.records(e.id);
-                    if recorded {
-                        let df = lib::function("_G", "dofile").unwrap_or(crate::rt::NIL);
-                        self.line(&format!("vm.trace_call(Value({:#x}), {site});", df.0));
-                    }
-                    self.line(&format!(
-                        "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, {compile_fuel}){fails};",
-                        self.value(&function)
+                    let function = self.closure_of(f);
+                    let f_code = self.value(&function);
+                    return Some(self.run_compiled_dofile(
+                        e,
+                        &f_code,
+                        compile_fuel,
+                        site,
+                        wanted.tail,
                     ));
-                    if recorded {
-                        self.line("vm.trace_return();");
-                    }
-                    return Some(self.given(&base, &count, &results));
                 }
-                if compile_fuel > 0 {
-                    self.burn(compile_fuel as u32);
-                }
-                let ty = Ty::obj(FUNCTION + f as u32);
-                let function = match self.plan.constant(&ty) {
-                    Some(value) => self.constant(value, &ty),
-                    None => self.closure_of(f),
-                };
+                self.burn_if(compile_fuel);
+                let function = self.closure_of(f);
                 let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
                 let step = Some(Step::Value(e.id));
                 let none = Values::List(Vec::new());
@@ -1487,9 +1395,7 @@ impl Emit<'_, '_> {
             }
             "getinfo" => {
                 args.iter().for_each(|a| self.effect(a));
-                self.in_tail = wanted.tail;
-                self.check_c_depth(site);
-                self.in_tail = false;
+                self.tail_check_c_depth(wanted.tail, site);
                 self.text.vm = true;
                 self.tell_class(e.id, &Ty::BOTTOM);
                 let (ty, fails) = (self.ty(e).clone(), self.fails());
@@ -1503,25 +1409,18 @@ impl Emit<'_, '_> {
                 let vals = self.exprs(args);
                 self.text.vm = true;
                 self.text.depth = true;
-                self.in_tail = wanted.tail;
-                let fails = self.fails_at(site);
-                self.in_tail = false;
+                let fails = self.tail_fails_at(wanted.tail, site);
                 let name = vals
                     .first()
                     .map_or("NIL".to_owned(), |name| self.value(name));
                 let options: Vec<String> = vals.iter().skip(1).map(|o| self.value(o)).collect();
                 let opts = options.join(", ");
                 let recorded = self.records(e.id);
-                if recorded {
-                    let mfn = lib::function("_G", "module").unwrap_or(crate::rt::NIL);
-                    self.line(&format!("vm.trace_call(Value({:#x}), {site});", mfn.0));
-                }
+                self.trace_builtin_call(recorded, "_G", "module", site);
                 self.line(&format!(
                     "vm.set_depth(d);\nvm.run_compiled_module(me, {name}, &[{opts}], {site}){fails};"
                 ));
-                if recorded {
-                    self.line("vm.trace_return();");
-                }
+                self.trace_builtin_return(recorded);
                 Some(Values::List(Vec::new()))
             }
             "setfenv" => {
@@ -1536,16 +1435,12 @@ impl Emit<'_, '_> {
                         format!("vm.trace_call(Value({:#x}), {site});", sfn.0)
                     });
                 }
-                self.in_tail = wanted.tail;
-                self.check_c_depth(site);
-                self.in_tail = false;
+                self.tail_check_c_depth(wanted.tail, site);
                 let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
                 let fails = self.fails_at(site);
                 let whose = whose(&first, wanted.tail);
                 self.line(&format!("vm.set_globals({whose}, {env}){fails};"));
-                if recorded && !wanted.tail {
-                    self.line("vm.trace_return();");
-                }
+                self.trace_builtin_return(recorded && !wanted.tail);
                 Some(Values::List(vec![Val {
                     code: whose.to_owned(),
                     repr: Repr::Value,
@@ -1554,27 +1449,53 @@ impl Emit<'_, '_> {
             }
             _ => {
                 args.iter().for_each(|a| self.effect(a));
-                self.in_tail = wanted.tail;
-                self.check_c_depth(site);
-                self.in_tail = false;
+                self.tail_check_c_depth(wanted.tail, site);
                 let ty = self.ty(e).clone();
                 let val = match self.plan.constant(&ty) {
                     Some(value) => self.constant(value, &ty),
-                    None => {
-                        self.text.vm = true;
-                        self.bind(
-                            &format!(
-                                "Value::table(vm.funcs[{}.at()].env)",
-                                whose(&first, wanted.tail)
-                            ),
-                            Repr::Value,
-                            ty,
-                        )
-                    }
+                    None => self.vm_bind(
+                        &format!(
+                            "Value::table(vm.funcs[{}.at()].env)",
+                            whose(&first, wanted.tail)
+                        ),
+                        Repr::Value,
+                        ty,
+                    ),
                 };
                 Some(Values::List(vec![val]))
             }
         }
+    }
+
+    fn run_compiled_dofile(
+        &mut self,
+        e: &Expr,
+        f_code: &str,
+        compile_fuel: u64,
+        site: &str,
+        tail: bool,
+    ) -> Values {
+        let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
+        let (base, count) = (self.temp(), self.temp());
+        self.text.vm = true;
+        self.text.depth = true;
+        let fails = self.tail_fails_at(tail, site);
+        let recorded = self.records(e.id);
+        self.trace_builtin_call(recorded, "_G", "dofile", site);
+        self.line(&format!(
+            "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({f_code}, {base}, {compile_fuel}){fails};"
+        ));
+        self.trace_builtin_return(recorded);
+        self.given(&base, &count, &results)
+    }
+
+    fn parse_error_fuel(&self, text: &[u8]) -> u64 {
+        let mut fuel = luagee_core::Fuel {
+            left: u64::MAX,
+            limit: luagee_core::Limit::FuelPerCall,
+        };
+        let _ = luagee_syntax::parse_and_check(text, &self.flow.hir.limits, &mut fuel);
+        luagee_core::fuel::base_load_source(text.len()).saturating_add(u64::MAX - fuel.left)
     }
 
     /// The function of the only module of the program that `require` may be asked for, and its fixed place if any.
@@ -1600,13 +1521,8 @@ impl Emit<'_, '_> {
         self.text.vm = true;
         let site = self.site_of(e.line, &[]);
         let recorded = self.records(e.id);
-        if recorded {
-            let req = lib::function("_G", "require").unwrap_or(crate::rt::NIL);
-            self.line(&format!("vm.trace_call(Value({:#x}), {site});", req.0));
-        }
-        self.in_tail = in_tail;
-        self.check_c_depth(&site);
-        self.in_tail = false;
+        self.trace_builtin_call(recorded, "_G", "require", &site);
+        self.tail_check_c_depth(in_tail, &site);
         if self.options.fuel {
             let name_fuel = luagee_core::fuel::base_module_name(name.len());
             self.burn(name_fuel as u32);
@@ -1619,9 +1535,7 @@ impl Emit<'_, '_> {
             )
             .code;
         self.text.depth = true;
-        self.in_tail = in_tail;
-        let fails = self.fails_at(&site);
-        self.in_tail = false;
+        let fails = self.tail_fails_at(in_tail, &site);
         let load_fuel = if self.options.fuel {
             let chunk_fuel = self.flow.hir.chunks[self.flow.hir.funcs[f].chunk].compile_fuel;
             let name_fuel = luagee_core::fuel::base_module_name(name.len());
@@ -1648,9 +1562,7 @@ impl Emit<'_, '_> {
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
-        if recorded {
-            self.line("vm.trace_return();");
-        }
+        self.trace_builtin_return(recorded);
         if !in_tail {
             self.ask(e.id, &Values::List(vec![val.clone()]));
         }
@@ -1678,9 +1590,7 @@ impl Emit<'_, '_> {
         let known: Vec<_> = texts.iter().map(|text| self.made_of(args, text)).collect();
         if let ([Some(known)], true) = (&known[..], source.only(STR) || source.only(NUM)) {
             args.iter().for_each(|a| self.effect(a));
-            self.in_tail = wanted.tail;
-            self.check_c_depth(site);
-            self.in_tail = false;
+            self.tail_check_c_depth(wanted.tail, site);
             if self.options.fuel {
                 let fmt_fuel = if source.only(NUM) {
                     source
@@ -1692,23 +1602,9 @@ impl Emit<'_, '_> {
                 };
                 let compile_fuel = fmt_fuel.saturating_add(match known {
                     Ok(f) => self.flow.hir.chunks[self.flow.hir.funcs[*f].chunk].compile_fuel,
-                    Err(_) => {
-                        let mut fuel = luagee_core::Fuel {
-                            left: u64::MAX,
-                            limit: luagee_core::Limit::FuelPerCall,
-                        };
-                        let _ = luagee_syntax::parse_and_check(
-                            &texts[0],
-                            &self.flow.hir.limits,
-                            &mut fuel,
-                        );
-                        luagee_core::fuel::base_load_source(texts[0].len())
-                            .saturating_add(u64::MAX - fuel.left)
-                    }
+                    Err(_) => self.parse_error_fuel(&texts[0]),
                 });
-                if compile_fuel > 0 {
-                    self.burn(compile_fuel as u32);
-                }
+                self.burn_if(compile_fuel);
             }
             return Values::List(match known {
                 Ok(f) => vec![self.closure_of(*f)],
@@ -1760,16 +1656,12 @@ impl Emit<'_, '_> {
         files: Option<bool>,
     ) -> [Val; 2] {
         let vals = self.exprs(args);
-        self.in_tail = wanted.tail;
-        self.check_c_depth(site);
-        self.in_tail = false;
+        self.tail_check_c_depth(wanted.tail, site);
         let given = self.value(&vals[0]);
         let given = self.bind(&given, Repr::Value, vals[0].ty.clone()).code;
         self.text.vm = true;
         if !vals[0].ty.only(STR) {
-            self.in_tail = wanted.tail;
-            let fails = self.fails_at(site);
-            self.in_tail = false;
+            let fails = self.tail_fails_at(wanted.tail, site);
             self.line(&format!(
                 "if !{given}.is_str() {{ Err::<(), _>(vm.not_source({given})){fails}; }}"
             ));
@@ -1790,21 +1682,10 @@ impl Emit<'_, '_> {
                             base
                         }
                     }
-                    Some(Err(_)) if files.is_none() => {
-                        let mut fuel = luagee_core::Fuel {
-                            left: u64::MAX,
-                            limit: luagee_core::Limit::FuelPerCall,
-                        };
-                        let _ =
-                            luagee_syntax::parse_and_check(text, &self.flow.hir.limits, &mut fuel);
-                        luagee_core::fuel::base_load_source(text.len())
-                            .saturating_add(u64::MAX - fuel.left)
-                    }
+                    Some(Err(_)) if files.is_none() => self.parse_error_fuel(text),
                     _ => 0,
                 };
-                if compile_fuel > 0 {
-                    self.burn(compile_fuel as u32);
-                }
+                self.burn_if(compile_fuel);
             }
             let made = match known {
                 Some(Ok(f)) => format!("[{}, NIL]", self.closure_of(*f).code),
@@ -1814,9 +1695,7 @@ impl Emit<'_, '_> {
             self.line(&format!("{choice} = {made};\n}}"));
         }
         if let Some(opening) = files {
-            self.in_tail = wanted.tail;
-            let fails = self.fails_at(site);
-            self.in_tail = false;
+            let fails = self.tail_fails_at(wanted.tail, site);
             self.line(&format!(
                 "if {choice} == [NIL; 2] {{ {choice}[1] = vm.no_file({given}, {opening}){fails}; }}"
             ));
@@ -1838,8 +1717,7 @@ impl Emit<'_, '_> {
         if let Some(value) = self.plan.constant(&ty) {
             return self.constant(value, &ty);
         }
-        self.text.vm = true;
-        self.bind(
+        self.vm_bind(
             &format!("vm.new_func(Func::new({MARK}f{f}{END}, {f}))"),
             Repr::Value,
             ty,
@@ -1871,5 +1749,26 @@ fn trusted(trust: &str, end: &str, operation: &str) -> (String, String) {
     (
         format!("{trust}let r = {operation};\n{end}"),
         "r".to_owned(),
+    )
+}
+
+fn typed_results(results: &Many, count: usize) -> (Vec<Ty>, Vec<Repr>) {
+    let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
+    let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
+    (types, reprs)
+}
+
+fn tuple_results(name: &str, types: Vec<Ty>, reprs: Vec<Repr>) -> Values {
+    Values::List(
+        types
+            .into_iter()
+            .zip(reprs)
+            .enumerate()
+            .map(|(i, (ty, repr))| Val {
+                code: format!("{name}.{i}"),
+                repr,
+                ty,
+            })
+            .collect(),
     )
 }

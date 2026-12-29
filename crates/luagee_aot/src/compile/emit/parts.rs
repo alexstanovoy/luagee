@@ -7,7 +7,7 @@
 use std::fmt::Write;
 
 use super::super::map::{HashMap, HashSet};
-use super::{Emit, Text};
+use super::{Emit, REBORROW_VM, Text};
 use crate::rt::Value;
 
 /// Longer functions are split.
@@ -205,8 +205,7 @@ impl Part {
             }
             writeln!(
                 out,
-                "drop(vm);\nlet r = {name}(&cx, {own_args}{given_list}).await;\ncell = cx.cell();\n\
-                 vm = cell.borrow_mut();"
+                "drop(vm);\nlet r = {name}(&cx, {own_args}{given_list}).await;\n{REBORROW_VM}"
             )
             .ok();
             if has_d {

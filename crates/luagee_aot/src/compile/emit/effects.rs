@@ -3,7 +3,7 @@
 use super::super::hir::{BinOp, Block, Expr, Field, FuncId, Kind, Stat, VarId};
 use super::super::plan::Store;
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, NIL, NUM, Num, STR, TABLE, Ty};
-use super::Emit;
+use super::{Emit, may_be_long_str_eq};
 use crate::rt::{Value, lib};
 
 /// Which texts an expression may make that is to do nothing else.
@@ -64,15 +64,7 @@ impl Emit<'_, '_> {
                     && self.only_makes(k, texts)
             }
             Kind::Binary(op, a, b) => {
-                let short_str = |t: &Ty| {
-                    t.strings()
-                        .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
-                };
-                let long_str_eq = self.options.fuel
-                    && ty(a).has(STR)
-                    && ty(b).has(STR)
-                    && !short_str(ty(a))
-                    && !short_str(ty(b));
+                let long_str_eq = self.options.fuel && may_be_long_str_eq(ty(a), ty(b));
                 let equality = matches!(op, BinOp::Eq | BinOp::Ne)
                     && !calls
                     && !long_str_eq
@@ -229,16 +221,7 @@ impl Emit<'_, '_> {
             Some(("_G", "tonumber")) => args.len() == 1 && (!self.options.fuel || first(NUM)),
             Some(("_G", "type")) => args.len() == 1,
             Some(("_G", "rawequal")) => {
-                let short_str = |t: &Ty| {
-                    t.strings()
-                        .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
-                };
-                args.len() == 2
-                    && (!self.options.fuel
-                        || !(args[0].has(STR)
-                            && args[1].has(STR)
-                            && !short_str(args[0])
-                            && !short_str(args[1])))
+                args.len() == 2 && (!self.options.fuel || !may_be_long_str_eq(args[0], args[1]))
             }
             Some(("_G", "pairs" | "ipairs")) => first(TABLE),
             Some(("_G", "rawget")) => first(TABLE) && args.len() == 2,

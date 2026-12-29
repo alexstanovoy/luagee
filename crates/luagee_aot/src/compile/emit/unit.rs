@@ -168,7 +168,7 @@ impl Lower<'_, '_, '_> {
 
     /// Pays for code, if the program counts fuel.
     fn burn(&mut self, work: u32) {
-        if self.emit.options.fuel {
+        if self.emit.options.fuel && work > 0 {
             self.op(Op::Burn(work));
         }
     }
@@ -388,9 +388,7 @@ impl Lower<'_, '_, '_> {
             } => {
                 let head = self.here();
                 self.enter_loop();
-                if *header_fuel > 0 {
-                    self.burn(*header_fuel);
-                }
+                self.burn(*header_fuel);
                 self.expr(condition);
                 let end = self.op(Op::Unless(0));
                 self.pop(1);
@@ -431,11 +429,7 @@ impl Lower<'_, '_, '_> {
             }
             Stat::Goto(label) => self.goto(*label),
             Stat::Label { .. } => unreachable!("the block's own"),
-            Stat::Burn(work) => {
-                if *work > 0 {
-                    self.burn(*work);
-                }
-            }
+            Stat::Burn(work) => self.burn(*work),
         }
     }
 
@@ -493,9 +487,7 @@ impl Lower<'_, '_, '_> {
         let (head, height) = (self.here(), self.height());
         self.enter_loop();
         self.statements(body, true);
-        if cond_fuel > 0 {
-            self.burn(cond_fuel);
-        }
+        self.burn(cond_fuel);
         self.expr(condition);
         let again = self.op(Op::Unless(0));
         self.pop(1);
@@ -522,9 +514,7 @@ impl Lower<'_, '_, '_> {
                 ends.push(self.op(Op::Jump(0)));
             }
             self.land(next);
-            if *else_diff > 0 {
-                self.burn(*else_diff);
-            }
+            self.burn(*else_diff);
         }
         otherwise.into_iter().for_each(|body| self.block(body));
         ends.into_iter().for_each(|end| self.land(end));
@@ -795,9 +785,7 @@ impl Lower<'_, '_, '_> {
                 let cap_fuel = luagee_core::fuel::closure_captures(
                     self.emit.flow.hir.funcs[*g].captures.len(),
                 );
-                if cap_fuel > 0 {
-                    self.burn(cap_fuel as u32);
-                }
+                self.burn(cap_fuel as u32);
                 let number = self.made(*g);
                 self.op(Op::Function(number));
             }
@@ -812,9 +800,7 @@ impl Lower<'_, '_, '_> {
                 self.expr(a);
                 let end = self.op(Op::Decide(matches!(e.kind, Kind::Or(..)), 0));
                 self.pop(1);
-                if *rhs_fuel > 0 {
-                    self.burn(*rhs_fuel);
-                }
+                self.burn(*rhs_fuel);
                 self.expr(b);
                 self.pop(1);
                 self.land(end);

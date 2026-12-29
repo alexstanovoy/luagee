@@ -50,46 +50,53 @@ fn steps(counts: bool, count: &str) -> String {
 
 /// Code that scans a run of bytes in `set` starting at `i` (bounded by remaining fuel when `counts` is true).
 fn emit_scan(code: &mut String, set: ByteSet, counts: bool) {
-    if counts {
+    let (slice, rest_len) = if counts {
         writeln!(code, "let limit = trial.scan_limit(s.len() - i);").ok();
-        match set.not().single() {
-            _ if set == ByteSet::ALL => code.push_str("i += limit;\n"),
-            Some(end) => {
-                writeln!(
-                    code,
-                    "i += find_byte(&s[i..i + limit], {end}).unwrap_or(limit);"
-                )
-                .ok();
-            }
-            None => {
-                let test = set_test(set, "b");
-                writeln!(
-                    code,
-                    "for &b in &s[i..i + limit] {{ if !({test}) {{ break; }} i += 1; }}"
-                )
-                .ok();
-            }
-        }
+        ("&s[i..i + limit]", "limit")
     } else {
-        match set.not().single() {
-            _ if set == ByteSet::ALL => code.push_str("i = s.len();\n"),
-            Some(end) => {
-                writeln!(
-                    code,
-                    "i += find_byte(&s[i..], {end}).unwrap_or(s.len() - i);"
-                )
-                .ok();
-            }
-            None => {
-                let test = set_test(set, "b");
-                writeln!(
-                    code,
-                    "for &b in &s[i..] {{ if !({test}) {{ break; }} i += 1; }}"
-                )
-                .ok();
-            }
+        ("&s[i..]", "s.len() - i")
+    };
+    match set.not().single() {
+        _ if set == ByteSet::ALL => code.push_str(if counts {
+            "i += limit;\n"
+        } else {
+            "i = s.len();\n"
+        }),
+        Some(end) => {
+            writeln!(
+                code,
+                "i += find_byte({slice}, {end}).unwrap_or({rest_len});"
+            )
+            .ok();
+        }
+        None => {
+            let test = set_test(set, "b");
+            writeln!(
+                code,
+                "for &b in {slice} {{ if !({test}) {{ break; }} i += 1; }}"
+            )
+            .ok();
         }
     }
+}
+
+fn emit_cont_loop(
+    code: &mut String,
+    name: &str,
+    at: usize,
+    counts: bool,
+    apart: &mut Vec<(usize, usize)>,
+    advance: &str,
+) {
+    let next_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
+    apart.push((at, next_budget));
+    let target = cont_name(name, at, next_budget, counts);
+    let step = steps(counts, "1");
+    writeln!(
+        code,
+        "loop {{\n{step}trial.enter()?;\nlet found = {target}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\n{advance}\n}}"
+    )
+    .ok();
 }
 
 /// Continuation function name for `(at, budget)` inside compiled pattern `name`.
@@ -158,7 +165,12 @@ fn emit_ops(
             AnalyzedOp::Possessive {
                 set: set_id,
                 at_least_one,
+            }
+            | AnalyzedOp::Greedy {
+                set: set_id,
+                at_least_one,
             } => {
+                let greedy = matches!(op, AnalyzedOp::Greedy { .. });
                 let set = analyzed.byte_set(set_id);
                 if at_least_one {
                     let test = set_test(set, "s[i]");
@@ -168,51 +180,33 @@ fn emit_ops(
                     )
                     .ok();
                 }
-                if counts {
+                if greedy || counts {
                     writeln!(code, "let low = i;").ok();
                 }
                 emit_scan(&mut code, set, counts);
                 code.push_str(&steps(counts, "i - low"));
-            }
-            AnalyzedOp::Greedy {
-                set: set_id,
-                at_least_one,
-            } => {
-                let set = analyzed.byte_set(set_id);
-                if at_least_one {
-                    let test = set_test(set, "s[i]");
-                    writeln!(
-                        code,
-                        "if i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;"
-                    )
-                    .ok();
+                if greedy {
+                    emit_cont_loop(
+                        &mut code,
+                        name,
+                        at,
+                        counts,
+                        apart,
+                        "if i == low { return Ok(None); }\ni -= 1;",
+                    );
+                    return code;
                 }
-                writeln!(code, "let low = i;").ok();
-                emit_scan(&mut code, set, counts);
-                code.push_str(&steps(counts, "i - low"));
-                let next_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
-                apart.push((at, next_budget));
-                let target = cont_name(name, at, next_budget, counts);
-                let step = steps(counts, "1");
-                writeln!(
-                    code,
-                    "loop {{\n{step}trial.enter()?;\nlet found = {target}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i == low {{ return Ok(None); }}\ni -= 1;\n}}"
-                )
-                .ok();
-                return code;
             }
             AnalyzedOp::Lazy(set_id) => {
-                let set = analyzed.byte_set(set_id);
-                let test = set_test(set, "s[i]");
-                let next_budget = if counts { STRAIGHT_STEP_UNITS } else { 0 };
-                apart.push((at, next_budget));
-                let target = cont_name(name, at, next_budget, counts);
-                let step = steps(counts, "1");
-                writeln!(
-                    code,
-                    "loop {{\n{step}trial.enter()?;\nlet found = {target}(s, i, trial);\ntrial.leave();\nif let Some(end) = found? {{ return Ok(Some(end)); }}\nif i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;\n}}"
-                )
-                .ok();
+                let test = set_test(analyzed.byte_set(set_id), "s[i]");
+                emit_cont_loop(
+                    &mut code,
+                    name,
+                    at,
+                    counts,
+                    apart,
+                    &format!("if i >= s.len() || !({test}) {{ return Ok(None); }}\ni += 1;"),
+                );
                 return code;
             }
             AnalyzedOp::OptionalSettled(set_id) => {
@@ -408,147 +402,113 @@ impl Emit<'_, '_> {
             Some(_) => return None,
             None => false,
         };
-        if find && (plain || luagee_core::pattern::is_plain(text)) {
+        let is_plain = find && (plain || luagee_core::pattern::is_plain(text));
+        let compiled = if is_plain {
             if open || args.len() > 4 {
                 return None;
             }
-            let s = self.string_arg(&args[0], 0, site);
-            let from = match args.get(2) {
-                Some(from) if !from.ty.only(NIL) => {
-                    let from = self.argument(super::library::POSITION, Some(from), 2, site);
-                    let off = self.temp();
-                    self.text.vm = true;
-                    self.line(&format!("let {off} = vm.offset({s}, {from});"));
-                    off
-                }
-                _ => "0".to_owned(),
-            };
-            self.text.vm = true;
-            if !plain {
-                let scan = luagee_core::fuel::string_plain_scan(text.len());
-                if scan > 0 {
-                    self.burn(scan as u32);
-                }
+            None
+        } else {
+            let (form, pattern) = self.pattern(text, true)?;
+            let whole = usize::from(!find && pattern.captures().is_empty());
+            let count = pattern.captures().len() + whole + if find { 2 } else { 0 };
+            if (open && count > 1) || args.len() > 4 {
+                // How many values there are shows.
+                return None;
             }
-            let fails = self.fails_at(site);
-            let found = self.temp();
-            self.line(&format!(
-                "let {found} = vm.find_plain_bytes({s}, {}, {from}){fails};",
-                bytes(text)
-            ));
-            let kept = 2usize.min(most.max(1));
-            let len = text.len();
-            let mut codes = vec![
-                "Value::int(at as i64 + 1)".to_owned(),
-                format!("Value::int(at as i64 + {len})"),
-            ];
-            codes.truncate(kept);
-            let given = self.temp();
-            let list = |codes: &[String]| {
-                codes
-                    .iter()
-                    .map(|code| format!("{code}, "))
-                    .collect::<String>()
-            };
-            self.line(&format!(
-                "let {given} = match {found} {{\nSome(at) => ({}),\nNone => ({}),\n}};",
-                list(&codes),
-                "NIL, ".repeat(kept)
-            ));
-            let vals = (0..kept).map(|i| Val {
-                code: format!("{given}.{i}"),
-                repr: Repr::Value,
-                ty: results.get(i),
-            });
-            return Some(Values::List(vals.collect()));
-        }
-        let (form, pattern) = self.pattern(text, true)?;
-        let captures = pattern.captures();
-        let whole = usize::from(!find && captures.is_empty());
-        let count = captures.len() + whole + if find { 2 } else { 0 };
-        if (open && count > 1) || args.len() > 4 {
-            // How many values there are shows.
-            return None;
-        }
+            Some((form, pattern, whole, count))
+        };
         let s = self.string_arg(&args[0], 0, site);
         let from = match args.get(2) {
             Some(from) if !from.ty.only(NIL) => {
                 let from = self.argument(super::library::POSITION, Some(from), 2, site);
                 let off = self.temp();
-                self.text.vm = true;
-                self.line(&format!("let {off} = vm.offset({s}, {from});"));
+                self.vm_line(&format!("let {off} = vm.offset({s}, {from});"));
                 off
             }
             _ => "0".to_owned(),
         };
         self.text.vm = true;
         if find && !plain {
-            let scan = luagee_core::fuel::string_plain_scan(text.len());
-            if scan > 0 {
-                self.burn(scan as u32);
-            }
+            self.burn_if(luagee_core::fuel::string_plain_scan(text.len()));
         }
         let fails = self.fails_at(site);
         let found = self.temp();
-        self.line(&format!(
-            "let {found} = vm.find_in::<{form}>({s}, {from}){fails};"
-        ));
-        let kept = count.min(most.max(1));
-        let mut codes = Vec::new();
-        if find {
-            codes.extend([
-                "Value::int(f.start as i64 + 1)".to_owned(),
-                "Value::int(f.end as i64)".to_owned(),
-            ]);
-        }
-        if whole == 1 {
-            codes.push(format!("vm.slice({s}, f.start, f.end)?"));
-        }
-        for (k, position) in captures.iter().enumerate() {
-            codes.push(match position {
-                true => format!("Value::int(f.captures[{k}].0 as i64 + 1)"),
-                false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)?"),
-            });
-        }
-        let mut dropped_copies = Vec::new();
-        if self.options.fuel && kept < codes.len() {
-            let mut idx = if find { 2 } else { 0 };
-            if whole == 1 {
-                if idx >= kept {
-                    dropped_copies.push("vm.pay_copy(f.end - f.start)?;".to_owned());
-                }
-                idx += 1;
+        let (binding, kept, mut codes, dropped_copies) = match compiled {
+            None => {
+                self.line(&format!(
+                    "let {found} = vm.find_plain_bytes({s}, {}, {from}){fails};",
+                    bytes(text)
+                ));
+                let len = text.len();
+                (
+                    "at",
+                    2usize.min(most.max(1)),
+                    vec![
+                        "Value::int(at as i64 + 1)".to_owned(),
+                        format!("Value::int(at as i64 + {len})"),
+                    ],
+                    Vec::new(),
+                )
             }
-            for (k, position) in captures.iter().enumerate() {
-                if !position && idx >= kept {
-                    dropped_copies.push(format!(
-                        "vm.pay_copy(f.captures[{k}].1 - f.captures[{k}].0)?;"
-                    ));
+            Some((form, pattern, whole, count)) => {
+                self.line(&format!(
+                    "let {found} = vm.find_in::<{form}>({s}, {from}){fails};"
+                ));
+                let kept = count.min(most.max(1));
+                let captures = pattern.captures();
+                let mut codes = Vec::new();
+                if find {
+                    codes.extend([
+                        "Value::int(f.start as i64 + 1)".to_owned(),
+                        "Value::int(f.end as i64)".to_owned(),
+                    ]);
                 }
-                idx += 1;
+                if whole == 1 {
+                    codes.push(format!("vm.slice({s}, f.start, f.end)?"));
+                }
+                for (k, position) in captures.iter().enumerate() {
+                    codes.push(match position {
+                        true => format!("Value::int(f.captures[{k}].0 as i64 + 1)"),
+                        false => format!("vm.slice({s}, f.captures[{k}].0, f.captures[{k}].1)?"),
+                    });
+                }
+                let mut dropped_copies = Vec::new();
+                if self.options.fuel && kept < codes.len() {
+                    let mut idx = if find { 2 } else { 0 };
+                    if whole == 1 {
+                        if idx >= kept {
+                            dropped_copies.push("vm.pay_copy(f.end - f.start)?;".to_owned());
+                        }
+                        idx += 1;
+                    }
+                    for (k, position) in captures.iter().enumerate() {
+                        if !position && idx >= kept {
+                            dropped_copies.push(format!(
+                                "vm.pay_copy(f.captures[{k}].1 - f.captures[{k}].0)?;"
+                            ));
+                        }
+                        idx += 1;
+                    }
+                }
+                ("f", kept, codes, dropped_copies)
             }
-        }
+        };
         codes.truncate(kept);
         self.text.throws |=
             codes.iter().any(|code| code.ends_with('?')) || !dropped_copies.is_empty();
         let given = self.temp();
-        let list = |codes: &[String]| {
-            codes
-                .iter()
-                .map(|code| format!("{code}, "))
-                .collect::<String>()
-        };
+        let items = super::comma_trail(&codes);
         let some_arm = if dropped_copies.is_empty() {
-            format!("({})", list(&codes))
+            format!("({items})")
         } else {
             format!(
-                "{{\nlet _res = ({});\n{}\n_res\n}}",
-                list(&codes),
+                "{{\nlet _res = ({items});\n{}\n_res\n}}",
                 dropped_copies.join("\n")
             )
         };
         self.line(&format!(
-            "let {given} = match {found} {{\nSome(f) => {some_arm},\nNone => ({}),\n}};",
+            "let {given} = match {found} {{\nSome({binding}) => {some_arm},\nNone => ({}),\n}};",
             "NIL, ".repeat(kept)
         ));
         let vals = (0..kept).map(|i| Val {
@@ -732,40 +692,34 @@ impl Emit<'_, '_> {
         let next_call = format!("vm.next_in::<{form}>({code}, &mut {at}){fails}");
         let mut vals = Vec::with_capacity(vars.len());
         let captures = pattern.captures();
+        let slice_var = |placeless: bool, start: &str, end: &str| {
+            if placeless {
+                (
+                    self.options
+                        .fuel
+                        .then(|| format!("vm.pay_copy({end} - {start})?;")),
+                    "NIL".to_owned(),
+                    Ty::STR,
+                )
+            } else {
+                (None, format!("vm.slice({code}, {start}, {end})?"), Ty::STR)
+            }
+        };
         for (i, &var) in vars.iter().enumerate() {
             let placeless = self.is_placeless(var);
             let (pre, val_code, ty) = match captures.get(i) {
-                None if i == 0 && captures.is_empty() => {
-                    if placeless {
-                        let pre = self
-                            .options
-                            .fuel
-                            .then(|| "vm.pay_copy(f.end - f.start)?;".to_owned());
-                        (pre, "NIL".to_owned(), Ty::STR)
-                    } else {
-                        (None, format!("vm.slice({code}, f.start, f.end)?"), Ty::STR)
-                    }
-                }
+                None if i == 0 && captures.is_empty() => slice_var(placeless, "f.start", "f.end"),
                 None => (None, "NIL".to_owned(), Ty::NIL),
                 Some(true) => (
                     None,
                     format!("Value::int(f.captures[{i}].0 as i64 + 1)"),
                     Ty::int(1.0, 4_294_967_295.0),
                 ),
-                Some(false) => {
-                    if placeless {
-                        let pre = self.options.fuel.then(|| {
-                            format!("vm.pay_copy(f.captures[{i}].1 - f.captures[{i}].0)?;")
-                        });
-                        (pre, "NIL".to_owned(), Ty::STR)
-                    } else {
-                        (
-                            None,
-                            format!("vm.slice({code}, f.captures[{i}].0, f.captures[{i}].1)?"),
-                            Ty::STR,
-                        )
-                    }
-                }
+                Some(false) => slice_var(
+                    placeless,
+                    &format!("f.captures[{i}].0"),
+                    &format!("f.captures[{i}].1"),
+                ),
             };
             vals.push((
                 pre,

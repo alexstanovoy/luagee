@@ -143,6 +143,9 @@ const END: char = '\u{2}';
 /// Where a statement of a function's own block ends.
 const CUT: char = '\u{4}';
 
+/// Re-borrows the VM state from `cx` after an async suspension point.
+const REBORROW_VM: &str = "cell = cx.cell();\nvm = cell.borrow_mut();";
+
 pub struct Emit<'a, 'f> {
     flow: &'a Flow<'f>,
     plan: &'a Plan,
@@ -334,9 +337,8 @@ impl<'a, 'f> Emit<'a, 'f> {
     /// Emits a `MAX_C_DEPTH` guard before an inlined non-resumable builtin under `--fuel` when `c_depth` can grow.
     pub(super) fn check_c_depth(&mut self, site: &str) {
         if self.options.fuel && self.can_nest_c_depth {
-            self.text.vm = true;
             let fails = self.fails_at(site);
-            self.line(&format!("vm.check_c_depth(){fails};"));
+            self.vm_line(&format!("vm.check_c_depth(){fails};"));
         }
     }
 
@@ -427,8 +429,7 @@ impl Emit<'_, '_> {
             params.push_str("va: Args, ");
         }
         if flow.infos[f].asks_caller {
-            self.text.vm = true;
-            self.line("let caller: Value = vm.x.caller;");
+            self.vm_line("let caller: Value = vm.x.caller;");
         }
         for (i, &up) in plan.funcs[f].ups.iter().enumerate() {
             let var = &plan.vars[up];
@@ -573,6 +574,55 @@ impl Emit<'_, '_> {
     fn line(&mut self, code: &str) {
         self.text.body.push_str(code);
         self.text.body.push('\n');
+    }
+
+    fn vm_line(&mut self, code: &str) {
+        self.text.vm = true;
+        self.line(code);
+    }
+
+    fn vm_bind(&mut self, code: &str, repr: Repr, ty: Ty) -> Val {
+        self.text.vm = true;
+        self.bind(code, repr, ty)
+    }
+
+    fn vm_bind_value(&mut self, code: &str, ty: Ty) -> Val {
+        self.text.vm = true;
+        self.bind_value(code, ty)
+    }
+
+    fn with_tail<T>(&mut self, tail: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.in_tail, tail);
+        let out = f(self);
+        self.in_tail = prev;
+        out
+    }
+
+    fn tail_fails_at(&mut self, tail: bool, site: &str) -> String {
+        self.with_tail(tail, |p| p.fails_at(site))
+    }
+
+    fn tail_check_c_depth(&mut self, tail: bool, site: &str) {
+        self.with_tail(tail, |p| p.check_c_depth(site));
+    }
+
+    fn trace_builtin_call(&mut self, recorded: bool, library: &str, name: &str, site: &str) {
+        if recorded {
+            let builtin = lib::function(library, name).unwrap_or(crate::rt::NIL);
+            self.line(&format!("vm.trace_call(Value({:#x}), {site});", builtin.0));
+        }
+    }
+
+    fn trace_builtin_return(&mut self, recorded: bool) {
+        if recorded {
+            self.line("vm.trace_return();");
+        }
+    }
+
+    fn emit_clear_slots(&mut self, slots: impl IntoIterator<Item = usize>) {
+        for slot in slots {
+            self.vm_line(&format!("vm.stack[fp + {slot}] = NIL;"));
+        }
     }
 
     fn temp(&mut self) -> String {
@@ -765,8 +815,7 @@ impl Emit<'_, '_> {
     /// Copies a variable that must outlive a collection to its shadow stack slot.
     fn keep(&mut self, var: VarId) {
         if let Some(slot) = self.plan.funcs[self.cur].root_of.get(&var) {
-            self.text.vm = true;
-            self.line(&format!("vm.stack[fp + {slot}] = x{var};"));
+            self.vm_line(&format!("vm.stack[fp + {slot}] = x{var};"));
         }
     }
 
@@ -786,14 +835,12 @@ impl Emit<'_, '_> {
         self.slots += 1;
         self.peak = self.peak.max(self.slots);
         self.most_slots = self.most_slots.max(self.slots);
-        self.text.vm = true;
-        self.line(&format!("vm.stack[fp + {slot}] = {};", val.code));
+        self.vm_line(&format!("vm.stack[fp + {slot}] = {};", val.code));
     }
 
     fn poll(&mut self, live: Vec<String>) {
-        self.text.vm = true;
         let code = self.polling(&live.join(", "));
-        self.line(&code);
+        self.vm_line(&code);
     }
 
     fn polling(&mut self, live: &str) -> String {
@@ -819,9 +866,15 @@ impl Emit<'_, '_> {
     /// Pays for code, if the program counts fuel.
     fn burn(&mut self, work: u32) {
         if self.options.fuel {
-            self.text.vm = true;
             let fails = self.fails();
-            self.line(&format!("vm.burn({work}){fails};"));
+            self.vm_line(&format!("vm.burn({work}){fails};"));
+        }
+    }
+
+    /// Pays for code when `work > 0` and the program counts fuel.
+    fn burn_if(&mut self, work: u64) {
+        if self.options.fuel && work > 0 {
+            self.burn(work as u32);
         }
     }
 
@@ -990,10 +1043,7 @@ impl Emit<'_, '_> {
             .filter_map(|var| roots.get(var).copied())
             .chain(values)
             .collect();
-        for slot in slots {
-            self.text.vm = true;
-            self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
-        }
+        self.emit_clear_slots(slots);
     }
 
     /// Whether it matters which functions leave something in a slot: strangers may make a table weak, in a program that
@@ -1125,11 +1175,7 @@ impl Emit<'_, '_> {
                 return false;
             }
             Stat::Label { .. } => unreachable!("labels split their block"),
-            Stat::Burn(work) => {
-                if *work > 0 {
-                    self.burn(*work);
-                }
-            }
+            Stat::Burn(work) => self.burn_if(u64::from(*work)),
         }
         true
     }
@@ -1156,8 +1202,7 @@ impl Emit<'_, '_> {
         if !cleared {
             self.linger(&[old]);
         } else if let Some(slot) = self.plan.funcs[self.cur].root_of.get(&old) {
-            self.text.vm = true;
-            self.line(&format!("vm.stack[fp + {slot}] = NIL;"));
+            self.vm_line(&format!("vm.stack[fp + {slot}] = NIL;"));
         }
     }
 
@@ -1172,8 +1217,7 @@ impl Emit<'_, '_> {
         match plan.store {
             Store::Static(k) if plan.open && val.ty.only(NIL) => {
                 // The evaluator looks for it there.
-                self.text.vm = true;
-                self.line(&format!("vm.s[{k}] = NIL;"));
+                self.vm_line(&format!("vm.s[{k}] = NIL;"));
             }
             Store::Static(_) => self.store(var, val),
             Store::Local => {
@@ -1186,13 +1230,12 @@ impl Emit<'_, '_> {
             }
             Store::Cell => {
                 let code = self.value(&val);
-                self.text.vm = true;
                 let (set, ty) = if self.hoisted.contains(&var) {
                     ("", "")
                 } else {
                     ("let mut ", ": Value")
                 };
-                self.line(&format!("{set}x{var}{ty} = vm.new_cell({code});"));
+                self.vm_line(&format!("{set}x{var}{ty} = vm.new_cell({code});"));
                 self.keep(var);
             }
         }
@@ -1220,19 +1263,17 @@ impl Emit<'_, '_> {
                 self.keep(var);
             }
             Store::Static(k) => {
-                self.text.vm = true;
                 let int = plan.repr == Repr::Int && !plan.open;
                 let (bank, code) = if int {
                     ("n", code)
                 } else {
                     ("s", self.encode(&code, plan.repr))
                 };
-                self.line(&format!("vm.{bank}[{k}] = {code};"));
+                self.vm_line(&format!("vm.{bank}[{k}] = {code};"));
             }
             Store::Cell => {
-                self.text.vm = true;
                 let code = self.encode(&code, plan.repr);
-                self.line(&format!("vm.cells[x{var}.at()] = {code};"));
+                self.vm_line(&format!("vm.cells[x{var}.at()] = {code};"));
             }
         }
     }
@@ -1367,9 +1408,7 @@ impl Emit<'_, '_> {
         let falsy = NIL | FALSE;
         if !tested.is_bottom() && tested.only(falsy) {
             self.effect(condition);
-            if *else_diff > 0 {
-                self.burn(*else_diff);
-            }
+            self.burn_if(u64::from(*else_diff));
             return self.conditional(rest, otherwise);
         }
         let test = self.condition(condition);
@@ -1382,9 +1421,7 @@ impl Emit<'_, '_> {
         self.line(&format!("if {test} {{"));
         let mut falls = self.block(body);
         let (rest_falls, printed) = self.aside(|p| {
-            if *else_diff > 0 {
-                p.burn(*else_diff);
-            }
+            p.burn_if(u64::from(*else_diff));
             p.conditional(rest, otherwise)
         });
         falls |= rest_falls;
@@ -1412,17 +1449,13 @@ impl Emit<'_, '_> {
     fn while_loop(&mut self, condition: &Expr, body: &Block, header_fuel: u32, id: usize) -> bool {
         let tested = self.flow.types[condition.id].clone();
         if !tested.is_bottom() && tested.only(NIL | FALSE) {
-            if header_fuel > 0 {
-                self.burn(header_fuel);
-            }
+            self.burn_if(u64::from(header_fuel));
             self.effect(condition);
             return true;
         }
         let early = self.read_early(&[], Some(condition), body);
         let (test, before) = self.aside(|p| {
-            if header_fuel > 0 {
-                p.burn(header_fuel);
-            }
+            p.burn_if(u64::from(header_fuel));
             p.condition(condition)
         });
         let endless = !tested.is_bottom() && !tested.has(NIL | FALSE);
@@ -1450,9 +1483,7 @@ impl Emit<'_, '_> {
         self.looped("loop", |p| {
             let depth = p.scope.len();
             if p.statements(&body.statements) {
-                if cond_fuel > 0 {
-                    p.burn(cond_fuel);
-                }
+                p.burn_if(u64::from(cond_fuel));
                 let tested = p.flow.types[condition.id].clone();
                 let test = p.condition(condition);
                 ends = tested.is_bottom() || tested.has(!(NIL | FALSE));
@@ -1476,9 +1507,8 @@ impl Emit<'_, '_> {
                 false => {
                     let site = self.site(line, &[]);
                     let code = self.value(&val);
-                    self.text.vm = true;
                     let fails = self.fails();
-                    self.bind(
+                    self.vm_bind(
                         &format!("vm.for_number({code}, {what:?}, {site}){fails}"),
                         Repr::Float,
                         Ty::num(Num::ANY),
@@ -1568,20 +1598,11 @@ impl Emit<'_, '_> {
                 && (step.ty.num.lo > 0.0 || step.ty.num.hi < 0.0);
             if static_exact_nonzero {
                 let trips = format!("num::for_trips_exact({counter}, {to}, {by})");
-                if writes_observable {
-                    self.line(&format!(
-                        "if vm.try_burn_batch({trips}, {iter_cost}_u64) {{"
-                    ));
-                    emit_loop(self, true);
-                    self.line("} else {");
-                    emit_loop(self, false);
-                    self.line("}");
-                } else {
-                    self.line(&format!(
-                        "if !vm.try_burn_batch({trips}, {iter_cost}_u64) {{ return Err(vm.exhaust_fuel()); }}"
-                    ));
-                    emit_loop(self, true);
-                }
+                self.emit_batched_loop(
+                    &format!("vm.try_burn_batch({trips}, {iter_cost}_u64)"),
+                    writes_observable,
+                    emit_loop,
+                );
             } else {
                 let trips_fn = if int {
                     "for_trips_int"
@@ -1589,13 +1610,13 @@ impl Emit<'_, '_> {
                     "for_trips_float"
                 };
                 if writes_observable {
-                    self.line(&format!(
-                        "if num::{trips_fn}({counter}, {to}, {by}).is_some_and(|trips| vm.try_burn_batch(trips, {iter_cost}_u64)) {{"
-                    ));
-                    emit_loop(self, true);
-                    self.line("} else {");
-                    emit_loop(self, false);
-                    self.line("}");
+                    self.emit_batched_loop(
+                        &format!(
+                            "num::{trips_fn}({counter}, {to}, {by}).is_some_and(|trips| vm.try_burn_batch(trips, {iter_cost}_u64))"
+                        ),
+                        true,
+                        emit_loop,
+                    );
                 } else {
                     self.line(&format!("match num::{trips_fn}({counter}, {to}, {by}) {{"));
                     self.line(&format!(
@@ -1621,6 +1642,24 @@ impl Emit<'_, '_> {
             self.line(&format!(
                 "if {counter}.abs() > num::COUNTED {{ return Err(vm.endless({site})); }}"
             ));
+        }
+    }
+
+    fn emit_batched_loop(
+        &mut self,
+        cond: &str,
+        writes_observable: bool,
+        emit_loop: impl Fn(&mut Self, bool),
+    ) {
+        if writes_observable {
+            self.line(&format!("if {cond} {{"));
+            emit_loop(self, true);
+            self.line("} else {");
+            emit_loop(self, false);
+            self.line("}");
+        } else {
+            self.line(&format!("if !{cond} {{ return Err(vm.exhaust_fuel()); }}"));
+            emit_loop(self, true);
         }
     }
 
@@ -1709,17 +1748,8 @@ impl Emit<'_, '_> {
                 }
                 match op {
                     super::hir::BinOp::Eq | super::hir::BinOp::Ne => {
-                        let short_str = |t: &Ty| {
-                            t.strings().is_some_and(|all| {
-                                all.iter().all(|s| s.len() <= crate::rt::INTERNED)
-                            })
-                        };
-                        let long_str_eq = ty(a).has(STR)
-                            && ty(b).has(STR)
-                            && !short_str(ty(a))
-                            && !short_str(ty(b));
                         !self.plan.calls.contains_key(&e.id)
-                            && !long_str_eq
+                            && !may_be_long_str_eq(ty(a), ty(b))
                             && !(self.has_metas(ty(a)) && self.has_metas(ty(b)))
                     }
                     _ => {
@@ -1819,10 +1849,7 @@ impl Emit<'_, '_> {
                 for stmt in trailing {
                     p.line(&stmt);
                 }
-                if p.statements(&body.statements) {
-                    p.round(id);
-                }
-                p.scope.truncate(depth);
+                p.finish_loop_body(body, id, depth);
             });
             self.hidden.truncate(kept);
             return;
@@ -1868,10 +1895,16 @@ impl Emit<'_, '_> {
         self.hidden.truncate(kept);
     }
 
+    fn finish_loop_body(&mut self, body: &Block, id: usize, depth: usize) {
+        if self.statements(&body.statements) {
+            self.round(id);
+        }
+        self.scope.truncate(depth);
+    }
+
     fn pairs_loop(&mut self, vars: &[VarId], t: &Val, body: &Block, id: usize) {
-        self.text.vm = true;
         let at = self.temp();
-        self.line(&format!("let mut {at} = Cursor::default();"));
+        self.vm_line(&format!("let mut {at} = Cursor::default();"));
         let (k, v) = (self.temp(), self.temp());
         let next = lib::function("_G", "next").unwrap_or(crate::rt::NIL);
         self.note_control(id, [literal(next, Repr::Value), self.value(t), k.clone()]);
@@ -1895,10 +1928,7 @@ impl Emit<'_, '_> {
                 };
                 p.declare(var, val);
             }
-            if p.statements(&body.statements) {
-                p.round(id);
-            }
-            p.scope.truncate(depth);
+            p.finish_loop_body(body, id, depth);
         });
     }
 
@@ -1933,10 +1963,7 @@ impl Emit<'_, '_> {
                 };
                 p.declare(var, val);
             }
-            if p.statements(&body.statements) {
-                p.round(id);
-            }
-            p.scope.truncate(depth);
+            p.finish_loop_body(body, id, depth);
         });
     }
 
@@ -1992,10 +2019,7 @@ impl Emit<'_, '_> {
                 }
                 p.declare(var, val);
             }
-            if p.statements(&body.statements) {
-                p.round(id);
-            }
-            p.scope.truncate(depth);
+            p.finish_loop_body(body, id, depth);
         });
         self.hidden.truncate(kept);
     }
@@ -2141,23 +2165,16 @@ impl Emit<'_, '_> {
                 out.push_str("let mut cell = cx.cell();\nlet mut vm = cell.borrow_mut();\n");
             }
             let mut body = text.body.clone();
+            let d_bind = if text.is_async { "" } else { "let " };
             if text.depth && extra > 0 {
-                if text.is_async {
-                    writeln!(out, "d = d.saturating_add(({extra}u64) << 32);").ok();
-                } else {
-                    writeln!(out, "let d = d.saturating_add(({extra}u64) << 32);").ok();
-                }
+                writeln!(out, "{d_bind}d = d.saturating_add(({extra}u64) << 32);").ok();
             }
             if self.checks_depth(f)
                 && copy == 0
                 && (text.vm || text.is_async)
                 && body.len() > STACK_BACKSTOP_MIN_BODY
             {
-                if text.is_async {
-                    out.push_str("d = vm.adjust_stack_depth(d);\n");
-                } else {
-                    out.push_str("let d = vm.adjust_stack_depth(d);\n");
-                }
+                writeln!(out, "{d_bind}d = vm.adjust_stack_depth(d);").ok();
             }
             if self.checks_depth(f) {
                 if self.has_xpcall && text.vm {
@@ -2803,6 +2820,30 @@ fn negative(literal: String) -> String {
 
 fn bytes(s: &[u8]) -> String {
     format!("b\"{}\"", s.escape_ascii())
+}
+
+/// Joins emitted expressions with trailing commas (for Rust tuple/slice syntax).
+fn comma_trail(codes: &[String]) -> String {
+    codes.iter().map(|code| format!("{code}, ")).collect()
+}
+
+/// Formats dropping `vm`, awaiting or invoking a suspended call, re-borrowing `vm`, and optionally syncing `d`.
+fn suspended(trust: &str, end: &str, call: &str, d0: Option<&str>) -> String {
+    match d0 {
+        Some(d0) => format!(
+            "let {d0} = vm.resume_offset(d);\n{trust}drop(vm);\nlet r = {call};\n{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});\n{end}"
+        ),
+        None => format!("{trust}drop(vm);\nlet r = {call};\n{REBORROW_VM}\n{end}"),
+    }
+}
+
+/// Whether comparing values of types `a` and `b` may compare two non-interned strings (which costs fuel).
+fn may_be_long_str_eq(a: &Ty, b: &Ty) -> bool {
+    let short = |t: &Ty| {
+        t.strings()
+            .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
+    };
+    a.has(STR) && b.has(STR) && !short(a) && !short(b)
 }
 
 /// Whether the program can ever push `c_depth` recursively (so inlined leaf builtins must check `MAX_C_DEPTH`).

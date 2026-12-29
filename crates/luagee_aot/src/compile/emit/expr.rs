@@ -4,7 +4,7 @@ use super::super::flow::GLOBALS;
 use super::super::hir::{BinOp, Expr, Kind};
 use super::super::plan::{Repr, Ret, Store};
 use super::super::ty::{self, FALSE, NIL, NUM, Num, Obj, STR, TABLE, Ty};
-use super::{END, Emit, MARK, Val, Values, Wanted, zero};
+use super::{END, Emit, MARK, REBORROW_VM, Val, Values, Wanted, may_be_long_str_eq, zero};
 use crate::rt::{Value, lib};
 
 impl Emit<'_, '_> {
@@ -79,10 +79,7 @@ impl Emit<'_, '_> {
             }
             Kind::Var(var) => self.variable(*var, ty),
             Kind::Global(name) => self.global(name, e),
-            Kind::Dots => {
-                self.text.vm = true;
-                self.bind_value("vm.arg(va, 0)", ty)
-            }
+            Kind::Dots => self.vm_bind_value("vm.arg(va, 0)", ty),
             Kind::One(inner) => self.expr(inner),
             Kind::Func(f) => self.closure(*f, ty),
             Kind::Table(fields) => self.table(e, fields),
@@ -221,9 +218,7 @@ impl Emit<'_, '_> {
             return format!("vm.{name}({args}, {site})?");
         }
         let d0 = self.temp();
-        let given_back = format!(
-            "cell = cx.cell();\nvm = cell.borrow_mut();\nd = vm.sync_resumed_depth({d0});{end}"
-        );
+        let given_back = format!("{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});{end}");
         if name == "concat" {
             return format!(
                 "{{ vm.set_depth(d); let {d0} = vm.resume_offset(d); {trust}drop(vm); let r = async_rt::concat(&cx, {args}, {site}).await; {given_back} r? }}"
@@ -300,16 +295,12 @@ impl Emit<'_, '_> {
             }
             Store::Local => format!("x{var}"),
             Store::Static(k) => {
-                self.text.vm = true;
                 if own == Repr::Int && !plan.open {
-                    return self.bind(&format!("vm.n[{k}]"), Repr::Int, ty);
+                    return self.vm_bind(&format!("vm.n[{k}]"), Repr::Int, ty);
                 }
-                return self.bind_value(&format!("vm.s[{k}]"), ty);
+                return self.vm_bind_value(&format!("vm.s[{k}]"), ty);
             }
-            Store::Cell => {
-                self.text.vm = true;
-                return self.bind_value(&format!("vm.cells[x{var}.at()]"), ty);
-            }
+            Store::Cell => return self.vm_bind_value(&format!("vm.cells[x{var}.at()]"), ty),
         };
         self.refine(Val {
             code,
@@ -341,10 +332,7 @@ impl Emit<'_, '_> {
         let ty = self.environment().clone();
         match self.plan.constant(&ty) {
             Some(value) => self.constant(value, &ty),
-            None => {
-                self.text.vm = true;
-                self.bind("Value::table(vm.funcs[me.at()].env)", Repr::Value, ty)
-            }
+            None => self.vm_bind("Value::table(vm.funcs[me.at()].env)", Repr::Value, ty),
         }
     }
 
@@ -392,13 +380,9 @@ impl Emit<'_, '_> {
 
     fn closure(&mut self, f: usize, ty: Ty) -> Val {
         self.text.vm = true;
-        if self.options.fuel {
-            let cap_fuel =
-                luagee_core::fuel::closure_captures(self.flow.hir.funcs[f].captures.len());
-            if cap_fuel > 0 {
-                self.burn(cap_fuel as u32);
-            }
-        }
+        self.burn_if(luagee_core::fuel::closure_captures(
+            self.flow.hir.funcs[f].captures.len(),
+        ));
         let own_globals = self.has_own_globals(f);
         if let Some(index) = self.plan.funcs[f].index {
             if own_globals {
@@ -457,9 +441,7 @@ impl Emit<'_, '_> {
                 let and = matches!(e.kind, Kind::And(..));
                 let left = self.condition(a);
                 let (right, printed) = self.aside(|p| {
-                    if *rhs_fuel > 0 {
-                        p.burn(*rhs_fuel);
-                    }
+                    p.burn_if(u64::from(*rhs_fuel));
                     p.condition(b)
                 });
                 if printed.is_empty() {
@@ -499,9 +481,7 @@ impl Emit<'_, '_> {
         let left_ty = self.ty(a).clone();
         if left_ty.when(!and).is_bottom() && !left_ty.is_bottom() {
             self.effect(a);
-            if rhs_fuel > 0 {
-                self.burn(rhs_fuel);
-            }
+            self.burn_if(u64::from(rhs_fuel));
             return self.expr(b);
         }
         if left_ty.when(and).is_bottom() && !left_ty.is_bottom() {
@@ -518,9 +498,7 @@ impl Emit<'_, '_> {
         }
         let test = self.truth(&left);
         let (right, printed) = self.aside(|p| {
-            if rhs_fuel > 0 {
-                p.burn(rhs_fuel);
-            }
+            p.burn_if(u64::from(rhs_fuel));
             let right = p.expr(b);
             p.to(&right, repr)
         });
@@ -801,10 +779,6 @@ impl Emit<'_, '_> {
             return format!("({} == {})", number(x), number(y));
         }
         let (v, w) = (self.value(x), self.value(y));
-        let short = |ty: &Ty| {
-            ty.strings()
-                .is_some_and(|all| all.iter().all(|s| s.len() <= crate::rt::INTERNED))
-        };
         if self.plan.calls.contains_key(&e.id) && self.is_shared("__eq", x, y, e.id) {
             let (result, printed) = self.aside(|p| {
                 let result = p.overloaded("__eq", x, y, e)?;
@@ -819,7 +793,7 @@ impl Emit<'_, '_> {
             }
         }
         let numbers = x.ty.has(NUM) && y.ty.has(NUM);
-        let long = x.ty.has(STR) && y.ty.has(STR) && !short(&x.ty) && !short(&y.ty);
+        let long = may_be_long_str_eq(&x.ty, &y.ty);
         let handled = [x, y].iter().all(|val| self.may_handle(&val.ty, b"__eq"));
         if x.ty.is_bottom() || y.ty.is_bottom() || handled {
             let site = self.site(e.line, &[]);
@@ -833,14 +807,13 @@ impl Emit<'_, '_> {
         if !numbers && !long {
             return format!("({v} == {w})");
         }
-        self.text.vm = true;
         let code = if self.options.fuel && long {
             let fails = self.fails();
             format!("vm.eq_raw({v}, {w}){fails}")
         } else {
             format!("vm.raw_eq({v}, {w})")
         };
-        self.bind(&code, Repr::Bool, Ty::BOOL).code
+        self.vm_bind(&code, Repr::Bool, Ty::BOOL).code
     }
 
     fn compare(&mut self, op: BinOp, x: &Val, y: &Val, e: &Expr) -> String {
@@ -956,14 +929,10 @@ impl Emit<'_, '_> {
             Kind::Dots => {
                 if self.options.fuel {
                     if wanted.open {
-                        self.text.vm = true;
                         let fails = self.fails();
-                        self.line(&format!("vm.pay_copy_values(va.n){fails};"));
+                        self.vm_line(&format!("vm.pay_copy_values(va.n){fails};"));
                     } else {
-                        let cost = luagee_core::fuel::copy_values(wanted.most);
-                        if cost > 0 {
-                            self.burn(cost as u32);
-                        }
+                        self.burn_if(luagee_core::fuel::copy_values(wanted.most));
                     }
                 }
                 Values::Varargs {
@@ -986,9 +955,8 @@ impl Emit<'_, '_> {
                 vals
             }
             Values::Stack { base, n } | Values::Varargs { base, n } => {
-                self.text.vm = true;
                 let name = self.temp();
-                self.line(&format!(
+                self.vm_line(&format!(
                     "let {name}: [Value; {k}] = vm.results(Args {{ base: {base}, n: {n} }}, {n});"
                 ));
                 (0..k)
@@ -1085,27 +1053,30 @@ impl Emit<'_, '_> {
             given if vals.is_empty() => given,
             Values::Stack { base, n } | Values::Varargs { base, n } => {
                 let codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
-                self.text.vm = true;
-                let (name, fails) = (self.temp(), self.fails());
-                self.line(&format!(
-                    "let {name} = vm.gather(&[{}], {base}, {n}){fails};",
-                    codes.join(", ")
-                ));
-                Values::Stack {
-                    base: format!("{name}.base"),
-                    n: format!("{name}.n"),
-                }
+                let (base, n) = self.gather_stack(&codes, &base, &n);
+                Values::Stack { base, n }
             }
         }
+    }
+
+    pub(super) fn gather_stack(
+        &mut self,
+        prefix: &[String],
+        base: &str,
+        n: &str,
+    ) -> (String, String) {
+        let (name, fails) = (self.temp(), self.fails());
+        self.vm_line(&format!(
+            "let {name} = vm.gather(&[{}], {base}, {n}){fails};",
+            prefix.join(", ")
+        ));
+        (format!("{name}.base"), format!("{name}.n"))
     }
 
     /// A list on the stack where a callee may write over it.
     pub(super) fn on_top(&mut self, values: Values) -> (String, String) {
         if let Values::Varargs { base, n } = values {
-            self.text.vm = true;
-            let (name, fails) = (self.temp(), self.fails());
-            self.line(&format!("let {name} = vm.gather(&[], {base}, {n}){fails};"));
-            return (format!("{name}.base"), format!("{name}.n"));
+            return self.gather_stack(&[], &base, &n);
         }
         self.on_stack(values)
     }
@@ -1116,9 +1087,8 @@ impl Emit<'_, '_> {
             Values::Stack { base, n } | Values::Varargs { base, n } => (base, n),
             Values::List(vals) => {
                 let codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
-                self.text.vm = true;
                 let (name, fails) = (self.temp(), self.fails());
-                self.line(&format!(
+                self.vm_line(&format!(
                     "let {name} = vm.args(&[{}]){fails};",
                     codes.join(", ")
                 ));
