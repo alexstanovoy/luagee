@@ -43,7 +43,7 @@ pub trait Resolver {
     }
 }
 
-/// Modules in folders: `a.b` is `a/b.lua`, or `a/b/init.lua`. As with the interpreter's loader, no name leads out of a
+/// Modules in folders: `a.b` is `a/b.lua`. As with the interpreter's loader, no name leads out of a
 /// folder: a program's source does not choose which other files of the machine it is compiled on it gets to see.
 #[derive(Clone, Debug, Default)]
 pub struct Folders(pub Vec<PathBuf>);
@@ -108,7 +108,8 @@ impl Folders {
 impl Resolver for Folders {
     fn module(&mut self, name: &str) -> Option<Source> {
         let path = name.replace('.', "/");
-        self.find(&[format!("{path}.lua"), format!("{path}/init.lua")], name)
+        let module: luagee_core::ModuleName = path.parse().ok()?;
+        self.find(&[module.file()], &path)
     }
 
     /// A path, or a module's name, as the interpreter takes it.

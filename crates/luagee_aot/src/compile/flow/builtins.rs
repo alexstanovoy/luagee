@@ -512,6 +512,11 @@ impl Flow<'_> {
         }) {
             self.note_loading(name);
             self.infos[f].repeats |= self.files.values().flatten().any(|(_, file)| *file == f);
+            self.infos[f].repeats |= self
+                .modules
+                .iter()
+                .any(|(other, g)| other != name && *g == f);
+            self.infos[f].once &= !self.infos[f].repeats;
             // A host may give it the name in a form of its own.
             let hosted = self.is_hosted();
             let own = if hosted { Ty::STR } else { Ty::string(name) };
