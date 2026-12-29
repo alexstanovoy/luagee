@@ -442,13 +442,23 @@ fn corpus_contract_and_open_only_tags_match_source_and_compiler() {
         );
 
         let observes_gc = source_observes_gc(&entry.program.text);
-        assert_eq!(
-            entry.contract == ContractClass::ObservesGc,
-            observes_gc,
-            "{}: ContractClass::{:?} disagrees with GC-observation tokens in source",
-            entry.program.name,
-            entry.contract
-        );
+        if entry.program.name == "probe/weak_mode_string_fuel" {
+            // Writes `__mode` on plain tables without attaching any metatable, so it never observes GC
+            // and must stay in the strict `InContract` zero-drift set.
+            let text = String::from_utf8_lossy(&entry.program.text);
+            assert!(text.contains("__mode"));
+            assert!(!text.contains("setmetatable"));
+            assert!(!text.contains("collectgarbage"));
+            assert_eq!(entry.contract, ContractClass::InContract);
+        } else {
+            assert_eq!(
+                entry.contract == ContractClass::ObservesGc,
+                observes_gc,
+                "{}: ContractClass::{:?} disagrees with GC-observation tokens in source",
+                entry.program.name,
+                entry.contract
+            );
+        }
 
         let requires_open = entry.program.translate(&closed_opts).is_err();
         assert_eq!(

@@ -552,7 +552,10 @@ impl Vm {
             return Ok(false);
         };
         if needle_len > PLAIN_STACK_LEN && needle_len <= rem {
-            self.admit(needle_len.saturating_mul(size_of::<usize>()))?;
+            let scratch = needle_len
+                .checked_mul(8)
+                .ok_or_else(|| self.out_of_memory())?;
+            self.admit(scratch)?;
         }
         self.pay(fuel::string_plain_find(rem, needle_len))?;
         Ok(true)

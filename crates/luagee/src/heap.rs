@@ -4934,7 +4934,7 @@ impl Heap {
             if let Some(s) = value.as_string() {
                 let bytes = self.strings.get(s).bytes.as_ref();
                 self.fuel
-                    .spend(bytes.len() as u64 / 16)
+                    .spend(luagee_core::fuel::weak_mode_cost(bytes.len()))
                     .map_err(LuaError::Limit)?;
                 WeakMode::from_bytes(bytes)
             } else {

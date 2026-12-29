@@ -440,6 +440,13 @@ pub const fn coroutine_transfer(count: usize) -> u64 {
     copy_values(count)
 }
 
+/// Fuel for scanning a string written to a table's `__mode` field (`len / 16`).
+#[inline]
+#[must_use]
+pub const fn weak_mode_cost(len: usize) -> u64 {
+    copy_bytes(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -542,5 +549,9 @@ mod tests {
         assert_eq!(host_call_entry(16), 3);
         assert_eq!(host_call_results(16), 3);
         assert_eq!(coroutine_transfer(16), 2);
+        assert_eq!(super::weak_mode_cost(0), 0);
+        assert_eq!(super::weak_mode_cost(15), 0);
+        assert_eq!(super::weak_mode_cost(16), 1);
+        assert_eq!(super::weak_mode_cost(48), 3);
     }
 }

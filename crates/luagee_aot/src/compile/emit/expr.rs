@@ -372,7 +372,7 @@ impl Emit<'_, '_> {
                 if !self.has_own_globals(self.cur) && !self.has_metas(&Ty::obj(GLOBALS as u32)) =>
             {
                 let code = self.value(&val);
-                self.set_static(name, slot, &code);
+                self.set_static(name, slot, &code, &val.ty);
             }
             _ => {
                 let env = self.globals();

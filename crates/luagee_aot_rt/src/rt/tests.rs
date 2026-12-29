@@ -830,3 +830,46 @@ fn assert_numeric_message_fuel_exhaustion_is_uncatchable_by_pcall() {
     );
     assert_eq!(vm.ended(), Some(Limit::FuelPerCall));
 }
+
+#[test]
+fn plain_find_admits_eight_bytes_per_needle_byte() {
+    let needle_len = 8192usize;
+    let needle_bytes = vec![b'a'; needle_len];
+    let mut hay_bytes = vec![b'x'; 512];
+    hay_bytes.extend_from_slice(&needle_bytes);
+    hay_bytes.extend_from_slice(&[b'y'; 512]);
+
+    // Room strictly above `4 * needle_len` (32-bit pointer width) yet strictly below `8 * needle_len`.
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let hay = vm.str(&hay_bytes);
+    let needle = vm.str(&needle_bytes);
+    give_room(&mut vm, (needle_len * 6) as isize);
+    assert!(
+        vm.memory_left() > needle_len * 4 && vm.memory_left() < needle_len * 8,
+        "unexpected memory_left={}",
+        vm.memory_left()
+    );
+    assert_eq!(vm.find_plain(hay, needle, 0), Err(Thrown));
+    assert_eq!(vm.ended(), Some(Limit::Memory));
+
+    // Same check for `find_plain_bytes`.
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let hay = vm.str(&hay_bytes);
+    give_room(&mut vm, (needle_len * 6) as isize);
+    assert!(
+        vm.memory_left() > needle_len * 4 && vm.memory_left() < needle_len * 8,
+        "unexpected memory_left={}",
+        vm.memory_left()
+    );
+    assert_eq!(vm.find_plain_bytes(hay, &needle_bytes, 0), Err(Thrown));
+    assert_eq!(vm.ended(), Some(Limit::Memory));
+
+    // With room above `8 * needle_len`, both forms succeed and find the exact offset.
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let hay = vm.str(&hay_bytes);
+    let needle = vm.str(&needle_bytes);
+    give_room(&mut vm, (needle_len * 9) as isize);
+    assert!(vm.memory_left() >= needle_len * 8);
+    assert_eq!(vm.find_plain(hay, needle, 0), Ok(Some(512)));
+    assert_eq!(vm.find_plain_bytes(hay, &needle_bytes, 0), Ok(Some(512)));
+}

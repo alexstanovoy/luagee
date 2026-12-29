@@ -566,7 +566,11 @@ impl Emit<'_, '_> {
 
     /// A global in its own place gets a value. Where the globals are a metatable, too, what is known to be missing in
     /// it is not any more.
-    pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str) {
+    pub(super) fn set_static(&mut self, name: &[u8], slot: usize, value: &str, val_ty: &Ty) {
+        if self.options.fuel && name == b"__mode" && may_pay_weak_mode(val_ty) {
+            let fails = self.fails();
+            self.line(&format!("vm.pay_weak_mode({value}){fails};"));
+        }
         if self.flow.strangers.is_some() {
             self.line(&format!("vm.set_global({slot}, {value});"));
         } else {
@@ -623,7 +627,7 @@ impl Emit<'_, '_> {
         }
         if let Some(name) = key.ty.one_string().cloned() {
             match self.static_field(&o.ty, &name) {
-                Ok(Some(slot)) => return self.set_static(&name, slot, &v),
+                Ok(Some(slot)) => return self.set_static(&name, slot, &v, &val.ty),
                 Err(()) => {
                     let fails = self.fails();
                     return self.line(&format!("vm.put({t}, {k}, {v}){fails};"));
@@ -632,6 +636,10 @@ impl Emit<'_, '_> {
             }
             match self.slot(&o.ty, &name) {
                 Some(Some(slot)) => {
+                    if self.options.fuel && &*name == b"__mode" && may_pay_weak_mode(&val.ty) {
+                        let fails = self.fails();
+                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
+                    }
                     if self.flow.strangers.is_some()
                         && !val.ty.only(NIL)
                         && !self.slot_born_live(&o.ty, &name)
@@ -642,7 +650,12 @@ impl Emit<'_, '_> {
                         self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
                     }
                 }
-                Some(None) => {}
+                Some(None) => {
+                    if self.options.fuel && &*name == b"__mode" && may_pay_weak_mode(&val.ty) {
+                        let fails = self.fails();
+                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
+                    }
+                }
                 None => {
                     let hint = self.hint(&o.ty, &name);
                     let fails = self.fails();
@@ -827,6 +840,16 @@ impl Emit<'_, '_> {
                 for (i, (key, val, ..)) in active_keyed.iter().enumerate() {
                     let place = self.slot_place(&ty, order[i] as usize);
                     let v = self.value(val);
+                    if self.options.fuel
+                        && key
+                            .ty
+                            .one_string()
+                            .is_some_and(|name| name.as_ref() == b"__mode")
+                        && may_pay_weak_mode(&val.ty)
+                    {
+                        let fails = self.fails();
+                        self.line(&format!("vm.pay_weak_mode({v}){fails};"));
+                    }
                     self.line(&format!("vm.tables[{t}.at()].{place} = {v};"));
                     if key
                         .ty
@@ -905,9 +928,22 @@ impl Emit<'_, '_> {
                 matches!(field, Field::Keyed(_, v) if self.ty(v).has(NIL) || self.ty(v).is_bottom())
             });
         !open_nil_slots
+            && !(self.options.fuel && self.has_weak_mode_fields(fields))
             && data_size(fields) >= DATA
             && self.plan.layouts.len() < build::LAYOUTS
             && !self.plan.leaves_in(self.flow, e)
+    }
+
+    fn has_weak_mode_fields(&self, fields: &[Field]) -> bool {
+        fields.iter().any(|field| match field {
+            Field::Item(value) => {
+                matches!(&value.kind, Kind::Table(inner) if self.has_weak_mode_fields(inner))
+            }
+            Field::Keyed(key, value) => {
+                (may_be_mode(self.ty(key)) && may_pay_weak_mode(self.ty(value)))
+                    || matches!(&value.kind, Kind::Table(inner) if self.has_weak_mode_fields(inner))
+            }
+        })
     }
 
     /// A large constructor as data the runtime reads once: less code than a store for every field, and quicker.
@@ -1041,6 +1077,23 @@ impl Emit<'_, '_> {
         };
         self.bind(&code, Repr::Value, ty.clone())
     }
+}
+
+/// Whether a key of type `ty` may be the string `"__mode"`.
+pub(super) fn may_be_mode(ty: &Ty) -> bool {
+    ty.has(STR)
+        && ty
+            .strings()
+            .is_none_or(|all| all.iter().any(|s| s.as_ref() == b"__mode"))
+}
+
+/// Whether writing a value of type `ty` to `__mode` can charge non-zero fuel.
+pub(super) fn may_pay_weak_mode(ty: &Ty) -> bool {
+    ty.has(STR)
+        && !ty.strings().is_some_and(|all| {
+            all.iter()
+                .all(|s| luagee_core::fuel::weak_mode_cost(s.len()) == 0)
+        })
 }
 
 /// Whether a constructor can be data: its keys are constants, and numbers among them do not meet its items.

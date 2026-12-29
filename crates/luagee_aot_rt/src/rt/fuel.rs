@@ -154,6 +154,18 @@ impl Vm {
         Ok(())
     }
 
+    /// Charges canonical fuel for scanning a string written to a table's `__mode` field (`len / 16`).
+    #[inline(always)]
+    pub fn pay_weak_mode(&mut self, value: super::Value) -> R<()> {
+        if FUEL && value.is_str() {
+            let cost = luagee_core::fuel::weak_mode_cost(self.str_len(value));
+            if cost > 0 {
+                return self.pay(cost);
+            }
+        }
+        Ok(())
+    }
+
     /// Runs `work` against a [`luagee_core::Fuel`] view of this VM's remaining fuel, writing back whatever remains.
     #[inline(always)]
     pub(crate) fn with_core_fuel<T>(&self, work: impl FnOnce(&mut luagee_core::Fuel) -> T) -> T {

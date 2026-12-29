@@ -1254,3 +1254,78 @@ while true do n = n + 1 keep[n + 1] = make(n, true) end
         );
     }
 }
+
+#[test]
+fn plain_find_kmp_admission_matches_interpreter_with_8_bytes_per_slot() {
+    let program = named(
+        "plain_find_kmp_admission",
+        "\
+local needle = string.rep('ab', 131072)
+local haystack = string.rep('x', 16) .. needle .. string.rep('y', 16)
+local a, b = string.find(haystack, needle, 1, true)
+print(a, b)
+"
+        .to_owned(),
+    );
+
+    let tight_limit = 2 << 20;
+    let roomy_limit = 4 << 20;
+    let (interp_tight, _) =
+        program.interpret_within(luagee::Limits::DEFAULT.with_memory(tight_limit));
+    assert!(
+        interp_tight
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("out of memory")),
+        "interpreter must reject 256 KiB plain KMP table (2 MiB logical scratch) under 2 MiB limit, got: {:?}",
+        interp_tight.error
+    );
+    let (interp_roomy, _) =
+        program.interpret_within(luagee::Limits::DEFAULT.with_memory(roomy_limit));
+    assert_eq!(interp_roomy.error, None);
+    assert_eq!(interp_roomy.printed, b"17\t262160\n");
+
+    let tight_str = tight_limit.to_string();
+    let roomy_str = roomy_limit.to_string();
+    for (tag, options) in [
+        (
+            "plain_find_kmp_plain",
+            Options {
+                closed: true,
+                ..Options::default()
+            },
+        ),
+        (
+            "plain_find_kmp_fuel",
+            Options {
+                fuel: true,
+                closed: true,
+                ..Options::default()
+            },
+        ),
+        (
+            "plain_find_kmp_open",
+            Options {
+                open: true,
+                ..Options::default()
+            },
+        ),
+    ] {
+        let batch = Batch::build(tag, std::slice::from_ref(&program), &options);
+        let ended_tight = batch.run(&program, &[("LUAGEE_AOT_MEMORY", &tight_str)]);
+        assert_eq!(
+            ended_tight.error.as_deref(),
+            Some("out of memory"),
+            "{tag}: {}",
+            told(&program, &ended_tight)
+        );
+        let ended_roomy = batch.run(&program, &[("LUAGEE_AOT_MEMORY", &roomy_str)]);
+        assert_eq!(
+            ended_roomy.error,
+            None,
+            "{tag}: {}",
+            told(&program, &ended_roomy)
+        );
+        assert_eq!(ended_roomy.printed, interp_roomy.printed, "{tag}");
+    }
+}

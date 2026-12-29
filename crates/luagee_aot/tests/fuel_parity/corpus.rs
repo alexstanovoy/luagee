@@ -1370,6 +1370,44 @@ print(type(f), e, n)
             OpenOnly,
         ),
         inline_probe(
+            "probe/weak_mode_string_fuel",
+            "weak_mode_string_fuel.lua",
+            r#"
+local parts = {}
+for i = 1, 4 do parts[i] = "kkkkkkkkkkkk" end
+local mode = table.concat(parts)
+local dead_tbl = {}
+for i = 1, 200 do
+    dead_tbl.__mode = mode
+end
+local live_tbl = { __mode = mode, a = 1 }
+local dyn_key = string.sub("xx__modexx", 3, 8)
+local total = #live_tbl.__mode
+for i = 1, 100 do
+    live_tbl.__mode = mode
+    live_tbl[dyn_key] = mode
+    rawset(live_tbl, "__mode", mode)
+    __mode = mode
+    local _ = { __mode = mode }
+    local built = {
+        __mode = mode,
+        f1 = 1, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6,
+        f7 = 7, f8 = 8, f9 = 9, f10 = 10, f11 = 11, f12 = 12,
+    }
+    total = total + #built.__mode
+end
+local clone_lib = require("table.clone")
+local cloned = clone_lib(live_tbl)
+live_tbl.__mode = "k"
+live_tbl.__mode = 123
+live_tbl.__mode = nil
+__mode = nil
+print(total, #cloned.__mode, cloned.a)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/gc_finalizers_weak",
             "gc_finalizers_weak.lua",
             r#"

@@ -67,12 +67,14 @@ impl Vm {
     /// Sets a constant field kept as a hash entry.
     #[inline]
     pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) -> R<()> {
-        let table = &mut self.tables[t.at()];
-        if let Some(entry) = table.hash.get_mut(hint)
-            && entry.key == key
-        {
-            entry.value = value;
-            return Ok(());
+        if key != super::Tm::Mode.name() {
+            let table = &mut self.tables[t.at()];
+            if let Some(entry) = table.hash.get_mut(hint)
+                && entry.key == key
+            {
+                entry.value = value;
+                return Ok(());
+            }
         }
         self.put(t, key, value)
     }

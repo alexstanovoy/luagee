@@ -161,6 +161,9 @@ impl Emit<'_, '_> {
             Field::Item(value) => self.only_makes(value, texts),
             Field::Keyed(key, value) => {
                 is_key(&self.flow.types[key.id])
+                    && (!self.options.fuel
+                        || !super::access::may_be_mode(&self.flow.types[key.id])
+                        || !super::access::may_pay_weak_mode(&self.flow.types[value.id]))
                     && self.only_makes(key, texts)
                     && self.only_makes(value, texts)
             }
@@ -358,6 +361,7 @@ impl Emit<'_, '_> {
                 let named = is_only(key, !(NIL | NUM)) || (key.only(NUM) && key.num.is_int());
                 matches!(o.kind, Kind::Var(var) if fresh.contains(&var))
                     && named
+                    && (!self.options.fuel || !super::access::may_be_mode(key))
                     && self.only_makes(k, texts)
                     && !self.may_handle(&self.flow.types[o.id], b"__newindex")
             }

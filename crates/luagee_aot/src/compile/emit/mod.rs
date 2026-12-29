@@ -1658,7 +1658,8 @@ impl Emit<'_, '_> {
                         Kind::Var(_) => true,
                         Kind::Global(name) => {
                             let env = self.environment();
-                            !self.has_own_globals(self.cur)
+                            name.as_ref() != b"__mode"
+                                && !self.has_own_globals(self.cur)
                                 && !self.has_metas(env)
                                 && !self.flow.may_be_strange(env)
                                 && self.plan.globals.contains_key(name)

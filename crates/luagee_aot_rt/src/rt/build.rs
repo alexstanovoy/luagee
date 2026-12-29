@@ -83,11 +83,15 @@ impl Vm {
             _ => return Ok(first),
         };
         let count = |shift: u32| (start >> shift) as usize & ((1 << COUNT) - 1);
-        let (layout, items, keys) = ((start >> (2 * COUNT)) as u32, count(COUNT), count(0));
-        let slots = self.x.program.layouts[layout as usize].len();
+        let (layout_id, items, keys) = ((start >> (2 * COUNT)) as u32, count(COUNT), count(0));
+        let slots = self.x.program.layouts[layout_id as usize].len();
         let more = slots.saturating_sub(SLOTS);
-        let plain = if slots == 0 && layout > 0 { PLAIN } else { 0 };
-        let layout = layout | plain;
+        let plain = if slots == 0 && layout_id > 0 {
+            PLAIN
+        } else {
+            0
+        };
+        let layout = layout_id | plain;
         let t = match reserved {
             Some(index) => {
                 self.init_table(index as usize, layout, more, &[], keys);
@@ -106,8 +110,19 @@ impl Vm {
         while let Some(key) = data.next().filter(|key| kind(*key).0 != END) {
             let value = self.read_part(data, holes)?;
             match kind(key) {
-                (SLOT, k) if self.is_watching() => self.set_slot(t, k as usize, value),
-                (SLOT, k) => *self.tables[t.at()].slot_mut(k as usize) = value,
+                (SLOT, k) => {
+                    let k = k as usize;
+                    if self.x.program.layouts[layout_id as usize].get(k)
+                        == Some(&super::Tm::Mode.name())
+                    {
+                        self.pay_weak_mode(value)?;
+                    }
+                    if self.is_watching() {
+                        self.set_slot(t, k, value);
+                    } else {
+                        *self.tables[t.at()].slot_mut(k) = value;
+                    }
+                }
                 _ => self.put(t, key, value)?,
             }
         }

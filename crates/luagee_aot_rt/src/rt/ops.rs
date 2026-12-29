@@ -92,6 +92,9 @@ impl Vm {
     /// `t[key] = value`, if the key is still at a place [`Vm::get_entry`] found it at.
     #[inline(always)]
     pub fn put_at(&mut self, t: Value, key: Value, place: usize, value: Value) -> bool {
+        if key == Tm::Mode.name() {
+            return false;
+        }
         let table = &mut self.tables[t.at()];
         let there = |entry: &&mut Entry| entry.key == key && key != NIL;
         let entry = table.hash.get_mut(place).filter(there);
@@ -157,6 +160,9 @@ impl Vm {
 
     #[inline(never)]
     fn put_far(&mut self, t: Value, key: Value, value: Value) -> R<()> {
+        if key == Tm::Mode.name() {
+            self.pay_weak_mode(value)?;
+        }
         let table = self.t(t);
         if table.has_slots()
             && let Some(slot) = self.slot_of(table.layout, key)
