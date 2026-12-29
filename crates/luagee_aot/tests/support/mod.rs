@@ -633,6 +633,65 @@ impl Ended {
     }
 }
 
+/// Checks `programs` against the interpreter across plain closed mode, exact `--fuel` closed mode, and `--open` mode.
+pub fn check_all_modes(tag: &str, programs: &[Program]) {
+    let modes = [
+        (
+            "plain",
+            Options {
+                closed: true,
+                ..Options::default()
+            },
+            false,
+        ),
+        (
+            "fuel",
+            Options {
+                fuel: true,
+                closed: true,
+                ..Options::default()
+            },
+            true,
+        ),
+        (
+            "open",
+            Options {
+                open: true,
+                ..Options::default()
+            },
+            false,
+        ),
+    ];
+    let expected: Vec<_> = programs.iter().map(Program::interpret_counting).collect();
+    for (mode, options, check_fuel) in modes {
+        let batch = Batch::build(&format!("{tag}_{mode}"), programs, &options);
+        for (program, (want_end, want_fuel)) in programs.iter().zip(&expected) {
+            if check_fuel {
+                let (got_end, got_fuel) = batch.run_counting(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+                assert_eq!(
+                    got_fuel, *want_fuel,
+                    "{tag}/{mode}/{}: fuel mismatch (aot={got_fuel}, interp={want_fuel})",
+                    program.name
+                );
+            } else {
+                let got_end = batch.run(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+            }
+        }
+    }
+}
+
 /// Compiled code hands over to the evaluator where something it went by is true no more. Here it does so at every so
 /// many of all the places where that is possible, though nothing changed: programs must end as they do where all their
 /// code is known, and spend as much as where they are never left.

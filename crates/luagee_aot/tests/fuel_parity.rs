@@ -442,7 +442,7 @@ fn corpus_contract_and_open_only_tags_match_source_and_compiler() {
         );
 
         let observes_gc = source_observes_gc(&entry.program.text);
-        if entry.program.name == "probe/weak_mode_string_fuel" {
+        if entry.plain_mode_key {
             // Writes `__mode` on plain tables without attaching any metatable, so it never observes GC
             // and must stay in the strict `InContract` zero-drift set.
             let text = String::from_utf8_lossy(&entry.program.text);

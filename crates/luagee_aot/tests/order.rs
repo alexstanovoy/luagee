@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use luagee_aot::compile::emit::Options;
-use support::{Batch, Dice, PLAIN, Program, STRESS};
+use support::{Batch, Dice, PLAIN, Program, STRESS, check_all_modes};
 
 const PROGRAMS: u64 = 16;
 /// How deep expressions and blocks nest.
@@ -285,64 +285,6 @@ impl Drop for TempFolder {
     }
 }
 
-fn check_all_modes(tag: &str, programs: &[Program]) {
-    let modes = [
-        (
-            "plain",
-            Options {
-                closed: true,
-                ..Options::default()
-            },
-            false,
-        ),
-        (
-            "fuel",
-            Options {
-                fuel: true,
-                closed: true,
-                ..Options::default()
-            },
-            true,
-        ),
-        (
-            "open",
-            Options {
-                open: true,
-                ..Options::default()
-            },
-            false,
-        ),
-    ];
-    let expected: Vec<_> = programs.iter().map(Program::interpret_counting).collect();
-    for (mode, options, check_fuel) in modes {
-        let batch = Batch::build(&format!("{tag}_{mode}"), programs, &options);
-        for (program, (want_end, want_fuel)) in programs.iter().zip(&expected) {
-            if check_fuel {
-                let (got_end, got_fuel) = batch.run_counting(program, PLAIN);
-                assert_eq!(
-                    want_end.difference(&got_end),
-                    None,
-                    "{tag}/{mode}/{}: output mismatch",
-                    program.name
-                );
-                assert_eq!(
-                    got_fuel, *want_fuel,
-                    "{tag}/{mode}/{}: fuel mismatch (aot={got_fuel}, interp={want_fuel})",
-                    program.name
-                );
-            } else {
-                let got_end = batch.run(program, PLAIN);
-                assert_eq!(
-                    want_end.difference(&got_end),
-                    None,
-                    "{tag}/{mode}/{}: output mismatch",
-                    program.name
-                );
-            }
-        }
-    }
-}
-
 #[test]
 fn lazy_conditional_transitive_require_birth_and_global_index_match_all_modes() {
     let root = TempFolder::new("regressions");
@@ -568,6 +510,48 @@ fn lazy_conditional_transitive_require_birth_and_global_index_match_all_modes() 
              setfenv(in_env, env)\n\
              local ok, err = in_env()\n\
              print(ok, err:match('env_boom'), env_hits)\n",
+        ),
+        // `setfenv` with builtin `__index = table.insert` and dropped call results (direct, unused local, and wrapper).
+        root.write_case(
+            "setfenv_index_table_insert_dropped",
+            &[],
+            "local env = setmetatable({}, { __index = table.insert })\n\
+             local function f() local _ = ghost return 1 end\n\
+             setfenv(f, env)\n\
+             f() f()\n\
+             local unused = f()\n\
+             local function wrap() f() end\n\
+             wrap()\n\
+             print(#env, env[1], env[2], env[3], env[4])\n",
+        ),
+        // `setfenv` with builtin `__index = error` and dropped call result.
+        root.write_case(
+            "setfenv_index_error_dropped",
+            &[],
+            "local env = setmetatable({}, { __index = error })\n\
+             local function f() local _ = ghost return 1 end\n\
+             setfenv(f, env)\n\
+             f()\n",
+        ),
+        // `setfenv` with builtin `__index = error` and unused local binding.
+        root.write_case(
+            "setfenv_index_error_unused_local",
+            &[],
+            "local env = setmetatable({}, { __index = error })\n\
+             local function f() local _ = ghost return 1 end\n\
+             setfenv(f, env)\n\
+             local unused = f()\n\
+             print('unreachable')\n",
+        ),
+        // `setfenv` with cyclic `__index` table loop and dropped call result.
+        root.write_case(
+            "setfenv_index_loop_dropped",
+            &[],
+            "local env = {}\n\
+             setmetatable(env, { __index = env })\n\
+             local function f() local _ = ghost return 1 end\n\
+             setfenv(f, env)\n\
+             f()\n",
         ),
     ];
 

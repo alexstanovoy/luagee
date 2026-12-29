@@ -36,6 +36,16 @@ pub struct Entry {
     pub contract: ContractClass,
     pub closed: ClosedSupport,
     pub gc_stress: GcStressSupport,
+    /// True when source writes `"__mode"` on plain tables without metatables or GC calls, so `source_observes_gc`'s
+    /// token heuristic does not imply `ContractClass::ObservesGc`.
+    pub plain_mode_key: bool,
+}
+
+impl Entry {
+    fn with_plain_mode_key(mut self) -> Self {
+        self.plain_mode_key = true;
+        self
+    }
 }
 
 /// Returns the repository workspace root (`crates/luagee_aot/../..`).
@@ -59,6 +69,7 @@ fn repo_program(
         contract,
         closed,
         gc_stress,
+        plain_mode_key: false,
     }
 }
 
@@ -79,6 +90,7 @@ fn inline_probe(
         contract,
         closed,
         gc_stress: GcStressSupport::Measured,
+        plain_mode_key: false,
     }
 }
 
@@ -143,6 +155,7 @@ fn discovered_non_gc_entries(already_included: &BTreeSet<String>) -> Vec<Entry> 
             contract: ContractClass::InContract,
             closed,
             gc_stress: GcStressSupport::Measured,
+            plain_mode_key: false,
         });
     }
 
@@ -169,6 +182,7 @@ fn discovered_non_gc_entries(already_included: &BTreeSet<String>) -> Vec<Entry> 
             contract: ContractClass::InContract,
             closed,
             gc_stress: GcStressSupport::Measured,
+            plain_mode_key: false,
         });
     }
 
@@ -1406,7 +1420,8 @@ print(total, #cloned.__mode, cloned.a)
 "#,
             InContract,
             ClosedCapable,
-        ),
+        )
+        .with_plain_mode_key(),
         inline_probe(
             "probe/gc_finalizers_weak",
             "gc_finalizers_weak.lua",

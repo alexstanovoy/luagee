@@ -257,10 +257,8 @@ impl Emit<'_, '_> {
         while changed {
             changed = false;
             for (f, func) in self.flow.hir.funcs.iter().enumerate() {
-                if self.flow.strangers.is_some() {
-                    // What a function goes by here is its own, and through it that of those that call it.
-                    self.cur = f;
-                }
+                // What a function goes by here is its own, and through it that of those that call it.
+                self.cur = f;
                 let known = self.pure[texts as usize].contains(&f)
                     || self.plan.funcs[f].recursive
                     || !self.flow.infos[f].reached;
