@@ -515,15 +515,20 @@ impl Table {
     }
 
     /// The position after `key` in the order of iteration, for [`Table::at`]; None when the table has no such key.
-    pub fn position(&self, key: Value, seed: Seed) -> Option<usize> {
+    pub fn position(&self, mut key: Value, seed: Seed) -> Option<usize> {
         if key == NIL {
             return Some(0);
         }
-        if key.is_num()
-            && let Some(i) = num::to_array_index(key.f())
-            && i < self.arr.len()
-        {
-            return Some(i + 1);
+        if key.is_num() {
+            let n = key.f();
+            if let Some(i) = num::to_array_index(n)
+                && i < self.arr.len()
+            {
+                return Some(i + 1);
+            }
+            if n == 0.0 {
+                key = Value::int(0);
+            }
         }
         self.find(key, seed).map(|at| self.arr.len() + at + 1)
     }
