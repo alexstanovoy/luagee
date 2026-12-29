@@ -1002,10 +1002,9 @@ impl Vm {
                 if destination == source {
                     move_copy_range(self, source, destination, first, last, target, true)?;
                 } else {
-                    let eq_handler = self.metamethod(SlotVal::table(destination), self.names.eq);
-                    if !eq_handler.is_nil()
-                        && eq_handler == self.metamethod(SlotVal::table(source), self.names.eq)
-                    {
+                    let eq_handler =
+                        self.eq_handler(SlotVal::table(destination), SlotVal::table(source));
+                    if !eq_handler.is_nil() {
                         let call_slot = self.scratch_call_slot(slot);
                         let cont = Box::new(TableMoveCont {
                             slot,

@@ -1938,13 +1938,41 @@ impl Vm {
         if (a.is_table() && b.is_table())
             || (a.as_userdata().is_some() && b.as_userdata().is_some())
         {
-            let first = self.metamethod(a, self.names.eq);
-            if first.is_nil() || first != self.metamethod(b, self.names.eq) {
+            let first = self.eq_handler(a, b);
+            if first.is_nil() {
                 return Ok(false);
             }
             return Ok(self.call_metamethod(first, &[a, b], "__eq")?.is_truthy());
         }
         Ok(false)
+    }
+
+    /// Resolves the `__eq` metamethod for two tables or two userdata following PUC Lua 5.1.5 and LuaJIT:
+    /// when both operands share the same metatable, its `__eq` field is used directly without comparing it to itself.
+    pub(super) fn eq_handler(&self, a: SlotVal, b: SlotVal) -> SlotVal {
+        let (mt1, mt2) = match (a.decode(), b.decode()) {
+            (SlotKind::Table(t1), SlotKind::Table(t2)) => (
+                self.heap.tables.get(t1).metatable,
+                self.heap.tables.get(t2).metatable,
+            ),
+            (SlotKind::Userdata(u1), SlotKind::Userdata(u2)) => (
+                self.heap.userdata.get(u1).metatable,
+                self.heap.userdata.get(u2).metatable,
+            ),
+            _ => return SlotVal::NIL,
+        };
+        let (Some(m1), Some(m2)) = (mt1, mt2) else {
+            return SlotVal::NIL;
+        };
+        let first = self.raw_get_tm(m1, crate::table::TM_EQ, self.names.eq);
+        if first.is_nil() {
+            return SlotVal::NIL;
+        }
+        if m1 == m2 || first == self.raw_get_tm(m2, crate::table::TM_EQ, self.names.eq) {
+            first
+        } else {
+            SlotVal::NIL
+        }
     }
 
     pub(super) fn compare_error(&mut self, a: SlotVal, b: SlotVal) -> LuaError {
@@ -1994,8 +2022,8 @@ impl Vm {
         x: SlotVal,
         y: SlotVal,
     ) -> Result<Option<CallStep>, LuaError> {
-        let first = self.metamethod(x, self.names.eq);
-        if first.is_nil() || first != self.metamethod(y, self.names.eq) {
+        let first = self.eq_handler(x, y);
+        if first.is_nil() {
             return Ok(None);
         }
         save_pc!(self, pc);

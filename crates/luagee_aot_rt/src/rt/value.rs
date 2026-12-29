@@ -244,6 +244,17 @@ impl Value {
         (self.0 ^ other.0) >> SHIFT == 0 && !self.is_num()
     }
 
+    /// Lua raw equality on runtime values (`NaN ~= NaN`, `+0.0 == -0.0`, interned strings/objects by identity)
+    /// without charging long-string equality fuel.
+    #[inline(always)]
+    pub fn same_value(self, other: Value) -> bool {
+        if self.is_num() && other.is_num() {
+            self.f() == other.f()
+        } else {
+            self == other
+        }
+    }
+
     #[inline(always)]
     pub const fn is_table(self) -> bool {
         self.0 >> SHIFT == TABLE

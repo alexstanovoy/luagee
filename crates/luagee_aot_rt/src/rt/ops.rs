@@ -472,11 +472,13 @@ impl Vm {
             return Ok(Step::Value(TRUE));
         }
         let comparable = (a.is_table() && b.is_table()) || (a.is_user() && b.is_user());
-        if !comparable || self.meta(a) == 0 || self.meta(b) == 0 {
+        let (mt_a, mt_b) = (self.meta(a), self.meta(b));
+        if !comparable || mt_a == 0 || mt_b == 0 {
             return Ok(Step::Value(FALSE));
         }
-        let handler = self.metamethod(a, Tm::Eq);
-        if handler == NIL || handler != self.metamethod(b, Tm::Eq) {
+        let handler = self.metamethod_of(mt_a, Tm::Eq);
+        if handler == NIL || (mt_a != mt_b && !handler.same_value(self.metamethod_of(mt_b, Tm::Eq)))
+        {
             return Ok(Step::Value(FALSE));
         }
         Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Eq))
@@ -484,7 +486,9 @@ impl Vm {
 
     fn order_handler(&self, a: Value, b: Value, event: Tm) -> Value {
         let handler = self.metamethod(a, event);
-        let same = handler == self.metamethod(b, event) && a.type_name() == b.type_name();
+        let same = handler != NIL
+            && handler.same_value(self.metamethod(b, event))
+            && a.type_name() == b.type_name();
         if same { handler } else { NIL }
     }
 
