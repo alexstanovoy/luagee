@@ -24,7 +24,7 @@ struct SweepCase {
     source: &'static str,
 }
 
-const SWEEP_CASES: [SweepCase; 9] = [
+const SWEEP_CASES: [SweepCase; 10] = [
     SweepCase {
         name: "branches_and_elseif",
         closed_capable: true,
@@ -160,6 +160,29 @@ local parts = { "return ", "10 + 5" }
 local idx = 0
 local g = assert(load(function() idx = idx + 1; return parts[idx] end))
 print(f(), g())
+"#,
+    },
+    SweepCase {
+        name: "missing_field_index_chain_toll",
+        closed_capable: true,
+        source: r#"
+local L0 = { a = 1 }
+L0.__index = L0
+local L1 = setmetatable({ b = 2 }, L0)
+L1.__index = L1
+local L2 = setmetatable({ c = 3 }, L1)
+L2.__index = L2
+local L3 = setmetatable({ d = 4 }, L2)
+L3.__index = L3
+local plain = { own = 5 }
+local bare = setmetatable({ own = 10 }, L1)
+local deep = setmetatable({ own = 20 }, L3)
+local function probe(o)
+    local x = o.absent
+    if false then return 0 end
+    return x == nil and o.own or -1
+end
+print(probe(plain), probe(bare), probe(deep), deep.absent == nil)
 "#,
     },
 ];

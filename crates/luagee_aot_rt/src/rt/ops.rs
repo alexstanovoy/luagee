@@ -293,6 +293,20 @@ impl Vm {
         Err(self.fail(site, "loop in gettable"))
     }
 
+    /// The way along `__index` for a field that no table on it has: nil, and a fuel for each step past the first `hops`.
+    #[inline]
+    pub fn toll(&mut self, mut o: Value, hops: usize, site: &Site) -> R<Value> {
+        for _ in hops..CHAIN {
+            let next = self.metamethod(o, Tm::Index);
+            if next == NIL {
+                return Ok(NIL);
+            }
+            self.pay(1_u64)?;
+            o = next;
+        }
+        Err(self.fail(site, "loop in gettable"))
+    }
+
     /// `o[key] = value`.
     #[inline]
     pub fn set_index(&mut self, o: Value, key: Value, value: Value, site: &Site) -> R<()> {

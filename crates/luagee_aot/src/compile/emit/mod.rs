@@ -863,11 +863,64 @@ impl Emit<'_, '_> {
         self.plan.polls.contains(&site)
     }
 
+    /// Appends emitted statements to `self.text.body`, fusing a leading `vm.burn(...)` in `code` with a
+    /// trailing `vm.burn(...)` in `self.text.body` when nothing separates them.
+    fn push_body(&mut self, code: &str) {
+        if self.options.fuel
+            && let Some(rest) = code.strip_prefix("vm.burn(")
+            && let Some(end_line) = rest.find('\n')
+            && let Some(work_str) = rest[..end_line].strip_suffix(")?;")
+            && let Ok(work) = work_str.parse::<u32>()
+            && self.fuse_trailing_burn(work)
+        {
+            self.text.body.push_str(&rest[end_line + 1..]);
+            return;
+        }
+        self.text.body.push_str(code);
+    }
+
+    /// If `self.text.body` ends with `vm.burn(before)?;` (optionally followed by `CUT` markers), replaces it
+    /// in place with `vm.burn(before + work)?;` and returns `true`.
+    fn fuse_trailing_burn(&mut self, work: u32) -> bool {
+        let cuts = self
+            .text
+            .body
+            .bytes()
+            .rev()
+            .take_while(|&b| b == CUT as u8)
+            .count();
+        let trimmed = &self.text.body[..self.text.body.len() - cuts];
+        let Some(without_end) = trimmed.strip_suffix(")?;\n") else {
+            return false;
+        };
+        let start = without_end.rfind(['\n', CUT]).map_or(0, |at| at + 1);
+        let Some(before) = without_end[start..]
+            .strip_prefix("vm.burn(")
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        let Some(fused) = before.checked_add(work) else {
+            return false;
+        };
+        self.text.body.truncate(start);
+        writeln!(self.text.body, "vm.burn({fused})?;").ok();
+        for _ in 0..cuts {
+            self.text.body.push(CUT);
+        }
+        true
+    }
+
     /// Pays for code, if the program counts fuel.
     fn burn(&mut self, work: u32) {
         if self.options.fuel {
             let fails = self.fails();
-            self.vm_line(&format!("vm.burn({work}){fails};"));
+            // What nothing separates is paid at once.
+            if self.fuse_trailing_burn(work) {
+                self.text.vm = true;
+            } else {
+                self.vm_line(&format!("vm.burn({work}){fails};"));
+            }
         }
     }
 

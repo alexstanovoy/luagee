@@ -376,7 +376,7 @@ impl Emit<'_, '_> {
                     .aside(|p| p.search(name == "find", &text, args, (open, most), site, results));
                 if let Some(done) = done {
                     self.check_c_depth(site);
-                    self.text.body.push_str(&body);
+                    self.push_body(&body);
                     return Some(done);
                 }
                 None

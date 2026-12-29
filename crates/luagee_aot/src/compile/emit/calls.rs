@@ -290,7 +290,7 @@ impl Emit<'_, '_> {
                         } else {
                             TraceExit::None
                         };
-                        self.text.body.push_str(&body);
+                        self.push_body(&body);
                         if name != "error" {
                             self.leave(exit);
                         }

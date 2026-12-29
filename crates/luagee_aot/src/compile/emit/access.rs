@@ -364,6 +364,13 @@ impl Emit<'_, '_> {
         if beyond.handler.has(!(TABLE | NIL)) {
             return None;
         }
+        if depth == DEPTH && !self.leads_anywhere(classes, &key.ty) && !self.index_circles(classes)
+        {
+            // Nobody has it: only the way there is paid for.
+            self.text.vm = true;
+            let fails = self.fails();
+            return Some(format!("vm.toll({t}, {depth}, {site}){fails}"));
+        }
         if depth == DEPTH {
             let (index, slot) = self.shared_slots(classes, key.ty.one_string()?)?;
             self.text.throws = true;
@@ -430,7 +437,7 @@ impl Emit<'_, '_> {
         Some(match (&own[..], &more[..]) {
             (_, "NIL") if printed.is_empty() => own,
             ("NIL", _) => {
-                self.text.body.push_str(&printed);
+                self.push_body(&printed);
                 more
             }
             _ => {
@@ -514,12 +521,19 @@ impl Emit<'_, '_> {
                 return self.bind_value(&own, ty);
             }
             Some(beyond) if own == "NIL" => {
-                self.text.body.push_str(&printed);
+                self.push_body(&printed);
                 return self.bind_value(&beyond, ty);
             }
             Some(beyond) => {
                 let name = self.temp();
-                self.line(&format!("let mut {name}: Value = {own};\nif {name} == NIL {{\n{printed}{name} = {beyond};\n}}"));
+                let last = if beyond == "NIL" {
+                    String::new()
+                } else {
+                    format!("{name} = {beyond};\n")
+                };
+                self.line(&format!(
+                    "let mut {name}: Value = {own};\nif {name} == NIL {{\n{printed}{last}}}"
+                ));
                 return self.taken(&name, ty);
             }
             None => {}
@@ -1111,4 +1125,74 @@ fn data_size(fields: &[Field]) -> usize {
         .iter()
         .map(|(Field::Item(value) | Field::Keyed(_, value))| 1 + inner(value))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Folders, Source, compile};
+    use super::super::Options;
+
+    #[test]
+    fn fuel_deep_missing_field_emits_toll_and_fuses_adjacent_burns() {
+        let text = "\
+local Base = { base_only = 1 }
+Base.__index = Base
+local Mid = setmetatable({ mid_only = 2 }, Base)
+Mid.__index = Mid
+local Sub = setmetatable({ sub_only = 3 }, Mid)
+Sub.__index = Sub
+local Leaf = setmetatable({ leaf_only = 4 }, Sub)
+Leaf.__index = Leaf
+local function read_missing(o)
+  local x = o.missing
+  if false then
+    return 0
+  end
+  return x
+end
+local inst = setmetatable({ own = 5 }, Leaf)
+print(read_missing(inst))
+";
+        let source = Source {
+            name: b"@toll.lua".to_vec(),
+            text: text.as_bytes().to_vec(),
+        };
+        let fueled = Options {
+            fuel: true,
+            closed: true,
+            ..Options::default()
+        };
+        let fueled_out =
+            compile(&source, &mut Folders(Vec::new()), &fueled).expect("fueled compile");
+        assert!(
+            fueled_out.text.contains("vm.toll("),
+            "expected deep missing-field lookup under --fuel to emit vm.toll:\n{}",
+            fueled_out.text
+        );
+        assert!(
+            !fueled_out.text.contains("vm.index_slow("),
+            "deep missing-field lookup should not fall back to vm.index_slow:\n{}",
+            fueled_out.text
+        );
+        let lines: Vec<&str> = fueled_out.text.lines().collect();
+        for pair in lines.windows(2) {
+            assert!(
+                !(pair[0].starts_with("vm.burn(") && pair[1].starts_with("vm.burn(")),
+                "adjacent vm.burn lines were not fused: {:?} followed by {:?}\n{}",
+                pair[0],
+                pair[1],
+                fueled_out.text
+            );
+        }
+
+        let plain = Options {
+            closed: true,
+            ..Options::default()
+        };
+        let plain_out = compile(&source, &mut Folders(Vec::new()), &plain).expect("plain compile");
+        assert!(
+            !plain_out.text.contains("vm.toll("),
+            "non-fuel AOT must fold absent field chains to NIL without vm.toll"
+        );
+    }
 }

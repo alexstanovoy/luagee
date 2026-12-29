@@ -271,7 +271,7 @@ impl Emit<'_, '_> {
             if !crate::rt::lib::function(library, name).is_some_and(crate::rt::lib::is_resumable) {
                 self.check_c_depth(site);
             }
-            self.text.body.push_str(&body);
+            self.push_body(&body);
             return Some(done);
         }
         None
