@@ -135,16 +135,6 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         let module = vm.load_module(name, loader)?;
         return vm.ret(a, &[module]);
     }
-    if loader == NIL {
-        let builtin = vm.library_module(name)?;
-        if builtin != NIL {
-            vm.pay(1u64)?;
-            vm.check_c_depth()?;
-            vm.pay(name_fuel)?;
-            vm.put_any(LOADED, name, builtin)?;
-            return vm.ret(a, &[builtin]);
-        }
-    }
     let name_bytes = vm.str_bytes(name);
     let miss1: Option<Vec<u8>> = if loader == NIL {
         Some(core_base::format_no_preload(&name_bytes).into_bytes())
@@ -208,31 +198,12 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 impl Vm {
-    /// The modules LuaJIT has built in: `string.buffer`, and `table.new` and its kin, which also join `table`.
-    pub(in super::super) fn library_module(&mut self, name: Value) -> R<Value> {
-        let text = self.str_bytes(name);
-        if &text[..] == b"string.buffer" {
-            return Ok(super::BUFFER);
-        }
-        let extension = std::str::from_utf8(&text)
-            .ok()
-            .and_then(|text| text.strip_prefix("table."));
-        let Some((extension, f)) =
-            extension.and_then(|e| Some((e, super::function("table.*", e)?)))
-        else {
-            return Ok(NIL);
-        };
-        let table = super::library("table").unwrap_or(NIL);
-        let name = self.str(extension.as_bytes());
-        self.put_any(table, name, f)?;
-        Ok(f)
-    }
-
     /// Runs the code of a module that is not loaded, for `require`: what that gave or left in `package.loaded`, or
     /// true. While it runs nobody else can ask for the module.
     #[cold]
     #[inline(never)]
     pub fn load_module(&mut self, name: Value, loader: Value) -> R<Value> {
+        let maker = std::mem::take(&mut self.x.maker);
         if self.get(LOADED, name) == super::LOADING {
             let message = format_require_loop(self.bytes(name, &mut [0; 8]));
             return Err(self.error(message));
@@ -243,6 +214,9 @@ impl Vm {
             let pushed_req = vm.is_traced() && vm.top_traced_function() != Some(req);
             if pushed_req {
                 vm.entered(req);
+            }
+            if maker != 0 && Some(loader) == super::function("preload", "string.buffer") {
+                vm.x.told = maker;
             }
             let result = match vm.native_invoke(loader, &[name]) {
                 Ok(result) => {

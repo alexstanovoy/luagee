@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 use luagee::{Error, FolderLoader, GcStress, Keys, Lua};
 use shared::{Contract, DualCase, Expectation};
 
+/// The Rust stack an interpreter runs on in unoptimized builds, matching `corpus.rs`.
+const STACK: usize = 16 << 20;
+
 const SEEDS: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +101,16 @@ fn check_expectation(case: &DualCase, label: &str, res: &RunResult) -> Result<()
 
 #[test]
 fn dual_engine_corpus_passes_on_interpreter_deterministically() {
+    std::thread::Builder::new()
+        .name("dual_engine_interp".to_owned())
+        .stack_size(STACK)
+        .spawn(run_dual_engine_corpus)
+        .expect("spawn dual_engine thread")
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+}
+
+fn run_dual_engine_corpus() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dual_engine");
     let cases = shared::discover(&dir).unwrap_or_else(|e| panic!("{e}"));
     assert!(

@@ -35,8 +35,62 @@ pub const LIBRARIES: &[Library] = &[
     // Not libraries of their own: what `require` finds, and functions only values reach.
     ("string.buffer", buffer::FUNCTIONS),
     ("table.*", table::EXTENSIONS),
+    ("preload", PRELOAD_LOADERS),
     ("", base::HIDDEN),
 ];
+
+/// Built-in lazy preload loaders registered in `package.preload` at startup, matching LuaJIT and the interpreter.
+pub const PRELOAD_LOADERS: &[(&str, Entry)] = &[
+    ("string.buffer", preload_buffer),
+    ("table.new", preload_table_new),
+    ("table.clear", preload_table_clear),
+    ("table.nkeys", preload_table_nkeys),
+    ("table.isempty", preload_table_isempty),
+    ("table.isarray", preload_table_isarray),
+    ("table.clone", preload_table_clone),
+];
+
+fn preload_buffer(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let table = vm.making(|vm| vm.table_made(0, 3))?;
+    for &(name, _) in &buffer::FUNCTIONS[..3] {
+        if let Some(f) = function("string.buffer", name) {
+            vm.set_field(table, name, f)?;
+        }
+    }
+    vm.ret(a, &[table])
+}
+
+fn preload_table_ext(vm: &mut Vm, a: Args, ext: &str) -> R<usize> {
+    let f = function("table.*", ext).unwrap_or(NIL);
+    let table = library("table").unwrap_or(NIL);
+    let name = vm.str(ext.as_bytes());
+    vm.put_any(table, name, f)?;
+    vm.ret(a, &[f])
+}
+
+fn preload_table_new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "new")
+}
+
+fn preload_table_clear(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "clear")
+}
+
+fn preload_table_nkeys(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "nkeys")
+}
+
+fn preload_table_isempty(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "isempty")
+}
+
+fn preload_table_isarray(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "isarray")
+}
+
+fn preload_table_clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    preload_table_ext(vm, a, "clone")
+}
 
 /// The libraries that are global tables.
 pub const GLOBAL_LIBRARIES: usize = 9;
@@ -283,6 +337,11 @@ pub(super) fn open(vm: &mut Vm) -> R<()> {
     vm.set_field(package, "loaded", LOADED)?;
     vm.set_field(package, "preload", PRELOAD)?;
     vm.set_field(package, "loaders", LOADERS)?;
+    for &(name, _) in PRELOAD_LOADERS {
+        if let Some(loader) = function("preload", name) {
+            vm.set_field(PRELOAD, name, loader)?;
+        }
+    }
     vm.put(
         STRING_META,
         Tm::Index.name(),

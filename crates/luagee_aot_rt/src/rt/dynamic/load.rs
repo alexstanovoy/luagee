@@ -367,6 +367,7 @@ fn search_files(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn require(vm: &mut Vm, a: Args) -> R<usize> {
+    let maker = std::mem::take(&mut vm.x.maker);
     let text = file_name(vm, a)?;
     let name = vm.arg(a, 0);
     let loaded = vm.get(MODULES, name);
@@ -378,15 +379,6 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
         return vm.ret(a, &[loaded]);
     }
     let package = lib::library("package").unwrap_or(NIL);
-    let preload = vm.get_field(package, "preload");
-    if !preload.is_table() || vm.get(preload, name) == NIL {
-        let module = vm.library_module(name)?;
-        if module != NIL {
-            vm.pay(1u64.saturating_add(fuel::base_module_name(vm.str_len(name))))?;
-            vm.put_any(MODULES, name, module)?;
-            return vm.ret(a, &[module]);
-        }
-    }
     let loaders = vm.get_field(package, "loaders");
     if !loaders.is_table() {
         return Err(vm.error(core_base::ERR_LOADERS_MUST_BE_TABLE));
@@ -413,6 +405,7 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
             Err(vm.error(full))
         })?;
         vm.stack[held + 1] = found;
+        vm.x.maker = maker;
         vm.load_module(name, found)
     })?;
     vm.ret(a, &[module])

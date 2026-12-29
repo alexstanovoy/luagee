@@ -70,6 +70,9 @@ impl Flow<'_> {
         self.seed(package, "loaded", &Ty::obj(lib::LOADED.at() as Obj));
         self.seed(package, "preload", &Ty::obj(lib::PRELOAD.at() as Obj));
         self.seed(package, "loaders", &Ty::obj(lib::LOADERS.at() as Obj));
+        for &(name, _) in lib::PRELOAD_LOADERS {
+            self.seed(lib::PRELOAD.at(), name, &Ty::obj(builtin("preload", name)));
+        }
         for (i, (name, _)) in super::lib::buffer::FUNCTIONS.iter().enumerate() {
             let table = if i < 3 { lib::BUFFER } else { lib::BUFFER_META };
             let f = Ty::obj(builtin("string.buffer", name));
@@ -399,15 +402,6 @@ impl Flow<'_> {
                 out.push(Name::from(library.as_bytes()));
             }
         }
-        if b"string.buffer".starts_with(stem) {
-            out.push(Name::from(&b"string.buffer"[..]));
-        }
-        for (ext, _) in lib::table::EXTENSIONS {
-            let full = format!("table.{ext}");
-            if full.as_bytes().starts_with(stem) {
-                out.push(Name::from(full.as_bytes()));
-            }
-        }
     }
 
     /// Whether `package.loaders` may find a module elsewhere than where the compiler looks: only strangers' programs
@@ -482,49 +476,33 @@ impl Flow<'_> {
         if preload_classes.is_empty() || preload_classes.len() > 1 || preload.has(!TABLE) {
             preloaded.join(&Ty::NIL);
         }
+        let builtin_loader = std::str::from_utf8(name)
+            .ok()
+            .and_then(|s| lib::function("preload", s))
+            .map(|f| BUILTIN + f.at() as Obj);
+        let only_builtin_preload = builtin_loader.is_some()
+            && preloaded.only(FUNC)
+            && preloaded.single() == builtin_loader;
         let has_preload = preloaded.has(FUNC);
         if has_preload {
-            self.note_loading(name);
-            let given = self.call(
-                &preloaded.keep(FUNC),
-                &Many::one(Ty::string(name)),
-                site,
-                true,
-            );
+            if !only_builtin_preload || self.strangers.is_some() {
+                self.note_loading(name);
+            }
+            let given = if only_builtin_preload {
+                let sure = !by_value && !tried && loaded.is_bottom();
+                self.preload_loader(&String::from_utf8_lossy(name), site, sure)
+            } else {
+                self.call(
+                    &preloaded.keep(FUNC),
+                    &Many::one(Ty::string(name)),
+                    site,
+                    true,
+                )
+            };
             result.join(&self.module_value(name, &given, site));
         }
         if !preloaded.is_bottom() && preloaded.only(FUNC) {
             return result;
-        }
-        // Built-in modules sit ahead of files in the interpreter's `package.preload`.
-        if &name[..] == b"string.buffer" {
-            let module = Ty::obj(lib::BUFFER.at() as Obj);
-            self.note_loaded(name, &module);
-            return result.or(&module);
-        }
-        if let Some(extension) = name.strip_prefix(b"table.") {
-            let extension = String::from_utf8_lossy(extension);
-            if lib::function("table.*", &extension).is_some() {
-                let f = Ty::obj(builtin("table.*", &extension));
-                self.note_loaded(name, &f);
-                let table = self.class(lib::library("table").map_or(0, Value::at));
-                let ext = Name::from(extension.as_bytes());
-                let sure = !by_value && !tried && loaded.is_bottom() && !has_preload;
-                if sure {
-                    self.set_own(table, &Ty::string(&ext), &f, site);
-                } else {
-                    let loc = self.field(table, &ext);
-                    if self.locs[loc].writes == 1 && self.locs[loc].write == site {
-                        self.locs[loc].writes = 2;
-                    }
-                    self.join(loc, &f);
-                    self.join(self.classes[table].all, &f);
-                    if let Some(stored) = self.classes[table].given.get(&ext).map(|g| g.stored) {
-                        self.join(stored, &f);
-                    }
-                }
-                return result.or(&f);
-            }
         }
         if let Some(f) = self.modules.get(name).copied().or_else(|| {
             let source = self.resolver.module(&String::from_utf8_lossy(name))?;
@@ -571,13 +549,109 @@ impl Flow<'_> {
         }
     }
 
-    /// The library keeps what it brings in `package.loaded`, where strangers look, too.
-    fn note_loaded(&mut self, name: &Name, module: &Ty) {
-        if self.strangers.is_some() {
-            let loc = self.field(lib::LOADED.at(), name);
-            self.join(loc, module);
-            self.join(self.classes[lib::LOADED.at()].all, module);
+    /// Models a call to one of the built-in lazy `package.preload` loaders (`string.buffer` or `table.*`).
+    fn preload_loader(&mut self, name: &str, site: usize, sure: bool) -> Many {
+        if name == "string.buffer" {
+            let c = self.fresh(site);
+            self.classes[c].once = false;
+            self.classes[c].bare = true;
+            for &(field, _) in &super::lib::buffer::FUNCTIONS[..3] {
+                let f = Ty::obj(builtin("string.buffer", field));
+                self.set_own(c, &Ty::string(&Name::from(field.as_bytes())), &f, site);
+            }
+            return Many::one(Ty::obj(c as Obj));
         }
+        if let Some(extension) = name.strip_prefix("table.")
+            && lib::function("table.*", extension).is_some()
+        {
+            let f = Ty::obj(builtin("table.*", extension));
+            let table = self.class(lib::library("table").map_or(0, Value::at));
+            let ext = Name::from(extension.as_bytes());
+            if sure {
+                self.set_own(table, &Ty::string(&ext), &f, site);
+            } else {
+                let loc = self.field(table, &ext);
+                if self.locs[loc].writes == 1 && self.locs[loc].write == site {
+                    self.locs[loc].writes = 2;
+                }
+                self.join(loc, &f);
+                self.join(self.classes[table].all, &f);
+                if let Some(stored) = self.classes[table].given.get(&ext).map(|g| g.stored) {
+                    self.join(stored, &f);
+                }
+            }
+            return Many::one(f);
+        }
+        Many::none()
+    }
+
+    /// Whether a closed-mode program can grow `c_depth` recursively enough for `pcall(require, ...)` to trap.
+    fn has_c_reentry_for_require(&self) -> bool {
+        let has_meta = self.classes.iter().any(|c| {
+            c.dynamic
+                || c.fields
+                    .iter()
+                    .any(|(n, _)| &n[..] == b"__tostring" || &n[..] == b"__gc")
+        });
+        if has_meta {
+            return true;
+        }
+        self.locs.iter().any(|l| {
+            l.ty.functions().iter().any(|&f| {
+                matches!(
+                    f.checked_sub(BUILTIN)
+                        .and_then(|i| lib::describe(Value::func(i))),
+                    Some((
+                        "_G",
+                        "xpcall" | "load" | "loadstring" | "dofile" | "loadfile" | "module"
+                    ))
+                )
+            })
+        })
+    }
+
+    /// Whether `require(name)` is guaranteed to succeed without raising a Lua error (including preload/loaded
+    /// mutations and C-stack overflow), allowing `pcall(require, name)` to keep `ok = true`.
+    fn require_cannot_fail(&mut self, name: &Name, site: usize) -> bool {
+        if self.strangers.is_some()
+            || self.may_find_otherwise()
+            || self.is_hosted()
+            || !self.bodies.is_empty()
+            || !self.infos[self.cur].once
+            || self.has_c_reentry_for_require()
+        {
+            return false;
+        }
+        let loaded = lib::LOADED.at();
+        if self.is_weak(loaded) || !self.locs[self.classes[loaded].named].ty.is_bottom() {
+            return false;
+        }
+        let loading = builtin("", "loading");
+        let loaded_raw = self.own_field(loaded, name, site);
+        if loaded_raw.functions().contains(&loading) {
+            return false;
+        }
+        if !loaded_raw.is_bottom() && !loaded_raw.has(NIL | FALSE) {
+            return true;
+        }
+        let Some(builtin_loader) = std::str::from_utf8(name)
+            .ok()
+            .and_then(|s| lib::function("preload", s))
+            .map(|f| BUILTIN + f.at() as Obj)
+        else {
+            return false;
+        };
+        let package = lib::library("package").map_or(0, Value::at);
+        let preload = self.read_field(package, &Name::from(&b"preload"[..]));
+        if preload != Ty::obj(lib::PRELOAD.at() as Obj) {
+            return false;
+        }
+        let preload_c = lib::PRELOAD.at();
+        if self.is_weak(preload_c) || !self.locs[self.classes[preload_c].named].ty.is_bottom() {
+            return false;
+        }
+        let preloaded = self.own_field(preload_c, name, site);
+        preloaded.only(FUNC) && preloaded.single() == Some(builtin_loader)
     }
 
     fn read_field(&mut self, c: usize, name: &Name) -> Ty {
@@ -852,6 +926,7 @@ impl Flow<'_> {
             "_G" => return self.base(name, args, site),
             "string" => self.string(name, args, site),
             "table" | "table.*" => self.table_function(name, args, site),
+            "preload" => self.preload_loader(name, site, false),
             "math" => Many::one(Ty::num(self.math(name, args)?)).with(name),
             "bit" if name == "tohex" => Many::one(Ty::STR),
             "bit" => Many::one(Ty::int(-2_147_483_648.0, 2_147_483_647.0)),
@@ -1137,12 +1212,14 @@ impl Flow<'_> {
                 let (mut given, theirs) = self.raising(|flow| {
                     flow.trying(&first, |flow| flow.call(&first, &args.skip(1), site, false))
                 });
-                if first.only(FUNC)
+                if !theirs
+                    && first.only(FUNC)
                     && first.single() == Some(builtin("_G", "require"))
                     && args
                         .get(1)
                         .one_string()
-                        .is_some_and(|name| lib::is_module(name))
+                        .cloned()
+                        .is_some_and(|name| self.require_cannot_fail(&name, site))
                 {
                     given.vals.insert(0, Ty::bool(true));
                     given.min += 1;

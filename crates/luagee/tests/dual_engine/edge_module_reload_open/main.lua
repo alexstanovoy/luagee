@@ -60,4 +60,15 @@ local s2 = require(dyn_name)
 assert(not rawequal(s2, s1) and s2.n == 2 and s1.n == 1)
 assert(s2.push(1) == 1 and s1.push(1) == 2)
 
-print("EDGE_MODULE_RELOAD_OPEN_OK", old.n, mid.n, newer.n, seen_loop[5].n, s1.n, s2.n)
+-- 4. Dynamically loaded code overriding/clearing built-in package.preload entries.
+assert(loadstring('package.preload["table.new"] = function() error("disabled_open", 0) end --' .. tostring(1)))()
+local ok_tn, err_tn = pcall(require, "table.new")
+assert(not ok_tn and err_tn == "disabled_open")
+assert(loadstring('package.preload["table.new"] = function() return "hijacked_open" end --' .. tostring(1)))()
+local hijacked = require("table.new")
+assert(type(hijacked) == "string" and hijacked == "hijacked_open")
+assert(loadstring('package.preload["string.buffer"] = nil --' .. tostring(1)))()
+local ok_sb, err_sb = pcall(require, "string.buffer")
+assert(not ok_sb and tostring(err_sb):find("module 'string.buffer' not found", 1, true) ~= nil)
+
+print("EDGE_MODULE_RELOAD_OPEN_OK", old.n, mid.n, newer.n, seen_loop[5].n, s1.n, s2.n, ok_tn, hijacked, ok_sb)

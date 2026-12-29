@@ -124,6 +124,7 @@ fn a_refused_suspended_coroutine_drops_its_future_body_immediately() {
     assert!(vm.x.threads[co.at()].has_body());
     let code_bytes = vm.x.threads[co.at()].code as isize;
     assert!(code_bytes > 0);
+    let _ = vm.str(b"stack overflow");
     let held_while_suspended = vm.held();
 
     // Push caller depth to the limit so resuming the suspended coroutine is refused with stack overflow.
@@ -139,9 +140,10 @@ fn a_refused_suspended_coroutine_drops_its_future_body_immediately() {
         !vm.x.threads[co.at()].has_body(),
         "dead refused coroutine must drop its suspended future body immediately"
     );
-    assert!(
-        vm.held() < held_while_suspended,
-        "accounted memory must drop when releasing the refused coroutine"
+    assert_eq!(
+        vm.held(),
+        held_while_suspended - code_bytes,
+        "accounted memory must drop by the refused coroutine's code bytes"
     );
     // Keeping `co` strongly rooted across GC must still match exact measured accounting.
     vm.collect(&[co]).expect("collect");
