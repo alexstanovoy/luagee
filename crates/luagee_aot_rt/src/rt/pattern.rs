@@ -379,7 +379,10 @@ impl Vm {
         }
     }
 
-    /// Appends a capture's text with every byte mapped to another.
+    /// Appends a capture's text with every byte mapped to another (lowering `string.gsub(..., string.upper/lower)`).
+    ///
+    /// Enforces `MAX_C_DEPTH` and charges `string.upper`/`string.lower`'s copy fuel; callers with fuel metering
+    /// enabled pay per-capture slice fuel beforehand so multi-capture patterns match interpreter accounting exactly.
     #[inline]
     pub fn append_mapped(
         &mut self,
@@ -388,8 +391,11 @@ impl Vm {
         (start, end): Span,
         map: fn(&u8) -> u8,
     ) -> R<()> {
-        self.charge_text(out, end - start)?;
-        self.make_room(out, end - start)?;
+        let len = end - start;
+        self.check_c_depth()?;
+        self.pay_copy(len)?;
+        self.charge_text(out, len)?;
+        self.make_room(out, len)?;
         out.extend(self.bytes(s, &mut [0; 8])[start..end].iter().map(map));
         Ok(())
     }

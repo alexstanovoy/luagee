@@ -606,7 +606,7 @@ impl Emit<'_, '_> {
             None => {
                 self.text.depth = true;
                 self.line("vm.set_depth(d);");
-                self.string_function(&kind, &s, &pattern)
+                self.string_function(&kind, &s, &pattern, id)
                     .unwrap_or_else(|| format!("vm.ask(out, {s}, {by}, f)"))
             }
         };
@@ -637,14 +637,9 @@ impl Emit<'_, '_> {
             writeln!(code, "vm.burn({price})?;").ok();
         }
         let mut text = Vec::new();
-        let counts = self.options.fuel;
         let flush = |code: &mut String, text: &mut Vec<u8>| {
             if !text.is_empty() {
-                if counts {
-                    writeln!(code, "vm.add(out, {})?;", bytes(text)).ok();
-                } else {
-                    writeln!(code, "out.extend_from_slice({});", bytes(text)).ok();
-                }
+                writeln!(code, "vm.add(out, {})?;", bytes(text)).ok();
                 text.clear();
             }
         };
@@ -671,7 +666,16 @@ impl Emit<'_, '_> {
     }
 
     /// Appends what one of the library's own string functions gives.
-    fn string_function(&self, by: &Ty, s: &str, pattern: &AnalyzedPattern) -> Option<String> {
+    fn string_function(
+        &self,
+        by: &Ty,
+        s: &str,
+        pattern: &AnalyzedPattern,
+        id: usize,
+    ) -> Option<String> {
+        if self.records(id) {
+            return None;
+        }
         let (library, name) = lib::describe(Value::func(by.single()?.checked_sub(BUILTIN)?))?;
         let map = match (library, name) {
             ("string", "upper") => "u8::to_ascii_uppercase",
@@ -683,7 +687,21 @@ impl Emit<'_, '_> {
             Some(false) => "f.captures[0]",
             Some(true) => return None,
         };
-        Some(format!("vm.append_mapped(out, {s}, {span}, {map})"))
+        if !self.options.fuel {
+            return Some(format!("vm.append_mapped(out, {s}, {span}, {map})"));
+        }
+        let mut code = String::from("{\n");
+        if pattern.captures().is_empty() {
+            writeln!(code, "vm.pay_copy(f.end - f.start)?;").ok();
+        } else {
+            for (k, &is_pos) in pattern.captures().iter().enumerate() {
+                if !is_pos {
+                    writeln!(code, "vm.pay_copy(f.captures[{k}].1 - f.captures[{k}].0)?;").ok();
+                }
+            }
+        }
+        writeln!(code, "vm.append_mapped(out, {s}, {span}, {map})\n}}").ok();
+        Some(code)
     }
 
     /// `for ... in string.gmatch(s, "constant")`: the string, the loop head, each loop variable's
