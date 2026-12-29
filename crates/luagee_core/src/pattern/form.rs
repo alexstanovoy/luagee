@@ -81,6 +81,12 @@ impl<T: Copy, const N: usize> InlineList<T, N> {
             false
         }
     }
+
+    #[inline(always)]
+    fn push_checked(&mut self, value: T) {
+        let pushed = self.try_push(value);
+        debug_assert!(pushed);
+    }
 }
 
 /// Interns `set` into `sets`, reusing an existing slot when identical; returns `None` if full.
@@ -142,6 +148,33 @@ pub struct FirstSet {
     pub empty: bool,
     /// It may take nothing at the end of the subject.
     pub at_end: bool,
+}
+
+impl FirstSet {
+    const EMPTY: Self = Self {
+        bytes: ByteSet::NONE,
+        empty: true,
+        at_end: true,
+    };
+    const ANY: Self = Self {
+        bytes: ByteSet::ALL,
+        empty: true,
+        at_end: true,
+    };
+    const AT_END: Self = Self {
+        bytes: ByteSet::NONE,
+        empty: false,
+        at_end: true,
+    };
+
+    #[inline(always)]
+    const fn bytes(bytes: ByteSet) -> Self {
+        Self {
+            bytes,
+            empty: false,
+            at_end: false,
+        }
+    }
 }
 
 /// Analyzed pattern operation with follow-set / settled-repetition decisions baked in.
@@ -518,27 +551,19 @@ impl AnalyzedPattern {
                         }
                     };
                     let repeat = match pattern.get(p) {
-                        Some(b'*') => {
+                        Some(b'*') => Some(Repeat::Most(false)),
+                        Some(b'+') => Some(Repeat::Most(true)),
+                        Some(b'-') => Some(Repeat::Least),
+                        Some(b'?') => Some(Repeat::Maybe),
+                        _ => None,
+                    };
+                    let repeat = match repeat {
+                        Some(r) => {
                             meter.consume_non_set(1)?;
                             p += 1;
-                            Repeat::Most(false)
+                            r
                         }
-                        Some(b'+') => {
-                            meter.consume_non_set(1)?;
-                            p += 1;
-                            Repeat::Most(true)
-                        }
-                        Some(b'-') => {
-                            meter.consume_non_set(1)?;
-                            p += 1;
-                            Repeat::Least
-                        }
-                        Some(b'?') => {
-                            meter.consume_non_set(1)?;
-                            p += 1;
-                            Repeat::Maybe
-                        }
-                        _ => Repeat::Once,
+                        None => Repeat::Once,
                     };
                     match single_or_set {
                         Ok(b) if repeat == Repeat::Once => PatternItem::Literal(b),
@@ -587,11 +612,7 @@ impl AnalyzedPattern {
         capture_len: u8,
         parse_fuel: u64,
     ) -> AnalyzedPattern {
-        let mut suffix_first = FirstSet {
-            bytes: ByteSet::NONE,
-            empty: true,
-            at_end: true,
-        };
+        let mut suffix_first = FirstSet::EMPTY;
         let mut suffix_always = true;
         let mut can_recurse = false;
 
@@ -603,28 +624,17 @@ impl AnalyzedPattern {
 
             match item {
                 PatternItem::Literal(byte) => {
-                    let pushed = ops.try_push(AnalyzedOp::Literal {
+                    ops.push_checked(AnalyzedOp::Literal {
                         start: byte,
                         len: 1,
                     });
-                    debug_assert!(pushed);
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: ByteSet::byte(byte),
-                        empty: false,
-                        at_end: false,
-                    };
+                    suffix_first = FirstSet::bytes(ByteSet::byte(byte));
                 }
                 PatternItem::Set(set_id, Repeat::Once) => {
-                    let set = sets.as_slice()[usize::from(set_id)];
-                    let pushed = ops.try_push(AnalyzedOp::Byte(set_id));
-                    debug_assert!(pushed);
+                    ops.push_checked(AnalyzedOp::Byte(set_id));
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: set,
-                        empty: false,
-                        at_end: false,
-                    };
+                    suffix_first = FirstSet::bytes(sets.as_slice()[usize::from(set_id)]);
                 }
                 PatternItem::Set(set_id, repeat) => {
                     let set = sets.as_slice()[usize::from(set_id)];
@@ -658,75 +668,40 @@ impl AnalyzedPattern {
                         Repeat::Once => unreachable!(),
                     };
                     if let Some(op) = op {
-                        let pushed = ops.try_push(op);
-                        debug_assert!(pushed);
+                        ops.push_checked(op);
                     }
                     if repeat == Repeat::Most(true) {
                         suffix_always = false;
-                        suffix_first = FirstSet {
-                            bytes: set,
-                            empty: false,
-                            at_end: false,
-                        };
+                        suffix_first = FirstSet::bytes(set);
                     } else {
                         suffix_first = FirstSet {
                             bytes: set.or(after.bytes),
-                            empty: after.empty,
-                            at_end: after.at_end,
+                            ..after
                         };
                     }
                 }
-                PatternItem::Open(k) => {
-                    let pushed = ops.try_push(AnalyzedOp::Open(k));
-                    debug_assert!(pushed);
-                }
-                PatternItem::Close(k) => {
-                    let pushed = ops.try_push(AnalyzedOp::Close(k));
-                    debug_assert!(pushed);
-                }
-                PatternItem::Position(k) => {
-                    let pushed = ops.try_push(AnalyzedOp::Position(k));
-                    debug_assert!(pushed);
-                }
+                PatternItem::Open(k) => ops.push_checked(AnalyzedOp::Open(k)),
+                PatternItem::Close(k) => ops.push_checked(AnalyzedOp::Close(k)),
+                PatternItem::Position(k) => ops.push_checked(AnalyzedOp::Position(k)),
                 PatternItem::Balance(open, close) => {
-                    let pushed = ops.try_push(AnalyzedOp::Balance(open, close));
-                    debug_assert!(pushed);
+                    ops.push_checked(AnalyzedOp::Balance(open, close));
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: ByteSet::byte(open),
-                        empty: false,
-                        at_end: false,
-                    };
+                    suffix_first = FirstSet::bytes(ByteSet::byte(open));
                 }
                 PatternItem::Frontier(set_id) => {
-                    let pushed = ops.try_push(AnalyzedOp::Frontier(set_id));
-                    debug_assert!(pushed);
+                    ops.push_checked(AnalyzedOp::Frontier(set_id));
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: ByteSet::ALL,
-                        empty: true,
-                        at_end: true,
-                    };
+                    suffix_first = FirstSet::ANY;
                 }
                 PatternItem::Backref(k) => {
-                    let pushed = ops.try_push(AnalyzedOp::Backref(k));
-                    debug_assert!(pushed);
+                    ops.push_checked(AnalyzedOp::Backref(k));
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: ByteSet::ALL,
-                        empty: true,
-                        at_end: true,
-                    };
+                    suffix_first = FirstSet::ANY;
                 }
                 PatternItem::End => {
-                    let pushed = ops.try_push(AnalyzedOp::End);
-                    debug_assert!(pushed);
+                    ops.push_checked(AnalyzedOp::End);
                     suffix_always = false;
-                    suffix_first = FirstSet {
-                        bytes: ByteSet::NONE,
-                        empty: false,
-                        at_end: true,
-                    };
+                    suffix_first = FirstSet::AT_END;
                 }
             }
         }
@@ -741,15 +716,13 @@ impl AnalyzedPattern {
             if let AnalyzedOp::Literal { start: byte, .. } = op {
                 if write > 0 {
                     if let AnalyzedOp::Literal { len, .. } = &mut slice[write - 1] {
-                        let pushed = literals.try_push(byte);
-                        debug_assert!(pushed);
+                        literals.push_checked(byte);
                         *len += 1;
                         continue;
                     }
                 }
                 let start = literals.len() as u8;
-                let pushed = literals.try_push(byte);
-                debug_assert!(pushed);
+                literals.push_checked(byte);
                 slice[write] = AnalyzedOp::Literal { start, len: 1 };
                 write += 1;
             } else {

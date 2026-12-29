@@ -270,6 +270,14 @@ pub fn square_root(a: f64) -> f64 {
     }
 }
 
+macro_rules! with_mode_ops {
+    ($mac:ident) => {
+        $mac! {
+            acos(x) asin(x) atan(x) atan2(y, x) cos(x) cosh(x) exp(x) ln(x) log10(x) sin(x) sinh(x) tan(x) tanh(x)
+        }
+    };
+}
+
 /// The functions whose results depend on the [`MathMode`](crate::MathMode): `math.sin` and its kin, and `^`.
 pub mod by_mode {
     use super::{det, math};
@@ -291,9 +299,7 @@ pub mod by_mode {
         )*};
     }
 
-    by_mode! {
-        acos(x) asin(x) atan(x) atan2(y, x) cos(x) cosh(x) exp(x) ln(x) log10(x) sin(x) sinh(x) tan(x) tanh(x)
-    }
+    with_mode_ops!(by_mode);
 }
 
 /// LuaJIT's 32-bit signed integer conversion: out-of-range and non-finite values become `i32::MIN`
@@ -604,96 +610,23 @@ fn power_of_two(exponent: i64) -> f64 {
 
 /// Numeric primitives and the platform's transcendental functions used by [`crate::MathMode::Native`].
 pub mod math {
+    macro_rules! f64_ops {
+        ($($name:ident($a:ident $(, $b:ident)?))*) => {$(
+            #[doc = concat!("`math.", stringify!($name), "`.")]
+            #[must_use]
+            pub fn $name($a: f64 $(, $b: f64)?) -> f64 {
+                $a.$name($($b)?)
+            }
+        )*};
+    }
+
     /// `a ^ b` using the platform's math routine.
     #[must_use]
     pub fn pow(a: f64, b: f64) -> f64 {
         a.powf(b)
     }
-    /// `math.floor`.
-    #[must_use]
-    pub fn floor(a: f64) -> f64 {
-        a.floor()
-    }
-    /// `math.ceil`.
-    #[must_use]
-    pub fn ceil(a: f64) -> f64 {
-        a.ceil()
-    }
-    /// `math.sqrt`.
-    #[must_use]
-    pub fn sqrt(a: f64) -> f64 {
-        a.sqrt()
-    }
-    /// `math.abs`.
-    #[must_use]
-    pub fn abs(a: f64) -> f64 {
-        a.abs()
-    }
-    /// `math.sin`.
-    #[must_use]
-    pub fn sin(a: f64) -> f64 {
-        a.sin()
-    }
-    /// `math.cos`.
-    #[must_use]
-    pub fn cos(a: f64) -> f64 {
-        a.cos()
-    }
-    /// `math.tan`.
-    #[must_use]
-    pub fn tan(a: f64) -> f64 {
-        a.tan()
-    }
-    /// `math.asin`.
-    #[must_use]
-    pub fn asin(a: f64) -> f64 {
-        a.asin()
-    }
-    /// `math.acos`.
-    #[must_use]
-    pub fn acos(a: f64) -> f64 {
-        a.acos()
-    }
-    /// `math.atan`.
-    #[must_use]
-    pub fn atan(a: f64) -> f64 {
-        a.atan()
-    }
-    /// `math.atan2`.
-    #[must_use]
-    pub fn atan2(y: f64, x: f64) -> f64 {
-        y.atan2(x)
-    }
-    /// `math.sinh`.
-    #[must_use]
-    pub fn sinh(a: f64) -> f64 {
-        a.sinh()
-    }
-    /// `math.cosh`.
-    #[must_use]
-    pub fn cosh(a: f64) -> f64 {
-        a.cosh()
-    }
-    /// `math.tanh`.
-    #[must_use]
-    pub fn tanh(a: f64) -> f64 {
-        a.tanh()
-    }
-    /// `math.exp`.
-    #[must_use]
-    pub fn exp(a: f64) -> f64 {
-        a.exp()
-    }
-    /// `math.log`.
-    #[must_use]
-    pub fn ln(a: f64) -> f64 {
-        a.ln()
-    }
-    /// `math.log10`.
-    #[must_use]
-    pub fn log10(a: f64) -> f64 {
-        a.log10()
-    }
+    f64_ops! { floor(a) ceil(a) sqrt(a) abs(a) }
+    with_mode_ops!(f64_ops);
     /// `math.fmod`: the remainder with the dividend's sign, as C's `fmod`.
     #[must_use]
     pub fn fmod(a: f64, b: f64) -> f64 {
