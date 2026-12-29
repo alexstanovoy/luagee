@@ -1379,7 +1379,8 @@ fn run_hot_loop<const FLAT: bool>(
                         hot_fill_stack(stack, first + given, needed);
                         let prev = frames.last_mut().expect("a running frame");
                         prev.pc = pc + 1;
-                        let (lua_chain, env_level) = (prev.lua_chain + 1, prev.env_level + 1);
+                        let (lua_chain, env_level, native_c_depth) =
+                            (prev.lua_chain + 1, prev.env_level + 1, prev.native_c_depth);
                         frames.push(Frame {
                             function: callee,
                             pc: 0,
@@ -1388,6 +1389,7 @@ fn run_hot_loop<const FLAT: bool>(
                             want: i32::from(results) - 1,
                             registers,
                             flags: 0,
+                            native_c_depth,
                             varargs: (0, 0),
                             metamethod: None,
                             lua_chain,
@@ -1435,7 +1437,8 @@ fn run_hot_loop<const FLAT: bool>(
                             hot_fill_stack(stack, first + given, needed);
                             let prev = frames.last_mut().expect("a running frame");
                             prev.pc = pc + 1;
-                            let (lua_chain, env_level) = (prev.lua_chain + 1, prev.env_level + 1);
+                            let (lua_chain, env_level, native_c_depth) =
+                                (prev.lua_chain + 1, prev.env_level + 1, prev.native_c_depth);
                             frames.push(Frame {
                                 function: callee,
                                 pc: 0,
@@ -1444,6 +1447,7 @@ fn run_hot_loop<const FLAT: bool>(
                                 want: i32::from(results) - 1,
                                 registers,
                                 flags: 0,
+                                native_c_depth,
                                 varargs: (0, 0),
                                 metamethod: None,
                                 lua_chain,

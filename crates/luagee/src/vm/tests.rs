@@ -5467,3 +5467,81 @@ fn tombstone_key_and_inline_cache_do_not_corrupt_table_after_65536_string_slot_r
         vec![Value::Boolean(true)]
     );
 }
+
+#[test]
+fn xpcall_handler_counts_failing_resumable_builtin_c_frame() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [193, 271],
+            random: 0,
+        },
+    )
+    .expect("state");
+    let script = br#"
+        local G = getfenv(0)
+        local function check_c_frame(name, f)
+            local env = setmetatable({ mark = name }, { __index = G })
+            setfenv(f, env)
+            local got2, got3, set3_ok
+            local ok = xpcall(f, function()
+                got2 = getfenv(2)
+                got3 = getfenv(3)
+                set3_ok = pcall(setfenv, 3, { hijacked = true })
+                return "handled"
+            end)
+            assert(not ok, name .. ": expected error")
+            assert(got2 == G, name .. ": level 2 must be failing C builtin")
+            assert(got3 == env, name .. ": level 3 must be Lua caller")
+            assert(not set3_ok, name .. ": setfenv(3) inside pcall must reject C builtin frame")
+            assert(getfenv(f) == env, name .. ": Lua caller env must remain intact")
+        end
+
+        -- Argument validation errors on all 8 resumable builtins + non-resumable controls.
+        check_c_frame("pcall_arg", function() local x = pcall() end)
+        check_c_frame("xpcall_arg0", function() local x = xpcall() end)
+        check_c_frame("xpcall_arg1", function() local x = xpcall(function() end, 123) end)
+        check_c_frame("tostring_arg", function() local x = tostring() end)
+        check_c_frame("gsub_arg", function() local x = string.gsub() end)
+        check_c_frame("sort_arg", function() local x = table.sort() end)
+        check_c_frame("foreach_arg", function() local x = table.foreach() end)
+        check_c_frame("foreachi_arg", function() local x = table.foreachi() end)
+        check_c_frame("move_arg", function() local x = table.move() end)
+        check_c_frame("rep_arg", function() local x = string.rep() end)
+        check_c_frame("error_call", function() error("boom") end)
+
+        -- Mid-run errors in resumable builtins (before continuation push and during continuation).
+        check_c_frame("gsub_bad_pat_sync", function() local x = string.gsub("a", "%", "x") end)
+        check_c_frame("gsub_bad_pat_fn", function() local x = string.gsub("a", "%", function() return "x" end) end)
+        check_c_frame("gsub_bad_repl_fn", function() local x = string.gsub("a", "a", function() return {} end) end)
+        check_c_frame("gsub_bad_repl_tbl", function() local x = string.gsub("a", "a", { a = {} }) end)
+        check_c_frame("gsub_bad_repl_type", function() local x = string.gsub("a", "a", true) end)
+        check_c_frame("sort_bad_order", function() local x = table.sort({ 3, 1, 2, 5, 4, 9, 7, 8, 6 }, function() return true end) end)
+        check_c_frame("sort_cmp_num_str", function() local x = table.sort({ 1, "x" }) end)
+        check_c_frame("sort_cmp_tables", function() local x = table.sort({ {}, {} }) end)
+        check_c_frame("tostring_noncallable", function() local x = tostring(setmetatable({}, { __tostring = 5 })) end)
+        check_c_frame("foreach_bad_fn", function() local x = table.foreach({ 1 }, 5) end)
+        check_c_frame("foreachi_bad_fn", function() local x = table.foreachi({ 1 }, 5) end)
+        check_c_frame("move_bad_dst", function() local x = table.move({ 1 }, 1, 1, 1, 5) end)
+        check_c_frame("concat_bad_elem", function() local x = table.concat({ {} }) end)
+        check_c_frame("format_bad_num", function() local x = string.format("%d", "x") end)
+        check_c_frame("next_bad_key", function() local x = next({}, "x") end)
+
+        -- VM error control: no C frame between handler and Lua caller.
+        local vm_f = function() local x = nil + 1 end
+        local vm_env = setmetatable({ mark = "vm_err" }, { __index = G })
+        setfenv(vm_f, vm_env)
+        local vm2
+        xpcall(vm_f, function()
+            vm2 = getfenv(2)
+            return "handled"
+        end)
+        assert(vm2 == vm_env, "VM error must expose Lua caller at level 2")
+        return true
+    "#;
+    assert_eq!(
+        lua.exec("xpcall_resumable_c_frame", script)
+            .expect("xpcall_resumable_c_frame"),
+        vec![Value::Boolean(true)]
+    );
+}

@@ -857,7 +857,8 @@ impl Vm {
         from_tail: bool,
     ) -> Result<Trampoline, LuaError> {
         self.stack.truncate(slot + 1 + count);
-        match builtin {
+        let conts_before = self.conts.len();
+        let result = match builtin {
             ResumableBuiltin::Pcall => self.start_protected(slot, count, want, site, false),
             ResumableBuiltin::Xpcall => self.start_protected(slot, count, want, site, true),
             ResumableBuiltin::Tostring => self.start_tostring(slot, count, want, site),
@@ -874,7 +875,13 @@ impl Vm {
             ResumableBuiltin::StringGsub => {
                 self.start_string_gsub(slot, count, want, site, from_tail)
             }
+        };
+        if matches!(result, Err(LuaError::Runtime(_))) && self.conts.len() == conts_before {
+            self.err_native_c_frames = self
+                .err_native_c_frames
+                .max(self.native_c_frames.saturating_add(1));
         }
+        result
     }
 
     #[inline(never)]
@@ -952,9 +959,12 @@ impl Vm {
                 self.stack.truncate(slot);
                 self.stack.push(handler);
                 self.stack.push(value);
+                let (_, resolved_count) = self
+                    .callable(slot, 1)
+                    .map_err(|e| self.locate_for_site(e, site))?;
                 return Ok(Trampoline::Dispatch {
                     slot,
-                    count: 1,
+                    count: resolved_count,
                     want,
                     site: CallSite::Native,
                     has_cont,
@@ -1046,7 +1056,7 @@ impl Vm {
             unreachable!("expected TableMove continuation")
         };
         let backward = self.stack[m.call_slot].is_truthy();
-        move_copy_range(
+        let copy_res = move_copy_range(
             self,
             m.source,
             m.destination,
@@ -1054,8 +1064,13 @@ impl Vm {
             m.last,
             m.target,
             backward,
-        )
-        .map_err(|e| self.locate_for_site(e, m.site))?;
+        );
+        if matches!(copy_res, Err(LuaError::Runtime(_))) {
+            self.err_native_c_frames = self
+                .err_native_c_frames
+                .max(self.native_c_frames.saturating_add(1));
+        }
+        copy_res.map_err(|e| self.locate_for_site(e, m.site))?;
         self.finish_builtin_results(m.slot, &[SlotVal::table(m.destination)], m.want)?;
         Ok(Trampoline::Drive)
     }

@@ -115,6 +115,7 @@ impl Vm {
         std::mem::swap(&mut thread.conts, &mut self.conts);
         std::mem::swap(&mut thread.cont_extra, &mut self.cont_extra);
         std::mem::swap(&mut thread.charged, &mut self.stack_charged);
+        std::mem::swap(&mut thread.native_c_frames, &mut self.native_c_frames);
         thread.top = self.top;
         // A coroutine traced before it ran has new values on its stack/continuations now: it is traced again (and
         // that is paid as tracing is), rather than its whole stack copied here at every switch.
@@ -130,6 +131,7 @@ impl Vm {
         std::mem::swap(&mut thread.cont_extra, &mut self.cont_extra);
         // Each coroutine's stack is counted on its own: what one grows is charged however large another's is.
         std::mem::swap(&mut thread.charged, &mut self.stack_charged);
+        std::mem::swap(&mut thread.native_c_frames, &mut self.native_c_frames);
         self.top = thread.top;
         self.current = to;
     }
@@ -284,6 +286,7 @@ impl Vm {
         let caller = std::mem::replace(&mut self.call_site, CallSite::None);
         let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, 0);
         let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, 0);
+        debug_assert_eq!(self.err_native_c_frames, 0);
         let result = match self.prepare_coroutine(status, args) {
             Ok(CoroutineEntry::Execute) => self.execute(),
             Ok(CoroutineEntry::Native(function, count)) => {
@@ -294,6 +297,7 @@ impl Vm {
             }
             Err(e) => Err(e),
         };
+        self.err_native_c_frames = 0;
         self.exec_frame_base = prev_frame_base;
         self.exec_cont_base = prev_cont_base;
         self.call_site = caller;

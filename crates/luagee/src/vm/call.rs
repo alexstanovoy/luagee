@@ -222,6 +222,7 @@ impl Vm {
         self.next_serial = serial;
         let previous_native_depth = self.native_depth;
         self.enter_native()?;
+        self.native_c_frames = self.native_c_frames.saturating_add(1);
         let previous_serial = std::mem::replace(&mut self.active_serial, serial);
         let caller = std::mem::replace(&mut self.call_site, site);
         self.stack.truncate(slot + 1 + count);
@@ -232,6 +233,10 @@ impl Vm {
             count,
         };
         let result = self.unwind_scope(|vm| f(vm, args));
+        if matches!(result, Err(LuaError::Runtime(_))) {
+            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
+        }
+        self.native_c_frames = self.native_c_frames.saturating_sub(1);
         self.native_depth = previous_native_depth;
         self.call_site = caller;
         self.active_serial = previous_serial;
@@ -290,6 +295,7 @@ impl Vm {
         self.next_serial = serial;
         let previous_native_depth = self.native_depth;
         self.enter_native()?;
+        self.native_c_frames = self.native_c_frames.saturating_add(1);
         let previous_serial = std::mem::replace(&mut self.active_serial, serial);
         let previous_host_depth = self.host_depth;
         self.host_depth += 1;
@@ -309,6 +315,10 @@ impl Vm {
                 .and(Err(LuaError::Runtime(thrown))),
             other => other,
         };
+        if matches!(result, Err(LuaError::Runtime(_))) {
+            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
+        }
+        self.native_c_frames = self.native_c_frames.saturating_sub(1);
         self.native_depth = previous_native_depth;
         self.call_site = caller;
         self.active_serial = previous_serial;
@@ -432,6 +442,7 @@ impl Vm {
         self.next_serial = serial;
         let previous_native_depth = self.native_depth;
         self.enter_native()?;
+        self.native_c_frames = self.native_c_frames.saturating_add(1);
         let previous_serial = std::mem::replace(&mut self.active_serial, serial);
         let previous_host_depth = self.host_depth;
         if is_host {
@@ -459,6 +470,10 @@ impl Vm {
                 .and(Err(LuaError::Runtime(thrown))),
             other => other,
         };
+        if matches!(result, Err(LuaError::Runtime(_))) {
+            self.err_native_c_frames = self.err_native_c_frames.max(self.native_c_frames);
+        }
+        self.native_c_frames = self.native_c_frames.saturating_sub(1);
         self.native_depth = previous_native_depth;
         self.call_site = caller;
         self.active_serial = previous_serial;
@@ -570,13 +585,9 @@ impl Vm {
         } else {
             self.c_conts_at_depth(frame_idx)
         };
-        let natives_below = if c_conts_below > 0 {
-            c_conts_below
-        } else if frame_idx > 0 && (flags & FRAME_BOUNDARY != 0) && metamethod.is_none() {
-            1
-        } else {
-            0
-        };
+        let prev_native_c_depth = self.frames.last().map_or(0, |prev| prev.native_c_depth);
+        let extra_natives = u32::from(self.native_c_frames.saturating_sub(prev_native_c_depth));
+        let natives_below = c_conts_below + extra_natives;
         let env_level = self.frames.last().map_or(0, |prev| prev.env_level) + natives_below + 1;
         self.frames.push(Frame {
             function,
@@ -586,6 +597,7 @@ impl Vm {
             want,
             registers,
             flags,
+            native_c_depth: self.native_c_frames,
             varargs,
             metamethod,
             lua_chain,
@@ -694,7 +706,12 @@ impl Vm {
         else {
             unreachable!("found a Protect continuation")
         };
-        let value = self.handle(handler, SlotVal::from_validated(thrown.value))?;
+        let err_c_frames = std::mem::replace(&mut self.err_native_c_frames, 0);
+        let saved_c_frames = self.native_c_frames;
+        self.native_c_frames = saved_c_frames.max(err_c_frames);
+        let value = self.handle(handler, SlotVal::from_validated(thrown.value));
+        self.native_c_frames = saved_c_frames;
+        let value = value?;
         self.frames.truncate(depth);
         self.unwind_conts_on_error(idx);
         self.finish_protected(slot, value, want)
@@ -757,6 +774,8 @@ impl Vm {
         let depth = self.frames.len();
         let cont_depth = self.conts.len();
         let native_depth = self.native_depth;
+        let native_c_frames = self.native_c_frames;
+        let saved_err_c_frames = std::mem::replace(&mut self.err_native_c_frames, 0);
         let stack = self.stack.len();
         self.check_active()?;
         let mut vm = self.root_guard();
@@ -766,16 +785,27 @@ impl Vm {
         let result = f(&mut vm);
         vm.check_active()?;
         match result {
-            Ok(value) => Ok(Ok(value)),
+            Ok(value) => {
+                vm.err_native_c_frames = saved_err_c_frames;
+                Ok(Ok(value))
+            }
             Err(LuaError::Runtime(thrown)) => {
+                let err_c_frames = std::mem::replace(&mut vm.err_native_c_frames, 0);
+                vm.native_c_frames = native_c_frames.max(err_c_frames);
                 let value = vm.handle_checked(handler, SlotVal::from_validated(thrown.value));
                 vm.frames.truncate(depth);
                 vm.unwind_conts_on_error(cont_depth);
                 vm.native_depth = native_depth;
+                vm.native_c_frames = native_c_frames;
+                vm.err_native_c_frames = saved_err_c_frames;
                 vm.stack.truncate(stack);
                 value.map(Err)
             }
-            Err(limit) => Err(limit),
+            Err(limit) => {
+                vm.native_c_frames = native_c_frames;
+                vm.err_native_c_frames = saved_err_c_frames;
+                Err(limit)
+            }
         }
     }
 

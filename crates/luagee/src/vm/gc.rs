@@ -2613,6 +2613,7 @@ mod tests {
             want: 1,
             registers: 1,
             flags: 0,
+            native_c_depth: 0,
             varargs: (0, 0),
             metamethod: None,
             lua_chain: 1,

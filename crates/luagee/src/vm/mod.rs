@@ -173,6 +173,8 @@ pub(crate) struct Frame {
     pub(crate) registers: u8,
     /// Packed `FRAME_*` flags; zero for ordinary Lua-to-Lua calls (fast-path return checks `flags == 0`).
     pub(crate) flags: u8,
+    /// Number of active non-resumable native C frames on this thread when this Lua frame was entered.
+    pub(crate) native_c_depth: u16,
     pub(crate) varargs: (usize, usize),
     /// Set when an instruction of the frame below set this function off as a metamethod handler: its caller is
     /// Lua code, which is where its errors at level 2 point.
@@ -287,6 +289,8 @@ pub(crate) struct ThreadState {
     pub(crate) top: usize,
     pub(crate) status: ThreadStatus,
     pub(crate) errored: bool,
+    /// Active non-resumable native C frames on this thread (for exact `getfenv`/`setfenv` levels).
+    pub(crate) native_c_frames: u16,
     /// Where a suspended coroutine's yield left its values and where the values a resume passes in go.
     pub(crate) pending: Option<Pending>,
     /// The native nesting when this coroutine was last resumed.
@@ -320,6 +324,7 @@ impl ThreadState {
             top: 0,
             status: ThreadStatus::Fresh,
             errored: false,
+            native_c_frames: 0,
             pending: None,
             depth: 0,
             cont_extra: 0,
@@ -627,6 +632,10 @@ pub struct Vm {
     pub(crate) tick_fuel: u64,
     pub(crate) native_depth: u32,
     pub(crate) host_depth: u32,
+    /// Active non-resumable native C frames on the running thread (swapped across coroutine switches).
+    pub(crate) native_c_frames: u16,
+    /// Deepest `native_c_frames` observed while unwinding an uncaught runtime error (preserved for `xpcall` handlers).
+    pub(crate) err_native_c_frames: u16,
     /// Cumulative logical Lua call depth of caller threads waiting on active coroutine resumes.
     pub(crate) resumed_depth: usize,
     /// Depth of active `__gc` finalizer invocations (prevents automatic GC steps from preempting a running finalizer).
@@ -1227,6 +1236,8 @@ impl Vm {
             tick_fuel: limits.fuel_per_tick,
             native_depth: 0,
             host_depth: 0,
+            native_c_frames: 0,
+            err_native_c_frames: 0,
             resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
@@ -1309,6 +1320,8 @@ impl Vm {
             tick_fuel: 0,
             native_depth: 0,
             host_depth: 0,
+            native_c_frames: 0,
+            err_native_c_frames: 0,
             resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
@@ -1717,19 +1730,17 @@ impl Vm {
             CallSite::Call { .. } | CallSite::Meta { .. } | CallSite::Tail => {}
             CallSite::Native | CallSite::None => {
                 let top_c_conts = self.c_conts_at_depth(frame_count) as usize;
-                if top_c_conts > 0 {
-                    if remaining <= top_c_conts {
+                let top_native_depth = self.frames.last().map_or(0, |f| f.native_c_depth);
+                let top_natives = self
+                    .native_c_frames
+                    .saturating_sub(top_native_depth)
+                    .saturating_sub(1) as usize;
+                let total_top_c = top_c_conts + top_natives;
+                if total_top_c > 0 {
+                    if remaining <= total_top_c {
                         return Some(EnvTarget::Native);
                     }
-                    remaining -= top_c_conts;
-                } else {
-                    let thread_base_depth = self.heap.threads.get(self.current).depth;
-                    if self.native_depth > thread_base_depth + 1 {
-                        if remaining == 1 {
-                            return Some(EnvTarget::Native);
-                        }
-                        remaining -= 1;
-                    }
+                    remaining -= total_top_c;
                 }
             }
         }
@@ -2111,6 +2122,7 @@ impl Vm {
     /// Truncates `self.conts` to `len` during error unwinding, notifying missing-read observers on unwound
     /// `__index` continuations and refunding all continuation extra heap bytes.
     pub(crate) fn unwind_conts_on_error(&mut self, len: usize) {
+        self.err_native_c_frames = 0;
         while self.conts.len() > len {
             if let Some(cont) = self.pop_cont() {
                 cont.report_missing_on_error(self);

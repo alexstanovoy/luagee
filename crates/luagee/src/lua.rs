@@ -45,6 +45,8 @@ impl Drop for CallScope<'_> {
         self.vm.unwind_conts_on_error(0);
         self.vm.native_depth = 0;
         self.vm.host_depth = 0;
+        self.vm.native_c_frames = 0;
+        self.vm.err_native_c_frames = 0;
         self.vm.resumed_depth = 0;
         self.vm.finalizer_depth = 0;
         self.vm.active_serial = 0;
