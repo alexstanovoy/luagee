@@ -945,11 +945,19 @@ fn module(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     };
     let mut vm = vm.root_guard();
     vm.push_root(SlotVal::table(table))?;
-    if vm.get_field(table, "_NAME")?.is_nil() {
-        vm.set_field(table, "_M", SlotVal::table(table))?;
-        vm.set_field(table, "_NAME", SlotVal::string(name))?;
+    vm.push_root(SlotVal::string(name))?;
+    let name_key = SlotVal::string(vm.intern_bytes(b"_NAME")?);
+    vm.push_root(name_key)?;
+    if vm.index(SlotVal::table(table), name_key)?.is_nil() {
+        let m_key = SlotVal::string(vm.intern_bytes(b"_M")?);
+        vm.push_root(m_key)?;
+        vm.set_index(SlotVal::table(table), m_key, SlotVal::table(table))?;
+        vm.set_index(SlotVal::table(table), name_key, SlotVal::string(name))?;
         let package = vm.intern_string_value(module_package_prefix(&name_bytes))?;
-        vm.set_field(table, "_PACKAGE", package)?;
+        vm.push_root(package)?;
+        let pkg_key = SlotVal::string(vm.intern_bytes(b"_PACKAGE")?);
+        vm.push_root(pkg_key)?;
+        vm.set_index(SlotVal::table(table), pkg_key, package)?;
     }
     if let Some(frame) = vm.frames.last() {
         let f = frame.function;

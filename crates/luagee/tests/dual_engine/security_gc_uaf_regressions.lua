@@ -50,6 +50,65 @@ package.preload[tostring(987654321)] = function(modname)
 end
 assert(require(987654321) == "ok")
 
+-- 4b. module() with option callback clearing every reference (package.loaded, _G, caller env)
+--     and collecting before the second option callback receives the module table.
+do
+    local G = _G
+    local seen_second = nil
+    local run_mod
+    run_mod = function()
+        local function opt1(t)
+            G.package.loaded["uaf_opt_mod"] = nil
+            G["uaf_opt_mod"] = nil
+            G.setfenv(run_mod, G)
+            t = nil
+            G.collectgarbage("collect")
+            local churn = {}
+            for i = 1, 64 do
+                churn[i] = { dead_slot_refill = i }
+            end
+        end
+        local function opt2(t)
+            seen_second = t._NAME
+            t.after_gc = 99
+        end
+        G.module("uaf_opt_mod", opt1, opt2)
+    end
+    run_mod()
+    assert(seen_second == "uaf_opt_mod", "expected uaf_opt_mod, got " .. tostring(seen_second))
+end
+
+-- 4c. module() where __index / __newindex unroots the module table and collects mid-init.
+do
+    local G = _G
+    local saved = nil
+    local mt = {
+        __index = function(t, k)
+            G.package.loaded["uaf_meta_mod"] = nil
+            t = nil
+            G.collectgarbage("collect")
+            local churn = {}
+            for i = 1, 64 do
+                churn[i] = { refill = i }
+            end
+            return nil
+        end,
+        __newindex = function(t, k, v)
+            G.rawset(t, k, v)
+            if k == "_M" then
+                saved = t
+                G.collectgarbage("collect")
+            end
+        end,
+    }
+    G.package.loaded["uaf_meta_mod"] = G.setmetatable({}, mt)
+    local function run_meta_mod()
+        G.module("uaf_meta_mod")
+    end
+    run_meta_mod()
+    assert(saved ~= nil and G.rawget(saved, "_NAME") == "uaf_meta_mod")
+end
+
 -- 5. Near-cap live heap with incremental garbage churn.
 local live = {}
 local block = string.rep("x", 1024)

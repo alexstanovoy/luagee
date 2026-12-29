@@ -420,14 +420,16 @@ fn require(vm: &mut Vm, a: Args) -> R<usize> {
 fn module(vm: &mut Vm, a: Args) -> R<usize> {
     let name = vm.check_str(a, 0)?;
     let table = vm.module(name, Site::NONE)?;
-    if let Some(f) = vm.innermost() {
-        vm.funcs[f.at()].env = table.at() as u32;
-    }
-    for i in 1..a.n {
-        vm.pay(1_u64)?;
-        vm.native_invoke(vm.arg(a, i), &[table])?;
-    }
-    Ok(0)
+    vm.holding(&[table], |vm, _| {
+        if let Some(f) = vm.innermost() {
+            vm.funcs[f.at()].env = table.at() as u32;
+        }
+        for i in 1..a.n {
+            vm.pay(1_u64)?;
+            vm.native_invoke(vm.arg(a, i), &[table])?;
+        }
+        Ok(0)
+    })
 }
 
 #[cfg(test)]

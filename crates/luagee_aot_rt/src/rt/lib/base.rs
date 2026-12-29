@@ -348,17 +348,18 @@ impl Vm {
         site: &super::super::Site,
     ) -> R<()> {
         self.with_c(|vm| {
-            let mut keep = Vec::with_capacity(options.len() + 2);
+            let mut keep = Vec::with_capacity(options.len() + 3);
             keep.push(me);
+            keep.push(name);
             keep.push(NIL);
             keep.extend_from_slice(options);
             vm.holding(&keep, |vm, held| {
                 let made = vm.module(name, site)?;
-                vm.stack[held + 1] = made;
+                vm.stack[held + 2] = made;
                 vm.funcs[me.at()].env = made.at() as u32;
                 for i in 0..options.len() {
                     vm.pay(1_u64)?;
-                    let option = vm.stack[held + 2 + i];
+                    let option = vm.stack[held + 3 + i];
                     vm.native_invoke(option, &[made])?;
                 }
                 Ok(())

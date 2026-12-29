@@ -30,7 +30,7 @@ impl Vm {
     /// Notes where a value is about to be stored, for as long as somebody wants to know.
     #[inline(always)]
     pub(super) fn storing_at(&mut self, site: &Site) {
-        if self.x.explaining.is_on() {
+        if self.x.explaining.is_on() && site.line != 0 {
             self.trace_here(site);
         }
     }

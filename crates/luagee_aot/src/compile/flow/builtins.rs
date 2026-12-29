@@ -870,17 +870,23 @@ impl Flow<'_> {
         for c in parents {
             table.join(&Ty::obj(c as Obj));
         }
+        self.set_own(lib::LOADED.at(), &Ty::string(&name), &table, e.id);
+        self.get_field(&table, &Name::from(&b"_NAME"[..]), e.id);
+        for (field, ty) in [
+            ("_M", table.clone()),
+            ("_NAME", Ty::string(&name)),
+            ("_PACKAGE", Ty::STR),
+        ] {
+            self.set_key(
+                &table,
+                &Ty::string(&Name::from(field.as_bytes())),
+                &ty,
+                e.id,
+            );
+        }
         for class in self.classes_of(&table) {
-            for (field, ty) in [
-                ("_M", table.clone()),
-                ("_NAME", Ty::string(&name)),
-                ("_PACKAGE", Ty::STR),
-            ] {
-                self.set_own(class, &Ty::string(&Name::from(field.as_bytes())), &ty, e.id);
-            }
             self.classes[class].dynamic = true;
         }
-        self.set_own(lib::LOADED.at(), &Ty::string(&name), &table, e.id);
         self.join(self.infos[self.cur].env, &table);
         for option in given.vals.iter().skip(1) {
             self.call(option, &Many::one(table.clone()), e.id, true);

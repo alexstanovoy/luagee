@@ -222,9 +222,13 @@ impl Vm {
 
     /// `module(name)`: the module's table, made and named if there is none.
     pub fn module(&mut self, name: Value, site: &Site) -> R<Value> {
-        if !name.is_str() {
+        let name = if name.is_str() {
+            name
+        } else if name.is_num() {
+            self.num_to_str(name.f())?
+        } else {
             return Err(self.arg_error(0, format!("string expected, got {}", name.type_name())));
-        }
+        };
         self.pay(luagee_core::fuel::base_module_name(self.str_len(name)))?;
         let mut t = self.get(lib::LOADED, name);
         if !t.is_table() {
@@ -247,17 +251,22 @@ impl Vm {
             }
             self.put_any(lib::LOADED, name, t)?;
         }
-        let key = self.str(b"_NAME");
-        if self.index(t, key, site)? == NIL {
-            let text = self.str_bytes(name);
-            let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
-            let package = self.str(&text[..package]);
-            for (field, value) in [("_M", t), ("_NAME", name), ("_PACKAGE", package)] {
-                let field = self.str(field.as_bytes());
-                self.put_any(t, field, value)?;
+        self.holding(&[name, t, NIL], |vm, held| {
+            let key = vm.str(b"_NAME");
+            if vm.index(t, key, site)? == NIL {
+                let m_key = vm.str(b"_M");
+                vm.set_index_slow(t, m_key, t, site)?;
+                let name_key = vm.str(b"_NAME");
+                vm.set_index_slow(t, name_key, name, site)?;
+                let text = vm.str_bytes(name);
+                let package = text.iter().rposition(|b| *b == b'.').map_or(0, |at| at + 1);
+                let package = vm.str(&text[..package]);
+                vm.stack[held + 2] = package;
+                let pkg_key = vm.str(b"_PACKAGE");
+                vm.set_index_slow(t, pkg_key, package, site)?;
             }
-        }
-        Ok(t)
+            Ok(t)
+        })
     }
 
     /// `setfenv(1, env)` of the function that asks.
