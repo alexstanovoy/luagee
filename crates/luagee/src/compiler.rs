@@ -420,44 +420,56 @@ impl Compiler<'_> {
         self.emit(Op::jump(0))
     }
 
+    fn loop_back_offset(here: usize, target: usize) -> Option<i32> {
+        let offset = target as i128 - (here as i128 + 2);
+        i32::try_from(offset).ok()
+    }
+
     /// Points the jump at `from` to `to`.
-    fn patch(&mut self, from: usize, to: usize) {
+    fn patch(&mut self, from: usize, to: usize) -> Compile<()> {
+        let line = self.f().line;
         let code = &mut self.f().code;
         match code[from].op() {
             OP_JUMP => {
-                let offset = to as i64 - from as i64 - 1;
-                assert!(
-                    (-(1 << 23)..(1 << 23)).contains(&offset),
-                    "jump offset exceeds 24-bit signed range"
-                );
+                let offset = to as i128 - from as i128 - 1;
+                if !(-(1i128 << 23)..(1i128 << 23)).contains(&offset) {
+                    return Err(self.syntax(line, "control structure too long"));
+                }
                 code[from] = Op::jump(offset as i32);
             }
             OP_FORPREP => {
-                let offset = to as i64 - from as i64 - 2;
-                let offset =
-                    i32::try_from(offset).expect("a function shorter than 2^31 instructions");
+                let offset = to as i128 - from as i128 - 2;
+                let Ok(offset) = i32::try_from(offset) else {
+                    return Err(self.syntax(line, "control structure too long"));
+                };
                 code[from + 1] = Op::aux(offset as u32);
             }
             other => unreachable!("patching opcode {other}"),
         }
+        Ok(())
     }
 
-    fn emit_loop_back(&mut self, op_short: u8, op_long: u8, a: u8, target: usize) {
+    fn emit_loop_back(&mut self, op_short: u8, op_long: u8, a: u8, target: usize) -> Compile<()> {
         let here = self.pc();
         let back = (here + 1) - target;
         if let Ok(d) = u16::try_from(back) {
             self.emit(Op::ad(op_short, a, d));
         } else {
-            let offset = (target as i64 - (here as i64 + 2)) as i32;
+            let line = self.f().line;
+            let Some(offset) = Self::loop_back_offset(here, target) else {
+                return Err(self.syntax(line, "control structure too long"));
+            };
             self.emit_aux(Op::a_only(op_long, a), offset as u32);
         }
+        Ok(())
     }
 
-    fn patch_here(&mut self, jumps: Vec<usize>) {
+    fn patch_here(&mut self, jumps: Vec<usize>) -> Compile<()> {
         let here = self.pc();
         for jump in jumps {
-            self.patch(jump, here);
+            self.patch(jump, here)?;
         }
+        Ok(())
     }
 
     fn alloc(&mut self, count: u32) -> Compile<u8> {
@@ -802,7 +814,7 @@ impl Compiler<'_> {
         f.free = block.free;
         let breaks = block.breaks;
         if block.is_loop {
-            self.patch_here(breaks);
+            self.patch_here(breaks)?;
         } else if !breaks.is_empty() {
             // A break inside a non-loop block belongs to the loop around it.
             let outer = self
@@ -846,7 +858,7 @@ impl Compiler<'_> {
             let parent = self.f().blocks.last_mut().expect("an enclosing block");
             if let Some(&pc) = parent.labels.get(&name) {
                 for goto in list {
-                    self.patch(goto.jump, pc);
+                    self.patch(goto.jump, pc)?;
                 }
                 continue;
             }
@@ -903,8 +915,8 @@ impl Compiler<'_> {
                 let plan = self.fuel_analyzer.block_plan(body);
                 self.statements_with_plan(body, &plan, Some(plan.entry_weight))?;
                 let back = self.jump();
-                self.patch(back, start);
-                self.patch_here(exits);
+                self.patch(back, start)?;
+                self.patch_here(exits)?;
                 self.end_block()
             }
             Statement::Repeat { body, condition } => {
@@ -921,7 +933,7 @@ impl Compiler<'_> {
                 self.emit_fuel(ast_fuel::expr_cost(condition));
                 let again = self.jump_if(condition, false)?;
                 for jump in again {
-                    self.patch(jump, start);
+                    self.patch(jump, start)?;
                 }
                 self.end_block()?;
                 self.end_block()
@@ -937,7 +949,7 @@ impl Compiler<'_> {
                     if i + 1 < arms.len() || otherwise.is_some() || else_diff > 0 {
                         escapes.push(self.jump());
                     }
-                    self.patch_here(skip);
+                    self.patch_here(skip)?;
                     if else_diff > 0 {
                         self.emit_fuel(else_diff);
                     }
@@ -946,7 +958,7 @@ impl Compiler<'_> {
                     let plan = self.fuel_analyzer.block_plan(block);
                     self.block_with_plan(block, &plan, None, false, false)?;
                 }
-                self.patch_here(escapes);
+                self.patch_here(escapes)?;
                 Ok(())
             }
             Statement::NumericFor {
@@ -1014,7 +1026,7 @@ impl Compiler<'_> {
             .get(name)
             .copied();
         if let Some(pc) = target {
-            self.patch(jump, pc);
+            self.patch(jump, pc)?;
             return Ok(());
         }
         let active = self.f().locals.len();
@@ -1066,7 +1078,7 @@ impl Compiler<'_> {
                 );
                 return Err(self.syntax(goto.line, message));
             }
-            self.patch(goto.jump, pc);
+            self.patch(goto.jump, pc)?;
         }
         self.f()
             .blocks
@@ -1111,12 +1123,12 @@ impl Compiler<'_> {
         self.block_with_plan(body, &plan, None, false, false)?;
         self.f().line = line;
         if step.is_none() {
-            self.emit_loop_back(OP_FORLOOP1, OP_FORLOOP1_LONG, base, body_start);
+            self.emit_loop_back(OP_FORLOOP1, OP_FORLOOP1_LONG, base, body_start)?;
         } else {
-            self.emit_loop_back(OP_FORLOOP, OP_FORLOOP_LONG, base, body_start);
+            self.emit_loop_back(OP_FORLOOP, OP_FORLOOP_LONG, base, body_start)?;
         }
         let after_loop = self.pc();
-        self.patch(prep, after_loop);
+        self.patch(prep, after_loop)?;
         self.end_block()?;
         self.set_free(u32::from(base));
         Ok(())
@@ -1149,13 +1161,13 @@ impl Compiler<'_> {
         for local in &f.locals[f.locals.len() - names.len()..] {
             f.infos[local.info].end = call;
         }
-        self.patch(to_call, call);
+        self.patch(to_call, call)?;
         self.f().line = call_line;
         self.emit_fuel(ast_fuel::GENERIC_FOR_STEP_COST);
         let f = self.alloc(3)?;
         self.set_free(u32::from(f));
         self.emit(Op::ab(OP_FOREACH_CALL, base, names.len() as u8));
-        self.emit_loop_back(OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, base, body_start);
+        self.emit_loop_back(OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, base, body_start)?;
         self.end_block()?;
         self.set_free(u32::from(base));
         Ok(())
@@ -1578,7 +1590,7 @@ impl Compiler<'_> {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let jumps = self.jump_if(e, true)?;
                     self.emit(Op::abc(OP_LOADBOOL, reg, 0, 1));
-                    self.patch_here(jumps);
+                    self.patch_here(jumps)?;
                     self.emit(Op::abc(OP_LOADBOOL, reg, 1, 0));
                 }
                 _ => self.arith_to_reg(e, reg)?,
@@ -1786,7 +1798,7 @@ impl Compiler<'_> {
             self.emit_fuel(ast_fuel::expr_cost(right));
             self.expr_to_reg(right, target)?;
         }
-        self.patch_here(ends);
+        self.patch_here(ends)?;
         if target != reg {
             self.emit(Op::ab(OP_MOVE, reg, target));
         }
@@ -1842,7 +1854,7 @@ impl Compiler<'_> {
                 self.f().line = last.line;
                 self.emit_fuel(ast_fuel::expr_cost(last));
                 out.extend(self.jump_if(last, when)?);
-                self.patch_here(past);
+                self.patch_here(past)?;
                 out
             }
             ExprKind::Binary(
@@ -2095,6 +2107,82 @@ mod tests {
         compiler.emit_set_global(0, long);
         assert!(compiler.method_setup(0, 0, b"method").is_ok());
         assert_eq!(compiler.f().sites.len(), 1);
+    }
+
+    #[test]
+    fn jump_and_forprep_offset_overflow_returns_syntax_error_instead_of_panicking() {
+        let mut heap = Heap::new(1 << 24, [17, 19], 1);
+        let source = heap.intern(b"test").unwrap();
+        let mut compiler = Compiler {
+            heap: &mut heap,
+            functions: vec![FunctionState::new(false, 1)],
+            scope: ScopeIndex::new(),
+            captured: Vec::new(),
+            declared: 0,
+            chunk: "test".into(),
+            source,
+            depth: 0,
+            max_depth: 100,
+            max_upvalues: 60,
+            charged_protos: 0,
+            fuel_analyzer: FuelAnalyzer::new(),
+        };
+
+        // OP_JUMP: exact 24-bit signed maximum succeeds; one past it returns syntax error and leaves code unchanged.
+        let j = compiler.jump();
+        assert!(compiler.patch(j, j + (1 << 23)).is_ok());
+        assert_eq!(compiler.f().code[j].sbx24(), (1 << 23) - 1);
+        let err = compiler
+            .patch(j, j + 1 + (1 << 23))
+            .expect_err("24-bit positive jump overflow must fail cleanly");
+        assert!(
+            matches!(
+                &err,
+                ParseError::Syntax(msg) if msg.message.contains("control structure too long")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(compiler.f().code[j].sbx24(), (1 << 23) - 1);
+
+        // OP_FORPREP: exact 32-bit signed maximum succeeds; one past it returns syntax error.
+        let prep = compiler.emit_aux(Op::a_only(OP_FORPREP, 0), 0);
+        assert!(compiler.patch(prep, prep + 2 + i32::MAX as usize).is_ok());
+        assert_eq!(compiler.f().code[prep + 1].0 as i32, i32::MAX);
+        let err = compiler
+            .patch(prep, prep + 2 + i32::MAX as usize + 1)
+            .expect_err("32-bit OP_FORPREP overflow must fail cleanly");
+        assert!(
+            matches!(
+                &err,
+                ParseError::Syntax(msg) if msg.message.contains("control structure too long")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // OP_JUMP: exact 24-bit signed minimum (-(1 << 23)) succeeds; one further back fails and leaves code unchanged.
+        let min_from = (1 << 23) - 1;
+        let underflow_from = 1 << 23;
+        compiler.f().code.resize(underflow_from + 1, Op::jump(0));
+        assert!(compiler.patch(min_from, 0).is_ok());
+        assert_eq!(compiler.f().code[min_from].sbx24(), -(1 << 23));
+        let err = compiler
+            .patch(underflow_from, 0)
+            .expect_err("24-bit negative jump overflow must fail cleanly");
+        assert!(
+            matches!(
+                &err,
+                ParseError::Syntax(msg) if msg.message.contains("control structure too long")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(compiler.f().code[underflow_from].sbx24(), 0);
+
+        // Long loop-back offset: i32::MIN succeeds; one further back is rejected instead of wrapping.
+        assert_eq!(
+            Compiler::loop_back_offset((i32::MAX as usize) - 1, 0),
+            Some(i32::MIN)
+        );
+        assert_eq!(Compiler::loop_back_offset(i32::MAX as usize, 0), None);
     }
 
     #[test]
