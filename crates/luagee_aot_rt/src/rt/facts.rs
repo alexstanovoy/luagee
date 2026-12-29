@@ -751,6 +751,142 @@ struct Field {
     slot: usize,
 }
 
+/// Resolved non-array order of a slotted table, borrowed once per traversal so walking positions
+/// avoids repeating watching/layout/`orders` lookups on every slot.
+enum SlottedOrder<'a> {
+    /// Non-watching mode: all layout slots `0..names.len()`, followed by `table.entries()`.
+    Layout,
+    /// Watching mode with canonical order prefix `orders[layout][..prefix]`.
+    Canonical(&'a [u16]),
+    /// Watching mode with inline compact slot order.
+    Compact(CompactOrder),
+    /// Watching mode with heap-allocated large order (`entries`, `slots`, `hashes`).
+    Large(&'a TableOrder),
+    /// Watching mode with `has_custom_order()` set but no order map entry.
+    Empty,
+}
+
+/// Borrowed view of a slotted table's non-array entries with its order resolved once.
+struct SlottedEntries<'a> {
+    table: &'a super::table::Table,
+    names: &'a [Value],
+    /// Global static slots when `t == GLOBALS`, or `None` to read from `table.slot(s)`.
+    globals: Option<&'a [Value]>,
+    seed: super::Seed,
+    order: SlottedOrder<'a>,
+}
+
+impl<'a> SlottedEntries<'a> {
+    #[inline(always)]
+    fn slot_val(&self, slot: usize) -> Value {
+        match self.globals {
+            Some(globals) => globals[slot],
+            None => self.table.slot(slot),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self.order {
+            SlottedOrder::Layout => self.names.len() + self.table.hash_len as usize,
+            SlottedOrder::Canonical(canonical) => canonical.len(),
+            SlottedOrder::Compact(c) => c.len as usize,
+            SlottedOrder::Large(order) => order.entries.len(),
+            SlottedOrder::Empty => 0,
+        }
+    }
+
+    #[inline]
+    fn non_dead_len(&self) -> usize {
+        match self.order {
+            SlottedOrder::Large(order) => order.slots.len() + order.hashes.len(),
+            _ => self.len(),
+        }
+    }
+
+    fn position_of(&self, vm: &Vm, key: Value) -> Option<usize> {
+        match self.order {
+            SlottedOrder::Layout => {
+                if let Some(slot) = self.names.iter().position(|&n| n == key) {
+                    return Some(slot);
+                }
+                self.table
+                    .find(key, self.seed)
+                    .map(|at| self.names.len() + at)
+            }
+            SlottedOrder::Canonical(canonical) => vm
+                .slot_of(self.table.layout, key)
+                .and_then(|s| canonical.iter().position(|&c| c as usize == s)),
+            SlottedOrder::Compact(c) => vm
+                .slot_of(self.table.layout, key)
+                .and_then(|s| c.position_of(s)),
+            SlottedOrder::Large(order) => match vm.slot_of(self.table.layout, key) {
+                Some(slot) => order.slots.get(&(slot as u32)).copied(),
+                None => order.hashes.get(&key).copied(),
+            },
+            SlottedOrder::Empty => None,
+        }
+    }
+
+    /// Visits every position in `start..self.len()` in exact order, passing `(pos, Some((k, v)))`
+    /// for live/nil entries and `(pos, None)` for dead placeholders (`OrderKey::Dead`).
+    #[inline(always)]
+    fn try_for_each_from<B>(
+        &self,
+        start: usize,
+        mut f: impl FnMut(usize, Option<(Value, Value)>) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        match self.order {
+            SlottedOrder::Layout => {
+                let n = self.names.len();
+                for (pos, &name) in self.names.iter().enumerate().skip(start) {
+                    f(pos, Some((name, self.slot_val(pos))))?;
+                }
+                let hash_start = start.saturating_sub(n);
+                for (offset, entry) in self.table.entries().iter().enumerate().skip(hash_start) {
+                    f(n + offset, Some((entry.key, entry.value)))?;
+                }
+            }
+            SlottedOrder::Canonical(canonical) => {
+                if let Some(slice) = canonical.get(start..) {
+                    for (offset, &slot) in slice.iter().enumerate() {
+                        let s = slot as usize;
+                        f(start + offset, Some((self.names[s], self.slot_val(s))))?;
+                    }
+                }
+            }
+            SlottedOrder::Compact(c) => {
+                for pos in start..c.len as usize {
+                    let s = c.slot_at(pos);
+                    f(pos, Some((self.names[s], self.slot_val(s))))?;
+                }
+            }
+            SlottedOrder::Large(order) => {
+                let (table, names, seed) = (self.table, self.names, self.seed);
+                if let Some(slice) = order.entries.get(start..) {
+                    for (offset, &entry) in slice.iter().enumerate() {
+                        let pos = start + offset;
+                        match entry {
+                            OrderKey::Slot(s) => {
+                                let s = s as usize;
+                                f(pos, Some((names[s], self.slot_val(s))))?;
+                            }
+                            OrderKey::Hash(k) => {
+                                f(pos, Some((k, table.hashed(k, seed))))?;
+                            }
+                            OrderKey::Dead => {
+                                f(pos, None)?;
+                            }
+                        }
+                    }
+                }
+            }
+            SlottedOrder::Empty => {}
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
 #[derive(Debug, Default)]
 struct FunctionFacts {
     flags: usize,
@@ -1976,73 +2112,33 @@ impl Vm {
         table.arr.len() + ordered.max(table.hash_len as usize)
     }
 
-    /// Number of non-array ordered entry positions in a slotted table.
-    fn slotted_entry_len(&self, t: Value) -> usize {
-        let table = &self.tables[t.at()];
-        if !self.is_watching() {
-            self.x.program.layouts[table.layout as usize].len() + table.hash_len as usize
-        } else if table.has_custom_order() {
-            self.x.orders.get(t.at()).map_or(0, OrderState::len)
+    /// Resolves a slotted table's non-array order once for traversal.
+    fn slotted_entries(&self, t: Value) -> SlottedEntries<'_> {
+        let idx = t.at();
+        let table = &self.tables[idx];
+        let layout = table.layout as usize;
+        let names = self.x.program.layouts[layout];
+        let globals = (t == GLOBALS).then(|| {
+            let first = self.x.program.first_global;
+            &self.s[first..first + names.len()]
+        });
+        let order = if !self.is_watching() {
+            SlottedOrder::Layout
+        } else if !table.has_custom_order() {
+            SlottedOrder::Canonical(&self.x.program.orders[layout][..table.order_prefix()])
         } else {
-            table.order_prefix()
-        }
-    }
-
-    /// Non-array entry at ordered position `pos` (`0..self.slotted_entry_len(t)`) of a slotted table.
-    /// Returns `None` for dead placeholders (`OrderKey::Dead`) that still occupy an order slot.
-    fn slotted_entry_at(&self, t: Value, pos: usize) -> Option<(Value, Value)> {
-        let table = &self.tables[t.at()];
-        let names = self.x.program.layouts[table.layout as usize];
-        if !self.is_watching() {
-            return Some(if pos < names.len() {
-                (names[pos], self.in_slot(t, pos))
-            } else {
-                let e = table.entries()[pos - names.len()];
-                (e.key, e.value)
-            });
-        }
-        if !table.has_custom_order() {
-            let s = self.x.program.orders[table.layout as usize][pos] as usize;
-            return Some((names[s], self.in_slot(t, s)));
-        }
-        match self.x.orders.get(t.at())? {
-            OrderState::Compact(c) => {
-                let s = c.slot_at(pos);
-                Some((names[s], self.in_slot(t, s)))
+            match self.x.orders.get(idx) {
+                Some(OrderState::Compact(c)) => SlottedOrder::Compact(*c),
+                Some(OrderState::Large(o)) => SlottedOrder::Large(o),
+                None => SlottedOrder::Empty,
             }
-            OrderState::Large(order) => match order.entries[pos] {
-                OrderKey::Slot(s) => Some((names[s as usize], self.in_slot(t, s as usize))),
-                OrderKey::Hash(k) => Some((k, table.hashed(k, self.seed))),
-                OrderKey::Dead => None,
-            },
-        }
-    }
-
-    /// Position of non-array `key` within a slotted table's ordered entry sequence.
-    fn slotted_position_of(&self, t: Value, key: Value) -> Option<usize> {
-        let table = &self.tables[t.at()];
-        let names = self.x.program.layouts[table.layout as usize];
-        if !self.is_watching() {
-            if let Some(slot) = names.iter().position(|&n| n == key) {
-                return Some(slot);
-            }
-            return table.find(key, self.seed).map(|at| names.len() + at);
-        }
-        if !table.has_custom_order() {
-            let prefix = table.order_prefix();
-            let canonical = self.x.program.orders[table.layout as usize];
-            return self
-                .slot_of(table.layout, key)
-                .and_then(|s| canonical[..prefix].iter().position(|&c| c as usize == s));
-        }
-        match self.x.orders.get(t.at())? {
-            OrderState::Compact(c) => self
-                .slot_of(table.layout, key)
-                .and_then(|s| c.position_of(s)),
-            OrderState::Large(o) => match self.slot_of(table.layout, key) {
-                Some(slot) => o.slots.get(&(slot as u32)).copied(),
-                None => o.hashes.get(&key).copied(),
-            },
+        };
+        SlottedEntries {
+            table,
+            names,
+            globals,
+            seed: self.seed,
+            order,
         }
     }
 
@@ -2057,16 +2153,19 @@ impl Vm {
         visited: &mut usize,
         limit: usize,
     ) -> Option<bool> {
-        for pos in 0..self.slotted_entry_len(t) {
+        match self.slotted_entries(t).try_for_each_from(0, |_, entry| {
             if *visited == limit {
-                return None;
+                return std::ops::ControlFlow::Break(None);
             }
             *visited += 1;
-            if self.slotted_entry_at(t, pos).is_some_and(|(_, v)| v != NIL) {
-                return Some(true);
+            if entry.is_some_and(|(_, v)| v != NIL) {
+                return std::ops::ControlFlow::Break(Some(true));
             }
+            std::ops::ControlFlow::Continue(())
+        }) {
+            std::ops::ControlFlow::Break(res) => res,
+            std::ops::ControlFlow::Continue(()) => Some(false),
         }
-        Some(false)
     }
 
     /// All non-array entries (slotted and hash) of a slotted table in exact runtime insertion order.
@@ -2075,9 +2174,15 @@ impl Vm {
         if !table.has_slots() {
             return table.entries().iter().map(|e| (e.key, e.value)).collect();
         }
-        (0..self.slotted_entry_len(t))
-            .filter_map(|pos| self.slotted_entry_at(t, pos))
-            .collect()
+        let entries = self.slotted_entries(t);
+        let mut out = Vec::with_capacity(entries.non_dead_len());
+        let _ = entries.try_for_each_from::<()>(0, |_, entry| {
+            if let Some(kv) = entry {
+                out.push(kv);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        out
     }
 
     /// The key and value after `key` in a table that has fields in slots: exact insertion order, invalid-key
@@ -2087,42 +2192,49 @@ impl Vm {
         if key.is_num() && key.f() == 0.0 {
             key = Value::int(0);
         }
-        let items = self.tables[t.at()].arr.len();
-        let entry_count = self.slotted_entry_len(t);
-        let total = items + entry_count;
-        let from = if key == NIL {
-            0
-        } else if key.is_num()
-            && let Some(i) = super::num::to_array_index(key.f())
-            && i < items
-        {
-            i + 1
-        } else if let Some(pos) = self.slotted_position_of(t, key) {
-            items + pos + 1
-        } else {
+        let found = {
+            let entries = self.slotted_entries(t);
+            let items = entries.table.arr.len();
+            let total = items + entries.len();
+            let from = if key == NIL {
+                Some(0)
+            } else if key.is_num()
+                && let Some(i) = super::num::to_array_index(key.f())
+                && i < items
+            {
+                Some(i + 1)
+            } else {
+                entries.position_of(self, key).map(|pos| items + pos + 1)
+            };
+            from.map(|from| {
+                if from < items
+                    && let Some((k, v, after)) =
+                        entries.table.at(from).filter(|found| found.2 <= items)
+                {
+                    return (Some((k, v)), (after - 1).saturating_sub(from));
+                }
+                match entries.try_for_each_from(from.saturating_sub(items), |pos, entry| {
+                    if let Some((k, v)) = entry
+                        && v != NIL
+                    {
+                        return std::ops::ControlFlow::Break((
+                            Some((k, v)),
+                            (items + pos).saturating_sub(from),
+                        ));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                }) {
+                    std::ops::ControlFlow::Break(hit) => hit,
+                    std::ops::ControlFlow::Continue(()) => (None, total.saturating_sub(from)),
+                }
+            })
+        };
+        let Some((pair, skipped)) = found else {
             self.pay(luagee_core::fuel::ERROR_COST)?;
             return Err(self.error("invalid key to 'next'"));
         };
-
-        if from < items
-            && let Some((k, v, after)) = self.tables[t.at()]
-                .at(from)
-                .filter(|found| found.2 <= items)
-        {
-            self.spend((after - 1).saturating_sub(from));
-            return Ok(Some((k, v)));
-        }
-
-        for pos in from.saturating_sub(items)..entry_count {
-            if let Some((k, v)) = self.slotted_entry_at(t, pos)
-                && v != NIL
-            {
-                self.spend((items + pos).saturating_sub(from));
-                return Ok(Some((k, v)));
-            }
-        }
-        self.spend(total.saturating_sub(from));
-        Ok(None)
+        self.spend(skipped);
+        Ok(pair)
     }
 
     /// Clears a table, its fields in slots as well.
