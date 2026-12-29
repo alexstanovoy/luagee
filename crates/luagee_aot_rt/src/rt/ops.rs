@@ -250,30 +250,41 @@ impl Vm {
     }
 
     /// A field a table lacks, looked for along `__index` where every table on the way keeps `__index` in one slot and
-    /// the field in another.
+    /// the field in another. `hops` is the number of `__index` hops already unrolled before calling this helper.
     #[inline(always)]
     pub fn inherited(
         &mut self,
         o: Value,
-        key: Value,
         index: usize,
         slot: usize,
+        hops: usize,
         site: &Site,
     ) -> R<Value> {
+        if o == NIL {
+            return Ok(NIL);
+        }
         let mut t = o.at();
-        for _ in 0..CHAIN {
-            let next = self.tables[self.tables[t].meta as usize].slot(index);
+        let remaining = CHAIN.saturating_sub(hops);
+        for step in 0..remaining {
+            let meta = self.tables[t].meta as usize;
+            if meta == 0 {
+                return Ok(NIL);
+            }
+            let next = self.tables[meta].slot(index);
             if next == NIL {
                 return Ok(NIL);
             }
             self.pay(1_u64)?;
+            if step + 1 == remaining {
+                return Err(self.fail(site, "loop in gettable"));
+            }
             t = next.at();
             let found = self.tables[t].slot(slot);
             if found != NIL {
                 return Ok(found);
             }
         }
-        self.index_slow(o, key, site)
+        Err(self.fail(site, "loop in gettable"))
     }
 
     /// `o[key] = value`.

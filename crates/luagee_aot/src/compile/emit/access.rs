@@ -366,10 +366,10 @@ impl Emit<'_, '_> {
         }
         if depth == DEPTH {
             let (index, slot) = self.shared_slots(classes, key.ty.one_string()?)?;
+            self.text.throws = true;
             let fails = self.fails();
             return Some(format!(
-                "vm.inherited({t}, {}, {index}, {slot}, {site}){fails}",
-                key.code
+                "vm.inherited({t}, {index}, {slot}, {depth}, {site}){fails}"
             ));
         }
         let handler = beyond.handler.keep(TABLE);
