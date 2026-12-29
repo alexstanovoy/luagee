@@ -827,34 +827,42 @@ impl Vm {
         (u64::from(STACK_LIMIT + 1 - units) << 32) | u64::from(d as u32)
     }
 
+    #[inline(always)]
+    fn stack_guard(&self) -> StackGuard {
+        StackGuard {
+            floor: self.x.stack_floor,
+            unit: self.x.stack_unit,
+            thread: self.x.stack_thread,
+        }
+    }
+
+    #[inline(always)]
+    fn install_stack_floor(&mut self, floor: usize, unit: usize, thread: Option<StackThread>) {
+        if floor == 0 {
+            self.x.stack_floor = 0;
+            self.x.stack_unit = 0;
+            self.x.stack_thread = None;
+        } else {
+            self.x.stack_floor = floor;
+            self.x.stack_unit = unit;
+            self.x.stack_thread = thread;
+        }
+    }
+
     /// Sets the native stack floor for a thread with `bytes` of stack from here down and
     /// `per_call` bytes reserved per call frame, reserving a 5% guard margin. Disabled (`0`) on
     /// `wasm` targets or when `bytes == 0`. Returns the previous guard for restoration on exit.
     #[inline(never)]
     pub(crate) fn set_stack_floor(&mut self, bytes: usize, per_call: usize) -> StackGuard {
-        let prev = StackGuard {
-            floor: self.x.stack_floor,
-            unit: self.x.stack_unit,
-            thread: self.x.stack_thread,
-        };
+        let prev = self.stack_guard();
         let unit = stack_unit_for(per_call);
         if bytes == 0 || unit == 0 || cfg!(target_family = "wasm") {
-            self.x.stack_floor = 0;
-            self.x.stack_unit = 0;
-            self.x.stack_thread = None;
+            self.install_stack_floor(0, 0, None);
         } else {
             let here = 0u8;
             let room = bytes - bytes / 20;
             let floor = std::ptr::from_ref(&here).addr().saturating_sub(room);
-            if floor == 0 {
-                self.x.stack_floor = 0;
-                self.x.stack_unit = 0;
-                self.x.stack_thread = None;
-            } else {
-                self.x.stack_floor = floor;
-                self.x.stack_unit = unit;
-                self.x.stack_thread = Some(this_thread());
-            }
+            self.install_stack_floor(floor, unit, Some(this_thread()));
         }
         prev
     }
@@ -864,11 +872,7 @@ impl Vm {
     /// thread. Returns the previous guard for restoration on exit.
     #[inline(never)]
     pub(crate) fn ensure_stack_floor(&mut self, bytes: usize, per_call: usize) -> StackGuard {
-        let prev = StackGuard {
-            floor: self.x.stack_floor,
-            unit: self.x.stack_unit,
-            thread: self.x.stack_thread,
-        };
+        let prev = self.stack_guard();
         let unit = stack_unit_for(per_call);
         if bytes > 0 && unit > 0 && !cfg!(target_family = "wasm") {
             let here = 0u8;
@@ -881,16 +885,7 @@ impl Vm {
                 && (prev.floor.saturating_sub(margin)..=prev.floor.saturating_add(room))
                     .contains(&here);
             if !same_stack {
-                let floor = here.saturating_sub(room);
-                if floor == 0 {
-                    self.x.stack_floor = 0;
-                    self.x.stack_unit = 0;
-                    self.x.stack_thread = None;
-                } else {
-                    self.x.stack_floor = floor;
-                    self.x.stack_unit = unit;
-                    self.x.stack_thread = Some(thread);
-                }
+                self.install_stack_floor(here.saturating_sub(room), unit, Some(thread));
             }
         }
         prev

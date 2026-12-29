@@ -127,124 +127,66 @@ const fn same(a: &str, b: &str) -> bool {
     true
 }
 
-/// Whether each fixed library function (1-indexed) releases the caller's frame when called in tail position.
-const RELEASES_TAIL: [bool; FUNCTIONS] = {
-    let mut flags = [false; FUNCTIONS];
+const fn any(name: &str, names: &[&str]) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if same(name, names[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Resumable builtins (`ResumableBuiltin` in the interpreter): also release the caller's frame on tail calls and do
+/// not enter `c_depth` centrally on entry.
+const FLAG_RESUMABLE: u8 = 1 << 0;
+/// Tail-called builtins that eliminate the caller's logical Lua frame depth (`pcall`, `xpcall`, `tostring`).
+const FLAG_TAIL_REDUCES_DEPTH: u8 = 1 << 1;
+/// Tail-called builtins that replace the caller's trace frame (resumable builtins plus `getfenv`, `setfenv`,
+/// `debug.traceback`).
+const FLAG_REPLACES_TAIL_FRAME: u8 = 1 << 2;
+/// Strictly frame-blind `xpcall` error handlers: never inspect call frames and never call back into Lua.
+const FLAG_FRAME_BLIND: u8 = 1 << 3;
+
+/// Per-builtin compile-time property flags (1-indexed fixed library functions).
+const FLAGS: [u8; FUNCTIONS] = {
+    let mut flags = [0u8; FUNCTIONS];
     let (mut at, mut i) = (0, 0);
     while i < LIBRARIES.len() {
         let (lib, functions) = LIBRARIES[i];
         let mut j = 0;
         while j < functions.len() {
             let name = functions[j].0;
-            flags[at] = (same(lib, "_G")
-                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring")))
-                || (same(lib, "table")
-                    && (same(name, "sort")
-                        || same(name, "foreach")
-                        || same(name, "foreachi")
-                        || same(name, "move")))
+            let tail_reduces = same(lib, "_G") && any(name, &["pcall", "xpcall", "tostring"]);
+            let resumable = tail_reduces
+                || (same(lib, "table") && any(name, &["sort", "foreach", "foreachi", "move"]))
                 || (same(lib, "string") && same(name, "gsub"));
-            at += 1;
-            j += 1;
-        }
-        i += 1;
-    }
-    flags
-};
-
-/// Whether each fixed library function (1-indexed) eliminates the caller's logical Lua frame depth when tail-called
-/// (matching the interpreter: `pcall`/`xpcall` add a `Protect` cont, `tostring` tail-dispatches `__tostring`, while
-/// `table.foreach*`/`table.sort`/`string.gsub` count a `from_tail` continuation frame and non-resumable natives keep
-/// the caller frame).
-const TAIL_REDUCES_DEPTH: [bool; FUNCTIONS] = {
-    let mut flags = [false; FUNCTIONS];
-    let (mut at, mut i) = (0, 0);
-    while i < LIBRARIES.len() {
-        let (lib, functions) = LIBRARIES[i];
-        let mut j = 0;
-        while j < functions.len() {
-            let name = functions[j].0;
-            flags[at] = same(lib, "_G")
-                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring"));
-            at += 1;
-            j += 1;
-        }
-        i += 1;
-    }
-    flags
-};
-
-/// Whether each fixed library function (1-indexed) replaces the caller's trace frame when called in tail position
-/// (matching the interpreter: the 8 resumable builtins plus `getfenv`, `setfenv`, and `debug.traceback`).
-const REPLACES_TAIL_FRAME: [bool; FUNCTIONS] = {
-    let mut flags = [false; FUNCTIONS];
-    let (mut at, mut i) = (0, 0);
-    while i < LIBRARIES.len() {
-        let (lib, functions) = LIBRARIES[i];
-        let mut j = 0;
-        while j < functions.len() {
-            let name = functions[j].0;
-            flags[at] = RELEASES_TAIL[at]
-                || (same(lib, "_G") && (same(name, "getfenv") || same(name, "setfenv")))
+            let replaces_trace = resumable
+                || (same(lib, "_G") && any(name, &["getfenv", "setfenv"]))
                 || (same(lib, "debug") && same(name, "traceback"));
-            at += 1;
-            j += 1;
-        }
-        i += 1;
-    }
-    flags
-};
-
-/// Whether each fixed library function (1-indexed) is frame-blind as an `xpcall` handler: it never inspects
-/// call-stack frames and never calls back into Lua (neither callbacks nor metamethods).
-const FRAME_BLIND_BUILTIN: [bool; FUNCTIONS] = {
-    let mut flags = [false; FUNCTIONS];
-    let (mut at, mut i) = (0, 0);
-    while i < LIBRARIES.len() {
-        let (lib, functions) = LIBRARIES[i];
-        let mut j = 0;
-        while j < functions.len() {
-            let name = functions[j].0;
-            flags[at] = same(lib, "math")
+            let frame_blind = same(lib, "math")
                 || same(lib, "bit")
                 || (same(lib, "_G")
-                    && (same(name, "type")
-                        || same(name, "rawequal")
-                        || same(name, "rawget")
-                        || same(name, "tonumber")
-                        || same(name, "select")
-                        || same(name, "next")
-                        || same(name, "pairs")
-                        || same(name, "ipairs")
-                        || same(name, "getmetatable")))
-                || (same(lib, "table") && (same(name, "maxn") || same(name, "getn")));
-            at += 1;
-            j += 1;
-        }
-        i += 1;
-    }
-    flags
-};
-
-/// Whether each fixed library function (1-indexed) is one of the 8 resumable builtins (`ResumableBuiltin` in the
-/// interpreter: `pcall`, `xpcall`, `tostring`, `table.sort`, `table.foreach`, `table.foreachi`, `table.move`,
-/// `string.gsub`). Every other library function enters `c_depth` centrally on entry, matching `enter_native`.
-const IS_RESUMABLE: [bool; FUNCTIONS] = {
-    let mut flags = [false; FUNCTIONS];
-    let (mut at, mut i) = (0, 0);
-    while i < LIBRARIES.len() {
-        let (lib, functions) = LIBRARIES[i];
-        let mut j = 0;
-        while j < functions.len() {
-            let name = functions[j].0;
-            flags[at] = (same(lib, "_G")
-                && (same(name, "pcall") || same(name, "xpcall") || same(name, "tostring")))
-                || (same(lib, "table")
-                    && (same(name, "sort")
-                        || same(name, "foreach")
-                        || same(name, "foreachi")
-                        || same(name, "move")))
-                || (same(lib, "string") && same(name, "gsub"));
+                    && any(
+                        name,
+                        &[
+                            "type",
+                            "rawequal",
+                            "rawget",
+                            "tonumber",
+                            "select",
+                            "next",
+                            "pairs",
+                            "ipairs",
+                            "getmetatable",
+                        ],
+                    ))
+                || (same(lib, "table") && any(name, &["maxn", "getn"]));
+            flags[at] = (FLAG_RESUMABLE * resumable as u8)
+                | (FLAG_TAIL_REDUCES_DEPTH * tail_reduces as u8)
+                | (FLAG_REPLACES_TAIL_FRAME * replaces_trace as u8)
+                | (FLAG_FRAME_BLIND * frame_blind as u8);
             at += 1;
             j += 1;
         }
@@ -322,54 +264,43 @@ pub fn describe(function: Value) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// Whether a library function called in tail position releases the caller's frame before running.
 #[inline(always)]
-pub fn releases_tail(function: Value) -> bool {
+fn has_flag(function: Value, flag: u8) -> bool {
     function
         .at()
         .checked_sub(1)
-        .and_then(|at| RELEASES_TAIL.get(at).copied())
-        .unwrap_or(false)
+        .and_then(|at| FLAGS.get(at))
+        .is_some_and(|&bits| bits & flag != 0)
+}
+
+/// Whether a library function called in tail position releases the caller's frame before running.
+#[inline(always)]
+pub fn releases_tail(function: Value) -> bool {
+    has_flag(function, FLAG_RESUMABLE)
 }
 
 /// Whether a library function called in tail position reduces logical Lua call depth by 1.
 #[inline(always)]
 pub fn tail_reduces_depth(function: Value) -> bool {
-    function
-        .at()
-        .checked_sub(1)
-        .and_then(|at| TAIL_REDUCES_DEPTH.get(at).copied())
-        .unwrap_or(false)
+    has_flag(function, FLAG_TAIL_REDUCES_DEPTH)
 }
 
 /// Whether a library function called in tail position replaces the caller's trace frame.
 #[inline(always)]
 pub fn replaces_tail_frame(function: Value) -> bool {
-    function
-        .at()
-        .checked_sub(1)
-        .and_then(|at| REPLACES_TAIL_FRAME.get(at).copied())
-        .unwrap_or(false)
+    has_flag(function, FLAG_REPLACES_TAIL_FRAME)
 }
 
 /// Whether a library function is strictly frame-blind as an `xpcall` error handler.
 #[inline(always)]
 pub fn is_frame_blind(function: Value) -> bool {
-    function
-        .at()
-        .checked_sub(1)
-        .and_then(|at| FRAME_BLIND_BUILTIN.get(at).copied())
-        .unwrap_or(false)
+    has_flag(function, FLAG_FRAME_BLIND)
 }
 
 /// Whether a library function is one of the 8 resumable builtins (which do not enter `c_depth` when called from Lua).
 #[inline(always)]
 pub fn is_resumable(function: Value) -> bool {
-    function
-        .at()
-        .checked_sub(1)
-        .and_then(|at| IS_RESUMABLE.get(at).copied())
-        .unwrap_or(false)
+    has_flag(function, FLAG_RESUMABLE)
 }
 
 /// Fills the reserved functions and tables of the library.

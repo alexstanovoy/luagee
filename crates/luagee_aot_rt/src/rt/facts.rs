@@ -553,6 +553,35 @@ impl TableOrder {
             + self.hashes.bytes(HASH_MAP_ENTRY_BYTES)
     }
 
+    fn index_entry(&mut self, entry: OrderKey, pos: usize) {
+        match entry {
+            OrderKey::Slot(s) => {
+                self.slots.insert(s, pos);
+            }
+            OrderKey::Hash(k) => {
+                self.hashes.insert(k, pos);
+            }
+            OrderKey::Dead => {}
+        }
+    }
+
+    fn append(&mut self, entry: OrderKey, is_live: impl FnMut(OrderKey) -> bool) {
+        let already = match entry {
+            OrderKey::Slot(s) => self.slots.contains_key(&s),
+            OrderKey::Hash(k) => self.hashes.contains_key(&k),
+            OrderKey::Dead => return,
+        };
+        if already {
+            return;
+        }
+        if self.entries.len() == self.cap {
+            self.rehash(is_live);
+        }
+        let pos = self.entries.len();
+        self.entries.push(entry);
+        self.index_entry(entry, pos);
+    }
+
     fn rehash(&mut self, mut is_live: impl FnMut(OrderKey) -> bool) {
         let mut write = 0usize;
         self.slots.clear();
@@ -561,15 +590,7 @@ impl TableOrder {
             let entry = self.entries[read];
             if is_live(entry) {
                 self.entries[write] = entry;
-                match entry {
-                    OrderKey::Slot(s) => {
-                        self.slots.insert(s, write);
-                    }
-                    OrderKey::Hash(k) => {
-                        self.hashes.insert(k, write);
-                    }
-                    OrderKey::Dead => {}
-                }
+                self.index_entry(entry, write);
                 write += 1;
             }
         }
@@ -1656,6 +1677,62 @@ impl Vm {
         }
     }
 
+    fn promote_order(
+        table: &mut super::Table,
+        idx: usize,
+        min_cap: usize,
+        large_only: bool,
+        seed: super::Seed,
+        x: &mut super::Cold,
+        debt: &mut isize,
+    ) {
+        let prefix = table.order_prefix();
+        let layout = table.layout as usize;
+        let canonical = x.program.orders[layout];
+        let init_cap = (x.program.order_caps[layout] as usize).max(min_cap);
+        let order = if large_only {
+            OrderState::Large(Box::new(TableOrder::from_prefix(
+                canonical, prefix, init_cap, seed.0,
+            )))
+        } else {
+            OrderState::from_prefix(canonical, prefix, init_cap, seed.0)
+        };
+        table.set_custom_order();
+        let delta = x.orders.insert(idx, order);
+        if delta != 0 {
+            x.count_aside_and_check(delta, debt);
+        }
+    }
+
+    fn slot_live(
+        table: &super::Table,
+        t: Value,
+        slot: usize,
+        statics: &[Value],
+        first_global: usize,
+    ) -> bool {
+        let v = match t {
+            GLOBALS => statics[first_global + slot],
+            _ => table.slot(slot),
+        };
+        v != NIL
+    }
+
+    fn order_key_live(
+        table: &super::Table,
+        t: Value,
+        entry: OrderKey,
+        statics: &[Value],
+        first_global: usize,
+        seed: super::Seed,
+    ) -> bool {
+        match entry {
+            OrderKey::Slot(s) => Self::slot_live(table, t, s as usize, statics, first_global),
+            OrderKey::Hash(k) => table.hashed(k, seed) != NIL,
+            OrderKey::Dead => false,
+        }
+    }
+
     /// Pre-sizes a slotted table's order capacity to match `Table::with_capacity(0, keys)` when a constructor
     /// with more than 4 keyed fields has potentially `nil` values and its class has varying constructor sizes.
     #[cold]
@@ -1668,16 +1745,15 @@ impl Vm {
         }
         let target_cap = keys.next_power_of_two().max(4);
         if !table.has_custom_order() {
-            let prefix = table.order_prefix();
-            let layout = table.layout as usize;
-            let canonical = self.x.program.orders[layout];
-            let init_cap = (self.x.program.order_caps[layout] as usize).max(target_cap);
-            let order = OrderState::from_prefix(canonical, prefix, init_cap, self.seed.0);
-            table.set_custom_order();
-            let delta = self.x.orders.insert(idx, order);
-            if delta != 0 {
-                self.x.count_aside_and_check(delta, &mut self.debt);
-            }
+            Self::promote_order(
+                table,
+                idx,
+                target_cap,
+                false,
+                self.seed,
+                &mut self.x,
+                &mut self.debt,
+            );
         } else {
             let delta = self
                 .x
@@ -1712,16 +1788,15 @@ impl Vm {
         };
         for i in 0..len {
             let key = self.tables[GLOBALS.at()].hash[i].key;
-            if let Some(slot) = self.slot_of(layout, key) {
-                let pos = order.entries.len();
-                order.entries.push(OrderKey::Slot(slot as u32));
-                order.slots.insert(slot as u32, pos);
+            let entry = if let Some(slot) = self.slot_of(layout, key) {
                 self.tables[GLOBALS.at()].hash[i].value = NIL;
+                OrderKey::Slot(slot as u32)
             } else {
-                let pos = order.entries.len();
-                order.entries.push(OrderKey::Hash(key));
-                order.hashes.insert(key, pos);
-            }
+                OrderKey::Hash(key)
+            };
+            let pos = order.entries.len();
+            order.entries.push(entry);
+            order.index_entry(entry, pos);
         }
         self.tables[GLOBALS.at()].set_custom_order();
         let delta = self
@@ -1768,8 +1843,7 @@ impl Vm {
             let prefix = table.order_prefix();
             let layout = table.layout as usize;
             let canonical = x.program.orders[layout];
-            let init_cap = x.program.order_caps[layout] as usize;
-            let base_cap = init_cap.max(4);
+            let base_cap = (x.program.order_caps[layout] as usize).max(4);
             if canonical.get(prefix) == Some(&(slot as u16)) {
                 if prefix < (super::CUSTOM_ORDER as usize - 1)
                     && !(prefix >= base_cap
@@ -1782,47 +1856,22 @@ impl Vm {
             } else if canonical[..prefix.min(canonical.len())].contains(&(slot as u16)) {
                 return;
             }
-            let order = OrderState::from_prefix(canonical, prefix, init_cap, seed.0);
-            table.set_custom_order();
-            let delta = x.orders.insert(idx, order);
-            if delta != 0 {
-                x.count_aside_and_check(delta, debt);
-            }
+            Self::promote_order(table, idx, 0, false, seed, x, debt);
         }
         let first_global = x.program.first_global;
         let delta = x.orders.with_state_mut(idx, |state, order_seed| {
             if let OrderState::Compact(c) = state
                 && c.note_slot(slot, |s| {
-                    let v = match t {
-                        GLOBALS => statics[first_global + s],
-                        _ => table.slot(s),
-                    };
-                    v != NIL
+                    Self::slot_live(table, t, s, statics, first_global)
                 })
             {
                 return;
             }
-            let order = state.ensure_large(order_seed);
-            let slot_u32 = slot as u32;
-            if order.slots.contains_key(&slot_u32) {
-                return;
-            }
-            if order.entries.len() == order.cap {
-                order.rehash(|entry| match entry {
-                    OrderKey::Slot(s) => {
-                        let v = match t {
-                            GLOBALS => statics[first_global + s as usize],
-                            _ => table.slot(s as usize),
-                        };
-                        v != NIL
-                    }
-                    OrderKey::Hash(k) => table.hashed(k, seed) != NIL,
-                    OrderKey::Dead => false,
+            state
+                .ensure_large(order_seed)
+                .append(OrderKey::Slot(slot as u32), |entry| {
+                    Self::order_key_live(table, t, entry, statics, first_global, seed)
                 });
-            }
-            let pos = order.entries.len();
-            order.entries.push(OrderKey::Slot(slot_u32));
-            order.slots.insert(slot_u32, pos);
         });
         if delta != 0 {
             x.count_aside_and_check(delta, debt);
@@ -1833,46 +1882,22 @@ impl Vm {
     pub(super) fn note_hash_key(&mut self, t: Value, key: Value) {
         let idx = t.at();
         if !self.tables[idx].has_custom_order() {
-            let prefix = self.tables[idx].order_prefix();
-            let layout = self.tables[idx].layout as usize;
-            let canonical = self.x.program.orders[layout];
-            let init_cap = self.x.program.order_caps[layout] as usize;
-            let order = OrderState::Large(Box::new(TableOrder::from_prefix(
-                canonical,
-                prefix,
-                init_cap,
-                self.seed.0,
-            )));
-            self.tables[idx].set_custom_order();
-            let delta = self.x.orders.insert(idx, order);
-            if delta != 0 {
-                self.x.count_aside_and_check(delta, &mut self.debt);
-            }
+            Self::promote_order(
+                &mut self.tables[idx],
+                idx,
+                0,
+                true,
+                self.seed,
+                &mut self.x,
+                &mut self.debt,
+            );
         }
-        let seed = self.seed;
-        let first_global = self.x.program.first_global;
-        let tables = &self.tables;
-        let statics = &self.s;
+        let (seed, first_global) = (self.seed, self.x.program.first_global);
+        let (tables, statics) = (&self.tables, &self.s);
         let delta = self.x.orders.with_large_mut(idx, |order| {
-            if order.hashes.contains_key(&key) {
-                return;
-            }
-            if order.entries.len() == order.cap {
-                order.rehash(|entry| match entry {
-                    OrderKey::Slot(s) => {
-                        let v = match t {
-                            GLOBALS => statics[first_global + s as usize],
-                            _ => tables[idx].slot(s as usize),
-                        };
-                        v != NIL
-                    }
-                    OrderKey::Hash(k) => tables[idx].hashed(k, seed) != NIL,
-                    OrderKey::Dead => false,
-                });
-            }
-            let pos = order.entries.len();
-            order.entries.push(OrderKey::Hash(key));
-            order.hashes.insert(key, pos);
+            order.append(OrderKey::Hash(key), |entry| {
+                Self::order_key_live(&tables[idx], t, entry, statics, first_global, seed)
+            });
         });
         if delta != 0 {
             self.x.count_aside_and_check(delta, &mut self.debt);
@@ -1884,21 +1909,15 @@ impl Vm {
     pub(super) fn note_array_moved_to_hash(&mut self, t: Value, new_key: Value) {
         let idx = t.at();
         if !self.tables[idx].has_custom_order() {
-            let prefix = self.tables[idx].order_prefix();
-            let layout = self.tables[idx].layout as usize;
-            let canonical = self.x.program.orders[layout];
-            let init_cap = self.x.program.order_caps[layout] as usize;
-            let order = OrderState::Large(Box::new(TableOrder::from_prefix(
-                canonical,
-                prefix,
-                init_cap,
-                self.seed.0,
-            )));
-            self.tables[idx].set_custom_order();
-            let delta = self.x.orders.insert(idx, order);
-            if delta != 0 {
-                self.x.count_aside_and_check(delta, &mut self.debt);
-            }
+            Self::promote_order(
+                &mut self.tables[idx],
+                idx,
+                0,
+                true,
+                self.seed,
+                &mut self.x,
+                &mut self.debt,
+            );
         }
         let hash_entries: Vec<Value> = self.tables[idx]
             .entries()
@@ -1906,50 +1925,24 @@ impl Vm {
             .filter(|e| e.value != NIL && e.key != new_key)
             .map(|e| e.key)
             .collect();
-        let seed = self.seed;
-        let first_global = self.x.program.first_global;
-        let tables = &self.tables;
-        let statics = &self.s;
+        let (seed, first_global) = (self.seed, self.x.program.first_global);
+        let (tables, statics) = (&self.tables, &self.s);
         let delta = self.x.orders.with_large_mut(idx, |order| {
-            let mut front = Vec::new();
-            for key in hash_entries {
-                if !order.hashes.contains_key(&key) {
-                    front.push(OrderKey::Hash(key));
-                }
-            }
-            let mut kept = Vec::with_capacity(front.len() + order.entries.len() + 1);
-            kept.extend(front);
-            for &entry in &order.entries {
-                let live = match entry {
-                    OrderKey::Slot(s) => {
-                        let v = match t {
-                            GLOBALS => statics[first_global + s as usize],
-                            _ => tables[idx].slot(s as usize),
-                        };
-                        v != NIL
-                    }
-                    OrderKey::Hash(k) => tables[idx].hashed(k, seed) != NIL,
-                    OrderKey::Dead => false,
-                };
-                if live {
-                    kept.push(entry);
-                }
-            }
+            let mut kept: Vec<OrderKey> = hash_entries
+                .into_iter()
+                .filter(|k| !order.hashes.contains_key(k))
+                .map(OrderKey::Hash)
+                .collect();
+            kept.extend(order.entries.iter().copied().filter(|&entry| {
+                Self::order_key_live(&tables[idx], t, entry, statics, first_global, seed)
+            }));
             order.cap = luagee_core::table::rehash_hash_capacity(kept.len() + 1, order.cap)
                 .expect("table order capacity fits in usize");
             kept.push(OrderKey::Hash(new_key));
             order.slots.clear();
             order.hashes.clear();
             for (pos, &entry) in kept.iter().enumerate() {
-                match entry {
-                    OrderKey::Slot(s) => {
-                        order.slots.insert(s, pos);
-                    }
-                    OrderKey::Hash(k) => {
-                        order.hashes.insert(k, pos);
-                    }
-                    OrderKey::Dead => {}
-                }
+                order.index_entry(entry, pos);
             }
             order.entries = kept;
         });
@@ -1983,6 +1976,76 @@ impl Vm {
         table.arr.len() + ordered.max(table.hash_len as usize)
     }
 
+    /// Number of non-array ordered entry positions in a slotted table.
+    fn slotted_entry_len(&self, t: Value) -> usize {
+        let table = &self.tables[t.at()];
+        if !self.is_watching() {
+            self.x.program.layouts[table.layout as usize].len() + table.hash_len as usize
+        } else if table.has_custom_order() {
+            self.x.orders.get(t.at()).map_or(0, OrderState::len)
+        } else {
+            table.order_prefix()
+        }
+    }
+
+    /// Non-array entry at ordered position `pos` (`0..self.slotted_entry_len(t)`) of a slotted table.
+    /// Returns `None` for dead placeholders (`OrderKey::Dead`) that still occupy an order slot.
+    fn slotted_entry_at(&self, t: Value, pos: usize) -> Option<(Value, Value)> {
+        let table = &self.tables[t.at()];
+        let names = self.x.program.layouts[table.layout as usize];
+        if !self.is_watching() {
+            return Some(if pos < names.len() {
+                (names[pos], self.in_slot(t, pos))
+            } else {
+                let e = table.entries()[pos - names.len()];
+                (e.key, e.value)
+            });
+        }
+        if !table.has_custom_order() {
+            let s = self.x.program.orders[table.layout as usize][pos] as usize;
+            return Some((names[s], self.in_slot(t, s)));
+        }
+        match self.x.orders.get(t.at())? {
+            OrderState::Compact(c) => {
+                let s = c.slot_at(pos);
+                Some((names[s], self.in_slot(t, s)))
+            }
+            OrderState::Large(order) => match order.entries[pos] {
+                OrderKey::Slot(s) => Some((names[s as usize], self.in_slot(t, s as usize))),
+                OrderKey::Hash(k) => Some((k, table.hashed(k, self.seed))),
+                OrderKey::Dead => None,
+            },
+        }
+    }
+
+    /// Position of non-array `key` within a slotted table's ordered entry sequence.
+    fn slotted_position_of(&self, t: Value, key: Value) -> Option<usize> {
+        let table = &self.tables[t.at()];
+        let names = self.x.program.layouts[table.layout as usize];
+        if !self.is_watching() {
+            if let Some(slot) = names.iter().position(|&n| n == key) {
+                return Some(slot);
+            }
+            return table.find(key, self.seed).map(|at| names.len() + at);
+        }
+        if !table.has_custom_order() {
+            let prefix = table.order_prefix();
+            let canonical = self.x.program.orders[table.layout as usize];
+            return self
+                .slot_of(table.layout, key)
+                .and_then(|s| canonical[..prefix].iter().position(|&c| c as usize == s));
+        }
+        match self.x.orders.get(t.at())? {
+            OrderState::Compact(c) => self
+                .slot_of(table.layout, key)
+                .and_then(|s| c.position_of(s)),
+            OrderState::Large(o) => match self.slot_of(table.layout, key) {
+                Some(slot) => o.slots.get(&(slot as u32)).copied(),
+                None => o.hashes.get(&key).copied(),
+            },
+        }
+    }
+
     /// Lazily scans a slotted table's non-array entries in exact runtime insertion order, counting each visited
     /// entry against `limit` and stopping immediately on the first live entry or when `limit` is exhausted.
     ///
@@ -1994,76 +2057,16 @@ impl Vm {
         visited: &mut usize,
         limit: usize,
     ) -> Option<bool> {
-        let table = &self.tables[t.at()];
-        let names = self.x.program.layouts[table.layout as usize];
-        if !self.is_watching() {
-            for slot in 0..names.len() {
-                if *visited == limit {
-                    return None;
-                }
-                *visited += 1;
-                if self.in_slot(t, slot) != NIL {
-                    return Some(true);
-                }
+        for pos in 0..self.slotted_entry_len(t) {
+            if *visited == limit {
+                return None;
             }
-            for entry in table.entries() {
-                if *visited == limit {
-                    return None;
-                }
-                *visited += 1;
-                if entry.value != NIL {
-                    return Some(true);
-                }
+            *visited += 1;
+            if self.slotted_entry_at(t, pos).is_some_and(|(_, v)| v != NIL) {
+                return Some(true);
             }
-            return Some(false);
         }
-        if table.has_custom_order() {
-            match self.x.orders.get(t.at()) {
-                None => Some(false),
-                Some(OrderState::Compact(c)) => {
-                    for pos in 0..c.len as usize {
-                        if *visited == limit {
-                            return None;
-                        }
-                        *visited += 1;
-                        if self.in_slot(t, c.slot_at(pos)) != NIL {
-                            return Some(true);
-                        }
-                    }
-                    Some(false)
-                }
-                Some(OrderState::Large(order)) => {
-                    for &entry in &order.entries {
-                        if *visited == limit {
-                            return None;
-                        }
-                        *visited += 1;
-                        let live = match entry {
-                            OrderKey::Slot(s) => self.in_slot(t, s as usize) != NIL,
-                            OrderKey::Hash(k) => table.hashed(k, self.seed) != NIL,
-                            OrderKey::Dead => false,
-                        };
-                        if live {
-                            return Some(true);
-                        }
-                    }
-                    Some(false)
-                }
-            }
-        } else {
-            let prefix = table.order_prefix();
-            let canonical = self.x.program.orders[table.layout as usize];
-            for &s in &canonical[..prefix] {
-                if *visited == limit {
-                    return None;
-                }
-                *visited += 1;
-                if self.in_slot(t, s as usize) != NIL {
-                    return Some(true);
-                }
-            }
-            Some(false)
-        }
+        Some(false)
     }
 
     /// All non-array entries (slotted and hash) of a slotted table in exact runtime insertion order.
@@ -2072,41 +2075,9 @@ impl Vm {
         if !table.has_slots() {
             return table.entries().iter().map(|e| (e.key, e.value)).collect();
         }
-        let names = self.x.program.layouts[table.layout as usize];
-        if !self.is_watching() {
-            let mut out: Vec<(Value, Value)> = (0..names.len())
-                .map(|slot| (names[slot], self.in_slot(t, slot)))
-                .collect();
-            out.extend(table.entries().iter().map(|e| (e.key, e.value)));
-            return out;
-        }
-        if table.has_custom_order() {
-            match self.x.orders.get(t.at()) {
-                None => Vec::new(),
-                Some(OrderState::Compact(c)) => (0..c.len as usize)
-                    .map(|pos| {
-                        let s = c.slot_at(pos);
-                        (names[s], self.in_slot(t, s))
-                    })
-                    .collect(),
-                Some(OrderState::Large(order)) => order
-                    .entries
-                    .iter()
-                    .filter_map(|&entry| match entry {
-                        OrderKey::Slot(s) => Some((names[s as usize], self.in_slot(t, s as usize))),
-                        OrderKey::Hash(k) => Some((k, table.hashed(k, self.seed))),
-                        OrderKey::Dead => None,
-                    })
-                    .collect(),
-            }
-        } else {
-            let prefix = table.order_prefix();
-            let canonical = self.x.program.orders[table.layout as usize];
-            canonical[..prefix]
-                .iter()
-                .map(|&s| (names[s as usize], self.in_slot(t, s as usize)))
-                .collect()
-        }
+        (0..self.slotted_entry_len(t))
+            .filter_map(|pos| self.slotted_entry_at(t, pos))
+            .collect()
     }
 
     /// The key and value after `key` in a table that has fields in slots: exact insertion order, invalid-key
@@ -2116,16 +2087,8 @@ impl Vm {
         if key.is_num() && key.f() == 0.0 {
             key = Value::int(0);
         }
-        let table = &self.tables[t.at()];
-        let names = self.x.program.layouts[table.layout as usize];
-        let items = table.arr.len();
-        let entry_count = if !self.is_watching() {
-            names.len() + table.hash_len as usize
-        } else if table.has_custom_order() {
-            self.x.orders.get(t.at()).map_or(0, OrderState::len)
-        } else {
-            table.order_prefix()
-        };
+        let items = self.tables[t.at()].arr.len();
+        let entry_count = self.slotted_entry_len(t);
         let total = items + entry_count;
         let from = if key == NIL {
             0
@@ -2134,116 +2097,28 @@ impl Vm {
             && i < items
         {
             i + 1
-        } else if !self.is_watching() {
-            if let Some(slot) = names.iter().position(|&n| n == key) {
-                items + slot + 1
-            } else if let Some(at) = table.find(key, self.seed) {
-                items + names.len() + at + 1
-            } else {
-                self.pay(luagee_core::fuel::ERROR_COST)?;
-                return Err(self.error("invalid key to 'next'"));
-            }
-        } else if table.has_custom_order() {
-            let found = self.x.orders.get(t.at()).and_then(|state| match state {
-                OrderState::Compact(c) => self
-                    .slot_of(table.layout, key)
-                    .and_then(|s| c.position_of(s)),
-                OrderState::Large(o) => {
-                    if let Some(slot) = self.slot_of(table.layout, key) {
-                        o.slots.get(&(slot as u32)).copied()
-                    } else {
-                        o.hashes.get(&key).copied()
-                    }
-                }
-            });
-            match found {
-                Some(pos) => items + pos + 1,
-                None => {
-                    self.pay(luagee_core::fuel::ERROR_COST)?;
-                    return Err(self.error("invalid key to 'next'"));
-                }
-            }
+        } else if let Some(pos) = self.slotted_position_of(t, key) {
+            items + pos + 1
         } else {
-            let prefix = table.order_prefix();
-            let canonical = self.x.program.orders[table.layout as usize];
-            match self
-                .slot_of(table.layout, key)
-                .and_then(|s| canonical[..prefix].iter().position(|&c| c as usize == s))
-            {
-                Some(pos) => items + pos + 1,
-                None => {
-                    self.pay(luagee_core::fuel::ERROR_COST)?;
-                    return Err(self.error("invalid key to 'next'"));
-                }
-            }
+            self.pay(luagee_core::fuel::ERROR_COST)?;
+            return Err(self.error("invalid key to 'next'"));
         };
 
         if from < items
-            && let Some((k, v, after)) = table.at(from).filter(|found| found.2 <= items)
+            && let Some((k, v, after)) = self.tables[t.at()]
+                .at(from)
+                .filter(|found| found.2 <= items)
         {
             self.spend((after - 1).saturating_sub(from));
             return Ok(Some((k, v)));
         }
 
-        let entry_from = from.saturating_sub(items);
-        if !self.is_watching() {
-            for pos in entry_from..entry_count {
-                let (k, v) = if pos < names.len() {
-                    (names[pos], self.in_slot(t, pos))
-                } else {
-                    let e = table.entries()[pos - names.len()];
-                    (e.key, e.value)
-                };
-                if v != NIL {
-                    self.spend((items + pos).saturating_sub(from));
-                    return Ok(Some((k, v)));
-                }
-            }
-        } else if table.has_custom_order() {
-            match self.x.orders.get(t.at()) {
-                Some(OrderState::Compact(c)) => {
-                    for pos in entry_from..c.len as usize {
-                        let s = c.slot_at(pos);
-                        let v = self.in_slot(t, s);
-                        if v != NIL {
-                            self.spend((items + pos).saturating_sub(from));
-                            return Ok(Some((names[s], v)));
-                        }
-                    }
-                }
-                Some(OrderState::Large(order)) => {
-                    for (offset, &entry) in order.entries[entry_from..].iter().enumerate() {
-                        let pos = entry_from + offset;
-                        let found = match entry {
-                            OrderKey::Slot(s) => {
-                                let v = self.in_slot(t, s as usize);
-                                (v != NIL).then(|| (names[s as usize], v))
-                            }
-                            OrderKey::Hash(k) => {
-                                let v = table.hashed(k, self.seed);
-                                (v != NIL).then_some((k, v))
-                            }
-                            OrderKey::Dead => None,
-                        };
-                        if let Some(pair) = found {
-                            self.spend((items + pos).saturating_sub(from));
-                            return Ok(Some(pair));
-                        }
-                    }
-                }
-                None => {}
-            }
-        } else {
-            let prefix = table.order_prefix();
-            let canonical = self.x.program.orders[table.layout as usize];
-            for (offset, &slot) in canonical[entry_from..prefix].iter().enumerate() {
-                let pos = entry_from + offset;
-                let s = slot as usize;
-                let v = self.in_slot(t, s);
-                if v != NIL {
-                    self.spend((items + pos).saturating_sub(from));
-                    return Ok(Some((names[s], v)));
-                }
+        for pos in from.saturating_sub(items)..entry_count {
+            if let Some((k, v)) = self.slotted_entry_at(t, pos)
+                && v != NIL
+            {
+                self.spend((items + pos).saturating_sub(from));
+                return Ok(Some((k, v)));
             }
         }
         self.spend(total.saturating_sub(from));
