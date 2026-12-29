@@ -6,7 +6,7 @@
 mod support;
 
 use luagee_aot::compile::emit::Options;
-use support::{Batch, Dice, PLAIN, Program, STRESS};
+use support::{Batch, Dice, INTERP_SEEDS, PLAIN, Program, SEEDS, STRESS};
 
 const PROGRAMS: u64 = 64;
 /// How many statements a program has at most, and how many loops are in one another.
@@ -294,4 +294,118 @@ fn loops_that_count_fuel_end_the_same() {
 #[test]
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN, STRESS]);
+}
+
+/// Outlined loops that emit `vm.toll` for deep absent `__index` chains must write back cached `_G`
+/// slots beforehand so `_G` used as a metatable sees updates to global `__index`.
+#[test]
+fn outlined_loop_toll_sees_updated_global_index_metamethod() {
+    let cases = [
+        (
+            "g_meta_nil",
+            r#"
+local B = { b = 7 }
+local A = setmetatable({ a = 1 }, _G)
+local L1 = setmetatable({ l1 = 1 }, { __index = A })
+local o = setmetatable({ o = 1 }, { __index = L1 })
+local arr = {}
+for i = 1, 200 do arr[i] = 0 end
+local function run(n)
+  local misses = 0
+  for i = 1, n do
+    if i == n then __index = B end
+    local x = o.missing
+    if x == nil then misses = misses + 1 end
+    arr[i] = arr[i] + i
+  end
+  return misses
+end
+print(run(200))
+print(arr[200], A.b, L1.b, o.b)
+local function get(t) return t.b end
+print(get(A), get(L1), get(o), rawget(_G, "__index") == B)
+"#,
+        ),
+        (
+            "g_meta_loop",
+            r#"
+local C0 = { cc = 1 }
+local B = { b = 1 }
+local C = setmetatable({ c = 1 }, { __index = C0 })
+local A = setmetatable({ a = 1 }, _G)
+local L1 = setmetatable({ l1 = 1 }, { __index = A })
+local o = setmetatable({ o = 1 }, { __index = L1 })
+local arr = {}
+for i = 1, 200 do arr[i] = 0 end
+local function run(n)
+  local misses = 0
+  for i = 1, n do
+    if i % 2 == 0 then __index = B else __index = C end
+    local x = o.missing
+    if x == nil then misses = misses + 1 end
+    arr[i] = arr[i] + i
+  end
+  return misses
+end
+print(run(200))
+print(arr[200], A.b, A.c, A.cc)
+"#,
+        ),
+    ];
+    let programs: Vec<Program> = cases
+        .iter()
+        .map(|(name, source)| Program {
+            name: (*name).to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("{name}.lua"),
+            text: source.as_bytes().to_vec(),
+        })
+        .collect();
+
+    let closed_opts = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let open_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+
+    for program in &programs {
+        let emitted = program
+            .translate(&closed_opts)
+            .unwrap_or_else(|e| panic!("{} failed to translate: {e}", program.name));
+        assert!(
+            emitted.contains("vm.toll("),
+            "{}: expected closed --fuel code to emit vm.toll",
+            program.name
+        );
+    }
+
+    let closed = Batch::build("loops_toll_global_meta_closed", &programs, &closed_opts);
+    let open = Batch::build("loops_toll_global_meta_open", &programs, &open_opts);
+    let left = Batch::build_left("loops_toll_global_meta_left", &programs, &open_opts);
+
+    for program in &programs {
+        let (want, exact_cost) = program.interpret_counting_with_hash(INTERP_SEEDS[0]);
+        assert_eq!(want.error, None, "{}: interpreter failed", program.name);
+        for (mode, batch) in [("closed", &closed), ("open", &open), ("left", &left)] {
+            for setting in [PLAIN, SEEDS[1], STRESS] {
+                let (got, spent) = batch.run_counting(program, setting);
+                assert_eq!(
+                    want.difference(&got),
+                    None,
+                    "{} ({mode}, {setting:?}): output mismatch",
+                    program.name
+                );
+                assert_eq!(
+                    spent, exact_cost,
+                    "{} ({mode}, {setting:?}): fuel mismatch (got {spent}, want {exact_cost})",
+                    program.name
+                );
+            }
+        }
+    }
 }

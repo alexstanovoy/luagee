@@ -48,6 +48,14 @@ fn is_constant(code: &str) -> bool {
     !object && code.starts_with("Value(0x") || ["NIL", "FALSE", "TRUE"].contains(&code)
 }
 
+/// Parses a standalone `vm.burn(N)?;` line (without its trailing newline) and returns `N`.
+fn parse_burn(line: &str) -> Option<u32> {
+    line.strip_prefix("vm.burn(")?
+        .strip_suffix(")?;")?
+        .parse()
+        .ok()
+}
+
 /// Options of the generated code.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -867,13 +875,11 @@ impl Emit<'_, '_> {
     /// trailing `vm.burn(...)` in `self.text.body` when nothing separates them.
     fn push_body(&mut self, code: &str) {
         if self.options.fuel
-            && let Some(rest) = code.strip_prefix("vm.burn(")
-            && let Some(end_line) = rest.find('\n')
-            && let Some(work_str) = rest[..end_line].strip_suffix(")?;")
-            && let Ok(work) = work_str.parse::<u32>()
+            && let Some((first, rest)) = code.split_once('\n')
+            && let Some(work) = parse_burn(first)
             && self.fuse_trailing_burn(work)
         {
-            self.text.body.push_str(&rest[end_line + 1..]);
+            self.text.body.push_str(rest);
             return;
         }
         self.text.body.push_str(code);
@@ -889,15 +895,11 @@ impl Emit<'_, '_> {
             .rev()
             .take_while(|&b| b == CUT as u8)
             .count();
-        let trimmed = &self.text.body[..self.text.body.len() - cuts];
-        let Some(without_end) = trimmed.strip_suffix(")?;\n") else {
+        let Some(trimmed) = self.text.body[..self.text.body.len() - cuts].strip_suffix('\n') else {
             return false;
         };
-        let start = without_end.rfind(['\n', CUT]).map_or(0, |at| at + 1);
-        let Some(before) = without_end[start..]
-            .strip_prefix("vm.burn(")
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+        let start = trimmed.rfind(['\n', CUT]).map_or(0, |at| at + 1);
+        let Some(before) = parse_burn(&trimmed[start..]) else {
             return false;
         };
         let Some(fused) = before.checked_add(work) else {

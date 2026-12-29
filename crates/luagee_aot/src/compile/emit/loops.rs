@@ -88,8 +88,9 @@ const PLAIN: [&str; 65] = [
 ];
 
 /// Operations on a field by its name, and those of them that write one. The table may be the globals', which are among the
-/// program's variables: these are where they belong while such an operation runs.
-const BY_NAME: [&str; 5] = ["get", "get_entry", "put", "put_field", "set"];
+/// program's variables: these are where they belong while such an operation runs. `toll` reads `__index` by name via
+/// `metamethod`, so cached globals are written back before it runs.
+const BY_NAME: [&str; 6] = ["get", "get_entry", "put", "put_field", "set", "toll"];
 const WRITING: [&str; 3] = ["vm.put(", "vm.put_field(", "vm.set("];
 
 /// Operations that may run any code: the items are back in their tables while they do.
