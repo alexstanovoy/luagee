@@ -56,6 +56,13 @@ struct VmState {
     depth: usize,
 }
 
+struct ConversionBudget {
+    owner: ThreadId,
+    used: usize,
+    limit: usize,
+    depth: usize,
+}
+
 /// Shared interior state of a [`Lua`] instance.
 ///
 /// A checkout grants the current thread exclusive use of the VM until the outermost guard drops.
@@ -75,6 +82,7 @@ pub(crate) struct LuaInner {
     userdata_metas: Mutex<BTreeMap<TypeId, Option<TableId>>>,
     pub(crate) any_userdata_meta: TableId,
     pub(crate) callback_errors: CallbackErrors,
+    conversion_budgets: Mutex<Vec<ConversionBudget>>,
 }
 
 /// Refcounted pinned handle to a GC-managed object inside `luagee`.
@@ -265,7 +273,62 @@ impl LuaInner {
             userdata_metas: Mutex::new(BTreeMap::new()),
             any_userdata_meta,
             callback_errors,
+            conversion_budgets: Mutex::new(Vec::new()),
         }))
+    }
+
+    pub(crate) fn enter_conversion_budget(&self) -> ThreadId {
+        let owner = current_thread_id();
+        let mut budgets = self
+            .conversion_budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = budgets.iter_mut().rev().find(|b| b.owner == owner) {
+            active.depth += 1;
+        } else {
+            budgets.push(ConversionBudget {
+                owner,
+                used: 0,
+                limit: self.limits.memory,
+                depth: 1,
+            });
+        }
+        owner
+    }
+
+    pub(crate) fn leave_conversion_budget(&self, owner: ThreadId) {
+        let mut budgets = self
+            .conversion_budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = budgets.iter().rposition(|b| b.owner == owner) {
+            budgets[idx].depth -= 1;
+            if budgets[idx].depth == 0 {
+                budgets.remove(idx);
+            }
+        }
+    }
+
+    pub(crate) fn charge_conversion_bytes(&self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let owner = current_thread_id();
+        let mut budgets = self
+            .conversion_budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = budgets.iter_mut().rev().find(|b| b.owner == owner) {
+            active.used = active.used.saturating_add(bytes);
+            if active.used > active.limit {
+                return Err(Error::Limit(luagee::Limit::Memory));
+            }
+            return Ok(());
+        }
+        if bytes > self.limits.memory {
+            return Err(Error::Limit(luagee::Limit::Memory));
+        }
+        Ok(())
     }
 
     pub(crate) fn queue_free(&self, slot: u32) {

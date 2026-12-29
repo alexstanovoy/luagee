@@ -608,3 +608,353 @@ fn hostile_nan_payloads_stay_canonical_numbers_across_mlua_boundary() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn container_from_lua_bounds_host_materialization_by_memory_limit() -> Result<()> {
+    use luagee_mlua::Variadic;
+    use std::collections::BTreeMap;
+
+    // 512 KiB VM cap, generous fuel so fuel does not mask unbounded host allocation.
+    let limits = Limits::DEFAULT
+        .with_memory(512 * 1024)
+        .with_fuel_per_call(5_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let lua = Lua::new_with_limits(limits)?;
+
+    // 1. Vec<String> on an __index table returning the same 64 KiB string must hit Limit::Memory
+    //    well before cloning gigabytes into Rust host memory.
+    let vec_calls = Arc::new(AtomicUsize::new(0));
+    let vec_calls_c = Arc::clone(&vec_calls);
+    let take_vec_str = lua.create_function(move |_, items: Vec<String>| {
+        vec_calls_c.fetch_add(items.len(), Ordering::Relaxed);
+        Ok(items.len())
+    })?;
+    lua.globals().set("take_vec_str", take_vec_str)?;
+    let err = lua
+        .load(
+            "local big = string.rep('a', 65536)\n\
+             local n = 0\n\
+             local t = setmetatable({}, { __index = function()\n\
+                 n = n + 1\n\
+                 if n > 200 then return nil end\n\
+                 return big\n\
+             end })\n\
+             return take_vec_str(t)",
+        )
+        .eval::<usize>()
+        .expect_err("200 * 64 KiB = 12.8 MiB Vec<String> must exceed 512 KiB memory limit");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+    assert_eq!(vec_calls.load(Ordering::Relaxed), 0);
+
+    // 2. BTreeMap<i64, String> aliasing one 64 KiB string across 64 keys (= 4 MiB) must hit Limit::Memory.
+    let take_map = lua.create_function(|_, m: BTreeMap<i64, String>| Ok(m.len()))?;
+    lua.globals().set("take_map", take_map)?;
+    let err = lua
+        .load(
+            "local big = string.rep('b', 65536)\n\
+             local t = {}\n\
+             for i = 1, 64 do t[i] = big end\n\
+             return take_map(t)",
+        )
+        .eval::<usize>()
+        .expect_err("64 * 64 KiB = 4 MiB BTreeMap<i64, String> must exceed 512 KiB memory limit");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 3. Variadic<String> aliasing one 64 KiB string across 64 unpacked args (= 4 MiB) must hit Limit::Memory.
+    let take_var = lua.create_function(|_, v: Variadic<String>| Ok(v.len()))?;
+    lua.globals().set("take_var", take_var)?;
+    let err = lua
+        .load(
+            "local big = string.rep('c', 65536)\n\
+             local t = {}\n\
+             for i = 1, 64 do t[i] = big end\n\
+             return take_var(unpack(t))",
+        )
+        .eval::<usize>()
+        .expect_err("64 * 64 KiB = 4 MiB Variadic<String> must exceed 512 KiB memory limit");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 4. Infinite __index returning scalars into Vec<i64> must hit Limit::Memory before exhausting fuel.
+    let take_vec_i64 = lua.create_function(|_, items: Vec<i64>| Ok(items.len()))?;
+    lua.globals().set("take_vec_i64", take_vec_i64)?;
+    let err = lua
+        .load(
+            "local t = setmetatable({}, { __index = function() return 1 end })\n\
+             return take_vec_i64(t)",
+        )
+        .eval::<usize>()
+        .expect_err("infinite __index Vec<i64> must stop at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 5. Legitimate small Vec<String>, BTreeMap<i64, String>, and Variadic<String> within the limit succeed.
+    let ok_v: Vec<String> = lua.load("return { 'alpha', 'beta' }").eval()?;
+    assert_eq!(ok_v, vec!["alpha", "beta"]);
+    let ok_m: BTreeMap<i64, String> = lua.load("return { [1] = 'x', [2] = 'y' }").eval()?;
+    assert_eq!(ok_m.len(), 2);
+    let ok_var: usize = lua.load("return take_var('p', 'q', 'r')").eval()?;
+    assert_eq!(ok_var, 3);
+    Ok(())
+}
+
+#[test]
+fn nested_containers_share_outer_memory_budget() -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let lua = Lua::new_with_limits(
+        Limits::DEFAULT
+            .with_memory(512 * 1024)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000),
+    )?;
+
+    // Custom struct whose FromLua reads a String field via Table::get.
+    struct NamedRow {
+        _text: String,
+    }
+    impl FromLua for NamedRow {
+        fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+            let Value::Table(t) = value else {
+                return Err(Error::from_lua_conversion(
+                    value.type_name(),
+                    "NamedRow",
+                    None,
+                ));
+            };
+            Ok(Self {
+                _text: t.get::<_, String>("text")?,
+            })
+        }
+    }
+
+    lua.globals().set(
+        "take_nested_vec",
+        lua.create_function(|_, items: Vec<Vec<String>>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_map_of_vecs",
+        lua.create_function(|_, m: BTreeMap<String, Vec<String>>| Ok(m.len()))?,
+    )?;
+    lua.globals().set(
+        "take_vec_of_maps",
+        lua.create_function(|_, items: Vec<BTreeMap<i64, String>>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_vec_of_structs",
+        lua.create_function(|_, items: Vec<NamedRow>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_triple_vec",
+        lua.create_function(|_, items: Vec<Vec<Vec<String>>>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_tuple_vecs",
+        lua.create_function(|_, (a, b): (Vec<String>, Vec<String>)| Ok(a.len() + b.len()))?,
+    )?;
+
+    // 1. Vec<Vec<String>> plain nesting (6 * 64 KiB inner, repeated 16x = 6 MiB > 512 KiB).
+    let err = lua
+        .load(
+            "local big = string.rep('a', 65536)\n\
+             local inner = { big, big, big, big, big, big }\n\
+             local outer = {}\n\
+             for i = 1, 16 do outer[i] = inner end\n\
+             return take_nested_vec(outer)",
+        )
+        .eval::<usize>()
+        .expect_err("nested Vec<Vec<String>> must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 2. Vec<Vec<String>> via hostile __index metatable returning inner tables.
+    let err = lua
+        .load(
+            "local big = string.rep('b', 65536)\n\
+             local inner = { big, big, big, big, big, big }\n\
+             local outer = setmetatable({}, { __index = function(_, k) if k <= 32 then return inner end end })\n\
+             return take_nested_vec(outer)",
+        )
+        .eval::<usize>()
+        .expect_err("nested __index Vec<Vec<String>> must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 3. BTreeMap<String, Vec<String>>.
+    let err = lua
+        .load(
+            "local big = string.rep('c', 65536)\n\
+             local inner = { big, big, big, big, big, big }\n\
+             local m = {}\n\
+             for i = 1, 16 do m['k' .. i] = inner end\n\
+             return take_map_of_vecs(m)",
+        )
+        .eval::<usize>()
+        .expect_err("BTreeMap<String, Vec<String>> must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 4. Vec<BTreeMap<i64, String>>.
+    let err = lua
+        .load(
+            "local big = string.rep('d', 65536)\n\
+             local inner = { [1]=big, [2]=big, [3]=big, [4]=big, [5]=big, [6]=big }\n\
+             local outer = {}\n\
+             for i = 1, 16 do outer[i] = inner end\n\
+             return take_vec_of_maps(outer)",
+        )
+        .eval::<usize>()
+        .expect_err("Vec<BTreeMap<i64, String>> must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 5. Vec<NamedRow> where NamedRow::from_lua reads a String field.
+    let err = lua
+        .load(
+            "local big = string.rep('e', 65536)\n\
+             local row = { text = big }\n\
+             local outer = {}\n\
+             for i = 1, 16 do outer[i] = row end\n\
+             return take_vec_of_structs(outer)",
+        )
+        .eval::<usize>()
+        .expect_err("Vec<NamedRow> reading String field must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 6. Vec<Vec<Vec<String>>> triple nesting.
+    let err = lua
+        .load(
+            "local big = string.rep('f', 65536)\n\
+             local lvl1 = { big, big, big }\n\
+             local lvl2 = { lvl1, lvl1, lvl1 }\n\
+             local lvl3 = { lvl2, lvl2, lvl2 }\n\
+             return take_triple_vec(lvl3)",
+        )
+        .eval::<usize>()
+        .expect_err("Vec<Vec<Vec<String>>> must fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 7. Tuple of containers (Vec<String>, Vec<String>) shares one outermost budget (each 5 * 64 KiB = 320 KiB, combined 640 KiB > 512 KiB).
+    let err = lua
+        .load(
+            "local big = string.rep('g', 65536)\n\
+             local half = { big, big, big, big, big }\n\
+             return take_tuple_vecs(half, half)",
+        )
+        .eval::<usize>()
+        .expect_err("(Vec<String>, Vec<String>) must share one budget and fail at Limit::Memory");
+    assert_eq!(err.limit(), Some(Limit::Memory), "got {err:?}");
+
+    // 8. Independent Lua instance on the same thread has its own conversion budget even while
+    //    another Lua instance on the same thread is mid-conversion near its own cap.
+    struct CrossLuaRow {
+        _text: String,
+    }
+    impl FromLua for CrossLuaRow {
+        fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+            let Value::Table(t) = value else {
+                return Err(Error::from_lua_conversion(
+                    value.type_name(),
+                    "CrossLuaRow",
+                    None,
+                ));
+            };
+            let text = t.get::<_, String>("text")?;
+            let other = Lua::new_with_limits(Limits::DEFAULT.with_memory(512 * 1024))?;
+            let other_items: Vec<String> = other
+                .load(
+                    "local s = string.rep('q', 65536)\n\
+                     return { s, s, s, s, s }",
+                )
+                .eval()?;
+            assert_eq!(other_items.len(), 5);
+            Ok(Self { _text: text })
+        }
+    }
+    lua.globals().set(
+        "take_cross_lua_rows",
+        lua.create_function(|_, items: Vec<CrossLuaRow>| Ok(items.len()))?,
+    )?;
+    let cross_len: usize = lua
+        .load(
+            "local s = string.rep('p', 65536)\n\
+             return take_cross_lua_rows({ { text = s }, { text = s }, { text = s }, { text = s }, { text = s } })",
+        )
+        .eval()?;
+    assert_eq!(cross_len, 5);
+    Ok(())
+}
+
+#[test]
+fn zero_copy_handle_containers_do_not_charge_referenced_string_bytes() -> Result<()> {
+    use luagee_mlua::{LuaString, Variadic};
+    use std::collections::BTreeMap;
+
+    let lua = Lua::new_with_limits(
+        Limits::DEFAULT
+            .with_memory(512 * 1024)
+            .with_fuel_per_call(50_000_000)
+            .with_fuel_per_tick(50_000_000),
+    )?;
+
+    lua.globals().set(
+        "take_vec_lstr",
+        lua.create_function(|_, items: Vec<LuaString>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_vec_val",
+        lua.create_function(|_, items: Vec<Value>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_map_lstr",
+        lua.create_function(|_, m: BTreeMap<i64, LuaString>| Ok(m.len()))?,
+    )?;
+    lua.globals().set(
+        "take_vec_bool",
+        lua.create_function(|_, items: Vec<bool>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_var_val",
+        lua.create_function(|_, items: Variadic<Value>| Ok(items.len()))?,
+    )?;
+    lua.globals().set(
+        "take_var_lstr",
+        lua.create_function(|_, items: Variadic<LuaString>| Ok(items.len()))?,
+    )?;
+
+    // 100 references to a single 64 KiB string (~6.4 MiB if copied, but <= ~6 KiB as zero-copy handles).
+    let (n1, n2, n3, n4, n5, n6): (usize, usize, usize, usize, usize, usize) = lua
+        .load(
+            "local big = string.rep('z', 65536)\n\
+             local t = {}\n\
+             for i = 1, 100 do t[i] = big end\n\
+             return take_vec_lstr(t), take_vec_val(t), take_map_lstr(t), take_vec_bool(t), take_var_val(unpack(t)), take_var_lstr(unpack(t))",
+        )
+        .eval()?;
+    assert_eq!((n1, n2, n3, n4, n5, n6), (100, 100, 100, 100, 100, 100));
+    Ok(())
+}
+
+#[test]
+fn integer_from_lua_uses_exact_lua_ascii_whitespace() -> Result<()> {
+    let lua = Lua::new();
+
+    // Lua ASCII whitespace includes vertical tab (\x0b) and form feed (\x0c):
+    // 2^53 + 1 must parse as an exact 64-bit integer instead of rounding through f64 to 2^53.
+    let exact: i64 = 9_007_199_254_740_993;
+    let vtab = lua.create_string(b"\x0b9007199254740993\x0c")?;
+    assert_eq!(i64::from_lua(Value::String(vtab), &lua)?, exact);
+
+    // Non-ASCII Unicode whitespace (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000) is NOT Lua whitespace.
+    let nbsp = lua.create_string("\u{00A0}42")?;
+    assert!(
+        matches!(
+            i64::from_lua(Value::String(nbsp), &lua),
+            Err(Error::FromLuaConversionError { from: "string", .. })
+        ),
+        "Unicode NBSP must not be accepted as Lua whitespace"
+    );
+    let ideographic = lua.create_string("\u{3000}42")?;
+    assert!(
+        matches!(
+            i64::from_lua(Value::String(ideographic), &lua),
+            Err(Error::FromLuaConversionError { from: "string", .. })
+        ),
+        "Unicode ideographic space must not be accepted as Lua whitespace"
+    );
+    Ok(())
+}

@@ -151,12 +151,27 @@ impl IntoLua for LuaString {
 }
 
 impl FromLua for String {
-    fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+    fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
         match value {
-            Value::String(s) => s.to_str().map(str::to_owned),
-            Value::Integer(i) => Ok(i.to_string()),
-            Value::Number(n) => Ok(luagee::number::format(n)),
-            Value::Error(error) => Ok(error.to_string()),
+            Value::String(s) => {
+                charge_conversion_bytes(lua, s.len())?;
+                s.to_str().map(str::to_owned)
+            }
+            Value::Integer(i) => {
+                let out = i.to_string();
+                charge_conversion_bytes(lua, out.len())?;
+                Ok(out)
+            }
+            Value::Number(n) => {
+                let out = luagee::number::format(n);
+                charge_conversion_bytes(lua, out.len())?;
+                Ok(out)
+            }
+            Value::Error(error) => {
+                let out = error.to_string();
+                charge_conversion_bytes(lua, out.len())?;
+                Ok(out)
+            }
             other => Err(Error::from_lua_conversion(
                 other.type_name(),
                 "String",
@@ -270,12 +285,16 @@ impl IntoLua for AnyUserData {
 
 // --- Numeric conversions -------------------------------------------------------------------------
 
+fn trim_lua_ascii_whitespace(text: &str) -> &str {
+    text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
+
 fn parse_integer_text<T: FromStr>(
     string: &LuaString,
     from_number: impl FnOnce(f64) -> Option<T>,
 ) -> Option<T> {
     if let Ok(text) = string.to_str() {
-        let text = text.trim();
+        let text = trim_lua_ascii_whitespace(text);
         let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
         if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
             // Decimal integers must be parsed directly, including rejection on overflow.
@@ -526,12 +545,45 @@ impl<T: IntoLua> IntoLua for Option<T> {
     }
 }
 
+/// Shared outermost conversion budget scoped per `(LuaInner, ThreadId)` so nested containers
+/// and custom `FromLua` implementations share one `Limits::memory` ceiling without colliding
+/// across independent `Lua` instances or concurrent threads.
+struct ConversionScope<'a> {
+    lua: &'a Lua,
+    owner: crate::sync::ThreadId,
+}
+
+impl<'a> ConversionScope<'a> {
+    fn enter(lua: &'a Lua) -> Self {
+        let owner = lua.inner().enter_conversion_budget();
+        Self { lua, owner }
+    }
+}
+
+impl Drop for ConversionScope<'_> {
+    fn drop(&mut self) {
+        self.lua.inner().leave_conversion_budget(self.owner);
+    }
+}
+
+fn charge_conversion_bytes(lua: &Lua, bytes: usize) -> Result<()> {
+    lua.inner().charge_conversion_bytes(bytes)
+}
+
 impl<T: FromLua> FromLua for Vec<T> {
-    fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+    fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
         let Value::Table(table) = value else {
             return Err(Error::from_lua_conversion(value.type_name(), "Vec", None));
         };
-        table.sequence_values::<T>().collect()
+        let _scope = ConversionScope::enter(lua);
+        let elem_base = std::mem::size_of::<T>().max(std::mem::size_of::<usize>());
+        let mut out = Vec::new();
+        for item in table.sequence_values::<Value>() {
+            let raw = item?;
+            charge_conversion_bytes(lua, elem_base)?;
+            out.push(T::from_lua(raw, lua)?);
+        }
+        Ok(out)
     }
 }
 
@@ -548,7 +600,7 @@ impl<T: IntoLua, const N: usize> IntoLua for [T; N] {
 }
 
 impl<K: FromLua + Ord, V: FromLua> FromLua for BTreeMap<K, V> {
-    fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+    fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
         let Value::Table(table) = value else {
             return Err(Error::from_lua_conversion(
                 value.type_name(),
@@ -556,9 +608,16 @@ impl<K: FromLua + Ord, V: FromLua> FromLua for BTreeMap<K, V> {
                 None,
             ));
         };
+        let _scope = ConversionScope::enter(lua);
+        let entry_base = std::mem::size_of::<K>()
+            .saturating_add(std::mem::size_of::<V>())
+            .saturating_add(3 * std::mem::size_of::<usize>());
         let mut map = BTreeMap::new();
-        for pair in table.pairs::<K, V>() {
-            let (k, v) = pair?;
+        for pair in table.pairs::<Value, Value>() {
+            let (k_raw, v_raw) = pair?;
+            charge_conversion_bytes(lua, entry_base)?;
+            let k = K::from_lua(k_raw, lua)?;
+            let v = V::from_lua(v_raw, lua)?;
             map.insert(k, v);
         }
         Ok(map)
@@ -613,8 +672,11 @@ impl<T: IntoLua> IntoLuaMulti for T {
 
 impl<T: FromLua> FromLuaMulti for Variadic<T> {
     fn from_lua_multi(values: MultiValue, lua: &Lua) -> Result<Self> {
-        let mut out = Vec::with_capacity(values.len());
+        let _scope = ConversionScope::enter(lua);
+        let elem_base = std::mem::size_of::<T>().max(std::mem::size_of::<usize>());
+        let mut out = Vec::new();
         for v in values {
+            charge_conversion_bytes(lua, elem_base)?;
             out.push(T::from_lua(v, lua)?);
         }
         Ok(Variadic::from_vec(out))
@@ -637,6 +699,7 @@ macro_rules! impl_tuple {
         impl<$($head: FromLua,)* $last: FromLuaMulti> FromLuaMulti for ($($head,)* $last,) {
             #[allow(non_snake_case, unused_mut)]
             fn from_lua_multi(mut values: MultiValue, lua: &Lua) -> Result<Self> {
+                let _scope = ConversionScope::enter(lua);
                 $(
                     let $head = $head::from_lua(values.pop_front().unwrap_or(Value::Nil), lua)?;
                 )*
