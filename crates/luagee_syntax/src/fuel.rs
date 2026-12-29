@@ -593,7 +593,7 @@ impl FuelAnalyzer {
                 }
             }
         }
-        if open && let Some((values, _)) = &block.ret {
+        if let (true, Some((values, _))) = (open, &block.ret) {
             entry_weight = entry_weight.saturating_add(return_cost(values));
         }
         self.entry_weights.insert(key, entry_weight);

@@ -150,16 +150,16 @@ fn mix_u64(x: u64, seed: u64) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct SeededBuildHasher(u64);
+pub(super) struct SeededBuildHasher(u64);
 
 impl SeededBuildHasher {
     #[inline]
-    const fn new(seed: u64) -> Self {
+    pub(super) const fn new(seed: u64) -> Self {
         Self(seed)
     }
 }
 
-struct SeededHasher(u64);
+pub(super) struct SeededHasher(u64);
 
 impl std::hash::BuildHasher for SeededBuildHasher {
     type Hasher = SeededHasher;

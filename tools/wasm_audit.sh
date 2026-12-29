@@ -66,5 +66,57 @@ else
         done < <(grep -noE '\b(HashMap|HashSet|RandomState|DefaultHasher|Instant|SystemTime|thread_local|getrandom)\b' "$file" || true)
     done < <(git ls-files --cached --others --exclude-standard '*.rs' | grep -vE '(^|/)tests(_[^/]+)?\.rs$')
 fi
+
+# Audit `luagee_aot_rt` with narrow, explicit allowlists ONLY for standalone executable process-runner code:
+# - `rt/gen.rs`: standalone process entry point, env config, runtime stack thread, stdout/exit (`env|io|process|thread`)
+# - `rt/dynamic/load.rs`: `fs`-gated standalone process `LUAGEE_AOT_PATH` folder loader (`env|path`)
+# - `rt/mod.rs`: `send`-gated native non-wasm stack-floor thread-id check ONLY (`std::thread::current` / `ThreadId`)
+# - `rt/facts.rs` and `rt/dynamic/compile.rs`: `std::collections::HashMap` ONLY with an explicit deterministic hasher
+if [ ! -d "$here/crates/luagee_aot_rt/src" ]; then
+    report "luagee_aot_rt: expected source directory is missing ($here/crates/luagee_aot_rt/src)"
+else
+    (
+        cd "$here/crates/luagee_aot_rt/src"
+        aot_allowed="$allowed|array|future|pin|ptr|rc|task"
+        while IFS= read -r file; do
+            extra=
+            case "$file" in
+                rt/gen.rs) extra='|env|io|process|thread' ;;
+                rt/dynamic/load.rs) extra='|env|path' ;;
+                rt/mod.rs) extra='|thread' ;;
+            esac
+            while IFS= read -r hit; do
+                report "luagee_aot_rt/$file:$hit: std::${hit##*std::} is outside what luagee_aot_rt may use"
+            done < <(grep -noE '\b(std|core|alloc)::[a-z_0-9]+' "$file" | grep -vE ":(std|core|alloc)::($aot_allowed$extra)$" || true)
+            if [ "$file" = "rt/mod.rs" ]; then
+                while IFS= read -r hit; do
+                    report "luagee_aot_rt/$file:$hit: only std::thread::current and ThreadId are permitted in rt/mod.rs"
+                done < <(grep -noE '\b(std|core|alloc)::thread::[A-Za-z_0-9]+' "$file" | grep -vE '::thread::(current|ThreadId)$' || true)
+            fi
+            while IFS= read -r hit; do
+                report "luagee_aot_rt/$file:$hit: only Arc, Mutex, MutexGuard, PoisonError, and atomics are permitted from std::sync in luagee_aot_rt"
+            done < <(grep -noE '\b(std|core|alloc)::sync::[A-Za-z_0-9]+' "$file" | grep -vE '::sync::(Arc|Mutex|MutexGuard|PoisonError|atomic)$' || true)
+            while IFS= read -r hit; do
+                report "luagee_aot_rt/$file:${hit%%:*}: a grouped std import hides its paths from this audit: name each path"
+            done < <(grep -nE '\b(std|core|alloc)::\{' "$file" || true)
+            while IFS= read -r hit; do
+                report "luagee_aot_rt/$file:${hit%%:*}: ${hit#*:} (a host clock, host randomness, a seeded-by-the-OS hash map, or thread state)"
+            done < <(grep -noE '\b(HashSet|RandomState|DefaultHasher|Instant|SystemTime|thread_local|getrandom)\b' "$file" || true)
+            case "$file" in
+                rt/facts.rs|rt/dynamic/compile.rs)
+                    while IFS= read -r hit; do
+                        report "luagee_aot_rt/$file:${hit%%:*}: ${hit#*:} uses OS-seeded RandomState; pass an explicit deterministic hasher"
+                    done < <(grep -noE '\b(HashMap|Map)::(new|with_capacity)\b' "$file" || true)
+                    ;;
+                *)
+                    while IFS= read -r hit; do
+                        report "luagee_aot_rt/$file:${hit%%:*}: ${hit#*:} (use BTreeMap or an explicit deterministic hasher)"
+                    done < <(grep -noE '\bHashMap\b' "$file" || true)
+                    ;;
+            esac
+        done < <(git ls-files --cached --others --exclude-standard '*.rs' | grep -vE '(^|/)tests(_[^/]+)?\.rs$')
+        exit "$bad"
+    ) || bad=1
+fi
 [ "$bad" = 0 ] && echo "wasm_audit: the library uses no host clock, environment, threads or randomness"
 exit "$bad"

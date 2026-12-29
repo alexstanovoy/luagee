@@ -699,9 +699,6 @@ fn print(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     })
 }
 
-/// How a shell shows the end of a program that a signal ended because nobody reads what it writes.
-const UNREAD: i32 = 141;
-
 /// So much of what a process prints waits to be written together.
 const WAITING: usize = 1 << 16;
 
@@ -728,14 +725,6 @@ impl Vm {
         if !self.x.out.is_empty() {
             let text = std::mem::take(&mut self.x.out);
             self.write_out(&text);
-        }
-    }
-
-    fn write_out(&self, bytes: &[u8]) {
-        use std::io::{ErrorKind, Write};
-        let written = std::io::stdout().write_all(bytes);
-        if written.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
-            std::process::exit(UNREAD);
         }
     }
 }

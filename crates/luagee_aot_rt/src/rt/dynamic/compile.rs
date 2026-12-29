@@ -1,8 +1,6 @@
 //! From the interpreter's syntax tree to a [`Unit`]. The interpreter has accepted the source before: what it refuses
 //! never gets here.
 
-use std::collections::HashMap;
-
 use luagee_syntax::fuel::{
     BlockPlan, FuelAnalyzer, GENERIC_FOR_STEP_COST, expr_cost, function_entry_burn,
     numeric_for_body_burn, repeat_body_burn, while_header_burn,
@@ -11,9 +9,12 @@ use luagee_syntax::{
     BinOp, Block, Expr, ExprKind, Field, FunctionBody, ParsedChunk, Statement, UnOp,
 };
 
+use super::super::facts::SeededBuildHasher;
 use super::super::{NIL, Op as Arithmetic, Site, Value, Vm};
 use super::LOADED;
 use super::unit::{Capture, Function, Op, Place, Target, Unit, Want};
+
+type Map<K, V> = std::collections::HashMap<K, V, SeededBuildHasher>;
 
 /// Items of a constructor are stored so many at a time, as the interpreter does.
 const ITEMS: u32 = 50;
@@ -21,7 +22,7 @@ const ITEMS: u32 = 50;
 /// A block under way: its variables' names, and its labels.
 struct Scope {
     names: Vec<Box<[u8]>>,
-    labels: HashMap<Box<[u8]>, Label>,
+    labels: Map<Box<[u8]>, Label>,
 }
 
 #[derive(Default)]
@@ -38,7 +39,6 @@ struct Loop {
     leaves: Vec<usize>,
 }
 
-#[derive(Default)]
 struct Under {
     params: u32,
     vararg: bool,
@@ -50,7 +50,7 @@ struct Under {
     scopes: Vec<Scope>,
     loops: Vec<Loop>,
     /// The names of what it captures.
-    captured: HashMap<Box<[u8]>, u32>,
+    captured: Map<Box<[u8]>, u32>,
     /// How much lies on the stack.
     height: Place,
 }
@@ -59,14 +59,14 @@ pub(super) struct Compiler<'a> {
     vm: &'a mut Vm,
     slot: u32,
     texts: Vec<Box<[u8]>>,
-    text_numbers: HashMap<Box<[u8]>, u32>,
+    text_numbers: Map<Box<[u8]>, u32>,
     constants: Vec<Value>,
-    constant_numbers: HashMap<Box<[u8]>, u32>,
+    constant_numbers: Map<Box<[u8]>, u32>,
     functions: Vec<Function>,
     under: Vec<Under>,
     /// Every variable there is, by its name, the innermost last: how many functions its own is in, and its place there.
     /// A source is paid for by its length, so nothing here may take longer the more variables or labels there are.
-    variables: HashMap<Box<[u8]>, Vec<(usize, Place)>>,
+    variables: Map<Box<[u8]>, Vec<(usize, Place)>>,
     fuel: FuelAnalyzer,
 }
 
@@ -79,16 +79,17 @@ pub(super) fn compile(
     tree: ParsedChunk,
 ) -> Unit {
     let fuel = FuelAnalyzer::for_chunk(&tree.block, &tree.captured);
+    let hasher = SeededBuildHasher::new(vm.seed.0);
     let mut compiler = Compiler {
         vm,
         slot,
         texts: vec![shown.into_bytes().into()],
-        text_numbers: HashMap::new(),
+        text_numbers: Map::with_hasher(hasher),
         constants: Vec::new(),
-        constant_numbers: HashMap::new(),
+        constant_numbers: Map::with_hasher(hasher),
         functions: Vec::new(),
         under: Vec::new(),
-        variables: HashMap::new(),
+        variables: Map::with_hasher(hasher),
         fuel,
     };
     compiler.function(&[], true, &tree.block, (0, tree.end_line));
@@ -268,14 +269,20 @@ impl Compiler<'_> {
         // The chunk's own function is the first.
         let number = self.functions.len() as u32;
         self.functions.push(Function::default());
+        let hasher = SeededBuildHasher::new(self.vm.seed.0);
         self.under.push(Under {
             params: params.len() as u32,
             vararg,
             line,
             end_line,
+            ops: Vec::new(),
+            sites: Vec::new(),
+            captures: Vec::new(),
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            captured: Map::with_hasher(hasher),
             // Above its parameters lies the function itself.
             height: params.len() as Place + 1,
-            ..Under::default()
         });
         self.open(body);
         for (i, name) in params.iter().enumerate() {
@@ -304,14 +311,16 @@ impl Compiler<'_> {
     }
 
     fn open(&mut self, block: &Block) {
-        let labels = block.statements.iter().filter_map(|statement| {
-            let Statement::Label { name, .. } = statement else {
-                return None;
-            };
-            Some((name.clone(), Label::default()))
+        let mut labels = Map::with_hasher(SeededBuildHasher::new(self.vm.seed.0));
+        for statement in &block.statements {
+            if let Statement::Label { name, .. } = statement {
+                labels.insert(name.clone(), Label::default());
+            }
+        }
+        self.f().scopes.push(Scope {
+            names: Vec::new(),
+            labels,
         });
-        let (names, labels) = (Vec::new(), labels.collect());
-        self.f().scopes.push(Scope { names, labels });
     }
 
     /// The end of the innermost block: its names mean again what they did before.

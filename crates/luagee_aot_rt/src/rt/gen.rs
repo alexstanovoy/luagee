@@ -381,6 +381,20 @@ impl Settings {
     }
 }
 
+/// How a shell shows the end of a program that a signal ended because nobody reads what it writes.
+const UNREAD: i32 = 141;
+
+impl Vm {
+    /// Writes to the standard output of a standalone compiled executable.
+    pub(super) fn write_out(&self, bytes: &[u8]) {
+        use std::io::{ErrorKind, Write};
+        let written = std::io::stdout().write_all(bytes);
+        if written.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
+            std::process::exit(UNREAD);
+        }
+    }
+}
+
 /// Runs a program as a process: its output goes to stdout, an error nobody caught to stderr.
 pub fn run(
     program: &'static super::Program,
