@@ -46,6 +46,7 @@ pub const ALLOWED_INTERP_TESTS: &[(&str, usize)] = &[
     ("host_collect.rs", 4),
     ("limits.rs", 32),
     ("loader.rs", 5),
+    ("missing_field_chain.rs", 2),
     ("missing_reads.rs", 7),
     ("p0_security.rs", 31),
     ("p2_conformance.rs", 10),

@@ -273,7 +273,19 @@ pub fn square_root(a: f64) -> f64 {
 macro_rules! with_mode_ops {
     ($mac:ident) => {
         $mac! {
-            acos(x) asin(x) atan(x) atan2(y, x) cos(x) cosh(x) exp(x) ln(x) log10(x) sin(x) sinh(x) tan(x) tanh(x)
+            acos(x) => "acos",
+            asin(x) => "asin",
+            atan(x) => "atan",
+            atan2(y, x) => "atan2",
+            cos(x) => "cos",
+            cosh(x) => "cosh",
+            exp(x) => "exp",
+            ln(x) => "log",
+            log10(x) => "log10",
+            sin(x) => "sin",
+            sinh(x) => "sinh",
+            tan(x) => "tan",
+            tanh(x) => "tanh",
         }
     };
 }
@@ -286,8 +298,8 @@ pub mod by_mode {
     pub use super::pow_with as pow;
 
     macro_rules! by_mode {
-        ($($name:ident($($argument:ident),+))*) => {$(
-            #[doc = concat!("`math.", stringify!($name), "` under a mode.")]
+        ($($name:ident($($argument:ident),+) => $lua:literal,)*) => {$(
+            #[doc = concat!("`math.", $lua, "` under a mode.")]
             #[must_use]
             #[inline]
             pub fn $name(mode: MathMode, $($argument: f64),+) -> f64 {
@@ -611,8 +623,8 @@ fn power_of_two(exponent: i64) -> f64 {
 /// Numeric primitives and the platform's transcendental functions used by [`crate::MathMode::Native`].
 pub mod math {
     macro_rules! f64_ops {
-        ($($name:ident($a:ident $(, $b:ident)?))*) => {$(
-            #[doc = concat!("`math.", stringify!($name), "`.")]
+        ($($name:ident($a:ident $(, $b:ident)?) => $lua:literal,)*) => {$(
+            #[doc = concat!("`math.", $lua, "`.")]
             #[must_use]
             pub fn $name($a: f64 $(, $b: f64)?) -> f64 {
                 $a.$name($($b)?)
@@ -625,7 +637,12 @@ pub mod math {
     pub fn pow(a: f64, b: f64) -> f64 {
         a.powf(b)
     }
-    f64_ops! { floor(a) ceil(a) sqrt(a) abs(a) }
+    f64_ops! {
+        floor(a) => "floor",
+        ceil(a) => "ceil",
+        sqrt(a) => "sqrt",
+        abs(a) => "abs",
+    }
     with_mode_ops!(f64_ops);
     /// `math.fmod`: the remainder with the dividend's sign, as C's `fmod`.
     #[must_use]

@@ -451,15 +451,16 @@ const HOT_HOPS: u64 = 16;
 fn hot_field_chain(
     heap: &crate::heap::Heap,
     object: SlotVal,
-    ks: LocalHandle,
+    site: &crate::proto::FieldSite,
     index_name: LocalHandle,
     fuel: &mut u64,
 ) -> Option<SlotVal> {
+    let ks = site.key;
     let mut table = object.as_table()?;
     let hash = heap.strings.get(ks).hash;
     for hops in 0..HOT_HOPS {
         let tbl = heap.tables.get(table);
-        let (value, _) = tbl.get_string_with_slot(SlotVal::string(ks), hash);
+        let (value, slot) = tbl.get_string_with_slot(SlotVal::string(ks), hash);
         let handler = match tbl.metatable {
             Some(mt) if value.is_nil() => {
                 let index_hash = || heap.strings.get(index_name).hash;
@@ -469,11 +470,11 @@ fn hot_field_chain(
             _ => SlotVal::NIL,
         };
         if handler.is_nil() {
-            // Hits reachable by the inline cache take the general path once to warm the PIC.
-            if !value.is_nil() && hops < 3 {
-                return None;
-            }
             *fuel = fuel.checked_sub(hops)?;
+            // Only hits within the inline cache's reach are worth a lane.
+            if let (Some(slot), true) = (slot, !value.is_nil() && hops < 3) {
+                pic_record(&site.pic, slot);
+            }
             return Some(value);
         }
         table = handler.as_table()?;
@@ -889,7 +890,7 @@ fn run_hot_loop<const FLAT: bool>(
                             if let Some(val) = hot_field_chain(
                                 heap,
                                 regs[usize::from(op.b())],
-                                site.key,
+                                site,
                                 ctx.index_name,
                                 &mut fuel,
                             ) {
