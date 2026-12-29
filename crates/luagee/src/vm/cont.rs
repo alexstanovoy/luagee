@@ -1326,7 +1326,7 @@ impl Vm {
             self.charge_fuel(len as u64 / 16)?;
             return Ok(Ok(self.heap.string(x) < self.heap.string(y)));
         }
-        let handler = self.order_handler(a, b, self.names.lt);
+        let handler = self.order_handler(a, b, super::Tm::Lt);
         if handler.is_nil() {
             Err(self.compare_error(a, b))
         } else {

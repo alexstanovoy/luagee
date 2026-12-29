@@ -711,9 +711,16 @@ impl Vm {
                 m.gray.push(Value::table(t.meta));
             }
             // The names of fields in slots are strings, which no table lets go of.
-            let fields = t.slots.iter().chain(&t.more);
-            m.gray
-                .extend(fields.filter(|v| v.is_object() && (!weak.values || v.is_heap_str())));
+            for fields in [&t.slots[..], &t.more[..]] {
+                for value in fields {
+                    // Strings lead nowhere, here as among the items.
+                    if value.is_heap_str() {
+                        self.strs[value.at()].mark = m.epoch;
+                    } else if value.is_object() && !weak.values {
+                        m.gray.push(*value);
+                    }
+                }
+            }
             if weak.keys || weak.values {
                 m.weak.push((i, weak));
             }

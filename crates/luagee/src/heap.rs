@@ -1326,6 +1326,46 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         size: impl Fn(usize, &T) -> usize,
         mut freed: impl FnMut(u32, T),
     ) -> (usize, usize, usize) {
+        self.sweep_each(budget, size, |_, idx, object| freed(idx, object))
+    }
+
+    #[inline(always)]
+    fn sweep_slot(
+        slot: &mut Slot<T>,
+        idx: usize,
+        kept: &mut usize,
+        size: &impl Fn(usize, &T) -> usize,
+    ) -> Option<(T, u32)> {
+        debug_assert_ne!(
+            slot.color,
+            Color::Gray,
+            "marking finishes with no gray objects before sweeping"
+        );
+        if std::mem::replace(&mut slot.color, Color::White) != Color::White {
+            *kept += slot.object.as_ref().map_or(0, |object| size(idx, object));
+            return None;
+        }
+        slot.object.take().map(|object| (object, slot.generation))
+    }
+
+    #[inline(always)]
+    fn finish_freed_slot(&mut self, idx: u32, generation: u32) -> bool {
+        self.objects -= 1;
+        if generation < u32::MAX {
+            Self::recycle_slot(&mut self.free, &mut self.quarantine, idx, generation);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// As [`sweep_indexed`](Self::sweep_indexed), passing `&mut Self` to `freed` after releasing the slot borrow.
+    pub(crate) fn sweep_each(
+        &mut self,
+        budget: usize,
+        size: impl Fn(usize, &T) -> usize,
+        mut freed: impl FnMut(&mut Self, u32, T),
+    ) -> (usize, usize, usize) {
         assert_ne!(
             self.swept,
             usize::MAX,
@@ -1337,29 +1377,15 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             let mut kept = 0usize;
             let mut freed_count = 0usize;
             let free_start = self.free.len();
-            for (delta, slot) in self.flat[start..end].iter_mut().enumerate() {
-                let idx = start + delta;
-                debug_assert_ne!(
-                    slot.color,
-                    Color::Gray,
-                    "marking finishes with no gray objects before sweeping"
-                );
-                if std::mem::replace(&mut slot.color, Color::White) != Color::White {
-                    kept += slot.object.as_ref().map_or(0, |object| size(idx, object));
-                } else if let Some(object) = slot.object.take() {
-                    self.objects -= 1;
+            for idx in start..end {
+                if let Some((object, generation)) =
+                    Self::sweep_slot(&mut self.flat[idx], idx, &mut kept, &size)
+                {
                     freed_count += 1;
-                    if slot.generation < u32::MAX {
-                        Self::recycle_slot(
-                            &mut self.free,
-                            &mut self.quarantine,
-                            idx as u32,
-                            slot.generation,
-                        );
-                    } else {
+                    if self.finish_freed_slot(idx as u32, generation) {
                         self.flat_retired += 1;
                     }
-                    freed(idx as u32, object);
+                    freed(self, idx as u32, object);
                 }
             }
             self.free[free_start..].reverse();
@@ -1373,59 +1399,41 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
         let mut kept = 0usize;
         let mut freed_count = 0usize;
         let free_start = self.free.len();
-        let paged = self.paged.as_deref_mut().expect("paged mode active");
         let total_pages = self.full_pages.len();
         while walked < budget {
             let p = cursor >> Self::SHIFT;
             if p >= total_pages {
                 break;
             }
-            let page: &mut [Slot<T>] = if let Some(full) = self.full_pages[p].as_deref_mut() {
-                &mut full[..]
-            } else if paged.partial_page == Some(p as u32) {
-                &mut paged.tail_page[..]
-            } else {
-                cursor = (p + 1) << Self::SHIFT;
-                continue;
-            };
-            let page_len = page.len();
+            let page_len = self.page_len(p);
             let o = cursor & Self::PAGE_MASK;
             if o >= page_len {
                 cursor = (p + 1) << Self::SHIFT;
                 continue;
             }
             let end_o = page_len.min(o.saturating_add(budget - walked));
-            let mut page_freed = 0u16;
-            let mut page_retired = 0u16;
-            for (delta_o, slot) in page[o..end_o].iter_mut().enumerate() {
-                let idx = (p << Self::SHIFT) | (o + delta_o);
-                debug_assert_ne!(
-                    slot.color,
-                    Color::Gray,
-                    "marking finishes with no gray objects before sweeping"
-                );
-                if std::mem::replace(&mut slot.color, Color::White) != Color::White {
-                    kept += slot.object.as_ref().map_or(0, |object| size(idx, object));
-                } else if let Some(object) = slot.object.take() {
-                    self.objects -= 1;
-                    page_freed += 1;
-                    freed_count += 1;
-                    // Retire exhausted generations; quarantine slots about to wrap 16-bit gen.
-                    if slot.generation < u32::MAX {
-                        Self::recycle_slot(
-                            &mut self.free,
-                            &mut self.quarantine,
-                            idx as u32,
-                            slot.generation,
-                        );
+            for slot_o in o..end_o {
+                let idx = (p << Self::SHIFT) | slot_o;
+                let taken = {
+                    let paged = self.paged.as_deref_mut().expect("paged mode active");
+                    let slot = if let Some(full) = self.full_pages[p].as_deref_mut() {
+                        &mut full[slot_o]
                     } else {
-                        page_retired += 1;
+                        &mut paged.tail_page[slot_o]
+                    };
+                    Self::sweep_slot(slot, idx, &mut kept, &size)
+                };
+                if let Some((object, generation)) = taken {
+                    freed_count += 1;
+                    let retired = self.finish_freed_slot(idx as u32, generation);
+                    let meta = &mut self.paged.as_deref_mut().expect("paged mode active").meta[p];
+                    meta.objects -= 1;
+                    if retired {
+                        meta.retired += 1;
                     }
-                    freed(idx as u32, object);
+                    freed(self, idx as u32, object);
                 }
             }
-            paged.meta[p].objects -= page_freed;
-            paged.meta[p].retired += page_retired;
             let step = end_o - o;
             walked += step;
             cursor = if end_o == page_len {
@@ -3148,7 +3156,7 @@ fn hash_slot_key(
 /// Reserves storage in `arena` before building and inserting a value, recording `swept_delta` when sweeping has
 /// already passed the slot. `reserve_bytes` is charged upfront (including any side-index growth); `object_bytes` is
 /// the slot's own size.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
     arena: &mut Arena<T, PAGE_SIZE, TAG>,
@@ -3157,9 +3165,35 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
     arena_slack: &mut usize,
     total_memory: usize,
     ceiling: usize,
+    sweeping: (Phase, &mut usize),
+    sizes: (usize, usize, usize),
+    build: impl FnOnce() -> T,
+) -> Result<LocalHandle, LuaError> {
+    alloc_in_arena_with(
+        arena,
+        memory,
+        gc_alloc,
+        arena_slack,
+        total_memory,
+        ceiling,
+        sweeping,
+        sizes,
+        |_| build(),
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn alloc_in_arena_with<T, const PAGE_SIZE: usize, const TAG: u16>(
+    arena: &mut Arena<T, PAGE_SIZE, TAG>,
+    memory: &mut usize,
+    gc_alloc: &mut usize,
+    arena_slack: &mut usize,
+    total_memory: usize,
+    ceiling: usize,
     (phase, swept_delta): (Phase, &mut usize),
     (reserve_bytes, object_bytes, slot_bytes): (usize, usize, usize),
-    build: impl FnOnce() -> T,
+    build: impl FnOnce(&Arena<T, PAGE_SIZE, TAG>) -> T,
 ) -> Result<LocalHandle, LuaError> {
     let id = if arena.has_free_slot() {
         let extra = reserve_bytes.saturating_sub(slot_bytes);
@@ -3168,7 +3202,8 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
         }
         *memory = memory.saturating_add(reserve_bytes);
         *gc_alloc = gc_alloc.saturating_add(reserve_bytes);
-        let id = arena.insert(build());
+        let value = build(arena);
+        let id = arena.insert(value);
         *arena_slack = arena_slack.saturating_sub(slot_bytes);
         id
     } else {
@@ -3181,7 +3216,8 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
             reserve_bytes,
             slot_bytes,
         )?;
-        let id = arena.insert(build());
+        let value = build(arena);
+        let id = arena.insert(value);
         *arena_slack = arena_slack
             .saturating_sub(slack_before)
             .saturating_add(arena.storage_bytes(slot_bytes));
@@ -3195,6 +3231,76 @@ pub(crate) fn alloc_in_arena<T, const PAGE_SIZE: usize, const TAG: u16>(
         }
     }
     Ok(id)
+}
+
+fn unlink_freed_userdata_in(
+    userdata: &mut Arena<Userdata, 128, TAG_USERDATA>,
+    udata_head: &mut Option<u32>,
+    idx: u32,
+    prev: u32,
+    next: u32,
+) {
+    if prev != NO_LINK {
+        userdata
+            .slot_mut(prev as usize)
+            .object
+            .as_mut()
+            .expect("prev link points to a live userdata")
+            .next = next;
+    } else {
+        debug_assert_eq!(*udata_head, Some(idx), "head link matches udata_head");
+        *udata_head = (next != NO_LINK).then_some(next);
+    }
+    if next != NO_LINK {
+        userdata
+            .slot_mut(next as usize)
+            .object
+            .as_mut()
+            .expect("next link points to a live userdata")
+            .prev = prev;
+    }
+}
+
+#[inline(always)]
+fn build_record_table(
+    strings: &Arena<LuaString, 128, TAG_STRING>,
+    keys: &[LocalHandle],
+    values: &[SlotVal],
+    index_name: LocalHandle,
+    bytes: usize,
+) -> Table {
+    let table = if strings.is_flat() {
+        Table::from_record(keys, values, index_name, |ks| strings.get_flat(ks).hash)
+    } else {
+        Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash)
+    };
+    debug_assert_eq!(
+        table.bytes(),
+        bytes,
+        "a new record table holds the storage planned for it"
+    );
+    table
+}
+
+#[inline(always)]
+fn build_cloned_table(
+    tables: &Arena<Table, 128, TAG_TABLE>,
+    strings: &Arena<LuaString, 128, TAG_STRING>,
+    hasher: &KeyHasher,
+    src: LocalHandle,
+    array_end: usize,
+    live_hash: usize,
+    bytes: usize,
+) -> Table {
+    let cloned = tables
+        .get(src)
+        .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
+    debug_assert_eq!(
+        cloned.bytes(),
+        bytes,
+        "a cloned table holds the storage planned for it"
+    );
+    cloned
 }
 
 /// Moves the string index to `size` entries (a power of two, more than twice the strings), from its own entries.
@@ -3220,10 +3326,10 @@ fn rehash_intern_table(intern: &mut Vec<u64>, interned: usize, size: usize) {
 }
 
 impl Heap {
-    pub(crate) fn new(cap: usize, hash_key: [u64; 2], owner: u64) -> Heap {
+    fn init(cap: usize, hash_key: [u64; 2], owner: u64, intern: Vec<u64>, fuel_left: u64) -> Heap {
         Heap {
             strings: Arena::new(owner),
-            intern: vec![0; 1024],
+            intern,
             interned: 0,
             tables: Arena::new(owner),
             functions: Arena::new(owner),
@@ -3257,7 +3363,7 @@ impl Heap {
             staged_weak_clears: StagedWeakClears::default(),
             ephemerons: EphemeronWaitlist::default(),
             fuel: Fuel {
-                left: u64::MAX,
+                left: fuel_left,
                 limit: crate::Limit::FuelPerCall,
             },
             partial: None,
@@ -3266,51 +3372,13 @@ impl Heap {
         }
     }
 
+    pub(crate) fn new(cap: usize, hash_key: [u64; 2], owner: u64) -> Heap {
+        Heap::init(cap, hash_key, owner, vec![0; 1024], u64::MAX)
+    }
+
     /// Allocation-free empty heap used only by a retired placeholder `Vm` during `Vm::with_owned`.
     pub(crate) fn retired_shell() -> Heap {
-        Heap {
-            strings: Arena::new(0),
-            intern: Vec::new(),
-            interned: 0,
-            tables: Arena::new(0),
-            functions: Arena::new(0),
-            userdata: Arena::new(0),
-            cells: Arena::new(0),
-            threads: Arena::new(0),
-            hasher: KeyHasher::new([0, 0]),
-            memory: 0,
-            arena_slack_bytes: 0,
-            hot_arena_mode: HotArenaMode::AllFlat,
-            gc_alloc: 0,
-            swept_freed_slots: 0,
-            transient: 0,
-            cap: 0,
-            ceiling_dirty: false,
-            phase: Phase::Idle,
-            gray: Gray::default(),
-            weak: WeakLists::default(),
-            weak_dirty: false,
-            weak_modes_dirty: false,
-            mode_name: None,
-            gc_name: None,
-            empty_string: None,
-            has_any_gc: false,
-            has_any_weak_values: false,
-            gc_finalizers_dirty: false,
-            udata_head: None,
-            udata_seq: 0,
-            finalizers: FinalizerQueue::default(),
-            staged_finalizers: StagedFinalizers::default(),
-            staged_weak_clears: StagedWeakClears::default(),
-            ephemerons: EphemeronWaitlist::default(),
-            fuel: Fuel {
-                left: 0,
-                limit: crate::Limit::FuelPerCall,
-            },
-            partial: None,
-            swept_delta: 0,
-            swept_refund: 0,
-        }
+        Heap::init(0, [0, 0], 0, Vec::new(), 0)
     }
 
     /// Computes the exact flat/paged/tail state of the five arenas accessed by `run_hot_loop`.
@@ -3827,169 +3895,31 @@ impl Heap {
     /// Sweeps up to `budget` userdata slots, unlinking any freed unfinalized userdata from the intrusive
     /// creation-order list in O(1); as `Arena::sweep`.
     pub(crate) fn sweep_userdata(&mut self, budget: usize) -> (usize, usize, usize) {
-        assert_ne!(
-            self.userdata.swept,
-            usize::MAX,
-            "a sweep runs only during a collection"
+        let mut slack_before = self.userdata.storage_bytes(USERDATA_SIZE);
+        let head = &mut self.udata_head;
+        let arena_slack = &mut self.arena_slack_bytes;
+        let result = self.userdata.sweep_each(
+            budget,
+            |_, ud| USERDATA_SIZE + ud.bytes,
+            |arena, idx, ud| {
+                if !ud.is_finalized(idx) {
+                    unlink_freed_userdata_in(arena, head, idx, ud.prev, ud.next);
+                }
+                let slack_after = arena.storage_bytes(USERDATA_SIZE);
+                *arena_slack = arena_slack
+                    .saturating_sub(slack_before)
+                    .saturating_add(slack_after);
+                slack_before = slack_after;
+                drop(ud);
+            },
         );
-        if self.userdata.is_flat() {
-            let start = self.userdata.swept.min(self.userdata.flat.len());
-            let end = self.userdata.flat.len().min(start.saturating_add(budget));
-            let mut kept = 0usize;
-            let mut freed_count = 0usize;
-            let free_start = self.userdata.free.len();
-            for idx in start..end {
-                let freed = {
-                    let slot = &mut self.userdata.flat[idx];
-                    debug_assert_ne!(
-                        slot.color,
-                        Color::Gray,
-                        "marking finishes with no gray objects before sweeping"
-                    );
-                    if std::mem::replace(&mut slot.color, Color::White) != Color::White {
-                        kept += slot
-                            .object
-                            .as_ref()
-                            .map_or(0, |ud| USERDATA_SIZE + ud.bytes);
-                        None
-                    } else if let Some(ud) = slot.object.take() {
-                        let gen_val = slot.generation;
-                        self.userdata.objects -= 1;
-                        freed_count += 1;
-                        if gen_val < u32::MAX {
-                            Arena::<Userdata>::recycle_slot(
-                                &mut self.userdata.free,
-                                &mut self.userdata.quarantine,
-                                idx as u32,
-                                gen_val,
-                            );
-                        } else {
-                            self.userdata.flat_retired += 1;
-                        }
-                        Some(ud)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(ud) = freed {
-                    if !ud.is_finalized(idx as u32) {
-                        self.unlink_freed_userdata_links(idx as u32, ud.prev, ud.next);
-                    }
-                    self.refresh_arena_slack();
-                    drop(ud);
-                }
-            }
-            self.userdata.free[free_start..].reverse();
-            let walked = end - start;
-            self.userdata.swept = end;
-            self.userdata.unswept_slots = self.userdata.unswept_slots.saturating_sub(walked);
-            self.refresh_arena_slack();
-            return (kept, walked, freed_count);
-        }
-        let mut cursor = self.userdata.swept;
-        let mut walked = 0usize;
-        let mut kept = 0usize;
-        let mut freed_count = 0usize;
-        let free_start = self.userdata.free.len();
-        let total_pages = self.userdata.full_pages.len();
-        let shift = Arena::<Userdata>::SHIFT;
-        let mask = Arena::<Userdata>::PAGE_MASK;
-        while walked < budget {
-            let p = cursor >> shift;
-            if p >= total_pages {
-                break;
-            }
-            let page_len = self.userdata.page_len(p);
-            let o = cursor & mask;
-            if o >= page_len {
-                cursor = (p + 1) << shift;
-                continue;
-            }
-            let end_o = page_len.min(o.saturating_add(budget - walked));
-            for slot_o in o..end_o {
-                let idx = (p << shift) | slot_o;
-                let freed = {
-                    let paged = self.userdata.paged.as_deref_mut().expect("paged");
-                    let slot = if let Some(full) = self.userdata.full_pages[p].as_deref_mut() {
-                        &mut full[slot_o]
-                    } else {
-                        &mut paged.tail_page[slot_o]
-                    };
-                    debug_assert_ne!(
-                        slot.color,
-                        Color::Gray,
-                        "marking finishes with no gray objects before sweeping"
-                    );
-                    if std::mem::replace(&mut slot.color, Color::White) != Color::White {
-                        kept += slot
-                            .object
-                            .as_ref()
-                            .map_or(0, |ud| USERDATA_SIZE + ud.bytes);
-                        None
-                    } else if let Some(ud) = slot.object.take() {
-                        let gen_val = slot.generation;
-                        self.userdata.objects -= 1;
-                        paged.meta[p].objects -= 1;
-                        freed_count += 1;
-                        if gen_val < u32::MAX {
-                            Arena::<Userdata>::recycle_slot(
-                                &mut self.userdata.free,
-                                &mut self.userdata.quarantine,
-                                idx as u32,
-                                gen_val,
-                            );
-                        } else {
-                            paged.meta[p].retired += 1;
-                        }
-                        Some(ud)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(ud) = freed {
-                    if !ud.is_finalized(idx as u32) {
-                        self.unlink_freed_userdata_links(idx as u32, ud.prev, ud.next);
-                    }
-                    self.refresh_arena_slack();
-                    drop(ud);
-                }
-            }
-            let step = end_o - o;
-            walked += step;
-            cursor = if end_o == page_len {
-                (p + 1) << shift
-            } else {
-                (p << shift) | end_o
-            };
-        }
-        self.userdata.free[free_start..].reverse();
-        self.userdata.swept = cursor;
-        self.userdata.unswept_slots = self.userdata.unswept_slots.saturating_sub(walked);
         self.refresh_arena_slack();
-        (kept, walked, freed_count)
+        result
     }
 
     /// Patches neighbor links after a freed unfinalized userdata slot `idx` was already removed from `self.userdata`.
     fn unlink_freed_userdata_links(&mut self, idx: u32, prev: u32, next: u32) {
-        if prev != NO_LINK {
-            self.userdata
-                .slot_mut(prev as usize)
-                .object
-                .as_mut()
-                .expect("prev link points to a live userdata")
-                .next = next;
-        } else {
-            debug_assert_eq!(self.udata_head, Some(idx), "head link matches udata_head");
-            self.udata_head = (next != NO_LINK).then_some(next);
-        }
-        if next != NO_LINK {
-            self.userdata
-                .slot_mut(next as usize)
-                .object
-                .as_mut()
-                .expect("next link points to a live userdata")
-                .prev = prev;
-        }
+        unlink_freed_userdata_in(&mut self.userdata, &mut self.udata_head, idx, prev, next);
     }
 
     /// Unlinks live unfinalized userdata slot `idx` from the intrusive unfinalized-userdata list in O(1).
@@ -4316,12 +4246,18 @@ impl Heap {
         *self.cells.get_mut(cell) = value;
     }
 
-    /// A new table with room for `array` array items and `hash` other keys, counted before its storage exists.
-    #[inline]
-    pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
-        if hash == 0 && array <= 16 && self.phase == Phase::Idle && self.tables.has_free_slot() {
-            let extra = array * SLOT_BYTES;
-            let bytes = TABLE_SIZE + extra;
+    #[inline(always)]
+    fn try_alloc_table_fast(
+        &mut self,
+        bytes: usize,
+        build: impl FnOnce(
+            &Arena<Table, 128, TAG_TABLE>,
+            &Arena<LuaString, 128, TAG_STRING>,
+            &KeyHasher,
+        ) -> Table,
+    ) -> Option<LocalHandle> {
+        if self.phase == Phase::Idle && self.tables.has_free_slot() {
+            let extra = bytes.saturating_sub(TABLE_SIZE);
             if self
                 .total_memory()
                 .checked_add(extra)
@@ -4330,25 +4266,29 @@ impl Heap {
                 self.memory = self.memory.saturating_add(bytes);
                 self.gc_alloc = self.gc_alloc.saturating_add(bytes);
                 self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-                let table = if array == 0 {
-                    Table::default()
-                } else {
-                    Table::with_capacity(array, 0)
-                };
-                return Ok(self.tables.insert(table));
+                let table = build(&self.tables, &self.strings, &self.hasher);
+                return Some(self.tables.insert(table));
             }
         }
-        self.new_table_slow(array, hash)
+        None
     }
 
-    #[inline(never)]
-    fn new_table_slow(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
-        let bytes =
-            Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+    #[inline(always)]
+    fn alloc_table_slow_with(
+        &mut self,
+        bytes: usize,
+        build: impl FnOnce(
+            &Arena<Table, 128, TAG_TABLE>,
+            &Arena<LuaString, 128, TAG_STRING>,
+            &KeyHasher,
+        ) -> Table,
+    ) -> Result<LocalHandle, LuaError> {
         let total_memory = self.total_memory();
         let ceiling = self.ceiling();
         let had_free = self.tables.has_free_slot();
-        let id = alloc_in_arena(
+        let strings = &self.strings;
+        let hasher = &self.hasher;
+        let id = alloc_in_arena_with(
             &mut self.tables,
             &mut self.memory,
             &mut self.gc_alloc,
@@ -4357,20 +4297,46 @@ impl Heap {
             ceiling,
             (self.phase, &mut self.swept_delta),
             (bytes, bytes, TABLE_SIZE),
-            || {
-                let table = Table::with_capacity(array, hash);
-                debug_assert_eq!(
-                    table.bytes(),
-                    bytes,
-                    "a new table holds the storage planned for it"
-                );
-                table
-            },
+            |tables| build(tables, strings, hasher),
         )?;
         if !had_free {
             self.refresh_hot_arena_mode();
         }
         Ok(id)
+    }
+
+    /// A new table with room for `array` array items and `hash` other keys, counted before its storage exists.
+    #[inline]
+    pub(crate) fn new_table(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
+        if hash == 0
+            && array <= 16
+            && let Some(id) =
+                self.try_alloc_table_fast(TABLE_SIZE + array * SLOT_BYTES, |_, _, _| {
+                    if array == 0 {
+                        Table::default()
+                    } else {
+                        Table::with_capacity(array, 0)
+                    }
+                })
+        {
+            return Ok(id);
+        }
+        self.new_table_slow(array, hash)
+    }
+
+    #[inline(never)]
+    fn new_table_slow(&mut self, array: usize, hash: usize) -> Result<LocalHandle, LuaError> {
+        let bytes =
+            Table::planned_bytes(array, hash).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        self.alloc_table_slow_with(bytes, |_, _, _| {
+            let table = Table::with_capacity(array, hash);
+            debug_assert_eq!(
+                table.bytes(),
+                bytes,
+                "a new table holds the storage planned for it"
+            );
+            table
+        })
     }
 
     /// Allocates and populates a record table directly from a `TableTemplate` (`Op::DupTable`).
@@ -4381,33 +4347,14 @@ impl Heap {
         values: &[SlotVal],
         index_name: LocalHandle,
     ) -> Result<LocalHandle, LuaError> {
-        if self.phase == Phase::Idle && self.tables.has_free_slot() {
-            let bytes =
-                Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            let extra = bytes.saturating_sub(TABLE_SIZE);
-            if self
-                .total_memory()
-                .checked_add(extra)
-                .is_some_and(|t| t <= self.ceiling())
-            {
-                self.memory = self.memory.saturating_add(bytes);
-                self.gc_alloc = self.gc_alloc.saturating_add(bytes);
-                self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-                let strings = &self.strings;
-                let table = if strings.is_flat() {
-                    Table::from_record(keys, values, index_name, |ks| strings.get_flat(ks).hash)
-                } else {
-                    Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash)
-                };
-                debug_assert_eq!(
-                    table.bytes(),
-                    bytes,
-                    "a new record table holds the storage planned for it"
-                );
-                return Ok(self.tables.insert(table));
-            }
+        let bytes =
+            Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        if let Some(id) = self.try_alloc_table_fast(bytes, |_, strings, _| {
+            build_record_table(strings, keys, values, index_name, bytes)
+        }) {
+            return Ok(id);
         }
-        self.new_record_table_slow(keys, values, index_name)
+        self.new_record_table_slow(keys, values, index_name, bytes)
     }
 
     #[cold]
@@ -4417,62 +4364,11 @@ impl Heap {
         keys: &[LocalHandle],
         values: &[SlotVal],
         index_name: LocalHandle,
+        bytes: usize,
     ) -> Result<LocalHandle, LuaError> {
-        let bytes =
-            Table::planned_bytes(0, keys.len()).ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        let total_memory = self.total_memory();
-        let ceiling = self.ceiling();
-        let id = if self.tables.has_free_slot() {
-            let extra = bytes.saturating_sub(TABLE_SIZE);
-            if total_memory.checked_add(extra).is_none_or(|t| t > ceiling) {
-                return Err(LuaError::Limit(crate::Limit::Memory));
-            }
-            self.memory = self.memory.saturating_add(bytes);
-            self.gc_alloc = self.gc_alloc.saturating_add(bytes);
-            let strings = &self.strings;
-            let table = if strings.is_flat() {
-                Table::from_record(keys, values, index_name, |ks| strings.get_flat(ks).hash)
-            } else {
-                Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash)
-            };
-            debug_assert_eq!(
-                table.bytes(),
-                bytes,
-                "a new record table holds the storage planned for it"
-            );
-            let id = self.tables.insert(table);
-            self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-            id
-        } else {
-            let slack_before = self.tables.storage_bytes(TABLE_SIZE);
-            self.tables.reserve(
-                &mut self.memory,
-                &mut self.gc_alloc,
-                total_memory,
-                ceiling,
-                bytes,
-                TABLE_SIZE,
-            )?;
-            let strings = &self.strings;
-            let table = Table::from_record(keys, values, index_name, |ks| strings.get(ks).hash);
-            debug_assert_eq!(
-                table.bytes(),
-                bytes,
-                "a new record table holds the storage planned for it"
-            );
-            let id = self.tables.insert(table);
-            self.arena_slack_bytes = self
-                .arena_slack_bytes
-                .saturating_sub(slack_before)
-                .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
-            self.refresh_hot_arena_mode();
-            id
-        };
-        if self.phase == Phase::Sweeping
-            && (self.tables.is_sweep_done() || (id.index() as usize) < self.tables.swept_cursor())
-        {
-            self.swept_delta = self.swept_delta.saturating_add(bytes);
-        }
+        let id = self.alloc_table_slow_with(bytes, |_, strings, _| {
+            build_record_table(strings, keys, values, index_name, bytes)
+        })?;
         if self.phase == Phase::Marking {
             for &val in values {
                 if !val.is_nil() {
@@ -4495,33 +4391,14 @@ impl Heap {
         array_end: usize,
         live_hash: usize,
     ) -> Result<LocalHandle, LuaError> {
-        if self.phase == Phase::Idle && self.tables.has_free_slot() {
-            let bytes = Table::planned_clone_bytes(array_end, live_hash)
-                .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-            let extra = bytes.saturating_sub(TABLE_SIZE);
-            if self
-                .total_memory()
-                .checked_add(extra)
-                .is_some_and(|t| t <= self.ceiling())
-            {
-                self.memory = self.memory.saturating_add(bytes);
-                self.gc_alloc = self.gc_alloc.saturating_add(bytes);
-                self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-                let strings = &self.strings;
-                let hasher = &self.hasher;
-                let cloned = self
-                    .tables
-                    .get(src)
-                    .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
-                debug_assert_eq!(
-                    cloned.bytes(),
-                    bytes,
-                    "a cloned table holds the storage planned for it"
-                );
-                return Ok(self.tables.insert(cloned));
-            }
+        let bytes = Table::planned_clone_bytes(array_end, live_hash)
+            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
+        if let Some(id) = self.try_alloc_table_fast(bytes, |tables, strings, hasher| {
+            build_cloned_table(tables, strings, hasher, src, array_end, live_hash, bytes)
+        }) {
+            return Ok(id);
         }
-        self.clone_table_slow(src, array_end, live_hash)
+        self.clone_table_slow(src, array_end, live_hash, bytes)
     }
 
     #[cold]
@@ -4531,66 +4408,11 @@ impl Heap {
         src: LocalHandle,
         array_end: usize,
         live_hash: usize,
+        bytes: usize,
     ) -> Result<LocalHandle, LuaError> {
-        let bytes = Table::planned_clone_bytes(array_end, live_hash)
-            .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        let total_memory = self.total_memory();
-        let ceiling = self.ceiling();
-        let id = if self.tables.has_free_slot() {
-            let extra = bytes.saturating_sub(TABLE_SIZE);
-            if total_memory.checked_add(extra).is_none_or(|t| t > ceiling) {
-                return Err(LuaError::Limit(crate::Limit::Memory));
-            }
-            self.memory = self.memory.saturating_add(bytes);
-            self.gc_alloc = self.gc_alloc.saturating_add(bytes);
-            let strings = &self.strings;
-            let hasher = &self.hasher;
-            let cloned = self
-                .tables
-                .get(src)
-                .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
-            debug_assert_eq!(
-                cloned.bytes(),
-                bytes,
-                "a cloned table holds the storage planned for it"
-            );
-            let id = self.tables.insert(cloned);
-            self.arena_slack_bytes = self.arena_slack_bytes.saturating_sub(TABLE_SIZE);
-            id
-        } else {
-            let slack_before = self.tables.storage_bytes(TABLE_SIZE);
-            self.tables.reserve(
-                &mut self.memory,
-                &mut self.gc_alloc,
-                total_memory,
-                ceiling,
-                bytes,
-                TABLE_SIZE,
-            )?;
-            let strings = &self.strings;
-            let hasher = &self.hasher;
-            let cloned = self
-                .tables
-                .get(src)
-                .clone_compact(array_end, live_hash, |k| hash_slot_key(strings, hasher, k));
-            debug_assert_eq!(
-                cloned.bytes(),
-                bytes,
-                "a cloned table holds the storage planned for it"
-            );
-            let id = self.tables.insert(cloned);
-            self.arena_slack_bytes = self
-                .arena_slack_bytes
-                .saturating_sub(slack_before)
-                .saturating_add(self.tables.storage_bytes(TABLE_SIZE));
-            self.refresh_hot_arena_mode();
-            id
-        };
-        if self.phase == Phase::Sweeping
-            && (self.tables.is_sweep_done() || (id.index() as usize) < self.tables.swept_cursor())
-        {
-            self.swept_delta = self.swept_delta.saturating_add(bytes);
-        }
+        let id = self.alloc_table_slow_with(bytes, |tables, strings, hasher| {
+            build_cloned_table(tables, strings, hasher, src, array_end, live_hash, bytes)
+        })?;
         if self.phase == Phase::Marking {
             if self.tables.force_gray(id) {
                 self.gray.push(SlotVal::table(id));

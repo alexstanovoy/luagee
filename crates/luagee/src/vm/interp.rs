@@ -1797,16 +1797,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn order_handler(&self, a: SlotVal, b: SlotVal, event: LocalHandle) -> SlotVal {
-        let first = self.metamethod(a, event);
-        if !first.is_nil() && first == self.metamethod(b, event) && a.same_type(b) {
-            first
-        } else {
-            SlotVal::NIL
-        }
-    }
-
-    fn order_handler_tm(&self, a: SlotVal, b: SlotVal, tm: super::Tm) -> SlotVal {
+    pub(super) fn order_handler(&self, a: SlotVal, b: SlotVal, tm: super::Tm) -> SlotVal {
         let first = self.metamethod_tm(a, tm);
         if !first.is_nil() && first == self.metamethod_tm(b, tm) && a.same_type(b) {
             first
@@ -1829,7 +1820,7 @@ impl Vm {
             self.charge_compare(x, y)?;
             return Ok(self.heap.string(x) < self.heap.string(y));
         }
-        let handler = self.order_handler_tm(a, b, super::Tm::Lt);
+        let handler = self.order_handler(a, b, super::Tm::Lt);
         if handler.is_nil() {
             return Err(self.compare_error(a, b));
         }
@@ -1877,7 +1868,7 @@ impl Vm {
             return Ok(Ok(self.heap.string(sx) < self.heap.string(sy)));
         }
         save_pc!(self, pc);
-        let handler = self.order_handler_tm(x, y, super::Tm::Lt);
+        let handler = self.order_handler(x, y, super::Tm::Lt);
         if handler.is_nil() {
             let err = self.compare_error(x, y);
             return Err(self.locate(err, Some(pc)));
@@ -1910,7 +1901,7 @@ impl Vm {
             return Ok(Ok(self.heap.string(sx) <= self.heap.string(sy)));
         }
         save_pc!(self, pc);
-        let handler = self.order_handler_tm(x, y, super::Tm::Le);
+        let handler = self.order_handler(x, y, super::Tm::Le);
         if !handler.is_nil() {
             return self
                 .invoke_metamethod_cont(
@@ -1926,7 +1917,7 @@ impl Vm {
                 .map(Err)
                 .map_err(|e| self.locate(e, Some(pc)));
         }
-        let handler = self.order_handler_tm(y, x, super::Tm::Lt);
+        let handler = self.order_handler(y, x, super::Tm::Lt);
         if !handler.is_nil() {
             return self
                 .invoke_metamethod_cont(
