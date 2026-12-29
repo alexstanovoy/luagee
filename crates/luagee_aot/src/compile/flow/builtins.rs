@@ -1406,6 +1406,14 @@ impl Flow<'_> {
         if !args.iter().all(constant) {
             return None;
         }
+        // `%p` exposes VM-specific heap object identity, which differs between `EVAL_PROGRAM` and the compiled VM.
+        if name == "format"
+            && args[0]
+                .one_string()
+                .is_some_and(|fmt| format_uses_pointer(fmt))
+        {
+            return None;
+        }
         let limits = luagee_core::Limits::DEFAULT
             .with_fuel_per_call(1 << 16)
             .with_memory(1 << 22);
@@ -1810,7 +1818,7 @@ impl Flow<'_> {
     fn buffer(&mut self, name: &str, args: &Many, site: usize) -> Many {
         match name {
             "new" => {
-                for ty in &args.vals {
+                for ty in args.vals.iter().chain(&args.rest) {
                     let options = ty.keep(TABLE);
                     let [_, metas] = ["dict", "metatable"].map(|field| {
                         let list = self.get_field(&options, &Name::from(field.as_bytes()), site);
@@ -1834,9 +1842,31 @@ impl Flow<'_> {
                 Many::one(ty)
             }
             "get" => Many::any(Ty::STR),
-            "tostring" | "encode" | "__concat" => {
+            "tostring" | "encode" => {
                 self.encoded(&args.get(0));
                 Many::one(Ty::STR)
+            }
+            "__concat" => {
+                let (left, right) = (args.get(0), args.get(1));
+                let mut metas = Ty::BOTTOM;
+                for kind in [&left, &right]
+                    .into_iter()
+                    .flat_map(|ty| self.owners(ty))
+                    .collect::<Vec<_>>()
+                {
+                    metas.join(&self.metas_of(kind));
+                }
+                let self_concat = builtin("string.buffer", "__concat");
+                let handler = self
+                    .handlers(&metas, "__concat", site)
+                    .without(NIL)
+                    .without_obj(self_concat);
+                let mut result = Ty::STR;
+                if !handler.is_bottom() {
+                    let given = self.call_handler(&handler, &Many::list(vec![left, right]), site);
+                    result.join(&given.get(0));
+                }
+                Many::one(result)
             }
             "__len" => Many::one(Ty::int(0.0, SIZE)),
             _ => {
@@ -2080,6 +2110,52 @@ fn expr_is_frame_blind(expr: &Expr) -> bool {
         | Kind::Neg(_)
         | Kind::Len(_) => false,
     }
+}
+
+/// Whether a `string.format` template contains any `%p` conversion directive.
+fn format_uses_pointer(fmt: &[u8]) -> bool {
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            break;
+        }
+        if fmt[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        for _ in 0..2 {
+            if i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            for _ in 0..2 {
+                if i < fmt.len() && fmt[i].is_ascii_digit() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if i < fmt.len() {
+            if fmt[i] == b'p' {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 impl Many {
