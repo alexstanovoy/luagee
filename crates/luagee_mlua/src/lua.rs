@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::TryLockError;
 
 use luagee::GcStress;
 use luagee::Keys;
@@ -37,6 +36,7 @@ use crate::error::with_callback_errors;
 use crate::state::DEFAULT_KEYS;
 use crate::state::LuaInner;
 use crate::userdata::UserDataRegistry;
+use crate::userdata::call_exclusive;
 
 /// Safe, unconditionally `Send + Sync`, reentrant `mlua`-style handle to a `luagee` Lua 5.1 VM.
 ///
@@ -244,18 +244,9 @@ impl Lua {
         let cell = Mutex::new(func);
         self.create_raw_function("rust_fn_mut", move |lua, args| {
             let parsed = A::from_lua_multi(args, lua)?;
-            let res = {
-                let mut guard = match cell.try_lock() {
-                    Ok(g) => g,
-                    Err(TryLockError::WouldBlock) => {
-                        return Err(Error::RuntimeError(
-                            "mutable callback called recursively".to_owned(),
-                        ));
-                    }
-                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
-                };
-                (*guard)(lua, parsed)?
-            };
+            let res = call_exclusive(&cell, "mutable callback called recursively", |guard| {
+                guard(lua, parsed)
+            })?;
             res.into_lua_multi(lua)
         })
     }

@@ -28,6 +28,18 @@ use crate::data::DataRefMut;
 use crate::error::with_callback_errors;
 use crate::state::HandleRef;
 
+pub(crate) fn run_vm_op<T>(
+    lua: &mut luagee::Lua,
+    f: impl FnOnce(&mut luagee::Vm) -> std::result::Result<T, luagee::LuaError>,
+) -> Result<T> {
+    if lua.in_callback() {
+        let vm = lua.vm();
+        f(vm).map_err(|e| Error::from_lua_error(vm, e))
+    } else {
+        Ok(lua.with_host_op(f)?)
+    }
+}
+
 // --- LuaString -----------------------------------------------------------------------------------
 
 /// Handle to an interned Lua byte string (zero-copy access to immutable shared bytes).
@@ -211,13 +223,7 @@ impl Table {
         let raw_key = inner.to_luagee_value(&key_val)?;
         let id = self.table_id();
         let out = inner.with_lua(|lua| {
-            let raw = if lua.in_callback() {
-                lua.vm()
-                    .raw_get(id, raw_key)
-                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
-            } else {
-                lua.raw_get_unmetered(id, raw_key)?
-            };
+            let raw = run_vm_op(lua, |vm| vm.raw_get(id, raw_key))?;
             inner.wrap_vm_value(lua, raw)
         })?;
         V::from_lua(out, &lua_handle)
@@ -232,16 +238,7 @@ impl Table {
         let raw_key = inner.to_luagee_value(&key_val)?;
         let raw_val = inner.to_luagee_value(&val_val)?;
         let id = self.table_id();
-        inner.with_lua(|lua| {
-            if lua.in_callback() {
-                lua.vm()
-                    .raw_set(id, raw_key, raw_val)
-                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))
-            } else {
-                lua.raw_set_unmetered(id, raw_key, raw_val)?;
-                Ok(())
-            }
-        })
+        inner.with_lua(|lua| run_vm_op(lua, |vm| vm.raw_set(id, raw_key, raw_val)))
     }
 
     /// Returns the raw border length `#self` without invoking metamethods.
@@ -364,13 +361,7 @@ impl Table {
     pub fn is_empty(&self) -> Result<bool> {
         let id = self.table_id();
         self.handle.inner()?.with_lua(|lua| {
-            let next = if lua.in_callback() {
-                lua.vm()
-                    .raw_next(id, luagee::Value::Nil)
-                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
-            } else {
-                lua.with_host_op(|vm| vm.raw_next(id, luagee::Value::Nil))?
-            };
+            let next = run_vm_op(lua, |vm| vm.raw_next(id, luagee::Value::Nil))?;
             Ok(next.is_none())
         })
     }
@@ -427,13 +418,7 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
         };
         let id = self.table.table_id();
         let stepped = inner.with_lua(|lua| {
-            let next_pair = if lua.in_callback() {
-                lua.vm()
-                    .raw_next(id, raw_key)
-                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))?
-            } else {
-                lua.with_host_op(|vm| vm.raw_next(id, raw_key))?
-            };
+            let next_pair = run_vm_op(lua, |vm| vm.raw_next(id, raw_key))?;
             match next_pair {
                 Some((rk, rv)) => {
                     let k = inner.wrap_vm_value(lua, rk)?;
@@ -559,15 +544,7 @@ impl Function {
         }
         let func_val = self.handle.value;
         let env_id = table.table_id();
-        inner.with_lua(|lua| {
-            if lua.in_callback() {
-                lua.vm()
-                    .set_fenv(func_val, env_id)
-                    .map_err(|e| Error::from_lua_error(lua.vm_ref(), e))
-            } else {
-                Ok(lua.with_host_op(|vm| vm.set_fenv(func_val, env_id))?)
-            }
-        })
+        inner.with_lua(|lua| run_vm_op(lua, |vm| vm.set_fenv(func_val, env_id)))
     }
 }
 

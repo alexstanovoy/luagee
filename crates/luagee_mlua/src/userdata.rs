@@ -442,15 +442,7 @@ impl<T: UserData> UserDataRegistry<T> {
             let getters = Arc::new(reg.field_getters);
             let methods_id = methods_table.table_id();
             callback_roots.push(Value::Table(methods_table));
-            let fallback_raw = match custom_index_field {
-                Some(builder) => {
-                    let fb = builder(lua)?;
-                    let raw = lua.inner().to_luagee_value(&fb)?;
-                    callback_roots.push(fb);
-                    Some(raw)
-                }
-                None => None,
-            };
+            let fallback_raw = build_fallback_raw(lua, custom_index_field, &mut callback_roots)?;
             let custom_index_fn = custom_index;
             let index_fn = lua.create_raw_function("__index", move |l, mut args| {
                 let ud_val = args.pop_front().unwrap_or(Value::Nil);
@@ -459,29 +451,18 @@ impl<T: UserData> UserDataRegistry<T> {
                     if let Ok(key_name) = key_str.to_str() {
                         if let Some(getter) = getters.get(key_name) {
                             let ud = AnyUserData::from_lua(ud_val, l)?;
-                            let out = getter(l, ud)?;
-                            let mut mv = MultiValue::with_capacity(1);
-                            mv.push_back(out);
-                            return Ok(mv);
+                            return Ok(single_value(getter(l, ud)?));
                         }
                     }
                 }
                 let raw_key = l.inner().to_luagee_value(&key)?;
                 let method = l.inner().with_lua(|raw_lua| {
-                    let raw = if raw_lua.in_callback() {
-                        raw_lua
-                            .vm()
-                            .raw_get(methods_id, raw_key)
-                            .map_err(|e| Error::from_lua_error(raw_lua.vm_ref(), e))?
-                    } else {
-                        raw_lua.raw_get_unmetered(methods_id, raw_key)?
-                    };
+                    let raw =
+                        crate::types::run_vm_op(raw_lua, |vm| vm.raw_get(methods_id, raw_key))?;
                     l.inner().wrap_vm_value(raw_lua, raw)
                 })?;
                 if !method.is_nil() {
-                    let mut mv = MultiValue::with_capacity(1);
-                    mv.push_back(method);
-                    return Ok(mv);
+                    return Ok(single_value(method));
                 }
                 if let Some(ref custom) = custom_index_fn {
                     let mut call_args = MultiValue::with_capacity(2);
@@ -494,21 +475,12 @@ impl<T: UserData> UserDataRegistry<T> {
                         .inner()
                         .with_lua(|raw_lua| l.inner().wrap_vm_value(raw_lua, fb_raw))?;
                     match fallback {
-                        Value::Table(t) => {
-                            let v: Value = t.get(key)?;
-                            let mut mv = MultiValue::with_capacity(1);
-                            mv.push_back(v);
-                            return Ok(mv);
-                        }
-                        Value::Function(f) => {
-                            return f.call::<MultiValue>((ud_val, key));
-                        }
+                        Value::Table(t) => return Ok(single_value(t.get::<_, Value>(key)?)),
+                        Value::Function(f) => return f.call::<MultiValue>((ud_val, key)),
                         _ => {}
                     }
                 }
-                let mut mv = MultiValue::with_capacity(1);
-                mv.push_back(Value::Nil);
-                Ok(mv)
+                Ok(single_value(Value::Nil))
             })?;
             mt.raw_set("__index", index_fn)?;
         }
@@ -519,15 +491,7 @@ impl<T: UserData> UserDataRegistry<T> {
             || custom_newindex_field.is_some()
         {
             let setters = Arc::new(reg.field_setters);
-            let fallback_raw = match custom_newindex_field {
-                Some(builder) => {
-                    let fb = builder(lua)?;
-                    let raw = lua.inner().to_luagee_value(&fb)?;
-                    callback_roots.push(fb);
-                    Some(raw)
-                }
-                None => None,
-            };
+            let fallback_raw = build_fallback_raw(lua, custom_newindex_field, &mut callback_roots)?;
             let custom_newindex_fn = custom_newindex;
             let newindex_fn = lua.create_raw_function("__newindex", move |l, mut args| {
                 let ud_val = args.pop_front().unwrap_or(Value::Nil);
@@ -602,6 +566,58 @@ fn pin_metatable_roots(lua: &mut luagee::Lua, roots: &[luagee::Value]) -> Result
     Ok(())
 }
 
+/// Locks `mutex` without blocking, reporting `recursive_msg` on re-entry and recovering poisoned locks.
+pub(crate) fn call_exclusive<T, R>(
+    mutex: &Mutex<T>,
+    recursive_msg: &str,
+    f: impl FnOnce(&mut T) -> Result<R>,
+) -> Result<R> {
+    let mut guard = match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => {
+            return Err(Error::RuntimeError(recursive_msg.to_owned()));
+        }
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    f(&mut guard)
+}
+
+fn single_value(value: Value) -> MultiValue {
+    let mut mv = MultiValue::with_capacity(1);
+    mv.push_back(value);
+    mv
+}
+
+fn build_fallback_raw(
+    lua: &Lua,
+    builder: Option<ValueBuilderBox>,
+    callback_roots: &mut Vec<Value>,
+) -> Result<Option<luagee::Value>> {
+    match builder {
+        Some(builder) => {
+            let fb = builder(lua)?;
+            let raw = lua.inner().to_luagee_value(&fb)?;
+            callback_roots.push(fb);
+            Ok(Some(raw))
+        }
+        None => Ok(None),
+    }
+}
+
+fn wrap_userdata_call<A, R, F>(call: F) -> CallbackBox
+where
+    A: FromLuaMulti,
+    R: IntoLuaMulti,
+    F: Fn(&Lua, &AnyUserData, A) -> Result<R> + Send + Sync + 'static,
+{
+    Arc::new(move |lua, mut args| {
+        let this_val = args.pop_front().unwrap_or(Value::Nil);
+        let ud = AnyUserData::from_lua(this_val, lua)?;
+        let parsed = A::from_lua_multi(args, lua)?;
+        call(lua, &ud, parsed)?.into_lua_multi(lua)
+    })
+}
+
 fn wrap_method<T, M, A, R>(method: M) -> CallbackBox
 where
     T: UserData,
@@ -609,15 +625,9 @@ where
     A: FromLuaMulti,
     R: IntoLuaMulti,
 {
-    Arc::new(move |lua, mut args| {
-        let this_val = args.pop_front().unwrap_or(Value::Nil);
-        let ud = AnyUserData::from_lua(this_val, lua)?;
-        let parsed = A::from_lua_multi(args, lua)?;
-        let res = {
-            let borrowed = ud.borrow::<T>()?;
-            method(lua, &borrowed, parsed)?
-        };
-        res.into_lua_multi(lua)
+    wrap_userdata_call(move |lua, ud, parsed| {
+        let borrowed = ud.borrow::<T>()?;
+        method(lua, &borrowed, parsed)
     })
 }
 
@@ -629,24 +639,13 @@ where
     R: IntoLuaMulti,
 {
     let method = Mutex::new(method);
-    Arc::new(move |lua, mut args| {
-        let this_val = args.pop_front().unwrap_or(Value::Nil);
-        let ud = AnyUserData::from_lua(this_val, lua)?;
-        let parsed = A::from_lua_multi(args, lua)?;
-        let res = {
-            let mut borrowed = ud.borrow_mut::<T>()?;
-            let mut guard = match method.try_lock() {
-                Ok(g) => g,
-                Err(TryLockError::WouldBlock) => {
-                    return Err(Error::RuntimeError(
-                        "mutable userdata method called recursively".to_owned(),
-                    ));
-                }
-                Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            };
-            (*guard)(lua, &mut borrowed, parsed)?
-        };
-        res.into_lua_multi(lua)
+    wrap_userdata_call(move |lua, ud, parsed| {
+        let mut borrowed = ud.borrow_mut::<T>()?;
+        call_exclusive(
+            &method,
+            "mutable userdata method called recursively",
+            |guard| guard(lua, &mut borrowed, parsed),
+        )
     })
 }
 
@@ -658,8 +657,7 @@ where
 {
     Arc::new(move |lua, args| {
         let parsed = A::from_lua_multi(args, lua)?;
-        let res = function(lua, parsed)?;
-        res.into_lua_multi(lua)
+        function(lua, parsed)?.into_lua_multi(lua)
     })
 }
 
@@ -670,21 +668,31 @@ where
     R: IntoLuaMulti,
 {
     let function = Mutex::new(function);
-    Arc::new(move |lua, args| {
-        let parsed = A::from_lua_multi(args, lua)?;
-        let res = {
-            let mut guard = match function.try_lock() {
-                Ok(g) => g,
-                Err(TryLockError::WouldBlock) => {
-                    return Err(Error::RuntimeError(
-                        "mutable userdata function called recursively".to_owned(),
-                    ));
-                }
-                Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            };
-            (*guard)(lua, parsed)?
-        };
-        res.into_lua_multi(lua)
+    wrap_function(move |lua, parsed| {
+        call_exclusive(
+            &function,
+            "mutable userdata function called recursively",
+            |guard| guard(lua, parsed),
+        )
+    })
+}
+
+fn wrap_field_getter<R, F>(getter: F) -> FieldGetterBox
+where
+    R: IntoLua,
+    F: Fn(&Lua, AnyUserData) -> Result<R> + Send + Sync + 'static,
+{
+    Arc::new(move |lua, ud| getter(lua, ud)?.into_lua(lua))
+}
+
+fn wrap_field_setter<A, F>(setter: F) -> FieldSetterBox
+where
+    A: FromLua,
+    F: Fn(&Lua, AnyUserData, A) -> Result<()> + Send + Sync + 'static,
+{
+    Arc::new(move |lua, ud, value| {
+        let parsed = A::from_lua(value, lua)?;
+        setter(lua, ud, parsed)
     })
 }
 
@@ -701,12 +709,9 @@ impl<T: UserData> UserDataFields<T> for UserDataRegistry<T> {
     {
         self.field_getters.insert(
             name.to_string(),
-            Arc::new(move |lua, ud| {
-                let val = {
-                    let borrowed = ud.borrow::<T>()?;
-                    method(lua, &borrowed)?
-                };
-                val.into_lua(lua)
+            wrap_field_getter(move |lua, ud| {
+                let borrowed = ud.borrow::<T>()?;
+                method(lua, &borrowed)
             }),
         );
     }
@@ -719,19 +724,13 @@ impl<T: UserData> UserDataFields<T> for UserDataRegistry<T> {
         let method = Mutex::new(method);
         self.field_setters.insert(
             name.to_string(),
-            Arc::new(move |lua, ud, value| {
-                let parsed = A::from_lua(value, lua)?;
+            wrap_field_setter(move |lua, ud, parsed| {
                 let mut borrowed = ud.borrow_mut::<T>()?;
-                let mut guard = match method.try_lock() {
-                    Ok(g) => g,
-                    Err(TryLockError::WouldBlock) => {
-                        return Err(Error::RuntimeError(
-                            "mutable field setter called recursively".to_owned(),
-                        ));
-                    }
-                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
-                };
-                (*guard)(lua, &mut borrowed, parsed)
+                call_exclusive(
+                    &method,
+                    "mutable field setter called recursively",
+                    |guard| guard(lua, &mut borrowed, parsed),
+                )
             }),
         );
     }
@@ -741,13 +740,8 @@ impl<T: UserData> UserDataFields<T> for UserDataRegistry<T> {
         F: Fn(&Lua, AnyUserData) -> Result<R> + Send + Sync + 'static,
         R: IntoLua,
     {
-        self.field_getters.insert(
-            name.to_string(),
-            Arc::new(move |lua, ud| {
-                let val = function(lua, ud)?;
-                val.into_lua(lua)
-            }),
-        );
+        self.field_getters
+            .insert(name.to_string(), wrap_field_getter(function));
     }
 
     fn add_field_function_set<F, A>(&mut self, name: impl ToString, function: F)
@@ -758,18 +752,12 @@ impl<T: UserData> UserDataFields<T> for UserDataRegistry<T> {
         let function = Mutex::new(function);
         self.field_setters.insert(
             name.to_string(),
-            Arc::new(move |lua, ud, value| {
-                let parsed = A::from_lua(value, lua)?;
-                let mut guard = match function.try_lock() {
-                    Ok(g) => g,
-                    Err(TryLockError::WouldBlock) => {
-                        return Err(Error::RuntimeError(
-                            "mutable field setter called recursively".to_owned(),
-                        ));
-                    }
-                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
-                };
-                (*guard)(lua, ud, parsed)
+            wrap_field_setter(move |lua, ud, parsed| {
+                call_exclusive(
+                    &function,
+                    "mutable field setter called recursively",
+                    |guard| guard(lua, ud, parsed),
+                )
             }),
         );
     }

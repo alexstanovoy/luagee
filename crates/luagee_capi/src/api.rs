@@ -9,7 +9,8 @@ use crate::state::{
     CCallGuard, CFrame, DEFAULT_KEYS, FullUserdata, LightUserdata, LuaLimitRaise, LuaRaise,
     MAX_C_CALL_DEPTH, MAX_C_UPVALUES, ProtectedGuard, StackSlot, ThreadCStack,
     check_stack_capacity, close_state, compute_thread_status, create_state, cstr_bytes,
-    default_limits, limit_to_status, raise_top_error, raise_vm_error, state_ref, thread_id_of,
+    default_limits, limit_to_status, push_or_raise, raise_top_error, raise_vm_error, state_ref,
+    thread_id_of, try_state, vm_try,
 };
 use crate::types::{
     LUA_ENVIRONINDEX, LUA_ERRERR, LUA_ERRMEM, LUA_ERRRUN, LUA_ERRSYNTAX, LUA_GCCOLLECT,
@@ -57,18 +58,10 @@ pub unsafe extern "C" fn lua_close(L: *mut lua_State) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_newthread(L: *mut lua_State) -> *mut lua_State {
     // SAFETY: Caller passes a valid `lua_State *` (or null, handled safely).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null_mut();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null_mut());
     shared.prune_dead_threads(tid);
-    let new_tid = match shared.with_vm_alloc(Vm::new_empty_thread) {
-        Ok(id) => id,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, Value::Thread(new_tid)) {
-        raise_vm_error(L, err);
-    }
+    let new_tid = vm_try!(L, shared.with_vm_alloc(Vm::new_empty_thread));
+    push_or_raise!(L, shared, tid, Value::Thread(new_tid));
     shared.thread_state_ptr(new_tid)
 }
 
@@ -99,10 +92,7 @@ pub unsafe extern "C" fn lua_atpanic(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_gettop(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let stacks = shared.stacks.borrow();
     stacks.get(&tid).map_or(0, |s| s.top() as c_int)
 }
@@ -115,10 +105,7 @@ pub unsafe extern "C" fn lua_gettop(L: *mut lua_State) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_settop(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let max_add_by_mem = shared.capi_memory_headroom() / core::mem::size_of::<StackSlot>();
     let (drained, added): (Vec<StackSlot>, usize) = {
         let mut stacks = shared.stacks.borrow_mut();
@@ -161,14 +148,9 @@ pub unsafe extern "C" fn lua_settop(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_pushvalue(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let val = shared.get_index(tid, idx).unwrap_or(Value::Nil);
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Removes the element at valid stack index `idx`, shifting elements above it down.
@@ -179,10 +161,7 @@ pub unsafe extern "C-unwind" fn lua_pushvalue(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_remove(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let removed = {
         let mut stacks = shared.stacks.borrow_mut();
         let Some(stack) = stacks.get_mut(&tid) else {
@@ -207,10 +186,7 @@ pub unsafe extern "C" fn lua_remove(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_insert(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let mut stacks = shared.stacks.borrow_mut();
     let Some(stack) = stacks.get_mut(&tid) else {
         return;
@@ -233,10 +209,7 @@ pub unsafe extern "C" fn lua_insert(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
 
     if idx == LUA_GLOBALSINDEX {
         let Some(val) = shared.get_index(tid, -1) else {
@@ -248,9 +221,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
             Ok(())
         };
         let _ = shared.pop_value(tid);
-        if let Err(err) = res {
-            raise_vm_error(L, err);
-        }
+        vm_try!(L, res);
         return;
     }
 
@@ -272,9 +243,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
             Ok(())
         };
         let _ = shared.pop_value(tid);
-        if let Err(err) = res {
-            raise_vm_error(L, err);
-        }
+        vm_try!(L, res);
         return;
     }
 
@@ -295,9 +264,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
             Ok(())
         };
         let _ = shared.pop_value(tid);
-        if let Err(err) = res {
-            raise_vm_error(L, err);
-        }
+        vm_try!(L, res);
         return;
     }
 
@@ -403,10 +370,7 @@ pub unsafe extern "C" fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_type(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_TNONE;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_TNONE);
     match shared.get_index(tid, idx) {
         Some(v) => shared.value_type_tag(v),
         None => LUA_TNONE,
@@ -442,10 +406,7 @@ pub unsafe extern "C" fn lua_typename(_L: *mut lua_State, tp: c_int) -> *const c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_isnumber(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let Some(val) = shared.get_index(tid, idx) else {
         return 0;
     };
@@ -467,10 +428,7 @@ pub unsafe extern "C" fn lua_isnumber(L: *mut lua_State, idx: c_int) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_isstring(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     match shared.get_index(tid, idx) {
         Some(Value::String(_) | Value::Number(_)) => 1,
         _ => 0,
@@ -485,10 +443,7 @@ pub unsafe extern "C" fn lua_isstring(L: *mut lua_State, idx: c_int) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_iscfunction(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let Some(val) = shared.get_index(tid, idx) else {
         return 0;
     };
@@ -503,10 +458,7 @@ pub unsafe extern "C" fn lua_iscfunction(L: *mut lua_State, idx: c_int) -> c_int
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_isuserdata(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     c_int::from(matches!(
         shared.get_index(tid, idx),
         Some(Value::Userdata(_))
@@ -521,10 +473,7 @@ pub unsafe extern "C" fn lua_isuserdata(L: *mut lua_State, idx: c_int) -> c_int 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_rawequal(L: *mut lua_State, idx1: c_int, idx2: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let (Some(a), Some(b)) = (shared.get_index(tid, idx1), shared.get_index(tid, idx2)) else {
         return 0;
     };
@@ -539,17 +488,11 @@ pub unsafe extern "C" fn lua_rawequal(L: *mut lua_State, idx1: c_int, idx2: c_in
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_equal(L: *mut lua_State, idx1: c_int, idx2: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let (Some(a), Some(b)) = (shared.get_index(tid, idx1), shared.get_index(tid, idx2)) else {
         return 0;
     };
-    match shared.with_vm_call(|vm| vm.values_equal(a, b)) {
-        Ok(eq) => c_int::from(eq),
-        Err(err) => raise_vm_error(L, err),
-    }
+    c_int::from(vm_try!(L, shared.with_vm_call(|vm| vm.values_equal(a, b))))
 }
 
 /// Returns `1` if value at `idx1` is less than value at `idx2` under Lua `<` (calling `__lt`), `0` otherwise.
@@ -560,17 +503,14 @@ pub unsafe extern "C-unwind" fn lua_equal(L: *mut lua_State, idx1: c_int, idx2: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_lessthan(L: *mut lua_State, idx1: c_int, idx2: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let (Some(a), Some(b)) = (shared.get_index(tid, idx1), shared.get_index(tid, idx2)) else {
         return 0;
     };
-    match shared.with_vm_call(|vm| vm.values_less_than(a, b)) {
-        Ok(lt) => c_int::from(lt),
-        Err(err) => raise_vm_error(L, err),
-    }
+    c_int::from(vm_try!(
+        L,
+        shared.with_vm_call(|vm| vm.values_less_than(a, b))
+    ))
 }
 
 /// Converts the value at `idx` to a [`lua_Number`], returning `0.0` if it is not a number or numeric string.
@@ -581,10 +521,7 @@ pub unsafe extern "C-unwind" fn lua_lessthan(L: *mut lua_State, idx1: c_int, idx
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_tonumber(L: *mut lua_State, idx: c_int) -> lua_Number {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0.0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0.0);
     let Some(val) = shared.get_index(tid, idx) else {
         return 0.0;
     };
@@ -617,10 +554,7 @@ pub unsafe extern "C" fn lua_tointeger(L: *mut lua_State, idx: c_int) -> lua_Int
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_toboolean(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     match shared.get_index(tid, idx) {
         Some(val) => c_int::from(val.is_truthy()),
         None => 0,
@@ -649,22 +583,21 @@ pub unsafe extern "C-unwind" fn lua_tolstring(
         return core::ptr::null();
     };
     let tid = thread_id_of(st, shared);
-    match shared.tolstring(tid, idx) {
-        Ok(Some((ptr, byte_len))) => {
+    match vm_try!(L, shared.tolstring(tid, idx)) {
+        Some((ptr, byte_len)) => {
             if !len.is_null() {
                 // SAFETY: Checked `len` is non-null.
                 unsafe { *len = byte_len };
             }
             ptr
         }
-        Ok(None) => {
+        None => {
             if !len.is_null() {
                 // SAFETY: Checked `len` is non-null.
                 unsafe { *len = 0 };
             }
             core::ptr::null()
         }
-        Err(err) => raise_vm_error(L, err),
     }
 }
 
@@ -677,23 +610,14 @@ pub unsafe extern "C-unwind" fn lua_tolstring(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_objlen(L: *mut lua_State, idx: c_int) -> usize {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let Some(val) = shared.get_index(tid, idx) else {
         return 0;
     };
     match val {
         Value::String(_) => shared.with_vm_ref(|vm| vm.bytes(val).map_or(0, <[u8]>::len)),
-        Value::Number(_) => {
-            // Lua 5.1 converts numbers to strings in-place on `lua_objlen`.
-            match shared.tolstring(tid, idx) {
-                Ok(Some((_, n))) => n,
-                Ok(None) => 0,
-                Err(err) => raise_vm_error(L, err),
-            }
-        }
+        // Lua 5.1 converts numbers to strings in-place on `lua_objlen`.
+        Value::Number(_) => vm_try!(L, shared.tolstring(tid, idx)).map_or(0, |(_, n)| n),
         Value::Table(tbl) => shared.with_vm_ref(|vm| vm.table_len(tbl).unwrap_or(0)),
         Value::Userdata(_) => shared.with_vm_ref(|vm| {
             vm.userdata_ref::<FullUserdata>(val)
@@ -712,8 +636,7 @@ pub unsafe extern "C-unwind" fn lua_objlen(L: *mut lua_State, idx: c_int) -> usi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_tocfunction(L: *mut lua_State, idx: c_int) -> Option<lua_CFunction> {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let (st, shared) = (unsafe { state_ref(L) })?;
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, None);
     let Some(Value::Function(fid)) = shared.get_index(tid, idx) else {
         return None;
     };
@@ -728,10 +651,7 @@ pub unsafe extern "C" fn lua_tocfunction(L: *mut lua_State, idx: c_int) -> Optio
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_touserdata(L: *mut lua_State, idx: c_int) -> *mut c_void {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null_mut();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null_mut());
     let Some(val @ Value::Userdata(_)) = shared.get_index(tid, idx) else {
         return core::ptr::null_mut();
     };
@@ -754,10 +674,7 @@ pub unsafe extern "C" fn lua_touserdata(L: *mut lua_State, idx: c_int) -> *mut c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_tothread(L: *mut lua_State, idx: c_int) -> *mut lua_State {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null_mut();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null_mut());
     let Some(Value::Thread(target_tid)) = shared.get_index(tid, idx) else {
         return core::ptr::null_mut();
     };
@@ -800,10 +717,7 @@ fn identity_to_ptr(id: u64) -> *const c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_topointer(L: *mut lua_State, idx: c_int) -> *const c_void {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null());
     let Some(val) = shared.get_index(tid, idx) else {
         return core::ptr::null();
     };
@@ -835,10 +749,7 @@ pub unsafe extern "C" fn lua_topointer(L: *mut lua_State, idx: c_int) -> *const 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_pushnil(L: *mut lua_State) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let _ = shared.push_value(tid, Value::Nil);
 }
 
@@ -850,10 +761,7 @@ pub unsafe extern "C" fn lua_pushnil(L: *mut lua_State) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_pushnumber(L: *mut lua_State, n: lua_Number) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let _ = shared.push_value(tid, Value::Number(n));
 }
 
@@ -877,10 +785,7 @@ pub unsafe extern "C" fn lua_pushinteger(L: *mut lua_State, n: lua_Integer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_pushlstring(L: *mut lua_State, s: *const c_char, len: usize) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let bytes: &[u8] = if len == 0 || s.is_null() {
         b""
     } else {
@@ -895,13 +800,8 @@ pub unsafe extern "C-unwind" fn lua_pushlstring(L: *mut lua_State, s: *const c_c
         // caller guarantees `s` points to at least `len` readable bytes.
         unsafe { core::slice::from_raw_parts(s.cast::<u8>(), len) }
     };
-    let val = match shared.with_vm_alloc(|vm| vm.new_string(bytes)) {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let val = vm_try!(L, shared.with_vm_alloc(|vm| vm.new_string(bytes)));
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Pushes NUL-terminated C string `s` onto the stack (or `nil` when `s` is null).
@@ -953,17 +853,13 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
     n: c_int,
 ) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let Some(c_fn) = func else {
-        let tid = thread_id_of(st, shared);
         let nup = n.max(0) as usize;
         let _ = shared.pop_n_values(tid, nup);
         let _ = shared.push_value(tid, Value::Nil);
         return;
     };
-    let tid = thread_id_of(st, shared);
     if n > MAX_C_UPVALUES {
         let err = shared
             .with_vm_host(|vm| Err::<(), _>(vm.error("too many upvalues")))
@@ -991,19 +887,19 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
     all_upvalues.extend(user_upvalues);
 
     let trampoline = shared.make_c_trampoline(c_fn);
-    let fn_val = match shared
-        .with_vm_alloc(|vm| vm.function_with_upvalues("C", trampoline.clone(), &all_upvalues))
-    {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
+    let fn_val = vm_try!(
+        L,
+        shared.with_vm_alloc(|vm| vm.function_with_upvalues(
+            "C",
+            trampoline.clone(),
+            &all_upvalues
+        ))
+    );
     let _ = shared.pop_n_values(tid, nup);
     if let Value::Function(fid) = fn_val {
         shared.register_c_func(fid, c_fn);
     }
-    if let Err(err) = shared.push_value(tid, fn_val) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, fn_val);
 }
 
 /// Pushes boolean `b != 0` onto the stack.
@@ -1014,10 +910,7 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_pushboolean(L: *mut lua_State, b: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let _ = shared.push_value(tid, Value::Boolean(b != 0));
 }
 
@@ -1029,17 +922,9 @@ pub unsafe extern "C" fn lua_pushboolean(L: *mut lua_State, b: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_pushlightuserdata(L: *mut lua_State, p: *mut c_void) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
-    let val = match shared.intern_light_userdata(p as usize) {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
+    let val = vm_try!(L, shared.intern_light_userdata(p as usize));
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Pushes thread `L` onto its own stack, returning `1` if `L` is the main thread or `0` otherwise.
@@ -1050,13 +935,8 @@ pub unsafe extern "C-unwind" fn lua_pushlightuserdata(L: *mut lua_State, p: *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_pushthread(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
-    if let Err(err) = shared.push_value(tid, Value::Thread(tid)) {
-        raise_vm_error(L, err);
-    }
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
+    push_or_raise!(L, shared, tid, Value::Thread(tid));
     c_int::from(tid == shared.main_thread)
 }
 
@@ -1072,22 +952,14 @@ pub unsafe extern "C-unwind" fn lua_pushthread(L: *mut lua_State) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_gettable(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     // Peek key while still rooted on the C stack across `get_table` (which may invoke `__index` and GC).
     let key = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let res = shared.with_vm_call(|vm| vm.get_table(obj, key));
     let _ = shared.pop_value(tid);
-    let val = match res {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let val = vm_try!(L, res);
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Pushes `t[k]` for the value at `idx` and NUL-terminated field name `k` (invoking `__index` if present).
@@ -1098,10 +970,7 @@ pub unsafe extern "C-unwind" fn lua_gettable(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_getfield(L: *mut lua_State, idx: c_int, k: *const c_char) {
     // SAFETY: Caller passes a valid `lua_State *` (or null) and NUL-terminated key string `k`.
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let key_bytes = unsafe { cstr_bytes(k) }.unwrap_or(b"");
     // Fast path: raw read when `obj` is a table without metatable, avoiding top-level tick-fuel cost during setup.
@@ -1119,13 +988,8 @@ pub unsafe extern "C-unwind" fn lua_getfield(L: *mut lua_State, idx: c_int, k: *
             })
         }
     };
-    let val = match val {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let val = vm_try!(L, val);
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Pops a key from the stack and pushes `t[key]` for the table at `idx` without invoking metamethods.
@@ -1136,10 +1000,7 @@ pub unsafe extern "C-unwind" fn lua_getfield(L: *mut lua_State, idx: c_int, k: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_rawget(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let key = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let res = match obj {
@@ -1147,13 +1008,8 @@ pub unsafe extern "C-unwind" fn lua_rawget(L: *mut lua_State, idx: c_int) {
         _ => Ok(Value::Nil),
     };
     let _ = shared.pop_value(tid);
-    let val = match res {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let val = vm_try!(L, res);
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Pushes `t[n]` for the table at `idx` without invoking metamethods.
@@ -1164,21 +1020,13 @@ pub unsafe extern "C-unwind" fn lua_rawget(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_rawgeti(L: *mut lua_State, idx: c_int, n: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let val = match obj {
-        Value::Table(tbl) => match shared.with_vm_host(|vm| vm.raw_get_i(tbl, i64::from(n))) {
-            Ok(v) => v,
-            Err(err) => raise_vm_error(L, err),
-        },
+        Value::Table(tbl) => vm_try!(L, shared.with_vm_host(|vm| vm.raw_get_i(tbl, i64::from(n)))),
         _ => Value::Nil,
     };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Creates a new empty table pre-sized for `narr` sequence elements and `nrec` non-sequence elements and pushes it.
@@ -1189,19 +1037,14 @@ pub unsafe extern "C-unwind" fn lua_rawgeti(L: *mut lua_State, idx: c_int, n: c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_createtable(L: *mut lua_State, narr: c_int, nrec: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let arr = narr.max(0) as usize;
     let rec = nrec.max(0) as usize;
-    let tbl = match shared.with_vm_alloc(|vm| vm.new_table_with_capacity(arr, rec)) {
-        Ok(id) => Value::Table(id),
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, tbl) {
-        raise_vm_error(L, err);
-    }
+    let tbl = Value::Table(vm_try!(
+        L,
+        shared.with_vm_alloc(|vm| vm.new_table_with_capacity(arr, rec))
+    ));
+    push_or_raise!(L, shared, tid, tbl);
 }
 
 /// Allocates a 16-byte-aligned full userdata block of `sz` bytes (accounted against `Limits::memory`), pushes it
@@ -1214,10 +1057,7 @@ pub unsafe extern "C-unwind" fn lua_createtable(L: *mut lua_State, narr: c_int, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_newuserdata(L: *mut lua_State, sz: usize) -> *mut c_void {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null_mut();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null_mut());
     let Some((chunks, retained_bytes)) = FullUserdata::checked_layout(sz) else {
         raise_vm_error(L, LuaError::Limit(Limit::Memory));
     };
@@ -1227,27 +1067,25 @@ pub unsafe extern "C-unwind" fn lua_newuserdata(L: *mut lua_State, sz: usize) ->
     if retained_bytes > ceiling {
         raise_vm_error(L, LuaError::Limit(Limit::Memory));
     }
-    let (val, ptr) = match shared.with_vm_alloc(|vm| {
-        // Check current memory + object size against ceiling before touching the host allocator
-        // so OOM triggers GC first and never performs wasteful huge host allocations.
-        let need = vm
-            .memory()
-            .saturating_add(retained_bytes)
-            .saturating_add(64);
-        if need > ceiling {
-            return Err(LuaError::Limit(Limit::Memory));
-        }
-        let ud = FullUserdata::new_with_chunks(sz, chunks);
-        let ptr = ud.as_mut_ptr();
-        let v = vm.userdata(ud, None, retained_bytes)?;
-        Ok((v, ptr))
-    }) {
-        Ok(pair) => pair,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let (val, ptr) = vm_try!(
+        L,
+        shared.with_vm_alloc(|vm| {
+            // Check current memory + object size against ceiling before touching the host allocator
+            // so OOM triggers GC first and never performs wasteful huge host allocations.
+            let need = vm
+                .memory()
+                .saturating_add(retained_bytes)
+                .saturating_add(64);
+            if need > ceiling {
+                return Err(LuaError::Limit(Limit::Memory));
+            }
+            let ud = FullUserdata::new_with_chunks(sz, chunks);
+            let ptr = ud.as_mut_ptr();
+            let v = vm.userdata(ud, None, retained_bytes)?;
+            Ok((v, ptr))
+        })
+    );
+    push_or_raise!(L, shared, tid, val);
     ptr
 }
 
@@ -1259,19 +1097,14 @@ pub unsafe extern "C-unwind" fn lua_newuserdata(L: *mut lua_State, sz: usize) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_getmetatable(L: *mut lua_State, objindex: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let Some(obj) = shared.get_index(tid, objindex) else {
         return 0;
     };
     let Some(mt) = shared.with_vm_ref(|vm| vm.get_metatable(obj)) else {
         return 0;
     };
-    if let Err(err) = shared.push_value(tid, Value::Table(mt)) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, Value::Table(mt));
     1
 }
 
@@ -1283,10 +1116,7 @@ pub unsafe extern "C-unwind" fn lua_getmetatable(L: *mut lua_State, objindex: c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_getfenv(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let env_val = match shared.get_index(tid, idx) {
         Some(Value::Function(fid)) if shared.is_c_closure(fid) => {
             Value::Table(shared.c_closure_env(fid))
@@ -1298,9 +1128,7 @@ pub unsafe extern "C-unwind" fn lua_getfenv(L: *mut lua_State, idx: c_int) {
         },
         None => Value::Nil,
     };
-    if let Err(err) = shared.push_value(tid, env_val) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, env_val);
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,19 +1143,14 @@ pub unsafe extern "C-unwind" fn lua_getfenv(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_settable(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     // Peek value and key while still rooted on the C stack across `set_table`.
     let val = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let key = shared.get_index(tid, -2).unwrap_or(Value::Nil);
     let res = shared.with_vm_call(|vm| vm.set_table(obj, key, val));
     let _ = shared.pop_n_values(tid, 2);
-    if let Err(err) = res {
-        raise_vm_error(L, err);
-    }
+    vm_try!(L, res);
 }
 
 /// Pops a value from the stack and assigns `t[k] = value` on the value at `idx` (invoking `__newindex` if present).
@@ -1338,10 +1161,7 @@ pub unsafe extern "C-unwind" fn lua_settable(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_setfield(L: *mut lua_State, idx: c_int, k: *const c_char) {
     // SAFETY: Caller passes a valid `lua_State *` (or null) and NUL-terminated key string `k`.
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     // Peek value while still rooted on the stack so `with_vm_alloc` may safely collect if needed.
     let val = shared.get_index(tid, -1).unwrap_or(Value::Nil);
@@ -1360,9 +1180,7 @@ pub unsafe extern "C-unwind" fn lua_setfield(L: *mut lua_State, idx: c_int, k: *
         }
     };
     let _ = shared.pop_value(tid);
-    if let Err(err) = res {
-        raise_vm_error(L, err);
-    }
+    vm_try!(L, res);
 }
 
 /// Pops value and key from the stack and assigns `t[key] = value` on the table at `idx` without metamethods.
@@ -1373,10 +1191,7 @@ pub unsafe extern "C-unwind" fn lua_setfield(L: *mut lua_State, idx: c_int, k: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_rawset(L: *mut lua_State, idx: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let val = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let key = shared.get_index(tid, -2).unwrap_or(Value::Nil);
@@ -1386,9 +1201,7 @@ pub unsafe extern "C-unwind" fn lua_rawset(L: *mut lua_State, idx: c_int) {
         Ok(())
     };
     let _ = shared.pop_n_values(tid, 2);
-    if let Err(err) = res {
-        raise_vm_error(L, err);
-    }
+    vm_try!(L, res);
 }
 
 /// Pops a value from the stack and assigns `t[n] = value` on the table at `idx` without metamethods.
@@ -1399,10 +1212,7 @@ pub unsafe extern "C-unwind" fn lua_rawset(L: *mut lua_State, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_rawseti(L: *mut lua_State, idx: c_int, n: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let val = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let res = if let Value::Table(tbl) = obj {
@@ -1411,9 +1221,7 @@ pub unsafe extern "C-unwind" fn lua_rawseti(L: *mut lua_State, idx: c_int, n: c_
         Ok(())
     };
     let _ = shared.pop_value(tid);
-    if let Err(err) = res {
-        raise_vm_error(L, err);
-    }
+    vm_try!(L, res);
 }
 
 /// Pops a table (or `nil`) from the stack and sets it as the metatable of the value at `objindex`.
@@ -1424,10 +1232,7 @@ pub unsafe extern "C-unwind" fn lua_rawseti(L: *mut lua_State, idx: c_int, n: c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_setmetatable(L: *mut lua_State, objindex: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let obj = shared.get_index(tid, objindex).unwrap_or(Value::Nil);
     let mt_val = shared.pop_value(tid).unwrap_or(Value::Nil);
     let mt = match mt_val {
@@ -1439,10 +1244,10 @@ pub unsafe extern "C-unwind" fn lua_setmetatable(L: *mut lua_State, objindex: c_
     if shared.value_type_tag(obj) == LUA_TLIGHTUSERDATA {
         return 0;
     }
-    match shared.with_vm_host(|vm| vm.set_value_metatable(obj, mt)) {
-        Ok(ok) => c_int::from(ok),
-        Err(err) => raise_vm_error(L, err),
-    }
+    c_int::from(vm_try!(
+        L,
+        shared.with_vm_host(|vm| vm.set_value_metatable(obj, mt))
+    ))
 }
 
 /// Pops a table from the stack and sets it as the environment of the function, full userdata, or thread at `idx`
@@ -1454,10 +1259,7 @@ pub unsafe extern "C-unwind" fn lua_setmetatable(L: *mut lua_State, objindex: c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_setfenv(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let env_val = shared.pop_value(tid).unwrap_or(Value::Nil);
     let Value::Table(env_tbl) = env_val else {
@@ -1470,16 +1272,14 @@ pub unsafe extern "C-unwind" fn lua_setfenv(L: *mut lua_State, idx: c_int) -> c_
     if let Value::Function(fid) = obj
         && shared.is_c_closure(fid)
     {
-        return match shared.with_vm_host(|vm| vm.set_upvalue(obj, 0, env_val)) {
-            Ok(Some(_)) => 1,
-            Ok(None) => 0,
-            Err(err) => raise_vm_error(L, err),
-        };
+        return c_int::from(
+            vm_try!(L, shared.with_vm_host(|vm| vm.set_upvalue(obj, 0, env_val))).is_some(),
+        );
     }
-    match shared.with_vm_host(|vm| vm.set_fenv(obj, env_tbl)) {
-        Ok(ok) => c_int::from(ok),
-        Err(err) => raise_vm_error(L, err),
-    }
+    c_int::from(vm_try!(
+        L,
+        shared.with_vm_host(|vm| vm.set_fenv(obj, env_tbl))
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1495,10 +1295,7 @@ pub unsafe extern "C-unwind" fn lua_setfenv(L: *mut lua_State, idx: c_int) -> c_
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_call(L: *mut lua_State, nargs: c_int, nresults: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let n = nargs.max(0) as usize;
     let want = n.saturating_add(1);
     // Keep function and arguments GC-rooted on the C stack across `do_pcall`.
@@ -1529,81 +1326,18 @@ pub unsafe extern "C-unwind" fn lua_call(L: *mut lua_State, nargs: c_int, nresul
     }
 }
 
-/// Calls a function in protected mode with `nargs` arguments, `nresults` results, and optional error handler at
-/// `errfunc` (`0` for none). Returns [`LUA_OK`], [`LUA_ERRRUN`], [`LUA_ERRMEM`], or [`LUA_ERRERR`].
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lua_pcall(
-    L: *mut lua_State,
-    nargs: c_int,
-    nresults: c_int,
-    errfunc: c_int,
+fn finish_pcall_outcome(
+    tid: luagee::ThreadId,
+    shared: &crate::state::SharedState,
+    outcome: Result<PcallOutcome, Limit>,
+    nresults: Option<c_int>,
+    nil_errfunc: bool,
 ) -> c_int {
-    // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRRUN;
-    };
-    if nargs < 0 {
-        return LUA_ERRRUN;
-    }
-    let tid = thread_id_of(st, shared);
-    let (handler, nil_errfunc) = if errfunc != 0 {
-        match shared.get_index(tid, errfunc) {
-            Some(v) if !matches!(v, Value::Nil) => (v, false),
-            _ => (Value::Nil, true),
-        }
-    } else {
-        (Value::Nil, false)
-    };
-    let n = nargs as usize;
-    let want = n.saturating_add(1);
-    let mut peeked = shared.peek_top_n(tid, want);
-    if peeked.is_empty() {
-        if nil_errfunc {
-            shared.push_err_in_err(tid);
-            return LUA_ERRERR;
-        }
-        if !matches!(handler, Value::Nil) {
-            return match shared.do_pcall(Value::Nil, &[], handler) {
-                Ok(PcallOutcome::Ok(_)) => LUA_OK,
-                Ok(PcallOutcome::Err(err_val)) => {
-                    if shared.push_value(tid, err_val).is_err() {
-                        shared.push_oom_string(tid);
-                        return LUA_ERRMEM;
-                    }
-                    LUA_ERRRUN
-                }
-                Ok(PcallOutcome::HandlerErr(err_val)) => {
-                    if shared.push_value(tid, err_val).is_err() {
-                        shared.push_oom_string(tid);
-                        return LUA_ERRMEM;
-                    }
-                    LUA_ERRERR
-                }
-                Ok(_) => shared.push_host_error(tid, "unrecognized protected call outcome"),
-                Err(limit) => {
-                    shared.push_limit_message(tid, limit);
-                    limit_to_status(limit)
-                }
-            };
-        }
-        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"attempt to call a nil value")) {
-            let _ = shared.push_value(tid, msg);
-        }
-        return LUA_ERRRUN;
-    }
-    let consumed = peeked.len();
-    let func = peeked.remove(0);
-
-    let outcome = shared.do_pcall(func, &peeked, handler);
-    let _ = shared.pop_n_values(tid, consumed);
-
     match outcome {
         Ok(PcallOutcome::Ok(results)) => {
-            if let Err(limit) = try_push_adjusted_results(tid, shared, &results, nresults) {
+            if let Some(nresults) = nresults
+                && let Err(limit) = try_push_adjusted_results(tid, shared, &results, nresults)
+            {
                 shared.push_limit_message(tid, limit);
                 return limit_to_status(limit);
             }
@@ -1637,6 +1371,57 @@ pub unsafe extern "C" fn lua_pcall(
     }
 }
 
+/// Calls a function in protected mode with `nargs` arguments, `nresults` results, and optional error handler at
+/// `errfunc` (`0` for none). Returns [`LUA_OK`], [`LUA_ERRRUN`], [`LUA_ERRMEM`], or [`LUA_ERRERR`].
+///
+/// # Safety
+///
+/// `L` must be null or a valid live `lua_State` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lua_pcall(
+    L: *mut lua_State,
+    nargs: c_int,
+    nresults: c_int,
+    errfunc: c_int,
+) -> c_int {
+    // SAFETY: Caller passes a valid `lua_State *` (or null).
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRRUN);
+    if nargs < 0 {
+        return LUA_ERRRUN;
+    }
+    let (handler, nil_errfunc) = if errfunc != 0 {
+        match shared.get_index(tid, errfunc) {
+            Some(v) if !matches!(v, Value::Nil) => (v, false),
+            _ => (Value::Nil, true),
+        }
+    } else {
+        (Value::Nil, false)
+    };
+    let n = nargs as usize;
+    let want = n.saturating_add(1);
+    let mut peeked = shared.peek_top_n(tid, want);
+    if peeked.is_empty() {
+        if nil_errfunc {
+            shared.push_err_in_err(tid);
+            return LUA_ERRERR;
+        }
+        if !matches!(handler, Value::Nil) {
+            let outcome = shared.do_pcall(Value::Nil, &[], handler);
+            return finish_pcall_outcome(tid, shared, outcome, None, false);
+        }
+        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"attempt to call a nil value")) {
+            let _ = shared.push_value(tid, msg);
+        }
+        return LUA_ERRRUN;
+    }
+    let consumed = peeked.len();
+    let func = peeked.remove(0);
+
+    let outcome = shared.do_pcall(func, &peeked, handler);
+    let _ = shared.pop_n_values(tid, consumed);
+    finish_pcall_outcome(tid, shared, outcome, Some(nresults), nil_errfunc)
+}
+
 /// Calls C function `func` in protected mode with light userdata `ud` as its sole argument.
 /// Returns [`LUA_OK`], [`LUA_ERRRUN`], or [`LUA_ERRMEM`].
 ///
@@ -1650,13 +1435,10 @@ pub unsafe extern "C" fn lua_cpcall(
     ud: *mut c_void,
 ) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRRUN;
-    };
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRRUN);
     let Some(c_fn) = func else {
         return LUA_ERRRUN;
     };
-    let tid = thread_id_of(st, shared);
 
     if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
         if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
@@ -1787,13 +1569,10 @@ pub unsafe extern "C" fn lua_load(
     chunkname: *const c_char,
 ) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRMEM;
-    };
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRMEM);
     let Some(read_fn) = reader else {
         return LUA_ERRSYNTAX;
     };
-    let tid = thread_id_of(st, shared);
     if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
         if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
             let _ = shared.push_value(tid, msg);
@@ -2022,10 +1801,7 @@ fn try_push_adjusted_results(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_yield(L: *mut lua_State, nresults: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let (current_tid, yieldable) =
         shared.with_vm_ref(|vm| (vm.current_thread(), vm.is_yieldable()));
     let frame_allows_yield = {
@@ -2040,10 +1816,7 @@ pub unsafe extern "C-unwind" fn lua_yield(L: *mut lua_State, nresults: c_int) ->
         } else {
             b"attempt to yield across metamethod/C-call boundary".as_slice()
         };
-        let err = match shared.with_vm_host(|vm| vm.new_string(msg)) {
-            Ok(v) => v,
-            Err(e) => raise_vm_error(L, e),
-        };
+        let err = vm_try!(L, shared.with_vm_host(|vm| vm.new_string(msg)));
         let _ = shared.push_value(tid, err);
         raise_top_error(L, true);
     }
@@ -2067,10 +1840,7 @@ pub unsafe extern "C-unwind" fn lua_yield(L: *mut lua_State, nresults: c_int) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lua_resume(L: *mut lua_State, narg: c_int) -> c_int {
     // SAFETY: Caller passes a valid coroutine `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRRUN;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRRUN);
     struct ResumeGuard<'a> {
         shared: &'a crate::state::SharedState,
         tid: luagee::ThreadId,
@@ -2220,14 +1990,10 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
     match what {
         LUA_GCSTOP | LUA_GCRESTART => 0,
         LUA_GCCOLLECT => {
-            if let Err(err) = shared.with_vm_host(Vm::gc_collect_without_finalizers) {
-                raise_vm_error(L, err);
-            }
+            vm_try!(L, shared.with_vm_host(Vm::gc_collect_without_finalizers));
             shared.prune_str_cstrs();
             if shared.with_vm_ref(Vm::has_pending_finalizers) {
-                if let Err(err) = shared.with_vm_call(Vm::run_pending_finalizers) {
-                    raise_vm_error(L, err);
-                }
+                vm_try!(L, shared.with_vm_call(Vm::run_pending_finalizers));
                 shared.prune_str_cstrs();
             }
             0
@@ -2247,26 +2013,19 @@ pub unsafe extern "C-unwind" fn lua_gc(L: *mut lua_State, what: c_int, data: c_i
                 256
             };
             if shared.in_callback() {
-                match shared.with_vm_call(|vm| vm.gc_step(budget)) {
-                    Ok(done) => c_int::from(done),
-                    Err(err) => raise_vm_error(L, err),
-                }
+                c_int::from(vm_try!(L, shared.with_vm_call(|vm| vm.gc_step(budget))))
             } else if shared.with_vm_ref(Vm::has_idle_pending_finalizers) {
-                match shared.with_vm_call(Vm::run_one_pending_finalizer) {
-                    Ok(empty) => c_int::from(empty),
-                    Err(err) => raise_vm_error(L, err),
-                }
+                c_int::from(vm_try!(
+                    L,
+                    shared.with_vm_call(Vm::run_one_pending_finalizer)
+                ))
             } else {
-                let mut done = match shared.with_vm_host(|vm| vm.gc_step_without_finalizers(budget))
-                {
-                    Ok(done) => done,
-                    Err(err) => raise_vm_error(L, err),
-                };
+                let mut done = vm_try!(
+                    L,
+                    shared.with_vm_host(|vm| vm.gc_step_without_finalizers(budget))
+                );
                 if done && shared.with_vm_ref(Vm::has_pending_finalizers) {
-                    done = match shared.with_vm_call(Vm::run_one_pending_finalizer) {
-                        Ok(empty) => empty,
-                        Err(err) => raise_vm_error(L, err),
-                    };
+                    done = vm_try!(L, shared.with_vm_call(Vm::run_one_pending_finalizer));
                 }
                 c_int::from(done)
             }
@@ -2299,32 +2058,26 @@ pub unsafe extern "C-unwind" fn lua_error(L: *mut lua_State) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_next(L: *mut lua_State, idx: c_int) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let obj = shared.get_index(tid, idx).unwrap_or(Value::Nil);
     let key = shared.get_index(tid, -1).unwrap_or(Value::Nil);
     let Value::Table(tbl) = obj else {
         let _ = shared.pop_value(tid);
-        let err = match shared.with_vm_host(|vm| vm.new_string(b"table expected to 'lua_next'")) {
-            Ok(v) => v,
-            Err(e) => raise_vm_error(L, e),
-        };
+        let err = vm_try!(
+            L,
+            shared.with_vm_host(|vm| vm.new_string(b"table expected to 'lua_next'"))
+        );
         let _ = shared.push_value(tid, err);
         raise_top_error(L, true);
     };
     let next_res = shared.with_vm_host(|vm| vm.raw_next(tbl, key));
     let _ = shared.pop_value(tid);
-    match next_res {
-        Ok(Some((k, v))) => {
-            if let Err(err) = shared.push_two_values(tid, k, v) {
-                raise_vm_error(L, err);
-            }
+    match vm_try!(L, next_res) {
+        Some((k, v)) => {
+            vm_try!(L, shared.push_two_values(tid, k, v));
             1
         }
-        Ok(None) => 0,
-        Err(err) => raise_vm_error(L, err),
+        None => 0,
     }
 }
 
@@ -2336,18 +2089,10 @@ pub unsafe extern "C-unwind" fn lua_next(L: *mut lua_State, idx: c_int) -> c_int
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn lua_concat(L: *mut lua_State, n: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     if n <= 0 {
-        let empty = match shared.with_vm_host(|vm| vm.new_string(b"")) {
-            Ok(v) => v,
-            Err(err) => raise_vm_error(L, err),
-        };
-        if let Err(err) = shared.push_value(tid, empty) {
-            raise_vm_error(L, err);
-        }
+        let empty = vm_try!(L, shared.with_vm_host(|vm| vm.new_string(b"")));
+        push_or_raise!(L, shared, tid, empty);
         return;
     }
     if n == 1 {
@@ -2357,13 +2102,8 @@ pub unsafe extern "C-unwind" fn lua_concat(L: *mut lua_State, n: c_int) {
     let consumed = values.len();
     let res = shared.with_vm_call(|vm| vm.concat_values(&values));
     let _ = shared.pop_n_values(tid, consumed);
-    let res = match res {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, res) {
-        raise_vm_error(L, err);
-    }
+    let res = vm_try!(L, res);
+    push_or_raise!(L, shared, tid, res);
 }
 
 /// Returns the allocator callback previously registered on `L`, optionally writing its user-data pointer to `ud`.
@@ -2419,10 +2159,7 @@ pub unsafe extern "C" fn lua_getstack(
         return 0;
     }
     // SAFETY: Caller passes a valid `lua_State *` (or null) and non-null `ar`.
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let (current_tid, lua_frames) =
         shared.with_vm_ref(|vm| (vm.current_thread(), vm.frame_count()));
     if tid != current_tid {
@@ -2464,10 +2201,7 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
         return 0;
     }
     // SAFETY: Caller passes valid `lua_State *`, NUL-terminated `what`, and non-null `ar`.
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
     let what_bytes = unsafe { cstr_bytes(what) }.unwrap_or(b"");
 
     let (opts, info, anonymous_native) = if let Some(rest) = what_bytes.strip_prefix(b">") {
@@ -2567,13 +2301,10 @@ pub unsafe extern "C-unwind" fn lua_getinfo(
     }
 
     if push_func {
-        let f = func.unwrap_or(Value::Nil);
-        if let Err(err) = shared.push_value(tid, f) {
-            raise_vm_error(L, err);
-        }
+        push_or_raise!(L, shared, tid, func.unwrap_or(Value::Nil));
     }
-    if push_lines && let Err(err) = shared.push_value(tid, Value::Nil) {
-        raise_vm_error(L, err);
+    if push_lines {
+        push_or_raise!(L, shared, tid, Value::Nil);
     }
     status
 }
@@ -2594,10 +2325,7 @@ pub unsafe extern "C-unwind" fn lua_getupvalue(
         return core::ptr::null();
     }
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null());
     let Some(func @ Value::Function(fid)) = shared.get_index(tid, funcindex) else {
         return core::ptr::null();
     };
@@ -2607,9 +2335,7 @@ pub unsafe extern "C-unwind" fn lua_getupvalue(
     let Some((name, val)) = shared.with_vm_ref(|vm| vm.get_upvalue(func, internal_idx)) else {
         return core::ptr::null();
     };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    push_or_raise!(L, shared, tid, val);
     if is_c || name.is_empty() {
         c"".as_ptr()
     } else {
@@ -2633,10 +2359,7 @@ pub unsafe extern "C-unwind" fn lua_setupvalue(
         return core::ptr::null();
     }
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null();
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null());
     let Some(func @ Value::Function(fid)) = shared.get_index(tid, funcindex) else {
         return core::ptr::null();
     };
@@ -2647,10 +2370,11 @@ pub unsafe extern "C-unwind" fn lua_setupvalue(
         return core::ptr::null();
     }
     let val = shared.pop_value(tid).unwrap_or(Value::Nil);
-    let name = match shared.with_vm_host(|vm| vm.set_upvalue(func, internal_idx, val)) {
-        Ok(Some(name)) => name,
-        Ok(None) => return core::ptr::null(),
-        Err(err) => raise_vm_error(L, err),
+    let Some(name) = vm_try!(
+        L,
+        shared.with_vm_host(|vm| vm.set_upvalue(func, internal_idx, val))
+    ) else {
+        return core::ptr::null();
     };
     if is_c || name.is_empty() {
         c"".as_ptr()

@@ -13,8 +13,8 @@ use crate::api::{
     lua_settop, lua_tointeger, lua_tolstring, lua_tonumber, lua_touserdata, lua_type, lua_typename,
 };
 use crate::state::{
-    DEFAULT_KEYS, MAX_C_UPVALUES, create_state, cstr_bytes, default_limits, raise_vm_error,
-    state_ref, thread_id_of,
+    DEFAULT_KEYS, MAX_C_UPVALUES, create_state, cstr_bytes, default_limits, push_or_raise,
+    raise_vm_error, state_ref, try_state, vm_try,
 };
 use crate::types::{
     LUA_ERRFILE, LUA_ERRMEM, LUA_GLOBALSINDEX, LUA_NOREF, LUA_REFNIL, LUA_REGISTRYINDEX, LUA_TNIL,
@@ -74,24 +74,17 @@ pub unsafe extern "C" fn luaL_newstate() -> *mut lua_State {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_base(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
-    let (globals, corout) = match shared.with_vm_host(|vm| {
-        let g = vm.open_base()?;
-        let co = vm.open_coroutine()?;
-        Ok((g, co))
-    }) {
-        Ok(pair) => pair,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, Value::Table(globals)) {
-        raise_vm_error(L, err);
-    }
-    if let Err(err) = shared.push_value(tid, Value::Table(corout)) {
-        raise_vm_error(L, err);
-    }
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
+    let (globals, corout) = vm_try!(
+        L,
+        shared.with_vm_host(|vm| {
+            let g = vm.open_base()?;
+            let co = vm.open_coroutine()?;
+            Ok((g, co))
+        })
+    );
+    push_or_raise!(L, shared, tid, Value::Table(globals));
+    push_or_raise!(L, shared, tid, Value::Table(corout));
     2
 }
 
@@ -103,97 +96,63 @@ pub unsafe extern "C-unwind" fn luaopen_base(L: *mut lua_State) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaopen_package(L: *mut lua_State) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
-    let tbl = match shared.with_vm_host(|vm| {
-        let pkg = vm.open_package()?;
-        if let Value::Table(pkg_loaded) = vm.raw_get_field(pkg, b"loaded")? {
-            // If `luaL_register` / `luaL_openlib` created a `_LOADED` table before `luaopen_package`,
-            // migrate its entries into `package.loaded` before aliasing `registry["_LOADED"]` directly.
-            if let Value::Table(prev_loaded) = vm.raw_get_field(shared.registry, b"_LOADED")?
-                && prev_loaded != pkg_loaded
-            {
-                let mut k = Value::Nil;
-                while let Some((nk, nv)) = vm.raw_next(prev_loaded, k)? {
-                    if matches!(vm.raw_get(pkg_loaded, nk)?, Value::Nil) {
-                        vm.raw_set(pkg_loaded, nk, nv)?;
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
+    let tbl = vm_try!(
+        L,
+        shared.with_vm_host(|vm| {
+            let pkg = vm.open_package()?;
+            if let Value::Table(pkg_loaded) = vm.raw_get_field(pkg, b"loaded")? {
+                // If `luaL_register` / `luaL_openlib` created a `_LOADED` table before `luaopen_package`,
+                // migrate its entries into `package.loaded` before aliasing `registry["_LOADED"]` directly.
+                if let Value::Table(prev_loaded) = vm.raw_get_field(shared.registry, b"_LOADED")?
+                    && prev_loaded != pkg_loaded
+                {
+                    let mut k = Value::Nil;
+                    while let Some((nk, nv)) = vm.raw_next(prev_loaded, k)? {
+                        if matches!(vm.raw_get(pkg_loaded, nk)?, Value::Nil) {
+                            vm.raw_set(pkg_loaded, nk, nv)?;
+                        }
+                        k = nk;
                     }
-                    k = nk;
                 }
+                vm.raw_set_field(shared.registry, b"_LOADED", Value::Table(pkg_loaded))?;
             }
-            vm.raw_set_field(shared.registry, b"_LOADED", Value::Table(pkg_loaded))?;
-        }
-        Ok(pkg)
-    }) {
-        Ok(t) => t,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, Value::Table(tbl)) {
-        raise_vm_error(L, err);
-    }
+            Ok(pkg)
+        })
+    );
+    push_or_raise!(L, shared, tid, Value::Table(tbl));
     1
 }
 
-/// Opens the `table` standard library, pushing `table` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_table(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_table)
+macro_rules! define_luaopen {
+    ($(#[doc = $summary:literal] $fn_name:ident => $opener:path;)*) => {
+        $(
+            #[doc = $summary]
+            ///
+            /// # Safety
+            ///
+            /// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C-unwind" fn $fn_name(L: *mut lua_State) -> c_int {
+                open_single_lib(L, $opener)
+            }
+        )*
+    };
 }
 
-/// Opens the `string` standard library (and string metatable), pushing `string` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_string(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_string)
-}
-
-/// Opens the `math` standard library, pushing `math` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_math(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_math)
-}
-
-/// Opens the sandboxed `debug` library (`traceback`, `getinfo`), pushing `debug` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_debug(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_debug)
-}
-
-/// Opens the LuaJIT `bit` library, pushing `bit` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_bit(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_bit)
-}
-
-/// Opens the Lua 5.3 `utf8` standard library, pushing `utf8` onto the stack (returns `1`).
-///
-/// # Safety
-///
-/// `L` must be null or a valid live `lua_State` pointer. May unwind via `extern "C-unwind"` on allocation or limit error.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn luaopen_utf8(L: *mut lua_State) -> c_int {
-    open_single_lib(L, Vm::open_utf8)
+define_luaopen! {
+    /// Opens the `table` standard library, pushing `table` onto the stack (returns `1`).
+    luaopen_table => Vm::open_table;
+    /// Opens the `string` standard library (and string metatable), pushing `string` onto the stack (returns `1`).
+    luaopen_string => Vm::open_string;
+    /// Opens the `math` standard library, pushing `math` onto the stack (returns `1`).
+    luaopen_math => Vm::open_math;
+    /// Opens the sandboxed `debug` library (`traceback`, `getinfo`), pushing `debug` onto the stack (returns `1`).
+    luaopen_debug => Vm::open_debug;
+    /// Opens the LuaJIT `bit` library, pushing `bit` onto the stack (returns `1`).
+    luaopen_bit => Vm::open_bit;
+    /// Opens the Lua 5.3 `utf8` standard library, pushing `utf8` onto the stack (returns `1`).
+    luaopen_utf8 => Vm::open_utf8;
 }
 
 fn open_single_lib(
@@ -201,17 +160,9 @@ fn open_single_lib(
     opener: fn(&mut Vm) -> Result<luagee::TableId, luagee::LuaError>,
 ) -> c_int {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return 0;
-    };
-    let tid = thread_id_of(st, shared);
-    let tbl = match shared.with_vm_host(opener) {
-        Ok(t) => t,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, Value::Table(tbl)) {
-        raise_vm_error(L, err);
-    }
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, 0);
+    let tbl = vm_try!(L, shared.with_vm_host(opener));
+    push_or_raise!(L, shared, tid, Value::Table(tbl));
     1
 }
 
@@ -253,18 +204,10 @@ pub unsafe extern "C-unwind" fn luaL_openlibs(L: *mut lua_State) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn luaL_where(L: *mut lua_State, lvl: c_int) {
     // SAFETY: Caller passes a valid `lua_State *` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) });
     let prefix = shared.with_vm_ref(|vm| vm.where_prefix(i64::from(lvl)));
-    let val = match shared.with_vm_host(|vm| vm.new_string(&prefix)) {
-        Ok(v) => v,
-        Err(err) => raise_vm_error(L, err),
-    };
-    if let Err(err) = shared.push_value(tid, val) {
-        raise_vm_error(L, err);
-    }
+    let val = vm_try!(L, shared.with_vm_host(|vm| vm.new_string(&prefix)));
+    push_or_raise!(L, shared, tid, val);
 }
 
 /// Raises a located Lua error with the plain NUL-terminated message `msg` (never returns).
@@ -907,10 +850,7 @@ pub unsafe extern "C" fn luaL_loadbuffer(
     name: *const c_char,
 ) -> c_int {
     // SAFETY: Caller passes valid `L`, buffer `buff` of `sz` bytes, and optional NUL-terminated `name`.
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRMEM;
-    };
-    let tid = thread_id_of(st, shared);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRMEM);
     let max_size = shared.with_vm_ref(|vm| vm.limits().module_size);
     let source: &[u8] = if sz == 0 || buff.is_null() {
         b""
@@ -956,39 +896,28 @@ pub unsafe extern "C" fn luaL_loadstring(L: *mut lua_State, s: *const c_char) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaL_loadfile(L: *mut lua_State, filename: *const c_char) -> c_int {
     // SAFETY: Caller passes valid `L` and NUL-terminated path `filename` (or null).
-    let Some((st, shared)) = (unsafe { state_ref(L) }) else {
-        return LUA_ERRFILE;
-    };
-    let tid = thread_id_of(st, shared);
-    let Some(path_bytes) = (unsafe { cstr_bytes(filename) }) else {
-        let msg = "cannot open <null>: invalid filename";
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRFILE);
+    let fail_file = |msg: &str| {
         if let Ok(v) = shared.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
             let _ = shared.push_value(tid, v);
         }
-        return LUA_ERRFILE;
+        LUA_ERRFILE
+    };
+    let Some(path_bytes) = (unsafe { cstr_bytes(filename) }) else {
+        return fail_file("cannot open <null>: invalid filename");
     };
     let path_str = String::from_utf8_lossy(path_bytes);
     let max_size = shared.with_vm_ref(|vm| vm.limits().module_size);
     let file = match std::fs::File::open(path_str.as_ref()) {
         Ok(f) => f,
-        Err(io_err) => {
-            let msg = format!("cannot open {path_str}: {io_err}");
-            if let Ok(v) = shared.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
-                let _ = shared.push_value(tid, v);
-            }
-            return LUA_ERRFILE;
-        }
+        Err(io_err) => return fail_file(&format!("cannot open {path_str}: {io_err}")),
     };
     let mut contents = Vec::new();
     // Cap host file read to `module_size + 1` bytes (plus 3-byte BOM headroom) so huge files / special devices
     // cannot bypass `Limits::module_size` and OOM the process.
     let read_cap = (max_size as u64).saturating_add(4);
     if let Err(io_err) = file.take(read_cap).read_to_end(&mut contents) {
-        let msg = format!("cannot read {path_str}: {io_err}");
-        if let Ok(v) = shared.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
-            let _ = shared.push_value(tid, v);
-        }
-        return LUA_ERRFILE;
+        return fail_file(&format!("cannot read {path_str}: {io_err}"));
     }
     // Lua 5.1 skips a leading UTF-8 BOM and Unix `#!` first line in `luaL_loadfile`.
     if contents.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -1037,45 +966,29 @@ pub unsafe extern "C-unwind" fn luaL_gsub(
     let pb = unsafe { cstr_bytes(p) }.unwrap_or(b"");
     let rb = unsafe { cstr_bytes(r) }.unwrap_or(b"");
     let mut out = Vec::with_capacity(sb.len().min(max_str));
-    if pb.is_empty() {
-        if sb.len() > max_str {
+    let mut push_checked = |chunk: &[u8]| {
+        if out.len().saturating_add(chunk.len()) > max_str {
             let err = shared
                 .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
                 .unwrap_err();
             raise_vm_error(L, err);
         }
-        out.extend_from_slice(sb);
+        out.extend_from_slice(chunk);
+    };
+    if pb.is_empty() {
+        push_checked(sb);
     } else {
         let mut i = 0;
         while i + pb.len() <= sb.len() {
             if &sb[i..i + pb.len()] == pb {
-                if out.len().saturating_add(rb.len()) > max_str {
-                    let err = shared
-                        .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
-                        .unwrap_err();
-                    raise_vm_error(L, err);
-                }
-                out.extend_from_slice(rb);
+                push_checked(rb);
                 i += pb.len();
             } else {
-                if out.len() >= max_str {
-                    let err = shared
-                        .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
-                        .unwrap_err();
-                    raise_vm_error(L, err);
-                }
-                out.push(sb[i]);
+                push_checked(&sb[i..i + 1]);
                 i += 1;
             }
         }
-        let rem = &sb[i..];
-        if out.len().saturating_add(rem.len()) > max_str {
-            let err = shared
-                .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
-                .unwrap_err();
-            raise_vm_error(L, err);
-        }
-        out.extend_from_slice(rem);
+        push_checked(&sb[i..]);
     }
     // SAFETY: Pushes result onto `L`'s stack and returns its NUL-terminated stack pointer.
     unsafe {

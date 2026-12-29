@@ -26,30 +26,86 @@ pub(crate) const MAX_C_CALL_DEPTH: u32 = 200;
 /// Maximum upvalues per C closure (matching Lua 5.1's `u8` upvalue count limit).
 pub(crate) const MAX_C_UPVALUES: c_int = 255;
 
+/// Resolves `(st, shared, tid)` from `unsafe { state_ref(L) }`, returning early when `L` is null.
+macro_rules! try_state {
+    ($state:expr, $ret:expr) => {
+        match $state {
+            Some((st, shared)) => (st, shared, $crate::state::thread_id_of(st, shared)),
+            None => return $ret,
+        }
+    };
+    ($state:expr) => {
+        $crate::state::try_state!($state, ())
+    };
+}
+pub(crate) use try_state;
+
+/// Unwraps a `Result<T, LuaError>`, raising into `L` via `raise_vm_error` on failure.
+macro_rules! vm_try {
+    ($L:expr, $expr:expr) => {
+        match $expr {
+            Ok(val) => val,
+            Err(err) => $crate::state::raise_vm_error($L, err),
+        }
+    };
+}
+pub(crate) use vm_try;
+
+/// Pushes `val` onto `tid`'s stack or raises into `L` via `raise_vm_error`.
+macro_rules! push_or_raise {
+    ($L:expr, $shared:expr, $tid:expr, $val:expr) => {
+        $crate::state::vm_try!($L, $shared.push_value($tid, $val))
+    };
+}
+pub(crate) use push_or_raise;
+
 struct LimitString {
     value: Value,
     sid: Option<StrId>,
     cstr: OwnedCStr,
 }
 
+const LIMIT_MEMORY: usize = 0;
+const LIMIT_FUEL_CALL: usize = 1;
+const LIMIT_FUEL_TICK: usize = 2;
+const LIMIT_MODULE_SIZE: usize = 3;
+const LIMIT_SCRIPTS_SIZE: usize = 4;
+const LIMIT_MODULE_COUNT: usize = 5;
+const LIMIT_FALLBACK: usize = 6;
+const LIMIT_ERR_IN_ERR: usize = 7;
+
 /// Pre-interned, permanently rooted error strings so limit exhaustion and error-handler failures
 /// inside callbacks always report the true error without allocating or spending fuel.
-pub(crate) struct LimitStrings {
-    memory: LimitString,
-    fuel_per_call: LimitString,
-    fuel_per_tick: LimitString,
-    module_size: LimitString,
-    scripts_size: LimitString,
-    module_count: LimitString,
-    fallback: LimitString,
-    err_in_err: LimitString,
-}
+pub(crate) struct LimitStrings([LimitString; 8]);
 
 impl LimitStrings {
     fn intern_all(vm: &mut Vm) -> Result<Self, LuaError> {
-        let intern = |vm: &mut Vm, full: &[u8], short: &[u8]| -> Result<LimitString, LuaError> {
+        let specs: [(Vec<u8>, &[u8]); 8] = [
+            (b"not enough memory".to_vec(), b"out of memory"),
+            (
+                Limit::FuelPerCall.to_string().into_bytes(),
+                b"call fuel limit",
+            ),
+            (
+                Limit::FuelPerTick.to_string().into_bytes(),
+                b"tick fuel limit",
+            ),
+            (
+                Limit::ModuleSize.to_string().into_bytes(),
+                b"module too big",
+            ),
+            (
+                Limit::ScriptsSize.to_string().into_bytes(),
+                b"scripts too big",
+            ),
+            (Limit::ModuleCount.to_string().into_bytes(), b"module limit"),
+            (b"execution limit exceeded".to_vec(), b"limit exceeded"),
+            (b"error in error handling".to_vec(), b"handler error"),
+        ];
+        let mut entries = Vec::with_capacity(specs.len());
+        for (full, short) in specs {
             let bytes = if full.len() <= vm.limits().string_length {
-                full
+                full.as_slice()
             } else {
                 short
             };
@@ -59,84 +115,45 @@ impl LimitStrings {
                 Value::String(id) => Some(id),
                 _ => None,
             };
-            Ok(LimitString {
+            entries.push(LimitString {
                 value,
                 sid,
                 cstr: OwnedCStr::from_bytes(bytes),
-            })
-        };
-        Ok(Self {
-            memory: intern(vm, b"not enough memory", b"out of memory")?,
-            fuel_per_call: intern(
-                vm,
-                Limit::FuelPerCall.to_string().as_bytes(),
-                b"call fuel limit",
-            )?,
-            fuel_per_tick: intern(
-                vm,
-                Limit::FuelPerTick.to_string().as_bytes(),
-                b"tick fuel limit",
-            )?,
-            module_size: intern(
-                vm,
-                Limit::ModuleSize.to_string().as_bytes(),
-                b"module too big",
-            )?,
-            scripts_size: intern(
-                vm,
-                Limit::ScriptsSize.to_string().as_bytes(),
-                b"scripts too big",
-            )?,
-            module_count: intern(
-                vm,
-                Limit::ModuleCount.to_string().as_bytes(),
-                b"module limit",
-            )?,
-            fallback: intern(vm, b"execution limit exceeded", b"limit exceeded")?,
-            err_in_err: intern(vm, b"error in error handling", b"handler error")?,
-        })
+            });
+        }
+        Ok(Self(entries.try_into().ok().expect("8 limit strings")))
     }
 
     #[inline]
     pub(crate) fn memory(&self) -> Value {
-        self.memory.value
+        self.0[LIMIT_MEMORY].value
     }
 
     #[inline]
     pub(crate) fn err_in_err(&self) -> Value {
-        self.err_in_err.value
+        self.0[LIMIT_ERR_IN_ERR].value
     }
 
     #[inline]
     pub(crate) fn for_limit(&self, limit: Limit) -> Value {
-        match limit {
-            Limit::Memory => self.memory.value,
-            Limit::FuelPerCall => self.fuel_per_call.value,
-            Limit::FuelPerTick => self.fuel_per_tick.value,
-            Limit::ModuleSize => self.module_size.value,
-            Limit::ScriptsSize => self.scripts_size.value,
-            Limit::ModuleCount => self.module_count.value,
-            _ => self.fallback.value,
-        }
+        let idx = match limit {
+            Limit::Memory => LIMIT_MEMORY,
+            Limit::FuelPerCall => LIMIT_FUEL_CALL,
+            Limit::FuelPerTick => LIMIT_FUEL_TICK,
+            Limit::ModuleSize => LIMIT_MODULE_SIZE,
+            Limit::ScriptsSize => LIMIT_SCRIPTS_SIZE,
+            Limit::ModuleCount => LIMIT_MODULE_COUNT,
+            _ => LIMIT_FALLBACK,
+        };
+        self.0[idx].value
     }
 
     #[inline]
     pub(crate) fn lookup_cstr(&self, sid: StrId) -> Option<(*const c_char, usize)> {
-        for entry in [
-            &self.memory,
-            &self.fuel_per_call,
-            &self.fuel_per_tick,
-            &self.module_size,
-            &self.scripts_size,
-            &self.module_count,
-            &self.fallback,
-            &self.err_in_err,
-        ] {
-            if entry.sid == Some(sid) {
-                return Some((entry.cstr.as_c_ptr(), entry.cstr.byte_len()));
-            }
-        }
-        None
+        self.0
+            .iter()
+            .find(|entry| entry.sid == Some(sid))
+            .map(|entry| (entry.cstr.as_c_ptr(), entry.cstr.byte_len()))
     }
 }
 
@@ -905,6 +922,49 @@ impl SharedState {
         })
     }
 
+    fn run_top_level_budget<T>(&self, lua: &mut Lua, f: impl FnOnce(&mut Lua) -> T) -> T {
+        let limits = lua.limits();
+        let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
+        let _guard = CallBudgetGuard {
+            shared: self,
+            prev: self.active_call_budget.replace(Some(budget)),
+        };
+        f(lua)
+    }
+
+    fn run_protected_op<T>(
+        &self,
+        on_vm: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
+        on_lua: impl FnOnce(&mut Lua) -> (Result<T, Error>, u64),
+        on_err: impl FnOnce(Value) -> T,
+    ) -> Result<T, Limit> {
+        let active = self.active_vm.get();
+        if !active.is_null() {
+            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
+            let vm = unsafe { &mut *active };
+            match on_vm(vm) {
+                Ok(out) => Ok(out),
+                Err(LuaError::Limit(lim)) => Err(lim),
+                Err(LuaError::Runtime(thrown)) => Ok(on_err(thrown.value)),
+                Err(error) => Ok(on_err(self.host_error_value(&error.to_string()))),
+            }
+        } else {
+            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
+            let lua = unsafe { &mut *self.lua };
+            let (res, _spent) = self.run_top_level_budget(lua, on_lua);
+            match res {
+                Ok(out) => Ok(out),
+                Err(Error::Limit(lim)) => Err(lim),
+                Err(err) => {
+                    let msg = lua
+                        .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
+                        .unwrap_or(self.limit_strs.memory());
+                    Ok(on_err(msg))
+                }
+            }
+        }
+    }
+
     /// Runs a potentially Lua-executing operation (metamethods, `lua_call`, etc.) under call+tick fuel at top level,
     /// or under the active call's budget inside a callback.
     pub(crate) fn with_vm_call<T>(
@@ -919,32 +979,28 @@ impl SharedState {
         } else {
             // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
             let lua = unsafe { &mut *self.lua };
-            let limits = lua.limits();
-            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
-            let _guard = CallBudgetGuard {
-                shared: self,
-                prev: self.active_call_budget.replace(Some(budget)),
-            };
             let mut outcome: Option<Result<T, LuaError>> = None;
-            let (outer, _spent) = lua.with_call_budget(|vm| {
-                let res = f(vm);
-                match res {
-                    Ok(v) => {
-                        outcome = Some(Ok(v));
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let propagated = match &e {
-                            LuaError::Limit(lim) => Some(LuaError::Limit(*lim)),
-                            _ => None,
-                        };
-                        outcome = Some(Err(e));
-                        match propagated {
-                            Some(lim) => Err(lim),
-                            None => Ok(()),
+            let (outer, _spent) = self.run_top_level_budget(lua, |lua| {
+                lua.with_call_budget(|vm| {
+                    let res = f(vm);
+                    match res {
+                        Ok(v) => {
+                            outcome = Some(Ok(v));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let propagated = match &e {
+                                LuaError::Limit(lim) => Some(LuaError::Limit(*lim)),
+                                _ => None,
+                            };
+                            outcome = Some(Err(e));
+                            match propagated {
+                                Some(lim) => Err(lim),
+                                None => Ok(()),
+                            }
                         }
                     }
-                }
+                })
             });
             match outcome {
                 Some(res) => res,
@@ -964,39 +1020,11 @@ impl SharedState {
         args: &[Value],
         handler: Value,
     ) -> Result<luagee::PcallOutcome, Limit> {
-        let active = self.active_vm.get();
-        if !active.is_null() {
-            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
-            let vm = unsafe { &mut *active };
-            match vm.pcall_with_handler(func, args, handler) {
-                Ok(out) => Ok(out),
-                Err(LuaError::Limit(lim)) => Err(lim),
-                Err(LuaError::Runtime(thrown)) => Ok(luagee::PcallOutcome::Err(thrown.value)),
-                Err(error) => Ok(luagee::PcallOutcome::Err(
-                    self.host_error_value(&error.to_string()),
-                )),
-            }
-        } else {
-            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
-            let lua = unsafe { &mut *self.lua };
-            let limits = lua.limits();
-            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
-            let _guard = CallBudgetGuard {
-                shared: self,
-                prev: self.active_call_budget.replace(Some(budget)),
-            };
-            let (res, _spent) = lua.pcall_with_handler(func, args, handler);
-            match res {
-                Ok(out) => Ok(out),
-                Err(Error::Limit(lim)) => Err(lim),
-                Err(err) => {
-                    let msg = lua
-                        .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.limit_strs.memory());
-                    Ok(luagee::PcallOutcome::Err(msg))
-                }
-            }
-        }
+        self.run_protected_op(
+            |vm| vm.pcall_with_handler(func, args, handler),
+            |lua| lua.pcall_with_handler(func, args, handler),
+            luagee::PcallOutcome::Err,
+        )
     }
 
     /// Resumes coroutine `thread` at top level or inside a callback.
@@ -1006,39 +1034,11 @@ impl SharedState {
         func: Option<Value>,
         args: &[Value],
     ) -> Result<luagee::ResumeOutcome, Limit> {
-        let active = self.active_vm.get();
-        if !active.is_null() {
-            // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
-            let vm = unsafe { &mut *active };
-            match vm.resume_thread(thread, func, args) {
-                Ok(out) => Ok(out),
-                Err(LuaError::Limit(lim)) => Err(lim),
-                Err(LuaError::Runtime(thrown)) => Ok(luagee::ResumeOutcome::Error(thrown.value)),
-                Err(error) => Ok(luagee::ResumeOutcome::Error(
-                    self.host_error_value(&error.to_string()),
-                )),
-            }
-        } else {
-            // SAFETY: `active_vm` is null (top level), so `self.lua` is unborrowed and live.
-            let lua = unsafe { &mut *self.lua };
-            let limits = lua.limits();
-            let budget = limits.fuel_per_call.min(lua.tick_fuel_left());
-            let _guard = CallBudgetGuard {
-                shared: self,
-                prev: self.active_call_budget.replace(Some(budget)),
-            };
-            let (res, _spent) = lua.resume_thread(thread, func, args);
-            match res {
-                Ok(out) => Ok(out),
-                Err(Error::Limit(lim)) => Err(lim),
-                Err(err) => {
-                    let msg = lua
-                        .with_host_op(|vm| vm.new_string(err.to_string().as_bytes()))
-                        .unwrap_or(self.limit_strs.memory());
-                    Ok(luagee::ResumeOutcome::Error(msg))
-                }
-            }
-        }
+        self.run_protected_op(
+            |vm| vm.resume_thread(thread, func, args),
+            |lua| lua.resume_thread(thread, func, args),
+            luagee::ResumeOutcome::Error,
+        )
     }
 
     /// Runs `f` with mutable access to `&mut Lua` when at top level (`None` when inside a callback).
@@ -1071,12 +1071,7 @@ impl SharedState {
 
     /// Frees all root slots for a drained list of `StackSlot`s.
     pub(crate) fn unroot_slots(&self, slots: impl IntoIterator<Item = StackSlot>) {
-        let mut ids = Vec::new();
-        for s in slots {
-            if let Some(id) = s.root {
-                ids.push(id);
-            }
-        }
+        let ids: Vec<_> = slots.into_iter().filter_map(|s| s.root).collect();
         if !ids.is_empty() {
             let _ = self.with_vm_host(|vm| {
                 for id in ids {
@@ -1084,6 +1079,14 @@ impl SharedState {
                 }
                 Ok(())
             });
+        }
+    }
+
+    fn free_slot_roots(vm: &mut Vm, slots: impl IntoIterator<Item = StackSlot>) {
+        for slot in slots {
+            if let Some(id) = slot.root {
+                vm.free_root(id);
+            }
         }
     }
 
@@ -1245,22 +1248,8 @@ impl SharedState {
             stack.slots.drain(start..).collect()
         };
         self.sub_cstack_slots(drained.len());
-        let mut values = Vec::with_capacity(drained.len());
-        let mut roots = Vec::new();
-        for slot in drained {
-            values.push(slot.value);
-            if let Some(id) = slot.root {
-                roots.push(id);
-            }
-        }
-        if !roots.is_empty() {
-            let _ = self.with_vm_host(|vm| {
-                for id in roots {
-                    vm.free_root(id);
-                }
-                Ok(())
-            });
-        }
+        let values: Vec<Value> = drained.iter().map(|slot| slot.value).collect();
+        self.unroot_slots(drained);
         values
     }
 
@@ -1525,17 +1514,16 @@ impl SharedState {
 
         // Obtain string `StrId` and bytes (coercing number -> Lua string in-place for stack slots
         // and C closure upvalues, matching Lua 5.1's `lua_tolstring`).
-        let (sid, raw_bytes): (Option<StrId>, Vec<u8>) = match val {
+        let (sid, raw_bytes): (StrId, Vec<u8>) = match val {
             Value::String(sid) => {
                 let Some(bytes) = self.with_vm_ref(|vm| vm.bytes(val).map(<[u8]>::to_vec)) else {
                     return Ok(None);
                 };
-                (Some(sid), bytes)
+                (sid, bytes)
             }
             Value::Number(n) => {
-                let formatted = luagee::number::format(n);
-                let bytes = formatted.into_bytes();
-                if let Some(pos) = slot_pos {
+                let bytes = luagee::number::format(n).into_bytes();
+                let new_str = if let Some(pos) = slot_pos {
                     let new_str = self.with_vm_alloc(|vm| vm.new_string(&bytes))?;
                     let old_root = {
                         let stacks = self.stacks.borrow();
@@ -1555,43 +1543,33 @@ impl SharedState {
                             st.slots[pos].root = new_root;
                         }
                     }
-                    let Value::String(sid) = new_str else {
-                        return Ok(None);
-                    };
-                    (Some(sid), bytes)
+                    new_str
                 } else if idx < LUA_GLOBALSINDEX {
                     let up_idx = LUA_GLOBALSINDEX.abs_diff(idx) as usize;
-                    let func = {
-                        let stacks = self.stacks.borrow();
-                        stacks.get(&tid).and_then(|s| s.frames.last()?.func)
+                    let Some(fid) = self
+                        .stacks
+                        .borrow()
+                        .get(&tid)
+                        .and_then(|s| s.frames.last()?.func)
+                    else {
+                        return Ok(None);
                     };
-                    if let Some(fid) = func {
-                        let new_str = self.with_vm_alloc(|vm| vm.new_string(&bytes))?;
-                        let updated = self.with_vm_host(|vm| {
-                            vm.set_upvalue(Value::Function(fid), up_idx, new_str)
-                        })?;
-                        if updated.is_some() {
-                            let Value::String(sid) = new_str else {
-                                return Ok(None);
-                            };
-                            (Some(sid), bytes)
-                        } else {
-                            (None, bytes)
-                        }
-                    } else {
-                        (None, bytes)
+                    let new_str = self.with_vm_alloc(|vm| vm.new_string(&bytes))?;
+                    let updated = self
+                        .with_vm_host(|vm| vm.set_upvalue(Value::Function(fid), up_idx, new_str))?;
+                    if updated.is_none() {
+                        return Ok(None);
                     }
+                    new_str
                 } else {
-                    // Other pseudo-index holding a number: cache bytes for the duration of the active C frame.
-                    (None, bytes)
-                }
+                    return Ok(None);
+                };
+                let Value::String(sid) = new_str else {
+                    return Ok(None);
+                };
+                (sid, bytes)
             }
             _ => return Ok(None),
-        };
-
-        let Some(sid) = sid else {
-            let ptr = self.cache_frame_cstr(tid, &raw_bytes);
-            return Ok(Some((ptr, raw_bytes.len())));
         };
 
         // Re-check caches after potential number -> string interning (might match an already-cached string!).
@@ -1744,11 +1722,7 @@ impl SharedState {
                     match vm.alloc_root(v) {
                         Ok(id) => Some(id),
                         Err(err) => {
-                            for s in arg_slots {
-                                if let Some(id) = s.root {
-                                    vm.free_root(id);
-                                }
-                            }
+                            Self::free_slot_roots(vm, arg_slots);
                             return Err(err);
                         }
                     }
@@ -1823,11 +1797,7 @@ impl SharedState {
                     } else {
                         vm.results(&results)
                     };
-                    for s in drained_slots {
-                        if let Some(id) = s.root {
-                            vm.free_root(id);
-                        }
-                    }
+                    Self::free_slot_roots(vm, drained_slots);
                     vm_res
                 }
                 Err(payload) => {
@@ -1872,11 +1842,7 @@ impl SharedState {
                     shared.sub_cstr_bytes(freed_cstr_bytes);
 
                     // Free root slots (never triggers GC, so `err_val` remains valid until `call_native` takes it).
-                    for s in drained_slots {
-                        if let Some(id) = s.root {
-                            vm.free_root(id);
-                        }
-                    }
+                    Self::free_slot_roots(vm, drained_slots);
 
                     if let Some((located, _)) = raise_info {
                         Err(LuaError::runtime(
