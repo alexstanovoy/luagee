@@ -845,6 +845,7 @@ impl Lua {
     ///
     /// No program was installed.
     pub fn new(limits: Limits, keys: Keys) -> Result<Lua, Error> {
+        limits.validate().map_err(Error::InvalidLimits)?;
         let program = *PROGRAM.lock().unwrap_or_else(PoisonError::into_inner);
         match program {
             Some(program) => Ok(Lua::open(program, limits, keys)),
@@ -853,6 +854,10 @@ impl Lua {
     }
 
     /// Opens a program: its globals, before any of its code ran.
+    ///
+    /// Unlike [`Lua::new`], this does not validate `limits`; callers passing unvalidated limits
+    /// (such as `memory = 0`) hit the configured limit on first use rather than returning
+    /// [`Error::InvalidLimits`].
     #[must_use]
     pub fn open(program: &'static Program, limits: Limits, keys: Keys) -> Lua {
         let mut vm = rt::Vm::new(program, keys.hash[0] ^ keys.hash[1].rotate_left(32));
@@ -961,24 +966,29 @@ impl Lua {
         }
     }
 
+    fn call_budget(&self) -> (u64, Limit) {
+        if self.limits.fuel_per_call <= self.tick {
+            (self.limits.fuel_per_call, Limit::FuelPerCall)
+        } else {
+            (self.tick, Limit::FuelPerTick)
+        }
+    }
+
     /// Runs the program's main chunk.
     ///
     /// # Errors
     ///
     /// What it raised.
     pub fn run(&mut self, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let (budget, limit) = self.call_budget();
+        if let Err(error) = self.vm().check_given(args) {
+            return Err(self.taken(error, limit));
+        }
         let main = rt::Value::func(self.vm.x.program.main_index);
         if !std::mem::replace(&mut self.ran, true) {
             self.vm.vouch_for(main);
         }
-        self.enter(
-            main,
-            args,
-            self.limits.fuel_per_call,
-            Limit::FuelPerCall,
-            true,
-        )
-        .0
+        self.enter(main, args, budget, limit, true).0
     }
 
     /// Loads a chunk and calls it.
@@ -997,10 +1007,7 @@ impl Lua {
     ///
     /// What it raised.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, Error> {
-        let (budget, limit) = match self.limits.fuel_per_call <= self.tick {
-            true => (self.limits.fuel_per_call, Limit::FuelPerCall),
-            false => (self.tick, Limit::FuelPerTick),
-        };
+        let (budget, limit) = self.call_budget();
         self.call_with_budget(function, args, budget, limit, true).0
     }
 
@@ -1281,16 +1288,22 @@ impl Lua {
     ///
     /// What a finalizer raised, or more than the limit on memory that is alive.
     pub fn collect(&mut self) -> Result<(), Error> {
-        let prev_floor = self
-            .vm
-            .set_stack_floor(stack_size(&self.limits), CALL_STACK);
-        let res = self.gives(|vm| {
-            let collected = vm.vm.collect(&[]);
+        self.gives(|vm| {
+            let collected = vm.vm.collect_without_finalizers(&[]);
             vm.vm.give_back();
             vm.spent(collected)
-        });
-        self.vm.restore_stack_floor(prev_floor);
-        res
+        })?;
+        if self.vm.has_pending_finalizers() {
+            let (budget, limit) = self.call_budget();
+            let (res, spent) = self.with_budget(budget, limit, |vm| {
+                let done = vm.vm.run_pending_finalizers(&[]);
+                vm.spent(done)
+            });
+            self.tick = self.tick.saturating_sub(spent);
+            self.vm.flush();
+            res?;
+        }
+        Ok(())
     }
 
     pub fn set_gc_stress(&mut self, stress: GcStress) {
@@ -1483,5 +1496,265 @@ mod tests {
         allowed
             .gives(|vm| vm.set_metatable(string_meta, Some(extra)))
             .expect("changes_strings: true allows set_metatable on string metatable");
+    }
+
+    #[test]
+    fn lua_new_rejects_invalid_limits() {
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let invalid = Limits::DEFAULT.with_memory(0);
+        let err = Lua::new(invalid, keys)
+            .err()
+            .expect("invalid limits must fail");
+        assert!(
+            matches!(err, Error::InvalidLimits(_)),
+            "expected InvalidLimits, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn lua_run_rejects_globals_without_gives_globals_and_preserves_ran() {
+        fn noop_main(_: &mut rt::Vm, _: rt::Value, _: Args) -> R<usize> {
+            Ok(0)
+        }
+        const MAIN_IDX: u32 = 1 + rt::lib::FUNCTIONS as u32;
+        static CLOSED: Program = Program {
+            main: noop_main,
+            main_index: MAIN_IDX,
+            funcs: 1,
+            once: &[(MAIN_IDX, noop_main, rt::spill, 0)],
+            ..rt::empty_program(false)
+        };
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let mut lua = Lua::open(&CLOSED, Limits::DEFAULT, keys);
+        let g = lua.globals();
+        let err = lua
+            .run(&[Value::Table(g)])
+            .expect_err("closed Lua::run must reject globals argument");
+        assert!(
+            err.to_string().contains("globals"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !lua.ran,
+            "rejected Lua::run must not mark main chunk as already run"
+        );
+        lua.run(&[]).expect("subsequent valid Lua::run succeeds");
+        assert!(lua.ran);
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn lua_run_enforces_tick_fuel_budget() {
+        fn burning_main(vm: &mut rt::Vm, _: rt::Value, _: Args) -> R<usize> {
+            vm.pay(200_u64)?;
+            Ok(0)
+        }
+        const MAIN_IDX: u32 = 1 + rt::lib::FUNCTIONS as u32;
+        static COUNTED: Program = Program {
+            main: burning_main,
+            main_index: MAIN_IDX,
+            funcs: 1,
+            once: &[(MAIN_IDX, burning_main, rt::spill, 0)],
+            ..rt::empty_program(true)
+        };
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(1_000)
+            .with_fuel_per_tick(100);
+        let mut lua = Lua::open(&COUNTED, limits, keys);
+        let err = lua
+            .run(&[])
+            .expect_err("Lua::run must respect remaining tick fuel");
+        assert_eq!(err, Error::Limit(Limit::FuelPerTick));
+        assert_eq!(lua.tick_fuel_left(), 0);
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn lua_collect_meters_gc_finalizers_and_deducts_tick_fuel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(200)
+            .with_fuel_per_tick(250);
+        let mut lua = Lua::open(&COUNTED, limits, keys);
+
+        let iterations = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&iterations);
+        let spin_gc = lua
+            .function(
+                "spin_gc",
+                Arc::new(move |vm, _| {
+                    // Bounded safety cap so the pre-fix unmetered bug fails the test instead of hanging.
+                    for _ in 0..5_000 {
+                        count_clone.fetch_add(1, Ordering::Relaxed);
+                        vm.charge_fuel(10)?;
+                    }
+                    Ok(0)
+                }),
+            )
+            .expect("spin_gc");
+        let mt = lua.gives(|vm| vm.new_table()).expect("mt");
+        lua.gives(|vm| vm.raw_set_field(mt, b"__gc", spin_gc))
+            .expect("set __gc");
+        lua.pin(Value::Table(mt)).expect("pin mt");
+        // Create two dead userdata (unpinned): first exhausts FuelPerCall (200), second exhausts remaining FuelPerTick (50).
+        let _u1 = lua.gives(|vm| vm.userdata(1u8, Some(mt), 0)).expect("u1");
+        let _u2 = lua.gives(|vm| vm.userdata(2u8, Some(mt), 0)).expect("u2");
+
+        let err1 = lua
+            .collect()
+            .expect_err("infinite/heavy __gc must stop at FuelPerCall");
+        assert_eq!(err1, Error::Limit(Limit::FuelPerCall));
+        assert!(
+            iterations.load(Ordering::Relaxed) < 100,
+            "finalizer ran far past fuel_per_call: {}",
+            iterations.load(Ordering::Relaxed)
+        );
+        assert!(
+            lua.tick_fuel_left() <= 50,
+            "tick fuel must be deducted by finalizer, left={}",
+            lua.tick_fuel_left()
+        );
+
+        let err2 = lua
+            .collect()
+            .expect_err("second finalizer must stop at remaining FuelPerTick");
+        assert_eq!(err2, Error::Limit(Limit::FuelPerTick));
+        assert_eq!(lua.tick_fuel_left(), 0);
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn lua_collect_preserves_queued_finalizers_when_tick_fuel_is_exhausted() {
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(10_000)
+            .with_fuel_per_tick(0);
+        let mut lua = Lua::open(&COUNTED, limits, keys);
+
+        let ran: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let ran_cb = Arc::clone(&ran);
+        let record_gc = lua
+            .function(
+                "record_gc",
+                Arc::new(move |vm, args| {
+                    vm.charge_fuel(1)?;
+                    let ud = vm.arg(args, 0);
+                    let id = *vm.userdata_ref::<u8>(ud).expect("u8 userdata");
+                    ran_cb.lock().expect("ran").push(id);
+                    Ok(0)
+                }),
+            )
+            .expect("record_gc");
+        let mt = lua.gives(|vm| vm.new_table()).expect("mt");
+        lua.gives(|vm| vm.raw_set_field(mt, b"__gc", record_gc))
+            .expect("set __gc");
+        lua.pin(Value::Table(mt)).expect("pin mt");
+        for id in 1u8..=4 {
+            let _u = lua.gives(|vm| vm.userdata(id, Some(mt), 0)).expect("ud");
+        }
+
+        // Three collect() attempts with zero tick fuel must fail without dropping any queued finalizer.
+        for _ in 0..3 {
+            let err = lua
+                .collect()
+                .expect_err("collect with 0 tick fuel must hit FuelPerTick");
+            assert_eq!(err, Error::Limit(Limit::FuelPerTick));
+        }
+        assert!(
+            ran.lock().expect("ran").is_empty(),
+            "no finalizer may run while tick fuel is 0"
+        );
+
+        lua.set_limits(
+            Limits::DEFAULT
+                .with_fuel_per_call(10_000)
+                .with_fuel_per_tick(10_000),
+        )
+        .expect("refill limits");
+        lua.collect().expect("collect after replenishing tick fuel");
+        assert_eq!(*ran.lock().expect("ran"), vec![4, 3, 2, 1]);
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn lua_collect_preserves_unstarted_finalizers_across_tight_tick_budgets() {
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        for budget in 0u64..=140 {
+            let limits = Limits::DEFAULT
+                .with_fuel_per_call(10_000)
+                .with_fuel_per_tick(budget);
+            let mut lua = Lua::open(&COUNTED, limits, keys);
+
+            let started: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+            let completed: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+            let started_cb = Arc::clone(&started);
+            let completed_cb = Arc::clone(&completed);
+            let gc_fn = lua
+                .function(
+                    "tight_gc",
+                    Arc::new(move |vm, args| {
+                        let ud = vm.arg(args, 0);
+                        let id = *vm.userdata_ref::<u8>(ud).expect("u8 userdata");
+                        started_cb.lock().expect("started").push(id);
+                        vm.charge_fuel(30)?;
+                        completed_cb.lock().expect("completed").push(id);
+                        Ok(0)
+                    }),
+                )
+                .expect("tight_gc");
+            let mt = lua.gives(|vm| vm.new_table()).expect("mt");
+            lua.gives(|vm| vm.raw_set_field(mt, b"__gc", gc_fn))
+                .expect("set __gc");
+            lua.pin(Value::Table(mt)).expect("pin mt");
+            for id in 1u8..=3 {
+                let _u = lua.gives(|vm| vm.userdata(id, Some(mt), 0)).expect("ud");
+            }
+
+            let first = lua.collect();
+            let started_first = started.lock().expect("started").clone();
+            if budget == 0 {
+                assert_eq!(first, Err(Error::Limit(Limit::FuelPerTick)));
+                assert!(started_first.is_empty());
+            }
+
+            lua.set_limits(
+                Limits::DEFAULT
+                    .with_fuel_per_call(10_000)
+                    .with_fuel_per_tick(10_000),
+            )
+            .expect("refill limits");
+            lua.collect().expect("drain remaining finalizers");
+
+            // Every finalizer that was not yet started during the first collect() must still run.
+            assert_eq!(
+                *started.lock().expect("started"),
+                vec![3, 2, 1],
+                "lost an unstarted finalizer at tick budget {budget}"
+            );
+        }
     }
 }

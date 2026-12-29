@@ -883,6 +883,117 @@ macro_rules! run_hosted_suite {
     }};
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct FinalizerParitySnapshot {
+    empty_tick_ran: Vec<u8>,
+    budget_sweep: Vec<(u64, bool, Vec<u8>, Vec<u8>, u64)>,
+}
+
+macro_rules! run_collect_finalizer_parity {
+    ($engine:path, $make_lua:expr) => {{
+        use $engine as engine;
+
+        // 1. Empty tick: 4 dead userdata, 3 collect() calls with 0 tick fuel, then replenish & collect().
+        let empty_limits = engine::Limits::DEFAULT
+            .with_fuel_per_call(10_000)
+            .with_fuel_per_tick(0);
+        let mut lua = ($make_lua)(empty_limits);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let ran_cb = Arc::clone(&ran);
+        let gc_fn = lua
+            .function(
+                "gc_record",
+                Arc::new(move |vm, args| {
+                    vm.charge_fuel(1)?;
+                    let ud = vm.arg(args, 0);
+                    let id = *vm.userdata_ref::<u8>(ud).expect("u8");
+                    ran_cb.lock().expect("ran").push(id);
+                    Ok(0)
+                }),
+            )
+            .expect("gc_record");
+        {
+            let vm = &mut lua.vm();
+            let mt = vm.new_table().expect("mt");
+            vm.raw_set_field(mt, b"__gc", gc_fn).expect("__gc");
+            vm.pin(engine::Value::Table(mt)).expect("pin");
+            for id in 1u8..=4 {
+                let _ = vm.userdata(id, Some(mt), 0).expect("ud");
+            }
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                lua.collect(),
+                Err(engine::Error::Limit(engine::Limit::FuelPerTick))
+            );
+        }
+        assert!(ran.lock().expect("ran").is_empty());
+        lua.set_limits(
+            engine::Limits::DEFAULT
+                .with_fuel_per_call(10_000)
+                .with_fuel_per_tick(10_000),
+        )
+        .expect("refill");
+        lua.collect().expect("drain all 4");
+        let empty_tick_ran = ran.lock().expect("ran").clone();
+
+        // 2. Tight non-zero tick budgets 0..=140 with 3 dead userdata.
+        let mut budget_sweep = Vec::with_capacity(141);
+        for budget in 0u64..=140 {
+            let limits = engine::Limits::DEFAULT
+                .with_fuel_per_call(10_000)
+                .with_fuel_per_tick(budget);
+            let mut lua = ($make_lua)(limits);
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let started_cb = Arc::clone(&started);
+            let gc_fn = lua
+                .function(
+                    "gc_tight",
+                    Arc::new(move |vm, args| {
+                        let ud = vm.arg(args, 0);
+                        let id = *vm.userdata_ref::<u8>(ud).expect("u8");
+                        started_cb.lock().expect("started").push(id);
+                        vm.charge_fuel(30)?;
+                        Ok(0)
+                    }),
+                )
+                .expect("gc_tight");
+            {
+                let vm = &mut lua.vm();
+                let mt = vm.new_table().expect("mt");
+                vm.raw_set_field(mt, b"__gc", gc_fn).expect("__gc");
+                vm.pin(engine::Value::Table(mt)).expect("pin");
+                for id in 1u8..=3 {
+                    let _ = vm.userdata(id, Some(mt), 0).expect("ud");
+                }
+            }
+            let first_ok = lua.collect().is_ok();
+            let first_left = lua.tick_fuel_left();
+            let first_ran = started.lock().expect("started").clone();
+            started.lock().expect("started").clear();
+
+            lua.set_limits(
+                engine::Limits::DEFAULT
+                    .with_fuel_per_call(10_000)
+                    .with_fuel_per_tick(10_000),
+            )
+            .expect("refill");
+            lua.collect().expect("drain remaining");
+            let rest_ran = started.lock().expect("started").clone();
+
+            let mut all = first_ran.clone();
+            all.extend_from_slice(&rest_ran);
+            assert_eq!(all, vec![3, 2, 1], "lost finalizer at tick budget {budget}");
+            budget_sweep.push((budget, first_ok, first_ran, rest_ran, first_left));
+        }
+
+        FinalizerParitySnapshot {
+            empty_tick_ran,
+            budget_sweep,
+        }
+    }};
+}
+
 fn interp(hash: [u64; 2]) -> HostSnapshot {
     let limits = luagee::Limits::DEFAULT
         .with_call_depth(200)
@@ -936,6 +1047,27 @@ fn main() {
     let o_b = aot(&open_prog::PROGRAM, SEEDS[1]);
     assert_eq!(o_a, i_a, "aot open seed A diverged from interpreter");
     assert_eq!(o_b, i_a, "aot open seed B diverged from interpreter");
+
+    let i_fin = run_collect_finalizer_parity!(luagee, |limits| {
+        luagee::Lua::new(limits, luagee::Keys { hash: SEEDS[0], random: 0 }).expect("interp")
+    });
+    assert_eq!(i_fin.empty_tick_ran, vec![4, 3, 2, 1]);
+    let c_fin = run_collect_finalizer_parity!(luagee_aot_rt::host, |limits| {
+        luagee_aot_rt::host::Lua::open(
+            &closed_prog::PROGRAM,
+            limits,
+            luagee_aot_rt::host::Keys { hash: SEEDS[0], random: 0 },
+        )
+    });
+    let o_fin = run_collect_finalizer_parity!(luagee_aot_rt::host, |limits| {
+        luagee_aot_rt::host::Lua::open(
+            &open_prog::PROGRAM,
+            limits,
+            luagee_aot_rt::host::Keys { hash: SEEDS[0], random: 0 },
+        )
+    });
+    assert_eq!(c_fin, i_fin, "aot closed collect() finalizer parity diverged");
+    assert_eq!(o_fin, i_fin, "aot open collect() finalizer parity diverged");
 
     println!(
         "HOSTED_DUAL_ENGINE_OK run1={} run2={} fail={} exhaust={} hop={}",

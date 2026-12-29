@@ -498,14 +498,34 @@ impl Vm {
         self.run_finalizers(live, openly || !self.is_watching())
     }
 
+    /// Frees what is dead without running queued finalizers.
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn collect_without_finalizers(&mut self, live: &[Value]) -> R<()> {
+        if self.x.observers == Observers::Found {
+            self.notice_observers()?;
+        }
+        self.free_dead(live, true)
+    }
+
+    /// Whether any dead userdata have queued `__gc` finalizers awaiting execution.
+    #[inline]
+    pub(crate) fn has_pending_finalizers(&self) -> bool {
+        !self.x.condemned.is_empty()
+    }
+
+    /// Runs queued `__gc` finalizers in reverse creation order.
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn run_pending_finalizers(&mut self, live: &[Value]) -> R<()> {
+        self.run_finalizers(live, true)
+    }
+
     /// Frees what is dead, and runs the finalizers.
     #[inline(never)]
     #[cold]
     pub fn collect(&mut self, live: &[Value]) -> R<()> {
-        if self.x.observers == Observers::Found {
-            self.notice_observers()?;
-        }
-        self.free_dead(live, true)?;
+        self.collect_without_finalizers(live)?;
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
@@ -906,6 +926,9 @@ impl Vm {
         let gone = finalizer == NIL;
         if !gone && !openly && !self.is_expected(finalizer, user)? {
             return Ok(false);
+        }
+        if !gone {
+            self.pay(4_u64)?;
         }
         self.x.condemned.pop_front();
         if !gone {
