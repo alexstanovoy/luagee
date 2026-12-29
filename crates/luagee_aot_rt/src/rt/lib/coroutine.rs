@@ -14,10 +14,10 @@ use luagee_core::work::NoWork;
 
 use super::super::async_rt::{self, Body, Cx, Status};
 use super::super::call::{Args, Entry};
-use super::super::error::R;
+use super::super::error::{R, Thrown};
 use super::super::facts::PASSED_IN;
 use super::super::value::{FALSE, NIL, TRUE, Value};
-use super::super::{Tm, Vm};
+use super::super::{CALL_DEPTH, STACK_LIMIT, Tm, Vm};
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("create", create),
@@ -62,16 +62,20 @@ pub fn resumable(f: Value) -> Option<async_rt::Entry> {
 
 fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
     Box::pin(async move {
-        let (f, handler) = cx.with(|vm| (vm.arg(a, 0), vm.arg(a, 1)));
-        if !handler.is_func() {
-            return Err(cx.with(|vm| vm.type_error(a, 1, "function")));
-        }
-        cx.with(|vm| {
+        let (f, handler) = cx.with(|vm| -> R<(Value, Value)> {
+            let f = vm.check_any(a, 0)?;
+            let handler = vm.arg(a, 1);
+            if !handler.is_func() {
+                return Err(vm.type_error(a, 1, "function"));
+            }
             vm.pay(1 + luagee_core::fuel::copy_values(a.n.saturating_sub(2)))?;
+            if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+                return Err(Thrown);
+            }
             if vm.releases_tail(f) {
                 vm.stack[a.base] = NIL;
             }
-            Ok(())
+            Ok((f, handler))
         })?;
         let inner = Args {
             base: a.base + 2,

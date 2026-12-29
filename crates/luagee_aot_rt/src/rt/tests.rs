@@ -754,3 +754,79 @@ fn find_plain_does_not_oom_when_needle_exceeds_haystack() {
         vm.ended()
     );
 }
+
+#[test]
+fn xpcall_zero_args_reports_bad_argument_1_sync_and_async() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let xpcall_fn = function("_G", "xpcall");
+
+    // Sync path: xpcall() with 0 args.
+    let a = vm.args(&[]).expect("args");
+    vm.top = a.base;
+    let err = vm.call(xpcall_fn, a).expect_err("xpcall() must fail");
+    let caught = vm.caught(err).expect("caught");
+    let msg = vm.uncaught(caught);
+    assert!(
+        msg.contains("bad argument #1") && msg.contains("value expected"),
+        "sync xpcall() expected bad argument #1 (value expected), got: {msg}"
+    );
+
+    // Async/coroutine path: coroutine.resume(coroutine.create(xpcall)).
+    let co = vm.new_thread(xpcall_fn).expect("thread");
+    let a = vm.args(&[]).expect("args");
+    vm.top = a.base;
+    let res = vm.resume(co, a).expect("resume did not hit hard limit");
+    let err_val = res.expect_err("coroutine xpcall() must fail");
+    let msg = vm.uncaught(err_val);
+    assert!(
+        msg.contains("bad argument #1") && msg.contains("value expected"),
+        "async xpcall() expected bad argument #1 (value expected), got: {msg}"
+    );
+}
+
+#[cfg(feature = "fuel")]
+#[test]
+fn collectgarbage_invalid_long_option_charges_no_copy_fuel() {
+    let mut vm = Vm::new(&super::EVAL_PROGRAM, 0);
+    let gc_fn = function("_G", "collectgarbage");
+    let opt = vm.str(&vec![b'z'; 16_384]);
+    let a = vm.args(&[opt]).expect("args");
+    vm.top = a.base + a.n;
+    vm.fuel.fill(50);
+    let err = vm
+        .call(gc_fn, a)
+        .expect_err("invalid collectgarbage option must fail");
+    assert_eq!(
+        vm.ended(),
+        None,
+        "must be a runtime arg error, not fuel limit"
+    );
+    assert_eq!(
+        vm.fuel.left(),
+        50,
+        "invalid collectgarbage option must not copy or burn fuel proportional to string length"
+    );
+    let caught = vm.caught(err).expect("caught");
+    let msg = vm.uncaught(caught);
+    assert!(msg.contains("invalid option"), "unexpected error: {msg}");
+}
+
+#[cfg(feature = "fuel")]
+#[test]
+fn assert_numeric_message_fuel_exhaustion_is_uncatchable_by_pcall() {
+    let mut vm = Vm::new(&super::EVAL_PROGRAM, 0);
+    let pcall_fn = function("_G", "pcall");
+    let assert_fn = function("_G", "assert");
+    let a = vm
+        .args(&[assert_fn, super::FALSE, Value::num(1e-300)])
+        .expect("args");
+    vm.top = a.base + a.n;
+    // Enough for pcall entry (1), far less than default_format_fuel(1e-300) (~130).
+    vm.fuel.fill(5);
+    let res = vm.call(pcall_fn, a);
+    assert!(
+        res.is_err(),
+        "pcall(assert, false, 1e-300) must not catch fuel exhaustion during number formatting"
+    );
+    assert_eq!(vm.ended(), Some(Limit::FuelPerCall));
+}

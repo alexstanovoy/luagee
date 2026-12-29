@@ -405,14 +405,18 @@ fn newproxy(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 fn collectgarbage(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let option = match vm.arg(a, 0) {
-        NIL => None,
-        _ => {
-            let s = vm.check_str(a, 0)?;
-            Some(vm.text(s)?)
-        }
+    let mut scratch = [0u8; 8];
+    let parsed = {
+        let option = match vm.arg(a, 0) {
+            NIL => None,
+            _ => {
+                let s = vm.check_str(a, 0)?;
+                Some(vm.bytes(s, &mut scratch))
+            }
+        };
+        parse_gc_option(option)
     };
-    let result = match parse_gc_option(option.as_deref()) {
+    let result = match parsed {
         Ok(GcOption::Collect) => {
             vm.collect_now()?;
             Value::int(0)
@@ -469,7 +473,10 @@ impl Vm {
     /// The error of a failed `assert` with a message: a string gets the position of the caller.
     pub(in super::super) fn asserted(&mut self, message: Value) -> Thrown {
         let message = if message.is_num() {
-            self.num_str(message.f())
+            match self.num_to_str(message.f()) {
+                Ok(s) => s,
+                Err(thrown) => return thrown,
+            }
         } else {
             message
         };
@@ -946,7 +953,7 @@ impl Vm {
 }
 
 fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let f = vm.arg(a, 0);
+    let f = vm.check_any(a, 0)?;
     let handler = vm.arg(a, 1);
     if !handler.is_func() {
         return Err(vm.type_error(a, 1, "function"));
