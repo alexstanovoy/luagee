@@ -127,6 +127,11 @@ impl Thread {
         super::memory::bytes_of(&self.stack) + self.code as isize
     }
 
+    #[cfg(test)]
+    pub(super) fn has_body(&self) -> bool {
+        self.body.is_some()
+    }
+
     /// Drops what a dead coroutine holds.
     pub(super) fn release(&mut self) {
         *self = Thread::new(NIL, Status::Dead);
@@ -881,6 +886,7 @@ impl Vm {
         } else {
             0
         };
+        drop(thread.body.take());
         let stack = std::mem::take(&mut thread.stack);
         let bytes = std::mem::take(&mut thread.code) as isize;
         self.debt -= guessed;

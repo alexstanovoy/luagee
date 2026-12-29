@@ -109,6 +109,79 @@ fn a_coroutine_that_finds_no_room_to_begin_nests_no_deeper_for_that() {
     assert!(refused > 0, "in no case was there too little room to begin");
 }
 
+#[test]
+fn a_refused_suspended_coroutine_drops_its_future_body_immediately() {
+    // 1. Refusal due to stack overflow on a suspended coroutine that remains strongly referenced.
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let co = vm.new_thread(function("_G", "pcall")).expect("thread");
+    let a = vm
+        .args(&[function("coroutine", "yield"), Value::int(7)])
+        .expect("args");
+    vm.top = a.base + a.n;
+    let first = vm.resume(co, a).expect("no limit").expect("yields");
+    assert_eq!(first, 1);
+    assert_eq!(vm.status(co), Status::Suspended);
+    assert!(vm.x.threads[co.at()].has_body());
+    let code_bytes = vm.x.threads[co.at()].code as isize;
+    assert!(code_bytes > 0);
+    let held_while_suspended = vm.held();
+
+    // Push caller depth to the limit so resuming the suspended coroutine is refused with stack overflow.
+    vm.depth = super::CALL_DEPTH;
+    vm.stack_depth = super::STACK_LIMIT;
+    let empty = vm.args(&[]).expect("empty args");
+    vm.top = empty.base;
+    let refused = vm.resume(co, empty).expect("stack overflow is a Lua error");
+    assert!(refused.is_err(), "expected stack overflow refusal");
+    assert_eq!(vm.status(co), Status::Dead);
+    assert_eq!(vm.x.threads[co.at()].size(), 0);
+    assert!(
+        !vm.x.threads[co.at()].has_body(),
+        "dead refused coroutine must drop its suspended future body immediately"
+    );
+    assert!(
+        vm.held() < held_while_suspended,
+        "accounted memory must drop when releasing the refused coroutine"
+    );
+    // Keeping `co` strongly rooted across GC must still match exact measured accounting.
+    vm.collect(&[co]).expect("collect");
+    assert_eq!(vm.held(), vm.measure());
+
+    // 2. Refusal due to transfer fuel exhaustion on a suspended coroutine.
+    #[cfg(feature = "fuel")]
+    {
+        let mut vm2 = Vm::new(&HOLLOW, 0);
+        let co2 = vm2.new_thread(function("_G", "pcall")).expect("thread");
+        let a2 = vm2
+            .args(&[function("coroutine", "yield"), Value::int(9)])
+            .expect("args");
+        vm2.top = a2.base + a2.n;
+        let first2 = vm2.resume(co2, a2).expect("no limit").expect("yields");
+        assert_eq!(first2, 1);
+        assert!(vm2.x.threads[co2.at()].has_body());
+        let held_while_suspended2 = vm2.held();
+
+        // 64 transferred values require > 1 fuel; set fuel to 2 so resume's 1-unit entry passes and transfer traps.
+        let many = vm2.args(&[Value::int(1); 64]).expect("many args");
+        vm2.top = many.base + many.n;
+        vm2.fuel.fill(2);
+        let fuel_err = vm2.resume(co2, many);
+        assert!(fuel_err.is_err(), "expected transfer fuel exhaustion");
+        assert_eq!(vm2.status(co2), Status::Dead);
+        assert_eq!(vm2.x.threads[co2.at()].size(), 0);
+        assert!(
+            !vm2.x.threads[co2.at()].has_body(),
+            "fuel-aborted suspended coroutine must drop its future body immediately"
+        );
+        assert!(
+            vm2.held() < held_while_suspended2,
+            "accounted memory must drop when releasing the fuel-aborted coroutine"
+        );
+        vm2.collect(&[co2]).expect("collect");
+        assert_eq!(vm2.held(), vm2.measure());
+    }
+}
+
 // --- texts ---------------------------------------------------------------------------------------------------
 
 #[test]
