@@ -59,6 +59,8 @@ struct HotFrame {
 #[derive(Clone, Copy)]
 struct HotCtx {
     index_name: LocalHandle,
+    /// True when no table-read observer is installed to record missing fields.
+    quiet: bool,
     mode_name: LocalHandle,
     ipairs_fn: Option<LocalHandle>,
     next_fn: Option<LocalHandle>,
@@ -439,6 +441,46 @@ fn hot_field_lookup<const FLAT: bool>(
     }
 }
 
+/// How many `__index` tables the hot loop follows before leaving a read to the general path.
+const HOT_HOPS: u64 = 16;
+
+/// Out-of-line companion to [`hot_field_lookup`]: resolves longer `__index` table chains and missing fields
+/// returning `nil` without disturbing register allocation in `run_hot_loop`.
+#[cold]
+#[inline(never)]
+fn hot_field_chain(
+    heap: &crate::heap::Heap,
+    object: SlotVal,
+    ks: LocalHandle,
+    index_name: LocalHandle,
+    fuel: &mut u64,
+) -> Option<SlotVal> {
+    let mut table = object.as_table()?;
+    let hash = heap.strings.get(ks).hash;
+    for hops in 0..HOT_HOPS {
+        let tbl = heap.tables.get(table);
+        let (value, _) = tbl.get_string_with_slot(SlotVal::string(ks), hash);
+        let handler = match tbl.metatable {
+            Some(mt) if value.is_nil() => {
+                let index_hash = || heap.strings.get(index_name).hash;
+                let meta = heap.tables.get(mt);
+                meta.get_metamethod(crate::table::TM_INDEX, index_name, index_hash)
+            }
+            _ => SlotVal::NIL,
+        };
+        if handler.is_nil() {
+            // Hits reachable by the inline cache take the general path once to warm the PIC.
+            if !value.is_nil() && hops < 3 {
+                return None;
+            }
+            *fuel = fuel.checked_sub(hops)?;
+            return Some(value);
+        }
+        table = handler.as_table()?;
+    }
+    None
+}
+
 /// Read-only-in-Lua bindings can be cached until a host upvalue write changes the VM epoch.
 #[inline(always)]
 fn fill_uv_inline(
@@ -731,6 +773,19 @@ fn run_hot_loop<const FLAT: bool>(
                             regs[usize::from(op.a())] = val;
                             pc += 1;
                             continue;
+                        }
+                        if ctx.quiet {
+                            if let Some(val) = hot_field_chain(
+                                heap,
+                                regs[usize::from(op.b())],
+                                site.key,
+                                ctx.index_name,
+                                &mut fuel,
+                            ) {
+                                regs[usize::from(op.a())] = val;
+                                pc += 1;
+                                continue;
+                            }
                         }
                         break 'hot_frame;
                     }
@@ -3080,6 +3135,7 @@ impl Vm {
                     hot.fuel = fuel;
                     let ctx = HotCtx {
                         index_name: self.names.index,
+                        quiet: self.table_reads.is_none(),
                         mode_name: self.names.mode,
                         ipairs_fn: self.ipairs_fn,
                         next_fn: self.next_fn,
@@ -4649,6 +4705,7 @@ mod tests {
         };
         let ctx = HotCtx {
             index_name: vm.names.index,
+            quiet: vm.table_reads.is_none(),
             mode_name: vm.names.mode,
             ipairs_fn: vm.ipairs_fn,
             next_fn: vm.next_fn,

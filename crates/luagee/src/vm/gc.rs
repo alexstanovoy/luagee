@@ -116,6 +116,8 @@ const _: () = assert!(
 
 /// The most units of one object traced at once.
 pub(super) const TRACE_PIECE: usize = 4096;
+/// Strong tables whose total trace work is at most this threshold are traced whole in one step.
+const SMALL_TABLE: usize = 64;
 
 /// The work (gray values traced, slots swept) of one step of an incremental collection.
 pub(super) const GC_STEP: usize = 256;
@@ -791,6 +793,7 @@ impl Vm {
     pub(super) fn trace_gray(&mut self, budget: usize) -> Result<bool, LuaError> {
         let affordable = self.affordable_work();
         let mut traced = 0usize;
+        let mut small_refs = [SlotVal::NIL; 2 * SMALL_TABLE];
         let done = loop {
             let room = budget.min(affordable).saturating_sub(traced);
             if self.heap.partial.is_some() {
@@ -813,8 +816,14 @@ impl Vm {
                 break false;
             }
             self.heap.gray.pop();
-            let work = self.trace(value);
-            crate::work::visit(crate::work::Work::Collector, work);
+            let work = match self.trace_small_table(value, room, &mut small_refs) {
+                Some(work) => work,
+                None => {
+                    let work = self.trace(value);
+                    crate::work::visit(crate::work::Work::Collector, work);
+                    work
+                }
+            };
             traced += work;
         };
         self.heap.count_gray();
@@ -823,6 +832,69 @@ impl Vm {
             return Err(self.out_of_fuel());
         }
         Ok(done)
+    }
+
+    /// Traces a strong table whole when its total work fits within `room` and [`SMALL_TABLE`],
+    /// preserving the exact work accounting, fuel, and gray-push order of [`Self::trace`] + [`Self::trace_piece`].
+    fn trace_small_table(
+        &mut self,
+        value: SlotVal,
+        room: usize,
+        refs: &mut [SlotVal; 2 * SMALL_TABLE],
+    ) -> Option<usize> {
+        let id = value.as_table()?;
+        let heap = &mut self.heap;
+        let (mt, count, items) = {
+            let table = heap.tables.get_gc(id);
+            (table.metatable, table.entry_count(), table.array().len())
+        };
+        let work = 1 + count + items.max(1);
+        if work > room.min(SMALL_TABLE) {
+            return None;
+        }
+        if let Some(mt) = mt {
+            if heap.tables.get_gc(mt).meta_mode != WeakMode::Strong {
+                return None;
+            }
+        }
+        heap.tables.mark_black(id);
+        if let Some(mt) = mt {
+            heap.gray_value(SlotVal::table(mt));
+        }
+        let mut nrefs = 0usize;
+        let mut has_tombstone = false;
+        {
+            let table = heap.tables.get_gc(id);
+            for index in (0..count).rev() {
+                let (key, val) = table.entry(index);
+                if !val.is_nil() {
+                    if key.is_gc_object() {
+                        refs[nrefs] = key;
+                        nrefs += 1;
+                    }
+                    if val.is_gc_object() {
+                        refs[nrefs] = val;
+                        nrefs += 1;
+                    }
+                } else if key.is_gc_object() {
+                    has_tombstone = true;
+                }
+            }
+            for &item in table.array() {
+                if item.is_gc_object() {
+                    refs[nrefs] = item;
+                    nrefs += 1;
+                }
+            }
+        }
+        for &r in &refs[..nrefs] {
+            heap.gray_value(r);
+        }
+        if has_tombstone {
+            heap.weak.push_tombstone(id);
+        }
+        crate::work::visit(crate::work::Work::Collector, 1 + count + items);
+        Some(work)
     }
 
     /// Whether tracing `value` would be no work: it refers to nothing, or it is already `Black`.
