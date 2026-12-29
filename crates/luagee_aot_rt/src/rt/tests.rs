@@ -717,3 +717,40 @@ fn suspendable_gsub_near_memory_limit_bounds_gc_collections() {
     vm.collect(&[]).expect("final collect");
     assert_eq!(vm.held(), vm.measure());
 }
+
+#[test]
+fn str_rep_refuses_allocation_exceeding_memory_limit() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let limit = 256usize << 10;
+    vm.set_limits(&Limits::DEFAULT.with_memory(limit));
+    let unit = vm.str(b"x");
+    let empty = vm.str(b"");
+    let res = vm.str_rep(unit, 1_000_000, empty);
+    assert!(
+        res.is_err(),
+        "string.rep exceeding Limits::memory must fail before allocating"
+    );
+    assert_eq!(vm.ended(), Some(Limit::Memory));
+    assert!(
+        vm.held() <= (limit as isize) * 5 / 4,
+        "held {} exceeded memory ceiling for limit {limit}",
+        vm.held()
+    );
+}
+
+#[test]
+fn find_plain_does_not_oom_when_needle_exceeds_haystack() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let limit = 512usize << 10;
+    vm.set_limits(&Limits::DEFAULT.with_memory(limit));
+    // 128 KiB needle fits in the 512 KiB VM, but a 128 KiB * 8 = 1 MiB KMP table would exceed ceiling.
+    let needle = vm.str(&vec![b'n'; 128 << 10]);
+    let haystack = vm.str(b"a");
+    let found = vm.find_plain(haystack, needle, 0);
+    assert_eq!(
+        found,
+        Ok(None),
+        "plain find with needle longer than haystack must return None without KMP OOM (ended={:?})",
+        vm.ended()
+    );
+}

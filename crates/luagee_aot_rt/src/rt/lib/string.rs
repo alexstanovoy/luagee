@@ -481,10 +481,7 @@ impl Vm {
             Err(RepError::StringOverflow) => return Err(self.error("string length overflow")),
             Err(RepError::Memory) => return Err(self.out_of_memory()),
         };
-        let copy_fuel = fuel::copy_bytes(total);
-        if copy_fuel > 0 {
-            self.pay(copy_fuel)?;
-        }
+        self.check_copy(total)?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let (unit, separator) = (self.bytes(s, &mut a), self.bytes(separator, &mut b));
         if total <= INTERNED {
@@ -551,12 +548,12 @@ impl Vm {
 
     #[inline]
     fn prepare_find_plain(&mut self, s: Value, needle_len: usize, from: usize) -> R<bool> {
-        if needle_len > PLAIN_STACK_LEN {
-            self.admit(needle_len.saturating_mul(size_of::<usize>()))?;
-        }
         let Some(rem) = self.str_len(s).checked_sub(from) else {
             return Ok(false);
         };
+        if needle_len > PLAIN_STACK_LEN && needle_len <= rem {
+            self.admit(needle_len.saturating_mul(size_of::<usize>()))?;
+        }
         self.pay(fuel::string_plain_find(rem, needle_len))?;
         Ok(true)
     }
