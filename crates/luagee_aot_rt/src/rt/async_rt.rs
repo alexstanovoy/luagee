@@ -75,8 +75,6 @@ pub struct Thread {
     at: u32,
     /// Native stack units above this coroutine's resume base when suspended.
     yield_stack: u32,
-    /// The collection its code was counted in, by what the compiler takes that to need.
-    round: u16,
     /// Logical Lua call frames above this coroutine's resume base when suspended.
     yield_lua: u16,
     pub status: Status,
@@ -84,6 +82,9 @@ pub struct Thread {
     /// What the code that made it knows: `Called`: whom it calls; `All`: also that nobody asks for the calls in it, nor
     /// does it keep any while it waits.
     trust: Trust,
+    /// True while this coroutine's initial guessed code size is still counted in `Vm::debt`
+    /// (cleared on the first GC sweep after `start()` or in `empty_thread()`).
+    pub(super) guess_counted: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -109,7 +110,7 @@ impl Thread {
             yield_lua: 0,
             yield_stack: 0,
             mark: 0,
-            round: 0,
+            guess_counted: false,
             code: 0,
         }
     }
@@ -144,7 +145,7 @@ pub struct Code {
     bytes: u32,
     guessed: u32,
     /// The collection it was counted in.
-    round: u16,
+    round: u64,
 }
 
 /// Suspends the running coroutine until the next resume.
@@ -783,7 +784,7 @@ impl Vm {
         let thread = &mut self.x.threads[co.at()];
         // Once started, `function` stores the guessed frame size instead of rooting the entry closure.
         thread.function = Value(guessed as u64);
-        (thread.code, thread.round) = (bytes as u32, self.x.round);
+        (thread.code, thread.guess_counted) = (bytes as u32, true);
         self.debt += guessed;
         self.count_aside(bytes as isize - guessed);
         Ok((f, body))
@@ -873,11 +874,12 @@ impl Vm {
     /// Takes from a coroutine that ended what it held. Its stack is kept for the next one, if it is of the size most
     /// have.
     fn empty_thread(&mut self, co: Value) {
-        // A collection since it began has counted it as it was.
+        // Only undo the initial guessed debt if `start()` ran and no GC sweep has measured this thread since.
         let thread = &mut self.x.threads[co.at()];
-        let guessed = match thread.round == self.x.round {
-            true => thread.function.0 as isize,
-            false => 0,
+        let guessed = if std::mem::replace(&mut thread.guess_counted, false) {
+            thread.function.0 as isize
+        } else {
+            0
         };
         let stack = std::mem::take(&mut thread.stack);
         let bytes = std::mem::take(&mut thread.code) as isize;

@@ -1023,6 +1023,7 @@ impl Vm {
         let mut suspended = threads[0].size();
         free.threads.sweep(threads, 1, Thread::link, |i, thread| {
             if thread.mark == epoch {
+                thread.guess_counted = false;
                 suspended += thread.size();
                 return Found::Alive(0);
             }

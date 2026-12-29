@@ -471,8 +471,8 @@ pub struct Cold {
     funcs: usize,
     cell_marks: Vec<u8>,
     epoch: u8,
-    /// How many collections there were, in a circle: what was counted in the last one is not what is there now.
-    round: u16,
+    /// How many collections ran, so coroutine code counted before the last one is not subtracted again.
+    round: u64,
     /// What `debt` is counted from: together they are the bytes in use.
     base: isize,
     /// Dead userdata whose finalizers are still to run.
