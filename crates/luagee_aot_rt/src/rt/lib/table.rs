@@ -673,12 +673,17 @@ pub fn check_function(vm: &mut Vm, a: Args) -> R<Value> {
     }
 }
 
-fn move_(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    move_with(vm, a, None)
+/// Validated arguments to `table.move(a1, f, e, t [, a2])`.
+pub(super) struct MoveArgs {
+    pub(super) source: Value,
+    pub(super) first: f64,
+    pub(super) last: f64,
+    pub(super) to: f64,
+    pub(super) target: Value,
 }
 
-/// `table.move(a1, f, e, t [, a2])`, without metamethods but for `a1 == a2`, whose answer may be known.
-pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
+/// Validates and coerces `table.move` arguments once so async callers never re-charge coercion fuel.
+pub(super) fn parse_move(vm: &mut Vm, a: Args) -> R<MoveArgs> {
     let source = check_table_nil(vm, a)?;
     let mut control = |i: usize| match i < a.n {
         true => vm.check_num(a, i),
@@ -689,21 +694,29 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
         NIL => source,
         _ => vm.check_table(a, 4)?,
     };
-    if last >= first {
-        // Overlapping ranges of one table are copied from the end; the tables are compared as Lua's `==` does.
-        let backward = move_needs_overlap_check(first, last, to)
-            && same.map_or_else(|| vm.eq(target, source, Site::NONE), Ok)?;
-        let plan = plan_move(first, last, to, backward);
+    Ok(MoveArgs {
+        source,
+        first,
+        last,
+        to,
+        target,
+    })
+}
+
+/// Executes the copy phase of `table.move` after any required overlap `__eq` check has completed.
+pub(super) fn finish_move(vm: &mut Vm, a: Args, args: MoveArgs, backward: bool) -> R<usize> {
+    if args.last >= args.first {
+        let plan = plan_move(args.first, args.last, args.to, backward);
         vm.pay(plan.work)?;
         // Positions may have fractions: they are counted from where the copy starts.
         let mut i = plan.start;
         for _ in 0..plan.work {
-            if (plan.backward && i < first) || (!plan.backward && i > last) {
+            if (plan.backward && i < args.first) || (!plan.backward && i > args.last) {
                 break;
             }
-            let value = vm.get(source, Value::int(move_key(i)));
+            let value = vm.get(args.source, Value::int(move_key(i)));
             vm.put_any(
-                target,
+                args.target,
                 Value::int(move_key(num::add(i, plan.difference))),
                 value,
             )?;
@@ -714,5 +727,14 @@ pub fn move_with(vm: &mut Vm, a: Args, same: Option<bool>) -> R<usize> {
             i = next;
         }
     }
-    vm.ret(a, &[target])
+    vm.ret(a, &[args.target])
+}
+
+fn move_(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let args = parse_move(vm, a)?;
+    // Overlapping ranges of one table are copied from the end; the tables are compared as Lua's `==` does.
+    let backward = args.last >= args.first
+        && move_needs_overlap_check(args.first, args.last, args.to)
+        && vm.eq(args.target, args.source, Site::NONE)?;
+    finish_move(vm, a, args, backward)
 }

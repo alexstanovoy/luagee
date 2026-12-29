@@ -153,17 +153,24 @@ async fn foreach(cx: Cx, a: Args, numbered: bool) -> R<usize> {
     }
 }
 
-/// `table.move`: only comparing its tables may call anything.
+/// `table.move`: validate arguments first, then only run `__eq` when an overlap check is needed.
 async fn move_(cx: Cx, a: Args) -> R<usize> {
-    let (target, source) = cx.with(|vm| (vm.arg(a, 4), vm.arg(a, 0)));
-    if !target.is_table() || !source.is_table() {
-        return cx.with(|vm| super::table::move_with(vm, a, None));
-    }
-    let step = cx.with(|vm| vm.eq_step(target, source))?;
-    let same = async_rt::finish(&cx, step, super::super::Site::NONE)
-        .await?
-        .truthy();
-    cx.with(|vm| super::table::move_with(vm, a, Some(same)))
+    let args = cx.with(|vm| super::table::parse_move(vm, a))?;
+    let backward = if args.last >= args.first
+        && core_table::move_needs_overlap_check(args.first, args.last, args.to)
+    {
+        if args.target == args.source {
+            true
+        } else {
+            let step = cx.with(|vm| vm.eq_step(args.target, args.source))?;
+            async_rt::finish(&cx, step, super::super::Site::NONE)
+                .await?
+                .truthy()
+        }
+    } else {
+        false
+    };
+    cx.with(|vm| super::table::finish_move(vm, a, args, backward))
 }
 
 const SORT_LEFT: usize = 0;
