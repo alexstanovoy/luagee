@@ -480,7 +480,7 @@ impl Emit<'_, '_> {
     }
 
     /// `table.sort` by a function in sight: the sorting is compiled around it.
-    pub(super) fn sort_call(&mut self, args: &[Val], site: &str) -> Option<Values> {
+    pub(super) fn sort_call(&mut self, args: &[Val], id: usize, site: &str) -> Option<Values> {
         let [t, less] = args else {
             return None;
         };
@@ -492,7 +492,7 @@ impl Emit<'_, '_> {
         if self.plan.funcs[f].exits || self.flow.may_be_strange(&t.ty) {
             return None;
         }
-        if !t.ty.only(TABLE) || self.traced() || self.flow.hir.funcs[f].vararg {
+        if !t.ty.only(TABLE) || self.records(id) || self.flow.hir.funcs[f].vararg {
             return None;
         }
         self.by_value.insert(f);
@@ -633,10 +633,10 @@ impl Emit<'_, '_> {
         results: &Many,
     ) -> Option<Values> {
         let first = args.first()?;
-        self.text.vm = true;
         let val = match (name, args.len()) {
             ("tostring", 1) if first.ty.only(STR) => first.clone(),
             ("tostring", 1) if first.ty.only(NUM) => {
+                self.text.vm = true;
                 let n = self.to(first, Repr::Float);
                 if self.options.fuel {
                     let fails = self.fails_at(site);
@@ -646,19 +646,23 @@ impl Emit<'_, '_> {
                 }
             }
             ("rawequal", 2) if self.options.fuel => {
+                self.text.vm = true;
                 let (a, b, fails) = (self.value(first), self.value(&args[1]), self.fails_at(site));
                 self.bind(&format!("vm.eq_raw({a}, {b}){fails}"), Repr::Bool, Ty::BOOL)
             }
             ("tostring", 1) if first.ty.only(NIL | ty::BOOL) => {
+                self.text.vm = true;
                 let code = self.value(first);
                 self.bind(&format!("vm.tostring_raw({code})"), Repr::Value, Ty::STR)
             }
             ("tonumber", 1) if first.ty.only(NUM) => first.clone(),
             ("rawget", 2) if first.ty.only(TABLE) && !args[1].ty.is_bottom() => {
+                self.text.vm = true;
                 let code = self.get_own(first, &args[1]);
                 self.bind_value(&code, results.get(0))
             }
             ("rawset", 3) => {
+                self.text.vm = true;
                 let t = self.argument(Table, Some(first), 0, site);
                 let (k, v) = (self.value(&args[1]), self.value(&args[2]));
                 let fails = self.fails_at(site);
@@ -666,6 +670,7 @@ impl Emit<'_, '_> {
                 self.table_val(t, first)
             }
             ("setmetatable", 2) if args[1].ty.only(TABLE | NIL) => {
+                self.text.vm = true;
                 let t = self.argument(Table, Some(first), 0, site);
                 let m = self.value(&args[1]);
                 if self.is_protected(&first.ty) {
@@ -679,6 +684,7 @@ impl Emit<'_, '_> {
             ("assert", 1..) => {
                 let test = self.truth(first);
                 if test != "true" {
+                    self.text.vm = true;
                     let codes: Vec<String> = args.iter().map(|a| self.value(a)).collect();
                     self.text.throws = true;
                     let site = if self.in_tail { "Site::NONE" } else { site };
@@ -699,6 +705,7 @@ impl Emit<'_, '_> {
                     None => 1,
                     Some(level) => level.ty.num.constant().filter(|_| level.ty.only(NUM))? as i64,
                 };
+                self.text.vm = true;
                 let code = self.value(first);
                 self.text.throws = true;
                 let level_up = if self.in_tail {
@@ -759,6 +766,7 @@ impl Emit<'_, '_> {
         callee: &Expr,
         args: &[Expr],
         wanted: Wanted,
+        id: usize,
         site: &str,
         results: &Many,
     ) -> Option<Values> {
@@ -776,14 +784,26 @@ impl Emit<'_, '_> {
         if !counts && !ty.only(NUM) {
             return None;
         }
+        let recorded = self.records(id);
+        let select_fn = crate::rt::lib::function("_G", "select").unwrap_or(crate::rt::NIL);
         self.text.vm = true;
         self.effect(callee);
         if counts {
             self.effect(which);
+            let trace = recorded && self.options.fuel && self.can_nest_c_depth;
+            if trace {
+                self.line(&format!(
+                    "vm.trace_call(Value({:#x}), {site});",
+                    select_fn.0
+                ));
+            }
             self.check_c_depth(site);
             if self.options.fuel {
                 let fails = self.fails();
                 self.line(&format!("vm.pay_copy_values(va.n){fails};"));
+            }
+            if trace {
+                self.line("vm.trace_return();");
             }
             return self.one(
                 "(va.n as i64)".to_owned(),
@@ -792,6 +812,12 @@ impl Emit<'_, '_> {
             );
         }
         let n = self.expr(which);
+        if recorded {
+            self.line(&format!(
+                "vm.trace_call(Value({:#x}), {site});",
+                select_fn.0
+            ));
+        }
         self.check_c_depth(site);
         let n = self.argument(Word, Some(&n), 0, site);
         if self.options.fuel {
@@ -803,10 +829,16 @@ impl Emit<'_, '_> {
                 &format!("vm.arg(va, ({n} - 1) as usize)"),
                 results.get(0).or(&Ty::NIL),
             );
+            if recorded {
+                self.line("vm.trace_return();");
+            }
             return Some(Values::List(vec![picked]));
         }
         let (rest, fails) = (self.temp(), self.fails_at(site));
         self.line(&format!("let {rest} = vm.select(va, {n}){fails};"));
+        if recorded {
+            self.line("vm.trace_return();");
+        }
         Some(Values::Varargs {
             base: format!("{rest}.base"),
             n: format!("{rest}.n"),

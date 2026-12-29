@@ -194,6 +194,16 @@ impl Vm {
         proto < super::NATIVE || super::lib::releases_tail(Value::func(proto - super::NATIVE))
     }
 
+    /// Whether a tail call to `target` (already resolved to a function) replaces the caller's trace frame.
+    #[inline]
+    pub(super) fn replaces_tail_frame(&self, target: Value) -> bool {
+        if !target.is_func() {
+            return false;
+        }
+        let proto = self.funcs[target.at()].proto;
+        proto < super::NATIVE || super::lib::replaces_tail_frame(Value::func(proto - super::NATIVE))
+    }
+
     /// Whether a tail call to `called` eliminates the caller's logical Lua frame depth.
     #[inline]
     pub fn tail_reduces_depth(&self, called: Value) -> bool {

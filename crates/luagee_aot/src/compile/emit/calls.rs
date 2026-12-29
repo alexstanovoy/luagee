@@ -19,6 +19,13 @@ enum TailRelease {
     Ask,
 }
 
+/// Whether a traced call pushed a frame that must be popped via `trace_return` on normal return.
+enum TraceExit {
+    None,
+    Always,
+    When(String),
+}
+
 impl Emit<'_, '_> {
     /// A call statement.
     pub(super) fn call_for_effect(&mut self, e: &Expr) {
@@ -57,7 +64,9 @@ impl Emit<'_, '_> {
                 }
                 if named == Some(("_G", "select")) && f_ty.only(FUNC) && !wanted.tail {
                     let results = self.flow.many.get(&e.id).cloned().unwrap_or_default();
-                    if let Some(done) = self.select_call(callee, args, wanted, &site, &results) {
+                    if let Some(done) =
+                        self.select_call(callee, args, wanted, e.id, &site, &results)
+                    {
                         return done;
                     }
                 }
@@ -232,7 +241,7 @@ impl Emit<'_, '_> {
                     && !self.flow.hir.funcs[g].vararg
                     && (!self.needs_own_identity(g) || f.code == "me");
                 if let (true, true, Values::List(vals)) = (wanted.tail, itself, &args) {
-                    self.enter(f, site, self.records(id));
+                    let _ = self.enter(f, site, self.records(id));
                     return self.repeat(f, vals);
                 }
                 return self.call_function(g, f, args, site, &results, Some(Step::Value(id)));
@@ -255,25 +264,22 @@ impl Emit<'_, '_> {
                 return self.dispatch_in_place(&sure, args, id, site, wanted);
             }
             if named.is_some() && f.ty.only(FUNC) && !self.flow.is_untold(id) {
-                // A function that ends in a wait is under way until that is over.
-                let waits = named == Some(("coroutine", "yield"));
-                self.stop_at(f, site, self.records(id), waits);
+                let recorded = self.records(id);
                 if let (Some((library, name)), Values::List(vals)) = (named, &args) {
-                    let done = match name {
+                    let had_vm = std::mem::replace(&mut self.text.vm, false);
+                    let had_throws = std::mem::replace(&mut self.text.throws, false);
+                    let (done, body) = self.aside(|p| match name {
                         "pcall" | "xpcall" => {
-                            self.protected_call(name, vals, id, site, wanted, &results)
+                            p.protected_call(name, vals, id, site, wanted, &results)
                         }
-                        "resume" => self.resume(vals, id, wanted, site, &results),
-                        "sort"
-                            if !wanted.open
-                                && !(self.twin && self.plan.suspends(self.flow, id)) =>
-                        {
-                            self.sort_call(vals, site)
+                        "resume" => p.resume(vals, id, wanted, site, &results),
+                        "sort" if !wanted.open && !(p.twin && p.plan.suspends(p.flow, id)) => {
+                            p.sort_call(vals, id, site)
                         }
                         "unpack" if !wanted.open => {
-                            self.unpack_call(vals, wanted.most, site, &results)
+                            p.unpack_call(vals, wanted.most, site, &results)
                         }
-                        "find" | "match" | "gsub" if library == "string" => self.string_call(
+                        "find" | "match" | "gsub" if library == "string" => p.string_call(
                             name,
                             vals,
                             (wanted.open, wanted.most),
@@ -281,9 +287,26 @@ impl Emit<'_, '_> {
                             site,
                             &results,
                         ),
-                        _ => self.library_call(library, name, vals, wanted.open, site, &results),
-                    };
+                        _ => p.library_call(library, name, vals, wanted.open, site, &results),
+                    });
+                    let touched = self.text.vm || self.text.throws;
+                    self.text.vm |= had_vm;
+                    self.text.throws |= had_throws;
                     if let Some(done) = done {
+                        let exit = if recorded && touched {
+                            self.enter(f, site, true)
+                        } else {
+                            TraceExit::None
+                        };
+                        self.text.body.push_str(&body);
+                        if name != "error" {
+                            self.leave(exit);
+                        }
+                        if name == "resume"
+                            && let Values::List(vals) = done
+                        {
+                            return Values::List(self.ask_first(id, vals));
+                        }
                         return done;
                     }
                 }
@@ -371,7 +394,7 @@ impl Emit<'_, '_> {
             repr: Repr::Value,
             ty: results.get(i),
         }));
-        Some(Values::List(self.ask_first(id, vals)))
+        Some(Values::List(vals))
     }
 
     /// `pcall` or `xpcall` of a function the types name: a call whose error stays here.
@@ -425,16 +448,18 @@ impl Emit<'_, '_> {
             };
             self.burn(entry_cost as u32);
         }
+        let recorded = self.records(id);
+        let cuts = recorded || self.flow.strangers.is_some();
         let (top, failed, calls) = (self.temp(), self.temp(), self.temp());
         self.line(&format!("let {top} = vm.top;\nlet mut {failed} = NIL;"));
-        if self.traced() {
+        if cuts {
             self.line(&format!("let {calls} = vm.trace_depth();"));
         }
         let types: Vec<Ty> = (0..count).map(|i| results.get(i)).collect();
         let reprs: Vec<Repr> = types.iter().map(Repr::of).collect();
         let (vals, printed) = self.aside(|p| {
             let args = Values::List(given.to_vec());
-            p.protecting = Some(site.to_owned());
+            p.protecting = Some((site.to_owned(), recorded));
             let given = match known {
                 Some(g) => {
                     if p.twin {
@@ -477,7 +502,7 @@ impl Emit<'_, '_> {
             false => error,
         };
         let error = known.map_or(error.clone(), |g| format!("{MARK}z{g}{END}{error}"));
-        let error = if self.traced() {
+        let error = if cuts {
             format!("{error} vm.trace_cut({calls});")
         } else {
             error
@@ -763,7 +788,7 @@ impl Emit<'_, '_> {
             codes.resize(3, "NIL".to_owned());
             let code = self.value(f);
             let recorded = self.records(id);
-            self.enter_any(f, id, site, recorded);
+            let trace_exit = self.enter_any(f, id, site, recorded);
             self.trace_host_site(f, id, site, &code, recorded);
             self.pass_depth(&code);
             self.clear_dynamic_tail(f, id, &code);
@@ -778,7 +803,7 @@ impl Emit<'_, '_> {
                 false => self.bind_value(&call, ty),
                 true => self.bind(&call, Repr::Value, ty),
             };
-            self.leave(recorded);
+            self.leave(trace_exit);
             let given = self.ask_first(id, vec![given]);
             return Values::List(given);
         }
@@ -786,16 +811,19 @@ impl Emit<'_, '_> {
             f.ty.single()
                 .and_then(|f| f.checked_sub(BUILTIN))
                 .and_then(|f| lib::describe(Value::func(f)));
+        let recorded = self.records(id);
         if suspends && library == Some(("coroutine", "yield")) {
+            if recorded {
+                self.text.vm = true;
+                self.line(&format!("vm.trace_here({site});"));
+            }
             return self.pause(args, site, results);
         }
         let (base, n) = self.on_top(args);
         let a = self.temp();
         self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
-        // What asks for a level of the calls under way counts from its own.
         let named = f.ty.single().filter(|f| *f >= BUILTIN);
-        let recorded = self.records(id) && (named.is_none() || self.flow.is_untold(id));
-        self.enter_any(f, id, site, recorded);
+        let trace_exit = self.enter_any(f, id, site, recorded);
         let code = self.value(f);
         self.trace_host_site(f, id, site, &code, recorded);
         self.pass_depth(&code);
@@ -836,7 +864,7 @@ impl Emit<'_, '_> {
         } else {
             self.line(&format!("let {count} = vm.call{any}({code}, {a}){fails};"));
         }
-        self.leave(recorded);
+        self.leave(trace_exit);
         if catches(&f.ty) && self.is_collecting(id) {
             // As after a protected call in sight.
             let poll = self.polling("");
@@ -859,7 +887,7 @@ impl Emit<'_, '_> {
     }
 
     /// Whether it keeps a call: any, or only those strangers may run in, who may ask for all that are under way.
-    fn records(&self, id: usize) -> bool {
+    pub(super) fn records(&self, id: usize) -> bool {
         self.traced() || self.flow.strangers.is_some() && self.plan.asks(self.flow, id)
     }
 
@@ -881,57 +909,73 @@ impl Emit<'_, '_> {
         }
     }
 
-    fn enter(&mut self, f: &Val, site: &str, recorded: bool) {
+    fn enter(&mut self, f: &Val, site: &str, recorded: bool) -> TraceExit {
         if !recorded {
-            return;
+            return TraceExit::None;
         }
         self.text.vm = true;
-        let f = self.value(f);
-        self.line(&match &self.protecting {
-            Some(site) => format!("vm.trace_unnamed({f}, {site});"),
-            None if self.in_tail => format!("vm.trace_tail({f});"),
-            None => format!("vm.trace_call({f}, {site});"),
-        });
-    }
-
-    /// The same for a value of which only the runtime may know what it calls. Where a function ends in that call, it
-    /// matters whether it is one of `coroutine.yield`.
-    fn enter_any(&mut self, f: &Val, id: usize, site: &str, recorded: bool) {
-        let ends =
-            self.in_tail && (self.flow.yields.contains(&id) || self.flow.host_calls.contains(&id));
-        let known =
-            f.ty.single()
-                .is_some_and(|function| (FUNCTION..ty::HOST).contains(&function));
-        if recorded && ends && !known {
-            let f = self.value(f);
-            self.line(&format!("vm.trace_last({f}, {site});"));
-        } else {
-            self.enter(f, site, recorded);
+        let code = self.value(f);
+        if let Some((site, _)) = &self.protecting {
+            self.line(&format!("vm.trace_unnamed({code}, {site});"));
+            return TraceExit::Always;
         }
-    }
-
-    fn leave(&mut self, recorded: bool) {
-        if recorded && !self.in_tail {
-            self.line("vm.trace_return();");
+        if !self.in_tail {
+            self.line(&format!("vm.trace_call({code}, {site});"));
+            return TraceExit::Always;
         }
+        let single = f.ty.single();
+        if single.is_some_and(|function| (FUNCTION..BUILTIN).contains(&function)) {
+            self.line(&format!("vm.trace_tail({code});"));
+            return TraceExit::None;
+        }
+        if let Some(idx) = single.and_then(|function| function.checked_sub(BUILTIN))
+            && idx < ty::HOST - BUILTIN
+        {
+            let builtin = Value::func(idx);
+            if lib::describe(builtin) == Some(("coroutine", "yield")) {
+                self.line(&format!("vm.trace_here({site});"));
+                return TraceExit::None;
+            }
+            if lib::replaces_tail_frame(builtin) {
+                self.line(&format!("vm.trace_tail({code});"));
+                return TraceExit::None;
+            }
+            self.line(&format!("vm.trace_call({code}, {site});"));
+            return TraceExit::Always;
+        }
+        let pop = self.temp();
+        self.line(&format!("let {pop} = vm.trace_last({code}, {site});"));
+        TraceExit::When(pop)
     }
 
-    /// Before a call of the library, which may call back or ask where it was called.
-    fn stop_at(&mut self, f: &Val, site: &str, recorded: bool, waits: bool) {
-        if recorded && self.in_tail && !waits {
-            self.enter(f, site, recorded);
-        } else if recorded {
+    /// The same for a value of which only the runtime may know what it calls.
+    fn enter_any(&mut self, f: &Val, id: usize, site: &str, recorded: bool) -> TraceExit {
+        if !recorded {
+            return TraceExit::None;
+        }
+        if self.in_tail && (self.flow.is_untold(id) || f.ty.single().is_none() || f.ty.has(!FUNC)) {
             self.text.vm = true;
-            self.line(&format!("vm.trace_here({site});"));
+            let code = self.value(f);
+            let pop = self.temp();
+            self.line(&format!("let {pop} = vm.trace_last({code}, {site});"));
+            return TraceExit::When(pop);
+        }
+        self.enter(f, site, true)
+    }
+
+    fn leave(&mut self, exit: TraceExit) {
+        match exit {
+            TraceExit::None => {}
+            TraceExit::Always => self.line("vm.trace_return();"),
+            TraceExit::When(pop) => self.line(&format!("if {pop} {{ vm.trace_return(); }}")),
         }
     }
 
     /// The same for the function a protected call hands to the runtime.
     fn stop_at_guard(&mut self, id: usize) {
-        if let (true, Some(site)) = (
-            self.traced() || self.flow.host_calls.contains(&id),
-            self.protecting.clone(),
-        ) {
+        if let Some((site, recorded)) = self.protecting.clone()
+            && (recorded || self.flow.host_calls.contains(&id))
+        {
             self.text.vm = true;
             self.line(&format!("vm.trace_here({site});"));
         }
@@ -1135,12 +1179,15 @@ impl Emit<'_, '_> {
         }
         let recorded = match step {
             Some(Step::Value(id) | Step::Lookup(id) | Step::Store(id, _)) => self.records(id),
-            None => self.traced(),
+            None => self
+                .protecting
+                .as_ref()
+                .map_or_else(|| self.traced(), |&(_, rec)| rec),
         };
         let step = step.filter(|_| self.plan.funcs[f].exits && !self.in_tail);
         let args: String = codes.iter().map(|code| format!("{code}, ")).collect();
         let name = self.temp();
-        self.enter(callee, site, recorded);
+        let trace_exit = self.enter(callee, site, recorded);
         self.clear_tail(None);
         if self.checks_depth(f) && self.text.recursion.is_none() && !site.is_empty() {
             self.text.recursion = Some(site.to_owned());
@@ -1164,7 +1211,7 @@ impl Emit<'_, '_> {
                 false => self.line(&format!("let {name} = {MARK}{kind}{f}{END}{args}){MARK}{q}{f},{site}{END};")),
             }
         }
-        self.leave(recorded);
+        self.leave(trace_exit);
         if let Some((_, top)) = top {
             self.line(&format!("vm.top = {top};"));
         }
@@ -1360,10 +1407,18 @@ impl Emit<'_, '_> {
                     self.in_tail = wanted.tail;
                     let fails = self.fails_at(site);
                     self.in_tail = false;
+                    let recorded = self.records(e.id);
+                    if recorded {
+                        let df = lib::function("_G", "dofile").unwrap_or(crate::rt::NIL);
+                        self.line(&format!("vm.trace_call(Value({:#x}), {site});", df.0));
+                    }
                     self.line(&format!(
                         "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, 0){fails};",
                         f.code
                     ));
+                    if recorded {
+                        self.line("vm.trace_return();");
+                    }
                     return Some(self.given(&base, &count, &results));
                 };
                 args.iter().for_each(|a| self.effect(a));
@@ -1403,10 +1458,18 @@ impl Emit<'_, '_> {
                     self.in_tail = wanted.tail;
                     let fails = self.fails_at(site);
                     self.in_tail = false;
+                    let recorded = self.records(e.id);
+                    if recorded {
+                        let df = lib::function("_G", "dofile").unwrap_or(crate::rt::NIL);
+                        self.line(&format!("vm.trace_call(Value({:#x}), {site});", df.0));
+                    }
                     self.line(&format!(
                         "let {base} = vm.top;\nvm.set_depth(d);\nlet {count} = vm.run_compiled_dofile({}, {base}, {compile_fuel}){fails};",
                         self.value(&function)
                     ));
+                    if recorded {
+                        self.line("vm.trace_return();");
+                    }
                     return Some(self.given(&base, &count, &results));
                 }
                 if compile_fuel > 0 {
@@ -1448,21 +1511,41 @@ impl Emit<'_, '_> {
                     .map_or("NIL".to_owned(), |name| self.value(name));
                 let options: Vec<String> = vals.iter().skip(1).map(|o| self.value(o)).collect();
                 let opts = options.join(", ");
+                let recorded = self.records(e.id);
+                if recorded {
+                    let mfn = lib::function("_G", "module").unwrap_or(crate::rt::NIL);
+                    self.line(&format!("vm.trace_call(Value({:#x}), {site});", mfn.0));
+                }
                 self.line(&format!(
                     "vm.set_depth(d);\nvm.run_compiled_module(me, {name}, &[{opts}], {site}){fails};"
                 ));
+                if recorded {
+                    self.line("vm.trace_return();");
+                }
                 Some(Values::List(Vec::new()))
             }
             "setfenv" => {
                 let vals = self.exprs(args);
+                self.text.vm = true;
+                let recorded = self.records(e.id);
+                if recorded {
+                    let sfn = lib::function("_G", "setfenv").unwrap_or(crate::rt::NIL);
+                    self.line(&if wanted.tail {
+                        format!("vm.trace_tail(Value({:#x}));", sfn.0)
+                    } else {
+                        format!("vm.trace_call(Value({:#x}), {site});", sfn.0)
+                    });
+                }
                 self.in_tail = wanted.tail;
                 self.check_c_depth(site);
                 self.in_tail = false;
-                self.text.vm = true;
                 let env = vals.get(1).map_or("NIL".to_owned(), |env| self.value(env));
                 let fails = self.fails_at(site);
                 let whose = whose(&first, wanted.tail);
                 self.line(&format!("vm.set_globals({whose}, {env}){fails};"));
+                if recorded && !wanted.tail {
+                    self.line("vm.trace_return();");
+                }
                 Some(Values::List(vec![Val {
                     code: whose.to_owned(),
                     repr: Repr::Value,
@@ -1516,6 +1599,11 @@ impl Emit<'_, '_> {
         let ty = self.ty(e).clone();
         self.text.vm = true;
         let site = self.site_of(e.line, &[]);
+        let recorded = self.records(e.id);
+        if recorded {
+            let req = lib::function("_G", "require").unwrap_or(crate::rt::NIL);
+            self.line(&format!("vm.trace_call(Value({:#x}), {site});", req.0));
+        }
         self.in_tail = in_tail;
         self.check_c_depth(&site);
         self.in_tail = false;
@@ -1545,11 +1633,6 @@ impl Emit<'_, '_> {
         } else {
             0
         };
-        let trace = if self.records(e.id) {
-            format!("vm.trace_here({site});\n")
-        } else {
-            String::new()
-        };
         let load_call = match index {
             Some(idx) => {
                 let function = Value::func(idx).0;
@@ -1561,10 +1644,13 @@ impl Emit<'_, '_> {
             }
         };
         let code = format!(
-            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\n{trace}vm.set_depth(d);\n{load_call}\n}}"
+            "if {loaded}.truthy() && {loaded} != lib::LOADING {{ {loaded} }} else {{\nvm.set_depth(d);\n{load_call}\n}}"
         );
         // The value itself is often known: a table the module made once.
         let val = self.bind(&code, Repr::Value, ty.clone());
+        if recorded {
+            self.line("vm.trace_return();");
+        }
         if !in_tail {
             self.ask(e.id, &Values::List(vec![val.clone()]));
         }

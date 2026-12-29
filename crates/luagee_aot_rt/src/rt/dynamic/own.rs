@@ -219,6 +219,7 @@ fn unit(code: Code, texts: u32, (line, end_line): (u32, u32)) -> Unit {
         ops: code.ops.iter().map(|(op, _)| *op).collect(),
         params: code.params,
         vararg: code.vararg,
+        frame_blind: false,
         captures: Box::default(),
         line,
         end_line,

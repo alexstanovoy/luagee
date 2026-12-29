@@ -77,9 +77,18 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
             base: a.base + 2,
             n: a.n - 2,
         };
-        let calls = cx.with(|vm| vm.trace_depth());
+        let (calls, trace_xpcall) = cx.with(|vm| {
+            let trace_xpcall = vm.handler_needs_trace(handler);
+            if trace_xpcall {
+                vm.x.trace.xpcall_depth = vm.x.trace.xpcall_depth.saturating_add(1);
+            }
+            (vm.trace_depth(), trace_xpcall)
+        });
         let outcome = async_rt::nested_protected(&cx, f, inner).await;
         cx.with(|vm| {
+            if trace_xpcall {
+                vm.x.trace.xpcall_depth = vm.x.trace.xpcall_depth.saturating_sub(1);
+            }
             let (n, ok) = match outcome {
                 Ok(n) => (n, TRUE),
                 Err(thrown) => {
@@ -104,8 +113,13 @@ async fn tostring(cx: Cx, me: Value, a: Args) -> R<usize> {
         false => vm.metamethod(value, Tm::ToString),
     });
     if handler != NIL {
-        cx.with(|vm| vm.pay(1_u64))?;
-        let given = async_rt::nested_replacing(&cx, me, handler, Args { n: 1, ..a }).await;
+        let (handler, call_args) = cx.with(|vm| {
+            vm.pay(1_u64)?;
+            vm.top = a.base + 1;
+            vm.callable(handler, Args { n: 1, ..a })
+                .map_err(|e| vm.finish_native_error(e))
+        })?;
+        let given = async_rt::nested_replacing(&cx, me, handler, call_args).await;
         return given.map_err(|e| cx.with(|vm| vm.nowhere(e)));
     }
     cx.with(|vm| {

@@ -260,6 +260,8 @@ pub struct Program {
     pub chunks: &'static [Chunk],
     /// Its calls are kept, for tracebacks.
     pub traced: bool,
+    /// Every compiled function traces all its calls (not only sites leading to strangers).
+    pub all_traced: bool,
     /// It counts fuel.
     pub counts: bool,
     pub texts: Texts,
@@ -533,6 +535,7 @@ pub(crate) const fn empty_program(counts: bool) -> Program {
         main_index: 0,
         chunks: &[],
         traced: false,
+        all_traced: false,
         counts,
         texts: Texts {
             bytes: b"",

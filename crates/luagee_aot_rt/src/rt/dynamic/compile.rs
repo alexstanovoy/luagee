@@ -289,11 +289,13 @@ impl Compiler<'_> {
         self.emit(Op::Return(height), end_line, 0);
         self.leave();
         let under = self.under.pop().expect("pushed above");
+        let frame_blind = is_frame_blind_ops(&under.ops);
         self.functions[number as usize] = Function {
             ops: under.ops.into(),
             sites: under.sites.into(),
             params: under.params,
             vararg: under.vararg,
+            frame_blind,
             captures: under.captures.into(),
             line: under.line,
             end_line: under.end_line,
@@ -926,6 +928,27 @@ impl Compiler<'_> {
             *stored += count;
         }
     }
+}
+
+/// Whether a dynamically compiled function body is strictly frame-blind as an `xpcall` handler: zero calls, globals,
+/// metamethods, allocations, or backward jumps/loops (so it can neither inspect call frames nor trigger finalizers).
+fn is_frame_blind_ops(ops: &[Op]) -> bool {
+    ops.iter().enumerate().all(|(pc, op)| match *op {
+        Op::Constant(_)
+        | Op::Text(_)
+        | Op::Local(_)
+        | Op::SetLocal(_)
+        | Op::Captured(_)
+        | Op::SetCaptured(_)
+        | Op::Rest(_)
+        | Op::Not
+        | Op::Cut(_)
+        | Op::Adjust(_, _)
+        | Op::Return(_)
+        | Op::Burn(_) => true,
+        Op::Jump(to) | Op::Unless(to) | Op::Decide(_, to) => (to as usize) > pc,
+        _ => false,
+    })
 }
 
 fn is_chained(e: &Expr) -> bool {

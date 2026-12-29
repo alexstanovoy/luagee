@@ -359,6 +359,7 @@ impl Facts<'_, '_> {
                 (told::WAITS, plan.yields && !(plan.twin && entered)),
                 (told::CAPTURES, !func.captures.is_empty()),
                 (told::FINALIZES, self.finalizers.contains(&f)),
+                (told::FRAME_BLIND, super::flow::hir_is_frame_blind(func)),
             ] {
                 if set {
                     flags |= flag;

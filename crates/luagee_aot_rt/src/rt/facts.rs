@@ -78,6 +78,8 @@ pub const WAITS: usize = 64;
 pub const CAPTURES: usize = 128;
 /// The program has the collector call it, whenever that is, and it leads to no code nobody knows.
 pub const FINALIZES: usize = 256;
+/// Syntactically pure as an `xpcall` error handler (zero calls, globals, metamethods, loops, or allocations).
+pub const FRAME_BLIND: usize = 512;
 
 /// How a call of one of the program's functions is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1475,6 +1477,10 @@ impl Vm {
             return Way::Afresh;
         }
         facts.ran |= first;
+        if self.x.trace.xpcall_depth > 0 && !self.x.program.all_traced {
+            self.lose_order(watch);
+            return Way::Evaluated;
+        }
         let may_wait = facts.flags & WAITS != 0;
         if !self.runs(watch, &watch.functions[proto], f, a) {
             self.lose_order(watch);
@@ -1530,6 +1536,35 @@ impl Vm {
             let facts = watch.functions.get(proto as usize);
             facts.is_some_and(|facts| facts.flags & CAPTURES != 0)
         })
+    }
+
+    /// Whether `xpcall(..., handler, ...)` requires call-frame tracing while the protected body executes.
+    pub(crate) fn handler_needs_trace(&mut self, handler: Value) -> bool {
+        if self.x.program.all_traced || self.x.program.loading.is_none() {
+            return false;
+        }
+        if !handler.is_func() {
+            return true;
+        }
+        let func = &self.funcs[handler.at()];
+        let proto = func.proto;
+        if proto >= super::NATIVE {
+            return !super::lib::is_frame_blind(Value::func(proto - super::NATIVE));
+        }
+        if proto >= super::dynamic::LOADED {
+            let [unit, number, _] = func.up;
+            let super::UserData::Unit(unit) = &self.x.users[unit.at()].data else {
+                return true;
+            };
+            return !unit.is_frame_blind(number.i() as usize);
+        }
+        self.watching(|_, watch| {
+            watch
+                .functions
+                .get(proto as usize)
+                .is_none_or(|facts| facts.flags & FRAME_BLIND == 0)
+        })
+        .unwrap_or(true)
     }
 
     /// Whether a compiled function must be left: strangers may just have run.

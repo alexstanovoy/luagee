@@ -250,6 +250,7 @@ fn function_or_message(vm: &mut Vm, a: Args, loaded: Result<Value, String>) -> R
 /// Reads the source a function gives piece by piece, up to nil or an empty one. An error in it is what `load` gives.
 fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<Result<(), Value>> {
     let mut uncharged = 0usize;
+    let calls = vm.trace_depth();
     loop {
         vm.pay(1_u64)?;
         let needs_c = vm.needs_caller_c_depth(reader);
@@ -264,7 +265,11 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<R
         };
         let piece = match called {
             Ok(piece) => piece,
-            Err(thrown) => return vm.caught(thrown).map(Err),
+            Err(thrown) => {
+                let message = vm.caught(thrown)?;
+                vm.trace_cut(calls);
+                return Ok(Err(message));
+            }
         };
         let piece = match piece {
             NIL => return Ok(Ok(())),

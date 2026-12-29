@@ -37,8 +37,8 @@ enum After {
     Place(usize),
     /// Of a list, which goes where the function was, so many are wanted.
     Results(usize, Want),
-    /// The list is what the activation gives itself.
-    Return(usize),
+    /// The list is what the activation gives itself, with whether a non-replacing tail native frame must be popped.
+    Return(usize, bool),
     /// The same when the callee already placed its results at `self.home`.
     Tail,
 }
@@ -685,7 +685,7 @@ impl Activation {
                 vm.stack[first + count - 1] = value;
                 return self.join(vm, first, count);
             }
-            After::Results(..) | After::Return(_) | After::Tail => {
+            After::Results(..) | After::Return(..) | After::Tail => {
                 unreachable!("one value is no list")
             }
         }
@@ -740,8 +740,11 @@ impl Activation {
                 }
                 self.run(vm)
             }
-            After::Return(at) => {
+            After::Return(at, pop_trace) => {
                 let n = given.map_err(|e| vm.in_tail(e, &self.site()))?;
+                if pop_trace {
+                    vm.trace_return();
+                }
                 vm.top = at + 1 + n;
                 Ok(self.leave(vm, at + 1))
             }
@@ -758,10 +761,12 @@ impl Activation {
     fn tail(&mut self, vm: &mut Vm, at: usize) -> R<Option<Next>> {
         let (f, a) = (vm.stack[at], arguments(vm, at));
         self.tell(vm, f);
-        if vm.x.program.traced {
-            vm.trace_last(f, &self.site());
-        }
-        self.after = After::Return(at);
+        let pop_trace = if vm.x.program.traced {
+            vm.trace_last(f, &self.site())
+        } else {
+            false
+        };
+        self.after = After::Return(at, pop_trace);
         let (f, a) = if f.is_func() {
             (f, a)
         } else {

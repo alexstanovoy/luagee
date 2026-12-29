@@ -191,8 +191,8 @@ pub struct Emit<'a, 'f> {
     wanted: Wanted,
     /// The call being printed is in tail position: its errors are its caller's caller's.
     in_tail: bool,
-    /// The call being printed is a protected one, made here: its error is not passed on.
-    protecting: Option<String>,
+    /// The site of the protected call being printed, and whether calls inside it are traced.
+    protecting: Option<(String, bool)>,
     /// Functions called through their value: they need entries that take any arguments.
     by_value: HashSet<FuncId>,
     /// Those only strangers or the evaluator may call so.
@@ -2555,10 +2555,11 @@ impl Emit<'_, '_> {
         let string_gives: Vec<String> = flow.string_gives().into_iter().map(bytes).collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nchanges_strings: {},\nstring_gives: &[{}],\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\nall_traced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nchanges_strings: {},\nstring_gives: &[{}],\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced() || flow.strangers.is_some(),
+            self.traced(),
             self.options.fuel,
             bytes(&texts.concat()),
             ends.join(", "),

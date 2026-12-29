@@ -1264,6 +1264,9 @@ impl Flow<'_> {
                 Many::none()
             }
             "xpcall" => {
+                if self.strangers.is_some() && self.handler_needs_trace(&args.get(1)) {
+                    self.traced = true;
+                }
                 let error = self.read(self.thrown);
                 let mut handled = self.call(&args.get(1), &Many::one(error), site, true);
                 let (given, theirs) = self.raising(|flow| {
@@ -1326,6 +1329,26 @@ impl Flow<'_> {
             min,
             rest: given.rest,
         }
+    }
+
+    /// Whether a compiled `xpcall` handler in open mode may inspect call-stack frames or trigger dynamic code.
+    fn handler_needs_trace(&self, handler: &Ty) -> bool {
+        let callable = handler.keep(FUNC);
+        if callable.is_bottom() {
+            return false;
+        }
+        if self.may_be_strange(&callable) || callable.functions().is_empty() {
+            return true;
+        }
+        callable.functions().iter().any(|&f| {
+            if f >= super::HOST {
+                true
+            } else if let Some(idx) = f.checked_sub(BUILTIN) {
+                !lib::is_frame_blind(Value::func(idx))
+            } else {
+                !hir_is_frame_blind(&self.hir.funcs[(f - FUNCTION) as usize])
+            }
+        })
     }
 
     /// Whether a class's tables are made by an argument of the call at `site`.
@@ -1994,6 +2017,63 @@ pub fn captures(pattern: &[u8]) -> usize {
 
 fn has_position(pattern: &[u8]) -> bool {
     pattern.windows(2).any(|pair| pair == b"()")
+}
+
+/// Whether a compiled Lua function body is syntactically frame-blind as an `xpcall` error handler (zero calls,
+/// globals, metamethods, allocations, or loops).
+pub(crate) fn hir_is_frame_blind(func: &super::super::hir::Func) -> bool {
+    block_is_frame_blind(&func.body)
+}
+
+fn block_is_frame_blind(block: &super::super::hir::Block) -> bool {
+    use super::super::hir::Stat;
+    block.statements.iter().all(|stmt| match stmt {
+        Stat::Local { values, .. } => values.iter().all(expr_is_frame_blind),
+        Stat::Assign {
+            targets, values, ..
+        } => {
+            targets
+                .iter()
+                .all(|target| matches!(target.kind, Kind::Var(_)))
+                && values.iter().all(expr_is_frame_blind)
+        }
+        Stat::Do(inner) => block_is_frame_blind(inner),
+        Stat::If { arms, otherwise } => {
+            arms.iter()
+                .all(|(cond, body, _)| expr_is_frame_blind(cond) && block_is_frame_blind(body))
+                && otherwise.as_ref().is_none_or(block_is_frame_blind)
+        }
+        Stat::Return(values, _) => values.iter().all(expr_is_frame_blind),
+        Stat::Burn(_) => true,
+        Stat::Call(_)
+        | Stat::While { .. }
+        | Stat::Repeat { .. }
+        | Stat::NumericFor { .. }
+        | Stat::GenericFor { .. }
+        | Stat::Break
+        | Stat::Goto(_)
+        | Stat::Label { .. } => false,
+    })
+}
+
+fn expr_is_frame_blind(expr: &Expr) -> bool {
+    match &expr.kind {
+        Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) | Kind::Dots | Kind::Var(_) => true,
+        Kind::Not(inner) | Kind::One(inner) => expr_is_frame_blind(inner),
+        Kind::And(left, right, _) | Kind::Or(left, right, _) => {
+            expr_is_frame_blind(left) && expr_is_frame_blind(right)
+        }
+        Kind::Func(_)
+        | Kind::Table(_)
+        | Kind::Global(_)
+        | Kind::Index(_, _)
+        | Kind::Call(_, _)
+        | Kind::Method(_, _, _)
+        | Kind::Binary(_, _, _)
+        | Kind::Concat(_)
+        | Kind::Neg(_)
+        | Kind::Len(_) => false,
+    }
 }
 
 impl Many {

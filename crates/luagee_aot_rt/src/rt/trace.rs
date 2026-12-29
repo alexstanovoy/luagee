@@ -34,6 +34,9 @@ pub struct Trace {
     /// Indices into `calls` whose `function` is a Lua function (enables O(1) `getinfo`/`traceback` indexing).
     lua_calls: Vec<u32>,
     pub(super) here: Site,
+    /// Active `xpcall` nesting depth on this coroutine (used to force traced evaluation when a dynamically loaded
+    /// `xpcall` invokes compiled functions in a program that was not statically traced).
+    pub(super) xpcall_depth: u32,
 }
 
 impl Trace {
@@ -64,6 +67,11 @@ impl Vm {
         } else {
             self.function_of(called)
         };
+        if function == NIL {
+            // Non-callable targets fail at the caller site without entering a callee frame.
+            self.trace_here(site);
+            return;
+        }
         let is_lua = function.is_func() && self.funcs[function.at()].proto < NATIVE;
         let idx = self.x.trace.calls.len() as u32;
         let before = self.x.trace.size();
@@ -120,20 +128,25 @@ impl Vm {
         }
     }
 
-    /// The same for a function that nobody knew before. One that ends in a wait is under way until that is over.
-    pub fn trace_last(&mut self, called: Value, site: &Site) {
+    /// The same for a function that nobody knew before. Returns `true` if a new trace frame was pushed above the
+    /// caller (so the caller must call `trace_return()` on normal return); returns `false` if the caller frame was
+    /// replaced (`trace_tail`) or left in place without pushing (`trace_here`, e.g. `coroutine.yield` or non-callable).
+    pub fn trace_last(&mut self, called: Value, site: &Site) -> bool {
         let target = if called.is_func() {
             called
         } else {
             self.function_of(called)
         };
-        let keeps_caller = target == NIL
-            || coroutine::waits(target)
-            || self.funcs[target.at()].proto == super::HOSTED;
-        match keeps_caller {
-            true => self.trace_here(site),
-            false => self.trace_tail(target),
+        if target == NIL || coroutine::waits(target) {
+            self.trace_here(site);
+            return false;
         }
+        if self.replaces_tail_frame(target) {
+            self.trace_tail(target);
+            return false;
+        }
+        self.trace_call(target, site);
+        true
     }
 
     /// The same for a call that may have failed.
@@ -244,6 +257,15 @@ impl Vm {
         if !self.is_traced() {
             return None;
         }
+        let target = if called.is_func() {
+            called
+        } else {
+            self.function_of(called)
+        };
+        if target == NIL {
+            // Non-callable metamethod fails inside `wrapper`; keep `wrapper`'s C frame on the trace.
+            return None;
+        }
         if self
             .x
             .trace
@@ -256,10 +278,10 @@ impl Vm {
             if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
                 self.x.trace.lua_calls.pop();
             }
-            self.trace_call(called, &prev.site.unnamed());
+            self.trace_call(target, &prev.site.unnamed());
             Some(prev)
         } else {
-            self.entered(called);
+            self.entered(target);
             None
         }
     }

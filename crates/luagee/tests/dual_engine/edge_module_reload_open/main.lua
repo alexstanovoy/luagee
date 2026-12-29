@@ -71,4 +71,55 @@ assert(loadstring('package.preload["string.buffer"] = nil --' .. tostring(1)))()
 local ok_sb, err_sb = pcall(require, "string.buffer")
 assert(not ok_sb and tostring(err_sb):find("module 'string.buffer' not found", 1, true) ~= nil)
 
-print("EDGE_MODULE_RELOAD_OPEN_OK", old.n, mid.n, newer.n, seen_loop[5].n, s1.n, s2.n, ok_tn, hijacked, ok_sb)
+-- 5. Module first loaded under a dynamically loaded xpcall (direct require and compiled helper,
+--    once and in a loop) must record its initial run so reloading after clearing package.loaded
+--    never reuses fixed tables or upvalues.
+local ok_xd, xd1 = assert(loadstring("return xpcall(require, debug.traceback, 'cfg_xp_direct') --" .. tostring(1)))()
+assert(ok_xd and xd1.n == 1 and xd1.push(1) == 1 and xd1.push(2) == 2)
+package.loaded.cfg_xp_direct = nil
+local xd2 = require("cfg_xp_direct")
+assert(not rawequal(xd1, xd2) and xd1.n == 1 and xd2.n == 2)
+assert(xd2.push(1) == 1 and xd1.push(3) == 3)
+
+local function get_xp_helper()
+    local c = require("cfg_xp_helper")
+    return c
+end
+G_get_xp_helper = get_xp_helper
+local ok_xh, xh1 = assert(loadstring("return xpcall(G_get_xp_helper, debug.traceback) --" .. tostring(1)))()
+assert(ok_xh and xh1.n == 1 and xh1.push("x") == 1 and xh1.push("y") == 2)
+assert(loadstring("package.loaded['cfg_xp_helper'] = nil --" .. tostring(1)))()
+local xh2 = get_xp_helper()
+assert(not rawequal(xh1, xh2) and xh1.n == 1 and xh2.n == 2)
+assert(xh2.push("z") == 1 and xh1.push("w") == 3)
+assert(loadstring("package.loaded['cfg_xp_helper'] = false --" .. tostring(1)))()
+local xh3 = get_xp_helper()
+assert(not rawequal(xh3, xh2) and not rawequal(xh3, xh1))
+assert(xh3.n == 3 and xh2.n == 2 and xh1.n == 1 and xh3.push("q") == 1)
+
+local function get_xp_loop()
+    return (require("cfg_xp_loop"))
+end
+G_get_xp_loop = get_xp_loop
+local xp_seen = {}
+for i = 1, 4 do
+    local ok_l, m = assert(loadstring("return xpcall(G_get_xp_loop, debug.traceback) --" .. tostring(1)))()
+    assert(ok_l and m.push(i) == 1)
+    xp_seen[#xp_seen + 1] = m
+    assert(loadstring("package.loaded['cfg_xp_loop'] = " .. (i % 2 == 0 and "nil" or "false") .. " --" .. tostring(1)))()
+    if i % 2 == 0 then
+        local m2 = get_xp_loop()
+        assert(m2.push(1) == 1)
+        xp_seen[#xp_seen + 1] = m2
+        assert(loadstring("package.loaded['cfg_xp_loop'] = nil --" .. tostring(1)))()
+    end
+end
+for i = 1, #xp_seen do
+    assert(xp_seen[i].n == i, "xp loop n mismatch at " .. i)
+    for j = 1, i - 1 do
+        assert(not rawequal(xp_seen[i], xp_seen[j]), "xp loop shared table at " .. i .. "," .. j)
+    end
+    assert(xp_seen[i].push(0) == 2, "xp loop shared upvalue at " .. i)
+end
+
+print("EDGE_MODULE_RELOAD_OPEN_OK", old.n, mid.n, newer.n, seen_loop[5].n, s1.n, s2.n, ok_tn, hijacked, ok_sb, xd2.n, xh3.n, #xp_seen)

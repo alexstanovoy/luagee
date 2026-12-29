@@ -185,6 +185,8 @@ pub struct Function {
     pub sites: Box<[Site]>,
     pub params: u32,
     pub vararg: bool,
+    /// Strictly frame-blind as an `xpcall` handler: zero calls, globals, metamethods, allocations, or backward jumps.
+    pub frame_blind: bool,
     pub captures: Box<[Capture]>,
     /// 0 for the chunk itself.
     pub line: u32,
@@ -257,6 +259,13 @@ impl Unit {
         let forms = self.forms.iter();
         let forms = forms.map(|form| MADE + form.parts.len() * size_of::<Part>());
         made.sum::<usize>() + forms.sum::<usize>()
+    }
+
+    /// Whether function `index` in this unit is strictly frame-blind as an `xpcall` handler.
+    pub(in super::super) fn is_frame_blind(&self, index: usize) -> bool {
+        self.functions
+            .get(index)
+            .is_some_and(|function| function.frame_blind)
     }
 
     /// What only this keeps alive.

@@ -9,6 +9,7 @@
 //! types found, with what the first pass learned about the order in which run-once code executes.
 
 mod builtins;
+pub(crate) use builtins::hir_is_frame_blind;
 pub use builtins::source_texts;
 pub mod host;
 mod order;

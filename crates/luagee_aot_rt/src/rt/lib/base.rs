@@ -963,7 +963,14 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     };
     vm.top = inner.base;
     let calls = vm.trace_depth();
+    let trace_xpcall = vm.handler_needs_trace(handler);
+    if trace_xpcall {
+        vm.x.trace.xpcall_depth = vm.x.trace.xpcall_depth.saturating_add(1);
+    }
     let outcome = vm.nested_protected(f, inner);
+    if trace_xpcall {
+        vm.x.trace.xpcall_depth = vm.x.trace.xpcall_depth.saturating_sub(1);
+    }
     let n = match outcome {
         Ok(n) => {
             vm.stack[a.base] = TRUE;
@@ -998,7 +1005,11 @@ fn tostring(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
         }
         handler => {
             vm.pay(1_u64)?;
-            vm.nested_replacing(me, handler, Args { n: 1, ..a })
+            vm.top = a.base + 1;
+            let (handler, call_args) = vm
+                .callable(handler, Args { n: 1, ..a })
+                .map_err(|e| vm.finish_native_error(e))?;
+            vm.nested_replacing(me, handler, call_args)
                 .map_err(|e| vm.nowhere(e))
         }
     }
