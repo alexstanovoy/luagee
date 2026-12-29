@@ -802,8 +802,12 @@ impl Vm {
                 value.map(Err)
             }
             Err(limit) => {
+                vm.frames.truncate(depth);
+                vm.unwind_conts_on_error(cont_depth);
+                vm.native_depth = native_depth;
                 vm.native_c_frames = native_c_frames;
                 vm.err_native_c_frames = saved_err_c_frames;
+                vm.stack.truncate(stack);
                 Err(limit)
             }
         }

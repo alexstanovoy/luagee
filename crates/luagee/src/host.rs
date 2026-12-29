@@ -1174,12 +1174,11 @@ impl Vm {
         handler: Value,
     ) -> Result<PcallOutcome, LuaError> {
         self.with_metered_lua_fuel(|vm| {
-            vm.charge_fuel(0)?;
-            vm.validate(handler)?;
-            let handler_slot = SlotVal::from_validated(handler);
-            vm.unwind_scope(|vm| {
+            vm.reentrant_op(|vm| {
+                vm.charge_fuel(0)?;
+                vm.validate(handler)?;
+                let handler_slot = SlotVal::from_validated(handler);
                 let slot = vm.stack.len();
-                let top = vm.top;
                 let outcome = vm.protect_with_checked(handler_slot, |vm| {
                     let count = vm.invoke_host_args(slot, function, args)?;
                     if vm.yielding {
@@ -1196,10 +1195,7 @@ impl Vm {
                         .collect();
                     vm.stack.truncate(slot);
                     Ok(results)
-                });
-                vm.yielding = false;
-                vm.top = top;
-                let outcome = outcome?;
+                })?;
                 let owner = vm.owner;
                 Ok(match outcome {
                     Ok(results) => PcallOutcome::Ok(results),

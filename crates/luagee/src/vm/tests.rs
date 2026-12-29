@@ -5545,3 +5545,160 @@ fn xpcall_handler_counts_failing_resumable_builtin_c_frame() {
         vec![Value::Boolean(true)]
     );
 }
+
+#[test]
+fn reentrant_pcall_with_handler_restores_vm_state_on_limit_error() {
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(2_000)
+        .with_fuel_per_tick(10_000);
+    let mut lua = Lua::new(
+        limits,
+        Keys {
+            hash: [11, 22],
+            random: 33,
+        },
+    )
+    .expect("lua");
+
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked_cb = std::sync::Arc::clone(&checked);
+    let probe = lua
+        .function(
+            "probe_pcall",
+            std::sync::Arc::new(move |vm, args| {
+                let inner = vm.arg(args, 0);
+                let before_frames = vm.frames.len();
+                let before_conts = vm.conts.len();
+                let before_stack = vm.stack.len();
+                let before_native = vm.native_depth;
+                let before_site = vm.call_site;
+
+                let res = vm.pcall_with_handler(inner, &[], Value::Nil);
+                assert!(
+                    matches!(res, Err(crate::LuaError::Limit(Limit::FuelPerCall))),
+                    "expected FuelPerCall, got {res:?}"
+                );
+                assert_eq!(
+                    vm.frames.len(),
+                    before_frames,
+                    "pcall_with_handler leaked Lua frames on Limit error"
+                );
+                assert_eq!(
+                    vm.conts.len(),
+                    before_conts,
+                    "pcall_with_handler leaked continuations on Limit error"
+                );
+                assert_eq!(
+                    vm.stack.len(),
+                    before_stack,
+                    "pcall_with_handler leaked stack slots on Limit error"
+                );
+                assert_eq!(
+                    vm.native_depth, before_native,
+                    "pcall_with_handler leaked native_depth on Limit error"
+                );
+                assert_eq!(
+                    vm.call_site, before_site,
+                    "pcall_with_handler clobbered call_site on Limit error"
+                );
+                checked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(res.unwrap_err())
+            }),
+        )
+        .expect("probe");
+    lua.set_global("probe_pcall", probe).expect("set global");
+
+    let err = lua
+        .exec(
+            "reentrant_pcall_limit",
+            b"local function burn(n)\n\
+                if n > 0 then\n\
+                    return pcall(burn, n - 1)\n\
+                end\n\
+                while true do end\n\
+              end\n\
+              return probe_pcall(function() return burn(3) end)",
+        )
+        .expect_err("must hit FuelPerCall");
+    assert_eq!(err, crate::Error::Limit(Limit::FuelPerCall));
+    assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn lua_reentrant_pcall_with_handler_locates_error_and_restores_state() {
+    let mut other = Lua::new(
+        Limits::DEFAULT,
+        Keys {
+            hash: [1, 2],
+            random: 3,
+        },
+    )
+    .expect("other");
+    let foreign_handler = other.load("foreign", b"return 1").expect("foreign fn");
+
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(2_000)
+            .with_fuel_per_tick(10_000),
+        Keys {
+            hash: [4, 5],
+            random: 6,
+        },
+    )
+    .expect("lua");
+
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked_cb = std::sync::Arc::clone(&checked);
+    let probe = lua
+        .function(
+            "probe_lua_pcall",
+            std::sync::Arc::new(move |vm, args| {
+                let inner = vm.arg(args, 0);
+                vm.with_owned(|mut owned| {
+                    let before_frames = owned.vm_ref().frames.len();
+                    let before_conts = owned.vm_ref().conts.len();
+                    let before_stack = owned.vm_ref().stack.len();
+
+                    // 1. Invalid handler must be located with Lua traceback.
+                    let (bad_res, _) = owned.pcall_with_handler(inner, &[], foreign_handler);
+                    match bad_res {
+                        Err(crate::Error::Runtime { traceback, .. }) => {
+                            assert!(
+                                !traceback.is_empty(),
+                                "re-entrant Lua::pcall_with_handler runtime error must include traceback"
+                            );
+                        }
+                        other => panic!("expected located Runtime error, got {other:?}"),
+                    }
+
+                    // 2. Hard limit must unwind nested frames/continuations/stack cleanly.
+                    let (lim_res, _) = owned.pcall_with_handler(inner, &[], Value::Nil);
+                    assert!(
+                        matches!(lim_res, Err(crate::Error::Limit(Limit::FuelPerCall))),
+                        "expected FuelPerCall, got {lim_res:?}"
+                    );
+                    assert_eq!(owned.vm_ref().frames.len(), before_frames);
+                    assert_eq!(owned.vm_ref().conts.len(), before_conts);
+                    assert_eq!(owned.vm_ref().stack.len(), before_stack);
+                    checked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    (Some(owned), Err(crate::LuaError::Limit(Limit::FuelPerCall)))
+                })
+            }),
+        )
+        .expect("probe_lua_pcall");
+    lua.set_global("probe_lua_pcall", probe)
+        .expect("set global");
+
+    let err = lua
+        .exec(
+            "lua_reentrant_pcall",
+            b"local function spin()\n\
+                local function deeper() while true do end end\n\
+                return pcall(deeper)\n\
+              end\n\
+              return probe_lua_pcall(spin)",
+        )
+        .expect_err("must hit FuelPerCall");
+    assert_eq!(err, crate::Error::Limit(Limit::FuelPerCall));
+    assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}
